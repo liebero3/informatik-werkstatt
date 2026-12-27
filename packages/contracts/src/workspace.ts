@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
   UiProfileIdSchema,
 } from "./common.js";
+import { TaskHintsSchema, WorkspaceHintsSchema } from "./task-hints.js";
 
 /**
  * Single file inside a student or template workspace.
@@ -59,6 +60,10 @@ export const WorkspaceDetailSchema = Type.Object({
   uiProfile: Type.Optional(UiProfileIdSchema),
   preset: Type.Optional(PedagogicalPresetSchema),
   instructionsMarkdown: Type.Optional(Type.String()),
+  /** Hints of the assignment for the signed-in user; missing if there are none. */
+  hints: Type.Optional(WorkspaceHintsSchema),
+  /** `true` in exams: neither hints nor practice material may be offered. */
+  helpDisabled: Type.Optional(Type.Boolean()),
   files: Type.Array(WorkspaceFileSchema),
 });
 export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;
@@ -134,6 +139,18 @@ export const CourseBlockSchema = Type.Object({
 export type CourseBlock = Static<typeof CourseBlockSchema>;
 
 /**
+ * Lifecycle of an assignment. Learners can only start `visible` assignments; `archived` ones
+ * keep all existing work.
+ */
+export const AssignmentVisibilitySchema = Type.Union([
+  Type.Literal("draft"),
+  Type.Literal("visible"),
+  Type.Literal("locked"),
+  Type.Literal("archived"),
+]);
+export type AssignmentVisibility = Static<typeof AssignmentVisibilitySchema>;
+
+/**
  * Summary representation of an assignment within a course.
  */
 export const AssignmentSummarySchema = Type.Object({
@@ -148,8 +165,99 @@ export const AssignmentSummarySchema = Type.Object({
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
   dueAt: Type.Optional(IsoUtcTimestampSchema),
   instructionsMarkdown: Type.Optional(Type.String()),
+  visibility: Type.Optional(AssignmentVisibilitySchema),
+  /** `false`: archived before the signed-in learner ever opened it; opening it is refused. */
+  startable: Type.Optional(Type.Boolean()),
 });
 export type AssignmentSummary = Static<typeof AssignmentSummarySchema>;
+
+/**
+ * What learners may do with a file of an assignment:
+ * - `editable`: they work in it; it belongs to them from then on.
+ * - `readonly`: they can read, but not change, rename, replace or delete it.
+ * - `hidden`: a test that only the server uses; learners never see content, name or number.
+ */
+export const AssignmentFileModeSchema = Type.Union([
+  Type.Literal("editable"),
+  Type.Literal("readonly"),
+  Type.Literal("hidden"),
+]);
+export type AssignmentFileMode = Static<typeof AssignmentFileModeSchema>;
+
+/**
+ * File a learner receives when opening an assignment for the first time. `readonly` and `hidden`
+ * files stay under the control of the assignment afterwards.
+ */
+export const AssignmentStarterFileSchema = Type.Object(
+  {
+    path: Type.String({ minLength: 1, maxLength: 256 }),
+    content: Type.String(),
+    /** Missing means `editable`. */
+    mode: Type.Optional(AssignmentFileModeSchema),
+  },
+  { additionalProperties: false },
+);
+export type AssignmentStarterFile = Static<typeof AssignmentStarterFileSchema>;
+
+export const AssignmentStarterFilesSchema = Type.Array(AssignmentStarterFileSchema, {
+  maxItems: 30,
+});
+
+/**
+ * Editable view of an assignment for course staff
+ * (`GET` / `PATCH /api/v2/assignments/:assignmentId`).
+ */
+export const AssignmentDetailSchema = Type.Object({
+  ...AssignmentSummarySchema.properties,
+  visibility: AssignmentVisibilitySchema,
+  /** Empty when learners receive the default files of the module. */
+  starterFiles: AssignmentStarterFilesSchema,
+  /** All hints, including those learners have not unlocked yet. */
+  hints: TaskHintsSchema,
+  /** Number of workspaces that were already opened for this assignment. */
+  workspaceCount: Type.Integer({ minimum: 0 }),
+  /** Number of plenum drafts that are deleted together with this assignment. */
+  briefingCount: Type.Integer({ minimum: 0 }),
+  /**
+   * Learners are writing this 'Klausur': only due date, block and visibility can be changed until
+   * the due date has passed or the assignment is archived.
+   */
+  examLocked: Type.Boolean(),
+  /** Opaque concurrency token, sent back as `expectedUpdatedAt`. */
+  updatedAt: Type.String({ minLength: 1, maxLength: 64 }),
+});
+export type AssignmentDetail = Static<typeof AssignmentDetailSchema>;
+
+/** Limit for the task text of an assignment. */
+export const MAX_INSTRUCTIONS_LENGTH = 100_000;
+
+/**
+ * Request body for `PATCH /api/v2/assignments/:assignmentId`.
+ * Omitted fields stay unchanged; `null` clears an optional field.
+ */
+export const UpdateAssignmentRequestSchema = Type.Object(
+  {
+    expectedUpdatedAt: Type.String({ minLength: 1, maxLength: 64 }),
+    /** Immutable identity: accepted only when equal to the current slug. */
+    slug: Type.Optional(CanonicalSlugSchema),
+    title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    moduleKind: Type.Optional(ModuleKindSchema),
+    preset: Type.Optional(PedagogicalPresetSchema),
+    blockId: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
+    templateSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
+    continueFromSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
+    dueAt: Type.Optional(Type.Union([IsoUtcTimestampSchema, Type.Null()])),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: MAX_INSTRUCTIONS_LENGTH })),
+    starterFiles: Type.Optional(AssignmentStarterFilesSchema),
+    /** Replaces all hints; an empty list removes them. */
+    hints: Type.Optional(TaskHintsSchema),
+    visibility: Type.Optional(
+      Type.Union([Type.Literal("visible"), Type.Literal("archived")]),
+    ),
+  },
+  { additionalProperties: false },
+);
+export type UpdateAssignmentRequest = Static<typeof UpdateAssignmentRequestSchema>;
 
 /**
  * Request payload for creating a new course.

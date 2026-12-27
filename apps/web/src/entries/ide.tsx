@@ -40,6 +40,7 @@ import {
   BugReportModal,
   CheckIcon,
   CloseIcon,
+  LockIcon,
   CodeSymbolBar,
   DEFAULT_EDITOR_FONT_SIZE_PX,
   DEFAULT_EDITOR_TAB_SIZE,
@@ -94,6 +95,7 @@ let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null 
 let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
 let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
 import {
+  createDefaultJavaClassContent,
   DEFAULT_JAVA_SOURCE,
   getDefaultWorkshopSpec,
   hasModuleOptOut,
@@ -111,7 +113,20 @@ import {
   parseGradeHttpResponse,
   type ParsedGradeOutcome,
 } from "./grade-helpers.js";
-import { HomeStartView } from "./HomeStartView.js";
+import { HOME_COURSES_SECTION_ID, HomeStartView } from "./HomeStartView.js";
+import {
+  MissingAssignmentPanel,
+  UnusableLinkPanel,
+  type NewAssignmentInput,
+} from "./MissingAssignmentPanel.js";
+import {
+  NO_ASSIGNMENT_SUGGESTIONS,
+  parseAssignmentSuggestions,
+  parseUnusableLink,
+  type AssignmentSuggestions,
+  type UnusableLink,
+} from "./missing-assignment-helpers.js";
+import { canManageCourse } from "../course-permissions.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -144,6 +159,7 @@ import type {
 } from "./collab-client.js";
 import {
   applyUpdatedWebProjectFiles,
+  buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
@@ -151,6 +167,12 @@ import {
   offsetToLineColumn,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+import {
+  findOwnFile,
+  pickInitialFile,
+  refreshTaskFiles as carryOutTaskFileRefresh,
+} from "./task-file-refresh.js";
+import { pickWorkspaceHelp, WorkspaceHintsSection, type WorkspaceHelp } from "./workspace-hints.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
@@ -163,6 +185,29 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
   automata: "Automaten & Grammatiken",
   struktogramm: "Struktogramm (Nassi-Shneiderman)",
 };
+
+const MISSING_ASSIGNMENT_NOTICE_DE = "Diese Aufgabe steht noch nicht bereit.";
+
+/** Marks the history entry of an LMS launch; survives a reload without any browser storage. */
+interface LaunchHistoryState {
+  readonly oideLmsLaunch?: boolean;
+}
+
+/** The bearer token is gone after a reload; people from the LMS sign in by opening its link again. */
+function cameFromLms(): boolean {
+  // Only configured LMS origins may frame the IDE (`frame-ancestors`).
+  return (
+    window.self !== window.top ||
+    (window.history.state as LaunchHistoryState | null)?.oideLmsLaunch === true
+  );
+}
+
+interface MissingAssignment {
+  readonly course: CourseSummary;
+  readonly assignmentSlug: string;
+  /** Time of the latest look after a manual retry, `null` before that. */
+  readonly recheckedAt: Date | null;
+}
 
 const COLLAB_SUPPORTED_MODULES: ReadonlySet<ModuleKind> = new Set([
   "java",
@@ -216,10 +261,17 @@ interface ActiveCollabSession {
   readonly syncStatus: CollabSyncStatus;
 }
 
-function createDefaultJavaClassContent(filePath: string): string {
-  const baseName = filePath.replace(/\.java$/i, "").replace(/[^A-Za-z0-9_]/g, "");
-  const className = baseName.length > 0 ? baseName : "Klasse";
-  return `public class ${className} {\n\n}\n`;
+/** Why an assignment could not be opened, in words for learners. */
+async function describeOpenFailure(res: Response): Promise<string> {
+  const body = (await res.json().catch(() => ({}))) as {
+    code?: string;
+    message?: string;
+  };
+  return (body.code === "assignment_not_available" ||
+    body.code === "assignment_without_editable_file") &&
+    body.message !== undefined
+    ? body.message
+    : `Aufgabe konnte nicht geöffnet werden (HTTP ${res.status}).`;
 }
 
 function formatWorkspaceCrudErrorDe(actionDe: string, status: number): string {
@@ -499,7 +551,12 @@ function readLocationRoute(): IdeRoute {
 }
 
 /** Reads the one-time code and the target that a login or an LMS start leaves in the fragment. */
-function readAuthHandoff(): { readonly code: string; readonly target: URL } | null {
+function readAuthHandoff(): {
+  readonly code: string;
+  readonly target: URL;
+  /** The whole fragment; LTI launches add details about the link. */
+  readonly params: URLSearchParams;
+} | null {
   const params = new URLSearchParams(window.location.hash.slice(1));
   const code = params.get("code");
   if (code === null || code.length === 0) {
@@ -508,6 +565,7 @@ function readAuthHandoff(): { readonly code: string; readonly target: URL } | nu
   return {
     code,
     target: new URL(sanitizeAppReturnPath(params.get("next")), window.location.origin),
+    params,
   };
 }
 
@@ -524,6 +582,18 @@ function IdeApp() {
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
   /** Until the first answer about the session, a link to a task shows neither login nor editor. */
   const [authPending, setAuthPending] = useState<boolean>(true);
+  /** Set while the course of an assignment route lacks that assignment (#182). */
+  const [missingAssignment, setMissingAssignment] = useState<MissingAssignment | null>(null);
+  /** Bumped to look for a missing assignment again. */
+  const [routeRetryTick, setRouteRetryTick] = useState<number>(0);
+  const [routeRetryPending, setRouteRetryPending] = useState<boolean>(false);
+  /** Form suggestions of the LTI launch that opened this page, bound to its assignment route. */
+  const launchSuggestionsRef = useRef<{
+    readonly route: IdeRoute;
+    readonly suggestions: AssignmentSuggestions;
+  } | null>(null);
+  /** Set after an LTI launch whose link names no valid assignment; the start page explains it. */
+  const [unusableLink, setUnusableLink] = useState<UnusableLink | null>(null);
   const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
@@ -559,6 +629,10 @@ function IdeApp() {
   const [coursesError, setCoursesError] = useState<string | null>(null);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
+  const activeAssignments = useMemo(
+    () => assignments.filter((a) => a.visibility !== "archived"),
+    [assignments],
+  );
   const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
   const [assignmentsError, setAssignmentsError] = useState<string | null>(null);
   const [homeSummary, setHomeSummary] = useState<HomeSummaryResponse | null>(null);
@@ -572,6 +646,8 @@ function IdeApp() {
   const homeSummaryAbortRef = useRef<AbortController | null>(null);
   const loggingOutRef = useRef<boolean>(false);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
+  /** Changes while the workspace stays open (#188), so it is not part of `activeWorkspace`. */
+  const [workspaceHelp, setWorkspaceHelp] = useState<WorkspaceHelp>({});
   const [workspaceFiles, setWorkspaceFiles] = useState<readonly WorkspaceFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [guestJavaFiles, setGuestJavaFiles] = useState<readonly JavaProjectFile[]>(() => [
@@ -765,6 +841,7 @@ function IdeApp() {
   const [collabBusy, setCollabBusy] = useState<boolean>(false);
   const [collabHandoverBusy, setCollabHandoverBusy] = useState<boolean>(false);
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
+  const [taskFileNotice, setTaskFileNotice] = useState<string | null>(null);
   const [collabLinkCopied, setCollabLinkCopied] = useState<boolean>(false);
   const [collabSessionNoteDraft, setCollabSessionNoteDraft] = useState<string>("");
   const [collabPartnerLocations, setCollabPartnerLocations] = useState<
@@ -804,6 +881,7 @@ function IdeApp() {
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const saveEngineRef = useRef<SaveEngine | null>(null);
+  const refreshTaskFilesRef = useRef<() => Promise<void>>(async () => {});
   const [hasForeignFocus, setHasForeignFocus] = useState(false);
   const [webActiveFilePath, setWebActiveFilePath] = useState<string>("index.html");
   const activeWorkspaceIdRef = useRef<string | null>(null);
@@ -978,12 +1056,6 @@ function IdeApp() {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
             return;
           }
-          // The engine counts the save as running until this callback has returned.
-          queueMicrotask(() => {
-            if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === false) {
-              setBlockedLeave(null);
-            }
-          });
           setBeamerOptOut(evt.showcaseOptOut);
           if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === true) {
             return;
@@ -1007,6 +1079,10 @@ function IdeApp() {
             return;
           }
           setSaveState("error");
+          if (evt.httpStatus === 403 || evt.httpStatus === 404) {
+            // The teacher may have locked or removed this file in the meantime (#186).
+            void refreshTaskFilesRef.current();
+          }
         },
       }),
     [authClient, dirtyJournal, keepaliveScheduler, sharedDevice],
@@ -1052,6 +1128,7 @@ function IdeApp() {
               setSaveState("saved");
             }
           }
+          await refreshTaskFilesRef.current();
         })();
       }
     };
@@ -1098,6 +1175,10 @@ function IdeApp() {
     [activeWorkspace?.preset, hasActiveExamSession, hostKind, profile, sharedDevice],
   );
   const isExamMode = config.examMode || hasActiveExamSession;
+  const isPracticeHidden =
+    isExamMode ||
+    principal?.examLockAttemptId !== undefined ||
+    (activeWorkspace !== null && workspaceHelp.helpDisabled === true);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -1105,12 +1186,17 @@ function IdeApp() {
 
   useEffect(() => {
     if (isExamMode) {
-      setPracticeOpen(false);
       setProjectSearchOpen(false);
-      setPendingParsonsHandoff(null);
       setResetDraftConfirmOpen(false);
     }
   }, [isExamMode]);
+
+  useEffect(() => {
+    if (isPracticeHidden) {
+      setPracticeOpen(false);
+      setPendingParsonsHandoff(null);
+    }
+  }, [isPracticeHidden]);
 
   useEffect(() => {
     if (!resetDraftConfirmOpen || typeof document === "undefined") {
@@ -1183,6 +1269,12 @@ function IdeApp() {
     }
   }, [route.kind]);
 
+  const resetMissingAssignment = useCallback(() => {
+    setMissingAssignment(null);
+    setRouteRetryTick(0);
+    setRouteRetryPending(false);
+  }, []);
+
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -1192,6 +1284,10 @@ function IdeApp() {
         setWipeHandoverNotice(null);
       }
       if (prevUserId !== null && prevUserId !== nextUserId) {
+        // What the previous account's link and course role revealed is not for the next one.
+        resetMissingAssignment();
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1214,11 +1310,13 @@ function IdeApp() {
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
       setAuthPending(false);
-      if (nextUserId !== null) {
+      if (nextUserId !== null && nextUserId !== prevUserId) {
         // In the same render, or the start page with its call to sign in would show up once more.
         setRouteStatusNotice(null);
       }
       if (state.principal === null) {
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
         setWorkspaceFiles([]);
@@ -1234,14 +1332,27 @@ function IdeApp() {
 
     const handoff = readAuthHandoff();
     if (handoff !== null) {
+      const { params } = handoff;
       const { pathname, search } = handoff.target;
-      window.history.replaceState(null, "", `${pathname}${search}`);
+      // Only LTI launches carry the course; the OIDC callback uses the same handoff.
+      const launchState: LaunchHistoryState | null = params.has("course")
+        ? { oideLmsLaunch: true }
+        : null;
+      window.history.replaceState(launchState, "", `${pathname}${search}`);
       const nextRoute = parseIdeRoute(pathname, search);
       routeRef.current = nextRoute;
       setRoute(nextRoute);
+      launchSuggestionsRef.current = {
+        route: nextRoute,
+        suggestions: parseAssignmentSuggestions(params),
+      };
+      setUnusableLink(parseUnusableLink(params));
       void authClient
         .exchangeOneTimeCode(handoff.code)
         .catch(() => {
+          // Without a valid code nothing vouches for the rest of the fragment.
+          launchSuggestionsRef.current = null;
+          setUnusableLink(null);
           setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
         })
         .finally(() => setAuthPending(false));
@@ -1266,6 +1377,7 @@ function IdeApp() {
     authClient,
     clearAllFreeDrafts,
     resetGradeState,
+    resetMissingAssignment,
     resetUiPreferences,
   ]);
 
@@ -1647,7 +1759,9 @@ function IdeApp() {
       setProjectSearchOpen(false);
       setParsonsReturnContext(null);
       setPinnedTaskStepId(null);
+      setTaskFileNotice(null);
       setActiveWorkspace(ws);
+      setWorkspaceHelp(pickWorkspaceHelp(ws));
       setWorkspaceFiles(ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
@@ -1667,9 +1781,7 @@ function IdeApp() {
       const selectedFile =
         (preferredPath !== undefined
           ? ws.files.find((f) => f.path === preferredPath)
-          : undefined) ??
-        ws.files[0] ??
-        null;
+          : undefined) ?? pickInitialFile(ws.files, ws.moduleKind);
       setActiveFileId(selectedFile?.id ?? null);
       setActiveFilePath(selectedFile?.path ?? getDefaultWorkshopSpec(ws.moduleKind).filePath);
       setSource(selectedFile?.content ?? "");
@@ -1679,6 +1791,95 @@ function IdeApp() {
     },
     [resetHistoryState, saveEngine],
   );
+
+  // Fetches read-only files the teacher changed while this workspace was open (#186).
+  const refreshTaskFiles = useCallback(async (): Promise<void> => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
+      return;
+    }
+    const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
+    const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
+    const res = await apiFetch(filesUrl);
+    if (!res.ok) {
+      return;
+    }
+    const detail = (await res.json()) as WorkspaceDetail;
+    if (activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
+    setWorkspaceHelp(pickWorkspaceHelp(detail));
+    if (detail.frozen) {
+      return;
+    }
+    const show = (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
+      const activeId = activeFileIdRef.current;
+      const active = files.find((f) => f.id === activeId) ?? pickInitialFile(files, detail.moduleKind);
+      const isAdopted = adopted.some((f) => f.id === active?.id);
+      workspaceFilesRef.current = files;
+      setWorkspaceFiles(files);
+      if (active !== null) {
+        setActiveFileId(active.id);
+        setActiveFilePath(active.path);
+        if (active.id !== activeId || isAdopted) {
+          sourceRef.current = active.content;
+          setSource(active.content);
+        }
+      }
+      const sharedFile = adopted.find((f) => f.id === collabSessionRef.current?.fileId);
+      if (sharedFile !== undefined) {
+        setCollabSession((prev) =>
+          prev !== null && prev.fileId === sharedFile.id
+            ? {
+                ...prev,
+                startVersion: sharedFile.version,
+                latestVersion: sharedFile.version,
+                resyncNonce: prev.resyncNonce + 1,
+              }
+            : prev,
+        );
+      }
+    };
+    const notice = await carryOutTaskFileRefresh({
+      workspaceId: wsId,
+      server: detail.files,
+      requestedIds,
+      saveEngine,
+      readFiles: () => workspaceFilesRef.current,
+      show,
+      storeCopy: async (path, content) => {
+        const copy = await apiFetch(`${filesUrl}/files`, {
+          method: "POST",
+          body: JSON.stringify({ path, content }),
+        }).catch(() => null);
+        if (copy?.ok !== true) {
+          return copy?.status === 409 ? "taken" : "failed";
+        }
+        return ((await copy.json()) as WorkspaceFileMutationResponse).file ?? "failed";
+      },
+      isStillOpen: () => activeWorkspaceIdRef.current === wsId,
+    });
+    if (activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
+    if (notice !== null) {
+      setTaskFileNotice(notice);
+    }
+    if (!saveEngine.hasPendingOrFailedChanges(wsId)) {
+      // No save is left that could report back.
+      setSaveState((state) => (state === "error" || state === "saving" ? "saved" : state));
+    }
+  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine]);
+  const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
+  refreshTaskFilesLatestRef.current = refreshTaskFiles;
+  const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
+  refreshTaskFilesRef.current = () => {
+    // One at a time; offline is fine, the next occasion tries again.
+    refreshTaskFilesQueueRef.current = refreshTaskFilesQueueRef.current
+      .then(() => refreshTaskFilesLatestRef.current())
+      .catch(() => {});
+    return refreshTaskFilesQueueRef.current;
+  };
 
   const applyFreeWorkshop = useCallback(
     (kind: ModuleKind) => {
@@ -1873,7 +2074,16 @@ function IdeApp() {
     setWorkspaceFiles([]);
     setActiveFileId(null);
     resetGradeState();
-  }, [resetGradeState, saveEngine]);
+    resetHistoryState();
+    setProjectSearchOpen(false);
+    setPinnedTaskStepId(null);
+  }, [resetGradeState, resetHistoryState, saveEngine]);
+
+  // Every address starts with a first look of its own. Must run before the effect below.
+  useEffect(() => {
+    resetMissingAssignment();
+    setRouteStatusNotice(null);
+  }, [resetMissingAssignment, route]);
 
   // Reconcile active workshop / workspace / assignment whenever route or auth changes.
   useEffect(() => {
@@ -1906,9 +2116,11 @@ function IdeApp() {
         return;
       }
       setRouteStatusNotice(
-        route.kind === "workspace"
-          ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
-          : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
+        cameFromLms()
+          ? "Du bist hier nicht mehr angemeldet. Öffne die Aufgabe bitte neu aus Moodle."
+          : route.kind === "workspace"
+            ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
+            : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
       );
       return;
     }
@@ -1924,7 +2136,6 @@ function IdeApp() {
       }
       // Nobody goes on typing into the previous task while the next one is loading.
       closeActiveWorkspace();
-      setRouteStatusNotice(null);
       void (async () => {
         try {
           const res = await apiFetch(
@@ -1963,7 +2174,6 @@ function IdeApp() {
       return;
     }
     closeActiveWorkspace();
-    setRouteStatusNotice(null);
     if (!coursesLoaded) {
       return;
     }
@@ -1971,6 +2181,7 @@ function IdeApp() {
       (course) => course.slug === route.courseSlug,
     );
     if (matchedCourse === undefined) {
+      resetMissingAssignment();
       setRouteStatusNotice(
         `Kurs „${route.courseSlug}“ wurde nicht gefunden oder du bist nicht eingeschrieben.`,
       );
@@ -2000,9 +2211,12 @@ function IdeApp() {
           (item) => item.slug === route.assignmentSlug,
         );
         if (matchedAssignment === undefined) {
-          setRouteStatusNotice(
-            `Aufgabe „${route.assignmentSlug}“ wurde im Kurs nicht gefunden.`,
-          );
+          setMissingAssignment({
+            course: matchedCourse,
+            assignmentSlug: route.assignmentSlug,
+            recheckedAt: routeRetryTick > 0 ? new Date() : null,
+          });
+          setRouteStatusNotice(MISSING_ASSIGNMENT_NOTICE_DE);
           return;
         }
         const openRes = await apiFetch(
@@ -2013,9 +2227,11 @@ function IdeApp() {
           return;
         }
         if (!openRes.ok) {
-          setRouteStatusNotice(
-            `Aufgabe konnte nicht geöffnet werden (HTTP ${openRes.status}).`,
-          );
+          setMissingAssignment(null);
+          const message = await describeOpenFailure(openRes);
+          if (navSeqRef.current === seq) {
+            setRouteStatusNotice(message);
+          }
           return;
         }
         const ws = (await openRes.json()) as WorkspaceDetail;
@@ -2023,6 +2239,7 @@ function IdeApp() {
           return;
         }
         appliedRouteKeyRef.current = key;
+        setMissingAssignment(null);
         setRouteStatusNotice(null);
         resetGradeState();
         applyLoadedWorkspace(
@@ -2032,6 +2249,10 @@ function IdeApp() {
       } catch {
         if (navSeqRef.current === seq) {
           setRouteStatusNotice("Aufgabe konnte nicht geladen werden.");
+        }
+      } finally {
+        if (navSeqRef.current === seq) {
+          setRouteRetryPending(false);
         }
       }
     })();
@@ -2046,9 +2267,74 @@ function IdeApp() {
     principal,
     resetGradeState,
     resetHistoryState,
+    resetMissingAssignment,
     route,
+    routeRetryTick,
     saveEngine,
   ]);
+
+  // The explanation of an unusable link belongs to the start page it was opened on.
+  const unusableLinkCourse =
+    principal !== null && route.kind === "home" && unusableLink !== null
+      ? courses.find((course) => course.id === unusableLink.courseId)
+      : undefined;
+  const unusableLinkCourseId = unusableLinkCourse?.id;
+  useEffect(() => {
+    if (unusableLinkCourseId !== undefined) {
+      setSelectedCourseId(unusableLinkCourseId);
+    }
+  }, [unusableLinkCourseId]);
+  useEffect(() => {
+    if (route.kind !== "home") {
+      setUnusableLink(null);
+    }
+  }, [route.kind]);
+
+  const handleRetryAssignmentRoute = useCallback(() => {
+    setRouteRetryPending(true);
+    setRouteRetryTick((tick) => tick + 1);
+  }, []);
+
+  const handleCreateMissingAssignment = async (
+    input: NewAssignmentInput,
+  ): Promise<string | null> => {
+    if (missingAssignment === null) {
+      return null;
+    }
+    const { course, assignmentSlug } = missingAssignment;
+    const { templateSlug, continueFromSlug } = missingAssignmentSuggestions;
+    try {
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(course.id)}/assignments`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            slug: assignmentSlug,
+            title: input.title,
+            moduleKind: input.moduleKind,
+            ...(input.instructionsMarkdown.length > 0
+              ? { instructionsMarkdown: input.instructionsMarkdown }
+              : {}),
+            ...(templateSlug !== null ? { templateSlug } : {}),
+            ...(continueFromSlug !== null ? { continueFromSlug } : {}),
+          }),
+        },
+      );
+      // 409: someone else was faster; the assignment exists, so opening it is right as well.
+      if (res.ok || res.status === 409) {
+        // Someone who moved on meanwhile stays where they are.
+        if (routeRef.current === route) {
+          handleRetryAssignmentRoute();
+        }
+        return null;
+      }
+      return res.status === 403
+        ? "Du darfst in diesem Kurs keine Aufgaben anlegen."
+        : `Die Aufgabe konnte nicht angelegt werden (HTTP ${res.status}).`;
+    } catch {
+      return "Die Aufgabe konnte nicht angelegt werden. Bitte prüfe die Verbindung.";
+    }
+  };
 
   const handleOpenAssignment = useCallback(
     (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
@@ -2066,6 +2352,9 @@ function IdeApp() {
 
   const handleContentChange = useCallback(
     (nextValue: string) => {
+      if (activeWorkspace !== null && activeFile?.readOnly === true) {
+        return;
+      }
       setSource(nextValue);
       setBeamerOptOut(hasModuleOptOut(moduleKind, nextValue));
 
@@ -2098,7 +2387,11 @@ function IdeApp() {
 
   const handleToggleBeamerOptOut = useCallback(() => {
     const next = !beamerOptOut;
-    const updated = setModuleOptOut(moduleKind, source, next);
+    // A read-only file keeps its text; the setting below covers the whole workspace.
+    const updated =
+      activeWorkspace !== null && activeFile?.readOnly === true
+        ? source
+        : setModuleOptOut(moduleKind, source, next);
 
     setBeamerOptOut(next);
     setSource(updated);
@@ -2113,7 +2406,7 @@ function IdeApp() {
         activeCollab.workspaceId === activeWorkspace.id &&
         (activeCollab.fileId === activeFile.id ||
           collabTransitioningFileIdRef.current === activeFile.id);
-      if (!isCollabActiveForFile) {
+      if (!isCollabActiveForFile && updated !== source) {
         setSaveState("saving");
         saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
       }
@@ -2508,6 +2801,11 @@ function IdeApp() {
                 }
               : prev,
           );
+        },
+        onFilesChanged: () => {
+          if (collabLifecycleGenRef.current === gen) {
+            void refreshTaskFilesRef.current();
+          }
         },
         onEvicted: () => {
           if (
@@ -3102,12 +3400,21 @@ function IdeApp() {
         path: f.path,
         content: f.id === activeFile?.id ? source : f.content,
         ...(f.readOnly === true ? { isLocked: true } : {}),
+        ...(f.hiddenFromStudents === true ? { isHiddenTest: true } : {}),
       }));
     }
     return guestJavaFiles.map((f) =>
       f.path === activeFilePath ? { ...f, content: source } : f,
     );
   }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
+
+  const pythonDataFiles: Readonly<Record<string, string>> = useMemo(
+    () =>
+      moduleKind === "python" && activeWorkspace !== null
+        ? buildPythonDataFiles(workspaceFiles)
+        : {},
+    [activeWorkspace, moduleKind, workspaceFiles],
+  );
 
   const handleSelectJavaFile = useCallback(
     (targetPath: string) => {
@@ -3287,7 +3594,10 @@ function IdeApp() {
       if (activeWorkspace !== null) {
         const targetWsId = activeWorkspace.id;
         const target = workspaceFiles.find((f) => f.path === targetPath);
-        if (target === undefined || workspaceFiles.length <= 1) {
+        if (
+          target === undefined ||
+          !workspaceFiles.some((f) => f.id !== target.id && f.readOnly !== true)
+        ) {
           return;
         }
         await saveEngine.flushAll().catch(() => {});
@@ -3313,7 +3623,7 @@ function IdeApp() {
         let nextFallback: WorkspaceFile | null = null;
         setWorkspaceFiles((prev) => {
           const remaining = prev.filter((f) => f.id !== target.id);
-          nextFallback = remaining[0] ?? null;
+          nextFallback = pickInitialFile(remaining, "java");
           return remaining;
         });
         if (activeFileIdRef.current === target.id) {
@@ -3605,10 +3915,15 @@ function IdeApp() {
           if (res.status === 423) {
             setSaveState("exam_frozen");
           }
+          const isLocked = workspaceFilesRef.current.some(
+            (f) => f.path === filePath && f.readOnly === true,
+          );
           setSnapshotStatus(
             mode === "copy"
               ? `Kopie konnte nicht erstellt werden (HTTP ${res.status}).`
-              : `Datei konnte nicht wiederhergestellt werden (HTTP ${res.status}).`,
+              : isLocked
+                ? `„${filePath}“ ist schreibgeschützt und bleibt, wie sie ist.`
+                : `Datei konnte nicht wiederhergestellt werden (HTTP ${res.status}).`,
           );
           return;
         }
@@ -3786,6 +4101,11 @@ function IdeApp() {
           frozenFileIds: [],
         };
       }
+      // The check uses the current files of the assignment, so show those as well.
+      await refreshTaskFilesRef.current();
+      if (flushResult.failedFileIds.length > 0) {
+        flushResult = await saveEngine.flushAll(targetWsId);
+      }
       if (gradeRequestSeqRef.current !== reqSeq || activeWorkspaceIdRef.current !== targetWsId) {
         return;
       }
@@ -3826,6 +4146,9 @@ function IdeApp() {
         return;
       }
 
+      if (res.ok) {
+        setWorkspaceHelp(pickWorkspaceHelp(payload));
+      }
       const outcome = parseGradeHttpResponse(res.status, payload, gradeReq.engine);
       setGradeOutcome(outcome);
       setGradeSnapshotHash(outcome.ok ? gradedFingerprint : null);
@@ -4050,6 +4373,56 @@ function IdeApp() {
     moduleKind === "blocks" ||
     moduleKind === "web" ||
     moduleKind === "automata";
+
+  const launchSuggestions = launchSuggestionsRef.current;
+  const missingAssignmentSuggestions =
+    launchSuggestions !== null && ideRoutesEqual(launchSuggestions.route, route)
+      ? launchSuggestions.suggestions
+      : NO_ASSIGNMENT_SUGGESTIONS;
+  const scrollToCourses = () => {
+    document.getElementById(HOME_COURSES_SECTION_ID)?.scrollIntoView({ block: "start" });
+  };
+  const missingAssignmentPanel =
+    principal !== null &&
+    routeStatusNotice !== null &&
+    missingAssignment !== null &&
+    route.kind === "assignment" &&
+    route.courseSlug === missingAssignment.course.slug &&
+    route.assignmentSlug === missingAssignment.assignmentSlug ? (
+      <MissingAssignmentPanel
+        key={formatIdeRoute(route)}
+        courseTitle={missingAssignment.course.title}
+        assignmentSlug={missingAssignment.assignmentSlug}
+        canCreate={canManageCourse(missingAssignment.course.role, principal.schoolRole)}
+        suggestions={missingAssignmentSuggestions}
+        checking={routeRetryPending}
+        checkMessage={
+          routeStatusNotice !== MISSING_ASSIGNMENT_NOTICE_DE
+            ? routeStatusNotice
+            : missingAssignment.recheckedAt !== null
+              ? `Die Aufgabe ist noch nicht da (geprüft um ${missingAssignment.recheckedAt.toLocaleTimeString("de-DE")} Uhr).`
+              : null
+        }
+        onRetry={handleRetryAssignmentRoute}
+        onShowCourse={() => {
+          navigateToRoute({ kind: "home" }, "push");
+          scrollToCourses();
+        }}
+        onCreate={handleCreateMissingAssignment}
+      />
+    ) : null;
+  const unusableLinkPanel =
+    principal !== null && unusableLink !== null && unusableLinkCourse !== undefined ? (
+      <UnusableLinkPanel
+        courseTitle={unusableLinkCourse.title}
+        canCreate={canManageCourse(unusableLinkCourse.role, principal.schoolRole)}
+        shownSlug={unusableLink.shownSlug}
+        onShowCourse={() => {
+          setUnusableLink(null);
+          scrollToCourses();
+        }}
+      />
+    ) : null;
 
   /** Keeps the free workshop, which offers more than an exam does, out of sight until then. */
   const isTaskLoading =
@@ -4530,7 +4903,7 @@ function IdeApp() {
 
   const executeParsonsHandoff = useCallback(
     async (code: string, mode: "add_file" | "replace") => {
-      if (hasActiveExamSession || isExamMode || parsonsHandoffInFlightRef.current) {
+      if (isPracticeHidden || parsonsHandoffInFlightRef.current) {
         return;
       }
       parsonsHandoffInFlightRef.current = true;
@@ -4612,8 +4985,7 @@ function IdeApp() {
     },
     [
       activeWorkspace,
-      hasActiveExamSession,
-      isExamMode,
+      isPracticeHidden,
       navigateToRoute,
       resetGradeState,
       resetHistoryState,
@@ -4627,40 +4999,49 @@ function IdeApp() {
       labelDe: "Üben (PRIMM & Parsons)",
       shortLabelDe: "Üben",
       render: () => {
+        const isCourseAssignment = activeWorkspace?.assignmentId !== undefined;
+        const courseHints =
+          isCourseAssignment && workspaceHelp.hints !== undefined ? (
+            <WorkspaceHintsSection key={activeWorkspace.id} hints={workspaceHelp.hints} />
+          ) : null;
         if (practiceCatalog === null) {
           if (practiceCatalogError !== null) {
             return (
-              <div
-                role="alert"
-                class="oide-card"
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "10px",
-                  borderColor: "var(--oide-danger)",
-                  background: "var(--oide-danger-soft)",
-                }}
-              >
-                <strong style={{ fontSize: "0.92rem" }}>
-                  Übungsmodul konnte nicht geladen werden
-                </strong>
-                <p style={{ margin: 0, fontSize: "0.85rem" }}>
-                  {practiceCatalogError}
-                </p>
-                <div>
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    onClick={() => setPracticeCatalogRetryTick((tick) => tick + 1)}
-                  >
-                    Erneut versuchen
-                  </button>
+              <div class="oide-stack" style={{ gap: "14px" }}>
+                {courseHints}
+                <div
+                  role="alert"
+                  class="oide-card"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "10px",
+                    borderColor: "var(--oide-danger)",
+                    background: "var(--oide-danger-soft)",
+                  }}
+                >
+                  <strong style={{ fontSize: "0.92rem" }}>
+                    Übungsmodul konnte nicht geladen werden
+                  </strong>
+                  <p style={{ margin: 0, fontSize: "0.85rem" }}>
+                    {practiceCatalogError}
+                  </p>
+                  <div>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => setPracticeCatalogRetryTick((tick) => tick + 1)}
+                    >
+                      Erneut versuchen
+                    </button>
+                  </div>
                 </div>
               </div>
             );
           }
           return (
             <div class="oide-stack" style={{ gap: "10px" }}>
+              {courseHints}
               <p style={{ margin: 0, fontSize: "0.9rem", color: "var(--oide-fg-muted)" }}>
                 Übungsmodul wird geladen…
               </p>
@@ -4694,13 +5075,18 @@ function IdeApp() {
                   Aktive Kursaufgabe: {activeWorkspace.title}
                 </strong>
                 <p style={{ margin: 0, fontSize: "0.84rem", color: "var(--oide-fg-muted)" }}>
-                  Die Aufgabenstellung im Tab „Aufgabe“ hat Vorrang. Für diese Kursaufgabe ist
-                  kein eigenes Zusatzmaterial hinterlegt — du kannst hier eine Vorhersage zu deinem
-                  Programm festhalten oder die Einstiegsübung für {entry.workshopLabelDe} nutzen.
+                  Die Aufgabenstellung im Tab „Aufgabe“ hat Vorrang.{" "}
+                  {courseHints === null
+                    ? "Für diese Kursaufgabe ist kein eigenes Zusatzmaterial hinterlegt — du"
+                    : "Du"}{" "}
+                  kannst hier eine Vorhersage zu deinem Programm festhalten oder die
+                  Einstiegsübung für {entry.workshopLabelDe} nutzen.
                   Deine Kursdatei bleibt unverändert zugänglich.
                 </p>
               </section>
             ) : null}
+
+            {courseHints}
 
             <section
               aria-label="PRIMM-Übung"
@@ -4890,7 +5276,7 @@ function IdeApp() {
                 {...(entry.parsons.allowOpenInEditor
                   ? {
                       onOpenInEditor: (code: string) => {
-                        if (hasActiveExamSession || isExamMode) {
+                        if (isPracticeHidden) {
                           return;
                         }
                         const existingJavaDraft = freeDraftsRef.current.get("java");
@@ -4947,11 +5333,13 @@ function IdeApp() {
               </section>
             )}
 
-            <TieredHintsPanel
-              key={`hints:${moduleKind}:${profile}`}
-              headingDe={entry.hintsHeadingDe}
-              hints={entry.hints}
-            />
+            {isCourseAssignment ? null : (
+              <TieredHintsPanel
+                key={`hints:${moduleKind}:${profile}`}
+                headingDe={entry.hintsHeadingDe}
+                hints={entry.hints}
+              />
+            )}
           </div>
         );
       },
@@ -4960,8 +5348,7 @@ function IdeApp() {
       activeWorkspace,
       consoleOutput,
       executeParsonsHandoff,
-      hasActiveExamSession,
-      isExamMode,
+      isPracticeHidden,
       moduleKind,
       practiceCatalog,
       practiceCatalogError,
@@ -4970,6 +5357,7 @@ function IdeApp() {
       primmSavedPrediction,
       primmSelfCheckOpen,
       profile,
+      workspaceHelp,
     ],
   );
 
@@ -5169,9 +5557,12 @@ function IdeApp() {
   }, []);
 
   const moduleInspectorTabs: readonly WorkbenchInspectorTab[] = useMemo(
-    () => (isExamMode ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
-    [isExamMode, practiceInspectorTab, taskInspectorTab],
+    () => (isPracticeHidden ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
+    [isPracticeHidden, practiceInspectorTab, taskInspectorTab],
   );
+
+  // Selection, insertion mark and undo steps belong to one file and must not follow into another.
+  const programKey = `${activeWorkspace?.id ?? "free"}:${activeFile?.id ?? activeFilePath}`;
 
   const activeModule: WorkbenchModule = useMemo(() => {
     const title = activeWorkspace?.title ?? WORKSHOP_TITLES_DE[moduleKind];
@@ -5250,7 +5641,7 @@ function IdeApp() {
         value: source,
         theme,
         onChange: handleContentChange,
-        readOnly: activeWorkspace?.frozen === true,
+        readOnly: activeWorkspace?.frozen === true || activeFile?.readOnly === true,
         extraInspectorTabs: [
           taskInspectorTab,
           {
@@ -5265,7 +5656,7 @@ function IdeApp() {
               </pre>
             ),
           },
-          ...(!isExamMode ? [practiceInspectorTab] : []),
+          ...(!isPracticeHidden ? [practiceInspectorTab] : []),
         ],
       });
     }
@@ -5281,7 +5672,7 @@ function IdeApp() {
             value={source}
             theme={theme}
             sessionKey={workspaceSessionKey}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             examMode={isExamMode}
             isGuest={isGuestUser}
             onRequestLogin={handleRequestLogin}
@@ -5311,7 +5702,7 @@ function IdeApp() {
           <AutomataView
             source={source}
             theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5330,9 +5721,10 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <BlocksView
+            key={programKey}
             source={source}
             theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5353,7 +5745,7 @@ function IdeApp() {
           <WebView
             source={source}
             theme={theme}
-            readOnly={activeWorkspace?.frozen === true}
+            readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
@@ -5380,12 +5772,14 @@ function IdeApp() {
             theme={theme}
             sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true}
+            fileLocked={activeFile?.readOnly === true}
             showVmMetrics={config.showVmMetrics}
             examMode={isExamMode}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
+            dataFiles={pythonDataFiles}
             onChange={handleContentChange}
             onEditorReady={handleEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
@@ -5408,7 +5802,7 @@ function IdeApp() {
           theme={theme}
           profile={profile}
           sessionKey={workspaceSessionKey}
-          readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
+          readOnly={activeWorkspace?.frozen === true}
           showVmMetrics={config.showVmMetrics}
           examMode={isExamMode}
           fontSizePx={editorFontSizePx}
@@ -5459,6 +5853,8 @@ function IdeApp() {
     moduleKind,
     practiceInspectorTab,
     profile,
+    pythonDataFiles,
+    programKey,
     saveEngine,
     source,
     taskInspectorTab,
@@ -5774,7 +6170,7 @@ function IdeApp() {
                   gap: "4px",
                 }}
               >
-                {assignments.map((a) => (
+                {activeAssignments.map((a) => (
                   <li key={a.id}>
                     <button
                       type="button"
@@ -5797,7 +6193,7 @@ function IdeApp() {
                     </button>
                   </li>
                 ))}
-                {assignments.length === 0 ? (
+                {activeAssignments.length === 0 ? (
                   <li style={{ fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
                     Keine Aufgaben im Kurs.
                   </li>
@@ -5854,7 +6250,7 @@ function IdeApp() {
         </section>
       ) : null}
 
-      {!isExamMode ? (
+      {!isPracticeHidden ? (
         <section
           aria-label="Übungseinheiten"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -5946,7 +6342,13 @@ function IdeApp() {
                           {file.path}
                         </span>
                         {file.isLocked === true ? (
-                          <span class="oide-status-pill oide-status-pill--idle">Gesperrt</span>
+                          <span
+                            class="oide-status-pill oide-status-pill--idle"
+                            style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
+                          >
+                            <LockIcon size={12} />
+                            Schreibgeschützt
+                          </span>
                         ) : null}
                       </button>
                     </li>
@@ -6061,7 +6463,7 @@ function IdeApp() {
         file.path === effectiveEditorFilePath
           ? "Aktive Datei"
           : file.isLocked === true
-            ? "Gesperrte Projektdatei"
+            ? "Schreibgeschützte Projektdatei"
             : `Projektdatei (${WORKSHOP_TITLES_DE[moduleKind]})`,
       keywords: [file.path, "datei", "file", moduleKind],
       onSelect: () => handleSelectProjectFile(file.path),
@@ -6069,7 +6471,7 @@ function IdeApp() {
 
     const taskItems: CommandPaletteItem[] =
       !isNavigationLocked && principal !== null
-        ? assignments.map((a) => ({
+        ? activeAssignments.map((a) => ({
             id: `open-assignment-${a.id}`,
             labelDe: a.title,
             group: "task" as const,
@@ -6198,18 +6600,17 @@ function IdeApp() {
         keywords: ["glossar", "daz", "begriffe", "woerterbuch"],
         onSelect: () => setGlossaryOpen((prev) => !prev),
       },
-      {
-        id: "toggle-practice",
-        labelDe: "Üben (PRIMM & Parsons) öffnen",
-        group: "action",
-        keywords: ["ueben", "primm", "parsons", "bausteine"],
-        hideInExam: true,
-        onSelect: () => {
-          if (!isExamMode) {
-            setPracticeOpen(true);
-          }
-        },
-      },
+      ...(isPracticeHidden
+        ? []
+        : [
+            {
+              id: "toggle-practice",
+              labelDe: "Üben (PRIMM & Parsons) öffnen",
+              group: "action" as const,
+              keywords: ["ueben", "primm", "parsons", "bausteine"],
+              onSelect: () => setPracticeOpen(true),
+            },
+          ]),
       {
         id: "toggle-word-wrap",
         labelDe: editorWordWrap ? "Zeilenumbruch ausschalten" : "Zeilenumbruch einschalten",
@@ -6226,8 +6627,8 @@ function IdeApp() {
       ...profileItems,
     ];
   }, [
+    activeAssignments,
     activeWorkspace,
-    assignments,
     beamerOptOut,
     canUseCollab,
     collabBusy,
@@ -6246,6 +6647,7 @@ function IdeApp() {
     handleToggleBeamerOptOut,
     isExamMode,
     isNavigationLocked,
+    isPracticeHidden,
     moduleKind,
     navigateToRoute,
     principal,
@@ -6277,6 +6679,7 @@ function IdeApp() {
         path: f.path,
         content: f.id === activeFile?.id ? source : f.content,
         isActive: f.id === activeFile?.id,
+        ...(f.hiddenFromStudents === true ? { isHiddenTest: true } : {}),
       }));
     }
     if (moduleKind === "java") {
@@ -6304,7 +6707,7 @@ function IdeApp() {
     return activeWorkspace === null && freeDraftsRef.current.get(moduleKind)?.dirty === true;
   }, [activeWorkspace, freeDraftRevision, moduleKind]);
 
-  const practiceModal = practiceOpen && !isExamMode ? (
+  const practiceModal = practiceOpen && !isPracticeHidden ? (
     <div
       class="oide-modal-backdrop"
       role="dialog"
@@ -6343,12 +6746,17 @@ function IdeApp() {
   ) : null;
 
   const isLeaveBlocked = blockedLeave !== null && blockedLeave.workspaceId === activeWorkspace?.id;
+  const isTaskFileReadOnly =
+    activeWorkspace !== null && !activeWorkspace.frozen && activeFile?.readOnly === true;
+  const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
     isExamMode ||
     isLeaveBlocked ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
     collabSession !== null ||
     collabNotice !== null ||
+    taskFileNotice !== null ||
+    isTaskFileReadOnly ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
     helpPanelOpen ||
@@ -6483,6 +6891,7 @@ function IdeApp() {
           authError={authError}
           oidcRedirectTo={formatIdeRoute(route)}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
+          pendingRoutePanel={missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           coursesLoading={coursesLoading}
@@ -6532,7 +6941,7 @@ function IdeApp() {
           }
           onPrefetchWorkshop={prefetchModule}
           onOpenPractice={() => {
-            if (!isExamMode) {
+            if (!isPracticeHidden) {
               setPracticeOpen(true);
             }
           }}
@@ -7135,6 +7544,68 @@ function IdeApp() {
                 </button>
               </div>
             ) : null}
+            {taskFileNotice !== null ? (
+              <div
+                role="status"
+                aria-label="Hinweis zu Aufgabendateien"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-warning-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <span style={{ overflowWrap: "anywhere" }}>{taskFileNotice}</span>
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                  aria-label="Hinweis zu Aufgabendateien schließen"
+                  onClick={() => setTaskFileNotice(null)}
+                >
+                  <CloseIcon size={14} />
+                </button>
+              </div>
+            ) : null}
+            {isTaskFileReadOnly ? (
+              <div
+                role="note"
+                aria-label="Schreibgeschützte Datei"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  gap: "6px 10px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  background: "var(--oide-surface-raised)",
+                  color: "var(--oide-fg)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <LockIcon size={14} />
+                <span style={{ flex: "1 1 220px", overflowWrap: "anywhere" }}>
+                  <strong>Schreibgeschützt:</strong>{" "}
+                  {activeFile?.hiddenFromStudents === true
+                    ? `„${activeFilePath}“ ist ein versteckter Test. Lernende sehen diese Datei nicht.`
+                    : `„${activeFilePath}“ gehört zur Aufgabe. Du kannst die Datei lesen, aber nicht ändern.`}
+                </span>
+                {firstOwnFile !== undefined ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    style={{ minHeight: "var(--oide-touch-min, 44px)" }}
+                    onClick={() => handleSelectJavaFile(firstOwnFile.path)}
+                  >
+                    Zu meiner Datei
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             {routeStatusNotice !== null ? (
               <div
                 role="status"
@@ -7413,7 +7884,13 @@ function IdeApp() {
                     }}
                   >
                     {gradeOutcome.ok
-                      ? buildGradeNextStepDe(gradeOutcome, { examMode: isExamMode })
+                      ? `${buildGradeNextStepDe(gradeOutcome, { examMode: isExamMode })}${
+                          !gradeOutcome.passed &&
+                          !isPracticeHidden &&
+                          (workspaceHelp.hints?.unlocked.length ?? 0) > 0
+                            ? " Hilfen zu dieser Aufgabe findest du unter „Üben“."
+                            : ""
+                        }`
                       : gradeOutcome.nextStepDe}
                   </p>
                 ) : null}

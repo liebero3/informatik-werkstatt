@@ -376,11 +376,27 @@ export class OidcAdapter {
           sub,
         );
       } else {
-        const existingUser = db
+        // Accounts created in advance (e.g. by the legacy import) are taken over by username.
+        // An account that only an LMS launch has created is not: its name was chosen there.
+        const sameName = db
           .prepare(
-            "SELECT id FROM users WHERE school_id = ? AND username = ?",
+            `SELECT u.id,
+                    COALESCE(MIN(ei.provider <> 'oidc'), 0) AS is_foreign
+               FROM users u
+               LEFT JOIN external_identities ei ON ei.user_id = u.id
+              WHERE u.school_id = ? AND u.username = ?
+              GROUP BY u.id`,
           )
-          .get(schoolId, preferredUsername) as { id: number } | undefined;
+          .get(schoolId, preferredUsername) as { id: number; is_foreign: number } | undefined;
+        if (sameName?.is_foreign === 1) {
+          // The school's directory decides who holds a name; launches find their account by
+          // identity, so the other account only looks different from now on.
+          db.prepare("UPDATE users SET username = username || ? WHERE id = ?").run(
+            `_${randomBytes(4).toString("hex")}`,
+            sameName.id,
+          );
+        }
+        const existingUser = sameName?.is_foreign === 1 ? undefined : sameName;
 
         if (existingUser !== undefined) {
           resolvedUserId = existingUser.id;

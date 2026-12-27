@@ -305,13 +305,13 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
 
       const paletteDrawer = page.locator("#oide-blocks-palette-drawer");
       await expect(paletteDrawer).toBeVisible();
-      const beforeCount = await page.getByRole("button", { name: "Block löschen" }).count();
+      const blocks = blockStack.locator("[data-block-id]");
+      const beforeCount = await blocks.count();
+      expect(beforeCount).toBeGreaterThan(0);
       const firstPaletteBlock = paletteDrawer.locator("button.oide-blocks-palette-btn").first();
       await expect(firstPaletteBlock).toBeVisible();
       await firstPaletteBlock.click();
-      await expect(page.getByRole("button", { name: "Block löschen" })).toHaveCount(
-        beforeCount + 1,
-      );
+      await expect(blocks).toHaveCount(beforeCount + 1);
 
       // Close palette and verify stack remains usable
       await page.getByRole("button", { name: /Bausteine ausblenden/i }).click();

@@ -15,7 +15,7 @@ type Role = "teacher" | "student";
 interface Session {
   readonly token: string;
   readonly get: <T>(url: string) => Promise<T>;
-  readonly send: <T>(method: "POST" | "PUT", url: string, data?: object) => Promise<T>;
+  readonly send: <T>(method: "POST" | "PUT" | "PATCH", url: string, data?: object) => Promise<T>;
 }
 
 /** Signs in for requests of the test itself; the page stays signed out. */
@@ -34,7 +34,7 @@ async function logIn(
     token: accessToken,
     get: async <T>(url: string) =>
       (await (await page.request.get(`/api/v2${url}`, { headers })).json()) as T,
-    send: async <T>(method: "POST" | "PUT", url: string, data: object = {}) => {
+    send: async <T>(method: "POST" | "PUT" | "PATCH", url: string, data: object = {}) => {
       const res = await page.request.fetch(`/api/v2${url}`, { method, headers, data });
       expect(res.ok(), `${url}: ${res.status()}`).toBe(true);
       return (await res.json()) as T;
@@ -79,19 +79,31 @@ async function findCourseId(session: Session): Promise<string> {
 }
 
 /** Creates an assignment in the demo course and returns the link learners get. */
-async function createTask(page: Page, preset: "exam" | "practice", moduleKind = "python") {
+async function createTask(page: Page, preset: "exam" | "practice", details: object = {}) {
   const teacher = await logIn(page, TEACHER, "teacher");
   const name = uniqueName(preset);
-  await teacher.send("POST", `/courses/${await findCourseId(teacher)}/assignments`, {
-    slug: `e2e/${name}`,
-    title: name,
-    moduleKind,
-    preset,
-    instructionsMarkdown: "Gib die Summe aus.",
-  });
+  const { id } = await teacher.send<{ id: string }>(
+    "POST",
+    `/courses/${await findCourseId(teacher)}/assignments`,
+    {
+      slug: `e2e/${name}`,
+      title: name,
+      moduleKind: "python",
+      preset,
+      instructionsMarkdown: "Gib die Summe aus.",
+      ...details,
+    },
+  );
   return {
     title: name,
     url: `/app/kurs/${encodeURIComponent(COURSE_SLUG)}/${encodeURIComponent(`e2e/${name}`)}`,
+    archive: async () => {
+      const { updatedAt } = await teacher.get<{ updatedAt: string }>(`/assignments/${id}`);
+      await teacher.send("PATCH", `/assignments/${id}`, {
+        expectedUpdatedAt: updatedAt,
+        visibility: "archived",
+      });
+    },
   };
 }
 
@@ -122,6 +134,14 @@ async function expectCommand(page: Page, name: string, offered: boolean): Promis
   await expect(page.getByRole("option", { name })).toHaveCount(offered ? 1 : 0);
   await page.keyboard.press("Escape");
   await expect(search).toHaveCount(0);
+}
+
+/** Chooses a task in the command palette. */
+async function chooseTask(page: Page, title: string): Promise<void> {
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("combobox", { name: "Befehl suchen" }).fill(title);
+  await expect(page.getByRole("option", { name: title })).toBeVisible();
+  await page.keyboard.press("Enter");
 }
 
 const PRACTICE = "Üben (PRIMM & Parsons) öffnen";
@@ -505,7 +525,7 @@ test.describe("Assignments in exam mode (#212)", () => {
   });
 
   test("the question disappears together with the file that was not saved", async ({ page }) => {
-    const task = await createTask(page, "practice", "java");
+    const task = await createTask(page, "practice", { moduleKind: "java" });
     await page.setViewportSize(VIEWPORTS.desktop);
     await openAndLogIn(page, task.url);
     await expect(editor(page)).toBeVisible();
@@ -644,6 +664,101 @@ test.describe("Assignments in exam mode (#212)", () => {
     await opened;
     await expect(page).toHaveURL(/\/app$/);
     await expect(homeView(page)).toBeVisible();
+  });
+
+  test("an archived exam still opens for those who worked on it and tells the others", async ({
+    page,
+  }) => {
+    const worked = await createTask(page, "exam");
+    const untouched = await createTask(page, "exam");
+    const practice = await createTask(page, "practice");
+    await logInPage(page, "demo-student");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await page.goto(worked.url);
+    await expect(banner(page)).toBeVisible();
+    await type(page, "# vor dem Archivieren");
+    await goHome(page);
+    await expect(homeView(page)).toBeVisible();
+    await page.goto(practice.url);
+    await expect(editor(page)).toBeVisible();
+    await worked.archive();
+    await untouched.archive();
+
+    // The list on the page is older than the archive, so it still offers the task.
+    const refusal = page.getByText(/Diese Aufgabe ist archiviert/).first();
+    await chooseTask(page, untouched.title);
+    await expect(refusal).toBeVisible();
+    await expect(page).toHaveURL(untouched.url);
+    await expect(loadingView(page)).toHaveCount(0);
+    await expect(editor(page)).toHaveCount(0);
+    await page.goto(untouched.url);
+    await expect(refusal).toBeVisible();
+
+    await page.goto(practice.url);
+    await expectCommand(page, worked.title, false);
+    await page.goto(worked.url);
+    await expect(banner(page)).toContainText("Klausuraufgabe");
+    await expect(editor(page)).toContainText("# vor dem Archivieren");
+  });
+
+  test("read-only files in an exam stay readable and do not get in the way of leaving", async ({
+    page,
+  }) => {
+    const task = await createTask(page, "exam", {
+      moduleKind: "java",
+      starterFiles: [
+        { path: "Zahl.java", content: "class Zahl { int wert = 21; }", mode: "readonly" },
+        { path: "Main.java", content: "public class Main {}\n" },
+        { path: "GeheimTest.java", content: "class GeheimTest { @Test void probe() { Assertions.assertEquals(21, new Zahl().wert); } }", mode: "hidden" },
+      ],
+    });
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toContainText("Klausuraufgabe");
+    await expect(editor(page)).toContainText("public class Main");
+    await expect(page.getByText(/GeheimTest/)).toHaveCount(0);
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    await type(page, "// eigener Text");
+
+    await page.getByRole("tab", { name: /Zahl\.java/ }).click();
+    const note = page.getByRole("note", { name: "Schreibgeschützte Datei" });
+    await expect(note).toContainText("gehört zur Aufgabe");
+    await expect(page.locator('.cm-content[aria-readonly="true"]')).toHaveCount(1);
+    await goHome(page);
+    await expect(unsaved(page)).toBeVisible();
+    await expect(note).toBeVisible();
+    await note.getByRole("button", { name: "Zu meiner Datei" }).click();
+    await expect(editor(page)).toContainText("// eigener Text");
+
+    await page.unroute(SAVE_URL);
+    await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(homeView(page)).toBeVisible();
+    await page.goBack();
+    await expect(editor(page)).toContainText("// eigener Text");
+  });
+
+  test("hints belong to the practice task and are gone in the exam", async ({ page }) => {
+    const hints = [{ level: 1, title: "Denkanstoß", body: "Lies die Aufgabe noch einmal." }];
+    const exam = await createTask(page, "exam", { hints });
+    const practice = await createTask(page, "practice", { hints });
+    await page.setViewportSize(VIEWPORTS.phonePortrait);
+    await openAndLogIn(page, practice.url);
+    await expect(editor(page)).toBeVisible();
+    const practiceTab = page
+      .locator('nav[aria-label="Ansicht wechseln"]')
+      .getByRole("tab", { name: "Üben" });
+    const taskHints = page.getByRole("region", { name: "Hilfen zu dieser Aufgabe" });
+    await practiceTab.click();
+    await expect(taskHints).toBeVisible();
+
+    await chooseTask(page, exam.title);
+    await expect(banner(page)).toBeVisible();
+    await expect(editor(page)).toBeVisible();
+    await expect(taskHints).toHaveCount(0);
+    await expect(practiceTab).toHaveCount(0);
+    await page.goBack();
+    await practiceTab.click();
+    await expect(taskHints).toBeVisible();
   });
 
   test("teachers see the exam view, can try the task and leave it", async ({ page }) => {

@@ -12,6 +12,7 @@ import {
   validateBlockProgram,
   type BlockNode,
   type BlockProgramDocument,
+  type ExprNode,
 } from "./ast.js";
 import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
 import { BlocksVm, MAX_STEPS, MAX_STRING_LENGTH, runBlocksProgram } from "./vm.js";
@@ -168,7 +169,8 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
     const java = emitBlocksToJava(spiral);
 
     expect(py.code).toContain("from werkstatt import Turtle");
-    expect(py.code).toContain("t = Turtle()");
+    // Same stage size as the block program; it sets its own pen width, so no default is repeated.
+    expect(py.code).toContain("t = Turtle(width=600, height=460)\n\nt.set_color");
     expect(py.code).toContain("laenge = 20");
     expect(py.code).toContain("    t.forward(laenge)");
     expect(Object.values(py.lineToBlockId)).toContain("sp-fwd");
@@ -187,6 +189,37 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
     expect(sanitizePythonIdentifier("9lives")).toBe("_9lives");
     expect(sanitizeJavaIdentifier("größe")).toBe("groesse");
     expect(sanitizeJavaIdentifier("public")).toBe("publicVar");
+  });
+
+  it("marks a field, notices the mark and removes it again", () => {
+    const isMarked: ExprNode = { kind: "sensor", sensor: "grid_is_marked" };
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "set", kind: "grid_mark" },
+            { id: "yes", kind: "say", text: isMarked },
+            { id: "clear", kind: "grid_unmark" },
+            { id: "no", kind: "say", text: isMarked },
+          ],
+        },
+      ],
+    };
+    const run = runBlocksProgram(JSON.stringify(doc));
+    expect(run.stdout).toEqual(["true", "false"]);
+    const java = emitBlocksToJava(doc);
+    expect(java.code).toContain(
+      "        bot.mark();\n        System.out.println(bot.isMarked());\n        bot.unmark();\n",
+    );
+    expect(java.lineToBlockId[java.code.split("\n").findIndex((l) => l.includes("unmark")) + 1]).toBe(
+      "clear",
+    );
+    // In a turtle program there is no robot: the sensor says no, the block does nothing.
+    expect(runBlocksProgram({ ...doc, mode: "turtle" }).stdout).toEqual(["false", "false"]);
   });
 
   it("preserves Beamer opt-out metadata cleanly", () => {
@@ -403,5 +436,68 @@ describe("Kl. 6 Blocks Multi-Fiber AST VM & X-Ray Emitter", () => {
     // JLS §3.9: single underscore '_' is a reserved keyword since Java 9
     expect(sanitizeJavaIdentifier("_")).toBe("var_");
     expect(sanitizeJavaIdentifier("!")).toBe("var_");
+  });
+});
+
+describe("paused blocks (`disabled`)", () => {
+  const run = (blocks: readonly object[]) =>
+    runBlocksProgram(
+      parseBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks }],
+      }),
+    );
+  const forward = (id: string, more: object = {}) => ({
+    id,
+    kind: "turtle_forward",
+    steps: { kind: "number", value: 10 },
+    ...more,
+  });
+  const loop = (body: readonly object[], more: object = {}) => ({
+    id: "loop",
+    kind: "while_do",
+    cond: { kind: "boolean", value: true },
+    body,
+    ...more,
+  });
+
+  it("are skipped with everything inside, exactly as if they were not there", () => {
+    const paused = { disabled: true };
+    const result = run([forward("a"), loop([forward("b")], paused), forward("c", paused), forward("d")]);
+    expect(result.trace.map((frame) => frame.blockId)).toEqual(["a", "d"]);
+    expect(result).toEqual(run([forward("a"), forward("d")]));
+    expect(run([forward("a", { disabled: false })]).stepsExecuted).toBe(1);
+  });
+
+  it("have to be marked with a truth value", () => {
+    const file = (disabled: unknown) => ({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [forward("a", { disabled })] }],
+    });
+    expect(validateBlockProgram(file(true)).valid).toBe(true);
+    expect(validateBlockProgram(file("ja")).issues).toEqual([
+      { path: "$.fibers[0].blocks[0].disabled", message: "'disabled' must be a boolean." },
+    ]);
+  });
+
+  it("become comments in Java that cannot turn into code", () => {
+    const say = { id: "s", kind: "say", text: { kind: "string", value: "a\\u000aint x;\nint y;" } };
+    const { code, lineToBlockId } = emitBlocksToJava(
+      parseBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [loop([say], { disabled: true }), forward("d")] }],
+      }),
+    );
+    const lines = code.split("\n");
+    const first = lines.indexOf("        // (deaktiviert) Solange wahr");
+    expect(lines.slice(first, first + 3)).toEqual([
+      "        // (deaktiviert) Solange wahr",
+      "        //     Sage a\\\\u000aint x; int y;",
+      "        t.forward(10);",
+    ]);
+    expect([1, 2, 3].map((n) => lineToBlockId[first + n])).toEqual(["loop", "s", "d"]);
   });
 });
