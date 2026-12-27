@@ -8153,7 +8153,7 @@ function IdeApp() {
       {parsonsHandoffModal}
 
       <CodeSymbolBar
-        keyboardInsetPx={viewport.keyboardInsetPx}
+        isKeyboardOpen={viewport.isKeyboardOpen}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
         tabSize={editorTabSize}
         enabled={shouldEnableCodeSymbolBar({
