@@ -1754,7 +1754,6 @@ class JavaBytecodeCompiler {
         if (patVars.length > 0) {
           regs.popScope();
         }
-        this.beginStep(fb, line);
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
         return;
@@ -1830,6 +1829,9 @@ class JavaBytecodeCompiler {
           this.compileExpression(fb, regs, condNode, condReg);
           fb.emitJmpIfZero(condReg, endLabel);
           regs.restoreTop(s);
+        } else {
+          // Only stays if the body has no code either; otherwise the loop starts there.
+          this.beginStep(fb, line);
         }
 
         this.loopStack.push({ breakLabel: endLabel, continueLabel: updateLabel });
@@ -1837,8 +1839,7 @@ class JavaBytecodeCompiler {
         this.loopStack.pop();
 
         fb.bindLabel(updateLabel);
-        const passNode: SyntaxNode = updates[0] ?? condNode ?? stmt;
-        this.beginStep(fb, this.lineAt(passNode.span.from));
+        if (updates.length > 0) this.beginStep(fb, this.lineAt(updates[0]!.span.from), true);
         for (const upd of updates) {
           this.compileUnusedExpression(fb, regs, upd);
         }
