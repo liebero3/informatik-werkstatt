@@ -1201,15 +1201,15 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
       path: { untrusted: "Person1_Loesung.java" },
       content: {
         untrusted: [
-          "/** @author Person 1. (person1@example.invalid), Partner: Person 2. */",
+          "/** @author Person1. (person1@example.invalid), Partner: Person2. */",
           "public class Person1_Loesung {",
-          '    String text = "Person 1 und Person 2: " + Math.max(1, 2);',
+          '    String text = "Person1 und Person2: " + Math.max(1, 2);',
           "}",
         ].join("\n"),
       },
       redacted: true,
     });
-    expect(body.submissions[1]!.files[0]!.content.untrusted).toBe("class Main { } // Person 1");
+    expect(body.submissions[1]!.files[0]!.content.untrusted).toBe("class Main { } // Person1");
     // The hash of the stored text would confirm a guessed name.
     for (const { files } of body.submissions) {
       expect(files[0]!.sha256).toBe(
@@ -1259,6 +1259,37 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
     ).toBe("Math.max");
   });
 
+  it("translates the ids of elements back", async () => {
+    run(
+      "UPDATE workspace_files SET path = 'automat.json', content_text = ? WHERE id = ?",
+      '{"states":[{"id":"Anna","label":"Ben"}]}',
+      anna.fileId,
+    );
+    const { submissionId, files } = (await listSubmissions()).submissions[0]!;
+    expect(files[0]!.content.untrusted).toBe('{"states":[{"id":"Person1","label":"Person2"}]}');
+    for (const [shown, stored] of [
+      [
+        { kind: "automaton_element", elementKind: "state", elementId: "Person1" },
+        { elementId: "Anna" },
+      ],
+      [
+        { kind: "blockly_block", blockId: "Person1", spriteId: "Person2" },
+        { blockId: "Anna", spriteId: "Ben" },
+      ],
+    ]) {
+      const res = await hintFor(
+        submissionId,
+        { ...shown, filePath: "automat.json" },
+        files[0]!.sha256,
+      );
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db.prepare("SELECT target_ref_json FROM workspace_issues ORDER BY id DESC LIMIT 1").get(),
+      ) as { target_ref_json: string };
+      expect(JSON.parse(row.target_ref_json)).toMatchObject(stored!);
+    }
+  });
+
   it("anchors hints next to and on a placeholder without cutting the name", async () => {
     const submission = (await listSubmissions()).submissions[0]!;
     const file = submission.files[0]!;
@@ -1279,7 +1310,7 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
     };
     expect(await marked("public class ")).toBe("public class ");
     expect(await marked("Person1_Loesung")).toBe("Anna_A_Loesung");
-    expect(await marked("son1")).toBe("Anna_A_Loesung");
+    expect(await marked("son1")).toBe("Anna_A");
     expect(await marked(" {")).toBe(" {");
   });
 
@@ -1726,7 +1757,7 @@ describe("Agent-API privacy, hints and plenum drafts", () => {
           clusterKey: "leerfall",
           visibility: "draft",
           status: "open",
-          body: "Person 1, prüfe size()",
+          body: "Person1, prüfe size()",
           stale: null,
         },
         { submissionId: second!.submissionId, body: "Tipp" },

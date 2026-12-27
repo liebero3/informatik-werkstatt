@@ -256,14 +256,14 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
         )
         .get(),
     ) as { sha: string; title: string };
-    expect(stored.title).toBe("Fehler bei Person 2");
+    expect(stored.title).toBe("Fehler bei Person2 Nachname2");
     const bundle = JSON.parse(
       (await backend.casStore.get(stored.sha)).data.toString("utf8"),
     ) as ReproBundleV1;
     expect(bundle.files).toEqual([
       {
         path: "Person2.java",
-        content: "// [REDACTED_USER] und Person2\nclass Person2 { int m = Math.max(1, 2); }",
+        content: "// Person1. und Person2\nclass Person2 { int m = Math.max(1, 2); }",
       },
     ]);
     expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
@@ -299,11 +299,46 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
         )
         .get(),
     ) as { sha: string; title: string };
-    expect(report.title).toMatch(/^Autor: Person \d, /);
+    expect(report.title).toMatch(/^Autor: Person\d, /);
     expect(report.title).not.toMatch(/zoe|fremd/i);
     const labelledBundle = (await backend.casStore.get(report.sha)).data.toString("utf8");
-    expect(labelledBundle).toContain("[REDACTED_USER]");
+    expect(labelledBundle).toContain("@author Person1. ([REDACTED_EMAIL])");
     expect(labelledBundle).not.toMatch(/zoe|fremd|kim|quast/i);
+
+    // Names that are too short on their own, next to those of the reporter.
+    backend.dbManager.writeTx((db) => {
+      db.exec(`UPDATE users SET display_name = 'Anna Li', first_name = 'Anna', last_name = 'Li' WHERE username = 'anna.a';
+               UPDATE users SET display_name = 'Bo Li', first_name = 'Bo', last_name = 'Li' WHERE username = 'ben.b'`);
+    });
+    const short = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+      payload: {
+        ...base,
+        reproBundle: {
+          ...base.reproBundle,
+          files: [{ path: "Bo Li.java", content: "// Li, Anna\n// Li Anna\n// Bo Li\nclass Main {}" }],
+        },
+      },
+    });
+    expect(short.statusCode).toBe(201);
+    const { sha } = backend.dbManager.read((db) =>
+      db.prepare("SELECT bundle_blob_sha256 AS sha FROM bug_reports ORDER BY id DESC LIMIT 1").get(),
+    ) as { sha: string };
+    const { files } = JSON.parse(
+      (await backend.casStore.get(sha)).data.toString("utf8"),
+    ) as ReproBundleV1;
+    expect(files).toEqual([
+      {
+        path: "Person2 Nachname2.java",
+        content: "// Nachname1, Person1\n// Nachname1 Person1\n// Person2 Nachname2\nclass Main {}",
+      },
+    ]);
+    backend.dbManager.writeTx((db) => {
+      db.exec(`UPDATE users SET display_name = 'Anna A.', first_name = 'Anna', last_name = 'A.' WHERE username = 'anna.a';
+               UPDATE users SET display_name = 'Ben Beispiel', first_name = 'Ben', last_name = 'Beispiel' WHERE username = 'ben.b'`);
+    });
 
     // Reports may refer to files that are not attached.
     const withoutFiles = await backend.app.inject({
@@ -402,7 +437,7 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     expect(bundle.statusCode).toBe(200);
     const { diagnostics } = bundle.json() as ReproBundleV1;
     expect(diagnostics.map((item) => item.severity)).toEqual(["info", "hint"]);
-    expect(diagnostics[0]!.messageDe).toBe("Person 2 fragen");
+    expect(diagnostics[0]!.messageDe).toMatch(/^Person\d fragen$/);
     expect(bundle.body).not.toContain("Ben ");
   });
 
