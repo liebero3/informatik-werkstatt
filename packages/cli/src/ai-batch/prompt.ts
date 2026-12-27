@@ -14,7 +14,7 @@ So arbeitest du:
 - Höchstens ${MAX_HINTS} Hinweise, das Wichtigste zuerst. Ist nichts zu sagen, ist "hints" leer.
 - Nenne nur Fehler, die du am Code belegen kannst. Im Zweifel lässt du den Hinweis weg.
 - Schreibe auf Deutsch, duze die Person und erkläre in zwei bis vier kurzen Sätzen, was passiert und worüber sie nachdenken soll. Verrate keine fertige Lösung und schreibe keinen Lösungscode.
-- Verwende keine Namen und keine Platzhalter wie „Person 1“.
+- Verwende keine Namen und keine Platzhalter wie „Person1“ oder „Nachname1“.
 - "file" ist die Nummer der Datei und "startLine" bis "endLine" sind die Zeilen, vor denen die Nummern stehen. Betrifft ein Hinweis die ganze Abgabe, sind alle drei 0.
 - "category" ist "error" bei einem Fehler, "requirement" bei einer nicht erfüllten Anforderung, "hint" bei einem Tipp, "praise" bei Lob und "question" bei einer Rückfrage.
 - "mistake" benennt bei "error" und "requirement" den Fehler in höchstens acht Wörtern so allgemein, dass dieselbe Bezeichnung auch für andere Abgaben passt, zum Beispiel „Leere Liste nicht beachtet“. Kein Code, keine Bezeichner aus der Abgabe. Sonst bleibt "mistake" leer.

@@ -599,6 +599,32 @@ describe("oide ai-batch", () => {
       expect(storedHints().map((stored) => stored.body)).toEqual([variable]);
     });
 
+    it("tells placeholders of the server from words of the learner", async () => {
+      const addRedacted = (id: string, content: string) =>
+        werkstatt.add(id, content, {
+          files: [{ ...fileOf("Queue.java", content), redacted: true }],
+        });
+      addRedacted("a", code("int x = person1 + anzahl;"));
+      llm.replies = [
+        () =>
+          answerOf(
+            hint(),
+            hint({ body: "Wo bekommt person1 einen Wert?" }),
+            hint({ body: "Frag Nachname2." }),
+          ),
+      ];
+      await run();
+      expect(storedHints()).toHaveLength(1);
+
+      // The learner's own word: the server has chosen the other placeholders.
+      addRedacted("b", code("int person1 = 1; // von Pseudonym1"));
+      const own = "Wozu brauchst du person1?";
+      llm.replies = [() => answerOf(hint({ body: own }), hint({ body: "Gut, Pseudonym1!" }))];
+      await run();
+      expect(storedHints().map((stored) => stored.body)).toContain(own);
+      expect(JSON.stringify(storedHints())).not.toContain("Pseudonym1");
+    });
+
     it("notices an answer that was cut off and allows twice the length once", async () => {
       werkstatt.add("a", code("int x;"));
       // Valid JSON on purpose: only `finish_reason` tells.
