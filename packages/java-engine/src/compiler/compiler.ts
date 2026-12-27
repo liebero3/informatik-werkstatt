@@ -2604,7 +2604,12 @@ class JavaBytecodeCompiler {
     const endLabel = fb.createLabel();
     fb.bindLabel(nextLabel);
     callOn(iteratorReg, iteratorType, hasNext);
-    fb.emitJmpIfZero(win, endLabel);
+    // Like the condition of `while`: taking the answer is work, so the debugger stops here again.
+    const answerSaved = regs.currentTop;
+    const answerReg = regs.allocTemp();
+    fb.emitABC(OpCode.MOV, answerReg, win, 0);
+    fb.emitJmpIfZero(answerReg, endLabel);
+    regs.restoreTop(answerSaved);
 
     regs.declareLocal(loop.name, varReg, declaredType);
     const loadPc = fb.currentPc;

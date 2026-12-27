@@ -1001,6 +1001,37 @@ describe("variable values", () => {
     expect(all).not.toContain("$");
   });
 
+  it("follows the iterator of an own class, also when it ends the loop", () => {
+    const session = start(`import java.util.Iterator;
+public class Main {
+  static class Bereich implements Iterable<Integer>, Iterator<Integer> {
+    int i = 0;
+    public Iterator<Integer> iterator() {
+      return this;
+    }
+    public boolean hasNext() {
+      return i < 1;
+    }
+    public Integer next() {
+      i++;
+      return i;
+    }
+  }
+  public static void main(String[] args) {
+    Bereich b = new Bereich();
+    int s = 0;
+    for (int x : b) {
+      s += x;
+    }
+    s = 5;
+  }
+}
+`);
+    const steps = runToEnd(session).join(" ").replaceAll("Main:", "");
+    // As in Java 25: back on line 19 after each of the four calls.
+    expect(steps).toContain("18 19 6 19< 9 19< 12 13 19< 20 19 9 19< 22");
+  });
+
   it("shows variables of another case once they are assigned", () => {
     const source = (selector: number): string => `public class Main {
   public static void main(String[] args) {
