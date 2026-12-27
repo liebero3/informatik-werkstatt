@@ -190,7 +190,7 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
       flushOpenStep();
       continue;
     }
-    // Wrapped lines belong to a list item only if they are indented below its marker.
+    // Wrapped lines belong to an item only if they are indented far enough below its marker.
     if (openStep !== null && openStep.markerLine !== null) {
       if (!isListItemContinuation(rawLine, openStep.markerLine)) {
         flushOpenStep();

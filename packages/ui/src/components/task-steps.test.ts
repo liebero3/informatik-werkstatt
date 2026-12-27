@@ -79,6 +79,17 @@ describe("task-steps extraction (#119)", () => {
     ]);
   });
 
+  it("joins wrapped lines of sub-tasks at the same indentation, as the task text does", () => {
+    const steps = extractTaskSteps("2. Zwei\n   a) erster\n   Teil\n   b) zweiter\nHinweis\n\n1) Eins\nweiter");
+    expect(steps.map((s) => [s.label, s.text])).toEqual([
+      ["2.", "Zwei"],
+      ["a)", "erster Teil"],
+      ["b)", "zweiter"],
+      ["Schritt 4", "Hinweis"],
+      ["1)", "Eins weiter"],
+    ]);
+  });
+
   it("keeps the steps after a code fence that opens on the marker line", () => {
     const steps = extractTaskSteps("1. ```python\n   x = 1\n   ```\n2. Zweite\n- ```\n  y\n  ```\n3. Dritte");
     expect(steps.map((s) => [s.label, s.text])).toEqual([

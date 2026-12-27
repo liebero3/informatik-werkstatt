@@ -19,6 +19,7 @@ import {
   StageIcon,
   TerminalIcon,
   TrashIcon,
+  markdownToText,
 } from "@oide/ui";
 import {
   MODULE_LABELS_DE,
@@ -171,15 +172,7 @@ function extractInstructionsSnippet(markdown: string | undefined): string {
   if (markdown === undefined) {
     return "";
   }
-  const plain = markdown
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/^[-*+]\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const plain = markdownToText(markdown);
   if (plain.length <= 140) {
     return plain;
   }

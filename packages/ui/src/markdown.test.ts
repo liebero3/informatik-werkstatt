@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   inlineMarkdownToText,
+  markdownToText,
   parseInlineMarkdown,
   parseSafeMarkdown,
   sanitizeLinkUrl,
@@ -244,6 +245,11 @@ describe("Markdown emphasis", () => {
     "Schüler*innen und Lehrer*innen",
     "__init__ und draw_petal",
     "liste[i](x)",
+    "matrix[i][j](x) und f()[0](x)",
+    "f(*a) + g(*b)",
+    "f(**a) + g(**b)",
+    "(a + b)*2 + (c + d)*3",
+    "(a + b)**n + (c + d)**n",
   ])("keeps %s as plain text", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -254,6 +260,10 @@ describe("Markdown emphasis", () => {
       text(" und "),
       { type: "bold", children: [{ type: "code", value: "2 ** 3" }] },
     ]);
+  });
+
+  it("keeps operators that follow a code span", () => {
+    expect(inlineMarkdownToText("`x`*2 + `y`*3 und `x`**2 + `y`**2")).toBe("x*2 + y*3 und x**2 + y**2");
   });
 
   it("nests bold and italic", () => {
@@ -271,5 +281,17 @@ describe("Markdown emphasis", () => {
   it("stays fast for many unmatched markers", () => {
     const source = "*a **b ".repeat(15_000);
     expect(inlineMarkdownToText(source)).toBe(source);
+  });
+});
+
+describe("markdownToText", () => {
+  it("drops the markers of every block and keeps code unchanged", () => {
+    const source =
+      "# Aufgabe\nBerechne `a * b` und `c * d` mit\n`liste[i](x)`.\n> **Hinweis:** Teste `COUNT(*)`.\n\n" +
+      "2. Zwei\n   - a\n   - b\n3. Drei\n```python\nx = y * z\n```";
+    expect(markdownToText(source)).toBe(
+      "Aufgabe Berechne a * b und c * d mit liste[i](x). Hinweis: Teste COUNT(*). " +
+        "2. Zwei a b 3. Drei x = y * z",
+    );
   });
 });

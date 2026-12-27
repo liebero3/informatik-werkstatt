@@ -61,10 +61,13 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
 }
 
 const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+/** End of a word, bracket or code span: `*`, `**` or `[` right after it is an operator or index. */
+const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
 
 /**
  * Finds the `*` or `**` that closes emphasis opened just before `from`. Code spans are skipped
- * and a marker after whitespace never closes, so `a * b` and `COUNT(*)` keep their asterisks.
+ * and a marker after whitespace or an opening bracket never closes, so `a * b` and `f(*x)` keep
+ * their asterisks.
  */
 function findEmphasisEnd(input: string, from: number, marker: "*" | "**"): number {
   let i = from;
@@ -84,7 +87,7 @@ function findEmphasisEnd(input: string, from: number, marker: "*" | "**"): numbe
     }
     const runLength = runEnd - i;
     const closes = marker === "**" ? runLength >= 2 : runLength !== 2;
-    if (i > from && closes && !/\s/.test(input[i - 1] ?? "")) {
+    if (i > from && closes && !/[\s([{]/.test(input[i - 1] ?? "")) {
       // `**bold***italic*`: the third asterisk opens the next emphasis.
       const opensNext =
         runLength === 3 && input[from] !== "*" && WORD_CHAR_RE.test(input[runEnd] ?? "");
@@ -95,10 +98,12 @@ function findEmphasisEnd(input: string, from: number, marker: "*" | "**"): numbe
   return -1;
 }
 
-/** Whether the `**` at `index` is the power operator (`a**2`, `(x + 1)**2`, `2**n`). */
+/** Whether the `**` at `index` is the power operator (`a**2`, `(x + 1)**n`, `2**n`). */
 function isPowerOperator(input: string, index: number): boolean {
   const before = input[index - 1] ?? "";
-  return /\d/.test(before) || (/[\p{L}_)\]]/u.test(before) && /\d/.test(input[index + 2] ?? ""));
+  return (
+    /[\d)\]]/.test(before) || (OPERAND_END_RE.test(before) && /\d/.test(input[index + 2] ?? ""))
+  );
 }
 
 /**
@@ -134,7 +139,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       }
     }
 
-    const afterWord = i > 0 && WORD_CHAR_RE.test(input[i - 1] ?? "");
+    const afterOperand = i > 0 && OPERAND_END_RE.test(input[i - 1] ?? "");
 
     // Bold: **text**
     if (
@@ -162,7 +167,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       italicMayClose &&
       ch === "*" &&
       !textBuf.endsWith("*") &&
-      !afterWord &&
+      !afterOperand &&
       /[^\s)*]/.test(input[i + 1] ?? "")
     ) {
       const end = findEmphasisEnd(input, i + 1, "*");
@@ -186,7 +191,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
         const safeHref =
           closeParen === -1 ? null : sanitizeLinkUrl(input.slice(closeBracket + 2, closeParen));
         // `liste[i](x)` is code, not a link with a bad address.
-        if (closeParen !== -1 && (safeHref !== null || !afterWord)) {
+        if (closeParen !== -1 && (safeHref !== null || !afterOperand)) {
           const label = input.slice(i + 1, closeBracket);
           flushText();
           if (safeHref !== null) {
@@ -213,11 +218,41 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
   return nodes;
 }
 
+function nodesToText(nodes: MarkdownListItem): string {
+  return nodes
+    .map((node) => {
+      switch (node.type) {
+        case "text":
+        case "code":
+          return node.value;
+        case "bold":
+        case "italic":
+        case "link":
+          return nodesToText(node.children);
+        case "code_block":
+          return ` ${node.code} `;
+        case "list":
+          return node.items
+            .map((item, index) => {
+              const marker = node.ordered ? `${(node.start ?? 1) + index}. ` : "";
+              return ` ${marker}${nodesToText(item)} `;
+            })
+            .join("");
+        default:
+          return ` ${nodesToText(node.children)} `;
+      }
+    })
+    .join("");
+}
+
 /** Visible text of inline Markdown without its formatting markers; code stays unchanged. */
 export function inlineMarkdownToText(input: string): string {
-  const collect = (nodes: readonly MarkdownInlineNode[]): string =>
-    nodes.map((node) => ("children" in node ? collect(node.children) : node.value)).join("");
-  return collect(parseInlineMarkdown(input));
+  return nodesToText(parseInlineMarkdown(input));
+}
+
+/** Visible text of a whole Markdown document on a single line, e.g. for previews. */
+export function markdownToText(source: string): string {
+  return nodesToText(parseSafeMarkdown(source)).replace(/\s+/g, " ").trim();
 }
 
 const HEADING_RE = /^(#{1,3})\s+(.+)$/;
@@ -243,9 +278,13 @@ export function isListItemWithFence(line: string): boolean {
   return FENCE_RE.test(itemText.trim());
 }
 
-/** Whether `line` is indented far enough to belong to a list item whose marker is on `markerLine`. */
+/**
+ * Whether `line` is indented far enough to belong to the item whose marker is on `markerLine`.
+ * Markers that only start a paragraph, such as `a)`, also continue at their own indentation.
+ */
 export function isListItemContinuation(line: string, markerLine: string): boolean {
-  return indentWidth(line) >= indentWidth(markerLine) + 2;
+  const isListItem = ORDERED_ITEM_RE.test(markerLine) || UNORDERED_ITEM_RE.test(markerLine);
+  return indentWidth(line) >= indentWidth(markerLine) + (isListItem ? 2 : 0);
 }
 
 function indentWidth(line: string): number {
