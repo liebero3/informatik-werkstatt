@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -813,6 +814,182 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       }
       expect(fx.query("SELECT username FROM users")).toEqual([{ username: "leon" }]);
       expect(fx.query("SELECT path FROM workspace_files")).toEqual([{ path: "Main.java" }]);
+    });
+
+    it("re-runs a legacy database without accounts, but refuses a different one", () => {
+      const schema = `${SCHEMA} CREATE TABLE schools (id INTEGER PRIMARY KEY, name TEXT);`;
+      const fx = setup(schema);
+      // An empty source leaves nothing behind that a later run could contradict.
+      expect(fx.run().ok).toBe(true);
+      fx.insert("schools", { id: 1, name: "Luisen-Gymnasium" });
+      fx.insert("classes", { id: 1, name: "Q1" });
+      for (const dryRun of [false, true, false]) {
+        expect(fx.run(dryRun).errorMessage).toBeUndefined();
+      }
+      expect(fx.query("SELECT slug, name FROM schools")).toEqual([
+        { slug: "default", name: "Luisen-Gymnasium" },
+      ]);
+
+      const other = setup(schema, {
+        schools: [{ id: 1, name: "Luisen-Gymnasium" }],
+        classes: [{ id: 1, name: "EF" }],
+      });
+      const report = importLegacyDatabase({
+        sourcePath: other.sourcePath,
+        targetPath: fx.targetPath,
+      });
+      expect(report.errorCode).toBe("source_mismatch");
+
+      // Accounts that appear later do not get in the way.
+      fx.insert("users", { id: 1, username: "leon", klasse_id: 1 });
+      for (let n = 0; n < 2; n += 1) {
+        expect(fx.run().errorMessage).toBeUndefined();
+      }
+      expect(fx.query("SELECT title FROM courses")).toEqual([{ title: "Q1" }]);
+      expect(fx.query("SELECT username FROM users")).toEqual([{ username: "leon" }]);
+    });
+
+    it("refuses an unused target with another commit-pseudonym before writing anything", async () => {
+      const fx = setup(SCHEMA, {
+        ...LEON,
+        server_secrets: [{ name: "commit-pseudonym", value_enc: "legacy" }],
+      });
+      const server = await openWithServer(fx.targetPath);
+      server.migrate();
+      server
+        .getWriteDb()
+        .exec("INSERT INTO server_secrets (name, value_enc) VALUES ('commit-pseudonym', 'target')");
+      server.close();
+      for (const dryRun of [true, false]) {
+        const report = fx.run(dryRun);
+        expect(report.ok).toBe(false);
+        expect(report.errorCode).toBe("commit_pseudonym_conflict");
+      }
+      expect(fx.query("SELECT * FROM users")).toEqual([]);
+
+      // Without a legacy secret there is nothing to lose, on a re-run neither.
+      fx.editSource("DELETE FROM server_secrets");
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT value_enc FROM server_secrets")).toEqual([{ value_enc: "target" }]);
+    });
+
+    it("leaves no half-prepared database behind if the import fails", () => {
+      const fx = setup(
+        `${SCHEMA} CREATE TABLE agent_keys (id INTEGER PRIMARY KEY, owner_user_id INTEGER, public_id TEXT);`,
+        {
+          ...LEON,
+          agent_keys: [
+            { id: 1, owner_user_id: 1, public_id: "gleich" },
+            { id: 2, owner_user_id: 1, public_id: "gleich" },
+          ],
+        },
+      );
+      expect(fx.run().errorCode).toBe("import_transaction_failed");
+      expect(readdirSync(path.dirname(fx.targetPath))).toEqual([]);
+
+      // An existing file stays, but without any of the migrations.
+      writeFileSync(fx.targetPath, "");
+      expect(fx.run().errorCode).toBe("import_transaction_failed");
+      expect(fx.query("SELECT name FROM sqlite_master")).toEqual([]);
+
+      fx.editSource("DELETE FROM agent_keys WHERE id = 2");
+      expect(fx.run().errorMessage).toBeUndefined();
+    });
+
+    it("keeps an attempt active if the newer one was removed in the target", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE pruefungen (id INTEGER PRIMARY KEY, klasse_id INTEGER, title TEXT, status TEXT);
+         CREATE TABLE pruefung_attempts (id INTEGER PRIMARY KEY, pruefung_id INTEGER, user_id INTEGER,
+                                         status TEXT, attempt_no INTEGER);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          pruefungen: [{ id: 1, klasse_id: 1, title: "Klausur", status: "closed" }],
+          pruefung_attempts: [
+            { id: 2, pruefung_id: 1, user_id: 1, status: "frozen", attempt_no: 2 },
+          ],
+        },
+      );
+      expect(fx.run().ok).toBe(true);
+      fx.editTarget("DELETE FROM exam_attempts");
+      fx.insert("pruefung_attempts", {
+        id: 1,
+        pruefung_id: 1,
+        user_id: 1,
+        status: "frozen",
+        attempt_no: 1,
+      });
+      expect(fx.run().transfer?.adjustedRows).toEqual([]);
+      expect(fx.query("SELECT state FROM exam_attempts")).toEqual([{ state: "frozen" }]);
+    });
+
+    it("treats empty legacy values as missing", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE agent_keys (id INTEGER PRIMARY KEY, owner_user_id INTEGER, public_id TEXT);
+         CREATE TABLE database_templates (id INTEGER PRIMARY KEY, name TEXT, embed_public INTEGER,
+                                          embed_token TEXT, dump BLOB);
+         CREATE TABLE exams (id INTEGER PRIMARY KEY, course_id INTEGER, state TEXT, start_code TEXT);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          agent_keys: [
+            { id: 1, owner_user_id: 1, public_id: "" },
+            { id: 2, owner_user_id: 1, public_id: " " },
+          ],
+          database_templates: [
+            { id: 1, name: "A", embed_public: 1, embed_token: "" },
+            { id: 2, name: "B", embed_public: 1, embed_token: "" },
+          ],
+          exams: [{ id: 1, course_id: 1, state: "closed", start_code: "" }],
+        },
+      );
+      const dump = Buffer.concat([Buffer.from("SQLite format 3\0"), Buffer.alloc(16)]);
+      fx.editSource(`UPDATE database_templates SET dump = x'${dump.toString("hex")}'`);
+      fx.insert("users", { id: 2, username: "" });
+      expect(fx.run().errorMessage).toBeUndefined();
+      expect(fx.query("SELECT public_id FROM agent_keys ORDER BY id")).toEqual([
+        { public_id: "leg_00000001" },
+        { public_id: "leg_00000002" },
+      ]);
+      expect(fx.query("SELECT visibility, embed_token FROM templates")).toEqual(
+        Array(2).fill({ visibility: "private", embed_token: null }),
+      );
+      expect(fx.query("SELECT start_code FROM exams")).toEqual([{ start_code: null }]);
+      expect(fx.query("SELECT username FROM users ORDER BY id")).toEqual([
+        { username: "leon" },
+        { username: "user_2" },
+      ]);
+    });
+
+    it("reports memberships and agent keys of a re-run as already imported", () => {
+      const fx = setup(
+        `${SCHEMA}
+         CREATE TABLE course_memberships (course_id INTEGER, user_id INTEGER, role TEXT);
+         CREATE TABLE agent_keys (id INTEGER PRIMARY KEY, owner_user_id INTEGER);`,
+        {
+          ...LEON,
+          classes: [{ id: 1, name: "Q1" }],
+          course_memberships: [{ course_id: 1, user_id: 1, role: "student" }],
+          agent_keys: [{ id: 1, owner_user_id: 1 }],
+        },
+      );
+      expect(fx.run(true).agentKeysRemapped).toBe(1);
+      expect(fx.run().agentKeysRemapped).toBe(1);
+      for (const dryRun of [true, false]) {
+        const again = fx.run(dryRun);
+        expect(again.agentKeysRemapped).toBe(0);
+        expect(again.transfer?.alreadyImportedRowCounts).toMatchObject({
+          course_memberships: 1,
+          agent_keys: 1,
+        });
+      }
+      fx.editTarget("DELETE FROM course_memberships");
+      expect(fx.run().transfer?.skippedRows).toEqual([
+        { table: "course_memberships", legacyId: "1:1", reason: "removed_in_target" },
+      ]);
     });
 
     it("drops and reports agent key courses and exam workspaces that do not exist", () => {

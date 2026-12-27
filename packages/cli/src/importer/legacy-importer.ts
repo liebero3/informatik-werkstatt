@@ -215,6 +215,7 @@ function defaultMigrationsDir(): string {
 /**
  * Applies pending backend migrations and records them exactly like the server
  * does, so that the server neither repeats nor misses one on its next start.
+ * Runs inside the caller's transaction: a failed import leaves no schema behind.
  */
 function applyMigrations(db: DatabaseSync, migrationsDir: string): void {
   db.exec(`
@@ -232,15 +233,8 @@ function applyMigrations(db: DatabaseSync, migrationsDir: string): void {
     if (isApplied.get(file) !== undefined) {
       continue;
     }
-    db.exec("BEGIN IMMEDIATE;");
-    try {
-      db.exec(readFileSync(path.join(migrationsDir, file), "utf8"));
-      markApplied.run(file);
-      db.exec("COMMIT;");
-    } catch (err: unknown) {
-      db.exec("ROLLBACK;");
-      throw err;
-    }
+    db.exec(readFileSync(path.join(migrationsDir, file), "utf8"));
+    markApplied.run(file);
   }
 }
 
@@ -278,11 +272,10 @@ function asString(val: unknown, fallback = ""): string {
   return fallback;
 }
 
+/** Blank text counts as missing, like NULL. */
 function asNullableString(val: unknown): string | null {
-  if (val === null || val === undefined) {
-    return null;
-  }
-  return asString(val);
+  const text = asString(val);
+  return text.trim().length > 0 ? text : null;
 }
 
 function asNumber(val: unknown, fallback = 0): number {
@@ -842,6 +835,10 @@ const IMPORT_TARGET_TABLES = [
   "agent_keys",
 ];
 
+/** Import log tables that can identify a legacy database; the most reliable one first. */
+const IDENTITY_TABLES = ["users", "courses", "database_templates", "schools"] as const;
+type IdentityTable = (typeof IDENTITY_TABLES)[number];
+
 /** Any row in these tables means that the target is already in use. */
 const TARGET_CONTENT_TABLES = [
   "users",
@@ -859,7 +856,7 @@ const TARGET_CONTENT_TABLES = [
  */
 function assertTargetAcceptsImport(
   targetDb: DatabaseSync,
-  srcUsers: readonly SqlRow[],
+  sourceIdentityRows: Readonly<Record<IdentityTable, readonly SqlRow[]>>,
   sourceCommitPseudonym: string | null,
 ): void {
   const tables = getTableNames(targetDb);
@@ -872,6 +869,16 @@ function assertTargetAcceptsImport(
       "Target database was not created by the server or by this importer. Import into a new file instead.",
     );
   }
+
+  const secret = tables.has("server_secrets")
+    ? (targetDb
+        .prepare("SELECT value_enc FROM server_secrets WHERE name = 'commit-pseudonym'")
+        .get() as { value_enc: string } | undefined)
+    : undefined;
+  const secretsDiffer =
+    secret !== undefined &&
+    sourceCommitPseudonym !== null &&
+    secret.value_enc !== sourceCommitPseudonym;
 
   const hasImport =
     tables.has(IMPORT_MAP_TABLE) &&
@@ -887,6 +894,12 @@ function assertTargetAcceptsImport(
         `Target database already contains data that no import created (${used.join(", ")}). Import into a new or unused database instead.`,
       );
     }
+    if (secretsDiffer) {
+      throw new ImportAbortError(
+        "commit_pseudonym_conflict",
+        "Target database already has another commit-pseudonym than the legacy database. Import into a new database instead.",
+      );
+    }
     return;
   }
 
@@ -895,45 +908,58 @@ function assertTargetAcceptsImport(
       "source_mismatch",
       `Target database was filled from a different legacy database (${detail}).`,
     );
-  const secret = targetDb
-    .prepare("SELECT value_enc FROM server_secrets WHERE name = 'commit-pseudonym'")
-    .get() as { value_enc: string } | undefined;
-  if (secret !== undefined) {
-    if (secret.value_enc !== sourceCommitPseudonym) {
-      throw sourceMismatch("commit-pseudonym differs");
-    }
+  if (secretsDiffer) {
+    throw sourceMismatch("commit-pseudonym differs");
+  }
+  if (secret !== undefined && sourceCommitPseudonym !== null) {
     return;
   }
-  // Without the secret, the accounts have to prove that both belong together.
-  const importedUser = targetDb.prepare(
-    `SELECT content_sha256 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = 'users' AND legacy_id = ?`,
+  // Without the secret, the imported rows have to prove that both belong together:
+  // accounts if there are any, otherwise the next best kind of row.
+  const table = IDENTITY_TABLES.find(
+    (t) =>
+      targetDb
+        .prepare(`SELECT 1 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = ? LIMIT 1`)
+        .get(t) !== undefined,
   );
-  let sharesAccount = false;
-  for (const u of srcUsers) {
-    const legacyId = asString(u["id"]);
-    const row = importedUser.get(legacyId) as { content_sha256: string | null } | undefined;
-    if (row === undefined) {
+  if (table === undefined) {
+    throw sourceMismatch("nothing in the import log identifies the first one");
+  }
+  const importedRow = targetDb.prepare(
+    `SELECT content_sha256 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = ? AND legacy_id = ?`,
+  );
+  let sharesRow = false;
+  for (const row of sourceIdentityRows[table]) {
+    const legacyId = asString(row["id"]);
+    const known = importedRow.get(table, legacyId) as
+      | { content_sha256: string | null }
+      | undefined;
+    if (known === undefined) {
       continue;
     }
-    if (row.content_sha256 !== legacyUsernameSha(u)) {
+    if (known.content_sha256 !== legacyIdentitySha(table, row)) {
       throw sourceMismatch(
-        `legacy user #${legacyId} has another username than in the first import; if the account was only renamed, restore its old name in a copy of the legacy database`,
+        `${table}: legacy row #${legacyId} has another name than in the first import; if it was only renamed, restore its old name in a copy of the legacy database`,
       );
     }
-    sharesAccount = true;
+    sharesRow = true;
   }
-  if (!sharesAccount) {
-    throw sourceMismatch("no account in common with the first import");
+  if (!sharesRow) {
+    throw sourceMismatch(`no row of ${table} in common with the first import`);
   }
 }
 
 function legacyUsername(user: SqlRow): string {
-  return asString(user["username"], `user_${asString(user["id"])}`).trim();
+  return (asNullableString(user["username"]) ?? `user_${asString(user["id"])}`).trim();
 }
 
-/** Identifies a legacy account in the import log, whatever it is called in the target. */
-function legacyUsernameSha(user: SqlRow): string {
-  return sha256Hex(legacyUsername(user).toLowerCase());
+/** Identifies a legacy row in the import log, whatever it is called in the target. */
+function legacyIdentitySha(table: IdentityTable, row: SqlRow): string {
+  return sha256Hex(
+    table === "users"
+      ? legacyUsername(row).toLowerCase()
+      : JSON.stringify([asString(row["title"] ?? row["name"]), asString(row["created_at"])]),
+  );
 }
 
 /** The name itself, or the first free variant with the legacy id as suffix. */
@@ -1592,6 +1618,13 @@ export function importLegacyDatabase(
       }
     }
 
+    const sourceIdentityRows = {
+      users: srcUsers,
+      courses: srcCourses,
+      database_templates: srcDbTemplates,
+      schools: srcSchools,
+    };
+
     // Collect valid source ID sets for dangling-ref normalization
     const validSchoolIds = new Set(srcSchools.map((r) => asString(r["id"])));
     const validUserIds = new Set(srcUsers.map((r) => asString(r["id"])));
@@ -1680,7 +1713,7 @@ export function importLegacyDatabase(
     if (existsSync(targetPath)) {
       const existingTarget = new DatabaseSync(targetPath, { readOnly: true });
       try {
-        assertTargetAcceptsImport(existingTarget, srcUsers, sourceCommitPseudonym);
+        assertTargetAcceptsImport(existingTarget, sourceIdentityRows, sourceCommitPseudonym);
         if (getTableNames(existingTarget).has("blobs")) {
           const rows = existingTarget
             .prepare("SELECT sha256, compression, size_bytes FROM blobs")
@@ -2033,6 +2066,7 @@ export function importLegacyDatabase(
     // PHASE 3: Single Atomic Target Transaction (BEGIN IMMEDIATE ... COMMIT)
     // =========================================================================
     // A dry run does the same work on a copy in memory and leaves the target alone.
+    const targetIsNewFile = !dryRun && !existsSync(targetPath);
     if (dryRun) {
       targetDb = openDryRunTarget(targetPath);
     } else {
@@ -2080,13 +2114,12 @@ export function importLegacyDatabase(
     let inTransaction = false;
 
     try {
-      applyMigrations(targetDb, options.migrationsDir ?? defaultMigrationsDir());
-
       targetDb.exec("BEGIN IMMEDIATE;");
       inTransaction = true;
       targetDb.exec("PRAGMA defer_foreign_keys = ON;");
       // Checked again under the write lock in case a server wrote in the meantime.
-      assertTargetAcceptsImport(targetDb, srcUsers, sourceCommitPseudonym);
+      assertTargetAcceptsImport(targetDb, sourceIdentityRows, sourceCommitPseudonym);
+      applyMigrations(targetDb, options.migrationsDir ?? defaultMigrationsDir());
 
       const mapper = new LegacyIdMapper(targetDb);
       const targetIsUnused = mapper.isEmpty();
@@ -2186,30 +2219,29 @@ export function importLegacyDatabase(
       const legacyDefaultSchool =
         srcSchools.find((sch) => schoolSlug(sch) === "default") ?? srcSchools[0];
       const adoptDefaultSchool = (
-        legacyId: string,
         name: string,
         shortCode: string,
         createdAt: string,
         updatedAt: string,
-      ): number => {
+      ): number | bigint => {
         const existing = targetDb!
           .prepare("SELECT id FROM schools WHERE slug = 'default'")
           .get() as { id: number } | undefined;
         if (existing === undefined) {
           const res = insertSchool.run("default", name, shortCode, createdAt, updatedAt);
           incImported("schools");
-          return mapper.add("schools", legacyId, "schools", res.lastInsertRowid);
+          return res.lastInsertRowid;
         }
         targetDb!
           .prepare(
             "UPDATE schools SET name = ?, short_code = ?, updated_at = ? WHERE id = ? AND name = 'Default School'",
           )
           .run(name, shortCode, nowIso, existing.id);
-        return mapper.add("schools", legacyId, "schools", existing.id);
+        return existing.id;
       };
 
       if (srcSchools.length === 0 && targetIsUnused) {
-        adoptDefaultSchool("default", "Default School", "DEF", nowIso, nowIso);
+        adoptDefaultSchool("Default School", "DEF", nowIso, nowIso);
       }
       for (const sch of srcSchools) {
         const legacyId = asString(sch["id"]);
@@ -2218,8 +2250,9 @@ export function importLegacyDatabase(
           const shortCode = asString(sch["short_code"] ?? sch["kuerzel"] ?? "");
           const createdAt = normalizeIsoTimestamp(sch["created_at"], nowIso);
           const updatedAt = normalizeIsoTimestamp(sch["updated_at"], nowIso);
+          let schoolId: number | bigint;
           if (sch === legacyDefaultSchool && targetIsUnused) {
-            adoptDefaultSchool(legacyId, name, shortCode, createdAt, updatedAt);
+            schoolId = adoptDefaultSchool(name, shortCode, createdAt, updatedAt);
           } else {
             const wantedSlug = schoolSlug(sch);
             const slug = findFreeName(
@@ -2231,10 +2264,17 @@ export function importLegacyDatabase(
             if (slug !== wantedSlug) {
               adjustRow("schools", sch, "renamed", `${wantedSlug} -> ${slug}`);
             }
-            const res = insertSchool.run(slug, name, shortCode, createdAt, updatedAt);
-            mapper.add("schools", legacyId, "schools", res.lastInsertRowid);
+            schoolId = insertSchool.run(slug, name, shortCode, createdAt, updatedAt)
+              .lastInsertRowid;
             incImported("schools");
           }
+          mapper.add(
+            "schools",
+            legacyId,
+            "schools",
+            schoolId,
+            legacyIdentitySha("schools", sch),
+          );
           markAdded("schools");
         }
       }
@@ -2349,7 +2389,7 @@ export function importLegacyDatabase(
           legacyId,
           "users",
           res.lastInsertRowid,
-          legacyUsernameSha(u),
+          legacyIdentitySha("users", u),
         );
         importedUserIds.add(userId);
         targetUsernames.set(usernameKey(schoolId, username), userId);
@@ -2418,7 +2458,13 @@ export function importLegacyDatabase(
           normalizeIsoTimestamp(c["created_at"], nowIso),
           normalizeIsoTimestamp(c["updated_at"], nowIso),
         );
-        mapper.add("courses", legacyId, "courses", res.lastInsertRowid);
+        mapper.add(
+          "courses",
+          legacyId,
+          "courses",
+          res.lastInsertRowid,
+          legacyIdentitySha("courses", c),
+        );
         incImported("courses");
         markAdded(srcCoursesTable!);
       }
@@ -2450,13 +2496,28 @@ export function importLegacyDatabase(
         }
         return true;
       };
+      const hasMembership = targetDb.prepare(
+        "SELECT 1 FROM course_memberships WHERE course_id = ? AND user_id = ?",
+      );
       for (const m of srcMemberships) {
         const courseLegacyId = asString(m["course_id"]);
         const userLegacyId = asString(m["user_id"]);
         const rawRole = asString(m["role"], "student");
         const role = COURSE_ROLES_ASCENDING.find((r) => r === rawRole) ?? "student";
         if (addMembership(courseLegacyId, userLegacyId, role)) {
-          markAdded("course_memberships");
+          const key = `${courseLegacyId}:${userLegacyId}`;
+          const { courseId, userId } = memberships.get(key)!;
+          if (mapper.stateOf("course_memberships", key) === "new") {
+            markAdded("course_memberships");
+          } else if (hasMembership.get(courseId, userId) !== undefined) {
+            markAlreadyImported("course_memberships");
+          } else {
+            skippedRows.push({
+              table: "course_memberships",
+              legacyId: key,
+              reason: "removed_in_target",
+            });
+          }
         } else {
           recordDangling("course_memberships.ref");
           skippedRows.push({
@@ -2581,6 +2642,7 @@ export function importLegacyDatabase(
           legacyId,
           "templates",
           res.lastInsertRowid,
+          legacyIdentitySha("database_templates", tpl),
         );
         insertTemplateRev.run(
           targetId,
@@ -3140,6 +3202,7 @@ export function importLegacyDatabase(
           const known = latestAttempts.get(key);
           if (
             stateOf(att) !== "archived" &&
+            mapper.stateOf(table, asString(att["id"])) !== "removed" &&
             (known === undefined ||
               asNumber(att["attempt_no"]) >= asNumber(known["attempt_no"]))
           ) {
@@ -3224,7 +3287,7 @@ export function importLegacyDatabase(
           skipRow("agent_keys", ak, mapper.missingReason("users", ownerLegacy));
           continue;
         }
-        const publicId = asString(ak["public_id"], `leg_${legacyId.padStart(8, "0")}`);
+        const publicId = asNullableString(ak["public_id"]) ?? `leg_${legacyId.padStart(8, "0")}`;
         const rawSecretHash = asString(ak["secret_hash"]);
         const secretHash =
           /^[0-9a-f]{64}$/i.test(rawSecretHash)
@@ -3320,6 +3383,14 @@ export function importLegacyDatabase(
           // ignore rollback errors if SQLite already rolled back
         }
       }
+      // Remove the file this run created, unless someone else filled it meanwhile.
+      if (targetIsNewFile && getTableNames(targetDb).size === 0) {
+        targetDb.close();
+        targetDb = null;
+        for (const suffix of ["", "-wal", "-shm"]) {
+          rmSync(`${targetPath}${suffix}`, { force: true });
+        }
+      }
       return {
         ok: false,
         exitCode: EXIT_CODE_ERROR,
@@ -3371,7 +3442,7 @@ export function importLegacyDatabase(
         commitPseudonymPresent: sourceCommitPseudonym !== null,
         examOrphanWorkspaceCount,
         snapshotDirtyCount,
-        agentKeysRemapped: srcAgentKeys.length,
+        agentKeysRemapped,
         notImportedTables,
         transfer,
       };
