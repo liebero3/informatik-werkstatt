@@ -25,6 +25,7 @@ import {
   toJavaLowerCase,
   toJavaUpperCase,
 } from "./java-chars.js";
+import { withQualifiedThrowables } from "../semantics/java-throwables.js";
 import { formatJavaString, JavaFormatError, type JavaFormatArg } from "./java-format.js";
 import {
   compileJavaRegex,
@@ -245,7 +246,7 @@ export function createTextHostFunctions(
     if (rec.classId === deps.integerClassId) {
       return { type: "int", value: rec.fieldsNum[0]! | 0 };
     }
-    const className = deps.classNamesById[rec.classId] ?? "Object";
+    const className = withQualifiedThrowables(deps.classNamesById[rec.classId] ?? "Object");
     return { type: "object", className, text };
   }
 

@@ -118,6 +118,18 @@ describe("what the workshop does not know", () => {
   });
 });
 
+describe("type parameters", () => {
+  it("cannot be caught, and the message names a class that can", () => {
+    const inBox = (parameter: string): string[] =>
+      errorsIn(`class Box<${parameter}> {\n  void f() {\n    try { Bank.hole(); } catch (T e) { }\n  }\n}\n${inMain("")}`);
+    expect(inBox("T extends KontoException")).toEqual([
+      "3: J505 'T' kann nicht gefangen werden. 'T' steht für eine Klasse, die Java beim Ausführen nicht mehr kennt. " +
+        "Fange eine bestimmte Klasse, zum Beispiel 'KontoException'.",
+    ]);
+    expect(inBox("T")[0]).toContain("zum Beispiel 'Exception'");
+  });
+});
+
 describe("exception classes of Java", () => {
   it("include the usual ones", () => {
     for (const name of [

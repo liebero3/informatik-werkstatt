@@ -3870,6 +3870,13 @@ const STRUCTURE_ERROR_CASES: readonly (readonly [declarations: string, statement
   ["class X { final int v; X(int k) { if (k > 0) v = 1; } }", ""],
   ["class X { final int v; X(int k) { if (k > 0) return; v = 1; } }", ""],
   ["class X { final int v; X(int k) { switch (k) { case 1: v = 1; break; case 2: v = 2; } } }", ""],
+  ["class X { final int v; X(int k) { for (int i = 0; i < k; v = 1) { } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int i = 0; i < k; v = 1) { if (i > 2) continue a; } } }", ""],
+  ["class X { final int v; X(int k) { a: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: b: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: do { try { if (k++ == 0) continue a; } finally { k++; } v = 1; return; } while (k < 9); } }", ""],
+  ["class X { final int v; X(int k) { a: while (true) { do { if (k++ > 3) break a; } while (true); } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int e : new int[k]) { v = e; break a; } } }", ""],
   // JLS §8.8
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(x); } }", ""],
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(this.x); } }", ""],
@@ -4105,6 +4112,9 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
         Age(int a, int b) { switch (a) { case 1: value = b; break; case 2: value = -b; break; default: throw new ArithmeticException(); } }
         Age(int a, int b, int c) { switch (a) { case 1 -> value = b; case 2 -> { value = c; } default -> throw new ArithmeticException("s"); } }
         Age(char c) { for (;;) { if (c == 'x') { value = 1; break; } if (c == 'y') throw new IllegalStateException("y"); c = 'x'; } }
+        Age(int[] a) { b: do { if (a.length > 9) continue b; value = a.length; return; } while (true); }
+        Age(long n) { outer: for (;;) { for (;;) { if (n++ > 3) continue outer; if (n > 2) break outer; } } value = (int) n; }
+        Age(int[] a, int n) { a: do { try { if (n++ < 2) continue a; } finally { n++; } } while (n < 5); value = n; }
         Age(double d) { try { if (d < 0) throw new IllegalStateException("d"); } finally { value = 7; } }
       }
       record Name(String text) {
@@ -4122,8 +4132,30 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
               System.out.println(age.value);
             } catch (RuntimeException e) { System.out.println(e); }
           }
+          System.out.println(new Age(new int[3]).value + " " + new Age(0L).value + " " + new Age(new int[0], 1).value);
           System.out.println(new Name("n"));
           try { new Name(null); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: throw, throws and instanceof with a type parameter",
+    source: `
+      class Box<T extends Exception> {
+        T content;
+        Box(T content) { this.content = content; }
+        void open() throws T { T t = content; if (t != null) throw t; }
+        void twice() throws T { open(); throw content; }
+        boolean isSame(T other) { return other instanceof T && content instanceof RuntimeException; }
+        String check() { try { open(); return "empty"; } catch (RuntimeException e) { return "run " + e; } catch (Exception e) { return "ex " + e; } }
+      }
+      public class Main {
+        public static void main(String[] args) throws Exception {
+          Box<Exception> a = new Box<>(new Exception("a"));
+          Box<RuntimeException> b = new Box<>(new IllegalStateException("b"));
+          System.out.println(a.check() + " " + b.check() + " " + new Box<Exception>(null).check());
+          System.out.println(a.isSame(new Exception()) + " " + b.isSame(new IllegalStateException()));
+          try { a.twice(); } catch (Exception e) { System.out.println(e); }
         }
       }`,
   },
@@ -4721,6 +4753,15 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["a final field without a value behind catch", "class X { final int v; X(int k) { try { if (k < 0) throw new R(); v = k; } catch (R e) { } } }", ""],
   ["throw of ?: with two checked exceptions", "class C extends Exception { }", "throw args == null ? new A() : new C();"],
   ["a cause that is not always an exception", "", 'throw new RuntimeException(args == null ? "a" : new A());'],
+  ["catch of a type parameter", "class X<S extends Exception> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["catch of a type parameter together with a class", "class X<S extends Exception> { void f() { try { T.a(); } catch (S | RuntimeException e) { } } }", ""],
+  ["catch of a type parameter without a bound", "class X<S> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["instanceof with a type parameter", "class X<S extends Exception> { boolean f(Exception e) { return e instanceof S; } }", ""],
+  ["a pattern with a type parameter", "class X<S extends Exception> { boolean f(Object o) { return o instanceof S s; } }", ""],
+  ["instanceof with an array of a type parameter", "class X<S> { boolean f(Object o) { return o instanceof S[]; } }", ""],
+  ["new with a type parameter", "class X<S extends Exception> { void f() throws S { throw new S(); } }", ""],
+  ["an exception class with a type parameter", "class X<S> extends A { }", ""],
+  ["a thrown type parameter nobody handles", "class X<S extends Exception> { S s; void f() { throw s; } }", ""],
   ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
   ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
   ["assignment to a multi-catch parameter", "", "try { T.a(); } catch (A | R e) { e = null; }"],

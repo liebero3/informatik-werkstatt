@@ -757,6 +757,8 @@ export type ExceptionProblem =
   | { readonly kind: "alreadyCaught"; readonly exception: string; readonly caughtAs: string }
   | { readonly kind: "relatedAlternatives"; readonly exception: string; readonly superClass: string }
   | { readonly kind: "notThrowable"; readonly type: string; readonly place: "throw" | "catch" | "throws" }
+  /** `catch (T e)` in `class Box<T extends Exception>`; `bound`: the exception class behind `extends`, if any. */
+  | { readonly kind: "typeParameterCaught"; readonly name: string; readonly bound: string | null }
   | { readonly kind: "tryAlone" }
   | { readonly kind: "unreachable" }
   | { readonly kind: "initializerNeverEnds" }
@@ -833,6 +835,16 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
         jlsRef: "JLS §11.1.1",
       };
     }
+    case "typeParameterCaught":
+      return {
+        code: "J505",
+        category: "TYPE_MISMATCH",
+        headline: `'${problem.name}' kann nicht gefangen werden.`,
+        message:
+          `'${problem.name}' steht für eine Klasse, die Java beim Ausführen nicht mehr kennt. ` +
+          `Fange eine bestimmte Klasse, zum Beispiel '${problem.bound ?? "Exception"}'.`,
+        jlsRef: "JLS §14.20",
+      };
     case "tryAlone":
       return {
         code: "J506",
@@ -1225,5 +1237,27 @@ export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineInd
     message:
       "Erlaubt sind Zahlen, Zeichen, Texte und Konstanten, zum Beispiel final int GRENZE = 10; Vergleiche veränderliche Werte mit 'if'.",
     jlsRef: "JLS §14.11.1",
+  });
+}
+
+/** `o instanceof ArrayList<String>`: objects do not know their type arguments (JLS §15.20.2). */
+export function diagUncheckableType(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  type: string,
+  erased: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Ob ein Objekt vom Typ '${type}' ist, lässt sich beim Ausführen nicht prüfen.`,
+    message: `Ein Objekt merkt sich nicht, was in spitzen Klammern stand. Prüfe nur auf '${erased}'.`,
+    jlsRef: "JLS §15.20.2",
   });
 }

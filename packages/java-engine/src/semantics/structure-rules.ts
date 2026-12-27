@@ -238,12 +238,20 @@ export function isEndlessLoop(loop: SyntaxNode): boolean {
   return condition !== undefined && isLiteral(condition, TokenKind.TrueKeyword);
 }
 
+/** What runs even if the body never does: without the update of `for (init; condition; update)`. */
+function partsBeforeFirstPass(loop: SyntaxNode): readonly SyntaxNode[] {
+  if (loop.kind !== SyntaxKind.ForStmt) return loop.children().slice(0, -1);
+  const elements = loop.allElements();
+  const semicolons = elements.flatMap((e, i) => (e.kind === TokenKind.Semicolon ? [i] : []));
+  return elements.slice(0, semicolons[1]).filter((e) => e instanceof SyntaxNode);
+}
+
 /**
  * How execution can leave `code` without having set the field `name`: "next" for the code behind
  * it, otherwise the jump, e.g. "return" or "break outer". `throw` needs no value (JLS §16).
- * An assignment anywhere in an expression counts, even behind `&&`.
+ * An assignment anywhere in an expression counts, even behind `&&`. `labels`: those of `code` itself.
  */
-function waysWithoutValue(code: SyntaxNode | undefined, name: string): ReadonlySet<string> {
+function waysWithoutValue(code: SyntaxNode | undefined, name: string, labels: readonly string[] = []): ReadonlySet<string> {
   if (code === undefined) return new Set(["next"]);
   const parts = code.children();
   const waysOf = (...nodes: readonly (SyntaxNode | undefined)[]): Set<string> =>
@@ -273,9 +281,7 @@ function waysWithoutValue(code: SyntaxNode | undefined, name: string): ReadonlyS
       return inOrder(parts);
     case SyntaxKind.LabeledStmt: {
       const label = code.tokens()[0]!.text;
-      const ways = waysOf(parts[0]);
-      ways.delete(`continue ${label}`);
-      return end(ways, `break ${label}`);
+      return end(new Set(waysWithoutValue(parts[0], name, [...labels, label])), `break ${label}`);
     }
     case SyntaxKind.IfStmt:
       if (assignsField(parts[0]!, name)) return new Set();
@@ -287,9 +293,9 @@ function waysWithoutValue(code: SyntaxNode | undefined, name: string): ReadonlyS
     case SyntaxKind.EnhancedForStmt: {
       const isDo = code.kind === SyntaxKind.DoWhileStmt;
       const body = isDo ? parts[0] : parts.at(-1);
-      const head = parts.filter((part) => part !== body);
-      if (!isDo && head.some((part) => assignsField(part, name))) return new Set();
-      const ways = end(waysOf(body), "continue");
+      if (!isDo && partsBeforeFirstPass(code).some((part) => assignsField(part, name))) return new Set();
+      const ways = waysOf(body);
+      for (const jump of ["continue", ...labels.map((label) => `continue ${label}`)]) end(ways, jump);
       // Behind the loop, after the condition was false.
       const isLeftAtCondition =
         (code.kind === SyntaxKind.EnhancedForStmt || !isEndlessLoop(code)) &&

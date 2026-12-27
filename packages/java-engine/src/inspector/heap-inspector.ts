@@ -20,6 +20,7 @@ import {
   type ObjId,
   type RegisterVm,
 } from "../vm/index.js";
+import { withQualifiedThrowables } from "../semantics/java-throwables.js";
 import type { LocalVariableTracker } from "./local-variable-tracker.js";
 
 // ---------------------------------------------------------------------------
@@ -223,7 +224,7 @@ export function formatPrimitiveValue(value: HeapPrimitive): string {
 const COMPACT_CLASS = "$CompactMain";
 
 function displayClassName(className: string): string {
-  return className === COMPACT_CLASS ? "Hauptprogramm" : className;
+  return className === COMPACT_CLASS ? "Hauptprogramm" : withQualifiedThrowables(className);
 }
 
 /** Readable name of a compiled function, e.g. `Zaehler.doppelt(int)` -> `Zaehler.doppelt`. */
@@ -236,11 +237,11 @@ export function formatJavaMethodNameDe(functionName: string): string {
   const className = withoutSignature.slice(0, dot);
   const methodName = withoutSignature.slice(dot + 1);
   if (methodName === "<init>") {
-    return className === COMPACT_CLASS ? "Startwerte" : `${className} (Konstruktor)`;
+    return className === COMPACT_CLASS ? "Startwerte" : `${displayClassName(className)} (Konstruktor)`;
   }
   if (methodName === "<clinit>") return `${displayClassName(className)} (Startwerte)`;
   if (methodName === "<static>") return `${displayClassName(className)} (static-Block)`;
-  return className === COMPACT_CLASS ? methodName : withoutSignature;
+  return className === COMPACT_CLASS ? methodName : withQualifiedThrowables(withoutSignature);
 }
 
 function decodeVmValue(

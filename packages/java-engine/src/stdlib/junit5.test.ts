@@ -464,6 +464,19 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     });
   });
 
+  it("shows only the error of the test for each name that needs the exception classes", () => {
+    for (const statement of ["assertThrows(A.class, null);", "assertThrowsExactly(A.class, null);", "Executable e = null;"]) {
+      const source = `import org.junit.jupiter.api.Test;
+        import org.junit.jupiter.api.function.Executable;
+        import static org.junit.jupiter.api.Assertions.*;
+        class A { }
+        class ATest { @Test void t() { ${statement} } }`.replace(statement.startsWith("Executable") ? "" : /.*function\.Executable;/, "");
+      const { diagnostics } = runJUnitTests([{ uri: "ws:///ATest.java", source }]);
+      const errors = diagnostics.filter((d) => d.severity === "error").map((d) => `${d.uri} ${d.code}`);
+      expect(errors, statement).toEqual(statement.startsWith("Executable") ? [] : ["ws:///ATest.java J505"]);
+    }
+  });
+
   it("finds assertThrows by the rules of Java for names", () => {
     const errorsOf = (imports: string, members: string, statement: string): string[] => {
       const source = `${imports}

@@ -66,6 +66,7 @@ import {
   diagStringEqualityWarning,
   diagSuperWithoutBody,
   diagTypeMismatch,
+  diagUncheckableType,
   diagUnknownLabel,
   diagUnresolvedSymbol,
   diagUnsupportedJavaClass,
@@ -1142,6 +1143,19 @@ function dottedName(node: SyntaxNode): string | null {
   if (node.kind !== SyntaxKind.MemberAccessExpr || children.length !== 1 || qualifiedSelfKeyword(node) !== null) return null;
   const qualifier = dottedName(children[0]!);
   return qualifier !== null ? `${qualifier}.${name}` : null;
+}
+
+/** As written in the program: `T` instead of the class that stands for it at run time. */
+function describeType(type: JavaType): string {
+  if (type.kind === "array") return `${describeType(type.element)}[]`;
+  return type.kind === "class" && type.typeParam !== undefined ? type.typeParam : typeToString(type);
+}
+
+/** Objects do not know at run time what a type parameter stands for (JLS §15.20.2). */
+function isCheckable(target: JavaType, source: JavaType): boolean {
+  if (target.kind === "array") return isCheckable(target.element, source.kind === "array" ? source.element : TYPE_OBJECT);
+  if (target.kind !== "class" || target.typeParam === undefined) return true;
+  return source.kind === "class" && source.typeParam === target.typeParam;
 }
 
 function isLoopKind(kind: SyntaxKind): boolean {
@@ -3292,6 +3306,11 @@ class SemanticAnalyzer {
     const typeNodes = catchTypeNodes(clause);
     const types = typeNodes.map((typeNode) => {
       const type = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+      if (type.kind === "class" && type.typeParam !== undefined) {
+        const bound = this.isThrowable(type) ? type.name : null;
+        this.reportException(typeNode, { kind: "typeParameterCaught", name: type.typeParam, bound });
+        return this.setNodeType(typeNode.id, TYPE_ERROR);
+      }
       if (isErrorType(type) || this.isThrowable(type)) return this.setNodeType(typeNode.id, type);
       this.reportException(typeNode, { kind: "notThrowable", type: typeToString(type), place: "catch" });
       return this.setNodeType(typeNode.id, TYPE_ERROR);
@@ -5829,6 +5848,10 @@ class SemanticAnalyzer {
     if (exprNode && isReferenceType(exprType) && !this.canCast(targetType, exprType)) {
       this.diagnostics.push(
         diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, typeToString(targetType), typeToString(exprType), node.id),
+      );
+    } else if (typeNode && isReferenceType(exprType) && exprType.kind !== "null" && !isCheckable(targetType, exprType)) {
+      this.diagnostics.push(
+        diagUncheckableType(this.currentUri, typeNode.span, this.currentLineIndex, describeType(targetType), typeToString(targetType), typeNode.id),
       );
     }
     const typePat = findDirectChild(node, SyntaxKind.TypePattern);

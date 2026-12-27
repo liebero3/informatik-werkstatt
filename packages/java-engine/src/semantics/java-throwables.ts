@@ -245,13 +245,16 @@ export function throwableClassName(name: string, ownClassNames: { has(name: stri
   return ownClassNames.has(name) ? `${SHADOWED_PREFIX}${name}` : name;
 }
 
-const MAY_USE_EXCEPTIONS = /\b(?:try|throws?|\w*(?:Exception|Error)|Throwable|assertThrows|Executable)\b/;
 /** Names from the JUnit library whose Java code uses `Throwable`. */
 const JUNIT_NAMES: ReadonlySet<string> = new Set(["assertThrows", "assertThrowsExactly", "Executable"]);
+const JUNIT_NAME = [...JUNIT_NAMES].join("|");
+// Quick checks before the source is split into tokens.
+const MAY_USE_ASSERT_THROWS = new RegExp(`\\b(?:${JUNIT_NAME})\\b`);
+const MAY_USE_EXCEPTIONS = new RegExp(`\\b(?:try|throws?|\\w*(?:Exception|Error)|Throwable|${JUNIT_NAME})\\b`);
 
 /** Whether this file uses the part of JUnit that catches exceptions. Comments and texts do not count. */
 export function usesAssertThrows(source: string): boolean {
-  if (!/assertThrows|Executable/.test(source)) return false;
+  if (!MAY_USE_ASSERT_THROWS.test(source)) return false;
   return lexJava(source).tokens.some(({ kind, text }) => kind === TokenKind.Identifier && JUNIT_NAMES.has(text));
 }
 

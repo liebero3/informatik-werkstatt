@@ -171,6 +171,36 @@ public class Main {
     });
   });
 
+  it("never shows the inner name of an exception from Java next to an own class of that name", () => {
+    const uri = "ws:///Main.java";
+    const source = `class Exception { }
+class Throwable { }
+public class Main {
+  static java.lang.Exception first(java.lang.Exception[] all, java.lang.Throwable cause) { all[0].initCause(cause); return all[0]; }
+  public static void main(String[] args) {
+    java.util.ArrayList<java.lang.Exception> list = new java.util.ArrayList<>();
+    var e = new java.lang.Exception("a", null);
+    list.add(e);
+    Main.first(new java.lang.Exception[1], e.getCause());
+  }
+}`;
+    const service = new JavaLanguageService();
+    const shown: unknown[] = [service.getInlayHints(uri, source)];
+    for (const { index } of source.matchAll(/\w+|\(/g)) {
+      shown.push(service.getHover(uri, source, index), service.getDefinition(uri, source, index));
+      shown.push(service.getSignatureHelp(uri, source, index + 1));
+    }
+    // Each of these analyzes the program anew.
+    for (const place of ["list.add", "e.getCause", "Main.first"]) {
+      shown.push(service.getCompletions(uri, source, source.indexOf(place) + place.lastIndexOf(".") + 1));
+    }
+    const text = JSON.stringify(shown);
+    expect(text).not.toContain("$Java$");
+    expect(text).toContain("ArrayList<java.lang.Exception> list");
+    expect(text).toContain("java.lang.Throwable getCause()");
+    expect(text).toContain("java.lang.Exception first(java.lang.Exception[] all, java.lang.Throwable cause)");
+  });
+
   describe("Hover", () => {
     it("returns hover info for local variables, fields, method calls, and NRW classes", () => {
       const source = `public class Main {

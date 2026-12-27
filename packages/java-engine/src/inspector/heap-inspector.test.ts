@@ -3,6 +3,7 @@ import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import {
   captureHeapSnapshot,
   detectPointerIncidents,
+  formatJavaMethodNameDe,
   type HeapSnapshot,
 } from "./index.js";
 
@@ -94,6 +95,28 @@ public class Main {
       snapshot.objects.find((o) => o.className === className)?.fields.map((f) => f.name);
     expect(fields("KontoException")).toEqual(["message", "cause", "betrag"]);
     expect(fields("RuntimeException")).toEqual(["message", "cause"]);
+  });
+
+  it("shows exceptions from Java under their full name next to a class of the program with that name", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `class Exception { }
+       public class Main {
+         public static void main(String[] args) {
+           java.lang.Exception e = new java.lang.Exception("hi");
+           Object[] all = { e, new Exception() };
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    expect(snapshot.objects.map((o) => o.className)).toEqual(expect.arrayContaining(["java.lang.Exception", "Exception"]));
+    expect(snapshot.objects.find((o) => o.elements !== undefined && o.elements.length === 2)?.adtSummary).toMatch(
+      /^\[java\.lang\.Exception\(hi\), Exception/,
+    );
+    expect(JSON.stringify(snapshot)).not.toContain("$Java$");
+    expect(formatJavaMethodNameDe("$Java$Exception.<init>($Java$Throwable)")).toBe("java.lang.Exception (Konstruktor)");
+    expect(formatJavaMethodNameDe("$Java$Throwable.getCause()")).toBe("java.lang.Throwable.getCause");
   });
 
   it("recognizes NRW Queue<String>, List<String> (with current), and BinarySearchTree summaries", () => {

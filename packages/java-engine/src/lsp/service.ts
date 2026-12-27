@@ -22,6 +22,7 @@ import type {
 import {
   analyzeProgram,
   substituteTypeParams,
+  withQualifiedThrowables,
   type ClassSymbol,
   type FieldSymbol,
   type JavaType,
@@ -483,9 +484,9 @@ export function formatJavaType(t: JavaType): string {
       return `${formatJavaType(t.element)}[]`;
     case "class": {
       if (t.typeArgs && t.typeArgs.length > 0) {
-        return `${t.name}<${t.typeArgs.map(formatJavaType).join(", ")}>`;
+        return `${withQualifiedThrowables(t.name)}<${t.typeArgs.map(formatJavaType).join(", ")}>`;
       }
-      return t.name;
+      return withQualifiedThrowables(t.name);
     }
   }
 }
@@ -1239,7 +1240,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
         return {
           span: token.span,
-          signature: `${sym.symbol.className}.${sig}`,
+          signature: `${withQualifiedThrowables(sym.symbol.className)}.${sig}`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1445,7 +1446,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
         return {
           span,
-          signature: `${sym.symbol.className}.${formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params)}`,
+          signature: `${withQualifiedThrowables(sym.symbol.className)}.${formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params)}`,
           typeName: formatJavaType(sym.symbol.returnType),
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1556,7 +1557,7 @@ export class JavaLanguageService {
         return {
           uri: sym.symbol.uri,
           span: sym.symbol.span,
-          name: sym.symbol.className,
+          name: withQualifiedThrowables(sym.symbol.className),
           kind: "constructor",
         };
       }
@@ -1593,7 +1594,7 @@ export class JavaLanguageService {
           return {
             uri: sym.symbol.uri,
             span: sym.symbol.span,
-            name: sym.symbol.className,
+            name: withQualifiedThrowables(sym.symbol.className),
             kind: "constructor",
           };
         case "class_ref": {
@@ -1770,7 +1771,7 @@ export class JavaLanguageService {
             return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
           });
           signatures.push({
-            label: `${cls.name}(${params.map((p) => p.label).join(", ")})`,
+            label: `${withQualifiedThrowables(cls.name)}(${params.map((p) => p.label).join(", ")})`,
             parameters: params,
           });
         }
