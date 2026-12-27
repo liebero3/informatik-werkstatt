@@ -631,6 +631,21 @@ describe("Markdown emphasis", () => {
     ["*der Pfad src/*", "der Pfad src/"],
     ["*Ordner src/* und *Ordner lib/*", "Ordner src/ und Ordner lib/"],
     ["*Kopiere src/* nach lib*", "Kopiere src/* nach lib"],
+    ["(siehe **[Teil a) eins]**)", "(siehe [Teil a) eins])"],
+    ["(*Öffne Main.java.*, *danach app.js.*)", "(Öffne Main.java., danach app.js.)"],
+    ["(*S. 12 f.*, *S. 14*) und *Siehe Punkt a.*: *m*", "(S. 12 f., S. 14) und Siehe Punkt a.: m"],
+    ["*Ordner src/* enthält `*.java` und `a*`.", "Ordner src/ enthält *.java und a*."],
+    ["*Ordner src/* und *Ordner lib/* (`*.java`)", "Ordner src/ und Ordner lib/ (*.java)"],
+    ["*Ordner src/* für Schüler*innen und 2 * 3 = 6.", "Ordner src/ für Schüler*innen und 2 * 3 = 6."],
+    ["**Java**-21, **UTF**-8 und (**SHA**-256)", "Java-21, UTF-8 und (SHA-256)"],
+    ["*Teil*-1 und **Teil**-2", "Teil-1 und Teil-2"],
+    ["**1)**-3 und **C++**-17", "1)-3 und C++-17"],
+    ["O(*n*²), *q*₀ und **x**²", "O(n²), q₀ und x²"],
+    ["**Berechne wert**-1**", "Berechne wert**-1"],
+    ["(siehe **a) Nutze *`a * b`***)", "(siehe a) Nutze a * b)"],
+    ["**Nutze *args und ***>= 50***", "**Nutze *args und >= 50"],
+    ["(**a)**–**c)**), (**1)**-**3)**) und (*a)*–*c)*)", "(a)–c)), (1)-3)) und (a)–c))"],
+    ["»*z. B.*, *d. h.*« und ‚*z. B.*, *d. h.*‘", "»z. B., d. h.« und ‚z. B., d. h.‘"],
   ])("formats a passage that stands on its own, whatever surrounds it: %s", (source, expected) => {
     expect(inlineMarkdownToText(source)).toBe(expected);
   });
@@ -645,6 +660,8 @@ describe("Markdown emphasis", () => {
     "*p und src/*.java",
     "/* siehe *a*/ dann",
     "x = *p + f'c* d'",
+    "arr = *[1, Teil a)* + b]",
+    "x²*y + z²*w",
   ])("does not mistake the code %s for such a passage", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -733,6 +750,12 @@ describe("Markdown emphasis", () => {
     expect(inlineMarkdownToText(source)).toBe(source);
     const longPassage = 'Ein 5" Display (a) '.repeat(10_000);
     expect(inlineMarkdownToText(`*${longPassage}Ende*`)).toBe(`${longPassage}Ende`);
+    for (const quote of ["\\\"", "\\'"]) {
+      const escaped = `a ${quote} `.repeat(25_000);
+      const start = performance.now();
+      expect(inlineMarkdownToText(escaped)).toBe(escaped);
+      expect(performance.now() - start).toBeLessThan(2_000);
+    }
   });
 });
 

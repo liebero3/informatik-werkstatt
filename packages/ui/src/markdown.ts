@@ -61,8 +61,8 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
   return parsed.href;
 }
 
-/** Start of an operand: a word, bracket or number. */
-const OPERAND_START_RE = /^(?:[\p{L}_([]|[-+.]?\p{N})/u;
+/** Start of an operand: a word, bracket or number, but not the exponent in `*n*²`. */
+const OPERAND_START_RE = /^(?:[\p{L}_([]|[-+.]?\p{Nd})/u;
 /** End of an operand: a word or bracket. */
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]]$/u;
 const WORD_RE = /^[\p{L}\p{N}_]+$/u;
@@ -74,13 +74,13 @@ const BRACKET_CLOSERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", 
 
 /**
  * Complete strings by their opening quote. Escaped quotes, code and the apostrophe in `geht's`
- * do not end them.
+ * do not end them. The limited length keeps the search fast when quotes are never closed.
  */
 const STRING_RES: Readonly<Record<string, readonly RegExp[]>> = {
-  '"': [/"((?:\\.|`[^`]+`|[^"\\`])*)"/y],
-  "'": [/'((?:\\.|`[^`]+`|[^'\\`]|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}]))*)'(?![\p{L}\p{N}(])/uy],
-  "„": [/„((?:`[^`]+`|[^„“”`])*)[“”]/y, /„((?:`[^`]+`|[^„“”"`])*)"/y],
-  "“": [/“((?:`[^`]+`|[^„“”`])*)”/y],
+  '"': [/"((?:\\.|`[^`]+`|[^"\\`]){0,400})"/y],
+  "'": [/'((?:\\.|`[^`]+`|[^'\\`]|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}])){0,400})'(?![\p{L}\p{N}(])/uy],
+  "„": [/„((?:`[^`]+`|[^„“”`]){0,400})[“”]/y, /„((?:`[^`]+`|[^„“”"`]){0,400})"/y],
+  "“": [/“((?:`[^`]+`|[^„“”`]){0,400})”/y],
 };
 /** Python string prefix such as in `f'...'` and `rb'...'`. */
 const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/u;
@@ -204,15 +204,33 @@ function isSelfContained(content: string, isCall: boolean): boolean {
       return false;
     } else if (ch in BRACKET_CLOSERS) {
       closers.push(BRACKET_CLOSERS[ch]!);
-    } else if (/[)\]}]/.test(ch) && closers.pop() !== ch) {
+    } else if (ch === closers.at(-1)) {
+      closers.pop();
+    } else if (/[)\]}]/.test(ch)) {
       const pattern = hasEnumerator ? NEXT_ENUMERATOR_RE : ENUMERATOR_RE;
-      if (closers.length > 0 || ch !== ")" || isCall || !pattern.test(before)) {
+      if (ch !== ")" || isCall || !pattern.test(before)) {
         return false;
       }
       hasEnumerator = true;
     }
   }
   return closers.length === 0;
+}
+
+/** Whether the next marker in `rest` ends emphasis of this width, as in `*Kopiere src/* nach lib*`. */
+function endsLater(rest: string, width: number): boolean {
+  const text = rest.slice(0, 300).replace(/`[^`]+`/g, "x");
+  for (const { 0: marker, index } of text.matchAll(/\*+/g)) {
+    const before = text[index - 1] ?? " ";
+    const after = text.slice(index + marker.length);
+    const isOperator =
+      after.startsWith("/") ||
+      (/^\s/.test(after) ? /\s/.test(before) : OPERAND_END_RE.test(before) && OPERAND_START_RE.test(after));
+    if (marker.length === width && !isOperator) {
+      return !/[\s([{"'„‚»–—]/.test(before);
+    }
+  }
+  return false;
 }
 
 /**
@@ -226,31 +244,34 @@ function matchPassage(input: string, index: number, isCall: boolean): { width: n
   const width = marker.length;
   const rest = input.slice(index + source.length);
   const before = input.slice(Math.max(0, index - 2), index);
+  // `**Java**-21`, but not `*p*-1` or `**Berechne wert**-1**`
+  const isHyphenated =
+    /^-\d/.test(rest) && (width > 1 || !/^\p{L}$|\d$/u.test(content)) && !endsLater(rest, width);
   if (
     source === "" ||
-    !/(?:^|[\s([{]|(?:^|[\s*)])\/)$/.test(before) ||
+    // Also `**a**/**b**` and `**a)**-**c)**`.
+    !/(?:^|[\s([{»›‚–—]|(?:^|[\s*)])\/|\*-)$/.test(before) ||
     /^["'„“”`*]/.test(rest) ||
-    OPERAND_START_RE.test(rest) ||
+    (OPERAND_START_RE.test(rest) && !isHyphenated) ||
+    (/\s/.test(content) && content.endsWith("/") && endsLater(rest, width)) ||
     // `/*x*/`, `**/**/*.java`
     (rest.startsWith("/") && (before.endsWith("/") || content.startsWith("/"))) ||
     // `**kwargs und /** Doku */`, `**= 2`
-    /\s\/$|^=\s/.test(content) ||
+    /[\s([{»]\/$|^=\s/.test(content) ||
     // `*b **c***`: the last asterisk belongs to the text around the passage.
-    (content.endsWith("*") && !/(?:^|[\s(])\*[^\s*][^*]*\*$/.test(content))
+    (content.endsWith("*") && !/(?:^|[\s(])\*(?![\s*])(?:`[^`]+`|[^*`])+(?<!\s)\*$/.test(content))
   ) {
     return null;
   }
   if (width === 1) {
     const isCode =
-      // `*, t.*`, `*.java und Main*`, `*/*`, `*p; import java.util.*`, `*p und t.*`, but `*d. h.*`
-      /^(?:[)\]},;/]|\.\p{L})|\p{L}{2}\.\p{L}{2,}\.$|(?<!\p{L}\.)\s\p{Ll}\.$/u.test(content) ||
+      // `*, t.*`, `*.java und Main*`, `*/*`, `*p; import java.util.*`
+      /^(?:[)\]},;/]|\.\p{L})|\b(?:import|SELECT)\s[^*]*\.$/u.test(content) ||
       // `*p und src/*.java`
       /^\.\p{L}/u.test(rest) ||
       // `/* siehe *a*/`
       rest === "/" ||
-      (rest.startsWith("/") && /\/\*(?!\*\S)/.test(input.slice(Math.max(0, index - 200), index))) ||
-      // `*Kopiere src/* nach lib*`
-      (content.endsWith("/") && /\s/.test(content) && !/^[^*]*(?:$|(?<=[\s(])\*+[\p{L}\p{N}`])/u.test(rest));
+      (rest.startsWith("/") && /\/\*(?!\*\S)/.test(input.slice(Math.max(0, index - 200), index)));
     if (isCode) {
       return null;
     }
@@ -462,7 +483,7 @@ function surroundsJoinedWord(
       end.length >= marker.length &&
       (word.type === "code" || isWord) &&
       // `*p*2`, `*p*-1` and `[*a*n]` are calculations.
-      !/^[-+.]?\p{N}/u.test(textAfter) &&
+      !/^[-+.]?\p{Nd}/u.test(textAfter) &&
       !(marker.length === 1 && inGroup);
     if (!isJoined || !onlyCertain) {
       return isJoined;
