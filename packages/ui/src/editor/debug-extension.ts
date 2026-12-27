@@ -4,6 +4,7 @@ import {
   StateEffect,
   StateField,
   type Extension,
+  type Transaction,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -30,6 +31,26 @@ function normalizeBreakpointLines(lines: readonly number[]): readonly number[] {
   return Array.from(unique).sort((a, b) => a - b);
 }
 
+/**
+ * Keeps breakpoints on their line of code when lines are inserted or deleted above them. They
+ * follow the first visible character of the line, since Enter pressed in front of it leaves the
+ * indentation behind. A breakpoint whose whole line is deleted disappears.
+ */
+function mapBreakpointLines(lines: readonly number[], tr: Transaction): readonly number[] {
+  const mapped: number[] = [];
+  for (const lineNo of lines) {
+    if (lineNo > tr.startState.doc.lines) continue;
+    const line = tr.startState.doc.line(lineNo);
+    let deleted = false;
+    tr.changes.iterChangedRanges((from, to) => {
+      deleted ||= from <= line.from && to >= line.to && to - from > line.length;
+    });
+    const anchor = line.from + Math.max(0, line.text.search(/\S/));
+    if (!deleted) mapped.push(tr.newDoc.lineAt(tr.changes.mapPos(anchor, 1)).number);
+  }
+  return normalizeBreakpointLines(mapped);
+}
+
 export const debugBreakpointsField = StateField.define<readonly number[]>({
   create() {
     return [];
@@ -40,7 +61,7 @@ export const debugBreakpointsField = StateField.define<readonly number[]>({
         return normalizeBreakpointLines(effect.value);
       }
     }
-    return value;
+    return tr.docChanged && value.length > 0 ? mapBreakpointLines(value, tr) : value;
   },
 });
 
@@ -264,7 +285,6 @@ export const debugEditorTheme: Extension = EditorView.theme({
     alignItems: "center",
     justifyContent: "center",
     padding: "0 2px",
-    minHeight: "100%",
   },
   ".cm-gutter.oide-cm6-debug-gutter .cm-gutterElement:hover": {
     backgroundColor: "var(--oide-accent-soft)",
@@ -300,9 +320,34 @@ export const debugEditorTheme: Extension = EditorView.theme({
   },
 });
 
+/**
+ * Centers the active debug line by scrolling the editor only. CodeMirror's default would go on
+ * to center the line in every surrounding container as well, which shifts the whole page when
+ * the line is near the end of the file.
+ */
+const debugLineScrollHandler: Extension = EditorView.scrollHandler.of((view, range, { y }) => {
+  const activeLine = view.state.field(activeDebugLineField);
+  if (y !== "center" || activeLine === null || activeLine > view.state.doc.lines) {
+    return false;
+  }
+  if (range.head !== view.state.doc.line(activeLine).from) {
+    return false;
+  }
+  // `coordsAtPos` is not allowed here; CodeMirror has already rendered the line, so measure it.
+  const line = view.contentDOM.querySelector(".oide-cm6-debug-line")?.getBoundingClientRect();
+  if (line !== undefined) {
+    const box = view.scrollDOM.getBoundingClientRect();
+    view.scrollDOM.scrollTop += (line.top + line.bottom - box.top - box.bottom) / 2;
+    view.scrollDOM.scrollLeft = 0;
+  }
+  return true;
+});
+
 export interface DebugExtensionOptions {
   readonly interactive?: boolean;
   readonly getOnToggleBreakpoint?: () => ((lineNumber: number) => void) | undefined;
+  /** Receives the new lines when an edit has moved or deleted breakpoints. */
+  readonly getOnBreakpointsMoved?: () => ((lines: readonly number[]) => void) | undefined;
 }
 
 /**
@@ -373,6 +418,23 @@ export function createDebugExtension(options: DebugExtensionOptions = {}): Exten
     },
   });
 
+  const reportMovedBreakpoints = EditorView.updateListener.of((update) => {
+    if (!update.docChanged) {
+      return;
+    }
+    const before = update.startState.field(debugBreakpointsField, false);
+    const after = update.state.field(debugBreakpointsField, false);
+    const setFromOutside = update.transactions.some((tr) =>
+      tr.effects.some((e) => e.is(setDebugBreakpoints)),
+    );
+    if (before === undefined || after === undefined || setFromOutside) {
+      return;
+    }
+    if (before.join() !== after.join()) {
+      options.getOnBreakpointsMoved?.()?.(after);
+    }
+  });
+
   const debugKeymap = keymap.of([
     {
       key: "F9",
@@ -394,7 +456,9 @@ export function createDebugExtension(options: DebugExtensionOptions = {}): Exten
     debugLineDecorationsField,
     markersField,
     debugGutter,
+    reportMovedBreakpoints,
     debugKeymap,
+    debugLineScrollHandler,
     debugEditorTheme,
   ];
 }

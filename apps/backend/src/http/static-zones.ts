@@ -276,14 +276,25 @@ export async function sendPrecompressedFile(
   return reply.code(200).send(body);
 }
 
+interface StaticZoneOrigins {
+  readonly sandboxOrigin?: string | undefined;
+  readonly ideOrigin?: string | undefined;
+}
+
 /**
  * Registers Zone-aware static HTML entry points and immutable `/assets/*` serving
  * with strict hidden-sourcemap (`*.map` -> 404), precompression (`.br`/`.gz`),
  * opaque-origin CORS/CORP for public assets, and path-traversal protection.
+ *
+ * `sandboxOrigin` is written into `ide.html` as `<meta name="oide-sandbox-origin">`, where the
+ * web workspace reads it (`resolveSandboxUrl` in `@oide/edu-modules`).
+ * `ideOrigin` is the target of embed links into the IDE; empty means "same origin"
+ * (single-host Dev-Preview).
  */
 export function registerStaticZoneRoutes(
   app: FastifyInstance,
   staticWebDir: string,
+  { sandboxOrigin, ideOrigin = "" }: StaticZoneOrigins = {},
 ): void {
   const rootDir = realpathSync(staticWebDir);
   const assetsDirCandidate = path.join(rootDir, "assets");
@@ -297,7 +308,13 @@ export function registerStaticZoneRoutes(
   ): Promise<FastifyReply> => {
     const filePath = path.join(rootDir, filename);
     try {
-      const content = await readFile(filePath, "utf8");
+      let content = await readFile(filePath, "utf8");
+      if (filename === "ide.html" && sandboxOrigin !== undefined) {
+        content = content.replace(
+          "</head>",
+          `<meta name="oide-sandbox-origin" content="${sandboxOrigin}" /></head>`,
+        );
+      }
       return reply
         .code(200)
         .header("Content-Type", "text/html; charset=utf-8")
@@ -403,6 +420,26 @@ export function registerStaticZoneRoutes(
         },
       },
       async (_request, reply) => sendHtmlEntry(reply, "embed.html"),
+    );
+  }
+
+  // Zone 3 -> Zone 1: embeds live on their own origin and link into the IDE through this redirect.
+  for (const url of ["/e/werkbank", "/e/werkbank/:moduleKind"] as const) {
+    app.get(
+      url,
+      {
+        config: {
+          policy: {
+            zones: ["embed"],
+            auth: "public",
+          },
+        },
+      },
+      async (request, reply) => {
+        const { moduleKind = "" } = request.params as { moduleKind?: string };
+        const subpath = /^[a-z]+$/.test(moduleKind) ? `/werkstatt/${moduleKind}` : "";
+        return reply.redirect(`${ideOrigin}/app${subpath}`, 302);
+      },
     );
   }
 

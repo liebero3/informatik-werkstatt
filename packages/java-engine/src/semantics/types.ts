@@ -128,6 +128,10 @@ export function isStringType(t: JavaType): boolean {
   return t.kind === "class" && t.name === "String";
 }
 
+export function isCharArrayType(t: JavaType): boolean {
+  return t.kind === "array" && t.element.kind === "primitive" && t.element.name === "char";
+}
+
 export function typeToString(t: JavaType): string {
   switch (t.kind) {
     case "primitive":

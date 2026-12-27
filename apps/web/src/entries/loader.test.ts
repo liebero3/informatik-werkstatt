@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { decodeEmbedHashState } from "./embed-helpers.js";
 import {
   buildEmbedIframeUrl,
   defaultFilePathForModule,
@@ -75,11 +76,25 @@ describe("<oide-embed> zero-dependency Web Component (loader.ts)", () => {
       moduleKind: "sql",
       parentOrigin: "https://docs.luisen-gym.de",
       template: "q1-db/instahub-u1",
-      inlineCode: "IGNORED WHEN TEMPLATE SET",
+      inlineCode: "SELECT 'fallback';",
     });
     const parsedTpl = new URL(templateUrl);
     expect(parsedTpl.searchParams.get("template")).toBe("q1-db/instahub-u1");
-    expect(parsedTpl.hash).toBe("");
+    // The page's own code is the fallback when the template cannot be loaded.
+    expect(decodeEmbedHashState(parsedTpl.hash)?.files).toEqual([
+      { path: "query.sql", content: "SELECT 'fallback';" },
+    ]);
+
+    const stageUrl = new URL(
+      buildEmbedIframeUrl({
+        origin: "https://embed.ide.luisen-gym.de",
+        moduleKind: "Stage",
+        parentOrigin: "https://docs.luisen-gym.de",
+        demo: "grid",
+      }),
+    );
+    expect(stageUrl.pathname).toBe("/e/stage");
+    expect(stageUrl.searchParams.get("demo")).toBe("grid");
   });
 
   it("emits tiny apps/web/dist/loader.js (<= 6 KB raw, <= 2.5 KB gzip) with zero innerHTML/eval", () => {

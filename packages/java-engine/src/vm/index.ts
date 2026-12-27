@@ -23,6 +23,7 @@ export {
   VmTrapKind,
   VmReentrancyError,
   RegisterVm,
+  OUT_OF_MEMORY_MESSAGE,
 } from "./register-vm.js";
 
 export type {

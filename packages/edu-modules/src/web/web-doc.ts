@@ -355,6 +355,17 @@ export function generateSandboxNonce(): string {
 }
 
 /**
+ * Returns the sandbox page on the origin that the server wrote into `ide.html`
+ * (`<meta name="oide-sandbox-origin">`). Without it, one host serves IDE and sandbox (dev preview).
+ */
+export function resolveSandboxUrl(
+  doc: Pick<Document, "querySelector"> | undefined = globalThis.document,
+): string {
+  const meta = doc?.querySelector<HTMLMetaElement>('meta[name="oide-sandbox-origin"]');
+  return `${meta?.content ?? ""}/sandbox.html`;
+}
+
+/**
  * Builds the Zone-4 sandbox iframe URL with `?nonce=...&parentOrigin=...`.
  * Supports both same-origin paths (e.g. `"/sandbox.html"`) and dedicated Zone-4 origins
  * (e.g. `"https://sandbox.online-ide.luisen-gym.de/sandbox.html"`).

@@ -56,6 +56,8 @@ export interface AutomataWorkspaceViewProps {
 
 const NODE_RADIUS = 28;
 const ACCEPT_INNER_RADIUS = 22;
+/** Smaller pointer movements (screen pixels) on a state are a click, not a drag. */
+const DRAG_THRESHOLD_PX = 4;
 
 interface GroupedEdge {
   readonly key: string;
@@ -354,7 +356,13 @@ export function AutomataWorkspaceView({
 
   // Drag state for repositioning SVG state circles
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const dragStateRef = useRef<{ readonly stateId: string; readonly pointerId: number } | null>(null);
+  const dragStateRef = useRef<{
+    readonly stateId: string;
+    readonly pointerId: number;
+    readonly startX: number;
+    readonly startY: number;
+    hasMoved: boolean;
+  } | null>(null);
 
   useEffect(() => {
     setAlphabetInput(doc.alphabet.join(", "));
@@ -572,7 +580,13 @@ export function AutomataWorkspaceView({
       if (readOnly) {
         return;
       }
-      dragStateRef.current = { stateId, pointerId: event.pointerId };
+      dragStateRef.current = {
+        stateId,
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        hasMoved: false,
+      };
       const target = event.currentTarget as SVGGElement | null;
       if (target !== null && typeof target.setPointerCapture === "function") {
         target.setPointerCapture(event.pointerId);
@@ -588,6 +602,15 @@ export function AutomataWorkspaceView({
         return;
       }
       event.stopPropagation();
+      // Selecting a state opens its tool row and shifts the diagram below the pointer,
+      // so a click with a slightly moving pointer must not count as a drag.
+      if (!drag.hasMoved) {
+        const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
+        if (distance < DRAG_THRESHOLD_PX) {
+          return;
+        }
+        drag.hasMoved = true;
+      }
       const svg = svgRef.current;
       if (svg === null) {
         return;

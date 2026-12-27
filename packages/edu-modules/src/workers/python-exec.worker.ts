@@ -27,6 +27,7 @@ export function executePythonRequest(req: PythonExecRequest): PythonExecResponse
       ...(req.maxSteps !== undefined ? { maxSteps: req.maxSteps } : {}),
       ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
       ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
+      ...(req.files !== undefined ? { files: req.files } : {}),
     });
     const awaitingInput = result.terminatedReason === "awaiting_input";
     return {
