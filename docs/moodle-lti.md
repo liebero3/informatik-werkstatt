@@ -161,6 +161,8 @@ Vorsicht bei `update` mit `--url`: Die Konten der Lernenden hängen an der Moodl
 
 Wer in Moodle Trainer/in eines Kurses ist, wird in der Werkstatt Lehrkraft in genau diesem Kurs. Das Cockpit für Lehrkräfte bleibt aber zu, denn die Rolle an der Schule vergibt nur die Schulanmeldung (Einstellungen `OIDE_OIDC_…` in der `.env`), niemals Moodle.
 
+Es zählt nur die Rolle im Kurs. Wer an der Schule Lehrkraft ist, in einem Moodle-Kurs aber als Teilnehmer/in eingeschrieben, ist auch in der Werkstatt dort Lernende/r. Schickt Moodle gar keine Kursrolle mit, etwa bei der Website-Administration ohne Einschreibung, öffnet sich die Werkstatt trotzdem: beim ersten Mal ohne besondere Rechte, sonst mit der Rolle, die in diesem Kurs schon eingetragen ist.
+
 Damit eine Lehrkraft aus Moodle heraus mit ihrem Konto der Schulanmeldung arbeitet, kann man die Konten über die E-Mail-Adresse verknüpfen:
 
 ```bash
