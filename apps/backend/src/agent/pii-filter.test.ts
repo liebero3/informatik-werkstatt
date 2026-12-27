@@ -287,7 +287,7 @@ describe("pseudonymising submissions", () => {
       ["stil.css", "a { background: url(bilder/Person2%20Bild.svg) } .Ben { }"],
       [
         "index.html",
-        '<a href="Person2-seite.html">Person 2</a><img src="./bilder/Person2%20Bild.svg"><!-- Person2 Bild.svg, alte-Person 2-seite.html -->',
+        '<a href="Person2-seite.html">Person 2</a><img src="./bilder/Person2%20Bild.svg"><!-- Person2 Bild.svg, alte-Person2-seite.html -->',
       ],
       ["a.js", 'open("Person2-seite.html"); ben.html'],
     ]);
@@ -334,9 +334,249 @@ describe("pseudonymising submissions", () => {
     // Inside a placeholder: the whole name.
     const inside = column(shown[1]!, "son 2");
     expect(file.toOriginalColumn(2, inside, "start")).toBe(column(stored[1]!, "Ben B"));
-    expect(file.toOriginalColumn(2, inside, "end")).toBe(column(stored[1]!, "Ben B") + 4);
+    expect(file.toOriginalColumn(2, inside, "end")).toBe(column(stored[1]!, "Ben B") + 5);
+    // The end column is exclusive: a range up to a placeholder does not contain it.
+    const ofPlaceholder = column(shown[1]!, "Person 2");
+    expect(file.toOriginalColumn(2, ofPlaceholder, "end")).toBe(column(stored[1]!, "Ben B"));
+    expect(file.toOriginalColumn(2, ofPlaceholder + "Person 2".length, "end")).toBe(
+      column(stored[1]!, "Ben B") + 5,
+    );
     expect(file.toOriginalColumn(4, 4, "start")).toBe(4);
     expect(file.toOriginalColumn(99, 7, "start")).toBe(7);
+  });
+
+  it("gives every file its own name, whatever the names look like", () => {
+    for (const [paths, expected] of [
+      [["Person1/...", "Anna/..."], ["Person1/...", "Person1/_2..."]],
+      [["Person1/", "Anna/"], ["Person1/", "Person1/_2"]],
+      [["Person1/.env", "Anna/.env"], ["Person1/.env", "Person1/_2.env"]],
+      [["Person1", "Anna", "anna"], ["Person1", "Person1_2", "Person1_3"]],
+    ] as const) {
+      const content = "void f(String... args) { int x = 1; } // wait ...";
+      const files = redactAll(paths.map((path) => ({ path, content })));
+      expect(files.map((file) => file.path)).toEqual(expected);
+      expect(files.map((file) => file.content)).toEqual(paths.map(() => content));
+    }
+    // Only the folder has the name of a person: "Main" and "Main.java" mean every such file.
+    const start = "class Main { void f() { new Main(); } }";
+    expect(
+      redactAll([
+        { path: "Anna/Main.java", content: "class Main { }" },
+        { path: "anna/Main.java", content: "class Main { } // Main.java, anna/Main.java" },
+        { path: "Main.java", content: start, keepPath: true },
+      ]).map((file) => [file.path, file.content]),
+    ).toEqual([
+      ["Person1/Main.java", "class Main { }"],
+      ["Person1/Main_2.java", "class Main { } // Main.java, Person1/Main_2.java"],
+      ["Main.java", start],
+    ]);
+  });
+
+  it("finds names inside the names of files that are not part of the submission", () => {
+    expect(redact("A.java", "// siehe LoesungBen.java und Annahme.java, src/annaTest.py")).toBe(
+      "// siehe LoesungPerson2.java und Annahme.java, src/Person1Test.py",
+    );
+    expect(
+      redact("A.java", "// LoesungBen.JAVA, LoesungBen.blocks.json, BenProjekt.web.json, xBen.test.js"),
+    ).toBe(
+      "// LoesungPerson2.JAVA, LoesungPerson2.blocks.json, Person2Projekt.web.json, xPerson2.test.js",
+    );
+    expect(redact("A.java", 'lies("LoesungBen.java"); LoesungBen.java')).toBe(
+      'lies("LoesungPerson2.java"); LoesungBen.java',
+    );
+  });
+
+  it("finds surnames in lower-case file names, but not everyday words", () => {
+    const people = [
+      person(1, "Jürgen", "Müller", { username: "j.mueller" }),
+      person(2, "Anna", "Schmidt"),
+      person(3, "Tim", "Lang"),
+      person(4, "Max", "I."),
+    ];
+    const paths = ["mueller.py", "schmidt_abgabe.html", "web/muller.css", "lang.py", "max_i.py"];
+    expect(
+      redactAll(paths.map((path) => ({ path, content: "" })), 1, people).map((file) => file.path),
+    ).toEqual(["Person1.py", "Person2_abgabe.html", "web/Person1.css", "lang.py", "max_i.py"]);
+    expect(
+      redactAll([{ path: "a.py", content: "# schmidt, siehe schmidt.py" }], 1, people)[0]!.content,
+    ).toBe("# schmidt, siehe Person2.py");
+  });
+
+  it("keeps the extension of files that are called like an address", () => {
+    const [known, unknown] = redactAll([
+      { path: "anna@preview.local.java", content: "// anna@preview.local.java, anna@preview.local" },
+      { path: "zoe@web.example", content: "" },
+    ]);
+    expect(known).toMatchObject({
+      path: "person1@example.invalid.java",
+      content: "// person1@example.invalid.java, person1@example.invalid",
+    });
+    expect(unknown!.path).toBe("person2@example.invalid");
+  });
+
+  it("does not leave a name behind where replacements overlap", () => {
+    for (const [path, content] of [
+      ["LoesungBen x.txt", "// LoesungBen x.txt.anna@preview.local"],
+      ["LoesungBen x.txt", "// LoesungBen x.txt.y@LoesungBen x.txt.anna@preview.local"],
+      ["LoesungAnna x.txt", "// LoesungAnna x.txt.foo@example.com"],
+    ] as const) {
+      const shown = redactAll([{ path, content: "" }, { path: "A.java", content }])[1]!.content;
+      expect(shown).not.toMatch(/ben|anna|foo/i);
+    }
+  });
+
+  it("tells escape sequences from names behind a backslash", () => {
+    const people = ["Ben", "Tim", "Nina", "Felix", "Rita"].map((name, index) =>
+      person(index + 2, name, ""),
+    );
+    people.push(person(1, "Anna", "Bauer"));
+    const show = (path: string, content: string) =>
+      redactAll([{ path, content }], 1, people)[0]!.content;
+    // No escape sequences: raw strings, HTML and SQL.
+    for (const [path, content] of [
+      ["a.py", 'p = r"C:\\ben\\tim\\nina\\felix\\rita\\t.py"'],
+      ["a.html", "<p>C:\\ben\\tim\\nina\\felix\\rita</p>"],
+      ["a.sql", "SELECT 'C:\\ben\\tim\\nina\\felix\\rita'"],
+      ["a.js", "String.raw`C:\\ben\\tim\\nina\\felix\\rita`"],
+    ] as const) {
+      const shown = show(path, content);
+      expect(shown, path).not.toMatch(/ben|tim|nina|felix|rita/i);
+      expect(shown.match(/Person \d/g), path).toHaveLength(5);
+    }
+    expect(show("a.py", 'print("a\\tim Kurs", fr"x")')).toBe('print("a\\tim Kurs", fr"x")');
+    // The sequence between two names stays.
+    expect(show("A.java", 'a = "Anna\\nBauer"; b = "Anna\\"Bauer"; c = "Anna Bauer";')).toBe(
+      'a = "Person 1\\nPerson 1"; b = "Person 1\\"Person 1"; c = "Person 1";',
+    );
+    expect(show("a.js", 's = "<meta name=\\"author\\" content=\\"Zoe Quast\\">"')).toBe(
+      's = "<meta name=\\"author\\" content=\\"Person 2\\">"',
+    );
+  });
+
+  it("reads the files inside of a web project like single files", () => {
+    const inner = (path: string, content: string) => ({ path, content });
+    const project = (files: readonly { path: string; content: string }[]) =>
+      JSON.stringify({ schema: "oide.web.v1", files }, null, 2);
+    const before = project([
+      inner(
+        "index.html",
+        '<meta name="author" content="Zoe Quast">\n<!-- @author Zoe Fremd -->\n<img src="ben.svg">',
+      ),
+      inner("app.js", '// @author Kim Quast\nlet Ben = 1; alert("Hallo\\nAnna"); log("Partner:\\tBen");'),
+      inner("style.css", ".Ben { background: url(ben.svg) } /* C:\\ben */"),
+      inner("ben.svg", "<svg></svg>"),
+    ]);
+    const [file] = redactAll([{ path: "project.web.json", content: before }]);
+    expect((JSON.parse(file!.content) as { files: unknown }).files).toEqual([
+      inner(
+        "index.html",
+        '<meta name="author" content="Person 2">\n<!-- @author Person 3 -->\n<img src="Person4.svg">',
+      ),
+      inner(
+        "app.js",
+        '// @author Person 5\nlet Ben = 1; alert("Hallo\\nPerson 1"); log("Partner:\\tPerson 4");',
+      ),
+      inner("style.css", ".Ben { background: url(Person4.svg) } /* C:\\Person 4 */"),
+      inner("Person4.svg", "<svg></svg>"),
+    ]);
+    // Columns still lead back to the stored text.
+    const line = file!.content.split("\n").findIndex((text) => text.includes("Hallo"));
+    const shown = file!.content.split("\n")[line]!;
+    const stored = before.split("\n")[line]!;
+    expect(file!.toOriginalColumn(line + 1, shown.indexOf("log(") + 1, "start")).toBe(
+      stored.indexOf("log(") + 1,
+    );
+    expect(redact("d.json", '{"text":"J\\u00fcrgen sagt \\"ja\\""}')).toBe(
+      '{"text":"Person 2 sagt \\"ja\\""}',
+    );
+  });
+
+  it("replaces a whole name even if a class is called like its first part", () => {
+    const people = [person(1, "Anna", "Li"), person(2, "Ben", "B.")];
+    const show = (path: string, content: string) =>
+      redactAll([{ path, content }], 1, people)[0]!.content;
+    expect(show("Anna.java", "class Anna {} // Anna Li, Li Anna, Anna")).toBe(
+      "class Person1 {} // Person 1, Person 1, Person1",
+    );
+    expect(show("Ben.java", "class Ben {} // Ben B")).toBe("class Person2 {} // Person 2");
+  });
+
+  it("completes accounts that only have one half of the name", () => {
+    const people = [
+      person(1, "Anna", "", { display_name: "Anna Müller" }),
+      person(2, "", "Schmidt", { display_name: "Ben Schmidt" }),
+    ];
+    const show = (path: string, content: string) => {
+      const [file] = redactAll([{ path, content }], 1, people);
+      return [file!.path, file!.content];
+    };
+    expect(show("annamueller.py", "# Anna Müller; Müller; Anna M")).toEqual([
+      "Person1.py",
+      "# Person 1; Person 1; Person 1",
+    ]);
+    expect(show("benschmidt.py", "# Ben Schmidt, Ben, Ben S")).toEqual([
+      "Person2.py",
+      "# Person 2, Person 2, Person 2",
+    ]);
+  });
+
+  it("prefers the author where a first name is also a surname", () => {
+    const people = [person(1, "Anna", "Martin"), person(2, "Martin", "Bauer")];
+    expect(
+      redactAll([{ path: "a.txt", content: "Martin Bauer, Martin, martin" }], 2, people)[0]!
+        .content,
+    ).toBe("Person 1, Person 1, Person 1");
+  });
+
+  it("does not take an initial in an account name for a word", () => {
+    const people = [
+      person(1, "Anna", "A.", { username: "anna.a" }),
+      person(2, "Max", "I.", { username: "max.i", email: "max.i@schule.example" }),
+    ];
+    const show = (content: string) =>
+      redactAll([{ path: "A.java", content }], 1, people)[0]!.content;
+    expect(show("// Anna as parameter, max i ist 5, Max is cool")).toBe(
+      "// Person 1 as parameter, max i ist 5, Person 2 is cool",
+    );
+    expect(show("// anna.a, max.i, max_i, Max I., Anna A")).toBe(
+      "// Person 1, Person 2, Person 2, Person 2., Person 1",
+    );
+  });
+
+  it("does not insert two replacements for the same place", () => {
+    expect(
+      redact(
+        "Anna_Loesung.java",
+        'class Anna_Loesung {} // siehe Anna_Loesung.java\nString f = "Anna_Loesung.java";',
+      ),
+    ).toBe(
+      'class Person1_Loesung {} // siehe Person1_Loesung.java\nString f = "Person1_Loesung.java";',
+    );
+    expect(
+      redactAll([
+        { path: "ben.py", content: "" },
+        { path: "main.py", content: 'import ben\nopen("ben.py")' },
+      ])[1]!.content,
+    ).toBe('import Person2\nopen("Person2.py")');
+    expect(redact("A.java", "// Max bauer@schule.example")).toBe(
+      "// Person 3 person2@example.invalid",
+    );
+    expect(redact("A.java", "// @author Max bauer@schule.example, Zoe Fremd")).toBe(
+      "// @author Person 3 person2@example.invalid, Person 4",
+    );
+    expect(redactAll([{ path: "Max.txt", content: "Bauer Max.txt" }])[0]!.content).toBe(
+      "Person 2 Person2.txt",
+    );
+    expect(redact("A.java", '"\\nanna@preview.local"')).toBe('"\\nperson1@example.invalid"');
+  });
+
+  it("knows a surname in the spelling of everybody who has it", () => {
+    const people = [person(1, "Tom", "Mcdonald"), person(2, "Tim", "McDonald")];
+    for (const spelling of ["Mcdonald", "McDonald", "MCDONALD"]) {
+      expect(
+        redactAll([{ path: "A.java", content: `// ${spelling}` }], 1, people)[0]!.content,
+      ).toBe("// Person 1");
+    }
   });
 
   it("stays fast on hostile input", () => {
@@ -362,6 +602,11 @@ describe("pseudonymising submissions", () => {
       ["a.txt", "a@a."],
       ["a.txt", "autor:   \n"],
       ["a.txt", "Vorak "],
+      ["a.json", '"Vorak",', "["],
+      ["a.json", '"\\\\'],
+      ["a.json", '{"path":"a.js","content":"\\"Vorak\\";//"},'],
+      ["a.json", '\\"path\\":\\"b.json\\",\\"content\\":\\"', '{"path":"a.json","content":"'],
+      ["a.js", '"\\nVorak.a.a.js",'],
     ] as const satisfies readonly (readonly [string, string, string?])[]) {
       const content = start + unit.repeat(size / unit.length);
       // Files that get another name are searched for in the content.

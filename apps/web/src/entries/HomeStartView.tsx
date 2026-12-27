@@ -1896,7 +1896,7 @@ export function HomeStartView({
           </button>
         </section>
 
-        {principal?.schoolRole === "student" ? (
+        {principal?.schoolRole === "student" && principal.sessionScope.kind !== "exam_only" ? (
           <AiFeedbackSettingPanel key={principal.userId} apiFetch={apiFetch} />
         ) : null}
       </main>
