@@ -25,6 +25,7 @@ import {
   toJavaLowerCase,
   toJavaUpperCase,
 } from "./java-chars.js";
+import { displayThrowableName } from "../semantics/java-throwables.js";
 import { formatJavaString, JavaFormatError, type JavaFormatArg } from "./java-format.js";
 import { readWrapped } from "./host-wrappers.js";
 import {
@@ -249,7 +250,7 @@ export function createTextHostFunctions(
     const wrapped = readWrapped(rec);
     if (wrapped !== null) return wrapped.type === "double" ? { ...wrapped, text } : wrapped;
     const className = deps.classNamesById[rec.classId] ?? "Object";
-    return { type: "object", className, text };
+    return { type: "object", className: displayThrowableName(className), text };
   }
 
   /** `null` when the program passes `null` instead of an array with the values. */

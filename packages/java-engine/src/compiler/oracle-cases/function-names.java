@@ -54,6 +54,10 @@ public class Main {
 
     System.out.println(new Derived().above().get() + " " + new Derived().aboveInLambda().get());
 
+    Function<Integer, Integer> whole = Math::round;
+    DoubleToLongFunction rounded = Math::round;
+    System.out.println(whole.apply(16777217) + " " + rounded.applyAsLong(2.5));
+
     take(() -> numbers());
     order(() -> Comparator.naturalOrder().toString());
     compare(() -> Comparator.naturalOrder());

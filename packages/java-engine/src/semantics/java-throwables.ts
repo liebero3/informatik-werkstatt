@@ -105,6 +105,7 @@ const FURTHER_CONSTRUCTORS: Readonly<Record<string, string>> = {
   UncheckedIOException: `
   public UncheckedIOException(String message, IOException cause) { super(message, $required(cause)); }
   public UncheckedIOException(IOException cause) { super($required(cause)); }
+  public IOException getCause() { return (IOException) super.getCause(); }
   private static IOException $required(IOException cause) {
     if (cause == null) { throw new NullPointerException(); }
     return cause;
@@ -166,8 +167,14 @@ const THROWABLE_SOURCE = `public class Throwable {
     if (thrown instanceof Error) { return thrown; }
     return new ExceptionInInitializerError(thrown);
   }
-  static void $classNotUsable(String className) {
-    throw new NoClassDefFoundError("Could not initialize class " + className);
+  static void $classNotUsable(String className, Throwable thrown) {
+    String text = "Exception " + OideInternal.className(thrown);
+    if (thrown.$message != null) { text = text + ": " + thrown.$message; }
+    Throwable cause = new ExceptionInInitializerError(text + " [in thread \\"main\\"]");
+    cause.$trace = thrown.$trace;
+    Error error = new NoClassDefFoundError("Could not initialize class " + className);
+    error.initCause(cause);
+    throw error;
   }
 
   public String getMessage() { return $message; }

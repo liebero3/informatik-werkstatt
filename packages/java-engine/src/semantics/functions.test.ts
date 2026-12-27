@@ -58,6 +58,17 @@ describe("variables from outside a lambda expression", () => {
     );
   });
 
+  it("can be fields further down only with `this` or the class in front", () => {
+    const headline = "3: 'n' hat hier noch keinen Wert. Java setzt die Startwerte einer Klasse von oben nach unten. Schreibe 'n' weiter nach oben.";
+    expect(errorsIn("public class Main {\n  IntSupplier s = () -> n;\n  int n = 1;\n}")[0]).toBe(
+      `${headline.replace("3", "2")} In diesem Lambda-Ausdruck kannst du auch 'this.n' schreiben.`,
+    );
+    expect(errorsIn("public class Main {\n\n  static IntSupplier s = () -> n;\n  static int n = 1;\n}")[0]).toBe(
+      `${headline} In diesem Lambda-Ausdruck kannst du auch 'Main.n' schreiben.`,
+    );
+    expect(errorsIn("public class Main {\n\n  int s = n;\n  int n = 1;\n}")[0]).toBe(headline);
+  });
+
   it("may not be declared a second time", () => {
     expect(inMain("int x = 1;\nIntUnaryOperator f = x -> x;")[0]).toMatch(/^2: Doppelte Deklaration: Variable 'x' existiert bereits\./);
   });

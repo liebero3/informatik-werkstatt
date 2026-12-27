@@ -459,6 +459,8 @@ public class Main {
       ["prices.keySet().", "Iterator<String> iterator()"],
       ["prices.entrySet().iterator().next().", "Double getValue()"],
       ["list.iterator().", "Integer next()"],
+      ["(number > 3 ? list : null).", "Integer get(int"],
+      ["(switch (1) { case 1 -> list; default -> null; }).", "Integer get(int"],
       ["number.", "int compareTo(Integer"],
       ["largest(list).", "int intValue()"],
       ["Double.", "double parseDouble(String"],
@@ -496,6 +498,43 @@ public class Main {
     ])("explains `%s` with the names of Java", (body, name, signature) => {
       const source = inMain(body);
       expect(lsp.getHover(URI, source, source.indexOf(`.${name}`) + 2)?.signature).toBe(signature);
+    });
+
+    it.each([
+      ["Integer.max(1, 2);", "max", "int Integer.max(int, int)"],
+      ["Long.min(1L, 2L);", "min", "long Long.min(long, long)"],
+      ["Double.max(1.5, 2);", "max", "double Double.max(double, double)"],
+      ["Math.max(1, 2);", "max", "int Math.max(int, int)"],
+    ])("names the class in front of `%s`", (body, name, signature) => {
+      const source = inMain(body);
+      const hover = lsp.getHover(URI, source, source.indexOf(`.${name}`) + 2);
+      expect(hover?.signature).toBe(signature);
+      expect(hover?.documentationDe).toBeTruthy();
+    });
+
+    it("does not describe own classes with the texts of the library", () => {
+      for (const name of ["Long", "Number", "Scanner"]) {
+        const source = `public class Main { void f() { ${name} x = null; new ${name}(); } } class ${name} { }`;
+        for (const place of [`${name} x`, `${name}()`, `${name} { }`]) {
+          const hover = lsp.getHover(URI, source, source.indexOf(place) + 1);
+          expect(hover?.signature, place).toBe(`class ${name}`);
+          expect(hover?.documentationDe, place).toBeUndefined();
+        }
+        const item = lsp.getCompletions(URI, source, source.indexOf(`${name} x`)).find((i) => i.label === name);
+        expect(item?.documentationDe).toBeUndefined();
+      }
+    });
+
+    it("shows interfaces of the library by their name next to own classes with the same", () => {
+      const source = `import java.util.*; public class Main { void f(HashMap<String, Integer> m, ArrayList<String> l) {
+        for (var e : m.entrySet()) e.getKey(); l.iterator().hasNext(); } } class Entry { } class Iterator { }`;
+      const plain = source.replace("class Entry { } class Iterator { }", "");
+      for (const [method, signature] of [["getKey", "Entry.String getKey()"], ["hasNext", "Iterator.boolean hasNext()"]] as const) {
+        const hover = lsp.getHover(URI, source, source.indexOf(method) + 1);
+        expect(hover?.signature).toBe(signature);
+        expect(hover).toEqual({ ...lsp.getHover(URI, plain, plain.indexOf(method) + 1) });
+        expect(hover?.documentationDe).toBeTruthy();
+      }
     });
 
     it.each(["Number", "Byte", "Short", "Integer", "Long", "Double", "Character", "Boolean"])("explains the type %s", (name) => {

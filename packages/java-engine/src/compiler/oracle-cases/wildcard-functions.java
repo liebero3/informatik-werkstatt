@@ -96,5 +96,11 @@ public class Main {
     System.out.println(p.and(s -> s.hashCode() > 0).test("a"));
     ArrayList<? extends Supplier<? extends Integer>> makers = new ArrayList<Supplier<Integer>>();
     System.out.println(makers.size());
+
+    ArrayList<? super ArrayList<String>> lists = new ArrayList<Object>();
+    lists.add(new ArrayList<>());
+    lists.add(lists.size() > 0 ? new ArrayList<>() : null);
+    Function<? super ArrayList<String>, Integer> size = l -> l.size();
+    System.out.println(lists + " " + size.apply(new ArrayList<>()));
   }
 }

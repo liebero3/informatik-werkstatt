@@ -69,6 +69,7 @@ export {
 
 export {
   findNumberProblem,
+  formatJavaDouble,
   parseDoubleLiteral,
   parseIntLiteral,
   parseLongLiteral,

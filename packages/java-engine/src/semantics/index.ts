@@ -81,7 +81,7 @@ export {
 export { catchTypeNodes } from "./checked-exceptions.js";
 
 export { libraryConstantsOf } from "./constants.js";
-export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
+export { displayThrowableName, SHADOWED_PREFIX, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames } from "./java-throwables.js";
 
 export {
   INTERFACES_URI,
@@ -94,6 +94,7 @@ export { capturesOf } from "./captured-variables.js";
 
 export { lambdaParameters } from "./function-syntax.js";
 export { functionInterfaceHeaders, usesFunctions } from "./java-functions.js";
+export type { ConstantValue } from "./constant-expressions.js";
 
 export { hasBody, MethodResolver } from "./method-resolution.js";
 

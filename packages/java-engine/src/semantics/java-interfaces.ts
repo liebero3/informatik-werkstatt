@@ -12,7 +12,7 @@ import {
   qualifiedFunctionInterfaceName,
   usesFunctions,
 } from "./java-functions.js";
-import { withLibraryNames } from "./java-throwables.js";
+import { qualifiedThrowableName, withLibraryNames } from "./java-throwables.js";
 
 export const INTERFACES_URI = "stdlib:///lang/Interfaces.java";
 
@@ -139,6 +139,13 @@ export function isImplementableInterface(name: string): boolean {
 export function qualifiedInterfaceName(name: string): string | null {
   if (!isJavaInterface(name)) return qualifiedFunctionInterfaceName(name);
   return name === "Entry" ? "java.util.Map$Entry" : `${PACKAGES[name]}.${name}`;
+}
+
+/** `text` with library classes that own classes hide under their full name: `java.lang.Exception`. */
+export function withQualifiedNames(text: string): string {
+  return text.replace(/\$Java\$(\w+)/g, (_, name: string) => {
+    return qualifiedThrowableName(name) ?? qualifiedInterfaceName(name)?.replace("$", ".") ?? name;
+  });
 }
 
 /** Whether a program with this file needs the interfaces of the collections; every enum is a `Comparable`. */

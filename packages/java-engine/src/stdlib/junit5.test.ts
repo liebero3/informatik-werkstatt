@@ -516,6 +516,19 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     });
   });
 
+  it("assertThrows says what does not fit in a lambda expression", () => {
+    const messageOf = (args: string): string =>
+      runJUnitTests([
+        { uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest { @Test void t() { assertThrows(RuntimeException.class, ${args}); } }` },
+      ]).diagnostics.map((d) => d.headline).join();
+    expect(messageOf("x -> { }")).toBe("Dieser Lambda-Ausdruck hat einen Parameter, nötig ist keiner.");
+    expect(messageOf("() -> 5")).toBe("Dieser Lambda-Ausdruck darf keinen Wert liefern.");
+    // Java has a variant that creates the message only when it needs it.
+    expect(messageOf('() -> { }, () -> "Text"')).toBe(
+      "Die Werkstatt unterstützt 'assertThrows' nicht mit diesen Angaben (Class, Lambda-Ausdruck, Lambda-Ausdruck).",
+    );
+  });
+
   it("finds assertThrows by the rules of Java for names", () => {
     const errorsOf = (imports: string, members: string, statement: string): string[] => {
       const source = `${imports}
@@ -532,6 +545,7 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     const one = "import static org.junit.jupiter.api.Assertions.assertThrows;";
     const cls = "import org.junit.jupiter.api.Assertions;";
     const own = "void assertThrows(int x) { }";
+    const nested = "static class Own extends RuntimeException implements Executable { public void execute() { throw this; } }";
 
     for (const [imports, members, statement] of [
       [all, "", `assertThrows${args}`],
@@ -539,6 +553,9 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
       [cls, "", `Assertions.assertThrows${args}`],
       ["", "", `org.junit.jupiter.api.Assertions.assertThrows${args}`],
       ["", "", `org.junit.jupiter.api.Assertions.assertThrows(java.lang.IllegalStateException.class, new E());`],
+      [all, nested, "assertThrows(ATest.Own.class, new Own());"],
+      [all, nested, "assertThrows(Own.class, new Own());"],
+      [all, "static class RuntimeException { }", "assertThrows(java.lang.RuntimeException.class, new E());"],
       // An own method hides only the short name.
       [cls, own, `Assertions.assertThrows${args}`],
       [all, own, `org.junit.jupiter.api.Assertions.assertThrows${args}`],
@@ -556,6 +573,12 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
       [all, "", "assertThrows(this.IllegalStateException.class, new E());"],
       [all, "", "assertThrows(foo.bar.IllegalStateException.class, new E());"],
       [all, "", "assertThrows(new E().IllegalStateException.class, new E());"],
+      [all, nested, "assertThrows(foo.ATest.Own.class, new E());"],
+      [all, nested, "assertThrows(E.Own.class, new E());"],
+      [all, nested, "assertThrows(ATest.E.class, new E());"],
+      [all, nested, "assertThrows(ATest.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(java.util.IllegalStateException.class, new E());"],
+      [all, "static class RuntimeException { }", "assertThrows(RuntimeException.class, new E());"],
     ] as const) {
       expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).not.toEqual([]);
     }
@@ -576,6 +599,49 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     ]);
     expect(report.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
     expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
+  });
+
+  it("assertThrows takes the result of a generic method only as what it needs", () => {
+    // Checked against Java 25 with the three variants of `assertThrows` that JUnit has.
+    const members = (value: string): string => `
+      static Object value = ${value};
+      static class Fehler implements Executable { public void execute() { throw new IllegalStateException(); } }
+      static class Zaehler implements Executable { int n = 3; public void execute() { n++; } }
+      static boolean ja = true;
+      static <T> T any() { return (T) value; }
+      static <T> T same(T x) { return x; }
+      static <T> T last(T a, T b) { return b; }
+      static <T extends String> T text() { return (T) value; }
+      static <T extends Number> T number() { return (T) value; }
+      static <T extends Executable> T code() { return (T) value; }
+      static <T extends Fehler> T error() { return (T) value; }`;
+    const passes = "passed: ";
+    const nothing = (text = ""): string => `failed: ${text}Expected java.lang.RuntimeException to be thrown, but nothing was thrown.`;
+    const isNoCode = "ClassCastException";
+    for (const [value, args, outcome] of [
+      ['"hi"', "any()", isNoCode], ['"hi"', "text()", isNoCode], ["new Fehler()", "text()", isNoCode], ["5", "(any())", isNoCode],
+      ["5", "KontoTest.<Fehler>any()", isNoCode], ["new Zaehler()", "error()", isNoCode], ['"hi"', "code()", isNoCode],
+      ["5", "new Zaehler(), KontoTest.<String>any()", isNoCode],
+      ["new Fehler()", "any()", passes], ["new Fehler()", "code()", passes], ["new Fehler()", "ja ? any() : new Zaehler()", passes],
+      ["0", "same(new Fehler())", passes], ["0", "last(new Fehler(), new Zaehler())", nothing()],
+      ["0", 'new Zaehler(), same("Text")', nothing("Text ==> ")], ['"m"', 'new Zaehler(), ja ? text() : "b"', nothing("m ==> ")],
+    ] as const) {
+      const call = `assertThrows(RuntimeException.class, ${args});`;
+      const isCaught = outcome === isNoCode;
+      const body = isCaught ? `try { ${call} } catch (ClassCastException e) { gefangen = true; } assertTrue(gefangen);` : call;
+      // The exception must come from the place of the argument, not from the code that ran.
+      const expected = isCaught ? { t: "passed: " } : { t: outcome };
+      const source = `${members(value)} @Test void t() { boolean gefangen = false; ${body} }`;
+      expect(outcomes(source), `${value}: ${args}`).toEqual(expected);
+    }
+    const errorsOf = (args: string): string[] =>
+      runJUnitTests([
+        { uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest { ${members("0")} @Test void t() { assertThrows(RuntimeException.class, ${args}); } }` },
+      ]).diagnostics.map((d) => d.code);
+    for (const args of ["any()", "text()", "code()", "same(null)", "null"]) expect(errorsOf(`new Zaehler(), ${args}`), args).toEqual(["J204"]);
+    expect(errorsOf("new Zaehler(), number()")).toEqual(["J205"]);
+    expect(errorsOf("new Zaehler(), 5")).toEqual(["J201"]);
+    expect(errorsOf('ja ? "a" : new Fehler()')).toEqual(["J201"]);
   });
 
   it("assertThrows treats null as code that fails, like JUnit", () => {

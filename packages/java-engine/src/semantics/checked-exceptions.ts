@@ -7,7 +7,7 @@
  */
 
 import type { FileUri, TextSpan } from "../contracts/index.js";
-import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
+import { SyntaxKind, TokenKind, withoutParentheses, type SyntaxNode } from "../syntax/index.js";
 import type {
   ClassSymbol,
   ConstructorSymbol,
@@ -17,7 +17,7 @@ import type {
   ResolvedSymbol,
 } from "./analyzer.js";
 import type { ExceptionProblem } from "./diagnostics.js";
-import { displayThrowableName } from "./java-throwables.js";
+import type { SubtypePredicate } from "./method-resolution.js";
 import { typeToString, type JavaType } from "./types.js";
 
 /** Where a message points to; every `SyntaxNode` is one. */
@@ -36,6 +36,8 @@ export interface CheckedExceptionContext {
   /** Execution never goes on behind the statement. */
   neverCompletes(stmt: SyntaxNode): boolean;
   overridesOf(cls: ClassSymbol): readonly MethodOverride[];
+  /** See `MethodResolver.declarationsOf`. */
+  declarationsOf(className: string, method: MethodSymbol): readonly MethodSymbol[];
   report(uri: FileUri, place: SourcePlace, problem: ExceptionProblem): void;
 }
 
@@ -63,11 +65,6 @@ function childOf(node: SyntaxNode, kind: SyntaxKind): SyntaxNode | null {
   return node.children().find((c) => c.kind === kind) ?? null;
 }
 
-function withoutParentheses(node: SyntaxNode): SyntaxNode {
-  const inner = node.kind === SyntaxKind.ParenthesizedExpr ? node.children()[0] : undefined;
-  return inner === undefined ? node : withoutParentheses(inner);
-}
-
 /** The types between the parentheses of a `catch`. */
 export function catchTypeNodes(clause: SyntaxNode): readonly SyntaxNode[] {
   return clause
@@ -81,6 +78,7 @@ export class CheckedExceptionRules {
   private readonly mayAlwaysCatch: readonly string[];
   private readonly throwable: string;
   private uri: FileUri = "";
+  private className = "";
   /** What `throw e` can throw for the parameter `e` of a `catch` (JLS §11.2.2). */
   private readonly rethrown = new Map<LocalVarSymbol, readonly string[]>();
 
@@ -93,6 +91,7 @@ export class CheckedExceptionRules {
 
   checkClass(cls: ClassSymbol): void {
     this.uri = cls.uri;
+    this.className = cls.name;
     const constructors = cls.constructors.filter((c) => !c.isSynthetic);
     // Start values run inside the constructors, so all of them have to announce the exception.
     const isAnnounced = ({ className }: ThrownException): boolean =>
@@ -106,7 +105,7 @@ export class CheckedExceptionRules {
       const place = { id: constant.nodeId, span: constant.span };
       const symbol = this.context.symbolOf(this.uri, place);
       const thrown = constant.argListNode !== null ? this.thrownBy(constant.argListNode) : [];
-      if (symbol?.kind === "constructor") thrown.push(...this.announcedBy(symbol.symbol, place));
+      if (symbol?.kind === "constructor") thrown.push(...this.announcedBy(symbol.symbol.throws ?? [], place));
       this.reportUncovered(thrown, [], null);
     }
     for (const ctor of cls.constructors) this.checkConstructor(cls, ctor);
@@ -131,7 +130,7 @@ export class CheckedExceptionRules {
     const superCtor = this.context.classes.get(cls.superClassName)?.constructors.find((c) => c.params.length === 0);
     for (const className of superCtor?.throws ?? []) {
       if (!this.isChecked(className) || this.isCovered(className, declared)) continue;
-      this.reportAt(ctor, { kind: "unreported", exception: displayThrowableName(className), place });
+      this.reportAt(ctor, { kind: "unreported", exception: className, place });
     }
   }
 
@@ -143,7 +142,7 @@ export class CheckedExceptionRules {
       reported.add(method);
       const problem = {
         kind: "broaderThrows",
-        exception: displayThrowableName(tooBroad),
+        exception: tooBroad,
         method: method.name,
         methodClass: method.className,
         superClass,
@@ -157,6 +156,8 @@ export class CheckedExceptionRules {
       check(method, overridden.throws ?? [], overridden.className);
     }
     for (const method of cls.methods) {
+      // An interface only takes over the public methods of `Object` (JLS §9.2).
+      if (cls.isInterface && method.name === "clone") continue;
       const signature = `${method.name}(${method.params.map((p) => typeToString(p.type)).join()})`;
       const allowed = method.isStatic ? undefined : THROWS_OF_OBJECT[signature];
       if (allowed !== undefined) check(method, allowed.map((name) => this.context.libraryName(name)), "Object");
@@ -177,7 +178,7 @@ export class CheckedExceptionRules {
   private reportUncovered(thrown: readonly ThrownException[], declared: readonly string[], place: string | null): void {
     for (const { className, place: source } of thrown) {
       if (this.isCovered(className, declared)) continue;
-      this.context.report(this.uri, source, { kind: "unreported", exception: displayThrowableName(className), place });
+      this.context.report(this.uri, source, { kind: "unreported", exception: className, place });
     }
   }
 
@@ -201,7 +202,7 @@ export class CheckedExceptionRules {
       const symbol = this.context.symbolOf(this.uri, node);
       const target =
         symbol?.kind === "method" || symbol?.kind === "constructor" || symbol?.kind === "ctor_chain" ? symbol.symbol : null;
-      if (target !== null) thrown.push(...this.announcedBy(target, node));
+      if (target !== null) thrown.push(...this.announcedBy(this.throwsOfCall(node, target), node));
     }
     return thrown.filter(({ className }) => this.isChecked(className));
   }
@@ -210,22 +211,32 @@ export class CheckedExceptionRules {
   private checkFunction(node: SyntaxNode, { isLambda, body, uri, method, interfaceType }: FunctionSymbol): void {
     const call = isLambda ? undefined : this.context.symbolOf(uri, body);
     const callee = call?.kind === "method" || call?.kind === "constructor" ? call.symbol : null;
-    const thrown = isLambda ? this.thrownBy(body) : callee !== null ? this.announcedBy(callee, node) : [];
+    const thrown = isLambda ? this.thrownBy(body) : callee !== null ? this.announcedBy(callee.throws ?? [], node) : [];
     for (const { className, place } of thrown) {
       if (this.isCovered(className, method.throws ?? [])) continue;
       this.context.report(this.uri, place, {
         kind: "unreportedInFunction",
-        exception: displayThrowableName(className),
+        exception: className,
         isLambda,
         method: method.name,
-        interfaceName: displayThrowableName(interfaceType.name),
+        interfaceName: interfaceType.name,
         isOwnInterface: this.context.classes.get(method.className)?.uri.startsWith("stdlib:") === false,
       });
     }
   }
 
-  private announcedBy(callee: MethodSymbol | ConstructorSymbol, place: SourcePlace): ThrownException[] {
-    return (callee.throws ?? []).filter((name) => this.isChecked(name)).map((className) => ({ className, place }));
+  private throwsOfCall(call: SyntaxNode, target: MethodSymbol | ConstructorSymbol): readonly string[] {
+    if (!("returnType" in target)) return target.throws ?? [];
+    const callee = call.children()[0]!;
+    const receiver = callee.kind === SyntaxKind.MemberAccessExpr ? this.context.typeOf(this.uri, callee.children()[0]!) : null;
+    const isInherited = this.context.isSubtype(this.className, target.className);
+    const className = receiver?.kind === "class" ? receiver.name : isInherited ? this.className : target.className;
+    const clauses = this.context.declarationsOf(className, target).map((m) => m.throws ?? []);
+    return commonThrows(clauses, this.context.isSubtype);
+  }
+
+  private announcedBy(names: readonly string[], place: SourcePlace): ThrownException[] {
+    return names.filter((name) => this.isChecked(name)).map((className) => ({ className, place }));
   }
 
   private typesOfThrow(value: SyntaxNode): readonly string[] {
@@ -257,11 +268,11 @@ export class CheckedExceptionRules {
         if (caughtAs !== undefined) {
           this.context.report(this.uri, typeNodes[i]!, {
             kind: "alreadyCaught",
-            exception: displayThrowableName(type),
-            caughtAs: displayThrowableName(caughtAs),
+            exception: type,
+            caughtAs,
           });
         } else if (this.isChecked(type) && !this.mayAlwaysCatch.includes(type) && !canOccur) {
-          this.context.report(this.uri, typeNodes[i]!, { kind: "neverThrown", exception: displayThrowableName(type) });
+          this.context.report(this.uri, typeNodes[i]!, { kind: "neverThrown", exception: type });
         }
       }
 
@@ -292,11 +303,20 @@ export class CheckedExceptionRules {
 
   private isAssigned(node: SyntaxNode, variable: LocalVarSymbol): boolean {
     if (node.kind === SyntaxKind.AssignmentExpr) {
-      const target = this.context.symbolOf(this.uri, node.children()[0]!);
+      const target = this.context.symbolOf(this.uri, withoutParentheses(node.children()[0]!));
       if (target?.kind === "local" && target.symbol === variable) return true;
     }
     return node.children().some((c) => this.isAssigned(c, variable));
   }
+}
+
+/**
+ * What a method can throw that has a `throws` clause in several places: only what all of them
+ * announce (JLS §9.9, §15.12.2.5).
+ */
+export function commonThrows(clauses: readonly (readonly string[])[], isSubtype: SubtypePredicate): readonly string[] {
+  const isInAll = (name: string): boolean => clauses.every((clause) => clause.some((other) => isSubtype(name, other)));
+  return [...new Set(clauses.flat())].filter(isInAll);
 }
 
 /** Whether `node` itself can run a `throw`; the code of a lambda expression runs later. */

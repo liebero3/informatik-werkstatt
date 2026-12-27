@@ -9,6 +9,7 @@ import {
   FieldKind,
   type ClassDescriptor,
 } from "../bytecode/isa.js";
+import { formatJavaDouble } from "../syntax/index.js";
 import {
   buildClassLayouts,
   HeapRecordKind,
@@ -37,6 +38,7 @@ import {
   type WrappedValue,
 } from "./host-wrappers.js";
 import { copyText } from "./java-chars.js";
+import { displayThrowableName } from "../semantics/java-throwables.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -229,7 +231,8 @@ export const HostId = {
   BYTE_PARSE_BYTE: 184,
   SHORT_PARSE_SHORT: 185,
   REQUIRE_NON_NULL: 186,
-  HOST_COUNT: 187,
+  MATH_ROUND_WHOLE: 187,
+  HOST_COUNT: 188,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -427,32 +430,6 @@ const TEXT_COPY_CHARS = 32 * 1024 * 1024;
 /** Most characters a program may hold in strings at the same time. */
 const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
-/**
- * Format a Java `double` matching `java.lang.Double.toString(double)` for
- * standard finite, zero, negative-zero, NaN, and Infinity values.
- */
-export function formatJavaDouble(value: number): string {
-  if (Number.isNaN(value)) return "NaN";
-  if (value === Number.POSITIVE_INFINITY) return "Infinity";
-  if (value === Number.NEGATIVE_INFINITY) return "-Infinity";
-  if (Object.is(value, -0)) return "-0.0";
-  if (value === 0) return "0.0";
-  const abs = Math.abs(value);
-  if (abs >= 1e-3 && abs < 1e7) {
-    const s = String(value);
-    if (!s.includes(".") && !s.includes("e") && !s.includes("E")) {
-      return `${s}.0`;
-    }
-    return s;
-  }
-  // Scientific notation matching Java's `E` uppercase exponent without `+`
-  const exp = value.toExponential();
-  // Java writes at least two digits and takes the nearest ones, `4.9E-324` for the least `double`.
-  const [mantissa, rawExp] = (exp.includes(".") ? exp : value.toExponential(1)).split("e");
-  const cleanExp = rawExp!.startsWith("+") ? rawExp!.slice(1) : rawExp!;
-  return `${mantissa}E${cleanExp}`;
-}
-
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
   classNamesById: readonly string[],
@@ -505,15 +482,6 @@ export function createJavaHostRuntime(
   function markPromptConsumed(): void {
     lastPromptStdoutOffset = stdoutChunks.join("").length;
   }
-
-  const inputStreamClassIdx = classNamesById.indexOf("InputStream");
-  const systemInLayout: ClassLayout = buildClassLayouts([
-    {
-      id: inputStreamClassIdx >= 0 ? inputStreamClassIdx : STATICS_CLASS_ID,
-      name: "InputStream",
-      fieldKinds: [],
-    },
-  ])[0]!;
 
   // Default fallback no-op turtle state if no StageTurtlePort is injected
   const fallbackTurtle: StageTurtlePort = {
@@ -732,7 +700,7 @@ export function createJavaHostRuntime(
       const wrapped = readWrapped(rec);
       if (wrapped !== null) return wrappedText(wrapped);
       const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
-      return `${clsName}@${objId.toString(16)}`;
+      return `${displayThrowableName(clsName)}@${objId.toString(16)}`;
     }
     return `[Array@${objId.toString(16)}]`;
   }
@@ -1063,7 +1031,15 @@ export function createJavaHostRuntime(
     if (Math.abs(v) >= 4503599627370496) {
       return { kind: "long", value: BigInt(v) };
     }
-    return { kind: "long", value: BigInt(Math.floor(v + 0.5)) };
+    // `v + 0.5` would already round up the number just below 0.5.
+    const below = Math.floor(v);
+    return { kind: "long", value: BigInt(v - below >= 0.5 ? below + 1 : below) };
+  };
+
+  // Java has no variant for whole numbers: they become a `float`, whose result is an `int`.
+  hostFunctions[HostId.MATH_ROUND_WHOLE] = (ctx) => {
+    const float = Math.fround(Number(ctx.readLongArg(0)));
+    return { kind: "int", value: Math.max(-2147483648, Math.min(2147483647, float)) };
   };
 
   hostFunctions[HostId.MATH_SIN] = (ctx) => {
@@ -1640,17 +1616,18 @@ export function createJavaHostRuntime(
   // --- Stdin / `System.in` / `Scanner` leaf host intrinsics ---
 
   hostFunctions[HostId.GET_SYSTEM_IN] = (ctx) => {
+    const classId = ctx.readIntArg(0);
     if (systemInObjId !== NULL_OBJ_ID) {
       const existing = ctx.heap.get(systemInObjId);
       if (
         existing !== null &&
         existing.kind === HeapRecordKind.OBJECT &&
-        existing.classId === systemInLayout.classId
+        existing.classId === classId
       ) {
         return { kind: "ref", value: systemInObjId };
       }
     }
-    const obj = ctx.heap.allocObject(systemInLayout);
+    const obj = ctx.heap.allocObject(buildClassLayouts([{ id: classId, name: "InputStream", fieldKinds: [] }])[0]!);
     if (obj === null) {
       return {
         kind: "trap",

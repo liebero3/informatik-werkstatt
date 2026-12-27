@@ -7,6 +7,7 @@
  */
 
 import type { ClassSymbol, MethodSymbol } from "./analyzer.js";
+import { commonThrows } from "./checked-exceptions.js";
 import {
   canReplaceReturnType,
   erasedType,
@@ -17,7 +18,7 @@ import {
   type TypeRelations,
 } from "./types.js";
 
-type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
+export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
 function signature(name: string, paramTypes: readonly JavaType[]): string {
   return `${name}(${paramTypes.map(typeToString).join(",")})`;
@@ -76,10 +77,20 @@ export class MethodResolver {
     if (first === undefined || others.length === 0 || hasBody(first)) return first ?? null;
     const returned = (m: MethodSymbol): JavaType => this.typeSeenFrom(className, m.className, m.returnType);
     const best = all.find((m) => all.every((o) => canReplaceReturnType(returned(m), returned(o), relations))) ?? first;
-    const announced = all.flatMap((m) => m.throws ?? []);
-    const thrown = [...new Set(announced)].filter((name) => all.every((m) => m.throws?.some((t) => this.isSubtype(name, t)) === true));
+    const thrown = commonThrows(all.map((m) => m.throws ?? []), this.isSubtype);
     const isUnchanged = thrown.length === (best.throws ?? []).length && thrown.every((name) => best.throws?.includes(name));
     return isUnchanged ? best : { ...best, throws: thrown };
+  }
+
+  /**
+   * The declarations a call of `method` on an object of type `className` stands for. That is more
+   * than one if the type inherits the abstract method from several places (JLS §8.4.8, §9.4.1.3).
+   */
+  declarationsOf(className: string, method: MethodSymbol): readonly MethodSymbol[] {
+    if (hasBody(method) || method.isStatic) return [method];
+    const inClass = this.resolveInClasses(className, method);
+    if (inClass !== null && hasBody(inClass)) return [inClass];
+    return [...(inClass !== null ? [inClass] : []), ...this.interfaceMethods(className, method)];
   }
 
   /** Like `resolve`, but without default methods. */
