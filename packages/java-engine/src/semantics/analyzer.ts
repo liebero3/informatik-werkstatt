@@ -86,6 +86,7 @@ import {
   displayThrowableName,
   getThrowablesSource,
   isJavaThrowable,
+  qualifiedThrowableName,
   THROWABLES_URI,
   throwableClassName,
   usesExceptions,
@@ -1084,6 +1085,16 @@ function declaresTypeParameters(body: SyntaxNode): boolean {
 function isCharConstant(node: SyntaxNode): boolean {
   const tok = node.kind === SyntaxKind.LiteralExpr ? node.tokens()[0] : undefined;
   return tok?.kind === TokenKind.IntLiteral && Number(tok.text.replaceAll("_", "")) <= 0xffff;
+}
+
+/** The text of `a` or `a.b.c`; `null` for everything else, e.g. `f().c` or `this.c`. */
+function dottedName(node: SyntaxNode): string | null {
+  const name = findDirectToken(node, TokenKind.Identifier)?.text;
+  if (name === undefined || node.kind === SyntaxKind.IdentifierExpr) return name ?? null;
+  const children = node.children();
+  if (node.kind !== SyntaxKind.MemberAccessExpr || children.length !== 1 || qualifiedSelfKeyword(node) !== null) return null;
+  const qualifier = dottedName(children[0]!);
+  return qualifier !== null ? `${qualifier}.${name}` : null;
 }
 
 /** Whether the condition of a loop is missing or `true`, so that only a jump leaves the loop. */
@@ -4295,6 +4306,7 @@ class SemanticAnalyzer {
   private isAssertionsMethod(callee: SyntaxNode, name: string, scope: LexicalScope): boolean {
     const className = this.currentClass?.name;
     if (callee.kind === SyntaxKind.IdentifierExpr) {
+      if (className !== undefined && this.isSubtype(className, "Assertions")) return true;
       if (className !== undefined && this.collectMethods(makeClassType(className), name).length > 0) return false;
       const imports = this.staticImportsByUri.get(this.currentUri) ?? [];
       return imports.some((i) => i.className === "Assertions" && (i.memberName ?? name) === name);
@@ -4319,7 +4331,14 @@ class SemanticAnalyzer {
     if (!this.isAssertionsMethod(callee, name!, scope)) return null;
 
     const typeNode = literal!.children()[0]!;
-    const className = typeNode.tokens().findLast((t) => t.kind === TokenKind.Identifier)?.text ?? "";
+    const fullName = dottedName(typeNode) ?? "";
+    const [simpleName = "", outer = ""] = fullName.split(".").reverse();
+    const isNested = this.ownClassNames.has(outer);
+    // With an own class of the same name, `java.lang.Error` is a different one.
+    const isLibraryName =
+      !this.ownClassNames.has(simpleName) &&
+      (simpleNameOfJavaClass(fullName) === simpleName || qualifiedThrowableName(simpleName) === fullName);
+    const className = isNested || isLibraryName ? simpleName : fullName;
     if (className === "" || BUILTIN_CLASS_NAMES.has(className)) {
       this.reportException(literal!, { kind: "notThrowable", type: typeNode.text().trim(), place: "catch" });
       return TYPE_ERROR;

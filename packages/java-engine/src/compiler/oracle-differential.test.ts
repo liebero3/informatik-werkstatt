@@ -3215,6 +3215,20 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
       }`,
   },
   {
+    name: "exceptions: UncheckedIOException needs a cause",
+    source: `
+      import java.io.*;
+      public class Main {
+        public static void main(String[] args) {
+          try { throw new UncheckedIOException(null); } catch (RuntimeException e) { System.out.println(e); }
+          try { throw new UncheckedIOException("m", null); } catch (RuntimeException e) { System.out.println(e); }
+          try { throw new UncheckedIOException("m", new IOException("c")); }
+          catch (UncheckedIOException e) { System.out.println(e + " " + e.getCause()); }
+          System.out.println(new UncheckedIOException(new EOFException()));
+        }
+      }`,
+  },
+  {
     name: "collections that contain themselves",
     source: `
       import java.util.*;
