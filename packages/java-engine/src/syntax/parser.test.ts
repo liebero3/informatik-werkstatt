@@ -457,6 +457,19 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     for (const text of ["„Hallo { welt“", "„Hallo } welt“", "‚{‘", "“a” + “{”"]) {
       expect(new Set(codesAndLines(inMethod(`String s = ${text};`, "x = 2;"))), text).toEqual(new Set(["J019:3"]));
     }
+    // An apostrophe does not end the double quotes
+    for (const text of ["„It’s ok“", "„It’s { ok“", "„It’s } ok“", "‚a“ { ’"]) {
+      expect(new Set(codesAndLines(inMethod(`String s = ${text};`, "x = 2;"))), text).toEqual(new Set(["J019:3"]));
+    }
+    expect(codesAndLines(inMethod("String s = „It’s ok“; if (x > 1) {", "x = 2", "}")).at(-1)).toBe("J001:4");
+    // Methods in front of the text are not affected either
+    for (const text of ["„Hallo { welt“", "„Hallo } welt“"]) {
+      const b = `    static void b() {\n        String s = ${text};\n    }\n}\n`;
+      const missing = parse(`class A {\n    static void a() {\n        int x = 1;\n\n${b}`).diagnostics;
+      expect(missing.filter((d) => d.code !== "J019").map((d) => `${d.code}:${d.lineCol.start.line}`), text).toEqual(["J002:3"]);
+      const surplus = parse(`class A {\n    static void a() {\n        private int x = 1;\n    }\n${b}`).diagnostics;
+      expect(surplus.filter((d) => d.code !== "J019").map((d) => `${d.code}:${d.lineCol.start.line}`), text).toEqual(["J110:3"]);
+    }
     // A brace behind the closing quote is real, so errors further down are still found
     expect(codesAndLines(inMethod("if (s.equals(„a“)) {", "x = 2", "}"))).toEqual(["J019:3", "J019:3", "J001:4"]);
     expect(codesAndLines("class A {\n  void f() {\n    g(„a“); }\n  void h() {\n    x = 2\n  }\n}\n")).toEqual([
@@ -591,6 +604,13 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(applyFixes(next)).toBe(next.replace("g(x\n", "g(x);\n    }\n"));
   });
 
+  it("reports a } missing in an array initializer only there", () => {
+    const start = "class A {\n    void a() {\n        int[] arr = {1, 2, 3;\n";
+    expect(codesAndLines(`${start}        private int x = 1;\n    }\n    void b() {\n    }\n}\n`)).toEqual(["J002:3", "J110:4"]);
+    expect(codesAndLines(`${start}    }\n    void b()\n        int y = 2;\n    }\n}\n`)).toEqual(["J002:3", "J002:5"]);
+    expect(applyFixes(`${start}    }\n}\n`)).toBe(`${start.replace("3;", "3};")}    }\n}\n`);
+  });
+
   it("explains a method inside a method when no } is missing", () => {
     const src = inMethod("static int g(int a) {", "    return a;", "}", "x = g(1);");
     const { diagnostics } = parse(src);
@@ -625,6 +645,7 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
       ["else!b { }", "else if (!b) { }"],
       ["else(x < 1) && (x < 2) { x = 3; }", "else if ((x < 1) && (x < 2)) { x = 3; }"],
       ["else(x < 1) { x = 3; }", "else if(x < 1) { x = 3; }"],
+      ["else /* Rest */ x < 1 { x = 3; }", "else if /* Rest */ (x < 1) { x = 3; }"],
     ] as const) {
       expect(applyFixes(inMethod(`if (x > 1) { x = 2; } ${cond}`))).toBe(inMethod(`if (x > 1) { x = 2; } ${fixed}`));
     }

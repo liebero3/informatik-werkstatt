@@ -185,8 +185,10 @@ function isDamagedToken(token: GreenToken): boolean {
   );
 }
 
-function isSmartQuote(token: GreenToken): boolean {
-  return token.kind === TokenKind.BadChar && /[“”„‟«»‘’‚‛‹›]/.test(token.text);
+function smartQuoteOf(token: GreenToken): "double" | "single" | null {
+  if (token.kind !== TokenKind.BadChar) return null;
+  if (/[“”„‟«»]/.test(token.text)) return "double";
+  return /[‘’‚‛‹›]/.test(token.text) ? "single" : null;
 }
 
 /** Expressions that may be used as a statement (JLS §14.8). Broken ones were already reported. */
@@ -278,7 +280,7 @@ class JavaParser {
     let structureUnknownFrom = lexDiagnostics.some((d) => d.code === "J101") ? count - 1 : count;
     let lineEnded = true;
     let lineDamaged = false;
-    let insideSmartQuotes = false;
+    let openSmartQuote: "double" | "single" | null = null;
     let offset = 0;
     for (let i = 0; i < count; i++) {
       const tok = tokens[i]!;
@@ -294,13 +296,11 @@ class JavaParser {
       if (lineEnded) {
         this.startsLine[i] = 1;
         lineDamaged = false;
-        insideSmartQuotes = false;
+        openSmartQuote = null;
       }
-      if (isSmartQuote(tok)) {
-        insideSmartQuotes = !insideSmartQuotes;
-      } else if (insideSmartQuotes && (tok.kind === TokenKind.LBrace || tok.kind === TokenKind.RBrace)) {
-        structureUnknownFrom = Math.min(structureUnknownFrom, i + 1);
-      }
+      const smartQuote = smartQuoteOf(tok);
+      if (openSmartQuote === null) openSmartQuote = smartQuote;
+      else if (openSmartQuote === smartQuote) openSmartQuote = null;
       if (isDamagedToken(tok)) {
         lineDamaged = true;
         if (tok.kind === TokenKind.TextBlockLiteral || /[{}]/.test(tok.text)) {
@@ -311,8 +311,10 @@ class JavaParser {
       // Trailing trivia ends with the first newline
       lineEnded = tok.trailingTrivia.at(-1)?.kind === TokenKind.Newline;
 
-      if (tok.kind === TokenKind.LBrace) this.braceBalance++;
-      else if (tok.kind === TokenKind.RBrace) this.braceBalance--;
+      if (tok.kind === TokenKind.LBrace || tok.kind === TokenKind.RBrace) {
+        if (openSmartQuote !== null) structureUnknownFrom = Math.min(structureUnknownFrom, i + 1);
+        else this.braceBalance += tok.kind === TokenKind.LBrace ? 1 : -1;
+      }
     }
     this.structureUnknownFrom = structureUnknownFrom;
 
@@ -470,6 +472,7 @@ class JavaParser {
       children.push(this.bump());
       return true;
     }
+    if (kind === TokenKind.RBrace) this.braceBalance--;
     if (kind === TokenKind.Semicolon) {
       this.reportMissingText(
         diagMissingSemicolon(this.uri, this.previousTokenEndOffset(), this.lineIndex),
