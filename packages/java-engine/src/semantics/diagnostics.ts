@@ -69,6 +69,8 @@ export function diagTypeMismatch(
   expected: string,
   actual: string,
   nodeId?: number,
+  /** The expected type contains the unknown type of an object like a `Box<?>`. */
+  isUnknown = false,
 ): Diagnostic {
   return createSemanticDiagnostic({
     code: "J201",
@@ -79,6 +81,7 @@ export function diagTypeMismatch(
     nodeId,
     headline: `Typfehler: '${actual}' passt nicht zu erwartetem Typ '${expected}'.`,
     message: `Hier wird ein Wert vom Typ '${expected}' erwartet, aber der Ausdruck hat den Typ '${actual}'.${
+      isUnknown ? " Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt. Sicher passt dazu nur 'null'." :
       withQualifiedNames(expected) === withQualifiedNames(actual) ? " Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek." : ""
     }`,
     explanationMarkdown:
@@ -322,6 +325,28 @@ export function diagInnerClassInStatic(
     headline: `Die Klasse '${name}' lässt sich in statischem Code nicht verwenden.`,
     message: `Sie gehört zu den Objekten einer Klasse mit Typparameter. Schreibe 'static' vor 'class ${name}' oder lass 'static' an dieser Stelle weg.`,
     jlsRef: "JLS §8.1.3",
+  });
+}
+
+/** `Chain<String>.Entry` with `static class Entry` (JLS §4.8). */
+export function diagStaticMemberOfGeneric(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  outer: string,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Vor '.${name}' passen keine spitzen Klammern.`,
+    message: `'${name}' ist 'static' und hat mit den Typen von '${outer}' nichts zu tun. Schreibe '${outer}.${name}'.`,
+    jlsRef: "JLS §4.8",
   });
 }
 

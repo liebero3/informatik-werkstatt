@@ -16,12 +16,14 @@ import {
   makeArrayType,
   makeClassType,
   mentionsTypeParam,
+  outerParamCount,
   sameType,
   settledType,
   substituteTypeParams,
   TYPE_NULL,
   TYPE_OBJECT,
   upperBound,
+  type ClassType,
   type JavaType,
   type TypeRelations,
 } from "./types.js";
@@ -31,10 +33,21 @@ export interface TypeHierarchy extends TypeRelations {
   superNames(type: JavaType): readonly string[];
   isInterface(name: string): boolean;
   isEnum(name: string): boolean;
+  /** What stands behind `extends` of each type parameter of the class, for objects of this type. */
+  limitsOf(type: ClassType): readonly JavaType[];
 }
 
 function isOpenType(type: JavaType): type is Extract<JavaType, { kind: "class" | "array" }> {
   return (type.kind === "class" || type.kind === "array") && type.openness !== undefined;
+}
+
+/** `type` with the classes around it as in `source`: `Chain<String>.Node` for `Chain<?>.Node` and `Chain<String>.Mark`. */
+function withOuterOf(type: JavaType, source: JavaType, hierarchy: TypeHierarchy): JavaType {
+  if (type.kind !== "class" || type.outer === undefined || source.kind !== "class") return type;
+  const { typeArgs } = hierarchy.asSuper(source, type.name) ?? {};
+  if (typeArgs === undefined) return type;
+  const ownCount = typeArgs.length - outerParamCount(type.outer);
+  return makeClassType(type.name, [...type.typeArgs!.slice(0, ownCount), ...typeArgs.slice(ownCount)], undefined, type.outer);
 }
 
 /**
@@ -52,7 +65,7 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
   // `new ArrayList<>()` next to an `ArrayList<String>` becomes one as well.
   const byCertainty = [...known.filter((t) => !isOpenType(t)), ...known.filter(isOpenType)];
   const widest = byCertainty.map(settledType).find((candidate) => known.every((t) => isAssignableStrict(candidate, t, hierarchy)));
-  if (widest !== undefined) return widest;
+  if (widest !== undefined) return withOuterOf(widest, first, hierarchy);
   if (boxed.every((t) => t.kind === "array")) {
     const elements = boxed.map((t) => t.element);
     if (elements.every((e) => e.kind !== "primitive")) return makeArrayType(commonSuperType(elements, hierarchy, depth));
@@ -72,17 +85,22 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
     boxed.every((t, i) => isEnum[i] || isStringType(t) || isWrapperType(t));
   const mark = (type: JavaType): JavaType => (isMixture ? ({ ...type, isMixture } as JavaType) : type);
   const seen = boxed.map((t) => hierarchy.asSuper(t, name)!);
-  const args = seen[0]!.typeArgs;
+  const { typeArgs: args, outer } = seen[0]!;
   if (args === undefined || seen.some((t) => t.typeArgs === undefined)) return mark(makeClassType(name));
+  const ownCount = args.length - outerParamCount(outer);
   return mark(
     makeClassType(
       name,
       args.map((arg, i) => {
+        // Of `Chain<String>.Node` and `Chain<Integer>.Node` Java takes the first one.
+        if (i >= ownCount) return arg;
         const all = seen.map((t) => t.typeArgs![i]!);
         if (all.every((other) => sameType(arg, other))) return arg;
         const bound = depth > 0 ? commonSuperType(all.map(upperBound), hierarchy, depth - 1) : TYPE_OBJECT;
         return { kind: "wildcard", bound: sameType(bound, TYPE_OBJECT) ? null : bound, isLower: false };
       }),
+      undefined,
+      outer,
     ),
   );
 }
@@ -123,11 +141,19 @@ interface Bounds {
   readonly open: JavaType[];
 }
 
+interface CapturedType {
+  readonly type: Extract<JavaType, { kind: "wildcard" }>;
+  /** What the class of the parameter asks for. */
+  readonly limit: JavaType;
+  /** How often the argument mentions it. */
+  count: number;
+}
+
 class Inference {
   private readonly bounds = new Map<string, Bounds>();
   private readonly notUnboxed = new Set<string>();
   /** What the type parameters are that stand for the unknown type of an argument like `ArrayList<?>`. */
-  private readonly captured = new Map<string, JavaType[]>();
+  private readonly captured = new Map<string, readonly CapturedType[]>();
   private readonly params: readonly InferableParam[];
   private readonly hierarchy: TypeHierarchy;
   private readonly thrown: ThrownTypeParams | null;
@@ -145,25 +171,34 @@ class Inference {
 
   /** `show(list)` with a `list` of type `ArrayList<?>` for `<T> void show(ArrayList<T> list)` (JLS §5.1.10). */
   capture(arg: JavaType, param: JavaType): void {
+    for (const choice of choicesOf(arg) ?? []) this.capture(choice, param);
+    if (choicesOf(arg) !== undefined) return;
     if (arg.kind !== "class" || param.kind !== "class") return;
     const seen = this.hierarchy.asSuper(arg, param.name);
+    const limits = this.hierarchy.limitsOf(param);
+    const found = new Map<string, CapturedType[]>();
     param.typeArgs?.forEach((wanted, i) => {
       const own = seen?.typeArgs?.[i];
       if (own?.kind !== "wildcard" || this.boundsOf(wanted) === undefined || wanted.kind !== "class") return;
-      const known = this.captured.get(wanted.typeParam!) ?? [];
-      this.captured.set(wanted.typeParam!, [...known, own]);
+      const known = found.get(wanted.typeParam!) ?? [];
+      const same = known.find(({ type }) => type.origin !== undefined && type.origin === own.origin);
+      if (same !== undefined) same.count++;
+      else found.set(wanted.typeParam!, [...known, { type: own, limit: limits[i] ?? TYPE_OBJECT, count: 1 }]);
     });
+    for (const [key, types] of found) this.captured.set(key, [...(this.captured.get(key) ?? []), ...types]);
   }
 
   /** The unknown type of an argument, if nothing else is said about the type parameter and its bound allows it. */
   private capturedType(key: string, bound: JavaType, keys: ReadonlySet<string>): JavaType | undefined {
-    const [type, ...others] = this.captured.get(key) ?? [];
+    const [captured, ...others] = this.captured.get(key) ?? [];
     const { equal, lower } = this.bounds.get(key)!;
-    if (type === undefined || others.length > 0 || equal.length > 1) return undefined;
+    if (captured === undefined || others.length > 0 || equal.length > captured.count) return undefined;
+    const { type, limit } = captured;
     // An `ArrayList<? super Integer>` takes every `Integer`.
     if (!lower.every((t) => isAssignableStrict(type, t, this.hierarchy))) return undefined;
-    if (mentionsTypeParam(bound, keys) || !isAssignableStrict(bound, upperBound(type), this.hierarchy)) return undefined;
-    return type;
+    // `<T extends Comparable<T>> void show(Sorted<T> s)` asks for nothing the class does not ask for itself.
+    if (mentionsTypeParam(bound, keys)) return isAssignableStrict(bound, limit, this.hierarchy) ? type : undefined;
+    return isAssignableStrict(bound, upperBound(type), this.hierarchy) ? type : undefined;
   }
 
   /** Notes what follows from `sub` having to fit into `sup`. */
@@ -199,13 +234,13 @@ class Inference {
       const own = seen?.typeArgs?.[i];
       if (own === undefined) return;
       // `join(listOf(1), listOf(2.5))`: both lists may still become a `List<Number>`.
-      if (sub.openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
+      if (sub.openness === "adjustable" && own.kind !== "wildcard" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
       else this.contained(own, arg);
     });
   }
 
   private contained(own: JavaType, wanted: JavaType): void {
-    if (wanted.kind !== "wildcard") {
+    if (wanted.kind !== "wildcard" || wanted.fixed !== undefined) {
       this.same(own, wanted);
     } else if (wanted.bound !== null) {
       if (!wanted.isLower) this.below(upperBound(own), wanted.bound);

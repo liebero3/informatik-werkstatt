@@ -305,6 +305,23 @@ describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
     expect(allKinds.has(SyntaxKind.MethodRefExpr)).toBe(true);
   });
 
+  it("goes on with the outer type behind >> and >>>", () => {
+    const fields = ["Chain<Chain<String>>.Node a;", "List<List<String>>[] b;", "List<Chain<Chain<String>>.Node> c;", "A<B<C<D>>>[][] d;"];
+    const { root, diagnostics } = parseJava(`class Main { ${fields.join(" ")} }`);
+    expect(diagnostics).toEqual([]);
+    const body = root.children()[0]!.children().find((c) => c.kind === SyntaxKind.ClassBody)!;
+    const [node, array, inList, rows] = body.children().map((field) => field.children()[0]!);
+    const argumentsOf = (type: typeof node): readonly string[] =>
+      type!.children().find((c) => c.kind === SyntaxKind.TypeArgumentList)!.children().map((c) => c.text().trim());
+    expect(node!.kind).toBe(SyntaxKind.TypeReference);
+    expect(node!.tokens().map((t) => t.text)).toEqual(["Chain", ".", "Node"]);
+    expect(array!.kind).toBe(SyntaxKind.ArrayType);
+    expect(argumentsOf(array!.children()[0])[0]).toMatch(/^List<String>/);
+    expect(argumentsOf(inList)).toHaveLength(1);
+    expect(inList!.children()[0]!.children()[0]!.tokens().map((t) => t.text)).toEqual(["Chain", ".", "Node"]);
+    expect(rows!.children()[0]!.kind).toBe(SyntaxKind.ArrayType);
+  });
+
   it("does not leak pendingGtCount across declarations after an extra > in broken code", () => {
     const src = `class Leak {
     List<String>> a;

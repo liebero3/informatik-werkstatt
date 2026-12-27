@@ -15,6 +15,13 @@ interface PrimitiveType {
   readonly choices?: readonly JavaType[];
 }
 
+/** A class whose type parameters its inner classes can use as well. */
+export interface OuterClass {
+  readonly name: string;
+  /** `key` of each type parameter. */
+  readonly typeParams: readonly string[];
+}
+
 export interface ClassType {
   readonly kind: "class";
   /**
@@ -22,8 +29,13 @@ export interface ClassType {
    * wrapper classes and `Number` have their full name here: `Long` alone is a class of the program.
    */
   readonly name: string;
-  /** Missing for classes without type parameters and for raw types. */
+  /**
+   * Missing for classes without type parameters and for raw types. Behind its own ones an inner class
+   * has those of the classes in `outer`: `[String]` for `Chain<String>.Node` (JLS §4.5).
+   */
   readonly typeArgs?: readonly JavaType[];
+  /** The generic classes around an inner class, from the inside to the outside. */
+  readonly outer?: readonly OuterClass[];
   /** `key` of the type parameter this type is. */
   readonly typeParam?: string;
   /** Only the wrapper classes of Java have it, not an own class of the same name. */
@@ -47,8 +59,18 @@ export type JavaType =
   /**
    * Only as a type argument: `?`, `? extends Bound` or `? super Bound`. `limit`: what stands
    * behind `extends` of the type parameter itself, where `?` and `? super Bound` need it.
+   * `fixed`: stands for one certain type nobody knows, as in what `box.list = ...` takes for a
+   * `Box<?>` with an `ArrayList<T> list` (JLS §5.1.10); here the key of `T`. `origin`: the same for
+   * a value read from the box, both `?` in the `Pair<T, T>` of a `Box<?>` stand for one type.
    */
-  | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean; readonly limit?: JavaType }
+  | {
+      readonly kind: "wildcard";
+      readonly bound: JavaType | null;
+      readonly isLower: boolean;
+      readonly limit?: JavaType;
+      readonly fixed?: string;
+      readonly origin?: string;
+    }
   | {
       readonly kind: "array";
       readonly element: JavaType;
@@ -125,6 +147,7 @@ export function makeClassType(
   name: string,
   typeArgs?: readonly JavaType[],
   typeParam?: string,
+  outer?: readonly OuterClass[],
 ): ClassType {
   const simpleName = /^java\.lang\.(?:String|Object)$/.test(name) ? name.slice("java.lang.".length) : name;
   if ((typeArgs === undefined || typeArgs.length === 0) && typeParam === undefined) {
@@ -138,6 +161,7 @@ export function makeClassType(
     name: simpleName,
     ...(typeArgs !== undefined && typeArgs.length > 0 ? { typeArgs } : {}),
     ...(typeParam !== undefined ? { typeParam } : {}),
+    ...(typeArgs !== undefined && outer !== undefined && outer.length > 0 ? { outer } : {}),
   };
 }
 
@@ -168,7 +192,12 @@ export function substituteTypeParams(
     const bound = type.bound === null ? null : substituteTypeParams(type.bound, subst);
     if (bound === type.bound || bound === null) return type;
     // `? extends T` for a `T` that is itself unknown is just as unknown.
-    if (bound.kind === "wildcard") return bound.isLower === type.isLower ? bound : { ...type, bound: null };
+    if (bound.kind === "wildcard") {
+      if (bound.fixed === undefined) return bound.isLower === type.isLower ? bound : { ...type, bound: null };
+      // An `ArrayList<? super T>` for a `Box<? extends Number>` has to take every `Number` to be sure.
+      if (type.isLower) return { ...type, bound: upperBound(bound) };
+      return bound.isLower ? { ...type, bound: bound.bound } : bound;
+    }
     return { ...type, bound };
   }
   if (type.kind === "class") {
@@ -184,7 +213,7 @@ export function substituteTypeParams(
         return sub;
       });
       if (changed) {
-        return makeClassType(type.name, nextArgs, type.typeParam);
+        return makeClassType(type.name, nextArgs, type.typeParam, type.outer);
       }
     }
   }
@@ -236,6 +265,13 @@ export function mentionsTypeParam(type: JavaType, keys: ReadonlySet<string>): bo
   }
 }
 
+/** Whether a part of it is one certain type nobody knows, see `fixed`. */
+export function hasFixedType(type: JavaType): boolean {
+  if (type.kind === "array") return hasFixedType(type.element);
+  if (type.kind === "wildcard") return type.fixed !== undefined || (type.bound !== null && hasFixedType(type.bound));
+  return type.kind === "class" && (type.typeArgs ?? []).some(hasFixedType);
+}
+
 export function isStringType(t: JavaType): boolean {
   return t.kind === "class" && t.name === "String";
 }
@@ -285,6 +321,23 @@ export function typeParamName(key: string): string {
   return key.slice(key.lastIndexOf(".") + 1);
 }
 
+/** How many type arguments of an inner class are those of the classes around it. */
+export function outerParamCount(outer: readonly OuterClass[] | undefined): number {
+  return (outer ?? []).reduce((count, cls) => count + cls.typeParams.length, 0);
+}
+
+/** `Chain<String>.Node<A>` for the type arguments `[A, String]`, `Node<A>` inside of `Chain<T>` itself. */
+function describeInnerClass(name: string, typeArgs: readonly JavaType[], outer: readonly OuterClass[]): string {
+  const own = typeArgs.slice(0, typeArgs.length - outerParamCount(outer));
+  const written = own.length === 0 ? name : `${name}<${own.map(describeType).join(", ")}>`;
+  const [next, ...further] = outer;
+  if (next === undefined) return written;
+  const outerArgs = typeArgs.slice(own.length);
+  const keys = outer.flatMap((cls) => cls.typeParams);
+  if (outerArgs.every((arg, i) => arg.kind === "class" && arg.typeParam === keys[i])) return written;
+  return `${describeInnerClass(next.name, outerArgs, further)}.${written}`;
+}
+
 /** The type as learners write it: `ArrayList<String>`, `T`. */
 export function describeType(t: JavaType): string {
   if (t.kind === "array") return `${describeType(t.element)}[]`;
@@ -294,7 +347,7 @@ export function describeType(t: JavaType): string {
   if (t.kind !== "class") return typeToString(t);
   if (t.typeParam !== undefined) return typeParamName(t.typeParam);
   const name = simpleClassName(t);
-  return t.typeArgs === undefined ? name : `${name}<${t.typeArgs.map(describeType).join(", ")}>`;
+  return t.typeArgs === undefined ? name : describeInnerClass(name, t.typeArgs, t.outer ?? []);
 }
 
 /** Whether both types are the same once type arguments are left out (JLS §4.6). */
@@ -315,6 +368,7 @@ export function sameType(a: JavaType, b: JavaType): boolean {
   if (a.kind === "array") return b.kind === "array" && sameType(a.element, b.element);
   if (a.kind === "wildcard") {
     if (b.kind !== "wildcard") return false;
+    if (a.fixed !== undefined || b.fixed !== undefined) return a.fixed === b.fixed;
     // `? extends Object` says as little as `?`.
     if (isUnbounded(a) || isUnbounded(b)) return isUnbounded(a) && isUnbounded(b);
     if (a.bound === null || b.bound === null) return false;
@@ -357,10 +411,26 @@ export function upperBound(arg: JavaType): JavaType {
   return arg.bound === null || arg.isLower ? (arg.limit ?? TYPE_OBJECT) : arg.bound;
 }
 
+/** `Stall<?>` and `Stall<? extends Tier>` are the same for a `class Stall<T extends Tier>` (JLS §4.5.1). */
+function isSameTypeArg(a: JavaType, b: JavaType, rel: TypeRelations): boolean {
+  if (sameType(a, b)) return true;
+  if (a.kind !== "class" || b.kind !== "class" || !typesEqual(a, b) || a.typeParam !== undefined || b.typeParam !== undefined) return false;
+  const [aArgs, bArgs] = [a, b].map((type) => rel.asSuper(type, type.name)?.typeArgs);
+  return (
+    aArgs !== undefined && aArgs.length === bArgs?.length &&
+    aArgs.every((arg, i) => {
+      const other = bArgs[i]!;
+      if (arg.kind !== "wildcard" || other.kind !== "wildcard") return isSameTypeArg(arg, other, rel);
+      return arg.fixed === undefined && !arg.isLower && !other.isLower && sameType(upperBound(arg), upperBound(other));
+    })
+  );
+}
+
 /** Whether `ArrayList<source>` is also an `ArrayList<target>` (JLS §4.5.1). */
 export function containsTypeArg(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
   if (target.kind === "error" || source.kind === "error") return true;
-  if (target.kind !== "wildcard") return sameType(target, source);
+  if (target.kind !== "wildcard") return isSameTypeArg(target, source, rel);
+  if (target.fixed !== undefined) return sameType(target, source);
   if (target.bound === null) return true;
   if (target.isLower) {
     const lower = source.kind !== "wildcard" ? source : source.isLower ? source.bound : null;

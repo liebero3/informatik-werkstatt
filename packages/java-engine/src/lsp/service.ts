@@ -658,7 +658,7 @@ function typeArgsFor(
 ): ReadonlyMap<string, JavaType> | undefined {
   const typeArgs = receiver === undefined ? undefined : model.relations.asSuper(receiver, cls.name)?.typeArgs;
   if (typeArgs === undefined) return undefined;
-  return new Map(cls.typeParams.flatMap((tp, i) => (typeArgs[i] === undefined ? [] : [[tp.key, typeArgs[i]] as const])));
+  return new Map(cls.allTypeParams.flatMap((tp, i) => (typeArgs[i] === undefined ? [] : [[tp.key, typeArgs[i]] as const])));
 }
 
 function parameterOf(method: MethodSymbol, index: number, subst?: ReadonlyMap<string, JavaType>): SignatureParameter {
@@ -1366,7 +1366,7 @@ export class JavaLanguageService {
     // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
     const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
     if (sym !== undefined) {
-      const hover = this.hoverFromResolvedSymbol(model, sym, token.span);
+      const hover = this.hoverFromResolvedSymbol(model, sym, token.span, model.exprTypes.get(model.nodeKey(uri, parent.id)));
       if (hover !== null) {
         return hover;
       }
@@ -1520,10 +1520,12 @@ export class JavaLanguageService {
     return null;
   }
 
+  /** `type`: what a field is in this place, `String` for the `T value` of a `Box<String>`. */
   private hoverFromResolvedSymbol(
     model: SemanticModel,
     sym: ResolvedSymbol,
     span: TextSpan,
+    type: JavaType | undefined,
   ): HoverResult | null {
     switch (sym.kind) {
       case "local": {
@@ -1536,7 +1538,7 @@ export class JavaLanguageService {
         };
       }
       case "field": {
-        const tn = formatJavaType(sym.symbol.type);
+        const tn = formatJavaType(type === undefined || type.kind === "error" ? sym.symbol.type : type);
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,

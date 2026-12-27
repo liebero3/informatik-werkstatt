@@ -1545,7 +1545,9 @@ class JavaParser {
       if (this.peekKind() === TokenKind.Lt) {
         children.push(this.parseTypeArgumentList());
       }
+      // Behind the `>>` of `Chain<Chain<String>>.Node` the outer type goes on, not the inner one.
       while (
+        this.pendingGtCount === 0 &&
         this.peekKind() === TokenKind.Dot &&
         this.peekKind(1) === TokenKind.Identifier &&
         this.step()
@@ -1565,6 +1567,7 @@ class JavaParser {
 
     // Array dimensions `[]`
     while (
+      this.pendingGtCount === 0 &&
       this.peekKind() === TokenKind.LBracket &&
       this.peekKind(1) === TokenKind.RBracket &&
       this.step()

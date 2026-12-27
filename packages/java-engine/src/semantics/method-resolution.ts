@@ -7,7 +7,7 @@
  */
 
 import type { ClassSymbol, MethodSymbol, TypeParamSymbol } from "./analyzer.js";
-import { erasedType, sameType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
+import { erasedType, makeClassType, sameType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
@@ -16,7 +16,7 @@ function signature(name: string, paramTypes: readonly JavaType[]): string {
 }
 
 function substitution(cls: ClassSymbol, typeArgs: readonly JavaType[]): ReadonlyMap<string, JavaType> {
-  return new Map(cls.typeParams.map((tp, i) => [tp.key, typeArgs[i] ?? erasedType(tp.bound)]));
+  return new Map(cls.allTypeParams.map((tp, i) => [tp.key, typeArgs[i] ?? erasedType(tp.bound)]));
 }
 
 /** A method, field or constructor. */
@@ -160,7 +160,7 @@ export class MethodResolver {
   /** What `type` in `member` of a class means for its subtype `className`. */
   typeSeenFrom(className: string, member: Member, type: JavaType): JavaType {
     const cls = this.classes.get(member.className);
-    if (cls === undefined || cls.typeParams.length === 0 || className === cls.name || member.isStatic === true) return type;
+    if (cls === undefined || cls.allTypeParams.length === 0 || className === cls.name || member.isStatic === true) return type;
     const args = this.typeArgsSeenFrom(className, cls.name);
     return args === null ? erasedType(type) : substituteTypeParams(type, substitution(cls, args));
   }
@@ -169,7 +169,7 @@ export class MethodResolver {
   isRawFor(className: string, member: Member): boolean {
     const cls = this.classes.get(member.className);
     return (
-      cls !== undefined && cls.typeParams.length > 0 && className !== cls.name && member.isStatic !== true &&
+      cls !== undefined && cls.allTypeParams.length > 0 && className !== cls.name && member.isStatic !== true &&
       this.typeArgsSeenFrom(className, cls.name) === null
     );
   }
@@ -222,9 +222,9 @@ export class MethodResolver {
     const cls = this.classes.get(type.name);
     if (cls === undefined || !this.isSubtype(type.name, target)) return null;
     const args = this.typeArgsSeenFrom(type.name, target);
-    if (args === null || (cls.typeParams.length > 0 && type.typeArgs === undefined)) return { kind: "class", name: target };
+    if (args === null || (cls.allTypeParams.length > 0 && type.typeArgs === undefined)) return { kind: "class", name: target };
     const subst = substitution(cls, type.typeArgs ?? []);
-    return { kind: "class", name: target, typeArgs: args.map((arg) => substituteTypeParams(arg, subst)) };
+    return makeClassType(target, args.map((arg) => substituteTypeParams(arg, subst)), undefined, this.classes.get(target)?.outer);
   }
 
   /** What `target<A, B>` means for its subtype `className`, e.g. `[String]`; `null` if raw or unrelated. */
@@ -236,7 +236,7 @@ export class MethodResolver {
       const superArgs = cls.superTypeArgs.get(superName);
       if (superName === target) return superArgs ?? null;
       const superCls = this.classes.get(superName);
-      if (superArgs === undefined && superCls !== undefined && superCls.typeParams.length > 0) continue;
+      if (superArgs === undefined && superCls !== undefined && superCls.allTypeParams.length > 0) continue;
       const args = this.isSubtype(superName, target) ? this.typeArgsSeenFrom(superName, target) : null;
       if (args === null) continue;
       const subst = substitution(superCls!, superArgs ?? []);

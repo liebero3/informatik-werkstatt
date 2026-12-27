@@ -277,6 +277,14 @@ describe("@oide/java-engine/semantics", () => {
     ["class Box<T> { class Node { } static void f() { Node n = null; } }", "J202 Die Klasse 'Node' lässt sich in statischem Code nicht verwenden."],
     ["class Box<T> { class Node { } Node[] n = new Node[3]; }", "(Node[]) new Box.Node[...]"],
     ["class Box<T> { class Node { boolean f(Object o) { return o instanceof Node; } } }", "Prüfe nur auf 'Box.Node'."],
+    ["class Box<T> { class Node { } Node n; } class Use { void f(Box<String> a, Box<Integer> b) { a.n = b.n; } }", "'Box<Integer>.Node' passt nicht zu erwartetem Typ 'Box<String>.Node'."],
+    ["class Box<T> { class Node { } void f(Box<String> b, Node n) { n = b.n; } Node n; }", "'Box<String>.Node' passt nicht zu erwartetem Typ 'Node'."],
+    ["class Box<T> { class Node { } Node n; } class Use { void f(Box<?> a, Box<?> b) { a.n = b.n; } }", "Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt."],
+    ["class Box<T> { void put(T t) { } } class Use { void f(Box<?> b) { b.put(1); } }", "Sicher passt dazu nur 'null'."],
+    ["class Box<T> { static class Node { } Box<String>.Node n; }", "J201 Vor '.Node' passen keine spitzen Klammern."],
+    ["class Box<T> { static class Node { } Box<String>.Node n; }", "Schreibe 'Box.Node'."],
+    ["class Box<T> { class Node<S> { } } class Use { Box.Node<String> n; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { class Node<S> { } } class Use { Box<String>.Node n; }", "J201 'Node' braucht einen Typ in spitzen Klammern, hier steht keiner."],
   ])("explains what belongs to the objects of a generic class: %s", (source, hint) => {
     const [first, ...others] = analyzeProgram([{ uri: "ws:///Box.java", source }]).diagnostics;
     expect(others).toEqual([]);

@@ -405,6 +405,24 @@ public class Main {
       expect(hover?.documentationDe).toBeTruthy();
     });
 
+    it("shows what the T of a class stands for in its inner classes", () => {
+      const chain = `class Chain<T> { class Node { T value; Node next; T get() { return value; } void set(T value, Node next) { } } Node first; }
+class Names extends Chain<String> { void run() { first.value = "x"; } }`;
+      const source = `${chain}\n${inMain(`Chain<String> c = new Chain<>(); var node = c.first; c.first.value = "x"; node.next.get(); node.set("x", node); `)}`;
+      const signatureOf = (place: string, word: string): string | undefined =>
+        lsp.getHover(URI, source, source.lastIndexOf(place) + place.indexOf(word))?.signature;
+      expect(signatureOf("var node", "node")).toBe("Chain<String>.Node node");
+      expect(signatureOf(`c.first.value = "x"`, "value")).toBe("String Node.value");
+      expect(signatureOf(`c.first.value = "x"`, "first")).toBe("Chain<String>.Node Chain.first");
+      expect(signatureOf(`run() { first.value`, "value")).toBe("String Node.value");
+      expect(signatureOf("next.get()", "get")).toBe("Node.String get()");
+      expect(signatureOf("node.set(", "set")).toBe("Node.void set(String value, Chain<String>.Node next)");
+
+      const open = source.replace("c.first.value = ", "c.first. ");
+      const items = lsp.getCompletions(URI, open, open.indexOf("c.first. ") + "c.first.".length);
+      expect(items.map((item) => item.detail)).toEqual(expect.arrayContaining(["String value", "Chain<String>.Node next", "String get()"]));
+    });
+
     it("keeps the last parameter active for a variable number of values", () => {
       const source = inMain(`String t = String.format("%d %d %d", 1, 2, 3);`);
       const help = lsp.getSignatureHelp(URI, source, source.indexOf(", 3") + 2);
