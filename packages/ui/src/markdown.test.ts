@@ -615,6 +615,40 @@ describe("Markdown emphasis", () => {
     }
   });
 
+  it.each([
+    ["(*z. B.*, *d. h.*, *usw.*)", "(z. B., d. h., usw.)"],
+    ["Siehe *Abb. 1.*: *Erklärung*, *z.B.*, *bzw.*; *oder*", "Siehe Abb. 1.: Erklärung, z.B., bzw.; oder"],
+    ["*Hinweis: Lies alles.*, dann starte.", "Hinweis: Lies alles., dann starte."],
+    ["(siehe **a)**)", "(siehe a))"],
+    ["(z. B. **a)** und **b)**) sowie (vgl. *a)* und *b)*)", "(z. B. a) und b)) sowie (vgl. a) und b))"],
+    ["(siehe **1)** und ***2)***)", "(siehe 1) und 2))"],
+    ["(siehe **Teil a)**, **Aufgabe 1) Start** (leicht))", "(siehe Teil a), Aufgabe 1) Start (leicht))"],
+    ["(**a) eins und b) zwei**), (**a) eins, b) so geht's**)", "(a) eins und b) zwei), (a) eins, b) so geht's)"],
+    ["(**a) Nutze *x* hier**) und (**b) Schreibe *y***)", "(a) Nutze x hier) und (b) Schreibe y)"],
+    ["(siehe **1a)**, **Teil ii)**, **a)–c)** und *a)/b)*)", "(siehe 1a), Teil ii), a)–c) und a)/b))"],
+    ["**Lese-**/ **Schreibzugriff**, **Ein-**/ und **Ausgabe**", "Lese-/ Schreibzugriff, Ein-/ und Ausgabe"],
+    ["**Ja**/ **Nein**, **Ja** /**Nein**, *a*/ *b*, *a*/ und", "Ja/ Nein, Ja /Nein, a/ b, a/ und"],
+    ["*der Pfad src/*", "der Pfad src/"],
+    ["*Ordner src/* und *Ordner lib/*", "Ordner src/ und Ordner lib/"],
+    ["*Kopiere src/* nach lib*", "Kopiere src/* nach lib"],
+  ])("formats a passage that stands on its own, whatever surrounds it: %s", (source, expected) => {
+    expect(inlineMarkdownToText(source)).toBe(expected);
+  });
+
+  it.each([
+    "print(f(**a) + g(**b))",
+    "f(*a, b) und t.*",
+    "f(*a) und t.*",
+    "print(*a, 2) und COUNT(*)",
+    "SELECT * FROM a und SELECT t.*, u.* FROM t",
+    "src/*.java und src/*.py",
+    "*p und src/*.java",
+    "/* siehe *a*/ dann",
+    "x = *p + f'c* d'",
+  ])("does not mistake the code %s for such a passage", (source) => {
+    expect(parseInlineMarkdown(source)).toEqual([text(source)]);
+  });
+
   it("formats bold text with code or quotes like plain bold text", () => {
     expect(inlineMarkdownToText("**>= 50 oder `x == 50`** und **Ordner `a` in src/**. „**>= 50**“ (**;**)")).toBe(
       ">= 50 oder x == 50 und Ordner a in src/. „>= 50“ (;)",
@@ -697,6 +731,8 @@ describe("Markdown emphasis", () => {
   it("stays fast for many unmatched markers", () => {
     const source = "*a **b ".repeat(15_000);
     expect(inlineMarkdownToText(source)).toBe(source);
+    const longPassage = 'Ein 5" Display (a) '.repeat(10_000);
+    expect(inlineMarkdownToText(`*${longPassage}Ende*`)).toBe(`${longPassage}Ende`);
   });
 });
 

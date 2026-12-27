@@ -84,11 +84,14 @@ const STRING_RES: Readonly<Record<string, readonly RegExp[]>> = {
 };
 /** Python string prefix such as in `f'...'` and `rb'...'`. */
 const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/u;
-/** Bold punctuation such as `**;**` or `**(**`; its brackets are not part of a pair. */
-const BOLD_SYMBOLS_RE = /\*\*([^\p{L}\p{N}\s*`"'„“”]+)\*\*(?![\p{L}\p{N}*/])/uy;
-
-/** A quotation mark on its own, as in `**"**`. It does not start a string. */
-const EMPHASIZED_QUOTE_RE = /(\*\*?)(["'„“”])\1(?![\p{L}\p{N}*"'“”])/uy;
+/** A passage without further asterisks, except in code: `*z. B.*` or `***Achtung***`. */
+const PASSAGE_RE = /(\*{1,3})(?![\s*])((?:`[^`]+`|[^*`])+)(?<!\s)\1(?!\*)/y;
+/** A bold passage may also contain operators and italic text: `**a) Nutze *x* oder 2*n**`. */
+const BOLD_PASSAGE_RE = /(\*\*)(?![\s*])((?:`[^`]+`|[^*`]|(?<!\*)\*(?!\*(?!\*(?!\*))))+)(?<!\s)\1(?!\*)/y;
+/** The bracket after `a`, `12`, `1a` or `ii` numbers a sub-task: `Teil a)`. */
+const ENUMERATOR_RE = /(?:^|[^\s,]\s+)(?:\p{L}|\d{1,2}\p{L}?|[ivx]{2,4})$/u;
+/** Further sub-tasks after the first one, as in `a), b)` and `a)–c)`. */
+const NEXT_ENUMERATOR_RE = /[\s,/+–-](?:\p{L}|\d{1,2}\p{L}?|[ivx]{2,4})$/u;
 
 /** One to three asterisks that may start or end bold (2) and italic (1) text. */
 interface EmphasisMarker {
@@ -116,6 +119,8 @@ type InlineToken = MarkdownInlineNode | InlineGroup | EmphasisMarker;
 interface Frame {
   readonly opener: string;
   readonly closer: string;
+  /** Whether the bracket follows a name, as in `f(…)`. */
+  readonly isCall: boolean;
   readonly tokens: InlineToken[];
 }
 
@@ -131,21 +136,6 @@ function appendNode<T extends { readonly type: string }>(
   }
 }
 
-/**
- * Reads `f'` in `f'(x)* und *g'` as a prime, not as the start of a string: a prime is followed by
- * a symbol, and the next quote is a prime of another single letter.
- */
-function isPrime(before: string, content: string): boolean {
-  if (before.endsWith("f") && content.startsWith("(")) {
-    return true;
-  }
-  return (
-    !/^(?:[^\s.(),;:!?=*+/|-]|\.\S)/.test(content) &&
-    /(?<![\p{L}\p{N}])\p{L}$/u.test(content) &&
-    !/^[^*]*(?<![^\s([{])\*+[^\s*]/.test(content)
-  );
-}
-
 /** Returns the content of the string that starts at `index`, or `null` if there is none. */
 function matchString(input: string, index: number): string | null {
   const quote = input[index] ?? "";
@@ -159,7 +149,8 @@ function matchString(input: string, index: number): string | null {
     pattern.lastIndex = index;
     const content = pattern.exec(input)?.[1];
     if (content !== undefined) {
-      return hasPrefix && isPrime(before, content) ? null : content;
+      // `f'(x)` is a derivative.
+      return hasPrefix && before.endsWith("f") && content.startsWith("(") ? null : content;
     }
   }
   return null;
@@ -177,11 +168,8 @@ function isSymbolPart(input: string, start: number, end: number): boolean {
   }
   const slashEndsWord = /[^\s([{<"'„,;]/.test(input[start - 2] ?? "");
   const wordFollowsSlash = /[^\s)\]}>"'“”.,;:!?]/.test(input[end + 1] ?? "");
-  // `src/*` and `src/*.java`, but `**src/**.` is bold and `*src/*` is italic.
-  const isWildcard =
-    end - start === 1 &&
-    /^[\s.]?$/.test(after) &&
-    !/(?:^|[\s(])\*[^\s*/][^\s*]*$/.test(input.slice(Math.max(0, start - 80), start));
+  // `src/*` and `src/*.java`
+  const isWildcard = end - start === 1 && /^[\s.]?$/.test(after);
   return (
     (before === "/" && (isWildcard || !slashEndsWord)) ||
     (after === "/" && !wordFollowsSlash) ||
@@ -189,9 +177,90 @@ function isSymbolPart(input: string, start: number, end: number): boolean {
   );
 }
 
+/**
+ * Whether the content of a passage stands on its own: no bracket or string starts or ends outside
+ * of it. The brackets of sub-tasks such as `a)` do not count, except in a call such as `f(*a)`.
+ */
+function isSelfContained(content: string, isCall: boolean): boolean {
+  if (/^[^\p{L}\p{N}\s]+$/u.test(content)) {
+    return true; // `**(**`, `**"**`
+  }
+  const closers: string[] = [];
+  let hasEnumerator = false;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i]!;
+    const before = content.slice(Math.max(0, i - 12), i);
+    const quoted = matchString(content, i);
+    if (ch === "`") {
+      i = Math.max(i, content.indexOf("`", i + 1));
+    } else if (quoted !== null) {
+      i += quoted.length + 1;
+    } else if (/["„“”]/.test(ch) || (ch === "'" && /(?:^|[^\p{L}\p{N}])$/u.test(before))) {
+      // `5"` is a unit, `geht's` and `u'` contain an apostrophe.
+      if (ch !== '"' || !/\d$/.test(before)) {
+        return false;
+      }
+    } else if (ch === "'" && STRING_PREFIX_RE.test(before) && /[^\s().,;:!?]/.test(content[i + 1] ?? " ")) {
+      return false;
+    } else if (ch in BRACKET_CLOSERS) {
+      closers.push(BRACKET_CLOSERS[ch]!);
+    } else if (/[)\]}]/.test(ch) && closers.pop() !== ch) {
+      const pattern = hasEnumerator ? NEXT_ENUMERATOR_RE : ENUMERATOR_RE;
+      if (closers.length > 0 || ch !== ")" || isCall || !pattern.test(before)) {
+        return false;
+      }
+      hasEnumerator = true;
+    }
+  }
+  return closers.length === 0;
+}
+
+/**
+ * Reads bold or italic text that stands on its own, whatever surrounds it. Everything that could
+ * be code, such as `*a*2` or `src/*.java`, is left to the rules for single markers.
+ */
+function matchPassage(input: string, index: number, isCall: boolean): { width: number; content: string } | null {
+  const pattern = /^\*\*(?!\*)/.test(input.slice(index, index + 3)) ? BOLD_PASSAGE_RE : PASSAGE_RE;
+  pattern.lastIndex = index;
+  const [source = "", marker = "", content = ""] = pattern.exec(input) ?? [];
+  const width = marker.length;
+  const rest = input.slice(index + source.length);
+  const before = input.slice(Math.max(0, index - 2), index);
+  if (
+    source === "" ||
+    !/(?:^|[\s([{]|(?:^|[\s*)])\/)$/.test(before) ||
+    /^["'„“”`*]/.test(rest) ||
+    OPERAND_START_RE.test(rest) ||
+    // `/*x*/`, `**/**/*.java`
+    (rest.startsWith("/") && (before.endsWith("/") || content.startsWith("/"))) ||
+    // `**kwargs und /** Doku */`, `**= 2`
+    /\s\/$|^=\s/.test(content) ||
+    // `*b **c***`: the last asterisk belongs to the text around the passage.
+    (content.endsWith("*") && !/(?:^|[\s(])\*[^\s*][^*]*\*$/.test(content))
+  ) {
+    return null;
+  }
+  if (width === 1) {
+    const isCode =
+      // `*, t.*`, `*.java und Main*`, `*/*`, `*p; import java.util.*`, `*p und t.*`, but `*d. h.*`
+      /^(?:[)\]},;/]|\.\p{L})|\p{L}{2}\.\p{L}{2,}\.$|(?<!\p{L}\.)\s\p{Ll}\.$/u.test(content) ||
+      // `*p und src/*.java`
+      /^\.\p{L}/u.test(rest) ||
+      // `/* siehe *a*/`
+      rest === "/" ||
+      (rest.startsWith("/") && /\/\*(?!\*\S)/.test(input.slice(Math.max(0, index - 200), index))) ||
+      // `*Kopiere src/* nach lib*`
+      (content.endsWith("/") && /\s/.test(content) && !/^[^*]*(?:$|(?<=[\s(])\*+[\p{L}\p{N}`])/u.test(rest));
+    if (isCode) {
+      return null;
+    }
+  }
+  return isSelfContained(content, isCall) ? { width, content } : null;
+}
+
 /** Splits the input into code, links, strings, brackets, emphasis markers and the text between them. */
 function tokenizeInline(input: string): InlineToken[] {
-  const root: Frame = { opener: "", closer: "", tokens: [] };
+  const root: Frame = { opener: "", closer: "", isCall: false, tokens: [] };
   const frames = [root];
   const add = (token: InlineToken): void => appendNode(frames.at(-1)!.tokens, token);
   /** Turns the brackets from `index` on into text because they are never closed. */
@@ -233,19 +302,16 @@ function tokenizeInline(input: string): InlineToken[] {
 
     // Bold and italic: **text**, *text*
     if (ch === "*") {
-      BOLD_SYMBOLS_RE.lastIndex = i;
-      const symbols = /[^\s([{"'„“]/.test(input[i - 1] ?? "") ? undefined : BOLD_SYMBOLS_RE.exec(input)?.[1];
-      if (symbols !== undefined) {
-        add({ type: "bold", children: [{ type: "text", value: symbols }] });
-        i += symbols.length + 4;
-        continue;
-      }
-      EMPHASIZED_QUOTE_RE.lastIndex = i;
-      const quoted = /[^\s(]/.test(input[i - 1] ?? "") ? null : EMPHASIZED_QUOTE_RE.exec(input);
-      if (quoted !== null) {
-        const [source, marker, value = ""] = quoted;
-        add({ type: marker === "**" ? "bold" : "italic", children: [{ type: "text", value }] });
-        i += source.length;
+      const passage = matchPassage(input, i, frames.at(-1)!.isCall);
+      if (passage !== null) {
+        const { width, content } = passage;
+        let nodes = resolveEmphasis(tokenizeInline(content), false);
+        if (width > 1) {
+          nodes = [{ type: "bold", children: nodes }];
+        }
+        nodes = width === 2 ? nodes : [{ type: "italic", children: nodes }];
+        nodes.forEach(add);
+        i += content.length + 2 * width;
         continue;
       }
       const start = i;
@@ -296,15 +362,11 @@ function tokenizeInline(input: string): InlineToken[] {
     i += 1;
     const closer = BRACKET_CLOSERS[ch];
     if (closer !== undefined && frames.length <= MAX_NESTING) {
-      frames.push({ opener: ch, closer, tokens: [] });
+      const isCall = frames.at(-1)!.isCall || OPERAND_END_RE.test(input[i - 2] ?? "");
+      frames.push({ opener: ch, closer, isCall, tokens: [] });
       continue;
     }
-    // The first bracket of `**a) Text**)` ends nothing.
-    const isEnumerator =
-      ch === ")" &&
-      /^\s(?:`[^`]*`|\([^()]*\)|[^()`])*\)/.test(input.slice(i, i + 300)) &&
-      /(?:^|[\s(])\*{1,3}(?:[a-zA-Z]|\d{1,2})$/.test(input.slice(Math.max(0, i - 7), i - 1));
-    if (isEnumerator || !/[)\]}]/.test(ch) || !closeFrame(ch)) {
+    if (!/[)\]}]/.test(ch) || !closeFrame(ch)) {
       add({ type: "text", value: ch });
     }
   }
