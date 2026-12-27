@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
-import { syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree } from "@codemirror/language";
 import { highlightTree } from "@lezer/highlight";
 import {
   getDefaultTabSize,
@@ -35,6 +35,10 @@ function contrastRatio(fgHex: string, bgHex: string): number {
 }
 
 describe("language-extensions (Issue #45)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("resolves explicit language and filePath extensions accurately", () => {
     expect(resolveEditorLanguage({ language: "java", filePath: "index.html" })).toBe("java");
     expect(resolveEditorLanguage({ filePath: "Main.java" })).toBe("java");
@@ -71,13 +75,19 @@ describe("language-extensions (Issue #45)", () => {
 
   for (const [lang, code] of samples) {
     it(`produces highlighted syntax tokens for ${lang}`, () => {
+      // CodeMirror stops its initial parse after 20 ms of wall-clock time. Every clock read jumps
+      // ahead by 1 s, so the test behaves as on a heavily loaded machine.
+      let now = 0;
+      vi.spyOn(Date, "now").mockImplementation(() => (now += 1000));
+
       const state = EditorState.create({
         doc: code,
         extensions: [getLanguageExtension(lang)],
       });
-      const tree = syntaxTree(state);
+      const tree = ensureSyntaxTree(state, code.length, Number.POSITIVE_INFINITY);
+      expect(tree).not.toBeNull();
       const classes = new Set<string>();
-      highlightTree(tree, oideHighlightStyle, (_from, _to, cls) => {
+      highlightTree(tree!, oideHighlightStyle, (_from, _to, cls) => {
         if (cls.length > 0) {
           classes.add(cls);
         }
