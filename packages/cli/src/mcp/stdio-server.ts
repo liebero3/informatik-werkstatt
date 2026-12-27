@@ -72,7 +72,7 @@ const ALL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "oide_create_hint_drafts",
-    description: "Create anchored hint drafts (default visibility: 'draft') for pseudonymized submissions. In targetRef use filePath, lines and columns exactly as oide_list_submissions returned them; the server maps them back to the original file. Do not copy placeholders such as 'Person 1' into the hint text.",
+    description: "Create anchored hint drafts (default visibility: 'draft') for pseudonymized submissions. In targetRef use filePath, lines and columns exactly as oide_list_submissions returned them; the server maps them back to the original file. Do not copy placeholders such as 'Person1' into the hint text.",
     requiredScope: "hints:draft",
     inputSchema: {
       type: "object",

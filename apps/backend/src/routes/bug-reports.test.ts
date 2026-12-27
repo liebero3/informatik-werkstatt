@@ -256,7 +256,7 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
         )
         .get(),
     ) as { sha: string; title: string };
-    expect(stored.title).toBe("Fehler bei Person 2");
+    expect(stored.title).toBe("Fehler bei Person2 Nachname2");
     const bundle = JSON.parse(
       (await backend.casStore.get(stored.sha)).data.toString("utf8"),
     ) as ReproBundleV1;
@@ -299,7 +299,7 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
         )
         .get(),
     ) as { sha: string; title: string };
-    expect(report.title).toMatch(/^Autor: Person \d, /);
+    expect(report.title).toMatch(/^Autor: Person\d, /);
     expect(report.title).not.toMatch(/zoe|fremd/i);
     const labelledBundle = (await backend.casStore.get(report.sha)).data.toString("utf8");
     expect(labelledBundle).toContain("[REDACTED_USER]");
@@ -402,7 +402,7 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     expect(bundle.statusCode).toBe(200);
     const { diagnostics } = bundle.json() as ReproBundleV1;
     expect(diagnostics.map((item) => item.severity)).toEqual(["info", "hint"]);
-    expect(diagnostics[0]!.messageDe).toBe("Person 2 fragen");
+    expect(diagnostics[0]!.messageDe).toBe("Person2 fragen");
     expect(bundle.body).not.toContain("Ben ");
   });
 

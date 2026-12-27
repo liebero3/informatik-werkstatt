@@ -383,7 +383,8 @@ export function registerAuthRoutes(
       },
     },
     async (request, reply) => {
-      if (request.authContext!.principal.sessionScope.kind === "exam_only") {
+      const { principal } = request.authContext!;
+      if (principal.sessionScope.kind === "exam_only" || principal.examLockAttemptId !== undefined) {
         return reply.code(403).send({
           code: "exam_mode_persistence_forbidden",
           message: "The objection to AI feedback cannot be changed during an exam session",

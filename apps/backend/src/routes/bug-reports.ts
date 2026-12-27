@@ -137,7 +137,7 @@ function redactCoursemates(
   const renamed = new Map(files.map((file) => [file.originalPath, file.path]));
   const redactDeep = (value: unknown): unknown => {
     if (typeof value === "string") {
-      return renamed.get(value) ?? pseudonymizer.redactText(value, "prose");
+      return renamed.get(value) ?? pseudonymizer.redactText(value);
     }
     if (Array.isArray(value)) {
       return value.map(redactDeep);
@@ -338,10 +338,7 @@ export function registerBugReportRoutes(
       );
       const scrubbedSummary =
         body.summary !== undefined
-          ? pseudonymizer.redactText(
-              scrubPiiText(body.summary, extraRedactions, userRe),
-              "prose",
-            )
+          ? pseudonymizer.redactText(scrubPiiText(body.summary, extraRedactions, userRe))
           : undefined;
 
       // Determine exam quarantine status from session lock or active writing attempt.
