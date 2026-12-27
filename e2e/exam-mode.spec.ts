@@ -111,6 +111,7 @@ const banner = (page: Page) => page.getByRole("status", { name: "Prüfungsmodus"
 const editor = (page: Page) => page.locator(".cm-editor .cm-content").first();
 const homeButton = (page: Page) => page.getByRole("button", { name: "Startseite", exact: true });
 const homeView = (page: Page) => page.locator('header[aria-label="Startseite"]');
+const saveStatus = (page: Page) => page.getByRole("contentinfo", { name: "Statusleiste" });
 const unsaved = (page: Page) => page.getByRole("alert", { name: "Noch nicht gespeichert" });
 
 /** In narrow windows the start page is in the overflow menu. */
@@ -317,6 +318,51 @@ test.describe("Assignments in exam mode (#212)", () => {
     await expect(homeView(page)).toBeVisible();
     await page.goBack();
     await expect(editor(page)).toContainText("# zweiter Versuch");
+  });
+
+  test("a slow save that arrives after all settles the question and the status", async ({ page }) => {
+    const task = await createTask(page, "exam");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, task.url);
+    await expect(banner(page)).toBeVisible();
+    const release = await hold(page, SAVE_URL);
+    // Leaving joins the autosave that is already on its way.
+    const autosave = page.waitForRequest((request) => request.method() === "PUT");
+    await type(page, "# langsam");
+    await autosave;
+    await goHome(page);
+    await expect(unsaved(page)).toBeVisible();
+    release();
+    await expect(unsaved(page)).toHaveCount(0);
+    await expect(saveStatus(page)).toContainText("Gespeichert");
+    await expect(editor(page)).toContainText("# langsam");
+  });
+
+  test("the status keeps naming a file that is not saved while another one is", async ({ page }) => {
+    const task = await createTask(page, "practice", {
+      moduleKind: "java",
+      starterFiles: [
+        { path: "Main.java", content: "public class Main {}\n" },
+        { path: "Hilfe.java", content: "class Hilfe {}\n" },
+      ],
+    });
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await openAndLogIn(page, task.url);
+    await page.getByRole("tab", { name: /Hilfe\.java/ }).click();
+    await page.route(SAVE_URL, (route) =>
+      route.request().postData()?.includes("class Hilfe")
+        ? route.fulfill({ status: 503, json: {} })
+        : route.fallback(),
+    );
+    await type(page, "// offen");
+    await expect(saveStatus(page)).toContainText("Speicherfehler");
+    await page.getByRole("tab", { name: /Main\.java/ }).click();
+    const saved = page.waitForResponse(
+      (response) => response.request().method() === "PUT" && response.ok(),
+    );
+    await type(page, "// fertig");
+    await saved;
+    await expect(saveStatus(page)).toContainText("Speicherfehler");
   });
 
   for (const answer of ["error", "none"] as const) {

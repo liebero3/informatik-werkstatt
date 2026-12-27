@@ -796,6 +796,8 @@ describe("SaveEngine requests without an answer (#212)", () => {
       readonly body: FileSaveRequest;
       readonly signal: AbortSignal;
       readonly answer: (version: number) => void;
+      readonly reply: (response: Response) => void;
+      readonly fail: () => void;
     }[] = [];
     const fetchMock = vi.fn(
       (_url: string | URL | Request, init?: RequestInit) =>
@@ -805,6 +807,8 @@ describe("SaveEngine requests without an answer (#212)", () => {
           requests.push({
             body: JSON.parse(String(init!.body)) as FileSaveRequest,
             signal,
+            reply: resolve,
+            fail: () => reject(new TypeError("Failed to fetch")),
             answer: (version) =>
               resolve(
                 jsonResponse({
@@ -818,7 +822,12 @@ describe("SaveEngine requests without an answer (#212)", () => {
         }),
     );
     const sendKeepalive = vi.fn();
-    const events = { onSaved: vi.fn(), onError: vi.fn() };
+    const events = {
+      onSaved: vi.fn(),
+      onError: vi.fn(),
+      onConflict: vi.fn(),
+      onExamLateSave: vi.fn(),
+    };
     const journal = new MemoryOnlyDirtyJournal();
     const engine = new SaveEngine({
       sharedDevice: true,
@@ -859,6 +868,124 @@ describe("SaveEngine requests without an answer (#212)", () => {
     requests[0]!.answer(2);
     expect((await joined).ok).toBe(true);
     expect(engine.hasPendingOrFailedChanges("ws_1")).toBe(false);
+    engine.dispose();
+  });
+
+  const answerWith = (outcome: FileSaveResponse["outcome"], status: number) =>
+    jsonResponse({ outcome, version: 2, contentSha256: SHA, showcaseOptOut: false }, status);
+
+  it.each([
+    ["onSaved", null, (r) => r.answer(2)],
+    ["onError", "error", (r) => r.reply(new Response("", { status: 503 }))],
+    ["onError", "error", (r) => r.reply(new Response("{}", { status: 200 }))],
+    ["onError", "error", (r) => r.fail()],
+    ["onConflict", "conflict", (r) => r.reply(answerWith("conflict", 409))],
+    ["onExamLateSave", "frozen", (r) => r.reply(answerWith("exam_late_save", 423))],
+  ] satisfies [
+    "onSaved" | "onError" | "onConflict" | "onExamLateSave",
+    string | null,
+    (request: ReturnType<typeof createHangingEngine>["requests"][number]) => void,
+  ][])("%s comes once everything is settled, also after flushAll has joined (%s)", async (
+    event,
+    failure,
+    respond,
+  ) => {
+    const { engine, requests, events } = createHangingEngine();
+    const seen: unknown[] = [];
+    events[event].mockImplementation(() => {
+      const { inFlight, dirty, lastFailureKind } = engine.getFileState("ws_1", "f_1")!;
+      const pending = engine.hasPendingOrFailedChanges("ws_1");
+      seen.push({ inFlight, dirty, lastFailureKind, pending });
+    });
+    engine.markDirty("ws_1", "f_1", "v2");
+    void engine.flushAll("ws_1");
+    const joined = engine.flushAll("ws_1");
+    respond(requests[0]!);
+    await joined;
+    const isFailed = failure !== null;
+    expect(seen).toEqual([
+      { inFlight: false, dirty: isFailed, lastFailureKind: failure, pending: isFailed },
+    ]);
+    expect(engine.getFailureKind("ws_1")).toBe(failure);
+    expect(requests).toHaveLength(1);
+    engine.dispose();
+  });
+
+  it("reports a save the server keeps calling outdated as failed", async () => {
+    const onError = vi.fn();
+    const fetchMock = vi.fn(async () => answerWith("stale_client_seq", 409));
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient: new AuthClient({ initialAccessToken: "oides_outdated_test_1234" }),
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: fetchMock,
+      maxStaleSeqRetries: 1,
+      onError,
+    });
+    engine.markDirty("ws_1", "f_1", "v2");
+    expect((await engine.flushAll("ws_1")).failedFileIds).toEqual(["f_1"]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenCalledTimes(1);
+    engine.dispose();
+  });
+
+  it("saves text typed while the previous save is being reported, one request at a time", async () => {
+    const { engine, requests, events } = createHangingEngine();
+    events.onSaved.mockImplementationOnce(() => {
+      engine.markDirty("ws_1", "f_1", "v3");
+      void engine.flushFile("ws_1", "f_1");
+    });
+    engine.markDirty("ws_1", "f_1", "v2");
+    const flushed = engine.flushAll("ws_1");
+    requests[0]!.answer(2);
+    expect((await flushed).ok).toBe(false);
+    expect(requests.map((request) => request.body.content)).toEqual(["v2", "v3"]);
+
+    engine.markDirty("ws_1", "f_1", "v4");
+    const second = engine.flushAll("ws_1");
+    expect(requests).toHaveLength(2);
+    requests[1]!.answer(3);
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2]!.body).toMatchObject({ content: "v4", expectedVersion: 3 });
+    requests[2]!.answer(4);
+    expect((await second).ok).toBe(true);
+    engine.dispose();
+  });
+
+  it("does not call text saved that was typed while the journal was being cleared", async () => {
+    const { engine, requests, events, journal } = createHangingEngine();
+    const pending: boolean[] = [];
+    events.onSaved.mockImplementation(() => {
+      pending.push(engine.hasPendingOrFailedChanges("ws_1"));
+    });
+    const clear = journal.delete.bind(journal);
+    vi.spyOn(journal, "delete").mockImplementationOnce(async (...args) => {
+      await clear(...args);
+      engine.markDirty("ws_1", "f_1", "v3");
+    });
+    engine.markDirty("ws_1", "f_1", "v2");
+    const flushed = engine.flushAll("ws_1");
+    requests[0]!.answer(2);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(pending).toEqual([true]);
+    expect((await journal.listAll()).map((entry) => entry.content)).toEqual(["v3"]);
+    requests[1]!.answer(3);
+    expect((await flushed).ok).toBe(true);
+    expect(pending).toEqual([true, false]);
+    engine.dispose();
+  });
+
+  it("reports nothing for a file dropped while its save was being completed", async () => {
+    const { engine, requests, events, journal } = createHangingEngine();
+    vi.spyOn(journal, "delete").mockImplementationOnce(async () => {
+      engine.discardChanges("ws_1");
+    });
+    engine.markDirty("ws_1", "f_1", "v2");
+    const flushed = engine.flushAll("ws_1");
+    requests[0]!.answer(2);
+    await flushed;
+    expect(events.onSaved).not.toHaveBeenCalled();
     engine.dispose();
   });
 

@@ -121,7 +121,6 @@ interface InternalFileState {
   lastCollectedNativeSeq: number | null;
   dirty: boolean;
   inFlight: boolean;
-  pendingFlush: boolean;
   /** Aborts the running request; `null` while none is running. */
   request: AbortController | null;
   priority: FileSavePriority;
@@ -272,7 +271,6 @@ export class SaveEngine {
       lastCollectedNativeSeq: null,
       dirty: false,
       inFlight: false,
-      pendingFlush: false,
       request: null,
       priority: input.priority ?? "practice_code",
       debounceTimer: null,
@@ -283,7 +281,7 @@ export class SaveEngine {
 
   /**
    * Unregisters a deleted or removed file from the save engine, canceling any
-   * pending debounce timer, clearing `pendingFlush`/`dirty` flags, and removing
+   * pending debounce timer, clearing the `dirty` flag, and removing
    * its `DirtyJournal` entry so deleted files never trigger follow-up 404 saves.
    */
   unregisterFile(fileId: string): void;
@@ -313,7 +311,6 @@ export class SaveEngine {
         state.debounceTimer = null;
       }
       state.dirty = false;
-      state.pendingFlush = false;
       this.droppedSeqs.set(key, state.clientSeq);
       this.files.delete(key);
       this.activeFlushes.delete(key);
@@ -345,7 +342,6 @@ export class SaveEngine {
         state.debounceTimer = null;
       }
       state.dirty = false;
-      state.pendingFlush = false;
       this.droppedSeqs.set(key, state.clientSeq);
       this.files.delete(key);
       this.activeFlushes.delete(key);
@@ -414,7 +410,6 @@ export class SaveEngine {
       if (
         state.dirty ||
         state.inFlight ||
-        state.pendingFlush ||
         state.lastFailureKind !== null
       ) {
         return true;
@@ -441,13 +436,22 @@ export class SaveEngine {
       if (
         state.dirty ||
         state.inFlight ||
-        state.pendingFlush ||
         state.lastFailureKind === "error"
       ) {
         return true;
       }
     }
     return false;
+  }
+
+  /** The most serious failure among the files of a workspace; `null` while none has failed. */
+  getFailureKind(workspaceId: string): FileSaveFailureKind | null {
+    const kinds = new Set(
+      [...this.files.values()].flatMap((state) =>
+        state.workspaceId === workspaceId ? [state.lastFailureKind] : [],
+      ),
+    );
+    return (["conflict", "frozen", "error"] as const).find((kind) => kinds.has(kind)) ?? null;
   }
 
   /**
@@ -471,7 +475,6 @@ export class SaveEngine {
         lastCollectedNativeSeq: null,
         dirty: false,
         inFlight: false,
-        pendingFlush: false,
         request: null,
         priority: "practice_code",
         debounceTimer: null,
@@ -502,7 +505,7 @@ export class SaveEngine {
       });
 
     if (state.inFlight) {
-      state.pendingFlush = true;
+      // The running save goes on until nothing is dirty any more.
       return;
     }
 
@@ -556,7 +559,6 @@ export class SaveEngine {
     }
 
     if (state.inFlight) {
-      state.pendingFlush = true;
       return this.activeFlushes.get(key) ?? null;
     }
 
@@ -618,7 +620,6 @@ export class SaveEngine {
       } else if (
         state.dirty ||
         state.inFlight ||
-        state.pendingFlush ||
         state.lastFailureKind === "error"
       ) {
         failedFileIds.push(state.fileId);
@@ -757,7 +758,7 @@ export class SaveEngine {
       if (ack.version > state.expectedVersion) {
         state.expectedVersion = ack.version;
       }
-      if (matchesLatestLocalEdit && !state.inFlight && !state.pendingFlush) {
+      if (matchesLatestLocalEdit && !state.inFlight) {
         if (state.debounceTimer !== null) {
           clearTimeout(state.debounceTimer);
           state.debounceTimer = null;
@@ -774,6 +775,9 @@ export class SaveEngine {
             fileId: ack.fileId,
             error,
           });
+        }
+        if (this.files.get(makeFileKey(ack.workspaceId, ack.fileId)) !== state) {
+          return;
         }
         this.onSaved?.({
           workspaceId: ack.workspaceId,
@@ -863,11 +867,22 @@ export class SaveEngine {
     state: InternalFileState,
   ): Promise<FileSaveResponse | null> {
     let lastResponse: FileSaveResponse | null = null;
+    // Called after the loop, so listeners find the final state and can start a new save.
+    let reportResult = (): void => {};
+    const failWith = (error: unknown, httpStatus?: number): void => {
+      state.lastFailureKind = "error";
+      reportResult = () =>
+        this.onError?.({
+          workspaceId: state.workspaceId,
+          fileId: state.fileId,
+          error,
+          ...(httpStatus !== undefined ? { httpStatus } : {}),
+        });
+    };
     state.inFlight = true;
 
     try {
       while (!this.disposed && state.dirty && this.files.get(key) === state) {
-        state.pendingFlush = false;
         const sentSeq = state.clientSeq;
         const sentContent = state.content;
 
@@ -911,13 +926,8 @@ export class SaveEngine {
           if (this.files.get(key) !== state) {
             return lastResponse;
           }
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error,
-          });
-          return lastResponse;
+          failWith(error);
+          break;
         } finally {
           state.request = null;
         }
@@ -927,24 +937,13 @@ export class SaveEngine {
         }
 
         if (!response.ok && response.status !== 409 && response.status !== 423) {
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error: new Error(`File save failed with HTTP ${response.status}`),
-            httpStatus: response.status,
-          });
-          return lastResponse;
+          failWith(new Error(`File save failed with HTTP ${response.status}`), response.status);
+          break;
         }
 
         if (!Value.Check(FileSaveResponseSchema, parsedBody)) {
-          state.lastFailureKind = "error";
-          this.onError?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            error: new Error("Invalid FileSaveResponse payload from server"),
-          });
-          return lastResponse;
+          failWith(new Error("Invalid FileSaveResponse payload from server"));
+          break;
         }
 
         const data: FileSaveResponse = parsedBody;
@@ -970,24 +969,25 @@ export class SaveEngine {
             }
           }
 
-          const isDone = state.clientSeq === sentSeq && !state.pendingFlush;
-          if (isDone) {
-            // Before the report, so listeners asking for pending changes get the final answer.
-            state.inFlight = false;
+          if (this.files.get(key) !== state) {
+            return lastResponse;
           }
-          this.onSaved?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            outcome,
-            version: data.version,
-            contentSha256: data.contentSha256,
-            showcaseOptOut: data.showcaseOptOut,
-          });
-
-          if (isDone) {
-            break;
+          const reportSaved = () =>
+            this.onSaved?.({
+              workspaceId: state.workspaceId,
+              fileId: state.fileId,
+              outcome,
+              version: data.version,
+              contentSha256: data.contentSha256,
+              showcaseOptOut: data.showcaseOptOut,
+            });
+          if (state.dirty) {
+            // Typed since the request was sent, perhaps while the journal was being cleared.
+            reportSaved();
+            continue;
           }
-          continue;
+          reportResult = reportSaved;
+          break;
         }
 
         if (outcome === "stale_client_seq") {
@@ -1001,7 +1001,7 @@ export class SaveEngine {
 
           state.staleSeqRetries += 1;
           if (state.staleSeqRetries > this.maxStaleSeqRetries) {
-            state.lastFailureKind = "error";
+            failWith(new Error("Server keeps rejecting the save as outdated"));
             break;
           }
 
@@ -1015,27 +1015,29 @@ export class SaveEngine {
         if (outcome === "conflict") {
           state.lastFailureKind = "conflict";
           // Preserve user's local draft untouched; stop flushing until UI resolves conflict.
-          this.onConflict?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            localContent: state.content,
-            serverContent: data.serverContent,
-            serverVersion: data.serverVersion ?? data.version,
-            conflictBackupArtifactId: data.conflictBackupArtifactId,
-          });
+          reportResult = () =>
+            this.onConflict?.({
+              workspaceId: state.workspaceId,
+              fileId: state.fileId,
+              localContent: state.content,
+              serverContent: data.serverContent,
+              serverVersion: data.serverVersion ?? data.version,
+              conflictBackupArtifactId: data.conflictBackupArtifactId,
+            });
           break;
         }
 
         if (outcome === "exam_late_save") {
           state.lastFailureKind = "frozen";
           // Preserve local text without losing it; notify UI that exam is frozen.
-          this.onExamLateSave?.({
-            workspaceId: state.workspaceId,
-            fileId: state.fileId,
-            localContent: state.content,
-            serverVersion: data.version,
-            contentSha256: data.contentSha256,
-          });
+          reportResult = () =>
+            this.onExamLateSave?.({
+              workspaceId: state.workspaceId,
+              fileId: state.fileId,
+              localContent: state.content,
+              serverVersion: data.version,
+              contentSha256: data.contentSha256,
+            });
           break;
         }
 
@@ -1043,9 +1045,9 @@ export class SaveEngine {
       }
     } finally {
       state.inFlight = false;
-      state.pendingFlush = false;
     }
 
+    reportResult();
     return lastResponse;
   }
 }

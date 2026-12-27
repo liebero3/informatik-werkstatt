@@ -1057,10 +1057,14 @@ function IdeApp() {
             return;
           }
           setBeamerOptOut(evt.showcaseOptOut);
-          if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === true) {
-            return;
+          const engine = saveEngineRef.current;
+          const failure = engine?.getFailureKind(evt.workspaceId) ?? null;
+          if (failure !== null) {
+            // Another file is still not saved, which „Speichert…“ would hide.
+            setSaveState(failure === "frozen" ? "exam_frozen" : failure);
+          } else if (engine?.hasPendingOrFailedChanges(evt.workspaceId) !== true) {
+            setSaveState("saved");
           }
-          setSaveState("saved");
         },
         onConflict: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
