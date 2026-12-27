@@ -278,6 +278,39 @@ describe("Markdown lists", () => {
     expect(parse("```x``` ist Code", "1. Eins")[1]).toEqual(list);
   });
 
+  it("reads the lines after less indented code like the lines before it", () => {
+    const code = (value: string) => ({ type: "code_block", language: "python", code: value });
+    expect(parse("1. Eins", "   ```python", "def f():", "    return 1", "   ```", "   ### Teil", "   - a", "2. Zwei")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [
+          [
+            text("Eins"),
+            code("def f():\n    return 1"),
+            { type: "heading", level: 3, children: [text("Teil")] },
+            { type: "list", ordered: false, items: [[text("a")]] },
+          ],
+          [text("Zwei")],
+        ],
+      },
+    ]);
+    expect(parse("1. - ```python", "x = 1", "   ```", "   - B", "2. Zwei")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [[{ type: "list", ordered: false, items: [[code("x = 1")], [text("B")]] }], [text("Zwei")]],
+      },
+    ]);
+    expect(parse("1. ```python", "   if x:", "       y()", "```", "   ### Teil")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [[code("if x:\n    y()"), { type: "heading", level: 3, children: [text("Teil")] }]],
+      },
+    ]);
+  });
+
   it("keeps code intact when it is indented less than its list item", () => {
     const [list, ...rest] = parse("1. a", "   ```", "if x:", "    y()", "   ```", "2. b");
     expect(rest).toEqual([]);
@@ -453,6 +486,43 @@ describe("Markdown emphasis", () => {
     "*a **b ".repeat(5_000) + "b** a* ".repeat(5_000),
   ])("survives extremely nested emphasis (case %#)", (source) => {
     expect(() => markdownToText(source)).not.toThrow();
+  });
+
+  it("keeps asterisks in two strings, whatever kind of strings they are", () => {
+    const quotes = [['"', '"'], ["'", "'"], ["„", "“"], ["„", '"'], ['f"', '"'], ["f'", "'"], ["rb'", "'"], ["r'\\d ", "'"], ["r'.", "'"]];
+    for (const [open, close] of quotes) {
+      for (const marker of ["*", "**"]) {
+        for (const joint of [" und ", " + ", ", "]) {
+          for (const [first, second] of [[`a ${marker}b`, `c${marker} d`], [`${marker}b`, `c${marker}`], [marker, marker]]) {
+            for (const [before, after] of [["", ""], ["f(", ")"], [`Nutze ${marker}kw und `, ""], [`x = ${marker}p + `, "."]]) {
+              const source = `${before}${open}${first}${close}${joint}${open}${second}${close}${after}`;
+              expect(parseInlineMarkdown(source)).toEqual([text(source)]);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it.each([
+    "Nutze **kwargs und /** Doku */",
+    "x **= 2 und /** Doku */",
+    "f(**a, x = /** Doku */)",
+    "Nutze **kwargs und „**“",
+    "x *= 2 und t.*",
+    "x **= 2 und **y",
+  ])("keeps the double asterisks of %s", (source) => {
+    expect(parseInlineMarkdown(source)).toEqual([text(source)]);
+  });
+
+  it("formats bold text with code or quotes like plain bold text", () => {
+    expect(inlineMarkdownToText("**>= 50 oder `x == 50`** und **Ordner `a` in src/**. „**>= 50**“ (**;**)")).toBe(
+      ">= 50 oder x == 50 und Ordner a in src/. „>= 50“ (;)",
+    );
+    expect(inlineMarkdownToText("*>= 50* und *“Zitat”*")).toBe(">= 50 und “Zitat”");
+    expect(inlineMarkdownToText("**f'** und **g'**, **f'(x)** und **g'(x)**, **(** und **)**")).toBe(
+      "f' und g', f'(x) und g'(x), ( und )",
+    );
   });
 
   it.each([

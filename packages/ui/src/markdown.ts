@@ -67,8 +67,10 @@ const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
 const STRAIGHT_QUOTE_RE = /["']/;
 /** Python string prefix such as in `f"..."` and `rb'...'`. */
 const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/iu;
-/** Bold text without further asterisks or code. */
-const PLAIN_BOLD_RE = /\*\*([^\s*`]|[^\s*`][^*`]*[^\s*`])\*\*(?=\s|$|[-–—.,:;!?…)“”|](?!\p{N}))/uy;
+/** What follows the quote in `r'\\d'` or `r'.*'`, but not in `f'(x)` or at the end of `f'.`. */
+const STRING_START_RE = /^(?:[^\s.(),;:!?=*]|\.\S)/;
+/** Bold punctuation such as `**;**` or `**(**`; its brackets are not part of a pair. */
+const BOLD_SYMBOLS_RE = /\*\*([^\p{L}\p{N}\s*`"'„“”]+)\*\*(?![\p{L}\p{N}*/])/uy;
 const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
 /** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
@@ -142,7 +144,7 @@ class ScopeTracker {
       // `geht's` and `f'(x)` contain an apostrophe and `5"` a unit, but `f'...'` is a string.
       const next = this.input[index + 1] ?? "";
       const startsString =
-        /[\p{L}\p{N}_{]/u.test(next) &&
+        STRING_START_RE.test(this.input.slice(index + 1, index + 3)) &&
         STRING_PREFIX_RE.test(this.input.slice(Math.max(0, index - 3), index));
       const afterWord =
         (ch === "'" ? WORD_RE : /\d/).test(this.input[index - 1] ?? "") && !startsString;
@@ -180,10 +182,10 @@ function isSymbolPart(input: string, start: number, end: number): boolean {
   }
   const slashEndsWord = /[^\s([{<"'„,;]/.test(input[start - 2] ?? "");
   const wordFollowsSlash = /[^\s)\]}>"'“”.,;:!?]/.test(input[end + 1] ?? "");
-  // `src/*`, but `**src/**` is bold.
-  const isWildcard = end - start === 1 && !/\S/.test(after);
+  // `src/*` and `src/*.java`, but `**src/**.` is bold.
+  const isWildcard = end - start === 1 && /^[\s.]?$/.test(after);
   return (
-    (before === "/" && (after === "." || isWildcard || !slashEndsWord)) ||
+    (before === "/" && (isWildcard || !slashEndsWord)) ||
     (after === "/" && !wordFollowsSlash)
   );
 }
@@ -206,7 +208,13 @@ function classifyMarker(
   const precedesOperand =
     OPERAND_START_RE.test(input.slice(end, end + 2)) || (quoteAfter && !scopes.isQuoteOpen(after));
   const followsText = /[^\s([{<„]/.test(before) && !(quoteBefore && scopes.isQuoteOpen(before));
-  const precedesText = /[^\s)\]}>“”,;]/.test(after) && !(quoteAfter && scopes.isQuoteOpen(after));
+  // `**>= 50**` is bold, but `(**)` and `„**“` are symbols.
+  const isEnclosed = /^(?:\(\)|\[\]|\{\}|<>|„[“”]|[([{<„][,;])$/.test(before + after);
+  const precedesText =
+    (end - start === 1 ? /[^\s)\]},;]/ : /\S/).test(after) &&
+    !/^=\s/.test(input.slice(end, end + 2)) && // `x *= 2`
+    !isEnclosed &&
+    !(quoteAfter && scopes.isQuoteOpen(after));
   const isLiteral = isSymbolPart(input, start, end);
   return {
     type: "marker",
@@ -222,32 +230,6 @@ function classifyMarker(
     // `**Achtung:**Text` is common although a space is missing.
     canEnd: !isLiteral && followsText && (!precedesOperand || /[.:!?]/.test(before)),
   };
-}
-
-function isBalanced(text: string): boolean {
-  const open: string[] = [];
-  for (const ch of text) {
-    const closer = BRACKET_CLOSERS[ch];
-    if (closer !== undefined) {
-      open.push(closer);
-    } else if (/[)\]}]/.test(ch) && open.pop() !== ch) {
-      return false;
-    }
-  }
-  return open.length === 0 && text.split('"').length % 2 === 1;
-}
-
-/**
- * Returns the content of a bold passage that stands free at `index`, such as `**f'(x)**`,
- * `**>= 50**` or `**(**`. It is bold whatever it contains unless it cuts brackets or strings apart.
- */
-function matchPlainBold(input: string, index: number): string | null {
-  if (/[^\s(]/.test(input[index - 1] ?? "")) {
-    return null;
-  }
-  PLAIN_BOLD_RE.lastIndex = index;
-  const content = PLAIN_BOLD_RE.exec(input)?.[1] ?? "";
-  return content !== "" && (isBalanced(content) || !/[\p{L}\p{N}\s]/u.test(content)) ? content : null;
 }
 
 function appendNode<T extends { readonly type: string }>(
@@ -282,10 +264,11 @@ function tokenizeInline(input: string): InlineToken[] {
     }
 
     // Bold and italic: **text**, *text*
-    const plainBold = ch === "*" ? matchPlainBold(input, i) : null;
-    if (plainBold !== null) {
-      tokens.push({ type: "bold", children: parseInlineMarkdown(plainBold) });
-      i += plainBold.length + 4;
+    BOLD_SYMBOLS_RE.lastIndex = i;
+    const symbols = /[^\s(„]/.test(input[i - 1] ?? "") ? undefined : BOLD_SYMBOLS_RE.exec(input)?.[1];
+    if (symbols !== undefined) {
+      tokens.push({ type: "bold", children: [{ type: "text", value: symbols }] });
+      i += symbols.length + 4;
       continue;
     }
     if (ch === "*") {
@@ -504,7 +487,7 @@ export function markdownToText(source: string): string {
   return nodesToText(parseSafeMarkdown(source)).replace(/\s+/g, " ").trim();
 }
 
-const HEADING_RE = /^(#{1,3})\s+(.+)$/;
+const HEADING_RE = /^ {0,3}(#{1,3})\s+(.+)$/;
 const UNORDERED_ITEM_RE = /^\s*[-*]\s+(.+)$/;
 const ORDERED_ITEM_RE = /^\s*(\d{1,9})\.\s+(.+)$/;
 /** Opening fence with an optional language and title, as in `` ```python title="a.py" ``. */
@@ -547,29 +530,44 @@ function indentWidth(line: string): number {
   return width;
 }
 
-/**
- * Removes the indentation shared by all non-blank lines, but not more than `maxWidth` columns, and
- * keeps their relative indentation.
- */
-function dedent(lines: readonly string[], maxWidth = Infinity): string[] {
-  let common: string | null = null;
-  for (const line of lines) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
-    if (common === null) {
-      common = indent;
-    }
-    while (!indent.startsWith(common)) {
-      common = common.slice(0, -1);
-    }
+/** Removes up to `width` columns of indentation; tabs that are not cut apart stay tabs. */
+function stripIndent(line: string, width: number): string {
+  let column = 0;
+  let i = 0;
+  for (; column < width && (line[i] === " " || line[i] === "\t"); i += 1) {
+    column += line[i] === "\t" ? 4 - (column % 4) : 1;
   }
-  let prefix = common ?? "";
-  while (indentWidth(prefix) > maxWidth) {
-    prefix = prefix.slice(0, -1);
+  return " ".repeat(Math.max(0, column - width)) + line.slice(i);
+}
+
+/** Smallest indentation of all lines that are not blank, but not more than `maxWidth`. */
+function sharedIndent(lines: readonly string[], maxWidth = Infinity): number {
+  return lines.reduce(
+    (width, line) => (line.trim().length === 0 ? width : Math.min(width, indentWidth(line))),
+    maxWidth,
+  );
+}
+
+interface ListItemLine {
+  readonly line: string;
+  readonly kind: "text" | "code" | "fence_end";
+}
+
+/** Removes the indentation of the item. Code that is indented less keeps its shape. */
+function dedentItemBody(body: readonly ListItemLine[], maxWidth: number): string[] {
+  const linesOf = (part: readonly ListItemLine[]): string[] => part.map(({ line }) => line);
+  const width = sharedIndent(linesOf(body.filter(({ kind }) => kind === "text")), maxWidth);
+  const result: string[] = [];
+  for (let start = 0, end = 0; start < body.length; start = end) {
+    const { kind } = body[start]!;
+    for (end = start + 1; kind === "code" && body[end]?.kind === kind; ) {
+      end += 1;
+    }
+    const lines = linesOf(body.slice(start, end));
+    const blockWidth = kind === "code" ? sharedIndent(lines, width) : width;
+    result.push(...lines.map((line) => stripIndent(line, blockWidth)));
   }
-  return lines.map((line) => (line.startsWith(prefix) ? line.slice(prefix.length) : line.trimStart()));
+  return result;
 }
 
 function isPlainTextLine(line: string): boolean {
@@ -599,25 +597,30 @@ function parseTextLines(lines: readonly string[]): MarkdownInlineNode[] {
 function collectListItemBody(
   lines: readonly string[],
   markerIndex: number,
-): { readonly body: readonly string[]; readonly next: number } {
+): { readonly body: readonly ListItemLine[]; readonly next: number } {
+  const body: ListItemLine[] = [];
   const markerLine = lines[markerIndex] ?? "";
   let fence = FENCE_IN_ITEM_RE.exec(markerLine)?.[1];
   let end = markerIndex + 1;
   for (let i = end; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
     const trimmed = line.trim();
+    let kind: ListItemLine["kind"] = "text";
     if (fence !== undefined) {
-      fence = isClosingFence(trimmed, fence) ? undefined : fence;
+      kind = isClosingFence(trimmed, fence) ? "fence_end" : "code";
+      fence = kind === "code" ? fence : undefined;
     } else if (trimmed.length === 0) {
+      body.push({ line, kind });
       continue;
     } else if (isListItemContinuation(line, markerLine)) {
       fence = FENCE_IN_ITEM_RE.exec(line)?.[1];
     } else {
       break;
     }
+    body.push({ line, kind });
     end = i + 1;
   }
-  return { body: lines.slice(markerIndex + 1, end), next: end };
+  return { body: body.slice(0, end - markerIndex - 1), next: end };
 }
 
 /** Text of a heading, paragraph or list item as written, without the marker of the block. */
@@ -644,13 +647,13 @@ function parseListItem(
   itemText: string,
   textColumn: number,
   label: string,
-  body: readonly string[],
+  body: readonly ListItemLine[],
   context: BlockContext,
 ): MarkdownListItem {
   // Code, quotes and sub-lists may start on the marker line: `1. > Zitat`. The lines below keep
   // their indentation relative to that block.
   const startsWithText = isPlainTextLine(itemText);
-  const lines = [itemText, ...dedent(body, startsWithText ? Infinity : textColumn)];
+  const lines = [itemText, ...dedentItemBody(body, startsWithText ? Infinity : textColumn)];
   let textEnd = startsWithText ? 1 : 0;
   while (textEnd > 0 && textEnd < lines.length && continuesParagraph(lines[textEnd] ?? "")) {
     textEnd += 1;
@@ -729,7 +732,8 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
         i += 1;
       }
       // The fence line takes part so that only its own indentation is removed from the code.
-      const code = dedent(lines.slice(fenceStart, i)).slice(1);
+      const indent = sharedIndent(lines.slice(fenceStart, i));
+      const code = lines.slice(fenceStart + 1, i).map((codeLine) => stripIndent(codeLine, indent));
       if (i < lines.length) {
         i += 1; // consume closing fence
       }
