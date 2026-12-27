@@ -5256,6 +5256,7 @@ function IdeApp() {
           <WebView
             source={source}
             theme={theme}
+            sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}

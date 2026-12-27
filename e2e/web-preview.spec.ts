@@ -221,7 +221,7 @@ test("Web: opening another project or template ends the running page", async ({ 
   await openWebWorkshop(page);
   const alpha = 'setInterval(() => console.log("AUSGABE ALPHA"), 20); document.body.append("ALPHA LÄUFT");';
   const beta = 'document.body.append("BETA LÄUFT");';
-  const [alphaRoute, betaRoute] = await createProjects(page, [alpha, beta]);
+  const [alphaRoute, betaRoute, twinRoute] = await createProjects(page, [alpha, beta, alpha]);
   const body = innerPreview(page).locator("body");
   const showTab = (name: string) => inspector(page).getByRole("tab", { name }).click();
 
@@ -243,6 +243,15 @@ test("Web: opening another project or template ends the running page", async ({ 
   await expect(page.getByText(RUN_HINT)).toBeVisible();
   await runButton(page).click();
   await expect(body).toContainText("BETA LÄUFT");
+
+  // The same holds for a project with exactly the same files.
+  await act(page, alphaRoute!);
+  await expect(body).toHaveText("Seite");
+  await runButton(page).click();
+  await expect(body).toContainText("ALPHA LÄUFT");
+  await act(page, twinRoute!);
+  await expect(body).toHaveText("Seite");
+  await expect(page.getByText(RUN_HINT)).toBeVisible();
 
   // The same holds for loading a template.
   await act(page, alphaRoute!);
@@ -311,6 +320,21 @@ test("Web: a restart only starts the version „Ausführen“ was clicked for", 
     await expect(page.getByText(RUN_HINT)).toBeVisible();
     await page.waitForTimeout(600);
     await expect(body).not.toContainText("Nur getippt");
+
+    // 3. A version replaced by newer HTML before the restart is not started any more.
+    await replaceFile(page, "app.js", "while (true) {}");
+    await act(
+      page,
+      "Ausführen",
+      'type:console.log("Zwischenfassung");',
+      "Ausführen",
+      "index.html",
+      'type:<h1>Neue Seite</h1><script src="app.js"></script>',
+    );
+    await expect(innerPreview(page).getByRole("heading", { name: "Neue Seite" })).toBeVisible();
+    await expect(page.getByText(RUN_HINT)).toBeVisible();
+    await inspector(page).getByRole("tab", { name: /Konsole/i }).click();
+    await expect(inspector(page)).not.toContainText("Zwischenfassung");
   } finally {
     await browser.close();
   }

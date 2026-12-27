@@ -31,6 +31,8 @@ import { WEB_PRESETS, getWebPreset, type WebPresetId } from "./examples.js";
 export interface WebWorkspaceViewProps {
   readonly source: string;
   readonly theme?: ThemeId;
+  /** Workspace identity; a change ends the running page even if both projects have equal files. */
+  readonly sessionKey?: string;
   readonly readOnly?: boolean;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
@@ -212,6 +214,17 @@ function hasSameFiles(a: WebProjectDocument, b: WebProjectDocument): boolean {
     a.entryHtml === b.entryHtml &&
     a.files.length === b.files.length &&
     a.files.every((f, i) => f.path === b.files[i]!.path && f.content === b.files[i]!.content)
+  );
+}
+
+/**
+ * Whether a page showing `rendered` must be replaced by the static preview of `doc`: HTML or CSS
+ * changed, or the last JavaScript was removed.
+ */
+function needsStaticRefresh(rendered: WebProjectDocument, doc: WebProjectDocument): boolean {
+  return (
+    (projectHasJavaScript(rendered) && !projectHasJavaScript(doc)) ||
+    !hasSameFiles(toStaticPreviewDoc(rendered), toStaticPreviewDoc(doc))
   );
 }
 
@@ -408,6 +421,7 @@ type PendingConfirmAction =
 export function WebWorkspaceView({
   source,
   theme = "light",
+  sessionKey,
   readOnly = false,
   fontSizePx,
   wordWrap,
@@ -648,7 +662,12 @@ export function WebWorkspaceView({
       const targetOrigin = handshake.getInitTargetOrigin(event.origin);
       iframeWin?.postMessage(handshake.createInitMessage(), targetOrigin, [channel.port2]);
       const requested = requestedRunRef.current;
-      sendRenderToSandbox(channel.port1, requested ?? docRef.current, requested !== null);
+      if (requested !== null && !needsStaticRefresh(requested, docRef.current)) {
+        sendRenderToSandbox(channel.port1, requested, true);
+      } else {
+        requestedRunRef.current = null;
+        sendRenderToSandbox(channel.port1, docRef.current, false);
+      }
       setSandboxStatus("ready");
     };
 
@@ -724,8 +743,6 @@ export function WebWorkspaceView({
     return () => clearInterval(heartbeatHandle);
   }, [handshake, restartSandbox, sandboxStatus]);
 
-  const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
-
   // Refresh HTML/CSS shortly after typing. A running page stays untouched while only its
   // JavaScript is edited, unless none is left.
   useEffect(() => {
@@ -739,14 +756,13 @@ export function WebWorkspaceView({
         port !== null &&
         rendered !== null &&
         rendered !== doc &&
-        ((runningDoc !== null && !hasJavaScript) ||
-          !hasSameFiles(toStaticPreviewDoc(rendered), toStaticPreviewDoc(doc)))
+        needsStaticRefresh(rendered, doc)
       ) {
         sendRenderToSandbox(port, doc, false);
       }
     }, STATIC_PREVIEW_DELAY_MS);
     return () => clearTimeout(refreshHandle);
-  }, [doc, hasJavaScript, runningDoc, sandboxStatus, sendRenderToSandbox]);
+  }, [doc, sandboxStatus, sendRenderToSandbox]);
 
   /** Replaces the page of another project or version without attributing its output or loop. */
   const resetPreview = useCallback(
@@ -775,19 +791,20 @@ export function WebWorkspaceView({
   // A source that was not edited here is another project or version. The layout effect runs
   // before the next keystroke can replace `ownSourceRef`.
   const ownSourceRef = useRef<string | null>(null);
-  const previousDocRef = useRef<WebProjectDocument>(doc);
+  const previousRef = useRef({ doc, sessionKey });
   useLayoutEffect(() => {
-    const previousDoc = previousDocRef.current;
-    previousDocRef.current = doc;
-    if (source === ownSourceRef.current) {
+    const previous = previousRef.current;
+    previousRef.current = { doc, sessionKey };
+    const sessionChanged = previous.sessionKey !== sessionKey;
+    if (!sessionChanged && source === ownSourceRef.current) {
       return;
     }
     ownSourceRef.current = null;
-    // Equal files mean that only metadata such as the Beamer opt-out was changed.
-    if (!hasSameFiles(previousDoc, doc)) {
+    // Equal files in one workspace mean that only metadata such as the Beamer opt-out was changed.
+    if (sessionChanged || !hasSameFiles(previous.doc, doc)) {
       resetPreview(doc);
     }
-  }, [doc, resetPreview, source]);
+  }, [doc, resetPreview, sessionKey, source]);
 
   const commitDoc = useCallback(
     (nextDoc: WebProjectDocument) => {
@@ -981,6 +998,7 @@ export function WebWorkspaceView({
     setFocusTabRequest({ tabId: "preview", seq: focusSeqRef.current, revealOnCompact: true });
   }, [restartSandbox, sandboxStatus, sendRenderToSandbox]);
 
+  const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
   const javaScriptHint = stoppedByLoop
     ? "Angehalten: vermutlich Endlosschleife"
     : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, doc))
