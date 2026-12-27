@@ -98,7 +98,7 @@ export function readTextLiteral(
     body = stripIndent(lines.slice(lines.indexOf("\n") + 1));
   }
   // Only possible with `\u0022` and the like; the lexer has already found the end in the source.
-  const unescaped = body.replace(/\\[^]/g, "");
+  const unescaped = body.replace(/\\[^]/g, " ");
   if (unescaped.includes(isTextBlock ? '"""' : text[0]!) || unescaped.endsWith("\\") || (!isTextBlock && /[\n\r]/.test(body))) {
     report("endsEarly", source);
   }

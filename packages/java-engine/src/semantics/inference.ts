@@ -101,6 +101,8 @@ export interface InferredTypes {
    * and what the place wants, e.g. a `Number` that is a `Comparable<Integer>` (JLS §4.9).
    */
   readonly intersections?: ReadonlySet<string>;
+  /** Keys of the parameters Java finds no type for. */
+  readonly unsolved?: ReadonlySet<string>;
 }
 
 interface Bounds {
@@ -109,6 +111,8 @@ interface Bounds {
   readonly lower: JavaType[];
   /** Where the value goes to. */
   readonly upper: JavaType[];
+  /** What values that are still open have to be: a `Number` for `<T extends Number> T number()`. */
+  readonly open: JavaType[];
 }
 
 class Inference {
@@ -119,7 +123,7 @@ class Inference {
   constructor(params: readonly InferableParam[], hierarchy: TypeHierarchy) {
     this.params = params;
     this.hierarchy = hierarchy;
-    for (const { key } of params) this.bounds.set(key, { equal: [], lower: [], upper: [] });
+    for (const { key } of params) this.bounds.set(key, { equal: [], lower: [], upper: [], open: [] });
   }
 
   private boundsOf(type: JavaType): Bounds | undefined {
@@ -140,7 +144,8 @@ class Inference {
     const supBounds = this.boundsOf(sup);
     if (supBounds !== undefined) {
       const isAnything = sub.kind === "class" && sub.openness === "unknown" && sub.typeArgs === undefined;
-      if (sub.kind !== "null" && sub.kind !== "error" && !isAnything) supBounds.lower.push(sub);
+      if (isAnything) supBounds.open.push(settledType(sub));
+      else if (sub.kind !== "null" && sub.kind !== "error") supBounds.lower.push(sub);
       return;
     }
     const subBounds = this.boundsOf(sub);
@@ -240,8 +245,9 @@ class Inference {
     const types = new Map<string, JavaType>();
     let openness: InferredTypes["openness"] = null;
     const intersections = new Set<string>();
+    const unsolved = new Set<string>();
     for (const { key, bound } of this.params) {
-      const { equal, lower, upper } = this.bounds.get(key)!;
+      const { equal, lower, upper, open } = this.bounds.get(key)!;
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
       if (exact !== undefined) {
         types.set(key, exact);
@@ -253,6 +259,8 @@ class Inference {
         if (isResult && (lower.every(isUnknown) || lower.some((t) => t.kind === "array" && isUnknown(t)))) openness = "unknown";
         else if (isAdjustable) openness ??= "adjustable";
       } else {
+        // `larger(number(), number())` with `<T extends Comparable<T>>`: nothing says what `T` compares with.
+        if (mentionsTypeParam(bound, new Set([key])) && open.some((t) => !sameType(t, TYPE_OBJECT))) unsolved.add(key);
         const places = upper.filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
         // `<A, B extends A>`: with nothing known about `B`, it is what `A` turns out to be.
         const isOtherParam = this.boundsOf(bound) !== undefined && places.length === 0;
@@ -268,7 +276,7 @@ class Inference {
     for (const _ of this.params) {
       for (const [key, type] of types) types.set(key, substituteTypeParams(type, types));
     }
-    return { types, openness, intersections };
+    return { types, openness, intersections, unsolved };
   }
 }
 

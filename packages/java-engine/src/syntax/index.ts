@@ -37,6 +37,7 @@ export {
   isGreenToken,
   reconstructText,
   syntaxKindName,
+  withoutParentheses,
   type GreenChild,
   type GreenNode,
 } from "./cst.js";

@@ -73,6 +73,7 @@ export {
   diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
   diagUnsupportedJavaOverload,
+  diagUnsupportedSyntax,
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
 

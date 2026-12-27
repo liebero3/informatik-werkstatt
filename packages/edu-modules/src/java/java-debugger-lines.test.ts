@@ -287,6 +287,23 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["do on one line", "int i = 0;\ndo i++; while (i < 3);", "3 4 4 4 5"],
       ["enhanced for", "int[] a = {4, 5};\nfor (int x : a) {\n  int y = x;\n}", "3 4 5 4 5 4 7"],
       ["enhanced for on one line", "int[] a = {4, 5}; int s = 0;\nfor (int x : a) s += x;", "3 4 4 4 5"],
+      ["while with a variable on its own line", "boolean b = true;\nint n = 0;\nwhile (\nb\n) {\nn++;\nb = n < 2;\n}", "3 4 5 8 9 5 8 9 5 11"],
+      ["for with a variable on its own line", "boolean b = true;\nfor (; (\nb\n); ) {\nb = false;\n}", "3 4 7 4 9"],
+      ["for with an update across lines", "for (int i = 0; i < 2; i =\ni + 1) {\n}", "3 3 3 6"],
+      ["do with a loop at its start", "int n = 0;\ndo { for (int i = 0; i < 1; i++) { n++; }\n} while (n < 2);", "3 4 4 5 4 4 5 6"],
+      ["while without a body, condition across lines", "int i = 0;\nwhile (i++\n< 2);", "3 4 4 4 6"],
+      ["while without a body, one pass", "int i = 0;\nwhile (i++\n< 1);", "3 4 4 6"],
+      ["while with empty braces, condition on its own line", "int i = 0;\nwhile (\ni++ < 2\n) {}", "3 4 4 4 7"],
+      ["for without update and body", "int i = 0;\nfor (; i++\n< 2; ) {}", "3 4 4 4 6"],
+      ["for without condition, body across lines", "int i = 0;\nfor (;;) { if (i++\n> 1) break; }", "3 4 4 4 5 6"],
+      ["for with an update after a condition across lines", "for (int i = 0; i\n< 2; i++) {}", "3 4 3 4 3 5"],
+      ["while in while, body across lines", "int i = 0;\nwhile (i++ < 2) while (i++ < 2) i = i\n+ 0;", "3 4 4 6"],
+      ["for each over an array on its own line", "int[] a = {1, 2};\nfor (int x :\na) {\nint y = x;\n}", "3 4 6 4 6 4 8"],
+      ["for each over an empty array on its own line", "int[] a = {};\nfor (int x :\na) {\nint y = x;\n}", "3 4 8"],
+      ["for each over a list on its own line", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>(); a.add(1); a.add(2);\nfor (int x :\na) {\nint y = x;\n}", "3 4 6 4 6 4 8"],
+      ["for each over a list without a body", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>(); a.add(1); a.add(2);\nfor (int x : a);\nfor (int x :\na);", "3 4 4 4 5 5 5 7"],
+      ["for each without a body", "int[] a = {1, 2};\nfor (int x : a);\nfor (int x :\na);", "3 4 4 4 5 5 5 7"],
+      ["do and while on one line", "int n = 0;\ndo while (n % 2 == 0) n++; while (n++ < 2);", "3 4 4 4 4 5"],
       ["nested", "for (int i = 0; i < 2; i++) {\n  for (int j = 0; j < 1; j++) {\n    int k = j;\n  }\n}", "3 4 5 4 3 4 5 4 3 8"],
     ])("%s", (_name, body, lines) => {
       expect(linesOf(body)).toBe(lines);
@@ -668,6 +685,50 @@ describe("breakpoints on lines without a statement", () => {
     expect(runToEnd(session!)).toEqual(["Main:11", "Main:14", "Main:15"]);
   });
 
+  describe("in the first statement of main do not change where the program starts", () => {
+    it.each([
+      ["a call on its own line", "int x =\nf() + 1;"],
+      ["a call behind the first operand", "int x = 1\n+ f();"],
+      ["a condition on its own line", "if (\nf() > 5) { }"],
+      ["a loop as the only statement", "while (\nf() > 5);"],
+      ["a call as the only argument", "System.out.println(\nf());"],
+    ])("%s", (_name, body) => {
+      const source = `public class Main {\n  public static void main(String[] args) {\n${body}\n  }\n  static int f() {\n    return 1;\n  }\n}\n`;
+      for (const breakpoints of [at(4), at(3, 4)]) {
+        const session = startJavaDebugSession({ source, uri: MAIN, breakpoints }).session!;
+        expect(format(session.steps[0]!)).toBe("Main:3");
+        expect(session.steps[0]!.enteredLines.map((l) => l.line)).toEqual([3]);
+        expect(format(continueJavaDebugSession(session, { breakpoints }).step)).toBe("Main:4");
+        expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
+      }
+    });
+
+    it("but code before main still stops first", () => {
+      const source = `public class Main {\n  static int a =\n    f();\n  public static void main(String[] args) {\n    a =\n      f();\n  }\n  static int f() {\n    return 1;\n  }\n}\n`;
+      const breakpoints = at(6, 9);
+      const session = startJavaDebugSession({ source, uri: MAIN, breakpoints }).session!;
+      const stops = [format(session.steps[0]!)];
+      for (let i = 0; i < 2; i += 1) stops.push(format(continueJavaDebugSession(session, { breakpoints }).step));
+      expect(stops).toEqual(["Main:9", "Main:6", "Main:9"]);
+      expect(continueJavaDebugSession(session, { breakpoints }).step.halted).toBe(true);
+    });
+  });
+
+  it.each([
+    ["an empty array", "int[] a = {};", ["4", "end"]],
+    ["two elements", "int[] a = {10, 20};", ["4", "4", "4", "end"]],
+    ["an empty list", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>();", ["4", "end"]],
+    ["a list", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>(); a.add(10); a.add(20);", ["4", "4", "4", "end"]],
+  ])("on the head of a for each over lines are hit once per pass: %s", (_name, declaration, hits) => {
+    const session = start(`public class Main {\n  public static void main(String[] args) {\n${declaration}\nfor (int x :\na) {\nint y = x;\n}\n  }\n}\n`);
+    const stops: string[] = [];
+    while (stops.at(-1) !== "end") {
+      const { step } = continueJavaDebugSession(session, { breakpoints: at(4) });
+      stops.push(step.halted ? "end" : String(step.line));
+    }
+    expect(stops).toEqual(hits);
+  });
+
   it("on a case label move into that case instead of to the switch", () => {
     const session = start(`public class Main {
   public static void main(String[] args) {
@@ -856,6 +917,52 @@ ${code}
     ["a return in front of a statement", "if (a > 0) { return 1\n+ 2; } int y = 4; // 2\nreturn y;"],
   ])("stay on the line: %s", (_name, body) => {
     expectMarkedLines(body);
+  });
+
+  describe("on a line that starts with a call are hit before the call", () => {
+    const run = (body: string, members: string, ...lines: number[]) => {
+      const source = `public class Main {\n  public static void main(String[] args) {\n${body}\n  }\n${members}\n}\n`;
+      const session = start(source);
+      const out: string[] = [];
+      for (;;) {
+        const { step } = continueJavaDebugSession(session, { breakpoints: at(...lines) });
+        const text = getJavaDebugStdout(session, step).replaceAll("\n", ";");
+        out.push(step.halted ? `end ${text}` : `${format(step).replace("Main:", "")} ${text}`.trim());
+        if (step.halted) return { out, session, step };
+      }
+    };
+    const f = "static int f() {\nSystem.out.println(\"f\");\nreturn 1;\n}";
+
+    it.each([
+      ["in an assignment", "int x =\nf() + 1;", [4, 7], ["4", "7", "end f;"]],
+      ["as an argument", "System.out.println(\nf());", [4, 7], ["4", "7", "end f;1;"]],
+      ["in a condition", "if (\nf() > 5) { }", [4, 7], ["4", "7", "end f;"]],
+      ["with breakpoints on both lines of the statement", "int x =\nf();\nx = 2;", [3, 4, 8, 5], ["4", "8", "5 f;", "end f;"]],
+      ["in a loop", "int n = 0;\nwhile (\nf() + n < 3) n++;", [5], ["5", "5 f;", "5 f;f;", "end f;f;f;"]],
+    ])("%s", (_name, body, lines, hits) => {
+      expect(run(body, f, ...lines).out).toEqual(hits);
+    });
+
+    it("in a return whose method fails", () => {
+      const { out, step } = run("g();", "static int g() {\nreturn\nf();\n}\nstatic int f() {\nreturn 1 / 0;\n}", 7);
+      expect(out).toEqual(["7", "end "]);
+      expect(step.trap?.kind).toBe("ArithmeticException");
+    });
+
+    it("also when it creates an object", () => {
+      const session = start("public class Main {\n  public static void main(String[] args) {\nMain m =\nnew Main();\nm = null;\n  }\n}\n");
+      const before = session.steps[0]!.heapSnapshot.objects.length;
+      const { step } = continueJavaDebugSession(session, { breakpoints: at(4) });
+      expect(format(step)).toBe("Main:4");
+      expect(step.heapSnapshot.objects.length).toBe(before);
+    });
+
+    it("again after going back", () => {
+      const { session } = run("int x =\nf();\nx = 2;", f, 3, 4);
+      while (session.currentIndex > 0) stepJavaDebugBack(session);
+      expect(format(continueJavaDebugSession(session, { breakpoints: at(3, 4) }).step)).toBe("Main:4");
+      expect(continueJavaDebugSession(session, { breakpoints: at(3, 4) }).step.halted).toBe(true);
+    });
   });
 
   it("are hit behind a call that takes more steps than are recorded", () => {
@@ -1672,6 +1779,16 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
     return out;
   }
 
+  it.each([
+    ["while across lines, left by continue", "int i = 0;\nwhile (i++\n< 2) {\ntry {\ncontinue;\n} finally {\ni = i + 0;\n}\n}", "3 4 7 9 4 7 9 4 12"],
+    ["while across lines, left by break", "int i = 0;\nwhile (\ni++ < 5\n) {\ntry {\nif (i == 2) break;\n} finally {\ni = i + 0;\n}\n}\ni = 9;", "3 4 8 10 4 8 10 13 14"],
+    ["for across lines", "int s = 0;\nfor (int i = 0; i\n< 2; i++) {\ntry {\ncontinue;\n} finally {\ns = i;\n}\n}", "3 4 7 9 5 4 7 9 5 4 12"],
+    ["for each across lines", "int[] a = {1, 2};\nfor (int x :\na) {\ntry {\nif (x == 2) return;\n} finally {\na[0] = x;\n}\n}", "3 4 7 9 4 7 9 7"],
+    ["loop without a body in a finally block", "int i = 0;\ntry {\nreturn;\n} finally {\nwhile (i++\n< 2);\n}", "3 5 7 7 7 5"],
+  ])("stops at every pass and every jump in front of a finally block: %s", (_name, body, lines) => {
+    expect(linesOf(body)).toBe(lines);
+  });
+
   it("stops at a jump and then in the finally block it leaves, without the variables of the try block", () => {
     const session = start(`public class Main {
   static int s = 1;
@@ -2042,6 +2159,17 @@ describe("Java debugger and exceptions (#222)", () => {
 });
 
 describe("breakpoints on the ways of an exception", () => {
+  const hitsPerLine = (source: string, lines: readonly number[]): Record<string, number> => {
+    const hitsAt = (line: number): number => {
+      const session = start(source);
+      const breakpoints = new Map([[MAIN, new Set([line])]]);
+      let hits = 0;
+      while (!continueJavaDebugSession(session, { breakpoints }).step.halted) hits += 1;
+      return hits;
+    };
+    return Object.fromEntries(lines.map((line) => [line, hitsAt(line)]));
+  };
+
   it("stop once per pass in try, catch, finally and behind them", () => {
     const source = `public class Main {
   static void pruefe(int n) {
@@ -2065,17 +2193,58 @@ describe("breakpoints on the ways of an exception", () => {
   }
 }
 `;
-    const hitsAt = (line: number): number => {
-      const session = start(source);
-      const breakpoints = new Map([[MAIN, new Set([line])]]);
-      let hits = 0;
-      while (!continueJavaDebugSession(session, { breakpoints }).step.halted) hits += 1;
-      return hits;
-    };
-    const lines = [3, 4, 5, 11, 12, 13, 14, 16, 18];
-    expect(Object.fromEntries(lines.map((line) => [line, hitsAt(line)]))).toEqual({
+    expect(hitsPerLine(source, [3, 4, 5, 11, 12, 13, 14, 16, 18])).toEqual({
       3: 4, 4: 2, 5: 2, 11: 4, 12: 2, 13: 2, 14: 2, 16: 4, 18: 2,
     });
+  });
+
+  it("stop once per pass of a loop with a broken head that is continued, caught in and left by exceptions", () => {
+    const source = `public class Main {
+  static int teile(int a, int b) {
+    return a / b;
+  }
+  static void suche(int[] werte) {
+    int summe = 0;
+    for (int i = 0;
+         teile(6, 3 - i) > 0;
+         i++) {
+      try {
+        if (i == 0)
+          continue;
+        summe += teile(
+          werte[i],
+          i - 1);
+      } catch (ArithmeticException e) {
+        summe += 100;
+      } finally {
+        summe += 1;
+      }
+    }
+  }
+  public static void main(String[] args) {
+    try {
+      suche(new int[] {4, 5, 6});
+    } catch (ArithmeticException |
+             IllegalStateException e) {
+      System.out.println(e.getMessage());
+    } finally {
+      System.out.println("fertig");
+    }
+  }
+}
+`;
+    // Passes 0, 1 and 2 are continued, caught and normal; the condition of pass 3 throws.
+    expect(hitsPerLine(source, [3, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 19, 26, 28, 30])).toEqual({
+      3: 6, 7: 1, 8: 4, 9: 3, 11: 3, 12: 1, 13: 2, 14: 2, 15: 2, 16: 1, 17: 1, 19: 3, 26: 1, 28: 1, 30: 1,
+    });
+    const session = start(source);
+    const lines: (number | null)[] = [];
+    for (let step = session.steps[0]!; !step.halted; step = stepJavaDebugForward(session)) {
+      if (step.returnedFrom === null) lines.push(step.line);
+    }
+    expect(lines).toEqual([
+      25, 6, 7, 8, 3, 11, 12, 19, 9, 8, 3, 11, 13, 3, 16, 17, 19, 9, 8, 3, 11, 13, 3, 19, 9, 8, 3, 26, 28, 30, 32,
+    ]);
   });
 });
 
