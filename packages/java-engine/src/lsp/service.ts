@@ -159,11 +159,15 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Comparable.compareTo":
     "Vergleicht zwei Werte: negativ, wenn dieser zuerst kommt, `0` bei Gleichheit, sonst positiv.",
 
+  "Byte": "Eine ganze Zahl von -128 bis 127 als Objekt.",
+  "Short": "Eine ganze Zahl von -32768 bis 32767 als Objekt.",
   "Integer": "Eine ganze Zahl als Objekt, zum Beispiel für `ArrayList<Integer>`.",
   "Long": "Eine lange ganze Zahl als Objekt, zum Beispiel für `ArrayList<Long>`.",
   "Double": "Eine Kommazahl als Objekt, zum Beispiel für `ArrayList<Double>`.",
   "Boolean": "Ein Wahrheitswert als Objekt, zum Beispiel für `ArrayList<Boolean>`.",
   "Number": "Gemeinsame Oberklasse von `Integer`, `Long` und `Double`.",
+  "Byte.parseByte": "Macht aus einem Text eine ganze Zahl von -128 bis 127.",
+  "Short.parseShort": "Macht aus einem Text eine ganze Zahl von -32768 bis 32767.",
   "Integer.parseInt": "Macht aus einem Text wie `\"42\"` eine ganze Zahl.",
   "Long.parseLong": "Macht aus einem Text eine lange ganze Zahl.",
   "Double.parseDouble": "Macht aus einem Text wie `\"1.5\"` eine Kommazahl.",
@@ -171,6 +175,8 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Wrapper.valueOf": "Liefert den Wert als Objekt.",
   "Wrapper.compare": "Vergleicht zwei Werte: negativ, wenn der erste kleiner ist, `0` bei Gleichheit, sonst positiv.",
   "Number.intValue": "Liefert den Wert als `int`. Nachkommastellen fallen weg.",
+  "Number.byteValue": "Liefert den Wert als `byte`. Von großen Zahlen bleiben nur die letzten 8 Bit.",
+  "Number.shortValue": "Liefert den Wert als `short`. Von großen Zahlen bleiben nur die letzten 16 Bit.",
   "Number.longValue": "Liefert den Wert als `long`. Nachkommastellen fallen weg.",
   "Number.doubleValue": "Liefert den Wert als `double`.",
 
@@ -443,9 +449,15 @@ function wrapperClassMembers(wrapper: string, simple: string, parse: string | nu
 function numberClassMembers(simple: string): readonly BuiltinMemberSpec[] {
   const values = [{ name: "a", type: simple }, { name: "b", type: simple }];
   return [
-    method("toString", "String", [{ name: simple.charAt(0), type: simple }]),
     method("min", simple, values, "Math.min"),
     method("max", simple, values, "Math.max"),
+    ...smallNumberMembers(simple),
+  ];
+}
+
+function smallNumberMembers(simple: string): readonly BuiltinMemberSpec[] {
+  return [
+    method("toString", "String", [{ name: simple.charAt(0), type: simple }]),
     { name: "MAX_VALUE", kind: "field", returnType: simple, params: [] },
     { name: "MIN_VALUE", kind: "field", returnType: simple, params: [] },
   ];
@@ -473,6 +485,8 @@ const NUMBER_OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
   method("intValue", "int", [], "Number.intValue"),
   method("longValue", "long", [], "Number.longValue"),
   method("doubleValue", "double", [], "Number.doubleValue"),
+  method("byteValue", "byte", [], "Number.byteValue"),
+  method("shortValue", "short", [], "Number.shortValue"),
 ];
 
 const compareTo = (type: string): BuiltinMemberSpec =>
@@ -481,6 +495,8 @@ const compareTo = (type: string): BuiltinMemberSpec =>
 /** Members of objects like `Integer` or `Double`; every object has `equals` etc. as well. */
 const WRAPPER_OBJECT_MEMBERS: ReadonlyMap<string, readonly BuiltinMemberSpec[]> = new Map([
   ["Number", NUMBER_OBJECT_MEMBERS],
+  ["Byte", [...NUMBER_OBJECT_MEMBERS, compareTo("Byte")]],
+  ["Short", [...NUMBER_OBJECT_MEMBERS, compareTo("Short")]],
   ["Integer", [...NUMBER_OBJECT_MEMBERS, compareTo("Integer")]],
   ["Long", [...NUMBER_OBJECT_MEMBERS, compareTo("Long")]],
   ["Double", [...NUMBER_OBJECT_MEMBERS, compareTo("Double"), method("isNaN", "boolean", []), method("isInfinite", "boolean", [])]],
@@ -493,6 +509,8 @@ const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]>
   ["System", SYSTEM_MEMBERS],
   ["IO", IO_MEMBERS],
   ["Math", MATH_MEMBERS],
+  ["Byte", [...wrapperClassMembers("Byte", "byte", "parseByte"), ...smallNumberMembers("byte")]],
+  ["Short", [...wrapperClassMembers("Short", "short", "parseShort"), ...smallNumberMembers("short")]],
   ["Integer", [...wrapperClassMembers("Integer", "int", "parseInt"), ...numberClassMembers("int")]],
   ["Long", [...wrapperClassMembers("Long", "long", "parseLong"), ...numberClassMembers("long")]],
   ["Double", DOUBLE_MEMBERS],

@@ -134,9 +134,6 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       };
 
     case SyntaxKind.PrimitiveType:
-      if (hasToken(node, TokenKind.ByteKeyword) || hasToken(node, TokenKind.ShortKeyword)) {
-        return { feature: `den Typ '${node.tokens()[0]!.text}'`, advice: "Verwende stattdessen 'int'." };
-      }
       return hasToken(node, TokenKind.FloatKeyword)
         ? { feature: "den Typ 'float'", advice: "Verwende stattdessen 'double'." }
         : null;

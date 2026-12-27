@@ -53,7 +53,9 @@ export const ArrayElementCode = {
   CHAR: 1,
   BOOLEAN: 2,
   STRING: 3,
-  FIRST_OTHER: 4,
+  BYTE: 4,
+  SHORT: 5,
+  FIRST_OTHER: 6,
 } as const;
 
 export interface HeapIntArrayRecord {

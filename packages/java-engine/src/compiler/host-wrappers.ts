@@ -1,5 +1,5 @@
 /**
- * Leaf host functions for `Integer`, `Long`, `Double`, `Character` and `Boolean`: boxing with the
+ * Leaf host functions for the wrapper classes like `Integer`: boxing with the
  * caches of Java (JLS §5.1.7), unboxing, comparing and reading them from texts.
  *
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
@@ -28,11 +28,13 @@ export const WRAPPER_CLASSES: readonly (ClassDescriptor & { readonly wraps: Prim
   { id: 4, name: "Double", fieldKinds: [FieldKind.DOUBLE], wraps: "double" },
   { id: 5, name: "Character", fieldKinds: [FieldKind.INT], wraps: "char" },
   { id: 6, name: "Boolean", fieldKinds: [FieldKind.INT], wraps: "boolean" },
+  { id: 7, name: "Byte", fieldKinds: [FieldKind.INT], wraps: "byte" },
+  { id: 8, name: "Short", fieldKinds: [FieldKind.INT], wraps: "short" },
 ];
 
 /** What an object like `Integer` holds. */
 export type WrappedValue =
-  | { readonly type: "int"; readonly value: number }
+  | { readonly type: "byte" | "short" | "int"; readonly value: number }
   | { readonly type: "double"; readonly value: number }
   | { readonly type: "char"; readonly value: number }
   | { readonly type: "long"; readonly value: bigint }
@@ -63,6 +65,8 @@ export function readWrapped(rec: HeapObjectRecord): WrappedValue | null {
 
 /** Objects for small values are shared, so that `==` gives `true` for them. */
 const CACHED_VALUES: Readonly<Record<PrimitiveName, readonly [number, number] | null>> = {
+  byte: [-128, 127],
+  short: [-128, 127],
   int: [-128, 127],
   long: [-128, 127],
   char: [0, 127],
@@ -72,6 +76,8 @@ const CACHED_VALUES: Readonly<Record<PrimitiveName, readonly [number, number] | 
 
 /** Names of the parameters in the classes of Java, for `x.compareTo(null)`. */
 const COMPARED_PARAMETERS: Readonly<Record<PrimitiveName, string>> = {
+  byte: "anotherByte",
+  short: "anotherShort",
   int: "anotherInteger",
   long: "anotherLong",
   double: "anotherDouble",
@@ -103,7 +109,7 @@ function nullParameter(name: string): HostCallReturn {
 /** Both are of the same type. */
 function compareWrapped(a: WrappedValue, b: WrappedValue): number {
   if (a.type === "double" || b.type === "double") return compareDoubles(Number(a.value), Number(b.value));
-  if (a.type === "char" && b.type === "char") return a.value - b.value;
+  if (typeof a.value === "number" && typeof b.value === "number" && a.type !== "int") return a.value - b.value;
   return a.value < b.value ? -1 : a.value > b.value ? 1 : 0;
 }
 
@@ -152,6 +158,8 @@ export interface WrapperHost {
   readonly compareInts: HostFunction;
   readonly compareChars: HostFunction;
   readonly compareDoubles: HostFunction;
+  readonly parseByte: HostFunction;
+  readonly parseShort: HostFunction;
   readonly parseInt: HostFunction;
   readonly parseLong: HostFunction;
   readonly parseBoolean: HostFunction;
@@ -247,6 +255,11 @@ export function createWrapperHost({ readString, describeCast }: WrapperHostDepen
     };
   }
 
+  function smallInteger(value: bigint, bits: 8 | 16): HostCallReturn {
+    if (value === BigInt.asIntN(bits, value)) return intResult(Number(value));
+    return notANumber(`Value out of range. Value:"${value}" Radix:10`);
+  }
+
   const compareObjects: HostFunction = (ctx) => {
     const self = ctx.readRefArg(0);
     const other = ctx.readRefArg(1);
@@ -269,14 +282,20 @@ export function createWrapperHost({ readString, describeCast }: WrapperHostDepen
     return intResult(compareWrapped(wrapped, otherWrapped));
   };
 
-  const [int, long, double, char, boolean] = WRAPPER_CLASSES.map(({ name, wraps }, i) => ({
+  const [int, long, double, char, boolean, byte, short] = WRAPPER_CLASSES.map(({ name, wraps }, i) => ({
     box: box(wraps, layouts[i]!),
     unbox: unbox(wraps, name),
-  })) as [Codec, Codec, Codec, Codec, Codec];
+  })) as [Codec, Codec, Codec, Codec, Codec, Codec, Codec];
 
   return {
-    box: { int: int.box, long: long.box, double: double.box, char: char.box, boolean: boolean.box },
-    unbox: { int: int.unbox, long: long.unbox, double: double.unbox, char: char.unbox, boolean: boolean.unbox },
+    box: {
+      byte: byte.box, short: short.box, int: int.box, long: long.box,
+      double: double.box, char: char.box, boolean: boolean.box,
+    },
+    unbox: {
+      byte: byte.unbox, short: short.unbox, int: int.unbox, long: long.unbox,
+      double: double.unbox, char: char.unbox, boolean: boolean.unbox,
+    },
     numberToInt: numberTo((value) =>
       intResult(typeof value === "bigint" ? Number(BigInt.asIntN(32, value)) : Number(truncate(value, 32))),
     ),
@@ -287,6 +306,8 @@ export function createWrapperHost({ readString, describeCast }: WrapperHostDepen
     compareLongs: (ctx) => intResult(sign(ctx.readLongArg(0), ctx.readLongArg(1))),
     compareChars: (ctx) => intResult(ctx.readIntArg(0) - ctx.readIntArg(1)),
     compareDoubles: (ctx) => intResult(compareDoubles(ctx.readDoubleArg(0), ctx.readDoubleArg(1))),
+    parseByte: parse(32, (value) => smallInteger(value, 8)),
+    parseShort: parse(32, (value) => smallInteger(value, 16)),
     parseInt: parse(32, (value) => intResult(Number(value))),
     parseLong: parse(64, (value) => ({ kind: "long", value })),
     parseBoolean: (ctx) => intResult(readString(ctx.readRefArg(0), ctx.heap)?.toLowerCase() === "true" ? 1 : 0),

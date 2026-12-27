@@ -3803,6 +3803,13 @@ const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: st
   ["values of any number that are not last", `public class Main { static void f(int... a, int b) { } public static void main(String[] args) { } }`],
   ["numbers of the wrong size in wrappers", `public class Main { public static void main(String[] args) { Double d = 1; Character c = 1000000; Boolean b = 1; double e = "x"; } }`],
   ["an override that only fits after erasure", `class A<T> { void f(T t) { } } class S extends A<String> { void f(Object o) { } } class U<X> extends A<X> { void f(Object o) { } } public class Main { public static void main(String[] args) { } }`],
+  ["an int calculation in a byte", `public class Main { public static void main(String[] args) { byte b = 1; b = b + 1; } }`],
+  ["a constant too large for a byte", `public class Main { public static void main(String[] args) { byte b = 128; } }`],
+  ["a short in a char", `public class Main { public static void main(String[] args) { short s = 1; char c = s; } }`],
+  ["a char in a short", `public class Main { public static void main(String[] args) { char c = 'a'; c++; short s = c; } }`],
+  ["a byte in an Integer", `public class Main { public static void main(String[] args) { byte b = 1; Integer i = b; } }`],
+  ["a byte[] as an int[]", `public class Main { public static void main(String[] args) { int[] a = new byte[1]; } }`],
+  ["a case label too large for a byte", `public class Main { public static void main(String[] args) { byte b = 1; switch (b) { case 200: } } }`],
 ];
 
 const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [

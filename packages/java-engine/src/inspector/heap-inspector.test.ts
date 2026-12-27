@@ -75,6 +75,23 @@ public class Main {
     ]);
   });
 
+  it("names arrays of byte and short by their type", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+         public static void main(String[] args) {
+           byte[] b = { 1, -128 };
+           short[] s = { 300 };
+           int[] i = { 7 };
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const names = snapshot.objects.map((o) => o.className);
+    expect(names).toEqual(expect.arrayContaining(["byte[]", "short[]", "int[]"]));
+  });
+
   it("shows text and cause of an exception, but not what the library keeps for itself", () => {
     const res = compileAndRunJavaWithStdlib(
       `class KontoException extends Exception {

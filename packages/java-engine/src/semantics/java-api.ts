@@ -75,6 +75,32 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
     },
   ],
   [
+    "Byte",
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue longValue
+        shortValue
+      `),
+      ofClass: names(`
+        compare compareUnsigned decode hashCode parseByte toString toUnsignedInt
+        toUnsignedLong valueOf
+      `),
+    },
+  ],
+  [
+    "Short",
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue longValue
+        shortValue
+      `),
+      ofClass: names(`
+        compare compareUnsigned decode hashCode parseShort reverseBytes toString
+        toUnsignedInt toUnsignedLong valueOf
+      `),
+    },
+  ],
+  [
     "Integer",
     {
       ofObjects: names(`
@@ -381,9 +407,7 @@ const JAVA_CLASSES = names(`
 
 /** Primitive types to use instead of wrapper classes that cannot be used as a type here. */
 const PRIMITIVE_BY_WRAPPER: ReadonlyMap<string, string> = new Map([
-  ["Byte", "int"],
   ["Float", "double"],
-  ["Short", "int"],
 ]);
 
 /** Whether Java's class `className` has a public method `methodName` of its own. */

@@ -4,7 +4,9 @@
 
 export {
   TYPE_BOOLEAN,
+  TYPE_BYTE,
   TYPE_CHAR,
+  TYPE_SHORT,
   TYPE_DOUBLE,
   TYPE_ERROR,
   TYPE_INT,

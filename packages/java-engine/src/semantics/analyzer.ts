@@ -101,7 +101,7 @@ import {
   throwableClassName,
   usesExceptions,
 } from "./java-throwables.js";
-import { CONSTANT_RANGES, findLibraryConstant, foldInt } from "./constants.js";
+import { CONSTANT_RANGES, findLibraryConstant, foldInt, narrowInt } from "./constants.js";
 import { commonSuperType, inferTypeArgs, type InferredTypes, type TypeHierarchy } from "./inference.js";
 import {
   getInterfacesSource,
@@ -144,7 +144,9 @@ import {
   upperBound,
   wrapperNamed,
   TYPE_BOOLEAN,
+  TYPE_BYTE,
   TYPE_CHAR,
+  TYPE_SHORT,
   TYPE_DOUBLE,
   TYPE_ERROR,
   TYPE_INT,
@@ -268,6 +270,8 @@ const BUILTIN_CLASSES = [
   "System",
   "IO",
   "Math",
+  "Byte",
+  "Short",
   "Integer",
   "Long",
   "Double",
@@ -411,12 +415,16 @@ export type BuiltinCallKind =
   | "Math.sin"
   | "Math.cos"
   | "Math.random"
+  | "Byte.parseByte"
+  | "Short.parseShort"
   | "Integer.parseInt"
   | "Long.parseLong"
   | "Boolean.parseBoolean"
   | "Number.intValue"
   | "Number.longValue"
   | "Number.doubleValue"
+  | "Number.byteValue"
+  | "Number.shortValue"
   | "Character.charValue"
   | "Boolean.booleanValue"
   /** `valueOf(5)`, `valueOf("5")`, `toString(5)`, `compare(5, 6)` and `x.compareTo(y)` of all wrapper classes. */
@@ -727,7 +735,7 @@ function findBuiltinSpecs(
 }
 
 const TYPE_CHAR_ARRAY = makeArrayType(TYPE_CHAR);
-const TYPE_INT_ARRAY = makeArrayType(TYPE_INT);
+const TYPE_BYTE_ARRAY = makeArrayType(TYPE_BYTE);
 const TYPE_STRING_ARRAY = makeArrayType(TYPE_STRING);
 
 const STRING_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
@@ -806,6 +814,8 @@ const NUMBER_OBJECT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[
   intValue: [{ builtin: "Number.intValue", params: [], returnType: TYPE_INT }],
   longValue: [{ builtin: "Number.longValue", params: [], returnType: TYPE_LONG }],
   doubleValue: [{ builtin: "Number.doubleValue", params: [], returnType: TYPE_DOUBLE }],
+  byteValue: [{ builtin: "Number.byteValue", params: [], returnType: TYPE_BYTE }],
+  shortValue: [{ builtin: "Number.shortValue", params: [], returnType: TYPE_SHORT }],
 };
 
 function compareToMethod(type: JavaType): Readonly<Record<string, readonly BuiltinMethodSpec[]>> {
@@ -815,6 +825,8 @@ function compareToMethod(type: JavaType): Readonly<Record<string, readonly Built
 /** Methods of objects like `Integer` or `Double`. */
 const WRAPPER_OBJECT_METHODS: Readonly<Record<string, Readonly<Record<string, readonly BuiltinMethodSpec[]>>>> = {
   Number: NUMBER_OBJECT_METHODS,
+  Byte: { ...NUMBER_OBJECT_METHODS, ...compareToMethod(WRAPPER_TYPES.byte) },
+  Short: { ...NUMBER_OBJECT_METHODS, ...compareToMethod(WRAPPER_TYPES.short) },
   Integer: { ...NUMBER_OBJECT_METHODS, ...compareToMethod(WRAPPER_TYPES.int) },
   Long: { ...NUMBER_OBJECT_METHODS, ...compareToMethod(WRAPPER_TYPES.long) },
   Double: {
@@ -858,6 +870,16 @@ function minAndMax(simple: JavaType): Readonly<Record<string, readonly BuiltinMe
     max: [{ builtin: "Math.max", params: [simple, simple], returnType: simple }],
   };
 }
+
+const BYTE_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  ...valueMethods(TYPE_BYTE, true),
+  parseByte: [{ builtin: "Byte.parseByte", params: [TYPE_STRING], returnType: TYPE_BYTE }],
+};
+
+const SHORT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
+  ...valueMethods(TYPE_SHORT, true),
+  parseShort: [{ builtin: "Short.parseShort", params: [TYPE_STRING], returnType: TYPE_SHORT }],
+};
 
 const INTEGER_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
   ...valueMethods(TYPE_INT, true),
@@ -910,6 +932,8 @@ const STATIC_METHOD_TABLES: Readonly<
   Record<string, Readonly<Record<string, readonly BuiltinMethodSpec[]>>>
 > = {
   Math: MATH_METHODS,
+  Byte: BYTE_METHODS,
+  Short: SHORT_METHODS,
   Integer: INTEGER_METHODS,
   Long: LONG_METHODS,
   Double: DOUBLE_METHODS,
@@ -954,7 +978,6 @@ const TYPE_CHAR_SEQUENCE = makeClassType(CHAR_SEQUENCE);
 /**
  * Parameter lists Java accepts for methods the workshop implements only in other variants.
  * `"X object"` stands for a call on an object where the class itself has a method of that name.
- * `int[]` stands for `byte[]`, too.
  */
 const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]> = new Map<string, JavaType[][]>([
   ["new Object", [[]]],
@@ -962,12 +985,13 @@ const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]>
     "new String",
     [
       [TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT],
-      [TYPE_INT_ARRAY],
-      [TYPE_INT_ARRAY, TYPE_INT],
-      [TYPE_INT_ARRAY, TYPE_STRING],
-      [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT],
-      [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT, TYPE_INT],
-      [TYPE_INT_ARRAY, TYPE_INT, TYPE_INT, TYPE_STRING],
+      [makeArrayType(TYPE_INT), TYPE_INT, TYPE_INT],
+      [TYPE_BYTE_ARRAY],
+      [TYPE_BYTE_ARRAY, TYPE_INT],
+      [TYPE_BYTE_ARRAY, TYPE_STRING],
+      [TYPE_BYTE_ARRAY, TYPE_INT, TYPE_INT],
+      [TYPE_BYTE_ARRAY, TYPE_INT, TYPE_INT, TYPE_INT],
+      [TYPE_BYTE_ARRAY, TYPE_INT, TYPE_INT, TYPE_STRING],
     ],
   ],
   ["String.contains", [[TYPE_CHAR_SEQUENCE]]],
@@ -977,6 +1001,12 @@ const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]>
   ["String.valueOf", [[TYPE_CHAR_ARRAY, TYPE_INT, TYPE_INT]]],
   ["Boolean.hashCode", [[TYPE_BOOLEAN]]],
   ["Character.hashCode", [[TYPE_CHAR]]],
+  ["Byte.hashCode", [[TYPE_BYTE]]],
+  ["Byte.parseByte", [[TYPE_STRING, TYPE_INT]]],
+  ["Byte.valueOf", [[TYPE_STRING, TYPE_INT]]],
+  ["Short.hashCode", [[TYPE_SHORT]]],
+  ["Short.parseShort", [[TYPE_STRING, TYPE_INT]]],
+  ["Short.valueOf", [[TYPE_STRING, TYPE_INT]]],
   ["Integer.hashCode", [[TYPE_INT]]],
   ["Integer.parseInt", [[TYPE_STRING, TYPE_INT], [TYPE_CHAR_SEQUENCE, TYPE_INT, TYPE_INT, TYPE_INT]]],
   ["Integer.toString", [[TYPE_INT, TYPE_INT]]],
@@ -2783,9 +2813,11 @@ class SemanticAnalyzer {
       if (!tok) return TYPE_ERROR;
       switch (tok.kind) {
         case TokenKind.IntKeyword:
-        case TokenKind.ByteKeyword:
-        case TokenKind.ShortKeyword:
           return TYPE_INT;
+        case TokenKind.ByteKeyword:
+          return TYPE_BYTE;
+        case TokenKind.ShortKeyword:
+          return TYPE_SHORT;
         case TokenKind.LongKeyword:
           return TYPE_LONG;
         case TokenKind.DoubleKeyword:
@@ -3660,8 +3692,8 @@ class SemanticAnalyzer {
       case SyntaxKind.CastExpr: {
         const value = second ? this.constantValue(second) : null;
         const type = this.exprTypes.get(makeNodeKey(this.currentUri, node.id));
-        if (value === null || type === undefined || !isIntegralType(type)) return null;
-        return typesEqual(type, TYPE_CHAR) ? value & 0xffff : typesEqual(type, TYPE_INT) ? value : null;
+        if (value === null || type?.kind !== "primitive" || !isIntegralType(type) || type.name === "long") return null;
+        return narrowInt(type.name, value);
       }
       case SyntaxKind.UnaryExpr: {
         const value = first ? this.constantValue(first) : null;
@@ -3731,7 +3763,7 @@ class SemanticAnalyzer {
     const isAllowed =
       isErrorType(type) ||
       isStringType(type) ||
-      [TYPE_INT, TYPE_CHAR].some((t) => typesEqual(unboxedType(type), t)) ||
+      [TYPE_INT, TYPE_CHAR, TYPE_BYTE, TYPE_SHORT].some((t) => typesEqual(unboxedType(type), t)) ||
       (type.kind === "class" && this.classes.get(type.name)?.isEnum === true);
     if (isAllowed) return type;
     const hasTypePattern = switchBlock?.children().some((rule) => {
@@ -6290,9 +6322,17 @@ class SemanticAnalyzer {
     const values = types.map(unboxedType);
     if (values.every(isBooleanType)) return { kind: "primitive", name: "boolean", ...place };
     if (values.every(isNumericType)) {
-      const others = results.filter((_, i) => !typesEqual(values[i]!, TYPE_CHAR));
-      const isChar = others.length < results.length && others.every((r) => this.isFittingConstant(r.node, TYPE_CHAR));
-      const common = isChar ? TYPE_CHAR : values.reduce(binaryNumericPromotion);
+      // Next to a `char`, a constant `int` that fits is one, too; a `byte` and a `short` give a `short`.
+      const small = [TYPE_BYTE, TYPE_SHORT, TYPE_CHAR].find(
+        (t) =>
+          values.some((v) => typesEqual(v, t)) &&
+          results.every(
+            (r, i) =>
+              isAssignableStrict(t, values[i]!, this.hierarchy) ||
+              (typesEqual(r.type, TYPE_INT) && this.isFittingConstant(r.node, t)),
+          ),
+      );
+      const common = small ?? values.reduce(binaryNumericPromotion);
       return common.kind === "primitive" ? { ...common, ...place } : common;
     }
     if (!isSwitch && !hasGenericCall) {

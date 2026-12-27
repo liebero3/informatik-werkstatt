@@ -187,8 +187,9 @@ const REJECTED_FORMS: Record<string, Program> = {
     statements: "double d = 0x1p3; // !",
     rejected: "Die Werkstatt unterstützt die Schreibweise `0x1p3` nicht.",
   },
-  "byte": { statements: "byte b = 1; // !", rejected: notSupported("den Typ 'byte'") },
-  "short": { statements: "short s = 1; // !", rejected: notSupported("den Typ 'short'") },
+  "byte": { statements: "byte b = 127; b++; b -= 1.5; System.out.println(b + \" \" + (byte) 200);", prints: "127 -56" },
+  "short": { statements: "short[] s = { 32767, (short) 40000 }; s[0] += 1; System.out.println(s[0] + s[1]);", prints: "-58304" },
+  "a byte that needs a cast": { statements: "byte b = 1; b = b + 1; // !", rejected: "Typfehler: 'int' passt nicht zu erwartetem Typ 'byte'." },
   "float": { statements: "float f = 1; // !", rejected: notSupported("den Typ 'float'") },
   "a float literal": { statements: "double d = 1.5f; // !", rejected: notSupported("Zahlen vom Typ 'float'") },
   "a class in a method": {

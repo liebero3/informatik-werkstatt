@@ -29,6 +29,7 @@ const PACKAGES: Readonly<Record<string, string>> = {
   HashMap: "java.util",
   Scanner: "java.util",
   InputStream: "java.io",
+  Byte: "java.lang",
   Boolean: "java.lang",
   Character: "java.lang",
   Double: "java.lang",
@@ -37,6 +38,7 @@ const PACKAGES: Readonly<Record<string, string>> = {
   Number: "java.lang",
   Object: "java.lang",
   String: "java.lang",
+  Short: "java.lang",
   StringBuilder: "java.lang",
 };
 

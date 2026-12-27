@@ -34,7 +34,7 @@ export class JavaFormatError extends Error {
 }
 
 export type JavaFormatArg =
-  | { readonly type: "int"; readonly value: number }
+  | { readonly type: "byte" | "short" | "int"; readonly value: number }
   | { readonly type: "long"; readonly value: bigint }
   | { readonly type: "double"; readonly value: number; readonly text: string }
   | { readonly type: "char"; readonly value: number }
@@ -284,6 +284,8 @@ function flagMismatch(source: string, flag: string, conversion: string): JavaFor
 }
 
 const JAVA_CLASS_NAMES: Readonly<Record<string, string>> = {
+  byte: "java.lang.Byte",
+  short: "java.lang.Short",
   int: "java.lang.Integer",
   long: "java.lang.Long",
   double: "java.lang.Double",
@@ -294,6 +296,8 @@ const JAVA_CLASS_NAMES: Readonly<Record<string, string>> = {
 
 function conversionMismatch(spec: FormatSpecifier, typeName: string): JavaFormatError {
   const placeholders: Readonly<Record<string, string>> = {
+    byte: "%d",
+    short: "%d",
     int: "%d",
     long: "%d",
     double: "%f (zum Beispiel %.2f)",
@@ -436,8 +440,12 @@ function decorateNumber(
   return head + body + tail;
 }
 
+/** Number of bits of the integer types. */
+const INTEGER_BITS: Partial<Record<JavaFormatArg["type"], number>> = { byte: 8, short: 16, int: 32, long: 64 };
+
 function formatIntegral(spec: FormatSpecifier, arg: JavaFormatArg): string {
-  if (arg.type !== "int" && arg.type !== "long") throw conversionMismatch(spec, typeNameOf(arg));
+  const bits = INTEGER_BITS[arg.type];
+  if (bits === undefined || !("value" in arg)) throw conversionMismatch(spec, typeNameOf(arg));
   const value = BigInt(arg.value);
   if (spec.conversion === "d") {
     return decorateNumber(spec, value < 0n, String(value < 0n ? -value : value));
@@ -445,7 +453,7 @@ function formatIntegral(spec: FormatSpecifier, arg: JavaFormatArg): string {
   for (const flag of ["(", "+", " "]) {
     if (spec.flags.has(flag)) throw flagMismatch(spec.source, flag, spec.conversion);
   }
-  const unsigned = BigInt.asUintN(arg.type === "int" ? 32 : 64, value);
+  const unsigned = BigInt.asUintN(bits, value);
   const isHex = spec.conversion === "x";
   const prefix = spec.flags.has("#") ? (isHex ? "0x" : "0") : "";
   return decorateNumber(spec, false, unsigned.toString(isHex ? 16 : 8), { prefix });
@@ -477,7 +485,7 @@ function formatFloat(spec: FormatSpecifier, arg: JavaFormatArg): string {
 
 function formatChar(spec: FormatSpecifier, arg: JavaFormatArg): string {
   if (arg.type === "char") return String.fromCharCode(arg.value);
-  if (arg.type !== "int") throw conversionMismatch(spec, typeNameOf(arg));
+  if (arg.type !== "int" && arg.type !== "byte" && arg.type !== "short") throw conversionMismatch(spec, typeNameOf(arg));
   if (arg.value < 0 || arg.value > 0x10ffff) {
     throw new JavaFormatError(
       "IllegalFormatCodePointException",

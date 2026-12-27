@@ -45,6 +45,8 @@ export const DEFAULT_RANDOM_SEED = 0x5eed1234;
  * `ref` values occupy two argument slots: the reference and its `toString()` text.
  */
 export const FormatArgTag = {
+  byte: "b",
+  short: "s",
   int: "i",
   long: "j",
   double: "d",
@@ -54,6 +56,8 @@ export const FormatArgTag = {
   /** The only value is an array whose elements are the actual values. */
   array: "a",
 } as const;
+
+const INTEGER_BY_TAG = { b: "byte", s: "short", i: "int" } as const;
 
 /** Marks that `String.join` receives one array instead of single texts. */
 export const JOIN_ARRAY_COUNT = -1;
@@ -254,8 +258,10 @@ export function createTextHostFunctions(
     let slot = 2;
     for (const tag of tags) {
       switch (tag) {
+        case FormatArgTag.byte:
+        case FormatArgTag.short:
         case FormatArgTag.int:
-          args.push({ type: "int", value: ctx.readIntArg(slot) });
+          args.push({ type: INTEGER_BY_TAG[tag], value: ctx.readIntArg(slot) });
           break;
         case FormatArgTag.long:
           args.push({ type: "long", value: ctx.readLongArg(slot) });

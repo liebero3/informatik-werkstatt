@@ -222,7 +222,13 @@ export const HostId = {
   TRAP_UNSUPPORTED_OPERATION: 177,
   TRAP_MISSING_ELEMENT: 178,
   TRAP_WRONG_STATE: 179,
-  HOST_COUNT: 180,
+  BOX_BYTE: 180,
+  BOX_SHORT: 181,
+  UNBOX_BYTE: 182,
+  UNBOX_SHORT: 183,
+  BYTE_PARSE_BYTE: 184,
+  SHORT_PARSE_SHORT: 185,
+  HOST_COUNT: 186,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -1780,11 +1786,15 @@ export function createJavaHostRuntime(
     readString: readStringOrNull,
     describeCast: (objId, target, heap) => exceptionHost?.describeCast(objId, target, heap) ?? null,
   });
+  hostFunctions[HostId.BOX_BYTE] = wrappers.box.byte;
+  hostFunctions[HostId.BOX_SHORT] = wrappers.box.short;
   hostFunctions[HostId.BOX_INT] = wrappers.box.int;
   hostFunctions[HostId.BOX_LONG] = wrappers.box.long;
   hostFunctions[HostId.BOX_DOUBLE] = wrappers.box.double;
   hostFunctions[HostId.BOX_CHAR] = wrappers.box.char;
   hostFunctions[HostId.BOX_BOOLEAN] = wrappers.box.boolean;
+  hostFunctions[HostId.UNBOX_BYTE] = wrappers.unbox.byte;
+  hostFunctions[HostId.UNBOX_SHORT] = wrappers.unbox.short;
   hostFunctions[HostId.UNBOX_INT] = wrappers.unbox.int;
   hostFunctions[HostId.UNBOX_LONG] = wrappers.unbox.long;
   hostFunctions[HostId.UNBOX_DOUBLE] = wrappers.unbox.double;
@@ -1798,6 +1808,8 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.COMPARE_LONGS] = wrappers.compareLongs;
   hostFunctions[HostId.COMPARE_CHARS] = wrappers.compareChars;
   hostFunctions[HostId.COMPARE_DOUBLES] = wrappers.compareDoubles;
+  hostFunctions[HostId.BYTE_PARSE_BYTE] = wrappers.parseByte;
+  hostFunctions[HostId.SHORT_PARSE_SHORT] = wrappers.parseShort;
   hostFunctions[HostId.INT_PARSE_INT] = wrappers.parseInt;
   hostFunctions[HostId.LONG_PARSE_LONG] = wrappers.parseLong;
   hostFunctions[HostId.BOOLEAN_PARSE_BOOLEAN] = wrappers.parseBoolean;

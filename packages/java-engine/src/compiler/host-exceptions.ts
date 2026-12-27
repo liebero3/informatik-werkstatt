@@ -26,6 +26,14 @@ import {
 } from "../vm/index.js";
 import type { NullCheck } from "./null-messages.js";
 
+/** How Java names arrays of simple types that the VM stores like an `int[]`. */
+const INT_ARRAY_LETTERS: Readonly<Partial<Record<number, string>>> = {
+  [ArrayElementCode.CHAR]: "C",
+  [ArrayElementCode.BOOLEAN]: "Z",
+  [ArrayElementCode.BYTE]: "B",
+  [ArrayElementCode.SHORT]: "S",
+};
+
 /** What the compiler knows about the exceptions of a program. */
 export interface ExceptionTable {
   /** Class ids of the Java library classes by their simple name. */
@@ -132,7 +140,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
       case HeapRecordKind.LONG_ARRAY:
         return "[J";
       case HeapRecordKind.INT_ARRAY:
-        return rec.elementCode === ArrayElementCode.CHAR ? "[C" : rec.elementCode === ArrayElementCode.BOOLEAN ? "[Z" : "[I";
+        return `[${INT_ARRAY_LETTERS[rec.elementCode] ?? "I"}`;
       case HeapRecordKind.REF_ARRAY:
         return table.arrayClassNames[rec.elementCode - ArrayElementCode.FIRST_OTHER] ?? "[Ljava.lang.String;";
       default:

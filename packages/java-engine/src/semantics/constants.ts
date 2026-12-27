@@ -6,12 +6,28 @@
  */
 
 import { TokenKind } from "../syntax/index.js";
-import { TYPE_CHAR, TYPE_DOUBLE, TYPE_INT, TYPE_LONG, WRAPPER_TYPES, type JavaType, type PrimitiveName } from "./types.js";
+import { TYPE_BYTE, TYPE_CHAR, TYPE_DOUBLE, TYPE_INT, TYPE_LONG, TYPE_SHORT, WRAPPER_TYPES, type JavaType, type PrimitiveName } from "./types.js";
 
 /** The smaller types an `int` constant may go into, with their least and greatest value. */
 export const CONSTANT_RANGES: Readonly<Partial<Record<PrimitiveName, readonly [number, number]>>> = {
+  byte: [-128, 127],
+  short: [-32768, 32767],
   char: [0, 0xffff],
 };
+
+/** What is left of `value` in a cast to a smaller type. */
+export function narrowInt(name: PrimitiveName, value: number): number {
+  switch (name) {
+    case "byte":
+      return (value << 24) >> 24;
+    case "short":
+      return (value << 16) >> 16;
+    case "char":
+      return value & 0xffff;
+    default:
+      return value;
+  }
+}
 
 /** Result of an operator for two `int` constants, `null` if there is none. */
 export function foldInt(operator: TokenKind, a: number, b: number): number | null {
@@ -49,6 +65,14 @@ interface LibraryConstant {
 }
 
 const LIBRARY_CONSTANTS: Readonly<Record<string, Readonly<Record<string, LibraryConstant>>>> = {
+  Byte: {
+    MAX_VALUE: { type: TYPE_BYTE, value: 127 },
+    MIN_VALUE: { type: TYPE_BYTE, value: -128 },
+  },
+  Short: {
+    MAX_VALUE: { type: TYPE_SHORT, value: 32767 },
+    MIN_VALUE: { type: TYPE_SHORT, value: -32768 },
+  },
   Integer: {
     MAX_VALUE: { type: TYPE_INT, value: 2147483647 },
     MIN_VALUE: { type: TYPE_INT, value: -2147483648 },

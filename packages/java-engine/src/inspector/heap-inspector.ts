@@ -32,7 +32,7 @@ export type HeapValue =
   | { readonly kind: "null" }
   | {
       readonly kind: "prim";
-      readonly type: "int" | "long" | "double" | "boolean" | "char";
+      readonly type: "byte" | "short" | "int" | "long" | "double" | "boolean" | "char";
       readonly value: number | string | boolean;
     }
   | {
@@ -368,7 +368,7 @@ function readObjectFieldValue(
 }
 
 /**
- * Element types of all `char` and `boolean` arrays, which the VM stores as `int[]`. They are
+ * Element types of all arrays of `char`, `boolean`, `byte` and `short`, which the VM stores as `int[]`. They are
  * found through the variables and fields that refer to them.
  */
 class NarrowArrayTypes {
@@ -380,7 +380,7 @@ class NarrowArrayTypes {
   }
 
   static covers(declaredType: string | undefined): declaredType is string {
-    return declaredType !== undefined && /^(?:char|boolean)(?:\[\])+$/.test(declaredType);
+    return declaredType !== undefined && /^(?:char|boolean|byte|short)(?:\[\])+$/.test(declaredType);
   }
 
   add(objId: ObjId, declaredType: string | undefined): void {

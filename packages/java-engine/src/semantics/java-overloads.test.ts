@@ -20,6 +20,8 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.lang.Object": [],
   "java.lang.String": [],
   "java.lang.Character": [],
+  "java.lang.Byte": [],
+  "java.lang.Short": [],
   "java.lang.Integer": [],
   "java.lang.Long": [],
   "java.lang.Double": [],
@@ -105,6 +107,8 @@ const signatures = JSON.parse(readFileSync(SIGNATURES_FILE, "utf8")) as Record<s
 const VARIABLES = `
     Object objekt = new Main();
     String text = "Baum";
+    Byte kleineZahl = 5;
+    Short kurzeZahl = 5;
     Integer zahl = 5;
     Long grosseZahl = null;
     Double kommazahl = null;
@@ -140,6 +144,8 @@ const RECEIVERS: Readonly<Record<string, Receiver>> = {
   Object: { javaClass: "Object", object: "objekt" },
   String: { javaClass: "String", object: "text" },
   Character: { javaClass: "Character", object: "zeichen" },
+  Byte: { javaClass: "Byte", object: "kleineZahl" },
+  Short: { javaClass: "Short", object: "kurzeZahl" },
   Integer: { javaClass: "Integer", object: "zahl" },
   Long: { javaClass: "Long", object: "grosseZahl" },
   Double: { javaClass: "Double", object: "kommazahl" },
@@ -173,6 +179,8 @@ const EXAM_METHODS = new Set(["new", "append", "concat", "insert", "isEmpty", "n
 
 /** Arguments per type. Other types get `(Type) null`, which is reported as a missing class. */
 const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
+  "byte": ["(byte) 1"],
+  "short": ["(short) 1"],
   "int": ["1"],
   "long": ["1L"],
   "double": ["1.5"],
@@ -183,6 +191,8 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
   "String": ["text"],
   "CharSequence": ["text", "puffer"],
   "StringBuilder": ["puffer"],
+  "Byte": ["kleineZahl"],
+  "Short": ["kurzeZahl"],
   "Integer": ["zahl"],
   "Long": ["grosseZahl"],
   "Double": ["kommazahl"],
@@ -207,6 +217,10 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
 
 /** Parameter types Java accepts each argument for, besides `Object`. */
 const ACCEPTED_FOR: Readonly<Record<string, readonly string[]>> = {
+  "(byte) 1": ["byte", "short", "int", "long", "float", "double", "Byte"],
+  "(short) 1": ["short", "int", "long", "float", "double", "Short"],
+  "kleineZahl": ["Byte", "byte", "short", "int", "long", "float", "double"],
+  "kurzeZahl": ["Short", "short", "int", "long", "float", "double"],
   "1": ["int", "long", "float", "double", "Integer"],
   "1L": ["long", "float", "double", "Long"],
   "1.5": ["double", "Double"],
@@ -235,7 +249,7 @@ const ACCEPTED_FOR: Readonly<Record<string, readonly string[]>> = {
 const isMissingType = (argument: string): boolean => /^\(\S+\) null$/.test(argument);
 
 /** Arguments of a primitive type the workshop lacks, with that type. */
-const PRIMITIVE_TYPE_MISSING: Readonly<Record<string, string>> = { "1.5f": "float", "new byte[2]": "byte" };
+const PRIMITIVE_TYPE_MISSING: Readonly<Record<string, string>> = { "1.5f": "float" };
 
 function accepts(param: string, argument: string): boolean {
   return (

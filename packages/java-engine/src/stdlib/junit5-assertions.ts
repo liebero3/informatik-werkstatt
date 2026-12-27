@@ -93,7 +93,8 @@ export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
   private static String simpleClass(Object value) {
     return value instanceof Integer ? "Integer" : value instanceof Long ? "Long"
       : value instanceof Double ? "Double" : value instanceof Character ? "Character"
-      : value instanceof Boolean ? "Boolean" : value instanceof String ? "String" : "";
+      : value instanceof Boolean ? "Boolean" : value instanceof Byte ? "Byte" : value instanceof Short ? "Short"
+      : value instanceof String ? "String" : "";
   }
 
   public static void fail() {

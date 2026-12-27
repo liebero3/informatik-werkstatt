@@ -196,6 +196,8 @@ const INTERNAL_HOST_IDS: Partial<Record<BuiltinCallKind, HostIdValue>> = {
 };
 
 const BOXING: Readonly<Record<PrimitiveName, { readonly box: HostIdValue; readonly unbox: HostIdValue }>> = {
+  byte: { box: HostId.BOX_BYTE, unbox: HostId.UNBOX_BYTE },
+  short: { box: HostId.BOX_SHORT, unbox: HostId.UNBOX_SHORT },
   int: { box: HostId.BOX_INT, unbox: HostId.UNBOX_INT },
   long: { box: HostId.BOX_LONG, unbox: HostId.UNBOX_LONG },
   double: { box: HostId.BOX_DOUBLE, unbox: HostId.UNBOX_DOUBLE },
@@ -212,6 +214,9 @@ const NUMBER_VALUES: Partial<Record<BuiltinCallKind, HostIdValue>> = {
 
 /** `Integer.compare(a, b)` and so on by the type of the values. */
 const VALUE_COMPARISONS: Readonly<Record<PrimitiveName, HostIdValue>> = {
+  // Both give the difference of the values, as Java does.
+  byte: HostId.COMPARE_CHARS,
+  short: HostId.COMPARE_CHARS,
   int: HostId.COMPARE_INTS,
   long: HostId.COMPARE_LONGS,
   double: HostId.COMPARE_DOUBLES,
@@ -221,10 +226,20 @@ const VALUE_COMPARISONS: Readonly<Record<PrimitiveName, HostIdValue>> = {
 
 /** `Integer.valueOf(text)` and so on. */
 const PARSERS: Partial<Record<PrimitiveName, HostIdValue>> = {
+  byte: HostId.BYTE_PARSE_BYTE,
+  short: HostId.SHORT_PARSE_SHORT,
   int: HostId.INT_PARSE_INT,
   long: HostId.LONG_PARSE_LONG,
   double: HostId.DOUBLE_PARSE_DOUBLE,
   boolean: HostId.BOOLEAN_PARSE_BOOLEAN,
+};
+
+/** Element codes of the arrays that the VM stores like an `int[]`. */
+const INT_ARRAY_CODES: Partial<Record<PrimitiveName, number>> = {
+  char: ArrayElementCode.CHAR,
+  boolean: ArrayElementCode.BOOLEAN,
+  byte: ArrayElementCode.BYTE,
+  short: ArrayElementCode.SHORT,
 };
 
 /** Classes whose objects the host creates; the ids of all others follow behind. */
@@ -3631,6 +3646,8 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Math.round") hid = HostId.MATH_ROUND;
     else if (sym.builtin === "Math.sin") hid = HostId.MATH_SIN;
     else if (sym.builtin === "Math.cos") hid = HostId.MATH_COS;
+    else if (sym.builtin === "Byte.parseByte") hid = HostId.BYTE_PARSE_BYTE;
+    else if (sym.builtin === "Short.parseShort") hid = HostId.SHORT_PARSE_SHORT;
     else if (sym.builtin === "Integer.parseInt") hid = HostId.INT_PARSE_INT;
     else if (sym.builtin === "Long.parseLong") hid = HostId.LONG_PARSE_LONG;
     else if (sym.builtin === "Boolean.parseBoolean") hid = HostId.BOOLEAN_PARSE_BOOLEAN;
@@ -3709,6 +3726,12 @@ class JavaBytecodeCompiler {
       return true;
     }
     switch (builtin) {
+      case "Number.byteValue":
+      case "Number.shortValue":
+        callOnObject(HostId.NUMBER_INT_VALUE, receiver());
+        this.emitConvert(fb, regs, dst, dst, TYPE_INT, returnType);
+        return true;
+
       case "Character.charValue":
       case "Boolean.booleanValue":
         callOnObject(BOXING[simpleType(returnType)].unbox, receiver());
@@ -4000,8 +4023,7 @@ class JavaBytecodeCompiler {
   /** Number stored with an array of `elemType` elements (see `ArrayElementCode`). */
   private arrayElementCode(elemType: JavaType): number {
     if (elemType.kind === "primitive") {
-      if (elemType.name === "char") return ArrayElementCode.CHAR;
-      return elemType.name === "boolean" ? ArrayElementCode.BOOLEAN : ArrayElementCode.PLAIN;
+      return INT_ARRAY_CODES[elemType.name] ?? ArrayElementCode.PLAIN;
     }
     if (isStringType(elemType)) return ArrayElementCode.STRING;
     const index = this.arrayElementTypes().findIndex((t) => typesEqual(t, elemType));
@@ -4211,9 +4233,7 @@ class JavaBytecodeCompiler {
       } else {
         if (current !== newVal) fb.emitABC(OpCode.MOV, newVal, current, 0);
         fb.emitAsBx(OpCode.IADD_IMM, newVal, delta);
-        if (valueType.kind === "primitive" && valueType.name === "char") {
-          this.emitConvert(fb, regs, newVal, newVal, TYPE_INT, TYPE_CHAR);
-        }
+        if (valueType.kind === "primitive") this.emitNarrow(fb, regs, newVal, newVal, valueType.name);
       }
       if (valueType !== targetType) this.emitConvert(fb, regs, newVal, newVal, valueType, targetType);
     };
@@ -4921,6 +4941,23 @@ class JavaBytecodeCompiler {
   // Type Conversions & Stringification
   // -------------------------------------------------------------------------
 
+  /** Keeps only the bits of an `int` that a `byte`, `short` or `char` has. */
+  private emitNarrow(fb: FunctionBuilder, regs: RegAllocator, dst: number, src: number, name: PrimitiveName): void {
+    const saved = regs.currentTop;
+    const reg = regs.allocTemp();
+    if (name === "char") {
+      this.emitLoadInt(fb, reg, 0xffff);
+      fb.emitABC(OpCode.IAND, dst, src, reg);
+    } else if (name === "byte" || name === "short") {
+      this.emitLoadInt(fb, reg, name === "byte" ? 24 : 16);
+      fb.emitABC(OpCode.ISHL, dst, src, reg);
+      fb.emitABC(OpCode.ISHR, dst, dst, reg);
+    } else if (dst !== src) {
+      fb.emitABC(OpCode.MOV, dst, src, 0);
+    }
+    regs.restoreTop(saved);
+  }
+
   private emitConvert(
     fb: FunctionBuilder,
     regs: RegAllocator,
@@ -4934,56 +4971,24 @@ class JavaBytecodeCompiler {
         if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
         return;
       }
-      if ((from.name === "int" || from.name === "char") && to.name === "long") {
-        fb.emitABC(OpCode.I2L, dst, src, 0);
-        return;
-      }
-      if ((from.name === "int" || from.name === "char") && to.name === "double") {
-        fb.emitABC(OpCode.I2D, dst, src, 0);
-        return;
-      }
       if (from.name === "long" && to.name === "double") {
         fb.emitABC(OpCode.L2D, dst, src, 0);
-        return;
-      }
-      if (from.name === "long" && (to.name === "int" || to.name === "char")) {
-        fb.emitABC(OpCode.L2I, dst, src, 0);
-        if (to.name === "char") {
-          const saved = regs.currentTop;
-          const maskReg = regs.allocTemp();
-          this.emitLoadInt(fb, maskReg, 0xffff);
-          fb.emitABC(OpCode.IAND, dst, dst, maskReg);
-          regs.restoreTop(saved);
-        }
-        return;
-      }
-      if (from.name === "double" && (to.name === "int" || to.name === "char")) {
-        fb.emitABC(OpCode.D2I, dst, src, 0);
-        if (to.name === "char") {
-          const saved = regs.currentTop;
-          const maskReg = regs.allocTemp();
-          this.emitLoadInt(fb, maskReg, 0xffff);
-          fb.emitABC(OpCode.IAND, dst, dst, maskReg);
-          regs.restoreTop(saved);
-        }
-        return;
-      }
-      if (from.name === "double" && to.name === "long") {
+      } else if (from.name === "double" && to.name === "long") {
         fb.emitABC(OpCode.D2L, dst, src, 0);
-        return;
-      }
-      if (from.name === "int" && to.name === "char") {
-        const saved = regs.currentTop;
-        const maskReg = regs.allocTemp();
-        this.emitLoadInt(fb, maskReg, 0xffff);
-        fb.emitABC(OpCode.IAND, dst, src, maskReg);
-        regs.restoreTop(saved);
-        return;
-      }
-      if (from.name === "char" && to.name === "int") {
+      } else if (to.name === "long") {
+        fb.emitABC(OpCode.I2L, dst, src, 0);
+      } else if (to.name === "double") {
+        fb.emitABC(OpCode.I2D, dst, src, 0);
+      } else if (from.name === "long" || from.name === "double") {
+        // `(byte) 3.99e9` becomes an `int` first (JLS §5.1.3).
+        fb.emitABC(from.name === "long" ? OpCode.L2I : OpCode.D2I, dst, src, 0);
+        this.emitNarrow(fb, regs, dst, dst, to.name);
+      } else if (isAssignableStrict(to, from, this.model.relations)) {
         if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
-        return;
+      } else {
+        this.emitNarrow(fb, regs, dst, src, to.name);
       }
+      return;
     }
     if (from.kind === "primitive" && to.kind === "class") {
       // `Character c = 65` stores a `char`; an `Object` gets the wrapper class of the value itself.
@@ -5102,11 +5107,11 @@ class JavaBytecodeCompiler {
 
     let hid: HostIdValue = HostId.TO_STR_OBJ;
     if (from.kind === "primitive") {
-      if (from.name === "int") hid = HostId.TO_STR_INT;
-      else if (from.name === "long") hid = HostId.TO_STR_LONG;
+      if (from.name === "long") hid = HostId.TO_STR_LONG;
       else if (from.name === "double") hid = HostId.TO_STR_DOUBLE;
       else if (from.name === "boolean") hid = HostId.TO_STR_BOOL;
       else if (from.name === "char") hid = HostId.TO_STR_CHAR;
+      else hid = HostId.TO_STR_INT;
     }
 
     fb.emitABC(OpCode.CALL_HOST, win, 1, hid);

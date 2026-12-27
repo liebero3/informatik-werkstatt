@@ -184,7 +184,7 @@ class Inference {
       upper.find(
         (t) =>
           t.kind === "class" &&
-          t.typeArgs?.every((arg) => arg.kind !== "wildcard") === true &&
+          t.typeArgs !== undefined &&
           !mentionsTypeParam(t, keys) &&
           lower.every((l) => isAssignableStrict(t, l, this.hierarchy)),
       ) ?? null
@@ -211,7 +211,8 @@ class Inference {
         types.set(key, this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy));
         const isResult = result.kind === "class" && result.typeParam === key;
         const isAdjustable = isResult ? lower.some(isOpenType) : mentionsTypeParam(result, new Set([key]));
-        if (isAdjustable) openness ??= "adjustable";
+        if (isResult && lower.every((t) => t.kind === "class" && t.openness === "unknown")) openness = "unknown";
+        else if (isAdjustable) openness ??= "adjustable";
       } else {
         const wanted = [bound, ...upper].filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
         const narrowest = wanted.find((t) => wanted.every((o) => isAssignableStrict(o, t, this.hierarchy)));

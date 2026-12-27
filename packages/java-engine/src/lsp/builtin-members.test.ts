@@ -9,6 +9,8 @@ const lsp = new JavaLanguageService();
 const RECEIVERS: Readonly<Record<string, string>> = {
   "String object": "s",
   "Number object": "nummer",
+  "Byte object": "klein",
+  "Short object": "kurz",
   "Integer object": "zahl",
   "Long object": "lang",
   "Double object": "komma",
@@ -18,6 +20,8 @@ const RECEIVERS: Readonly<Record<string, string>> = {
 };
 
 const VALUES: Readonly<Record<string, string>> = {
+  byte: "(byte) 1",
+  short: "(short) 1",
   int: "1",
   long: "1L",
   double: "1.5",
@@ -43,7 +47,7 @@ const METHODS = listImplementedJavaMethods().flatMap((method) =>
 const program = (statement: string): string => `public class Main {
   public static void main(String[] args) {
     String s = "Baum"; Integer zahl = 5; Number nummer = 5; Long lang = 5L; Double komma = 1.5;
-    Character zeichen = 'a'; Boolean wahr = true;
+    Character zeichen = 'a'; Boolean wahr = true; Byte klein = 5; Short kurz = 5;
     StringBuilder puffer = new StringBuilder(); ArrayList<String> liste = new ArrayList<>();
     ${statement}
   }
@@ -52,7 +56,7 @@ enum Farbe { ROT }`;
 
 /** The editor shows one of several variants that differ only in the kind of number. */
 const simplify = (type: string): string =>
-  ["int", "long", "double", "char"].includes(type) ? "number" : type;
+  ["byte", "short", "int", "long", "double", "char"].includes(type) ? "number" : type;
 
 describe("editor help for the implemented Java methods", () => {
   it.each(

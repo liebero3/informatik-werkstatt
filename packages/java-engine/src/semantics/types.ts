@@ -5,7 +5,7 @@
  * zero `node:*` imports.
  */
 
-export type PrimitiveName = "int" | "long" | "double" | "boolean" | "char";
+export type PrimitiveName = "byte" | "short" | "int" | "long" | "double" | "boolean" | "char";
 
 interface PrimitiveType {
   readonly kind: "primitive";
@@ -43,6 +43,8 @@ export type JavaType =
   | { readonly kind: "array"; readonly element: JavaType }
   | { readonly kind: "error" };
 
+export const TYPE_BYTE: JavaType = { kind: "primitive", name: "byte" };
+export const TYPE_SHORT: JavaType = { kind: "primitive", name: "short" };
 export const TYPE_INT: JavaType = { kind: "primitive", name: "int" };
 export const TYPE_LONG: JavaType = { kind: "primitive", name: "long" };
 export const TYPE_DOUBLE: JavaType = { kind: "primitive", name: "double" };
@@ -57,6 +59,8 @@ export const TYPE_NUMBER: ClassType = { kind: "class", name: "Number" };
 
 /** The wrapper class of each primitive type (JLS §5.1.7). */
 export const WRAPPER_TYPES: Readonly<Record<PrimitiveName, ClassType>> = {
+  byte: { kind: "class", name: "Byte", wraps: "byte" },
+  short: { kind: "class", name: "Short", wraps: "short" },
   int: { kind: "class", name: "Integer", wraps: "int" },
   long: { kind: "class", name: "Long", wraps: "long" },
   double: { kind: "class", name: "Double", wraps: "double" },
@@ -66,6 +70,8 @@ export const WRAPPER_TYPES: Readonly<Record<PrimitiveName, ClassType>> = {
 export const TYPE_INTEGER: ClassType = WRAPPER_TYPES.int;
 
 const PRIMITIVE_TYPES: Readonly<Record<PrimitiveName, JavaType>> = {
+  byte: TYPE_BYTE,
+  short: TYPE_SHORT,
   int: TYPE_INT,
   long: TYPE_LONG,
   double: TYPE_DOUBLE,
@@ -181,17 +187,11 @@ export function isBooleanType(t: JavaType): boolean {
 }
 
 export function isIntegralType(t: JavaType): boolean {
-  return (
-    t.kind === "primitive" &&
-    (t.name === "int" || t.name === "long" || t.name === "char")
-  );
+  return isNumericType(t) && !typesEqual(t, TYPE_DOUBLE);
 }
 
 export function isNumericType(t: JavaType): boolean {
-  return (
-    t.kind === "primitive" &&
-    (t.name === "int" || t.name === "long" || t.name === "double" || t.name === "char")
-  );
+  return t.kind === "primitive" && t.name !== "boolean";
 }
 
 export function isReferenceType(t: JavaType): boolean {
@@ -295,24 +295,16 @@ export interface TypeRelations {
   boundOf(typeParam: string): JavaType;
 }
 
-/**
- * Primitive widening rank (JLS §5.1.2):
- * `char -> int -> long -> double`
- */
-function primitiveWideningRank(name: PrimitiveName): number {
-  switch (name) {
-    case "char":
-      return 1;
-    case "int":
-      return 2;
-    case "long":
-      return 3;
-    case "double":
-      return 4;
-    case "boolean":
-      return -1;
-  }
-}
+/** The types a value fits into without a cast (JLS §5.1.2). */
+const WIDER_TYPES: Readonly<Record<PrimitiveName, readonly PrimitiveName[]>> = {
+  byte: ["short", "int", "long", "double"],
+  short: ["int", "long", "double"],
+  char: ["int", "long", "double"],
+  int: ["long", "double"],
+  long: ["double"],
+  double: [],
+  boolean: [],
+};
 
 /** What can be read from something of this type argument: `A` for `? extends A`, `Object` for `?`. */
 export function upperBound(arg: JavaType): JavaType {
@@ -346,9 +338,7 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
   const choices = choicesOf(source);
   if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, rel));
   if (target.kind === "primitive" && source.kind === "primitive") {
-    const tr = primitiveWideningRank(target.name);
-    const sr = primitiveWideningRank(source.name);
-    return target.name === source.name || (tr > 0 && sr > 0 && sr < tr);
+    return target.name === source.name || WIDER_TYPES[source.name].includes(target.name);
   }
   if (source.kind === "null") return isReferenceType(target);
   // `take(nothing(null))`: the call can still give an object of any class.
@@ -460,11 +450,11 @@ export function canCast(
   return isAssignableStrict(to, from, rel) || isAssignableStrict(from, to, rel);
 }
 
-/** Unary numeric promotion (JLS §5.6.1): `char` promotes to `int`; wrappers give their value. */
+/** Unary numeric promotion (JLS §5.6.1): `byte`, `short` and `char` become `int`; wrappers give their value. */
 export function unaryNumericPromotion(t: JavaType): JavaType {
   if (t.kind === "error") return TYPE_ERROR;
   const value = settledType(unboxedType(t));
-  return value.kind === "primitive" && value.name === "char" ? TYPE_INT : value;
+  return value.kind === "primitive" && WIDER_TYPES[value.name].includes("int") ? TYPE_INT : value;
 }
 
 /** Binary numeric promotion (JLS §5.6.2). */
