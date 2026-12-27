@@ -417,7 +417,7 @@ const INCOMPLETE_PROGRAMS: Record<string, Program> = {
   "an attribute of type void": { declarations: "class A {\nvoid x; // !\n}", rejected: "Ein Attribut kann nicht den Typ 'void' haben." },
   "an unknown annotation": {
     declarations: "class A {\n@Overide public String toString() { return \"\"; } // !\n}",
-    rejected: "Die Annotation '@Overide' gibt es nicht.",
+    rejected: "Die Werkstatt unterstützt '@Overide' nicht.",
   },
   "an annotation of JUnit that is missing here": {
     declarations: "class A {\n@BeforeAll static void f() { } // !\n}",

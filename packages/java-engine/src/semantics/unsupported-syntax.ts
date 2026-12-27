@@ -23,6 +23,11 @@ const LOCAL_TYPE: Finding = {
   advice: "Schreibe die Deklaration außerhalb der Methode.",
 };
 
+const GENERIC_METHOD: Finding = {
+  feature: "Methoden mit eigenem Typparameter (<T>)",
+  advice: "Schreibe den Typparameter hinter den Namen der Klasse oder verwende den Typ Object.",
+};
+
 const VARIABLE_ARGUMENTS: Finding = {
   feature: "Parameter mit beliebig vielen Werten (...)",
   advice: "Nimm stattdessen ein Array, zum Beispiel int[] statt int...",
@@ -30,6 +35,58 @@ const VARIABLE_ARGUMENTS: Finding = {
 
 /** The library of the workshop needs these classes of Java. An own class would take their place there, too. */
 export const RESERVED_CLASS_NAMES: readonly string[] = ["String", "Object", "Integer", "Double", "Math", "System"];
+
+/** Of no use here: there are no threads, files or programs in other languages. */
+export const UNSUPPORTED_MODIFIERS: readonly string[] = ["native", "strictfp", "transient", "volatile"];
+
+const DECLARATIONS: readonly SyntaxKind[] = [
+  SyntaxKind.ClassDecl, SyntaxKind.InterfaceDecl, SyntaxKind.EnumDecl, SyntaxKind.RecordDecl, SyntaxKind.FieldDecl,
+  SyntaxKind.MethodDecl, SyntaxKind.ConstructorDecl, SyntaxKind.LocalVarDeclStmt, SyntaxKind.Parameter,
+];
+
+/** What each annotation can stand in front of. */
+const ANNOTATIONS: ReadonlyMap<string, readonly SyntaxKind[]> = new Map([
+  ["Override", [SyntaxKind.MethodDecl]],
+  ["Deprecated", DECLARATIONS],
+  ["SuppressWarnings", DECLARATIONS],
+  ["FunctionalInterface", [SyntaxKind.InterfaceDecl]],
+  ["Test", [SyntaxKind.MethodDecl]],
+  ["BeforeEach", [SyntaxKind.MethodDecl]],
+  ["AfterEach", [SyntaxKind.MethodDecl]],
+]);
+
+/** Only the usual forms: `@Override`, `@SuppressWarnings("unused")` and `@SuppressWarnings({"a", "b"})`. */
+function checkAnnotation(annotation: SyntaxNode): Finding | null {
+  const nameOf = (node: SyntaxNode): string => node.children().find((c) => c.kind === SyntaxKind.QualifiedName)?.text().replace(/\s/g, "") ?? "";
+  const name = nameOf(annotation);
+  const places = ANNOTATIONS.get(name);
+  // The parser reports an `@` without a name.
+  if (name === "") return null;
+  if (places === undefined) {
+    return {
+      feature: `'@${name}'`,
+      advice: "Prüfe die Schreibweise, oder lass die Annotation weg. Hier gibt es '@Override', '@Deprecated', '@FunctionalInterface', '@SuppressWarnings' und in Tests '@Test', '@BeforeEach' und '@AfterEach'.",
+    };
+  }
+  const list = annotation.parent;
+  const owner = list?.kind === SyntaxKind.ModifierList ? list.parent : null;
+  if (!owner || !places.includes(owner.kind)) return { feature: `'@${name}' an dieser Stelle`, advice: "Lass die Annotation hier weg." };
+  if (list!.children().find((c) => c.kind === SyntaxKind.Annotation && nameOf(c) === name) !== annotation) {
+    return { feature: `'@${name}' mehrfach vor derselben Stelle`, advice: "Schreibe die Annotation nur einmal." };
+  }
+  if (/^(?:Before|After)Each$/.test(name) && owner.children().some((c) => c.kind === SyntaxKind.ParameterList && c.children().length > 0)) {
+    return { feature: `Parameter bei einer Methode mit '@${name}'`, advice: "Lass die Klammern hinter dem Namen der Methode leer." };
+  }
+  const values = annotation.children().find((c) => c.kind === SyntaxKind.AnnotationArgumentList);
+  if (name !== "SuppressWarnings") {
+    return values === undefined ? null : { feature: `Angaben in Klammern hinter '@${name}'`, advice: `Schreibe nur '@${name}'.` };
+  }
+  const isText = (node: SyntaxNode): boolean => node.kind === SyntaxKind.LiteralExpr && hasToken(node, TokenKind.StringLiteral);
+  const [value, ...others] = values?.children() ?? [];
+  const isUsual = value !== undefined && others.length === 0 && !hasToken(values!, TokenKind.Assign) &&
+    (isText(value) || (value.kind === SyntaxKind.ArrayInitializer && value.children().every(isText)));
+  return isUsual ? null : { feature: `'@${name}' in dieser Form`, advice: `Schreibe einen Text in die Klammern, zum Beispiel '@${name}("unused")'.` };
+}
 
 function checkTypeName(declaration: SyntaxNode, reservedNames: readonly string[]): Finding | null {
   const name = declaration
@@ -129,13 +186,26 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       if (parent?.kind === SyntaxKind.Block || parent?.kind === SyntaxKind.SwitchRule) return LOCAL_TYPE;
       return checkTypeName(node, reservedNames);
 
+    case SyntaxKind.Annotation:
+      return checkAnnotation(node);
+
+    case SyntaxKind.ModifierList: {
+      const word = node.tokens().find((t) => UNSUPPORTED_MODIFIERS.includes(t.text))?.text;
+      return word === undefined ? null : { feature: `'${word}'`, advice: "Lass das Wort weg." };
+    }
+
+    case SyntaxKind.TypeArgumentList:
+      if (parent?.kind !== SyntaxKind.MemberAccessExpr && parent?.kind !== SyntaxKind.NewExpr) return null;
+      return { feature: "Typen in spitzen Klammern vor dem Namen einer Methode oder Klasse", advice: `Lass '${node.text().trim()}' weg.` };
+
     case SyntaxKind.MethodDecl:
+      if (hasToken(node, TokenKind.LBracket)) {
+        return { feature: "eckige Klammern hinter den Parametern einer Methode", advice: "Schreibe sie hinter den Typ, zum Beispiel 'int[] werte()'." };
+      }
+      return hasChild(node, SyntaxKind.TypeParameterList) ? GENERIC_METHOD : null;
+
     case SyntaxKind.ConstructorDecl:
-      if (!hasChild(node, SyntaxKind.TypeParameterList)) return null;
-      return {
-        feature: "Methoden mit eigenem Typparameter (<T>)",
-        advice: "Schreibe den Typparameter hinter den Namen der Klasse oder verwende den Typ Object.",
-      };
+      return hasChild(node, SyntaxKind.TypeParameterList) ? GENERIC_METHOD : null;
 
     case SyntaxKind.TypeParameter:
       if (!hasToken(node, TokenKind.Amp)) return null;
@@ -148,6 +218,9 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       return hasToken(node, TokenKind.Ellipsis) ? VARIABLE_ARGUMENTS : null;
 
     case SyntaxKind.Parameter: {
+      if (hasToken(node, TokenKind.ThisKeyword)) {
+        return { feature: "'this' als Parameter", advice: "Lass ihn weg. Das Objekt heißt in der Methode immer 'this'." };
+      }
       if (!hasToken(node, TokenKind.Ellipsis)) return null;
       // `main(String... args)` is a common way to write the entry method.
       const method = parent?.parent ?? null;

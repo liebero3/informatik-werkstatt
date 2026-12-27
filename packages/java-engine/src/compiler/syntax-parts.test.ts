@@ -36,6 +36,9 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "import java.util.ArrayList =>",
     "import java.util.Map.Entry; =>",
     "import java.*; =>",
+    "; package a; =>",
+    "package a;; import java.util.List; =>",
+    "class A { }; =>",
   ],
   "words and annotations in front of a class": [
     "abstract class A { } =>",
@@ -46,7 +49,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "static class A { } =>",
     "private class A { } =>",
     "protected class A { } =>",
-    "strictfp class A { } =>",
     "synchronized class A { } =>",
     "native class A { } =>",
     "transient class A { } =>",
@@ -67,7 +69,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "@FunctionalInterface interface I { int f(); } =>",
     "@FunctionalInterface interface I { int f(); int g(); } =>",
     '@SuppressWarnings("unchecked") class A { } =>',
-    '@SuppressWarnings(value = "unchecked") class A { } =>',
     '@SuppressWarnings({"a", "b"}) class A { } =>',
     "@SuppressWarnings(5) class A { } =>",
     "@SuppressWarnings class A { } =>",
@@ -96,10 +97,8 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "static enum E { X } =>",
     "private record R(int x) { } =>",
     "@Deprecated @Deprecated class A { } =>",
-    '@Deprecated(since = "9", forRemoval = true) class A { } =>',
     "@Deprecated(since = 9) class A { } =>",
     '@Deprecated("x") class A { } =>',
-    "@Deprecated() class A { } =>",
     "@SuppressWarnings({}) class A { } =>",
     '@SuppressWarnings({"a", 5}) class A { } =>',
     '@SuppressWarnings(nix = "a") class A { } =>',
@@ -108,8 +107,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "interface J { int f(); } @FunctionalInterface interface I extends J { } =>",
     "interface J { int f(); } @FunctionalInterface interface I extends J { int f(); } =>",
     "interface J { int f(); } @FunctionalInterface interface I extends J { int g(); } =>",
-    "@java.lang.Deprecated class A { } =>",
-    'class A { @java.lang.Override public String toString() { return "o"; } } => p(new A());',
   ],
   "extends and implements": [
     "class A extends B, C { } class B { } class C { } =>",
@@ -134,6 +131,25 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "sealed class A<T> permits B<T> { } final class B<T> extends A<T> { } =>",
     "sealed class A<T> permits B { } final class B<T> extends A<T> { } =>",
     "sealed class A permits B, B { } final class B extends A { } =>",
+    "class A<T> { T v; } class B extends A<Nix> { } => p(new B().v);",
+    "class A<T> { T v; } class B<T> extends A<U> { } => p(new B<String>().v);",
+    "class A<T> { T v; } class B extends A<A<Nix>> { } => p(new B().v);",
+    "class A<T> { T v; } class B extends A<int[]> { } => p(new B().v);",
+    "class A<T> { T v; } class B<T> extends A<T> { } => p(new B<String>().v);",
+    "class A<T> { T v; } class B extends A<int> { } => p(new B().v);",
+    "interface I<T> { } class B implements I<Nix> { } =>",
+    "interface I<T> { } class B implements I<String>, I<Integer> { } =>",
+    "interface I<T> { } class B implements I, I<String> { } =>",
+    "interface I<T> { } class B implements I<String>, I <String> { } =>",
+    "interface I<T> { } interface J extends I<String>, I<Integer> { } =>",
+    "interface I<T> { } class A implements I<String> { } class B extends A implements I<Integer> { } =>",
+    "interface I<T> { } interface J extends I<String> { } interface K extends I<Integer> { } class B implements J, K { } =>",
+    "interface I<T> { } interface J extends I<String> { } class B implements J, I<String> { } =>",
+    "interface I<T> { } class A implements I<String> { } class B extends A implements I { } =>",
+    "interface I { } interface J extends I { } class A implements I, J { } class B extends A implements I { } =>",
+    "class A { static interface I { } } class B implements A.I, A . I { } =>",
+    "class A { interface I { } static class B implements A.I, I { } } =>",
+    "sealed interface I permits A, A { } final class A implements I { } =>",
   ],
   "type parameters": [
     'class A<T, U> { T t; U u; } => A<String, Integer> a = new A<>(); a.t = "x"; a.u = 2; p(a.t + a.u);',
@@ -188,8 +204,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A<T> { } => Object o = null; A<int> a = (A<int>) o; p(1);",
     "class A<T> { } => Object o = null; p(o instanceof A<?>);",
     "class A<T> { static class B<U> { U u; } } => A<String>.B<String> b = null; p(1);",
-    "class A { static int f(int t) { return t; } } => p(A.<String>f(1));",
-    "class A { A() { } } => new <String>A(); p(1);",
     "class A<T> { T v; } => A<String, > a = null; p(1);",
     'class A<T> { T v; } => A<A<String>> a = new A<A<String>>(); a.v = new A<String>(); a.v.v = "x"; p(a.v.v);',
     "class A<T> { T v; } => A<A<A<String>>> a = new A<>(); p(a.v);",
@@ -231,7 +245,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "p(1).when;",
     "yield new int[1];",
     "p(int);",
-    "Object o = 1; p(o.<String>equals(o));",
     'p("a".<int>length());',
     'p("a".<Nix>length());',
     "class A { } => new <int>A(); p(1);",
@@ -242,7 +255,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "p(args.<String>length);",
     "class A { static int x = 3; } => p(A.<String>x);",
     "class A { int x; void f() { this.<String>x = 3; } } =>",
-    "class A { A() { this.<String>f(); } void f() { p(3); } } => new A();",
     'p(new String<Integer>("a"));',
     "class A<T> { } => p(new A<Nix>() != null);",
     "class A<T> { } => p(new A<String>() != null);",
@@ -254,6 +266,21 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "HashMap<String, ArrayList<ArrayList<String>>> m = new HashMap<String, ArrayList<ArrayList<String>>>(); p(m.isEmpty());",
     "class A<T extends B> { } class B { } class C extends B { } => A<? extends C> a = null; p(1);",
     "class A<T extends B> { } class B { } => A<? extends Object> a = null; p(1);",
+    "Exception<String> e = null; p(1);",
+    "RuntimeException<String> e = null; p(1);",
+    "ArithmeticException<String> e = null; p(1);",
+    "IllegalArgumentException<String> e = null; p(1);",
+    "NullPointerException<String> e = null; p(1);",
+    "ArrayIndexOutOfBoundsException<String> e = null; p(1);",
+    "Math<String> e = null; p(1);",
+    "System<String> e = null; p(1);",
+    "Long<String> e = null; p(1);",
+    "StringBuilder<String> e = null; p(1);",
+    "Math e = null; p(1);",
+    "Exception e = null; p(e == null);",
+    "class A<T> { } class B { A<void> x; } =>",
+    "class A<T> { } class B extends A<void> { } =>",
+    "class A<T> { } => p(new A<void>() == null);",
   ],
   "interfaces": [
     "interface I { int f(); } class A implements I { public int f() { return 2; } } => p(new A().f());",
@@ -282,12 +309,12 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "interface I { private static int f() { return 1; } static int g() { return f(); } } => p(I.g());",
     "interface I { private abstract int f(); } =>",
     "interface I { transient int X = 1; } =>",
+    "interface I { void f()[]; } =>",
   ],
   "enums": [
     "enum E { A, B, } => p(E.values().length);",
     "enum E { A, B; } => p(E.values().length);",
     "enum E { A, A } =>",
-    "enum E { @Deprecated A } => p(E.A);",
     "enum E { A(1) } =>",
     "enum E { A(1); E(int x) { } } => p(E.A);",
     "enum E { A; public E() { } } =>",
@@ -303,13 +330,14 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "enum E implements I, I { A } interface I { } =>",
     "enum E { @Nix A } =>",
     "enum E { @Override A } =>",
+    "interface I<T> { } enum E implements I<Nix> { X } => p(E.X);",
+    "interface I<T> { } enum E implements I<String>, I<Integer> { X } => p(E.X);",
   ],
   "records": [
     "record R() { } => p(new R());",
     "record R(int x) extends B { } class B { } =>",
     "record R(int x) implements I { } interface I { int x(); } => I i = new R(5); p(i.x());",
     "record R(final int x) { } =>",
-    "record R(@Deprecated int x) { } => p(new R(1));",
     "record R(int x[]) { } =>",
     "record R(int[] x) { } => p(new R(new int[] {1}).x()[0]);",
     "record R(int x, int x) { } =>",
@@ -333,11 +361,12 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { A { } } =>",
     "class A { class B { int x; B { } } } =>",
     "record R(int x, ) { } =>",
-    "record R(@Override int x) { } => p(new R(1).x());",
     "record R(@Nix int x) { } =>",
     'record R<T, U>(T t, U u) { } => p(new R<String, Integer>("a", 2).u());',
     'record R<T>(T t) { } => p(new R<String, String>("a"));',
     "record R(int x) implements I, I { } interface I { } =>",
+    "interface I<T> { } record R() implements I<Nix> { } => p(new R());",
+    "interface I<T> { } record R() implements I<String>, I<Integer> { } => p(new R());",
   ],
   "attributes": [
     "class A { ; int x = 2; ; } => p(new A().x);",
@@ -346,7 +375,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { static final int X; static { X = 4; } } => p(A.X);",
     "class A { final int x; } =>",
     "class A { final int x = 1; void f() { x = 2; } } =>",
-    "class A { transient int x = 1; volatile int y = 2; } => p(new A().x + new A().y);",
     "class A { final volatile int x = 1; } =>",
     "class A { abstract int x; } =>",
     "class A { native int x; } =>",
@@ -364,8 +392,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { @Override int x = 1; } =>",
   ],
   "methods": [
-    "class A { int f()[] { return new int[] {7}; } } => p(new A().f()[0]);",
-    "class A { int[] f()[] { return new int[][] {{7}}; } } => p(new A().f()[0][0]);",
     "class A { void f()[] { } } =>",
     "class A { int f() default 3; } =>",
     "class A { int f() throws Exception { return 3; } } =>",
@@ -373,7 +399,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { int f() throws RuntimeException, IllegalStateException { return 3; } } => p(new A().f());",
     "class A { A() throws RuntimeException { p(3); } } => new A();",
     "class A { synchronized int f() { return 3; } } => p(new A().f());",
-    "class A { strictfp double f() { return 1.5; } } => p(new A().f());",
     "class A { native int f() { return 1; } } =>",
     "class A { final int f() { return 1; } } class B extends A { int f() { return 2; } } =>",
     "class A { default int f() { return 1; } } =>",
@@ -406,8 +431,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { int f(int x, int x) { return x; } } =>",
     "class A { int f(void x) { return 1; } } =>",
     "class A { int f(var x) { return 1; } } =>",
-    "class A { int f(A this) { return 1; } } => p(new A().f());",
-    "class A { int f(A this, int y) { return y; } } => p(new A().f(3));",
     "class A { int f(String this) { return 1; } } =>",
     "class A { static int f(A this) { return 1; } } =>",
     "class A { int f(int y, A this) { return 1; } } =>",
@@ -415,12 +438,30 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { int f(int x, ) { return x; } } =>",
     "class A { int f(@Deprecated @Deprecated int x) { return x; } } =>",
     "class A { int f(final static int x) { return x; } } =>",
-    "class A<T> { int f(A<T> this) { return 4; } } => p(new A<String>().f());",
     "class A { int f(A... this) { return 1; } } =>",
     "class A { int f(Main this) { return 1; } } =>",
     "abstract class A { abstract strictfp int f(); } =>",
     "abstract class A { protected abstract int f(); public final synchronized int g() { return f(); } } class B extends A { protected int f() { return 6; } } => p(new B().g());",
     "abstract class A { abstract int f() default 1; } =>",
+    "class A { void f()[] { return null; } } =>",
+    "abstract class A { abstract void f()[]; } =>",
+    "class A { void f(int x[]) { p(x.length); } } => new A().f(new int[2]);",
+    "class A { void f(void x) { } } =>",
+    "class A { int f(int[] x[]) { return x.length; } } => p(new A().f(new int[2][3]));",
+    "class A<T> { int f(A<String> this) { return 1; } } =>",
+    "class A<T> { int f(A this) { return 1; } } =>",
+    "class A { @foo.Deprecated int f() { return 1; } } =>",
+    "class A { @java.util.Deprecated int f() { return 1; } } =>",
+    "class A { @java.lang.Test void f() { } } =>",
+    'class A { @Deprecated(since = "1", since = "2") int f() { return 1; } } =>',
+    'class A { @SuppressWarnings({{"a"}}) int f() { return 1; } } =>',
+    'class A { @SuppressWarnings("a", "b") int f() { return 1; } } =>',
+    'class A { @SuppressWarnings(value = "a", value = "b") int f() { return 1; } } =>',
+    'class A { @SuppressWarnings("a", ) int f() { return 1; } } =>',
+    'class A { @SuppressWarnings({"a", }) int f() { return 1; } } =>',
+    "class A { @SuppressWarnings(null) int f() { return 1; } } =>",
+    "class A { @SuppressWarnings() int f() { return 1; } } =>",
+    "class A { synchronized int f() { return 1; } } => p(new A().f());",
   ],
   "initializer blocks": [
     'class A { static { System.out.print("s"); } { System.out.print("i"); } A() { System.out.print("c"); } } => new A();',
@@ -502,6 +543,12 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "var x = {1}; p(1);",
     "final volatile int x = 1; p(x);",
     "@Deprecated @Deprecated int x = 1; p(x);",
+    "void[] x = null; p(1);",
+    "void x() ; p(1);",
+    "int x[] = {1}, y = 2; p(x.length + y);",
+    "int[] x = {1}, y[] = {{1}, {2}}; p(x.length + y.length);",
+    "var x[] = {1}; p(1);",
+    "var[] x = {1}; p(1);",
   ],
   "statements": [
     ";;; p(1);;",
@@ -537,7 +584,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "for (final int x : new int[] {1, 2}) p(x);",
     "for (final int x : new int[] {1, 2}) { x = 3; p(x); }",
     "for (static int x : new int[] {1, 2}) p(x);",
-    "for (@Deprecated int x : new int[] {1, 2}) p(x);",
     "for (@Nix int x : new int[] {1, 2}) p(x);",
     "for (int x[] : new int[][] {{1, 2}}) p(x[1]);",
     "for (int[] x[] : new int[][][] {{{1, 2}}}) p(x[0][1]);",
@@ -662,6 +708,16 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "switch (1) { case 1: int x = 1; p(x); }",
     "switch (1) { case 1, 2 when true: p(1); }",
     "int when = 1; final int k = 1; switch (k) { case k: p(when); }",
+    "switch (2) { case 2 -> p(2);; }",
+    "switch (2) { case 2 -> p(2); ; default -> p(1); }",
+    "switch (2) { case 2 -> { p(2); } ; default -> p(1); }",
+    "switch (2) { case 2 -> { p(2); } p(3); }",
+    "switch (2) { case 2 -> p(2); p(3); }",
+    "p(switch (2) { case 2 -> 5; ; default -> 1; });",
+    "p(switch (2) { case 2 -> 5; default -> 1;; });",
+    "switch (2) { case 2 -> p(2); int x = 1; }",
+    "switch (2) { case 2: ; ; p(2); }",
+    "switch (2) { case 2: }",
   ],
   "try and throw": [
     "try { p(1); } finally { p(2); }",
@@ -747,7 +803,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "Object o = 5; p(o instanceof final Integer n && (n = 4) > 3);",
     "Object o = 5; p(o instanceof final Integer);",
     "Object o = 5; p(o instanceof static Integer n);",
-    "Object o = 5; p(o instanceof @Deprecated Integer n);",
     "Object o = 5; p(o instanceof Integer[]);",
     "Object o = new int[1]; p(o instanceof int[]);",
     "Object o = new int[1]; p(o instanceof int[] a ? a.length : 0);",
@@ -764,7 +819,6 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "String s = null; p(s instanceof String);",
     "p(args.length); p(args[0].length());",
     'p("a".length());',
-    'p("abc".<String>length());',
     "p(Math.abs(-1));",
     "class A { int x = 1; int f() { return A.this.x; } } => p(new A().f());",
     "class A { int x = 1; int f() { return this.x; } } => p(new A().f());",
@@ -812,6 +866,9 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "p(new java.util.ArrayList<Integer>().size());",
     "p(new java.nix.ArrayList<Integer>().size());",
     "java.lang.ArrayList<String> l = null; p(1);",
+    'Object o = "s"; p(o instanceof @Deprecated String);',
+    "Object o = 1; p(o instanceof void);",
+    "p(new int[] {1, 2}.length);",
   ],
 };
 
@@ -821,6 +878,8 @@ const ONLY_IN_JAVA: readonly string[] = [
   "import static java.lang.Math.*; => p(max(1, 2) + abs(-3));",
   "import static java.lang.Integer.MAX_VALUE; => p(MAX_VALUE);",
   "@Deprecated package a; =>",
+  "strictfp class A { } =>",
+  '@SuppressWarnings(value = "unchecked") class A { } =>',
   "class A { static class B { int x = 4; } } => p(new A.B().x);",
   "class A { static class B { int x = 4; } } => A.B b = new A.B(); p(b.x);",
   "class A<T extends B & I> { } class B { } interface I { } =>",
@@ -831,15 +890,25 @@ const ONLY_IN_JAVA: readonly string[] = [
   "record R<T extends B & J>(T t) { } class B { } interface J { } =>",
   "class A<T> { static class B<U> { U u; } } => A.B<String> b = new A.B<String>(); p(b.u);",
   'class A { static <T> T f(T t) { return t; } } => p(A.<String>f("a"));',
+  "class A { static int f(int t) { return t; } } => p(A.<String>f(1));",
+  "class A { A() { } } => new <String>A(); p(1);",
   "interface I { class A { int x = 7; } } => p(new I.A().x);",
   "@interface I { int f() default 1; } =>",
   "enum E { , } => p(E.values().length);",
+  "enum E { @Deprecated A } => p(E.A);",
   "enum E { A { int f() { return 1; } } } =>",
   "enum E { A { } } => p(E.A);",
   "record R(int x, int... y) { } =>",
+  "record R(@Deprecated int x) { } => p(new R(1));",
+  "class A { transient int x = 1; volatile int y = 2; } => p(new A().x + new A().y);",
+  "class A { int f()[] { return new int[] {7}; } } => p(new A().f()[0]);",
+  "class A { int[] f()[] { return new int[][] {{7}}; } } => p(new A().f()[0][0]);",
+  "class A { strictfp double f() { return 1.5; } } => p(new A().f());",
   "class A { native int f(); } =>",
   "class A { <T> void f(T t) { } } =>",
   "class A { <T> A() { } } =>",
+  "class A { int f(A this) { return 1; } } => p(new A().f());",
+  "class A { int f(A this, int y) { return y; } } => p(new A().f(3));",
   "class A { int f(int... x) { return x.length; } } => p(new A().f(3));",
   "int[] x = {,}; p(x.length);",
   "@Deprecated class Q { } p(1);",
@@ -847,6 +916,7 @@ const ONLY_IN_JAVA: readonly string[] = [
   "abstract class Q { } p(1);",
   "class Q { int x = 3; } p(new Q().x);",
   "record Q(int x) { } p(new Q(1));",
+  "for (@Deprecated int x : new int[] {1, 2}) p(x);",
   'for (String s : java.util.List.of("a")) p(s);',
   "ArrayList<Integer> l = new ArrayList<>(); l.add(1); for (int x : l) p(x);",
   "assert true : void.class; p(1);",
@@ -859,15 +929,18 @@ const ONLY_IN_JAVA: readonly string[] = [
   "Object o = 1; switch (o) { case Integer i when i > 5 -> p(i); default -> p(5); }",
   "Object o = 1; switch (o) { case final Integer i -> p(i); default -> p(5); }",
   "record R(int x) { } => Object o = new R(1); switch (o) { case R(int x) -> p(x); default -> p(5); }",
+  "try { int x = 1 / 0; } catch (@Deprecated ArithmeticException e) { p(2); }",
   'throw new RuntimeException("x");',
   "throw null;",
   'Object o = "s"; p((String & Comparable<String>) o);',
   "p((byte) 97);",
   "p((short) 97);",
   "p((float) 97);",
+  "Object o = 5; p(o instanceof @Deprecated Integer n);",
   "record R(int x) { } => Object o = new R(1); p(o instanceof R(int x) && x > 0);",
   "p(int.class);",
   "p(String.class);",
+  'p("abc".<String>length());',
   "p(java.lang.Math.abs(-1));",
   "java.lang.System.out.println(3);",
   "Runnable r = () -> p(1); r.run();",
@@ -878,9 +951,23 @@ const ONLY_IN_JAVA: readonly string[] = [
   "new Main() { };",
   'p(new Object() { public String toString() { return "o"; } });',
   "class A { A(int x) { p(x); } } => new A(1) { };",
+  '@Deprecated(since = "9", forRemoval = true) class A { } =>',
+  "@Deprecated() class A { } =>",
+  "@java.lang.Deprecated class A { } =>",
+  'class A { @java.lang.Override public String toString() { return "o"; } } => p(new A());',
+  "record R(@Override int x) { } => p(new R(1).x());",
+  "class A<T> { int f(A<T> this) { return 4; } } => p(new A<String>().f());",
   "final int x; x = 4; p(x);",
+  "Object o = 1; p(o.<String>equals(o));",
+  "class A { A() { this.<String>f(); } void f() { p(3); } } => new A();",
   "class A { A() { } A(int x) { <String>this(); } } => new A(1);",
   "class A { } class B extends A { B() { <String>super(); } } => new B(); p(1);",
+  "class A { static interface I { } } class B implements A.I { } =>",
+  "interface I { int f()[]; } =>",
+  'class A { @Deprecated(since = "a" + "b") int f() { return 1; } } =>',
+  'class A { @SuppressWarnings("a" + "b") int f() { return 1; } } =>',
+  "class A { strictfp double f() { return 1; } } =>",
+  "p(Math.<String>abs(-2));",
 ];
 
 /** Not reported yet, or run in another way than in Java. Move the programs up to the others with the change that solves it. */
@@ -895,7 +982,6 @@ const OPEN: Readonly<Record<string, readonly string[]>> = {
     "try { p(1); }",
     "try { int x = 1 / 0; } catch (ArithmeticException e) { p(2); }",
     "try { int x = 1 / 0; } catch (final ArithmeticException e) { p(2); }",
-    "try { int x = 1 / 0; } catch (@Deprecated ArithmeticException e) { p(2); }",
     "try { int x = 1 / 0; } catch (ArithmeticException | NullPointerException e) { p(2); }",
     "try { int x = 1 / 0; } catch (ArithmeticException | RuntimeException e) { p(2); }",
     "try { int x = 1 / 0; } catch (Nix e) { p(2); }",
@@ -930,10 +1016,17 @@ const OPEN: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
-/** What Java prints, `null` for a program it refuses. Java writes the file: `OIDE_UPDATE_JAVA_ORACLE=1 pnpm test syntax-parts`. */
+interface Expected {
+  /** What Java prints, `null` if it refuses the program. */
+  readonly java: string | null;
+  /** The first message of the workshop if it refuses the program; so a refusal for the wrong reason is noticed. */
+  readonly message?: string;
+}
+
+/** `OIDE_UPDATE_JAVA_ORACLE=1 pnpm test syntax-parts` writes the file. Read the messages that change. */
 const EXPECTED_FILE = join(dirname(fileURLToPath(import.meta.url)), "syntax-parts.expected.json");
 const IS_UPDATE = process.env.OIDE_UPDATE_JAVA_ORACLE === "1";
-const expected: Record<string, string | null> = IS_UPDATE ? {} : JSON.parse(readFileSync(EXPECTED_FILE, "utf8"));
+const expected: Record<string, Expected> = IS_UPDATE ? {} : JSON.parse(readFileSync(EXPECTED_FILE, "utf8"));
 
 const LIBRARY_CLASSES = /\b(?:ArrayList|HashMap|HashSet|Iterator|List|Map|Queue|Random|Scanner|Set|Stack|StringBuilder)\b/;
 
@@ -946,12 +1039,13 @@ function sourceOf(program: string): string {
   return `${imports}${inClass}\npublic class Main { ${PRINT}\n  public static void main(String[] args) { ${statements!.trim() || "p(1);"}\n  }\n}\n`;
 }
 
-function runInWorkshop(program: string): { readonly output: string | null; readonly messages: readonly string[] } {
+function runInWorkshop(program: string): { readonly output: string } | { readonly message: string } {
   // Translating the library takes most of the time, and few programs use it.
   const run = LIBRARY_CLASSES.test(program) ? compileAndRunJavaWithStdlib : compileAndRunJava;
   const res = run(sourceOf(program));
-  const messages = res.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.lineCol.start.line}: ${d.headline}`);
-  return { output: res.compiled ? `${res.stdout}${res.exitStatus === "trap" ? "exception" : ""}` : null, messages };
+  const error = res.diagnostics.find((d) => d.severity === "error");
+  if (res.compiled) return { output: `${res.stdout}${res.exitStatus === "trap" ? "exception" : ""}` };
+  return { message: `${error?.code} ${error?.headline}` };
 }
 
 describe("no part of the syntax is skipped", () => {
@@ -968,17 +1062,23 @@ describe("no part of the syntax is skipped", () => {
 
   afterAll(async () => {
     await oracle?.stop();
-    if (IS_UPDATE) writeFileSync(EXPECTED_FILE, `${JSON.stringify(expected, null, 1)}\n`);
+    if (!IS_UPDATE) return;
+    const lines = Object.entries(expected).map(([program, result]) => `${JSON.stringify(program)}: ${JSON.stringify(result)}`);
+    writeFileSync(EXPECTED_FILE, `{\n${lines.join(",\n")}\n}\n`);
   });
 
   const checkJava = async (programs: readonly string[]): Promise<void> => {
     if (oracle === null) return;
     for (const program of programs) {
       // Checks the file itself, but not again what Java refuses to compile.
-      if (!IS_UPDATE && expected[program] === null) continue;
+      if (!IS_UPDATE && expected[program]?.java === null) continue;
       const output = await runInJava(program);
-      if (IS_UPDATE) expected[program] = output;
-      else expect({ program, output }).toEqual({ program, output: expected[program] });
+      if (IS_UPDATE) {
+        const here = runInWorkshop(program);
+        expected[program] = "message" in here ? { java: output, message: here.message } : { java: output };
+      } else {
+        expect({ program, output }).toEqual({ program, output: expected[program]?.java });
+      }
     }
   };
 
@@ -986,16 +1086,18 @@ describe("no part of the syntax is skipped", () => {
     it(place, async () => {
       await checkJava(programs);
       const results = programs.map((program) => ({ program, ...runInWorkshop(program) }));
-      expect(results.filter(({ program, output }) => output !== expected[program])).toEqual([]);
-      // Every refusal says why.
-      expect(results.filter(({ output, messages }) => output === null && messages.length === 0)).toEqual([]);
+      const wanted = programs.map((program) => {
+        const { java, message } = expected[program]!;
+        return java === null ? { program, message } : { program, output: java };
+      });
+      expect(results).toEqual(wanted);
     });
   }
 
   it("reports what only Java can run", async () => {
     await checkJava(ONLY_IN_JAVA);
     const results = ONLY_IN_JAVA.map((program) => ({ program, ...runInWorkshop(program) }));
-    expect(results.filter(({ program, output, messages }) => (output === null ? messages.length === 0 : output !== expected[program]))).toEqual([]);
+    expect(results).toEqual(ONLY_IN_JAVA.map((program) => ({ program, message: expected[program]?.message })));
   });
 
   for (const [reason, programs] of Object.entries(OPEN)) {

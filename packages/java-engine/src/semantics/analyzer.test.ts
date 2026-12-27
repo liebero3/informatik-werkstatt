@@ -273,4 +273,12 @@ describe("@oide/java-engine/semantics", () => {
     expect(model.hasErrors).toBe(false);
     expect(model.classes.has("$CompactMain")).toBe(true);
   });
+
+  it("rejects a package in a file with methods outside of all classes", () => {
+    const model = analyzeProgram(
+      [{ uri: "ws:///Main.java", source: "package a;\nvoid main() { IO.println(1); }" }],
+      { compilationMode: "compact_source" },
+    );
+    expect(model.diagnostics.map((d) => d.headline)).toEqual(["'package' geht nur, wenn alles in einer Klasse steht."]);
+  });
 });

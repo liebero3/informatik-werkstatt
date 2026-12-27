@@ -61,6 +61,10 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   if (FORBIDDEN_CLASS_NAMES.has(cls.name)) {
     report(cls, "JLS §8.1", `Eine Klasse darf nicht '${cls.name}' heißen.`, "Das Wort hat in Java schon eine Bedeutung. Nimm einen anderen Namen.");
   }
+  for (const names of [cls.interfaceNames, cls.permits ?? []]) {
+    const twice = names.find((name, i) => names.indexOf(name) !== i);
+    if (twice !== undefined) report(cls, "JLS §8.1.5", `'${twice}' steht bei '${cls.name}' doppelt.`, "Nenne jeden Namen nur einmal.");
+  }
   for (const ctor of cls.constructors) {
     if (cls.isInterface) {
       report(ctor, "JLS §9.1.4", "Ein Interface hat keinen Konstruktor.", `Von '${cls.name}' gibt es keine eigenen Objekte. Schreibe den Konstruktor in eine Klasse.`);
@@ -226,6 +230,7 @@ export function findSwitchProblems(switchBlock: SyntaxNode, keyOf: (caseExpr: Sy
     const label = rule.children().find((c) => c.kind === SyntaxKind.SwitchLabel);
     if (label === undefined) {
       if (i === 0) report(rule, "Diese Anweisung gehört zu keinem Fall.", "In 'switch' steht jede Anweisung hinter einem 'case' oder 'default'.");
+      if (isArrow) report(rule, "Hinter '->' steht nur eine Anweisung.", "Setze geschweifte Klammern um mehrere Anweisungen. Ein einzelnes Semikolon kannst du weglassen.");
       continue;
     }
     const hasArrow = rule.tokens().some((t) => t.kind === TokenKind.Arrow);

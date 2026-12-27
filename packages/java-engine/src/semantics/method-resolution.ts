@@ -7,7 +7,7 @@
  */
 
 import type { ClassSymbol, MethodSymbol } from "./analyzer.js";
-import { makeClassType, substituteTypeParams, typeToString, type JavaType, type SubtypePredicate } from "./types.js";
+import { allIdentical, makeClassType, substituteTypeParams, typeToString, type JavaType, type SubtypePredicate } from "./types.js";
 
 function signature(name: string, paramTypes: readonly JavaType[]): string {
   return `${name}(${paramTypes.map(typeToString).join(",")})`;
@@ -140,17 +140,30 @@ export class MethodResolver {
 
   /** What `target<A, B>` means for its subtype `className`, e.g. `[String]`; `null` if raw or unrelated. */
   typeArgsSeenFrom(className: string, target: string): readonly JavaType[] | null {
+    return this.inheritedTypeArgs(className, target).find((args) => args !== null) ?? null;
+  }
+
+  /** `class A extends B implements I<String>` is not allowed if `B` is an `I<Integer>` (JLS §8.1.5). */
+  inheritsDifferentTypeArgs(className: string, target: string): boolean {
+    const [first, ...others] = this.inheritedTypeArgs(className, target);
+    return others.some((args) => !allIdentical(args ?? [], first ?? []));
+  }
+
+  /** The type arguments of `target` for each direct supertype it is inherited from. */
+  private inheritedTypeArgs(className: string, target: string): readonly (readonly JavaType[] | null)[] {
     const cls = this.classes.get(className);
-    if (cls === undefined || cls.hasCyclicInheritance || className === target) return null;
+    if (cls === undefined || cls.hasCyclicInheritance || className === target) return [];
     const superNames = [...(cls.superClassName !== null ? [cls.superClassName] : []), ...cls.interfaceNames];
-    for (const superName of superNames) {
+    return superNames.flatMap((superName) => {
       const superArgs = cls.superTypeArgs.get(superName);
-      if (superName === target) return superArgs ?? null;
-      const args = this.isSubtype(superName, target) ? this.typeArgsSeenFrom(superName, target) : null;
-      if (args === null) continue;
-      const subst = substitution(this.classes.get(superName)!, superArgs ?? []);
-      return args.map((t) => substituteTypeParams(t, subst));
-    }
-    return null;
+      if (superName === target) return [superArgs ?? null];
+      const superCls = this.classes.get(superName);
+      if (superCls === undefined || !this.isSubtype(superName, target)) return [];
+      const args = this.typeArgsSeenFrom(superName, target);
+      // Without type arguments, a superclass has none in its own supertypes either (JLS §4.8).
+      if (args === null || (superArgs === undefined && superCls.typeParams.length > 0)) return [null];
+      const subst = substitution(superCls, superArgs ?? []);
+      return [args.map((type) => substituteTypeParams(type, subst))];
+    });
   }
 }
