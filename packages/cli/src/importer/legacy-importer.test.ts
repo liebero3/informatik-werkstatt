@@ -890,6 +890,42 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       expect(fx.query("SELECT path FROM workspace_files")).toEqual([{ path: "Main.java" }]);
     });
 
+    it("does not take a common standard account as proof if all courses differ", () => {
+      const admin = { users: [{ id: 1, username: "admin" }], workspaces: LEON["workspaces"]! };
+      const fx = setup(SCHEMA, {
+        ...admin,
+        classes: [
+          { id: 1, name: "Q1" },
+          { id: 2, name: "Q2" },
+        ],
+        files: [{ id: 1, workspace_id: 1, name: "Main.java", text: "// Schule A" }],
+      });
+      expect(fx.run().errorMessage).toBeUndefined();
+      // One renamed course is still the same school.
+      fx.editSource("UPDATE classes SET name = 'Q1 neu' WHERE id = 1");
+      expect(fx.run().errorMessage).toBeUndefined();
+
+      const other = setup(SCHEMA, {
+        ...admin,
+        classes: [
+          { id: 1, name: "7a" },
+          { id: 2, name: "7b" },
+        ],
+        files: [{ id: 1, workspace_id: 1, name: "Main.java", text: "// Schule B" }],
+      });
+      for (const dryRun of [true, false]) {
+        const report = importLegacyDatabase({
+          sourcePath: other.sourcePath,
+          targetPath: fx.targetPath,
+          dryRun,
+        });
+        expect(report.errorCode).toBe("source_mismatch");
+      }
+      expect(fx.query("SELECT content_text AS t FROM workspace_files")).toEqual([
+        { t: "// Schule A" },
+      ]);
+    });
+
     it("re-runs a legacy database without accounts, but refuses a different one", () => {
       const schema = `${SCHEMA} CREATE TABLE schools (id INTEGER PRIMARY KEY, name TEXT);`;
       const fx = setup(schema);
@@ -1222,6 +1258,53 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
       expect(schoolIds("users")).toEqual([{ school: "Sued" }, { school: "Nord" }]);
     });
 
+    it("does not derive schools from placeholders or over detours", () => {
+      const fx = setup(
+        `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
+         CREATE TABLE users (id INTEGER PRIMARY KEY, school_id INTEGER, username TEXT, klasse_id INTEGER);
+         CREATE TABLE classes (id INTEGER PRIMARY KEY, school_id INTEGER, name TEXT, lehrkraft_id INTEGER,
+                               zweitlehrkraft_id INTEGER);
+         CREATE TABLE course_memberships (course_id INTEGER, user_id INTEGER, role TEXT);`,
+        {
+          schools: [
+            { id: 1, slug: "nord", name: "Nord" },
+            { id: 2, slug: "sued", name: "Sued" },
+          ],
+          users: [
+            { id: 1, school_id: null, username: "direkt-nord", klasse_id: null },
+            { id: 2, school_id: 2, username: "sued", klasse_id: null },
+            // Class 0 does not exist, so it connects nobody.
+            { id: 3, school_id: 2, username: "sued-ohne-klasse", klasse_id: 0 },
+            { id: 4, school_id: null, username: "ohne-alles", klasse_id: 0 },
+          ],
+          classes: [
+            { id: 1, school_id: 1, name: "Nord", lehrkraft_id: 0 },
+            { id: 2, school_id: null, name: "Sued", lehrkraft_id: 0, zweitlehrkraft_id: 2 },
+            { id: 3, school_id: 1, name: "Nord 2", lehrkraft_id: 1 },
+            { id: 4, school_id: null, name: "Beide", lehrkraft_id: 1 },
+          ],
+          course_memberships: [{ course_id: 4, user_id: 2, role: "teacher" }],
+        },
+      );
+      expect(fx.run().errorMessage).toBeUndefined();
+      const schoolsOf = (table: string, name: string): Row[] =>
+        fx.query(
+          `SELECT t.${name} AS name, s.name AS school FROM ${table} t
+             JOIN schools s ON s.id = t.school_id ORDER BY t.id`,
+        );
+      expect(schoolsOf("users", "username")).toEqual([
+        { name: "direkt-nord", school: "Nord" },
+        { name: "sued", school: "Sued" },
+        { name: "sued-ohne-klasse", school: "Sued" },
+        { name: "ohne-alles", school: "Nord" },
+      ]);
+      expect(schoolsOf("courses", "title").slice(0, 3)).toEqual([
+        { name: "Nord", school: "Nord" },
+        { name: "Sued", school: "Sued" },
+        { name: "Nord 2", school: "Nord" },
+      ]);
+    });
+
     it("puts later members into the school their course already has in the target", () => {
       const fx = setup(
         `CREATE TABLE schools (id INTEGER PRIMARY KEY, slug TEXT, name TEXT);
@@ -1329,6 +1412,7 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
             { id: 2, owner_user_id: 1, restrict_classes: "{}", restrict_tasks: 7 },
             { id: 3, owner_user_id: 1, allowed_courses_json: "", restrict_classes: "[1]" },
             { id: 4, owner_user_id: 1, restrict_classes: "", restrict_tasks: null },
+            { id: 5, owner_user_id: 1, allowed_courses_json: " \t", restrict_classes: "[1]" },
           ],
         },
       );
@@ -1344,6 +1428,7 @@ describe("Deterministic 1-Shot Legacy DB Importer", () => {
         { c: "[]", n: "[]" },
         { c: '["1"]', n: "[]" },
         { c: null, n: null },
+        { c: '["1"]', n: null },
       ]);
       expect(describeImportWarnings(report)).toEqual([
         "agent_keys.allowed_courses: unreadable restriction, the key gets no access (2 row(s): #1, #2)",

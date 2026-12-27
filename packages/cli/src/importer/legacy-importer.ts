@@ -826,11 +826,14 @@ function resolveLegacySchools(
   srcMemberships: readonly SqlRow[],
   knownSchoolIdOf: (table: SchoolTable, row: SqlRow) => number | undefined,
 ): ReadonlyMap<string, number> {
+  const courseIds = new Set(srcCourses.map((c) => asString(c["id"])));
+  const userIds = new Set(srcUsers.map((u) => asString(u["id"])));
   const linksOf = new Map<string, Array<{ readonly to: string; readonly rank: number }>>();
   const link = (courseId: unknown, userId: unknown, role: unknown): void => {
-    const course = asNullableString(courseId);
-    const user = asNullableString(userId);
-    if (course === null || user === null) {
+    const course = asString(courseId);
+    const user = asString(userId);
+    // Placeholders like 0 must not connect the rows that share them.
+    if (!courseIds.has(course) || !userIds.has(user)) {
       return;
     }
     const rank = Math.max(0, COURSE_ROLES_ASCENDING.findIndex((r) => r === role));
@@ -858,13 +861,15 @@ function resolveLegacySchools(
   }
 
   const schoolIds = new Map<string, number>();
-  const openByRank = COURSE_ROLES_ASCENDING.map(
-    (): Array<{ readonly to: string; readonly schoolId: number }> => [],
-  );
+  // First in, first out: direct links to a known school come before detours.
+  const openByRank = COURSE_ROLES_ASCENDING.map(() => ({
+    links: [] as Array<{ readonly to: string; readonly schoolId: number }>,
+    next: 0,
+  }));
   const settle = (key: string, schoolId: number): void => {
     schoolIds.set(key, schoolId);
     for (const { to, rank } of linksOf.get(key) ?? []) {
-      openByRank[rank]!.push({ to, schoolId });
+      openByRank[rank]!.links.push({ to, schoolId });
     }
   };
   for (const [table, rows] of [
@@ -879,12 +884,13 @@ function resolveLegacySchools(
     }
   }
   for (;;) {
-    const next = openByRank.findLast((open) => open.length > 0)?.pop();
-    if (next === undefined) {
+    const open = openByRank.findLast((o) => o.next < o.links.length);
+    if (open === undefined) {
       return schoolIds;
     }
-    if (!schoolIds.has(next.to)) {
-      settle(next.to, next.schoolId);
+    const { to, schoolId } = open.links[open.next++]!;
+    if (!schoolIds.has(to)) {
+      settle(to, schoolId);
     }
   }
 }
@@ -1014,24 +1020,40 @@ function assertTargetAcceptsImport(
   const importedRow = targetDb.prepare(
     `SELECT content_sha256 FROM ${IMPORT_MAP_TABLE} WHERE legacy_table = ? AND legacy_id = ?`,
   );
-  let sharesRow = false;
-  for (const row of sourceIdentityRows[table]) {
-    const legacyId = asString(row["id"]);
-    const known = importedRow.get(table, legacyId) as
-      | { content_sha256: string | null }
-      | undefined;
-    if (known === undefined) {
-      continue;
+  const renameHint =
+    "if it was only renamed, restore its old name in a copy of the legacy database";
+  for (const t of IDENTITY_TABLES) {
+    let same = 0;
+    const renamed: string[] = [];
+    for (const row of sourceIdentityRows[t]) {
+      const legacyId = asString(row["id"]);
+      const known = importedRow.get(t, legacyId) as
+        | { content_sha256: string | null }
+        | undefined;
+      if (known === undefined) {
+        continue;
+      }
+      if (known.content_sha256 === legacyIdentitySha(t, row)) {
+        same += 1;
+      } else {
+        renamed.push(legacyId);
+      }
     }
-    if (known.content_sha256 !== legacyIdentitySha(table, row)) {
+    if (t === table && renamed.length > 0) {
       throw sourceMismatch(
-        `${table}: legacy row #${legacyId} has another name than in the first import; if it was only renamed, restore its old name in a copy of the legacy database`,
+        `${t}: legacy row #${renamed[0]} has another name than in the first import; ${renameHint}`,
       );
     }
-    sharesRow = true;
-  }
-  if (!sharesRow) {
-    throw sourceMismatch(`no row of ${table} in common with the first import`);
+    if (t === table && same === 0) {
+      throw sourceMismatch(`no row of ${t} in common with the first import`);
+    }
+    // A standard account like "admin" exists in many databases, so the other kinds
+    // of rows must not contradict it completely.
+    if (same === 0 && renamed.length > 0) {
+      throw sourceMismatch(
+        `${t}: every known legacy row has another name than in the first import, e.g. #${renamed[0]}; ${renameHint}`,
+      );
+    }
   }
 }
 
@@ -1355,17 +1377,18 @@ function findFreeFilePath(
 
 /** `null` means "no restriction" to the server, so an unreadable value becomes an empty list. */
 function remapAgentKeyRestrictions(
-  rawJson: unknown,
+  /** Newer column first; a blank one must not hide the older one. */
+  rawValues: readonly unknown[],
   courseMapper: (legacyCourseId: string) => number | undefined,
   assignmentMapper: (legacyAssignmentId: string) => number | undefined,
   kind: "courses" | "tasks",
   onDropped: () => void,
   onUnreadable: () => void,
 ): string | null {
-  if (rawJson === null || rawJson === undefined) {
-    return null;
-  }
-  if (typeof rawJson === "string" && rawJson.trim().length === 0) {
+  const rawJson = rawValues.find(
+    (v) => v !== null && v !== undefined && !(typeof v === "string" && v.trim() === ""),
+  );
+  if (rawJson === undefined) {
     return null;
   }
   const str = asString(rawJson);
@@ -3454,7 +3477,7 @@ export function importLegacyDatabase(
             : sha256Hex(rawSalt || `salt:${publicId}`);
 
         const remappedCourses = remapAgentKeyRestrictions(
-          firstFilled(ak["allowed_courses_json"], ak["restrict_classes"]),
+          [ak["allowed_courses_json"], ak["restrict_classes"]],
           (id) => mapper.get("courses", id),
           (id) => mapper.get("assignments", id),
           "courses",
@@ -3462,7 +3485,7 @@ export function importLegacyDatabase(
           () => adjustRow("agent_keys", ak, "restriction_unreadable", "allowed_courses"),
         );
         const remappedTasks = remapAgentKeyRestrictions(
-          firstFilled(ak["allowed_namespaces_json"], ak["restrict_tasks"]),
+          [ak["allowed_namespaces_json"], ak["restrict_tasks"]],
           (id) => mapper.get("courses", id),
           (id) => mapper.get("assignments", id),
           "tasks",
