@@ -111,7 +111,20 @@ import {
   parseGradeHttpResponse,
   type ParsedGradeOutcome,
 } from "./grade-helpers.js";
-import { HomeStartView } from "./HomeStartView.js";
+import { HOME_COURSES_SECTION_ID, HomeStartView } from "./HomeStartView.js";
+import {
+  MissingAssignmentPanel,
+  UnusableLinkPanel,
+  type NewAssignmentInput,
+} from "./MissingAssignmentPanel.js";
+import {
+  canCreateAssignments,
+  NO_ASSIGNMENT_SUGGESTIONS,
+  parseAssignmentSuggestions,
+  parseUnusableLink,
+  type AssignmentSuggestions,
+  type UnusableLink,
+} from "./missing-assignment-helpers.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -163,6 +176,29 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
   automata: "Automaten & Grammatiken",
   struktogramm: "Struktogramm (Nassi-Shneiderman)",
 };
+
+const MISSING_ASSIGNMENT_NOTICE_DE = "Diese Aufgabe steht noch nicht bereit.";
+
+/** Marks the history entry of an LMS launch; survives a reload without any browser storage. */
+interface LaunchHistoryState {
+  readonly oideLmsLaunch?: boolean;
+}
+
+/** The bearer token is gone after a reload; people from the LMS sign in by opening its link again. */
+function cameFromLms(): boolean {
+  // Only configured LMS origins may frame the IDE (`frame-ancestors`).
+  return (
+    window.self !== window.top ||
+    (window.history.state as LaunchHistoryState | null)?.oideLmsLaunch === true
+  );
+}
+
+interface MissingAssignment {
+  readonly course: CourseSummary;
+  readonly assignmentSlug: string;
+  /** Time of the latest look after a manual retry, `null` before that. */
+  readonly recheckedAt: Date | null;
+}
 
 const COLLAB_SUPPORTED_MODULES: ReadonlySet<ModuleKind> = new Set([
   "java",
@@ -502,6 +538,19 @@ function IdeApp() {
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
+  /** Set while the course of an assignment route lacks that assignment (#182). */
+  const [missingAssignment, setMissingAssignment] = useState<MissingAssignment | null>(null);
+  /** Bumped to look for a missing assignment again. */
+  const [routeRetryTick, setRouteRetryTick] = useState<number>(0);
+  const [routeRetryPending, setRouteRetryPending] = useState<boolean>(false);
+  /** Form suggestions of the LTI launch that opened this page, bound to its assignment route. */
+  const launchSuggestionsRef = useRef<{
+    readonly route: IdeRoute;
+    readonly suggestions: AssignmentSuggestions;
+  } | null>(null);
+  /** Set after an LTI launch whose link names no valid assignment; the start page explains it. */
+  const [unusableLink, setUnusableLink] = useState<UnusableLink | null>(null);
+  const [codeExchangePending, setCodeExchangePending] = useState<boolean>(false);
   const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
@@ -1136,6 +1185,12 @@ function IdeApp() {
     }
   }, [route.kind]);
 
+  const resetMissingAssignment = useCallback(() => {
+    setMissingAssignment(null);
+    setRouteRetryTick(0);
+    setRouteRetryPending(false);
+  }, []);
+
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -1145,6 +1200,10 @@ function IdeApp() {
         setWipeHandoverNotice(null);
       }
       if (prevUserId !== null && prevUserId !== nextUserId) {
+        // What the previous account's link and course role revealed is not for the next one.
+        resetMissingAssignment();
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1167,6 +1226,8 @@ function IdeApp() {
       setSharedDevice(state.sharedDevice);
       setPrincipal(state.principal);
       if (state.principal === null) {
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
         setWorkspaceFiles([]);
@@ -1187,17 +1248,33 @@ function IdeApp() {
       if (code !== null && code.length > 0) {
         const nextTarget = sanitizeAppReturnPath(params.get("next"));
         const parsedTarget = new URL(nextTarget, window.location.origin);
+        // Only LTI launches carry the course; the OIDC callback uses the same handoff.
+        const launchState: LaunchHistoryState | null = params.has("course")
+          ? { oideLmsLaunch: true }
+          : null;
         window.history.replaceState(
-          null,
+          launchState,
           "",
           `${parsedTarget.pathname}${parsedTarget.search}`,
         );
         const nextRoute = parseIdeRoute(parsedTarget.pathname, parsedTarget.search);
         routeRef.current = nextRoute;
         setRoute(nextRoute);
-        void authClient.exchangeOneTimeCode(code).catch(() => {
-          setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
-        });
+        launchSuggestionsRef.current = {
+          route: nextRoute,
+          suggestions: parseAssignmentSuggestions(params),
+        };
+        setUnusableLink(parseUnusableLink(params));
+        setCodeExchangePending(true);
+        void authClient
+          .exchangeOneTimeCode(code)
+          .catch(() => {
+            // Without a valid code nothing vouches for the rest of the fragment.
+            launchSuggestionsRef.current = null;
+            setUnusableLink(null);
+            setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
+          })
+          .finally(() => setCodeExchangePending(false));
         return unsubscribe;
       }
     }
@@ -1219,6 +1296,7 @@ function IdeApp() {
     authClient,
     clearAllFreeDrafts,
     resetGradeState,
+    resetMissingAssignment,
     resetUiPreferences,
   ]);
 
@@ -1756,6 +1834,19 @@ function IdeApp() {
     };
   }, [isExamMode, saveEngine]);
 
+  // Every address starts with a first look of its own. Must run before the effect below.
+  useEffect(() => {
+    resetMissingAssignment();
+  }, [resetMissingAssignment, route]);
+
+  const closeActiveWorkspace = useCallback(() => {
+    activeWorkspaceIdRef.current = null;
+    setActiveWorkspace(null);
+    setWorkspaceFiles([]);
+    setActiveFileId(null);
+    resetGradeState();
+  }, [resetGradeState]);
+
   // Reconcile active workshop / workspace / assignment whenever route or auth changes.
   useEffect(() => {
     const seq = ++navSeqRef.current;
@@ -1769,11 +1860,7 @@ function IdeApp() {
         setPinnedTaskStepId(null);
         if (activeWorkspaceIdRef.current !== null) {
           void saveEngine.flushAll().catch(() => {});
-          activeWorkspaceIdRef.current = null;
-          setActiveWorkspace(null);
-          setWorkspaceFiles([]);
-          setActiveFileId(null);
-          resetGradeState();
+          closeActiveWorkspace();
         }
       }
       return;
@@ -1790,10 +1877,15 @@ function IdeApp() {
     }
 
     if (principal === null) {
+      if (codeExchangePending) {
+        return;
+      }
       setRouteStatusNotice(
-        route.kind === "workspace"
-          ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
-          : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
+        cameFromLms()
+          ? "Du bist hier nicht mehr angemeldet. Öffne die Aufgabe bitte neu aus Moodle."
+          : route.kind === "workspace"
+            ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
+            : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
       );
       return;
     }
@@ -1854,6 +1946,7 @@ function IdeApp() {
       (course) => course.slug === route.courseSlug,
     );
     if (matchedCourse === undefined) {
+      resetMissingAssignment();
       setRouteStatusNotice(
         `Kurs „${route.courseSlug}“ wurde nicht gefunden oder du bist nicht eingeschrieben.`,
       );
@@ -1883,9 +1976,35 @@ function IdeApp() {
           (item) => item.slug === route.assignmentSlug,
         );
         if (matchedAssignment === undefined) {
-          setRouteStatusNotice(
-            `Aufgabe „${route.assignmentSlug}“ wurde im Kurs nicht gefunden.`,
-          );
+          if (activeWorkspaceIdRef.current !== null) {
+            // Reached by browser history while another assignment is open, which would hide the
+            // notice. Close it, but never at the cost of unsaved input.
+            const saved = await saveEngine.flushAll().catch(() => null);
+            if (navSeqRef.current !== seq) {
+              return;
+            }
+            if (
+              saved === null ||
+              saved.failedFileIds.length > 0 ||
+              saved.conflictFileIds.length > 0
+            ) {
+              setRouteStatusNotice(
+                "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die bisherige Aufgabe geöffnet.",
+              );
+              return;
+            }
+            appliedRouteKeyRef.current = key;
+            resetHistoryState();
+            setProjectSearchOpen(false);
+            setPinnedTaskStepId(null);
+            closeActiveWorkspace();
+          }
+          setMissingAssignment({
+            course: matchedCourse,
+            assignmentSlug: route.assignmentSlug,
+            recheckedAt: routeRetryTick > 0 ? new Date() : null,
+          });
+          setRouteStatusNotice(MISSING_ASSIGNMENT_NOTICE_DE);
           return;
         }
         if (activeWorkspaceIdRef.current !== null) {
@@ -1899,6 +2018,7 @@ function IdeApp() {
           return;
         }
         if (!openRes.ok) {
+          setMissingAssignment(null);
           setRouteStatusNotice(
             `Aufgabe konnte nicht geöffnet werden (HTTP ${openRes.status}).`,
           );
@@ -1909,6 +2029,7 @@ function IdeApp() {
           return;
         }
         appliedRouteKeyRef.current = key;
+        setMissingAssignment(null);
         setRouteStatusNotice(null);
         resetGradeState();
         applyLoadedWorkspace(
@@ -1919,20 +2040,91 @@ function IdeApp() {
         if (navSeqRef.current === seq) {
           setRouteStatusNotice("Aufgabe konnte nicht geladen werden.");
         }
+      } finally {
+        if (navSeqRef.current === seq) {
+          setRouteRetryPending(false);
+        }
       }
     })();
   }, [
     apiFetch,
     applyFreeWorkshop,
     applyLoadedWorkspace,
+    closeActiveWorkspace,
+    codeExchangePending,
     courses,
     coursesLoaded,
     principal,
     resetGradeState,
     resetHistoryState,
+    resetMissingAssignment,
     route,
+    routeRetryTick,
     saveEngine,
   ]);
+
+  // The explanation of an unusable link belongs to the start page it was opened on.
+  const unusableLinkCourse =
+    principal !== null && route.kind === "home" && unusableLink !== null
+      ? courses.find((course) => course.id === unusableLink.courseId)
+      : undefined;
+  const unusableLinkCourseId = unusableLinkCourse?.id;
+  useEffect(() => {
+    if (unusableLinkCourseId !== undefined) {
+      setSelectedCourseId(unusableLinkCourseId);
+    }
+  }, [unusableLinkCourseId]);
+  useEffect(() => {
+    if (route.kind !== "home") {
+      setUnusableLink(null);
+    }
+  }, [route.kind]);
+
+  const handleRetryAssignmentRoute = useCallback(() => {
+    setRouteRetryPending(true);
+    setRouteRetryTick((tick) => tick + 1);
+  }, []);
+
+  const handleCreateMissingAssignment = async (
+    input: NewAssignmentInput,
+  ): Promise<string | null> => {
+    if (missingAssignment === null) {
+      return null;
+    }
+    const { course, assignmentSlug } = missingAssignment;
+    const { templateSlug, continueFromSlug } = missingAssignmentSuggestions;
+    try {
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(course.id)}/assignments`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            slug: assignmentSlug,
+            title: input.title,
+            moduleKind: input.moduleKind,
+            ...(input.instructionsMarkdown.length > 0
+              ? { instructionsMarkdown: input.instructionsMarkdown }
+              : {}),
+            ...(templateSlug !== null ? { templateSlug } : {}),
+            ...(continueFromSlug !== null ? { continueFromSlug } : {}),
+          }),
+        },
+      );
+      // 409: someone else was faster; the assignment exists, so opening it is right as well.
+      if (res.ok || res.status === 409) {
+        // Someone who moved on meanwhile stays where they are.
+        if (routeRef.current === route) {
+          handleRetryAssignmentRoute();
+        }
+        return null;
+      }
+      return res.status === 403
+        ? "Du darfst in diesem Kurs keine Aufgaben anlegen."
+        : `Die Aufgabe konnte nicht angelegt werden (HTTP ${res.status}).`;
+    } catch {
+      return "Die Aufgabe konnte nicht angelegt werden. Bitte prüfe die Verbindung.";
+    }
+  };
 
   const handleOpenAssignment = useCallback(
     async (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
@@ -3960,6 +4152,56 @@ function IdeApp() {
     moduleKind === "blocks" ||
     moduleKind === "web" ||
     moduleKind === "automata";
+
+  const launchSuggestions = launchSuggestionsRef.current;
+  const missingAssignmentSuggestions =
+    launchSuggestions !== null && ideRoutesEqual(launchSuggestions.route, route)
+      ? launchSuggestions.suggestions
+      : NO_ASSIGNMENT_SUGGESTIONS;
+  const scrollToCourses = () => {
+    document.getElementById(HOME_COURSES_SECTION_ID)?.scrollIntoView({ block: "start" });
+  };
+  const missingAssignmentPanel =
+    principal !== null &&
+    routeStatusNotice !== null &&
+    missingAssignment !== null &&
+    route.kind === "assignment" &&
+    route.courseSlug === missingAssignment.course.slug &&
+    route.assignmentSlug === missingAssignment.assignmentSlug ? (
+      <MissingAssignmentPanel
+        key={formatIdeRoute(route)}
+        courseTitle={missingAssignment.course.title}
+        assignmentSlug={missingAssignment.assignmentSlug}
+        canCreate={canCreateAssignments(missingAssignment.course.role, principal.schoolRole)}
+        suggestions={missingAssignmentSuggestions}
+        checking={routeRetryPending}
+        checkMessage={
+          routeStatusNotice !== MISSING_ASSIGNMENT_NOTICE_DE
+            ? routeStatusNotice
+            : missingAssignment.recheckedAt !== null
+              ? `Die Aufgabe ist noch nicht da (geprüft um ${missingAssignment.recheckedAt.toLocaleTimeString("de-DE")} Uhr).`
+              : null
+        }
+        onRetry={handleRetryAssignmentRoute}
+        onShowCourse={() => {
+          navigateToRoute({ kind: "home" }, "push");
+          scrollToCourses();
+        }}
+        onCreate={handleCreateMissingAssignment}
+      />
+    ) : null;
+  const unusableLinkPanel =
+    principal !== null && unusableLink !== null && unusableLinkCourse !== undefined ? (
+      <UnusableLinkPanel
+        courseTitle={unusableLinkCourse.title}
+        canCreate={canCreateAssignments(unusableLinkCourse.role, principal.schoolRole)}
+        shownSlug={unusableLink.shownSlug}
+        onShowCourse={() => {
+          setUnusableLink(null);
+          scrollToCourses();
+        }}
+      />
+    ) : null;
 
   const showHomeStartView =
     !isExamMode &&
@@ -6361,6 +6603,7 @@ function IdeApp() {
           authError={authError}
           oidcRedirectTo={formatIdeRoute(route)}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
+          pendingRoutePanel={missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           coursesLoading={coursesLoading}
