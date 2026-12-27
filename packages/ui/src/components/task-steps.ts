@@ -1,9 +1,4 @@
-import {
-  inlineMarkdownToText,
-  isListItemContinuation,
-  isListItemWithFence,
-  stripQuoteMarkers,
-} from "../markdown.js";
+import { inlineMarkdownToText, listMarkdownTextBlocks } from "../markdown.js";
 
 export type TaskStepKind = "heading" | "numbered" | "lettered" | "bullet" | "paragraph";
 
@@ -20,9 +15,6 @@ export interface TaskStep {
 const MAX_SUMMARY_CHARS = 140;
 const MAX_FULL_CHARS = 480;
 
-/** Quotes and bullet lists that start on the marker line of a list item: `1. > Zitat`. */
-const NESTED_MARKERS_RE = /^(?:[-*]\s+|>(?![>=])\s?)+/;
-
 /** Plain text of a Markdown line: formatting markers disappear, code stays as written. */
 export function stripInlineMarkdown(raw: string): string {
   return inlineMarkdownToText(raw).replace(/\s+/g, " ").trim();
@@ -33,10 +25,6 @@ function truncateText(text: string, maxChars: number): string {
     return text;
   }
   return `${text.slice(0, maxChars - 1).trimEnd()}…`;
-}
-
-function isCodeFenceLine(trimmed: string): boolean {
-  return trimmed.startsWith("```") || trimmed.startsWith("~~~");
 }
 
 function isHorizontalRule(trimmed: string): boolean {
@@ -55,167 +43,81 @@ function isHorizontalRule(trimmed: string): boolean {
   return true;
 }
 
+interface RawStep {
+  readonly label: string;
+  readonly kind: TaskStepKind;
+  readonly lineNumber: number;
+  readonly lines: string[];
+}
+
+/** Markers inside a text block that start a step of their own although the task text shows them as text. */
+const INNER_MARKERS: readonly { readonly kind: TaskStepKind; readonly pattern: RegExp }[] = [
+  { kind: "heading", pattern: /^#{4,6}()\s+(.+)$/ },
+  { kind: "numbered", pattern: /^(\d+\))\s+(.+)$/ },
+  { kind: "lettered", pattern: /^([a-zA-Z][.)])\s+(.+)$/ },
+  { kind: "bullet", pattern: /^\+()\s+(.+)$/ },
+];
+
+/** Splits the lines of a text block at sub-tasks such as `a) …` and at horizontal rules. */
+function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
+  const steps = [first];
+  lines.forEach((rawLine, index) => {
+    const line = rawLine.trim();
+    const lineNumber = first.lineNumber + index;
+    if (index === 0 && first.kind !== "paragraph") {
+      first.lines.push(line); // `1. a) …` keeps its number.
+      return;
+    }
+    if (isHorizontalRule(line)) {
+      steps.push({ label: "", kind: "paragraph", lineNumber: lineNumber + 1, lines: [] });
+      return;
+    }
+    for (const { kind, pattern } of INNER_MARKERS) {
+      const match = pattern.exec(line);
+      if (match !== null) {
+        steps.push({ label: match[1]!, kind, lineNumber, lines: [match[2]!] });
+        return;
+      }
+    }
+    steps.at(-1)!.lines.push(line);
+  });
+  return steps;
+}
+
 /**
  * Deterministically extracts selectable work steps (headings, numbered items `1.`,
  * lettered sub-tasks `a)`, bullet points, and paragraphs) from task Markdown (#119).
- * Ignores fenced code blocks and empty lines.
+ * Reads the same blocks as the task text and ignores code blocks.
  */
 export function extractTaskSteps(markdown: string): readonly TaskStep[] {
-  if (markdown.trim().length === 0) {
-    return [];
-  }
-
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  const rawSteps: Array<{
-    readonly label: string;
-    readonly text: string;
-    readonly kind: TaskStepKind;
-    readonly lineNumber: number;
-  }> = [];
-
-  let quoteDepth = 0;
-  /** Quote depth of the open code fence, `null` outside of code. */
-  let fenceDepth: number | null = null;
-  /** List item or paragraph that may still continue on the next line. */
-  let openStep: {
-    readonly label: string;
-    readonly kind: TaskStepKind;
-    readonly lineNumber: number;
-    readonly lines: string[];
-    /** Source line of the list marker, `null` for paragraphs. */
-    readonly markerLine: string | null;
-  } | null = null;
+  const rawSteps: Array<Omit<RawStep, "lines"> & { readonly text: string }> = [];
   let topHeadingCandidate: { readonly text: string; readonly lineNumber: number } | null = null;
+  /** Number of an item that starts with another block, as in `1. > Zitat`. */
+  let outerLabel = { label: "", lineNumber: 0 };
 
-  const flushOpenStep = () => {
-    if (openStep === null) {
-      return;
-    }
-    const { label, kind, lineNumber, lines: stepLines } = openStep;
-    const text = stripInlineMarkdown(stepLines.join(" "));
-    if (text.length > 0) {
-      rawSteps.push({ label, text, kind, lineNumber });
-    }
-    openStep = null;
-  };
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineNum = i + 1;
-    const rawLine = lines[i]!;
-    const { content, depth } = stripQuoteMarkers(rawLine);
-    const trimmed = content.trim();
-
-    if (fenceDepth !== null && depth >= fenceDepth) {
-      if (depth === fenceDepth && isCodeFenceLine(trimmed)) {
-        fenceDepth = null;
-      }
+  for (const { type, label: ownLabel, headingLevel, lines, lineNumber } of listMarkdownTextBlocks(markdown)) {
+    const label =
+      outerLabel.lineNumber === lineNumber ? `${outerLabel.label} ${ownLabel}`.trim() : ownLabel;
+    if (lines.length === 0) {
+      outerLabel = { label, lineNumber };
       continue;
     }
-    fenceDepth = null; // The end of a quote also ends its code.
-
-    if (depth !== quoteDepth) {
-      flushOpenStep();
-      quoteDepth = depth;
-    }
-    if (isCodeFenceLine(trimmed)) {
-      flushOpenStep();
-      fenceDepth = depth;
-      continue;
-    }
-
-    if (trimmed.length === 0 || isHorizontalRule(trimmed)) {
-      flushOpenStep();
-      continue;
-    }
-
-    // The item consists of code only, so it is no step of its own.
-    if (isListItemWithFence(content)) {
-      flushOpenStep();
-      fenceDepth = depth;
-      continue;
-    }
-
-    // Markdown headings
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
-    if (headingMatch !== null) {
-      flushOpenStep();
-      const level = headingMatch[1]!.length;
-      const headingText = stripInlineMarkdown(headingMatch[2]!);
-      if (headingText.length === 0) {
+    const blockKind = type === "item" ? "bullet" : type;
+    const first: RawStep = { label, kind: label === "" ? blockKind : "numbered", lineNumber, lines: [] };
+    for (const step of splitTextBlock(first, lines)) {
+      const text = stripInlineMarkdown(step.lines.join(" "));
+      if (text.length === 0) {
         continue;
       }
-      if (level === 1 && topHeadingCandidate === null && rawSteps.length === 0) {
-        topHeadingCandidate = { text: headingText, lineNumber: lineNum };
+      if (step.kind !== "heading") {
+        rawSteps.push({ label: step.label, text, kind: step.kind, lineNumber: step.lineNumber });
+      } else if (headingLevel === 1 && topHeadingCandidate === null && rawSteps.length === 0) {
+        topHeadingCandidate = { text, lineNumber: step.lineNumber };
       } else {
-        rawSteps.push({
-          label: headingText,
-          text: headingText,
-          kind: "heading",
-          lineNumber: lineNum,
-        });
-      }
-      continue;
-    }
-
-    // Numbered task items: `1. ...` or `1) ...`
-    const numberedMatch = /^(\d+[.)])\s+(.+)$/.exec(trimmed);
-    if (numberedMatch !== null) {
-      flushOpenStep();
-      openStep = {
-        label: numberedMatch[1]!,
-        kind: "numbered",
-        lineNumber: lineNum,
-        lines: [
-          numberedMatch[1]!.endsWith(".")
-            ? numberedMatch[2]!.replace(NESTED_MARKERS_RE, "")
-            : numberedMatch[2]!,
-        ],
-        markerLine: content,
-      };
-      continue;
-    }
-
-    // Lettered sub-tasks: `a) ...` or `a. ...`
-    const letteredMatch = /^([a-zA-Z][.)])\s+(.+)$/.exec(trimmed);
-    if (letteredMatch !== null) {
-      flushOpenStep();
-      openStep = {
-        label: letteredMatch[1]!,
-        kind: "lettered",
-        lineNumber: lineNum,
-        lines: [letteredMatch[2]!],
-        markerLine: content,
-      };
-      continue;
-    }
-
-    // Bullet points: `- ...`, `* ...`, `+ ...`
-    const bulletMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
-    if (bulletMatch !== null) {
-      flushOpenStep();
-      openStep = {
-        label: "",
-        kind: "bullet",
-        lineNumber: lineNum,
-        lines: [bulletMatch[1]!.replace(NESTED_MARKERS_RE, "")],
-        markerLine: content,
-      };
-      continue;
-    }
-
-    // Wrapped lines belong to an item only if they are indented far enough below its marker.
-    if (openStep !== null && openStep.markerLine !== null) {
-      if (!isListItemContinuation(content, openStep.markerLine)) {
-        flushOpenStep();
+        rawSteps.push({ label: text, text, kind: "heading", lineNumber: step.lineNumber });
       }
     }
-    if (openStep === null) {
-      openStep = { label: "", kind: "paragraph", lineNumber: lineNum, lines: [], markerLine: null };
-    }
-    openStep.lines.push(trimmed);
   }
-
-  flushOpenStep();
 
   if (rawSteps.length === 0 && topHeadingCandidate !== null) {
     rawSteps.push({

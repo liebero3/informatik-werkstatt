@@ -222,6 +222,31 @@ describe("Markdown lists", () => {
     expect(() => parse("- ".repeat(50_000))).not.toThrow();
   });
 
+  it("keeps wrapped lines and code inside a sub-list that starts on the marker line", () => {
+    const code = { type: "code_block", language: "python", code: "x = 1" };
+    expect(parse("1. - A", "     weiter", "     ```python", "     x = 1", "     ```", "   - B", "2. Zwei")).toEqual([
+      {
+        type: "list",
+        ordered: true,
+        items: [
+          [{ type: "list", ordered: false, items: [[text("A weiter"), code], [text("B")]] }],
+          [text("Zwei")],
+        ],
+      },
+    ]);
+  });
+
+  it("ends a code block only at its own kind of fence", () => {
+    expect(parse("```python", "~~~x", "```", "1. Eins", "   ~~~", "   ```", "   ~~~", "2. Zwei")).toEqual([
+      { type: "code_block", language: "python", code: "~~~x" },
+      {
+        type: "list",
+        ordered: true,
+        items: [[text("Eins"), { type: "code_block", language: "", code: "```" }], [text("Zwei")]],
+      },
+    ]);
+  });
+
   it("keeps code intact when it is indented less than its list item", () => {
     const [list, ...rest] = parse("1. a", "   ```", "if x:", "    y()", "   ```", "2. b");
     expect(rest).toEqual([]);
@@ -301,6 +326,13 @@ describe("Markdown emphasis", () => {
     "Pfad /*.java und /*.py",
     "**/*.ts und **/*.tsx",
     "Accept: */*, */*",
+    'print("*a" + "b*")',
+    'Suche nach "*.java" und "Main*" oder „*.py“ und „Test*“',
+    "[*a*2, *b*3] und [1, *a*n]",
+    "f(*a, *b*2) und print(1, *a*2)",
+    "a = {**x, **y**2}",
+    "return *p*2",
+    "x = *a*/",
     "print('='*20) und print(\" \"*n + \"*\"*3)",
     "'-'*n*'-'*n und wert*'-'*x",
   ])("keeps %s as plain text", (source) => {
@@ -391,7 +423,7 @@ describe("Markdown emphasis", () => {
   });
 
   it("formats words that are joined to other text", () => {
-    expect(inlineMarkdownToText("**Klasse**n, **H**2O und **fett**")).toBe("Klassen, H2O und fett");
+    expect(inlineMarkdownToText("**Klasse**n, **P**redict und **fett**")).toBe("Klassen, Predict und fett");
     expect(inlineMarkdownToText("Haus**tür** und **`int`**s")).toBe("Haustür und ints");
     expect(inlineMarkdownToText("**Java**-Programm, **Achtung:**Text und (**a**/**b**)")).toBe(
       "Java-Programm, Achtung:Text und (a/b)",

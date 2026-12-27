@@ -69,6 +69,16 @@ const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
 /** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
 const MAX_NESTING = 16;
+const MAX_SCOPES = 64;
+
+/** A pair of brackets or quotes. Emphasis never reaches out of it: `f(*args) und *alle*`. */
+interface Scope {
+  readonly closer: string;
+  /** Position of the closing character; infinite as long as there is none. */
+  end: number;
+}
+
+const BRACKET_CLOSERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
 
 /** One to three asterisks that may start or end bold (2) and italic (1) text. */
 interface EmphasisMarker {
@@ -76,6 +86,11 @@ interface EmphasisMarker {
   readonly length: number;
   readonly canStart: boolean;
   readonly canEnd: boolean;
+  /** The asterisks are part of a symbol such as `/*` and never a marker. */
+  readonly isLiteral: boolean;
+  /** Position in the input and innermost bracket or string around it. */
+  readonly position: number;
+  readonly scope: Scope;
   /** Widths of the emphasis that ends or starts here, in source order. */
   readonly ends: (1 | 2)[];
   readonly starts: (1 | 2)[];
@@ -86,38 +101,61 @@ interface EmphasisMarker {
 type InlineToken = MarkdownInlineNode | EmphasisMarker;
 
 /**
- * Follows straight quotes, which look the same at both ends, so that `"-"*20` is a product
- * and `"**Text**"` is bold.
+ * Follows the open brackets and quotes. Straight quotes look the same at both ends, but
+ * `"-"*20` is a product and `"**Text**"` is bold.
  */
-class QuoteTracker {
+class ScopeTracker {
   private readonly input: string;
-  private readonly open = new Set<string>();
+  private readonly open: Scope[] = [{ closer: "", end: Infinity }];
 
   constructor(input: string) {
     this.input = input;
   }
 
+  current(): Scope {
+    return this.open[this.open.length - 1]!;
+  }
+
+  /** Whether the straight quote `ch` was started but not ended yet. */
+  isQuoteOpen(ch: string): boolean {
+    return this.open.some((scope) => scope.closer === ch);
+  }
+
   /** Has to be called for every character outside of code and links. */
   visit(index: number): void {
     const ch = this.input[index] ?? "";
-    if (ch === "„") {
-      this.open.add('"'); // often closed by a straight quote
+    const closer = BRACKET_CLOSERS[ch];
+    if (closer !== undefined) {
+      this.start(closer);
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      this.close(ch, index);
+    } else if (ch === "„") {
+      this.start('"'); // often closed by a straight quote
     } else if (ch === "“" || ch === "”") {
-      this.open.delete('"');
+      this.close('"', index);
     } else if (STRAIGHT_QUOTE_RE.test(ch)) {
       const afterWord = WORD_RE.test(this.input[index - 1] ?? "");
       const isApostrophe = afterWord && WORD_RE.test(this.input[index + 1] ?? "");
-      if (this.open.has(ch) && !isApostrophe) {
-        this.open.delete(ch);
+      if (this.isQuoteOpen(ch) && !isApostrophe) {
+        this.close(ch, index);
       } else if (!afterWord) {
-        this.open.add(ch);
+        this.start(ch);
       }
     }
   }
 
-  /** Whether the quote `ch` was started but not ended yet. */
-  isOpen(ch: string): boolean {
-    return this.open.has(ch);
+  private start(closer: string): void {
+    this.open.push({ closer, end: Infinity });
+    if (this.open.length > MAX_SCOPES) {
+      this.open.splice(1, 1);
+    }
+  }
+
+  private close(closer: string, index: number): void {
+    const start = this.open.findLastIndex((scope) => scope.closer === closer);
+    for (const scope of start === -1 ? [] : this.open.splice(start)) {
+      scope.end = index;
+    }
   }
 }
 
@@ -125,7 +163,7 @@ class QuoteTracker {
 function isSymbolPart(input: string, start: number, end: number): boolean {
   const before = input[start - 1] ?? "";
   const after = input[end] ?? "";
-  if (before === after && /[^\p{L}\p{N}_\s]/u.test(before)) {
+  if (before === after && /[^\p{L}\p{N}_\s`]/u.test(before)) {
     return true;
   }
   const slashEndsWord = /[^\s([{<"'„,;]/.test(input[start - 2] ?? "");
@@ -146,17 +184,17 @@ function classifyMarker(
   input: string,
   start: number,
   end: number,
-  quotes: QuoteTracker,
+  scopes: ScopeTracker,
 ): EmphasisMarker {
   const before = input[start - 1] ?? "";
   const after = input[end] ?? "";
   const quoteBefore = STRAIGHT_QUOTE_RE.test(before);
   const quoteAfter = STRAIGHT_QUOTE_RE.test(after);
-  const followsOperand = OPERAND_END_RE.test(before) || (quoteBefore && !quotes.isOpen(before));
+  const followsOperand = OPERAND_END_RE.test(before) || (quoteBefore && !scopes.isQuoteOpen(before));
   const precedesOperand =
-    OPERAND_START_RE.test(input.slice(end, end + 2)) || (quoteAfter && !quotes.isOpen(after));
-  const followsText = /[^\s([{<„]/.test(before) && !(quoteBefore && quotes.isOpen(before));
-  const precedesText = /[^\s)\]}>“”,;]/.test(after) && !(quoteAfter && quotes.isOpen(after));
+    OPERAND_START_RE.test(input.slice(end, end + 2)) || (quoteAfter && !scopes.isQuoteOpen(after));
+  const followsText = /[^\s([{<„]/.test(before) && !(quoteBefore && scopes.isQuoteOpen(before));
+  const precedesText = /[^\s)\]}>“”,;]/.test(after) && !(quoteAfter && scopes.isQuoteOpen(after));
   const isLiteral = isSymbolPart(input, start, end);
   return {
     type: "marker",
@@ -164,6 +202,9 @@ function classifyMarker(
     ends: [],
     starts: [],
     unused: end - start,
+    isLiteral,
+    position: start,
+    scope: scopes.current(),
     // `**/*.ts` is a path.
     canStart: !isLiteral && precedesText && !followsOperand && input.slice(end, end + 2) !== "/*",
     // `**Achtung:**Text` is common although a space is missing.
@@ -186,7 +227,7 @@ function appendNode<T extends { readonly type: string }>(
 /** Splits the input into code, links, emphasis markers and the text between them. */
 function tokenizeInline(input: string): InlineToken[] {
   const tokens: InlineToken[] = [];
-  const quotes = new QuoteTracker(input);
+  const scopes = new ScopeTracker(input);
   let i = 0;
 
   while (i < input.length) {
@@ -210,7 +251,7 @@ function tokenizeInline(input: string): InlineToken[] {
       }
       const length = i - start;
       if (length <= 3) {
-        tokens.push(classifyMarker(input, start, i, quotes));
+        tokens.push(classifyMarker(input, start, i, scopes));
       } else {
         appendNode(tokens, { type: "text", value: "*".repeat(length) });
       }
@@ -240,39 +281,28 @@ function tokenizeInline(input: string): InlineToken[] {
       }
     }
 
-    quotes.visit(i);
+    scopes.visit(i);
     appendNode(tokens, { type: "text", value: ch });
     i += 1;
   }
   return tokens;
 }
 
-/**
- * Pairs start and end markers. An end marker belongs to the nearest start it fits, and
- * emphasis never reaches out of its brackets: `f(*args) und *alle*`.
- */
+/** Pairs start and end markers. An end marker belongs to the nearest start it fits. */
 function matchMarkers(tokens: readonly InlineToken[]): void {
-  let open: { readonly marker: EmphasisMarker; readonly bracketDepth: number }[] = [];
-  let bracketDepth = 0;
+  let open: EmphasisMarker[] = [];
 
   for (const token of tokens) {
-    if (token.type === "text") {
-      for (const bracket of token.value.match(/[()[\]{}]/g) ?? []) {
-        bracketDepth = Math.max(0, bracketDepth + ("([{".includes(bracket) ? 1 : -1));
-        while ((open.at(-1)?.bracketDepth ?? 0) > bracketDepth) {
-          open.pop();
-        }
-      }
-    }
     if (token.type !== "marker") {
       continue;
     }
+    while ((open.at(-1)?.scope.end ?? Infinity) < token.position) {
+      open.pop();
+    }
     while (token.canEnd && token.unused > 0) {
-      const isBold = token.unused === 2 || (token.unused === 3 && open.at(-1)?.marker.unused !== 1);
-      const index = open.findLastIndex(({ marker }) =>
-        isBold ? marker.unused >= 2 : marker.unused !== 2,
-      );
-      const start = open[index]?.marker;
+      const isBold = token.unused === 2 || (token.unused === 3 && open.at(-1)?.unused !== 1);
+      const index = open.findLastIndex(({ unused }) => (isBold ? unused >= 2 : unused !== 2));
+      const start = open[index];
       if (start === undefined) {
         break;
       }
@@ -284,7 +314,7 @@ function matchMarkers(tokens: readonly InlineToken[]): void {
       open = open.slice(0, start.unused > 0 ? index + 1 : index);
     }
     if (token.canStart && token.unused > 0) {
-      open.push({ marker: token, bracketDepth });
+      open.push(token);
       if (open.length > MAX_NESTING) {
         open.shift();
       }
@@ -302,28 +332,32 @@ function surroundsJoinedWord(tokens: readonly InlineToken[], index: number, insi
     marker?.type !== "marker" ||
     end?.type !== "marker" ||
     marker.unused < marker.length ||
-    end.unused < end.length
+    end.unused < end.length ||
+    end.isLiteral
   ) {
     return false;
   }
-  const previous = tokens[index - 1];
-  const textBefore = previous?.type === "text" ? previous.value : "";
+  const textAfter = next?.type === "text" ? next.value : "";
   if (marker.canStart) {
     return (
       end.length >= marker.length &&
       (word?.type === "code" || (word?.type === "text" && WORD_RE.test(word.value))) &&
-      !(marker.length === 1 && /[([{]$/.test(textBefore)) // `[*a*2]`
+      // `*p*2` and `[*a*n]` are products.
+      !/^\p{N}/u.test(textAfter) &&
+      !(marker.length === 1 && marker.scope.closer !== "")
     );
   }
+  const previous = tokens[index - 1];
   // Two letters or more in every part, because `a**b**c` is a power.
   return (
     !insideBold &&
     marker.length === 2 &&
     end.length === 2 &&
-    /\p{L}{2}$/u.test(textBefore) &&
+    previous?.type === "text" &&
+    /\p{L}{2}$/u.test(previous.value) &&
     word?.type === "text" &&
     /^\p{L}{2,}$/u.test(word.value) &&
-    (end.canEnd || (next?.type === "text" && /^\p{L}{2}/u.test(next.value)))
+    (end.canEnd || /^\p{L}{2}/u.test(textAfter))
   );
 }
 
@@ -417,8 +451,9 @@ export function markdownToText(source: string): string {
 const HEADING_RE = /^(#{1,3})\s+(.+)$/;
 const UNORDERED_ITEM_RE = /^\s*[-*]\s+(.+)$/;
 const ORDERED_ITEM_RE = /^\s*(\d{1,9})\.\s+(.+)$/;
-const ITEM_WITH_FENCE_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)+```[a-zA-Z0-9_-]*\s*$/;
-const FENCE_RE = /^```([a-zA-Z0-9_-]*)\s*$/;
+const FENCE_RE = /^(```|~~~)([a-zA-Z0-9_-]*)\s*$/;
+/** A code fence may open directly after list markers, as in `` 1. ```python ``. */
+const FENCE_IN_ITEM_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)*(```|~~~)[a-zA-Z0-9_-]*\s*$/;
 /** Sub-tasks such as `a) …` start on their own line. */
 const LETTERED_LINE_RE = /^\s*[a-zA-Z]\)\s+\S/;
 // `>=` and the Python prompt `>>>` at the start of a line are content, not quote markers.
@@ -429,33 +464,11 @@ function matchQuoteLine(line: string): string | null {
   return QUOTE_RE.exec(line)?.[1] ?? null;
 }
 
-/** Removes all quote markers at the start of `line` and counts them. */
-export function stripQuoteMarkers(line: string): { readonly content: string; readonly depth: number } {
-  let content = line;
-  let depth = 0;
-  while (depth < MAX_NESTING) {
-    const quoted = matchQuoteLine(content);
-    if (quoted === null) {
-      break;
-    }
-    content = quoted;
-    depth += 1;
-  }
-  return { content, depth };
-}
-
-/** Whether a code fence opens directly after a list marker, as in `` 1. ```python ``. */
-export function isListItemWithFence(line: string): boolean {
-  return ITEM_WITH_FENCE_RE.test(line);
-}
-
 /**
  * Whether `line` is indented far enough to belong to the item whose marker is on `markerLine`.
- * Markers that only start a paragraph, such as `a)`, also continue at their own indentation.
  */
-export function isListItemContinuation(line: string, markerLine: string): boolean {
-  const isListItem = ORDERED_ITEM_RE.test(markerLine) || UNORDERED_ITEM_RE.test(markerLine);
-  return indentWidth(line) >= indentWidth(markerLine) + (isListItem ? 2 : 0);
+function isListItemContinuation(line: string, markerLine: string): boolean {
+  return indentWidth(line) >= indentWidth(markerLine) + 2;
 }
 
 function indentWidth(line: string): number {
@@ -472,8 +485,11 @@ function indentWidth(line: string): number {
   return width;
 }
 
-/** Removes the indentation shared by all non-blank lines and keeps their relative indentation. */
-function dedent(lines: readonly string[]): string[] {
+/**
+ * Removes the indentation shared by all non-blank lines, but not more than `maxWidth` columns, and
+ * keeps their relative indentation.
+ */
+function dedent(lines: readonly string[], maxWidth = Infinity): string[] {
   let common: string | null = null;
   for (const line of lines) {
     if (line.trim().length === 0) {
@@ -487,7 +503,10 @@ function dedent(lines: readonly string[]): string[] {
       common = common.slice(0, -1);
     }
   }
-  const prefix = common ?? "";
+  let prefix = common ?? "";
+  while (indentWidth(prefix) > maxWidth) {
+    prefix = prefix.slice(0, -1);
+  }
   return lines.map((line) => (line.startsWith(prefix) ? line.slice(prefix.length) : line.trimStart()));
 }
 
@@ -518,20 +537,19 @@ function parseTextLines(lines: readonly string[]): MarkdownInlineNode[] {
 function collectListItemBody(
   lines: readonly string[],
   markerIndex: number,
-  itemText: string,
 ): { readonly body: readonly string[]; readonly next: number } {
   const markerLine = lines[markerIndex] ?? "";
-  let inFence = isListItemWithFence(markerLine);
+  let fence = FENCE_IN_ITEM_RE.exec(markerLine)?.[1];
   let end = markerIndex + 1;
   for (let i = end; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
     const trimmed = line.trim();
-    if (inFence) {
-      inFence = !trimmed.startsWith("```");
+    if (fence !== undefined) {
+      fence = trimmed.startsWith(fence) ? undefined : fence;
     } else if (trimmed.length === 0) {
       continue;
     } else if (isListItemContinuation(line, markerLine)) {
-      inFence = FENCE_RE.test(trimmed) || isListItemWithFence(line);
+      fence = FENCE_IN_ITEM_RE.exec(line)?.[1];
     } else {
       break;
     }
@@ -540,20 +558,51 @@ function collectListItemBody(
   return { body: lines.slice(markerIndex + 1, end), next: end };
 }
 
+/** Text of a heading, paragraph or list item as written, without the marker of the block. */
+export interface MarkdownTextBlock {
+  readonly type: "heading" | "paragraph" | "item";
+  /** Visible number of an item in an ordered list, such as `2.`. */
+  readonly label: string;
+  readonly headingLevel: number;
+  /** Empty for an item that starts with another block, as in `1. > quote`. */
+  readonly lines: readonly string[];
+  /** Line of the source, counted from 1. */
+  readonly lineNumber: number;
+}
+
+interface BlockContext {
+  readonly depth: number;
+  /** Line number of the first line that is parsed. */
+  readonly firstLine: number;
+  /** Collects the text blocks in the order of the source. */
+  readonly textBlocks: MarkdownTextBlock[];
+}
+
 function parseListItem(
   itemText: string,
+  textColumn: number,
+  label: string,
   body: readonly string[],
-  depth: number,
+  context: BlockContext,
 ): MarkdownListItem {
-  const lines = [itemText, ...dedent(body)];
-  // Code, quotes and sub-lists may start on the marker line: `1. > Zitat`.
-  let textEnd = isPlainTextLine(itemText) ? 1 : 0;
+  // Code, quotes and sub-lists may start on the marker line: `1. > Zitat`. The lines below keep
+  // their indentation relative to that block.
+  const startsWithText = isPlainTextLine(itemText);
+  const lines = [itemText, ...dedent(body, startsWithText ? Infinity : textColumn)];
+  let textEnd = startsWithText ? 1 : 0;
   while (textEnd > 0 && textEnd < lines.length && continuesParagraph(lines[textEnd] ?? "")) {
     textEnd += 1;
   }
+  const textLines = lines.slice(0, textEnd);
+  const { depth, firstLine, textBlocks } = context;
+  textBlocks.push({ type: "item", label, headingLevel: 0, lines: textLines, lineNumber: firstLine });
   return [
-    ...parseTextLines(lines.slice(0, textEnd)),
-    ...parseBlocks(lines.slice(textEnd), depth + 1),
+    ...parseTextLines(textLines),
+    ...parseBlocks(lines.slice(textEnd), {
+      depth: depth + 1,
+      firstLine: firstLine + textEnd,
+      textBlocks,
+    }),
   ];
 }
 
@@ -561,12 +610,38 @@ function parseListItem(
  * Parses a restricted, XSS-safe Markdown subset into block AST nodes.
  */
 export function parseSafeMarkdown(source: string): MarkdownBlockNode[] {
-  return parseBlocks(source.replace(/\r\n?/g, "\n").split("\n"), 0);
+  return parseDocument(source).blocks;
 }
 
-function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode[] {
+/** Lists the text of all blocks in the order in which `parseSafeMarkdown` shows them; code is left out. */
+export function listMarkdownTextBlocks(source: string): readonly MarkdownTextBlock[] {
+  return parseDocument(source).textBlocks;
+}
+
+function parseDocument(source: string): {
+  readonly blocks: MarkdownBlockNode[];
+  readonly textBlocks: readonly MarkdownTextBlock[];
+} {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const textBlocks: MarkdownTextBlock[] = [];
+  return { blocks: parseBlocks(lines, { depth: 0, firstLine: 1, textBlocks }), textBlocks };
+}
+
+function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownBlockNode[] {
+  const { depth, firstLine, textBlocks } = context;
+  const parseParagraph = (start: number, end: number): MarkdownBlockNode => {
+    const textLines = lines.slice(start, end);
+    textBlocks.push({
+      type: "paragraph",
+      label: "",
+      headingLevel: 0,
+      lines: textLines,
+      lineNumber: firstLine + start,
+    });
+    return { type: "paragraph", children: parseTextLines(textLines) };
+  };
   if (depth > MAX_NESTING) {
-    return [{ type: "paragraph", children: parseTextLines(lines) }];
+    return [parseParagraph(0, lines.length)];
   }
 
   const blocks: MarkdownBlockNode[] = [];
@@ -584,10 +659,11 @@ function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode
     // Fenced code block
     const fenceMatch = FENCE_RE.exec(line.trim());
     if (fenceMatch !== null) {
-      const language = fenceMatch[1] ?? "";
+      const fence = fenceMatch[1] ?? "";
+      const language = fenceMatch[2] ?? "";
       const fenceStart = i;
       i += 1;
-      while (i < lines.length && !(lines[i] ?? "").trim().startsWith("```")) {
+      while (i < lines.length && !(lines[i] ?? "").trim().startsWith(fence)) {
         i += 1;
       }
       // The fence line takes part so that only its own indentation is removed from the code.
@@ -609,6 +685,13 @@ function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode
       const hashes = headingMatch[1] ?? "#";
       const content = headingMatch[2] ?? "";
       const level = Math.min(3, Math.max(1, hashes.length)) as 1 | 2 | 3;
+      textBlocks.push({
+        type: "heading",
+        label: "",
+        headingLevel: level,
+        lines: [content],
+        lineNumber: firstLine + i,
+      });
       blocks.push({
         type: "heading",
         level,
@@ -621,6 +704,7 @@ function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode
     // Quote
     if (matchQuoteLine(line) !== null) {
       const quoted: string[] = [];
+      const quoteStart = i;
       while (i < lines.length) {
         const content = matchQuoteLine(lines[i] ?? "");
         if (content === null) {
@@ -629,7 +713,14 @@ function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode
         quoted.push(content);
         i += 1;
       }
-      blocks.push({ type: "quote", children: parseBlocks(quoted, depth + 1) });
+      blocks.push({
+        type: "quote",
+        children: parseBlocks(quoted, {
+          depth: depth + 1,
+          firstLine: firstLine + quoteStart,
+          textBlocks,
+        }),
+      });
       continue;
     }
 
@@ -661,8 +752,16 @@ function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode
           previousNumber = number;
         }
         const itemText = (ordered ? match[2] : match[1]) ?? "";
-        const { body, next } = collectListItemBody(lines, markerIndex, itemText);
-        items.push(parseListItem(itemText, body, depth));
+        const { body, next } = collectListItemBody(lines, markerIndex);
+        const textColumn = indentWidth(markerLine.slice(0, -itemText.length).replace(/\S/g, " "));
+        const label = ordered ? `${start + items.length}.` : "";
+        items.push(
+          parseListItem(itemText, textColumn, label, body, {
+            depth,
+            firstLine: firstLine + markerIndex,
+            textBlocks,
+          }),
+        );
         i = next;
       }
       blocks.push({ type: "list", ordered, ...(ordered && start !== 1 ? { start } : {}), items });
@@ -675,7 +774,7 @@ function parseBlocks(lines: readonly string[], depth: number): MarkdownBlockNode
     while (i < lines.length && continuesParagraph(lines[i] ?? "")) {
       i += 1;
     }
-    blocks.push({ type: "paragraph", children: parseTextLines(lines.slice(paraStart, i)) });
+    blocks.push(parseParagraph(paraStart, i));
   }
 
   return blocks;

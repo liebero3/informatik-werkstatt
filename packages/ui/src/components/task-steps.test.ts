@@ -128,6 +128,33 @@ describe("task-steps extraction (#119)", () => {
     expect(steps.map((s) => s.text)).toEqual(["Zitat", "A", "B", "C", "- 5 Grad", ">= 5"]);
   });
 
+  it("reads blocks on the marker line and other fences like the task text does", () => {
+    const steps = (...lines: string[]) => extractTaskSteps(lines.join("\n")).map((s) => [s.label, s.text, s.lineNumber]);
+    expect(steps("1. > ```python", "   > x = 1", "   > ```", "   > Weiter", "2. Zwei")).toEqual([
+      ["Schritt 1", "Weiter", 4],
+      ["2.", "Zwei", 5],
+    ]);
+    expect(steps("1. > **Zeile 1", "   > Zeile 2**", "2. 1. Unterpunkt", "3. # Titel")).toEqual([
+      ["1.", "Zeile 1 Zeile 2", 1],
+      ["2. 1.", "Unterpunkt", 3],
+      ["3.", "Titel", 4],
+    ]);
+    expect(steps("```python", "~~~x", "```", "1. Danach")).toEqual([["1.", "Danach", 4]]);
+  });
+
+  it("keeps the number of an item whose text starts with a sub-task marker", () => {
+    const steps = extractTaskSteps("1. a) erster\n   b) zweiter\n- 1) Punkt");
+    expect(steps.map((s) => [s.label, s.text])).toEqual([
+      ["1.", "a) erster"],
+      ["b)", "zweiter"],
+      ["Schritt 3", "1) Punkt"],
+    ]);
+  });
+
+  it("numbers steps like the task text when every item starts with 1.", () => {
+    expect(extractTaskSteps("1. a\n1. b\n\n5. c\n5. d").map((s) => s.label)).toEqual(["1.", "2.", "5.", "6."]);
+  });
+
   it("navigates adjacent steps safely and finds steps by id", () => {
     const steps = extractTaskSteps("1. Erster Schritt\n2. Zweiter Schritt\n3. Dritter Schritt");
     expect(findTaskStepById(steps, "step-2")?.text).toBe("Zweiter Schritt");
