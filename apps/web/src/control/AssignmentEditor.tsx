@@ -103,6 +103,9 @@ export function AssignmentEditor({
           message: failure.message,
           ...(failure.canRetry ? { offer: "reload" as const } : {}),
         });
+        if (!failure.canRetry) {
+          setLatest(null);
+        }
         return;
       }
       const loaded = (await res.json()) as AssignmentDetail;

@@ -261,7 +261,7 @@ test.describe("Teacher edits course assignments (#181)", () => {
 
     const detailUrl = /\/api\/v2\/assignments\/\d+$/;
     let requests = 0;
-    let reply = Promise.withResolvers<"fail" | "answer">();
+    let reply = Promise.withResolvers<"unavailable" | "deleted" | "renamed" | "answer">();
     await page.route(detailUrl, async (route) => {
       if (route.request().method() === "PATCH") {
         return route.fulfill({
@@ -270,21 +270,38 @@ test.describe("Teacher edits course assignments (#181)", () => {
         });
       }
       requests += 1;
-      return (await reply.promise) === "fail" ? route.fulfill({ status: 503, json: {} }) : route.continue();
+      switch (await reply.promise) {
+        case "unavailable":
+          return route.fulfill({ status: 503, json: {} });
+        case "deleted":
+          return route.fulfill({ status: 404, json: {} });
+        case "renamed": {
+          const response = await route.fetch();
+          return route.fulfill({
+            response,
+            json: { ...((await response.json()) as object), title: "Vom Kollegen" },
+          });
+        }
+        case "answer":
+          return route.continue();
+      }
     });
-    reply.resolve("answer");
+    reply.resolve("renamed");
     await editor.getByRole("button", { name: "Speichern" }).click();
     const reload = editor.getByRole("button", { name: "Eingaben verwerfen und aktuellen Stand laden" });
     await expect(reload).toBeVisible();
-    await expect.poll(() => requests).toBe(1);
+    const theirTitle = editor.getByLabel("Titel – aktueller Stand");
+    await expect(theirTitle).toHaveValue("Vom Kollegen");
+    expect(requests).toBe(1);
 
     reply = Promise.withResolvers();
     await reload.dblclick();
     await expect(editor.getByText("Aufgabe wird geladen…")).toBeVisible();
     await expect(editor.getByLabel("Auftrag")).toHaveCount(0);
-    reply.resolve("fail");
+    reply.resolve("unavailable");
     await expect(editor.getByRole("alert")).toContainText("konnte nicht geladen werden");
     await expect(editor.getByLabel("Auftrag")).toHaveValue("Getippt");
+    await expect(theirTitle).toHaveValue("Vom Kollegen");
 
     reply = Promise.withResolvers();
     reply.resolve("answer");
@@ -292,6 +309,19 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await expect(editor.getByLabel("Auftrag")).toHaveValue("");
     await expect(editor.getByRole("heading", { name: "Aufgabe bearbeiten" })).toBeFocused();
     expect(requests).toBe(3);
+
+    // Once the assignment is gone, there is no latest state to compare with any more.
+    reply = Promise.withResolvers();
+    reply.resolve("renamed");
+    await editor.getByLabel("Auftrag").fill("Noch einmal");
+    await editor.getByRole("button", { name: "Speichern" }).click();
+    await expect(theirTitle).toBeVisible();
+    reply = Promise.withResolvers();
+    reply.resolve("deleted");
+    await reload.click();
+    await expect(editor.getByRole("alert")).toContainText("gibt es nicht mehr");
+    await expect(theirTitle).toHaveCount(0);
+    await expect(editor.getByLabel("Auftrag")).toHaveValue("Noch einmal");
   });
 
   test("asks before unsaved input gets lost", async ({ page }) => {
