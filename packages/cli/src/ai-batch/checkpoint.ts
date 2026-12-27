@@ -30,7 +30,7 @@ export interface FinishedSubmission {
 interface CheckpointData {
   readonly version: 1;
   readonly scope: CheckpointScope;
-  readonly finished: Record<string, FinishedSubmission>;
+  finished: Record<string, FinishedSubmission>;
   /** What the stored plenum draft is based on. */
   plenumBasis: string | null;
   /** Submissions whose question has failed since they were last finished; the latest one is last. */
@@ -50,11 +50,13 @@ function isNodeError(err: unknown, code: string): boolean {
 /** For errors of the file system: names the file and the way out. */
 function toAccessError(file: string, err: unknown): CheckpointError {
   if (isNodeError(err, "EISDIR")) {
-    return new CheckpointError(`${file} ist ein Ordner. --state braucht eine Datei.`);
+    return new CheckpointError(
+      `${file} ist ein Ordner und keine Datei. Mit --state kannst du eine andere Fortschrittsdatei angeben.`,
+    );
   }
   const { code, message } = err as NodeJS.ErrnoException;
   return new CheckpointError(
-    `Die Fortschrittsdatei ${file} lässt sich nicht lesen oder schreiben (${code ?? message}). Mit --state kannst du eine andere angeben.`,
+    `${file} lässt sich nicht lesen oder schreiben (${code ?? message}). Mit --state kannst du eine andere Fortschrittsdatei angeben.`,
   );
 }
 
@@ -66,13 +68,16 @@ function toAccessError(file: string, err: unknown): CheckpointError {
 export class Checkpoint {
   readonly #file: string;
   readonly #data: CheckpointData;
+  /** What is done is hidden, but stays in the file until `noteUsableAnswer`. */
+  #isAboutToRestart: boolean;
 
-  private constructor(file: string, data: CheckpointData) {
+  private constructor(file: string, data: CheckpointData, restart: boolean) {
     this.#file = file;
     this.#data = data;
+    this.#isAboutToRestart = restart;
   }
 
-  /** `restart` forgets what is done, but nothing is written yet; see `save`. */
+  /** `restart` forgets what is done as soon as there is something new to replace it. */
   static open(file: string, scope: CheckpointScope, restart: boolean): Checkpoint {
     const fresh: CheckpointData = {
       version: 1,
@@ -87,7 +92,7 @@ export class Checkpoint {
       text = readFileSync(file, "utf8");
     } catch (err: unknown) {
       if (isNodeError(err, "ENOENT")) {
-        return new Checkpoint(file, fresh);
+        return new Checkpoint(file, fresh, restart);
       }
       throw toAccessError(file, err);
     }
@@ -110,11 +115,12 @@ export class Checkpoint {
         `${file} gehört zu einer anderen Aufgabe, einem anderen Schlüssel oder einer anderen Werkstatt`,
       );
     }
-    return new Checkpoint(file, {
-      ...fresh,
-      ...stored,
-      ...(restart ? { finished: fresh.finished, plenumBasis: fresh.plenumBasis } : {}),
-    });
+    return new Checkpoint(file, { ...fresh, ...stored }, restart);
+  }
+
+  /** Whether the file still has what was done before the restart. */
+  get isAboutToRestart(): boolean {
+    return this.#isAboutToRestart;
   }
 
   /** `undefined` if the submission or the task has changed since. */
@@ -123,7 +129,7 @@ export class Checkpoint {
     contentRevision: string,
     taskRevision: string,
   ): FinishedSubmission | undefined {
-    const entry = this.#data.finished[submissionId];
+    const entry = this.#isAboutToRestart ? undefined : this.#data.finished[submissionId];
     return entry?.contentRevision === contentRevision && entry.taskRevision === taskRevision
       ? entry
       : undefined;
@@ -132,7 +138,7 @@ export class Checkpoint {
   finish(submissionId: string, entry: FinishedSubmission): void {
     this.#data.finished[submissionId] = entry;
     this.#data.failed = this.#data.failed.filter((id) => id !== submissionId);
-    this.save();
+    this.#save();
   }
 
   /** -1 if the submission has not failed; the longer ago it has, the lower. */
@@ -145,21 +151,27 @@ export class Checkpoint {
       ...this.#data.failed.filter((id) => !submissionIds.includes(id)),
       ...submissionIds,
     ];
-    this.save();
+    this.#save();
   }
 
   get workingSetup(): string | null {
     return this.#data.workingSetup;
   }
 
-  confirmSetup(setup: string): void {
-    if (this.#data.workingSetup !== setup) {
+  /** `setup` works. A restart takes effect now: whatever fails before this costs no progress. */
+  noteUsableAnswer(setup: string): void {
+    if (this.#isAboutToRestart || this.#data.workingSetup !== setup) {
+      if (this.#isAboutToRestart) {
+        this.#data.finished = {};
+        this.#data.plenumBasis = null;
+        this.#isAboutToRestart = false;
+      }
       this.#data.workingSetup = setup;
-      this.save();
+      this.#save();
     }
   }
 
-  /** Drops submissions that are deleted or whose learner now objects to AI feedback. */
+  /** Drops all other submissions; always writes the file. */
   retainOnly(submissionIds: ReadonlySet<string>): void {
     for (const submissionId of Object.keys(this.#data.finished)) {
       if (!submissionIds.has(submissionId)) {
@@ -167,18 +179,19 @@ export class Checkpoint {
       }
     }
     this.#data.failed = this.#data.failed.filter((id) => submissionIds.has(id));
+    this.#save();
   }
 
   get plenumBasis(): string | null {
-    return this.#data.plenumBasis;
+    return this.#isAboutToRestart ? null : this.#data.plenumBasis;
   }
 
   finishPlenum(basis: string): void {
     this.#data.plenumBasis = basis;
-    this.save();
+    this.#save();
   }
 
-  save(): void {
+  #save(): void {
     try {
       this.#write();
     } catch (err: unknown) {
@@ -253,7 +266,11 @@ export async function lockCheckpoint(file: string): Promise<() => void> {
       );
     }
     // Left behind by a run that was killed, or by a power cut: then the file may even be empty.
-    rmSync(lockFile, { force: true });
+    try {
+      rmSync(lockFile, { force: true });
+    } catch (err: unknown) {
+      throw toAccessError(lockFile, err);
+    }
   }
 }
 
@@ -266,7 +283,7 @@ function readLockOwner(lockFile: string): LockOwner | null {
     if (err instanceof SyntaxError || isNodeError(err, "ENOENT")) {
       return null;
     }
-    throw err;
+    throw toAccessError(lockFile, err);
   }
 }
 

@@ -3,7 +3,6 @@ import path from "node:path";
 import type {
   AgentAssignmentContext,
   AgentHintInput,
-  AgentHintRejectionCode,
   AgentHintResult,
   AgentMeResponse,
   AgentSubmission,
@@ -62,6 +61,7 @@ export interface AiBatchOptions {
 
 export interface AiBatchReport {
   readonly dryRun: boolean;
+  /** What was done before is forgotten: with `--redo` the next run would start over again. */
   readonly redo: boolean;
   readonly assignment: string;
   readonly title: string;
@@ -115,8 +115,15 @@ export function count(amount: number, one: string, many: string): string {
   return `${amount} ${amount === 1 ? one : many}`;
 }
 
-function messageOf(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+/** Other questions may well be answered; everything else ends the run. */
+function isAboutOneQuestion(
+  err: unknown,
+): err is UnusableAnswerError | LlmUnavailableError | LlmRequestError {
+  return (
+    err instanceof UnusableAnswerError ||
+    err instanceof LlmUnavailableError ||
+    (err instanceof LlmRequestError && !err.isSetupError)
+  );
 }
 
 /**
@@ -213,7 +220,7 @@ class OutdatedQuestionError extends Error {
   override readonly name = "OutdatedQuestionError";
 }
 
-function isWithdrawn(code: AgentHintRejectionCode): boolean {
+function isWithdrawn(code: string): boolean {
   return (
     code === "ai_opt_out_enforced" || code === "not_found" || code === "invalid_submission_id"
   );
@@ -279,7 +286,7 @@ class AiBatchRun {
   #answeredGroups = 0;
 
   constructor(input: RunInput) {
-    const { options, context, submissions, checkpoint } = input;
+    const { options, context, submissions } = input;
     this.#listedAt = input.listedAt;
     this.#omittedByAiOptOut = input.omittedByAiOptOut;
     this.#input = input;
@@ -290,7 +297,6 @@ class AiBatchRun {
     });
     this.#taskMessage = buildTaskMessage(context);
     this.#listed = this.#index(submissions);
-    checkpoint.retainOnly(new Set(this.#listed.keys()));
     this.#rememberFinished();
     const workedOn = this.#listWorkedOn();
     const open = workedOn.filter(({ submission }) => this.#findFinished(submission) === undefined);
@@ -329,16 +335,13 @@ class AiBatchRun {
   }
 
   async execute(): Promise<AiBatchReport> {
-    const { options, checkpoint } = this.#input;
+    const { options } = this.#input;
     this.#logPlan();
     if (options.dryRun) {
       return this.#report();
     }
-    if (options.redo) {
-      // From here on the run can be continued without `redo`.
-      checkpoint.save();
-    }
     try {
+      this.#forgetWithdrawn();
       if (this.#queue.length > 0) {
         await this.#answerGroups();
       }
@@ -348,6 +351,8 @@ class AiBatchRun {
         this.#stopped = "Abgebrochen.";
       } else if (err instanceof RunStoppedError) {
         this.#stopped = err.message;
+      } else if (err instanceof LlmRequestError) {
+        this.#stopped = `Der KI-Server lehnt die Anfrage ab (${err.message}). Stimmen --llm-url (meist mit /v1 am Ende), --model und der Schlüssel?`;
       } else if (err instanceof WerkstattError) {
         this.#stopped = `Die Werkstatt hat eine Anfrage abgelehnt oder nicht beantwortet: ${err.message}`;
       } else {
@@ -355,6 +360,11 @@ class AiBatchRun {
       }
     }
     return this.#report();
+  }
+
+  /** Saves the progress without submissions that are deleted or whose learner objects by now. */
+  #forgetWithdrawn(): void {
+    this.#input.checkpoint.retainOnly(new Set(this.#listed.keys()));
   }
 
   #findFinished({ submissionId, contentRevision }: AgentSubmission) {
@@ -478,6 +488,7 @@ class AiBatchRun {
     this.#listed = this.#index(submissions);
     this.#listedAt = listedAt;
     this.#omittedByAiOptOut = omittedByAiOptOut;
+    this.#forgetWithdrawn();
     this.#rememberFinished();
     const queue = this.#queue;
     this.#queue = this.#updateQuestions(queue);
@@ -519,7 +530,7 @@ class AiBatchRun {
           ],
         },
         (content) =>
-          parseHints(content, shown.files, hasTextLines(shown.submission.moduleKind)),
+          parseHints(content, shown, hasTextLines(shown.submission.moduleKind)),
         () => this.#checkUpToDate(group),
       );
     } catch (err: unknown) {
@@ -532,7 +543,7 @@ class AiBatchRun {
       this.#noteFailure(group, err);
       return;
     }
-    this.#input.checkpoint.confirmSetup(this.#setup);
+    this.#input.checkpoint.noteUsableAnswer(this.#setup);
     this.#newFailuresInARow = 0;
     this.#rememberMistakes(hints.flatMap((hint) => hint.mistake ?? []));
     for (const member of group.members) {
@@ -543,16 +554,8 @@ class AiBatchRun {
 
   /** Throws `err` again unless it is only about this question. */
   #noteFailure(group: SubmissionGroup, err: unknown): void {
-    const isAboutQuestion =
-      err instanceof UnusableAnswerError ||
-      err instanceof LlmUnavailableError ||
-      (err instanceof LlmRequestError && !err.isSetupError);
-    if (!isAboutQuestion) {
-      throw err instanceof LlmRequestError
-        ? new RunStoppedError(
-            `Der KI-Server lehnt die Anfrage ab (${err.message}). Stimmen --llm-url (meist mit /v1 am Ende), --model und der Schlüssel?`,
-          )
-        : err;
+    if (!isAboutOneQuestion(err)) {
+      throw err;
     }
     const submissionIds = group.members.map((member) => member.submission.submissionId);
     const { checkpoint } = this.#input;
@@ -600,6 +603,7 @@ class AiBatchRun {
       } else if (result.code === "invalid_hint" || result.code === "idempotency_key_reused") {
         throw new RunStoppedError(`Die Werkstatt nimmt einen Hinweis nicht an: ${result.message}`);
       } else if (isWithdrawn(result.code)) {
+        this.#openCount -= 1;
         this.#noteWithdrawal(submissionId, result.code);
         return;
       } else {
@@ -612,6 +616,7 @@ class AiBatchRun {
         contentRevision,
       });
       if (ack.status === "rejected") {
+        this.#openCount -= 1;
         this.#noteWithdrawal(submissionId, ack.code);
         return;
       }
@@ -633,12 +638,12 @@ class AiBatchRun {
   }
 
   /** The learner objects by now, or the submission is deleted: it does not count any more. */
-  #noteWithdrawal(submissionId: string, code: AgentHintRejectionCode): void {
-    this.#openCount -= 1;
+  #noteWithdrawal(submissionId: string, code: string): void {
     // If it is not listed any more, `omittedByAiOptOut` of that listing has it already.
     if (this.#listed.delete(submissionId) && code === "ai_opt_out_enforced") {
       this.#omittedByAiOptOut += 1;
     }
+    this.#forgetWithdrawn();
   }
 
   async #readStoredHints(): Promise<void> {
@@ -762,13 +767,16 @@ class AiBatchRun {
       } catch (err: unknown) {
         if (err instanceof WerkstattError && err.submissionId !== undefined) {
           excluded.add(err.submissionId);
+          if (isWithdrawn(err.code)) {
+            this.#noteWithdrawal(err.submissionId, err.code);
+          }
           continue;
         }
-        if (err instanceof WerkstattError || this.#options.signal.aborted || err instanceof RunStoppedError) {
+        if (this.#options.signal.aborted || !isAboutOneQuestion(err)) {
           throw err;
         }
         this.#plenum = "failed";
-        this.#failures.push({ submissionIds: [], reason: `Plenums-Entwurf: ${messageOf(err)}` });
+        this.#failures.push({ submissionIds: [], reason: `Plenums-Entwurf: ${err.message}` });
         return;
       }
       checkpoint.finishPlenum(basis);
@@ -839,10 +847,10 @@ class AiBatchRun {
   }
 
   #report(): AiBatchReport {
-    const { context, stateFile } = this.#input;
+    const { context, stateFile, checkpoint } = this.#input;
     return {
       dryRun: this.#options.dryRun,
-      redo: this.#options.redo,
+      redo: this.#options.redo && !checkpoint.isAboutToRestart,
       assignment: context.slug,
       title: context.title,
       model: this.#model.name,

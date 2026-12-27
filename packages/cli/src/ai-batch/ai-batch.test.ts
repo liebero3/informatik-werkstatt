@@ -83,6 +83,7 @@ class FakeWerkstatt {
   readonly usedPlenumDrafts = new Set<string>();
   readonly showcaseOptOuts = new Set<string>();
   readonly aiOptOuts = new Set<string>();
+  withdrawnBeforePlenum: { readonly submissionId: string; readonly code: string } | undefined;
   courses = ["2026/q1"];
   readonly requests: string[] = [];
   /** Turned down before anything else happens. */
@@ -99,6 +100,7 @@ class FakeWerkstatt {
       unchangedFromStarter: code === STARTER,
       pending: true,
       latestCheck: null,
+      placeholderLabels: ["Person", "Nachname"],
       files: [fileOf("Queue.java", code)],
       ...extra,
     };
@@ -207,9 +209,11 @@ class FakeWerkstatt {
         if (!Value.Check(CreatePlenumDraftRequestSchema, body)) {
           return sendJson(response, 400, { code: "validation_error", message: "invalid" });
         }
-        const optedOut = body.clusters
-          ?.flatMap((cluster) => cluster.submissionIds)
-          .find((id) => this.showcaseOptOuts.has(id));
+        const named = body.clusters?.flatMap((cluster) => cluster.submissionIds) ?? [];
+        if (named.includes(this.withdrawnBeforePlenum?.submissionId ?? "")) {
+          return sendJson(response, 403, { ...this.withdrawnBeforePlenum, message: "withdrawn" });
+        }
+        const optedOut = named.find((id) => this.showcaseOptOuts.has(id));
         if (optedOut !== undefined) {
           return sendJson(response, 403, {
             code: "opt_out_enforced",
@@ -302,6 +306,7 @@ class FakeLlm {
   models = ["modell-a"];
   /** Answers to questions about submissions; the last one stays. */
   replies: ((request: LlmRequest) => LlmReply)[] = [() => answerOf(hint())];
+  plenumReply: LlmReply = PLENUM;
   apiKey: string | undefined;
 
   readonly handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
@@ -322,7 +327,7 @@ class FakeLlm {
     this.running -= 1;
     const isPlenum = body.response_format.json_schema.name === "plenum";
     const next = this.replies.length > 1 && !isPlenum ? this.replies.shift()! : this.replies[0]!;
-    const reply = isPlenum ? PLENUM : next(body);
+    const reply = isPlenum ? this.plenumReply : next(body);
     if (reply === "hang") {
       return;
     }
@@ -589,40 +594,32 @@ describe("oide ai-batch", () => {
       expect(storedHints()).toHaveLength(1);
     });
 
-    it("rejects the placeholder of an e-mail address, but not a variable that looks like one", async () => {
-      werkstatt.add("a", code("Person person1;"));
-      const variable = "Wann bekommt person1 einen Wert?";
-      llm.replies = [
-        () => answerOf(hint({ body: variable }), hint({ body: "Schreibe an person1@example.invalid." })),
-      ];
-      expect((await run()).llmRequests).toBe(2);
-      expect(storedHints().map((stored) => stored.body)).toEqual([variable]);
-    });
-
     it("tells placeholders of the server from words of the learner", async () => {
-      const addRedacted = (id: string, content: string) =>
-        werkstatt.add(id, content, {
-          files: [{ ...fileOf("Queue.java", content), redacted: true }],
-        });
-      addRedacted("a", code("int x = person1 + anzahl;"));
-      llm.replies = [
-        () =>
-          answerOf(
-            hint(),
-            hint({ body: "Wo bekommt person1 einen Wert?" }),
-            hint({ body: "Frag Nachname2." }),
-          ),
-      ];
-      await run();
-      expect(storedHints()).toHaveLength(1);
+      const bodies = async (id: string, content: string, labels: string[], ...texts: string[]) => {
+        werkstatt.add(id, content, { placeholderLabels: labels });
+        llm.replies = [() => answerOf(...texts.map((body) => hint({ body })))];
+        await run();
+        return storedHints()
+          .filter((stored) => stored.submissionId === `sub_${id}`)
+          .map((stored) => stored.body);
+      };
+      const good = "Wann ändert sich die Größe?";
+      // The learner's name in the code, and somebody else's in the name of another file.
+      const usual = ["Person", "Nachname"];
+      expect(
+        await bodies("a", code("int x = person1 + anzahl;"), usual, good, "Was ist person1?", "Frag Nachname 2."),
+      ).toEqual([good]);
 
-      // The learner's own word: the server has chosen the other placeholders.
-      addRedacted("b", code("int person1 = 1; // von Pseudonym1"));
+      // The learner has such words, so the server takes others.
+      const other = ["Pseudonym", "Familienname"];
       const own = "Wozu brauchst du person1?";
-      llm.replies = [() => answerOf(hint({ body: own }), hint({ body: "Gut, Pseudonym1!" }))];
-      await run();
-      expect(storedHints().map((stored) => stored.body)).toContain(own);
-      expect(JSON.stringify(storedHints())).not.toContain("Pseudonym1");
+      const variable = code("int person1 = 1; // person2@example.invalid");
+      expect(
+        await bodies("b", variable, other, own, "Gut, Pseudonym1!", "Schreibe an person2@example.invalid."),
+      ).toEqual([own]);
+
+      // The same text, but here the server has written it.
+      expect(await bodies("c", variable, usual, good, own)).toEqual([good]);
     });
 
     it("notices an answer that was cut off and allows twice the length once", async () => {
@@ -891,6 +888,22 @@ describe("oide ai-batch", () => {
       expect((await run({ model: "groß" })).model).toBe("groß");
       expect(llm.questions[0]!.model).toBe("groß");
     });
+
+    it("tells a wrong setup from a failed answer when only the plenum draft is left", async () => {
+      werkstatt.scopes = ["submissions:read", "hints:draft"];
+      werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
+      await run();
+      werkstatt.scopes.push("plenum:draft");
+
+      llm.models = ["klein", "groß"];
+      await expect(run()).rejects.toThrow("Wähle mit --model eines der Modelle: klein, groß");
+
+      llm.plenumReply = { status: 404, body: { error: { message: "unknown model" } } };
+      const report = await run({ model: "mini" });
+      expect(report.stopped).toContain("--model");
+      expect(report).toMatchObject({ plenum: "skipped", failures: [] });
+    });
   });
 
   describe("interrupting and resuming", () => {
@@ -965,8 +978,7 @@ describe("oide ai-batch", () => {
         werkstatt.add(`s${i}`, code(`int x${i};`));
       }
       expect(formatReport(await run()).join("\n")).not.toContain("Derselbe Befehl");
-      // Not even one answer: what was done before must not count as done again.
-      for (const answered of [0, 2]) {
+      for (const answered of [1, 3]) {
         const interruption = new AbortController();
         const interrupt = (): LlmReply => {
           interruption.abort();
@@ -984,6 +996,98 @@ describe("oide ai-batch", () => {
           done: 4 - answered,
         });
       }
+    });
+
+    it("forgets nothing with --redo before the first usable answer", async () => {
+      werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
+      await run();
+      const progress = () => {
+        const { finished, plenumBasis } = JSON.parse(readFileSync(stateFile, "utf8"));
+        return { finished, plenumBasis };
+      };
+      const before = progress();
+      expect(Object.keys(before.finished)).toHaveLength(2);
+      expect(before.plenumBasis).not.toBeNull();
+
+      const interruption = new AbortController();
+      const wrongModel: LlmReply = { status: 404, body: { error: { message: "unknown model" } } };
+      for (const [reply, extra] of [
+        [wrongModel, { model: "falsch" }],
+        [wrongModel, { model: "modell-a", llmUrl: llmUrl.replace("/v1", "") }],
+        [wrongModel, { llmUrl: "http://127.0.0.1:1/v1" }],
+        [{ content: "Gern!" }, {}],
+        ["hang", { signal: interruption.signal }],
+      ] as const) {
+        llm.replies = [
+          () => {
+            if (reply === "hang") {
+              interruption.abort();
+            }
+            return reply;
+          },
+        ];
+        const report = await run({ redo: true, ...extra });
+        expect(report.submissions).toMatchObject({ doneBefore: 0, open: 2, done: 0 });
+        // Without the option there would be nothing left to do.
+        expect(formatReport(report).at(-1)).toMatch(/^Derselbe Befehl macht dort weiter/);
+        expect(progress()).toEqual(before);
+      }
+      llm.models = ["klein", "groß"];
+      await expect(run({ redo: true })).rejects.toThrow("--model");
+      expect(progress()).toEqual(before);
+    });
+
+    it("forgets learners who object, even if there is nothing else to write", async () => {
+      werkstatt.add("a", code("int x;"));
+      werkstatt.add("b", code("int y;"));
+      await run();
+      werkstatt.aiOptOuts.add("sub_a");
+      await run({ dryRun: true });
+      expect(readFileSync(stateFile, "utf8")).toContain("sub_a");
+      await run();
+      expect(readFileSync(stateFile, "utf8")).not.toContain("sub_a");
+      expect(readFileSync(stateFile, "utf8")).toContain("sub_b");
+
+      // While the model answers.
+      werkstatt.add("b", code("int y = 1;"));
+      llm.replies = [
+        () => {
+          werkstatt.aiOptOuts.add("sub_b");
+          return answerOf(hint());
+        },
+      ];
+      await run();
+      expect(readFileSync(stateFile, "utf8")).not.toContain("sub_b");
+
+      // During a pause.
+      werkstatt.add("c", code("int z;"));
+      llm.replies = [() => answerOf(hint())];
+      await run();
+      werkstatt.add("d", code("int d;"));
+      llm.replies = [
+        () => {
+          werkstatt.aiOptOuts.add("sub_c").add("sub_d");
+          return { status: 503, body: {}, headers: { "Retry-After": "0" } };
+        },
+      ];
+      await run();
+      expect(readFileSync(stateFile, "utf8")).not.toMatch(/sub_[cd]/);
+    });
+
+    it.each([
+      ["ai_opt_out_enforced", 1],
+      ["not_found", 0],
+    ])("forgets a submission the plenum draft is turned down for: %s", async (code_, omitted) => {
+      for (const id of ["a", "b", "c"]) {
+        werkstatt.add(id, code(`int ${id};`));
+      }
+      werkstatt.withdrawnBeforePlenum = { submissionId: "sub_a", code: code_ };
+      const report = await run();
+      expect(report).toMatchObject({ plenum: "saved", submissions: { omittedByAiOptOut: omitted } });
+      expect(readFileSync(stateFile, "utf8")).not.toContain("sub_a");
+      const [draft] = werkstatt.plenumDrafts.values();
+      expect(draft!.summaryMd).toContain("Ausgewertet: 2 von 2 bearbeiteten Abgaben.");
     });
 
     it.each([
@@ -1328,6 +1432,11 @@ describe("oide ai-batch", () => {
         expect(result.stderr).toContain(reason);
       }
       rmSync(`${dir}.lock`, { force: true });
+      const state = path.join(dir, "run.json");
+      mkdirSync(`${state}.lock`);
+      const locked = await cli(["--assignment", "q1/schlange", "--llm-url", llmUrl, "--state", state]);
+      expect(locked.exitCode).toBe(1);
+      expect(locked.stderr).toContain(`${state}.lock ist ein Ordner`);
       expect(llm.requests).toHaveLength(0);
     });
 
