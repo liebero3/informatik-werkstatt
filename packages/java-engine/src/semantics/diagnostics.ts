@@ -226,7 +226,7 @@ export function diagTypeArgumentCount(
     headline:
       expected === 0
         ? `'${className}' hat keine Typen in spitzen Klammern.`
-        : `'${className}' braucht ${expected === 1 ? "einen Typ" : `${expected} Typen`} in spitzen Klammern, hier ${actual === 1 ? "steht einer" : `stehen ${actual}`}.`,
+        : `'${className}' braucht ${expected === 1 ? "einen Typ" : `${expected} Typen`} in spitzen Klammern, hier ${actual === 0 ? "steht keiner" : actual === 1 ? "steht einer" : `stehen ${actual}`}.`,
     message: expected === 0 ? `Lass <...> hinter '${className}' weg.` : `Passe die Angabe hinter '${className}' an.`,
     jlsRef: "JLS §4.5",
   });
@@ -277,6 +277,51 @@ export function diagGenericArray(
     headline: `Java kann kein Array mit Elementen vom Typ '${type}' erzeugen.`,
     message: `Erzeuge ein Array vom Typ '${erased}' und wandle es um: (${type}[]) new ${erased}[...].`,
     jlsRef: "JLS §15.10.1",
+  });
+}
+
+/** The `T` of `class Box<T>` in its `static` code (JLS §8.1.3). */
+export function diagTypeParameterInStatic(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J202",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Der Typparameter '${name}' lässt sich hier nicht verwenden.`,
+    message:
+      `Erst ein Objekt legt fest, wofür '${name}' steht, und statischer Code gehört zu keinem Objekt. ` +
+      "Dazu zählen auch Enums, Records und Interfaces in einer Klasse. " +
+      `Verwende einen festen Typ oder gib der Stelle einen eigenen Typparameter, zum Beispiel: static <${name}> void zeige(${name} wert)`,
+    jlsRef: "JLS §8.1.3",
+  });
+}
+
+/** The inner class `Node` of `class Box<T>` in its `static` code, where it would mean `Box<T>.Node`. */
+export function diagInnerClassInStatic(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J202",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Klasse '${name}' lässt sich in statischem Code nicht verwenden.`,
+    message: `Sie gehört zu den Objekten einer Klasse mit Typparameter. Schreibe 'static' vor 'class ${name}' oder lass 'static' an dieser Stelle weg.`,
+    jlsRef: "JLS §8.1.3",
   });
 }
 
@@ -995,10 +1040,13 @@ export type ExceptionProblem =
   | { readonly kind: "alreadyCaught"; readonly exception: string; readonly caughtAs: string }
   | { readonly kind: "relatedAlternatives"; readonly exception: string; readonly superClass: string }
   | { readonly kind: "notThrowable"; readonly type: string; readonly place: "throw" | "catch" | "throws" }
+  /** `catch (T e)` in `class Box<T extends Exception>`; `bound`: the exception class behind `extends`, if any. */
+  | { readonly kind: "typeParameterCaught"; readonly name: string; readonly bound: string | null }
   | { readonly kind: "tryAlone" }
   | { readonly kind: "unreachable" }
   | { readonly kind: "initializerNeverEnds" }
-  | { readonly kind: "genericThrowable"; readonly className: string }
+  /** `isInner`: the type parameter belongs to a class around it. */
+  | { readonly kind: "genericThrowable"; readonly className: string; readonly isInner: boolean }
   /** At the constructor that gets all components, or with `method` at the method that returns one. */
   | { readonly kind: "recordThrows"; readonly className: string; readonly method: string | null }
   | {
@@ -1071,6 +1119,16 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
         jlsRef: "JLS §11.1.1",
       };
     }
+    case "typeParameterCaught":
+      return {
+        code: "J505",
+        category: "TYPE_MISMATCH",
+        headline: `'${problem.name}' kann nicht gefangen werden.`,
+        message:
+          `'${problem.name}' steht für eine Klasse, die Java beim Ausführen nicht mehr kennt. ` +
+          `Fange eine bestimmte Klasse, zum Beispiel '${problem.bound ?? "Exception"}'.`,
+        jlsRef: "JLS §14.20",
+      };
     case "tryAlone":
       return {
         code: "J506",
@@ -1099,8 +1157,12 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
       return {
         code: "J508",
         category: "GENERIC_BOUNDS",
-        headline: `Die Ausnahmeklasse '${problem.className}' darf keinen Typparameter haben.`,
-        message: "Lass die spitzen Klammern hinter dem Klassennamen weg.",
+        headline: problem.isInner
+          ? `Die Ausnahmeklasse '${problem.className}' darf nicht zu einer Klasse mit Typparameter gehören.`
+          : `Die Ausnahmeklasse '${problem.className}' darf keinen Typparameter haben.`,
+        message: problem.isInner
+          ? `Schreibe 'static' vor 'class ${problem.className}' oder verschiebe sie nach außen.`
+          : "Lass die spitzen Klammern hinter dem Klassennamen weg.",
         jlsRef: "JLS §8.1.2",
       };
     case "recordThrows":
@@ -1208,7 +1270,7 @@ function explainOverridingProblem(problem: OverridingProblem, inheritedFrom: str
         ? `In '${inheritedFrom}' ist sie nicht 'private'. Lass 'private' weg.`
         : `In '${inheritedFrom}' ist sie '${problem.needed}'. Schreibe auch hier '${problem.needed}' davor.`;
     case "sameErasure":
-      return `In '${inheritedFrom}' heißt sie für diese Klasse '${problem.wanted}'. Zur Laufzeit kann Java beide nicht unterscheiden. Verwende dieselben Parameter.`;
+      return `In '${inheritedFrom}' heißt sie für diese Klasse '${problem.wanted}'. Zur Laufzeit kann Java beide nicht unterscheiden. Verwende dieselben Typen, auch in den spitzen Klammern.`;
     case "returnType":
       return `In '${inheritedFrom}' liefert sie '${problem.wanted}', hier '${problem.own}'. Beide müssen zusammenpassen.`;
   }

@@ -44,8 +44,11 @@ export type JavaType =
   | { readonly kind: "void" }
   | { readonly kind: "null" }
   | ClassType
-  /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
-  | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
+  /**
+   * Only as a type argument: `?`, `? extends Bound` or `? super Bound`. `limit`: what stands
+   * behind `extends` of the type parameter itself, where `?` and `? super Bound` need it.
+   */
+  | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean; readonly limit?: JavaType }
   | {
       readonly kind: "array";
       readonly element: JavaType;
@@ -302,12 +305,19 @@ export function typesEqual(a: JavaType, b: JavaType): boolean {
   return a.kind === b.kind;
 }
 
+/** `?` or `? extends Object`. */
+export function isUnbounded(type: JavaType): boolean {
+  return type.kind === "wildcard" && (type.bound === null || (!type.isLower && sameType(type.bound, TYPE_OBJECT)));
+}
+
 /** Whether both types are the same, type arguments included. */
 export function sameType(a: JavaType, b: JavaType): boolean {
   if (a.kind === "array") return b.kind === "array" && sameType(a.element, b.element);
   if (a.kind === "wildcard") {
     if (b.kind !== "wildcard") return false;
-    if (a.bound === null || b.bound === null) return a.bound === b.bound;
+    // `? extends Object` says as little as `?`.
+    if (isUnbounded(a) || isUnbounded(b)) return isUnbounded(a) && isUnbounded(b);
+    if (a.bound === null || b.bound === null) return false;
     return a.isLower === b.isLower && sameType(a.bound, b.bound);
   }
   if (a.kind !== "class" || b.kind !== "class") return typesEqual(a, b);
@@ -344,7 +354,7 @@ const WIDER_TYPES: Readonly<Record<PrimitiveName, readonly PrimitiveName[]>> = {
 /** What can be read from something of this type argument: `A` for `? extends A`, `Object` for `?`. */
 export function upperBound(arg: JavaType): JavaType {
   if (arg.kind !== "wildcard") return arg;
-  return arg.bound === null || arg.isLower ? TYPE_OBJECT : arg.bound;
+  return arg.bound === null || arg.isLower ? (arg.limit ?? TYPE_OBJECT) : arg.bound;
 }
 
 /** Whether `ArrayList<source>` is also an `ArrayList<target>` (JLS §4.5.1). */
@@ -426,13 +436,25 @@ export function isAssignable(target: JavaType, source: JavaType, rel: TypeRelati
 }
 
 /** No object can be of both types because the type arguments differ (JLS §4.5.1). */
-function areDistinct(a: JavaType, b: JavaType, rel: TypeRelations): boolean {
+function areDistinct(
+  a: JavaType,
+  b: JavaType,
+  rel: TypeRelations,
+  isPossible: (target: JavaType, source: JavaType) => boolean,
+): boolean {
   if (a.kind === "error" || b.kind === "error") return false;
-  if (a.kind === "wildcard" || b.kind === "wildcard") return false;
+  if (b.kind === "wildcard" && a.kind !== "wildcard") return areDistinct(b, a, rel, isPossible);
+  if (a.kind === "wildcard") {
+    const other = b.kind === "wildcard" ? b.bound : b;
+    if (a.bound === null || other === null) return false;
+    const isOtherLower = b.kind === "wildcard" && b.isLower;
+    if (a.isLower) return !isOtherLower && !isPossible(other, a.bound);
+    return isOtherLower ? !isPossible(a.bound, other) : !isPossible(a.bound, other) && !isPossible(other, a.bound);
+  }
   if (a.kind === "class" && b.kind === "class") {
     if (a.typeParam !== undefined || b.typeParam !== undefined) return false;
     if (!typesEqual(a, b)) return true;
-    return (a.typeArgs ?? []).some((arg, i) => b.typeArgs?.[i] !== undefined && areDistinct(arg, b.typeArgs[i], rel));
+    return (a.typeArgs ?? []).some((arg, i) => b.typeArgs?.[i] !== undefined && areDistinct(arg, b.typeArgs[i], rel, isPossible));
   }
   return !sameType(a, b);
 }
@@ -487,7 +509,8 @@ export function canCast(
       const seen = rel.asSuper(ownSource, ownTarget.name) ?? ownTarget;
       const wanted = seen === ownTarget ? (rel.asSuper(ownTarget, ownSource.name) ?? ownTarget) : ownTarget;
       const other = seen === ownTarget ? ownSource : seen;
-      if (wanted.name === other.name && areDistinct(wanted, other, rel)) return false;
+      const isPossible = (a: JavaType, b: JavaType): boolean => canCast(a, b, rel, isInterface, isFinalClass);
+      if (wanted.name === other.name && areDistinct(wanted, other, rel, isPossible)) return false;
     }
     if (rel.isSubclass(target.name, source.name) || rel.isSubclass(source.name, target.name)) return true;
     // JLS §5.5.1: Narrowing reference conversion between interfaces and non-final classes

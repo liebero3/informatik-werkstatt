@@ -1806,7 +1806,7 @@ class JavaBytecodeCompiler {
    * argument first. Only unchecked code can get here with a wrong one.
    */
   private bridgeCasts(called: MethodSymbol, method: MethodSymbol): readonly { readonly index: number; readonly type: JavaType }[] {
-    if (!this.model.hasUncheckedTypes || called === method) return [];
+    if (called === method) return [];
     return method.params.flatMap(({ type }, index) => {
       const own = erasedType(type);
       return isAssignableStrict(own, erasedType(called.params[index]!.type), this.model.relations) ? [] : [{ index, type: own }];
@@ -2927,7 +2927,9 @@ class JavaBytecodeCompiler {
         return this.compileBinaryExpr(fb, regs, node, dst, exprType);
 
       case SyntaxKind.AssignmentExpr:
-        return this.compileAssignmentExpr(fb, regs, node, dst);
+        this.compileAssignmentExpr(fb, regs, node, dst);
+        this.emitErasureCastOf(fb, regs, withoutParentheses(node.children()[0]!), dst, exprType, place);
+        return exprType;
 
       case SyntaxKind.TernaryExpr: {
         const children = node.children();
@@ -2947,7 +2949,8 @@ class JavaBytecodeCompiler {
 
         regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, true));
         this.beginBranch(fb, children[0]!, children[1]!);
-        const branchPlace = exprType.kind === "primitive" ? exprType : place;
+        // A choice between numbers is one itself; otherwise each value goes to the place on its own (JLS §15.25).
+        const branchPlace = exprType.kind === "primitive" || isWrapperType(exprType) ? exprType : place;
         const t1 = this.compileExpression(fb, regs, children[1]!, dst, branchPlace);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
         fb.emitJmp(endLabel);
@@ -3094,7 +3097,9 @@ class JavaBytecodeCompiler {
   private compileStaticOwner(fb: FunctionBuilder, regs: RegAllocator, owner: SyntaxNode): void {
     const kind = this.getResolvedSymbol(owner)?.kind;
     if (kind !== "class_ref" && kind !== "builtin_class" && kind !== "local") {
-      this.compileUnusedExpression(fb, regs, owner);
+      const saved = regs.currentTop;
+      this.compileExpression(fb, regs, owner, regs.allocTemp());
+      regs.restoreTop(saved);
     }
   }
 
@@ -3317,7 +3322,7 @@ class JavaBytecodeCompiler {
       const valReg = regs.allocTemp();
       const valType = this.compilePrintedValue(fb, regs, argNodes[0]!, valReg);
       const strReg = regs.allocTemp();
-      this.emitTextValue(fb, regs, strReg, valReg, valType);
+      this.emitTextValue(fb, regs, strReg, valReg, valType, argNodes[0]!);
       this.emitPrint(fb, regs, strReg, withNewline);
       regs.restoreTop(saved);
       return;
@@ -3352,7 +3357,7 @@ class JavaBytecodeCompiler {
       // A bare `null` selects Java's variant for `char[]`, which does not accept it.
       // An empty `String` counts as any object and becomes the text "null".
       const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : isStringType(valType) ? TYPE_OBJECT : valType;
-      this.emitTextValue(fb, regs, dst, valReg, textType);
+      this.emitTextValue(fb, regs, dst, valReg, textType, argNodes[0]!);
       regs.restoreTop(saved);
       return;
     }
@@ -3808,9 +3813,10 @@ class JavaBytecodeCompiler {
     dst: number,
     src: number,
     type: JavaType,
+    node?: SyntaxNode,
   ): void {
     if (!isCharArrayType(type)) {
-      this.emitToString(fb, regs, dst, src, type);
+      this.emitToString(fb, regs, dst, src, type, node);
       return;
     }
     const saved = regs.currentTop;
@@ -4352,9 +4358,9 @@ class JavaBytecodeCompiler {
       const s1 = regs.allocTemp();
       const s2 = regs.allocTemp();
       // Each operand becomes text before the next one runs.
-      this.emitToString(fb, regs, s1, lhsReg, lhsType);
+      this.emitToString(fb, regs, s1, lhsReg, lhsType, lhsNode);
       const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg, placeOf(otherType));
-      this.emitToString(fb, regs, s2, rhsReg, rhsType);
+      this.emitToString(fb, regs, s2, rhsReg, rhsType, rhsNode);
       const win = regs.allocWindow(2);
       fb.emitABC(OpCode.MOV, win, s1, 0);
       fb.emitABC(OpCode.MOV, win + 1, s2, 0);
@@ -4614,6 +4620,7 @@ class JavaBytecodeCompiler {
       const isText = isStringType(lhsType) || !(lhsType.kind === "primitive" || isWrapperType(lhsType));
       const curType = isText ? lhsType : unboxedType(lhsType);
       regs.noteExpression(curValReg, lhsNode);
+      // Unlike in `box.text + "!"`, `javac` takes any object here: `box.text += "!"` never fails.
       if (!isText) this.emitErasureCastOf(fb, regs, lhsNode, curValReg, lhsType, lhsType);
       this.emitConvert(fb, regs, curValReg, curValReg, lhsType, curType);
       const addedType = this.getExprType(rhsNode);
@@ -4623,8 +4630,8 @@ class JavaBytecodeCompiler {
       if (isText) {
         const s1 = regs.allocTemp();
         const s2 = regs.allocTemp();
-        this.emitToString(fb, regs, s1, curValReg, lhsType);
-        this.emitToString(fb, regs, s2, rhsReg, rhsType);
+        this.emitToString(fb, regs, s1, curValReg, lhsType, lhsNode);
+        this.emitToString(fb, regs, s2, rhsReg, rhsType, rhsNode);
         const win = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, win, s1, 0);
         fb.emitABC(OpCode.MOV, win + 1, s2, 0);
@@ -4705,7 +4712,9 @@ class JavaBytecodeCompiler {
     } else if (sym?.kind === "field") {
       const objReg = this.compileFieldOwner(fb, regs, lhsNode, sym.symbol);
       if (opTok.kind === TokenKind.Assign) {
-        this.compileValue(fb, regs, rhsNode, rhsReg, lhsType);
+        // A field of type `T` takes any object, also in a `Box<String>`.
+        const type = this.compileExpression(fb, regs, rhsNode, rhsReg, lhsType.kind === "primitive" ? lhsType : sym.symbol.type);
+        this.emitConvert(fb, regs, rhsReg, rhsReg, type, lhsType);
         this.emitFieldWrite(fb, regs, sym.symbol, objReg, rhsReg);
         fb.emitABC(OpCode.MOV, dst, rhsReg, 0);
       } else {
@@ -4786,7 +4795,8 @@ class JavaBytecodeCompiler {
   /**
    * Java only knows at run time that `list.get(0)` gives an object, so it checks its class where the
    * program needs a certain one: a place of type `place`, or the type of the expression where its
-   * methods or value are used. This can only fail in programs with raw types or unchecked casts.
+   * methods or value are used. This only fails where raw types or unchecked casts let a wrong object
+   * in, but the checks are always there: whether a program can go wrong is not decided anywhere.
    */
   private emitErasureCast(
     fb: FunctionBuilder,
@@ -4796,11 +4806,20 @@ class JavaBytecodeCompiler {
     type: JavaType,
     place: JavaType | null,
   ): void {
-    if (!this.model.hasUncheckedTypes || this.currentLineIndex === null || place === null) return;
+    if (this.currentLineIndex === null || place === null) return;
     const needed = erasedType(place.kind === "primitive" ? type : place);
     if (needed.kind !== "class" && needed.kind !== "array") return;
     if (declared.kind === "primitive" || isAssignableStrict(needed, erasedType(declared), this.model.relations)) return;
     this.emitCheckedCast(fb, regs, reg, needed);
+  }
+
+  /** Whether `node` reads something like the `T` of a `Box<Dog>`: only a check would tell if it is a `Dog`. */
+  private isErasedRead(node: SyntaxNode): boolean {
+    const symbol = this.getResolvedSymbol(withoutParentheses(node));
+    const declared =
+      symbol?.kind === "field" ? symbol.symbol.type : symbol?.kind === "method" ? symbol.symbol.returnType : null;
+    if (declared === null) return false;
+    return !isAssignableStrict(erasedType(this.getExprType(node)), erasedType(declared), this.model.relations);
   }
 
   /** `emitErasureCast` for the field or method that `node` names. */
@@ -5058,12 +5077,14 @@ class JavaBytecodeCompiler {
     return out;
   }
 
+  /** `node`: where the value comes from, if its class has not been checked (see `emitErasureCast`). */
   private emitToString(
     fb: FunctionBuilder,
     regs: RegAllocator,
     dst: number,
     src: number,
     from: JavaType,
+    node?: SyntaxNode,
   ): void {
     if (isStringType(from)) {
       if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
@@ -5073,7 +5094,8 @@ class JavaBytecodeCompiler {
     // Virtual bytecode dispatch for user classes overriding `toString()` (zero host re-entrancy!)
     if (from.kind === "class" && !isWrapperType(from)) {
       const impls = this.collectToStringImplementations(from.name);
-      if (impls.length > 0) {
+      const canBeOther = node !== undefined && from.name !== "Object" && this.isErasedRead(node);
+      if (impls.length > 0 || canBeOther) {
         const saved = regs.currentTop;
         const nullLabel = fb.createLabel();
         const fallbackLabel = fb.createLabel();
@@ -5102,7 +5124,8 @@ class JavaBytecodeCompiler {
         fb.bindLabel(fallbackLabel);
         const fbWin = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, fbWin, src, 0);
-        fb.emitABC(OpCode.CALL_HOST, fbWin, 1, HostId.TO_STR_OBJ);
+        if (canBeOther) this.emitObjectMethodCall(fb, fbWin, "toString", false);
+        else fb.emitABC(OpCode.CALL_HOST, fbWin, 1, HostId.TO_STR_OBJ);
         fb.emitABC(OpCode.MOV, dst, fbWin, 0);
         fb.emitJmp(endLabel);
 

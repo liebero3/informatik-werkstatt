@@ -270,4 +270,16 @@ describe("@oide/java-engine/semantics", () => {
     ]);
     expect(model.diagnostics.filter((d) => d.code === "J210")).not.toHaveLength(0);
   });
+
+  it.each([
+    ["class Box<T> { static T value; }", "J202 Der Typparameter 'T' lässt sich hier nicht verwenden."],
+    ["class Box<T> { record Part(T value) { } }", "J202 Der Typparameter 'T' lässt sich hier nicht verwenden."],
+    ["class Box<T> { class Node { } static void f() { Node n = null; } }", "J202 Die Klasse 'Node' lässt sich in statischem Code nicht verwenden."],
+    ["class Box<T> { class Node { } Node[] n = new Node[3]; }", "(Node[]) new Box.Node[...]"],
+    ["class Box<T> { class Node { boolean f(Object o) { return o instanceof Node; } } }", "Prüfe nur auf 'Box.Node'."],
+  ])("explains what belongs to the objects of a generic class: %s", (source, hint) => {
+    const [first, ...others] = analyzeProgram([{ uri: "ws:///Box.java", source }]).diagnostics;
+    expect(others).toEqual([]);
+    expect(`${first!.code} ${first!.headline} ${first!.message}`).toContain(hint);
+  });
 });

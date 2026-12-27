@@ -6,8 +6,8 @@
  * zero `node:*` imports.
  */
 
-import type { ClassSymbol, MethodSymbol } from "./analyzer.js";
-import { erasedType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
+import type { ClassSymbol, MethodSymbol, TypeParamSymbol } from "./analyzer.js";
+import { erasedType, sameType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
@@ -15,9 +15,46 @@ function signature(name: string, paramTypes: readonly JavaType[]): string {
   return `${name}(${paramTypes.map(typeToString).join(",")})`;
 }
 
-/** Without `typeArgs`, as in `implements Box`, a type parameter only means its bound (JLS §4.8). */
 function substitution(cls: ClassSymbol, typeArgs: readonly JavaType[]): ReadonlyMap<string, JavaType> {
   return new Map(cls.typeParams.map((tp, i) => [tp.key, typeArgs[i] ?? erasedType(tp.bound)]));
+}
+
+/** A method, field or constructor. */
+export type Member = Pick<MethodSymbol, "className"> & { readonly isStatic?: boolean };
+
+/** What a method declares, seen from a subtype of its class. */
+interface SeenSignature {
+  readonly typeParams: readonly TypeParamSymbol[];
+  readonly params: readonly JavaType[];
+}
+
+/** The types of `params` in which the type parameters `from` are called like the ones of `to`. */
+export function withTypeParamsOf(
+  type: JavaType,
+  from: readonly TypeParamSymbol[],
+  to: readonly TypeParamSymbol[],
+): JavaType {
+  return substituteTypeParams(type, new Map(from.flatMap((tp, i) => (to[i] ? [[tp.key, to[i].type] as const] : []))));
+}
+
+/** Same type parameters, except for their names, and same parameters (JLS §8.4.2). */
+function isSameSignature(own: SeenSignature, other: SeenSignature): boolean {
+  const renamed = (type: JavaType): JavaType => withTypeParamsOf(type, own.typeParams, other.typeParams);
+  return (
+    own.typeParams.length === other.typeParams.length &&
+    own.params.length === other.params.length &&
+    own.typeParams.every((tp, i) => sameType(renamed(tp.bound), other.typeParams[i]!.bound)) &&
+    own.params.every((type, i) => sameType(renamed(type), other.params[i]!))
+  );
+}
+
+/** `f(ArrayList list)` also replaces `f(ArrayList<String> list)`, but not the other way round (JLS §8.4.2). */
+function isErasureOf(own: SeenSignature, other: SeenSignature): boolean {
+  return (
+    own.typeParams.length === 0 &&
+    own.params.length === other.params.length &&
+    own.params.every((type, i) => sameType(type, erasedType(other.params[i]!)))
+  );
 }
 
 export function hasBody(method: MethodSymbol): boolean {
@@ -75,31 +112,66 @@ export class MethodResolver {
     return null;
   }
 
-  /** The method with this signature declared in the class or inherited from a superclass, `static` ones included. */
-  findInClasses(className: string, seenSignature: string): MethodSymbol | null {
+  /** The method in place of `method` declared in the class or inherited from a superclass, `static` ones included. */
+  findInClasses(className: string, method: MethodSymbol): MethodSymbol | null {
     for (const cls of this.classChain(className)) {
       const found = cls.methods.find(
-        (m) =>
-          (m.isPrivate !== true || cls.name === className) && this.signatureSeenFrom(className, m) === seenSignature,
+        (m) => (m.isPrivate !== true || cls.name === className) && this.canReplace(className, m, method) !== null,
       );
       if (found !== undefined) return found;
     }
     return null;
   }
 
-  /** Name and parameters of `method` for an object of class `className`, e.g. `put(String)` for `Box<String>`. */
-  signatureSeenFrom(className: string, method: MethodSymbol): string {
-    return signature(
-      method.name,
-      method.params.map((p) => this.typeSeenFrom(className, method.className, p.type)),
-    );
+  /**
+   * How `own` takes the place of `other` in objects of class `className`: "same" with the same
+   * signature, "erased" as in `isErasureOf`, `null` if both are different methods (JLS §8.4.2).
+   */
+  canReplace(className: string, own: MethodSymbol, other: MethodSymbol): "same" | "erased" | null {
+    if (own === other) return "same";
+    if (own.name !== other.name || own.params.length !== other.params.length) return null;
+    const [ownSeen, otherSeen] = [this.seenFrom(className, own), this.seenFrom(className, other)];
+    if (isSameSignature(ownSeen, otherSeen)) return "same";
+    return isErasureOf(ownSeen, otherSeen) ? "erased" : null;
   }
 
-  /** What `type` in a member of the class `declaring` means for its subtype `className`. */
-  typeSeenFrom(className: string, declaring: string, type: JavaType): JavaType {
-    const cls = this.classes.get(declaring);
-    if (cls === undefined || cls.typeParams.length === 0 || className === declaring) return type;
-    return substituteTypeParams(type, substitution(cls, this.typeArgsSeenFrom(className, declaring) ?? []));
+  /** Whether Java could not tell the two methods apart at run time although `own` does not replace `other`. */
+  isNameClash(className: string, own: MethodSymbol, other: MethodSymbol): boolean {
+    const erasure = (m: MethodSymbol): string => signature(m.name, m.params.map((p) => p.type));
+    return own.name === other.name && erasure(own) === erasure(other) && this.canReplace(className, own, other) === null;
+  }
+
+  /** Type parameters and parameters of `method` for an object of class `className`, e.g. `(String)` for `Box<String>`. */
+  seenFrom(className: string, method: MethodSymbol): SeenSignature {
+    const seen = (type: JavaType): JavaType => this.typeSeenFrom(className, method, type);
+    const params = method.params.map((p) => seen(p.type));
+    if (method.typeParams === undefined || this.isRawFor(className, method)) return { typeParams: [], params };
+    const typeParams = method.typeParams.map((tp) => ({ ...tp, bound: seen(tp.bound) }));
+    // `<A extends T>` in a `Box<String>`: values of `A` are of class `String` there.
+    const erasure = (tp: TypeParamSymbol): JavaType => {
+      const { bound } = tp;
+      const next = typeParams.find((o) => bound.kind === "class" && o.key === bound.typeParam);
+      return next === undefined ? erasedType(bound) : erasure(next);
+    };
+    const types = typeParams.map((tp): TypeParamSymbol => ({ ...tp, type: { ...(erasure(tp) as ClassType), typeParam: tp.key } }));
+    return { typeParams: types, params: params.map((type) => withTypeParamsOf(type, typeParams, types)) };
+  }
+
+  /** What `type` in `member` of a class means for its subtype `className`. */
+  typeSeenFrom(className: string, member: Member, type: JavaType): JavaType {
+    const cls = this.classes.get(member.className);
+    if (cls === undefined || cls.typeParams.length === 0 || className === cls.name || member.isStatic === true) return type;
+    const args = this.typeArgsSeenFrom(className, cls.name);
+    return args === null ? erasedType(type) : substituteTypeParams(type, substitution(cls, args));
+  }
+
+  /** `class Sub extends Box` instead of `Box<String>`: its members lose everything in angle brackets (JLS §4.8). */
+  isRawFor(className: string, member: Member): boolean {
+    const cls = this.classes.get(member.className);
+    return (
+      cls !== undefined && cls.typeParams.length > 0 && className !== cls.name && member.isStatic !== true &&
+      this.typeArgsSeenFrom(className, cls.name) === null
+    );
   }
 
   /** The method `signature` declared by the class or the nearest superclass. */
@@ -139,16 +211,9 @@ export class MethodResolver {
   /** The method of `cls` itself that is or overrides `method` in an object of class `className`. */
   private ownMatch(className: string, cls: ClassSymbol, method: MethodSymbol): MethodSymbol | null {
     if (method.isPrivate === true) return cls.methods.find((m) => m === method) ?? null;
-    const wanted = this.signatureSeenFrom(className, method);
-    return (
-      cls.methods.find(
-        (m) =>
-          m.name === method.name &&
-          !m.isStatic &&
-          m.isPrivate !== true &&
-          this.signatureSeenFrom(className, m) === wanted,
-      ) ?? null
-    );
+    const isReplacement = (m: MethodSymbol): boolean =>
+      !m.isStatic && m.isPrivate !== true && this.canReplace(className, m, method) !== null;
+    return cls.methods.find(isReplacement) ?? null;
   }
 
   /** `type` as its superclass or interface `target`, both classes of the program; raw if `type` is raw. */
@@ -170,9 +235,11 @@ export class MethodResolver {
     for (const superName of superNames) {
       const superArgs = cls.superTypeArgs.get(superName);
       if (superName === target) return superArgs ?? null;
+      const superCls = this.classes.get(superName);
+      if (superArgs === undefined && superCls !== undefined && superCls.typeParams.length > 0) continue;
       const args = this.isSubtype(superName, target) ? this.typeArgsSeenFrom(superName, target) : null;
       if (args === null) continue;
-      const subst = substitution(this.classes.get(superName)!, superArgs ?? []);
+      const subst = substitution(superCls!, superArgs ?? []);
       return args.map((t) => substituteTypeParams(t, subst));
     }
     return null;

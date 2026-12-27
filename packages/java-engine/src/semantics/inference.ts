@@ -98,11 +98,19 @@ export interface InferredTypes {
   readonly openness: "adjustable" | "unknown" | null;
   /**
    * Keys of the parameters that stand for an unnamed type which is both what `extends` asks for
-   * and what the place wants, e.g. a `Number` that is a `Comparable<Integer>` (JLS §4.9).
+   * and what the place wants, e.g. a `Number` that is a `Comparable<Integer>` (JLS §4.9), or the
+   * unknown type behind a `?` (JLS §5.1.10).
    */
   readonly intersections?: ReadonlySet<string>;
   /** Keys of the parameters Java finds no type for. */
   readonly unsolved?: ReadonlySet<string>;
+}
+
+/** The type parameters a method names behind `throws`. */
+export interface ThrownTypeParams {
+  readonly keys: readonly string[];
+  /** Stands for those nothing else is known about. */
+  readonly unchecked: JavaType;
 }
 
 interface Bounds {
@@ -118,17 +126,44 @@ interface Bounds {
 class Inference {
   private readonly bounds = new Map<string, Bounds>();
   private readonly notUnboxed = new Set<string>();
+  /** What the type parameters are that stand for the unknown type of an argument like `ArrayList<?>`. */
+  private readonly captured = new Map<string, JavaType[]>();
   private readonly params: readonly InferableParam[];
   private readonly hierarchy: TypeHierarchy;
+  private readonly thrown: ThrownTypeParams | null;
 
-  constructor(params: readonly InferableParam[], hierarchy: TypeHierarchy) {
+  constructor(params: readonly InferableParam[], hierarchy: TypeHierarchy, thrown: ThrownTypeParams | null) {
     this.params = params;
     this.hierarchy = hierarchy;
+    this.thrown = thrown;
     for (const { key } of params) this.bounds.set(key, { equal: [], lower: [], upper: [], open: [] });
   }
 
   private boundsOf(type: JavaType): Bounds | undefined {
     return type.kind === "class" && type.typeParam !== undefined ? this.bounds.get(type.typeParam) : undefined;
+  }
+
+  /** `show(list)` with a `list` of type `ArrayList<?>` for `<T> void show(ArrayList<T> list)` (JLS §5.1.10). */
+  capture(arg: JavaType, param: JavaType): void {
+    if (arg.kind !== "class" || param.kind !== "class") return;
+    const seen = this.hierarchy.asSuper(arg, param.name);
+    param.typeArgs?.forEach((wanted, i) => {
+      const own = seen?.typeArgs?.[i];
+      if (own?.kind !== "wildcard" || this.boundsOf(wanted) === undefined || wanted.kind !== "class") return;
+      const known = this.captured.get(wanted.typeParam!) ?? [];
+      this.captured.set(wanted.typeParam!, [...known, own]);
+    });
+  }
+
+  /** The unknown type of an argument, if nothing else is said about the type parameter and its bound allows it. */
+  private capturedType(key: string, bound: JavaType, keys: ReadonlySet<string>): JavaType | undefined {
+    const [type, ...others] = this.captured.get(key) ?? [];
+    const { equal, lower } = this.bounds.get(key)!;
+    if (type === undefined || others.length > 0 || equal.length > 1) return undefined;
+    // An `ArrayList<? super Integer>` takes every `Integer`.
+    if (!lower.every((t) => isAssignableStrict(type, t, this.hierarchy))) return undefined;
+    if (mentionsTypeParam(bound, keys) || !isAssignableStrict(bound, upperBound(type), this.hierarchy)) return undefined;
+    return type;
   }
 
   /** Notes what follows from `sub` having to fit into `sup`. */
@@ -274,7 +309,11 @@ class Inference {
     for (const { key, bound } of this.params) {
       const { equal, lower, upper, open } = this.bounds.get(key)!;
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
-      if (exact !== undefined) {
+      const captured = this.capturedType(key, bound, keys);
+      if (captured !== undefined) {
+        types.set(key, captured);
+        intersections.add(key);
+      } else if (exact !== undefined) {
         types.set(key, exact);
       } else if (lower.length > 0) {
         const isResult = result.kind === "class" && result.typeParam === key;
@@ -297,7 +336,14 @@ class Inference {
         const both = this.narrowest([least, ...places]);
         const place = both === undefined ? this.narrowest(places) : undefined;
         if (place !== undefined && this.canMeet(least, place)) intersections.add(key);
-        types.set(key, upperBound(both ?? place ?? least));
+        // `<S extends T>` in a `Box<?>`: the unknown type of the box itself always fits.
+        if (least.kind === "wildcard" && places.every((t) => isAssignableStrict(t, upperBound(least), this.hierarchy))) {
+          intersections.add(key);
+        }
+        const { keys: thrownKeys = [], unchecked = TYPE_OBJECT } = this.thrown ?? {};
+        const isUnchecked =
+          thrownKeys.includes(key) && [least, ...places].every((t) => isAssignableStrict(t, unchecked, this.hierarchy));
+        types.set(key, isUnchecked ? unchecked : upperBound(both ?? place ?? least));
       }
     }
     // A bound or a value may name other parameters: `<A, B extends A>`.
@@ -319,11 +365,21 @@ export function inferTypeArgs(
   returnType: JavaType,
   target: JavaType | null,
   hierarchy: TypeHierarchy,
+  thrown: ThrownTypeParams | null = null,
 ): InferredTypes {
-  const inference = new Inference(params, hierarchy);
+  // `run(new Job<>())`: what the argument is still looking for has to do with the type parameter as well.
+  const limits = (arg: JavaType | undefined, param: JavaType, key: string): boolean =>
+    arg !== undefined &&
+    isOpenType(arg) &&
+    mentionsTypeParam(param, new Set([key])) &&
+    !isAssignableStrict(thrown!.unchecked, settledType(arg), hierarchy);
+  const free = thrown && { ...thrown, keys: thrown.keys.filter((key) => !paramTypes.some((p, i) => limits(argTypes[i], p, key))) };
+  const inference = new Inference(params, hierarchy, free);
   paramTypes.forEach((param, i) => {
     const arg = argTypes[i];
-    if (arg !== undefined && arg.kind !== "void") inference.below(arg, param);
+    if (arg === undefined || arg.kind === "void") return;
+    inference.below(arg, param);
+    inference.capture(arg, param);
   });
   if (target?.kind === "primitive") inference.unboxed(returnType, target);
   else if (target !== null) inference.below(returnType, target);
