@@ -285,6 +285,11 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["do on one line", "int i = 0;\ndo i++; while (i < 3);", "3 4 4 4 5"],
       ["enhanced for", "int[] a = {4, 5};\nfor (int x : a) {\n  int y = x;\n}", "3 4 5 4 5 4 7"],
       ["enhanced for on one line", "int[] a = {4, 5}; int s = 0;\nfor (int x : a) s += x;", "3 4 4 4 5"],
+      ["while with a variable on its own line", "boolean b = true;\nint n = 0;\nwhile (\nb\n) {\nn++;\nb = n < 2;\n}", "3 4 5 8 9 5 8 9 5 11"],
+      ["for with a variable on its own line", "boolean b = true;\nfor (; (\nb\n); ) {\nb = false;\n}", "3 4 7 4 9"],
+      ["for with an update across lines", "for (int i = 0; i < 2; i =\ni + 1) {\n}", "3 3 3 6"],
+      ["do with a loop at its start", "int n = 0;\ndo { for (int i = 0; i < 1; i++) { n++; }\n} while (n < 2);", "3 4 4 5 4 4 5 6"],
+      ["do and while on one line", "int n = 0;\ndo while (n % 2 == 0) n++; while (n++ < 2);", "3 4 4 4 4 5"],
       ["nested", "for (int i = 0; i < 2; i++) {\n  for (int j = 0; j < 1; j++) {\n    int k = j;\n  }\n}", "3 4 5 4 3 4 5 4 3 8"],
     ])("%s", (_name, body, lines) => {
       expect(linesOf(body)).toBe(lines);
@@ -784,6 +789,52 @@ ${code}
     ["a return in front of a statement", "if (a > 0) { return 1\n+ 2; } int y = 4; // 2\nreturn y;"],
   ])("stay on the line: %s", (_name, body) => {
     expectMarkedLines(body);
+  });
+
+  describe("on a line that starts with a call are hit before the call", () => {
+    const run = (body: string, members: string, ...lines: number[]) => {
+      const source = `public class Main {\n  public static void main(String[] args) {\n${body}\n  }\n${members}\n}\n`;
+      const session = start(source);
+      const out: string[] = [];
+      for (;;) {
+        const { step } = continueJavaDebugSession(session, { breakpoints: at(...lines) });
+        const text = getJavaDebugStdout(session, step).replaceAll("\n", ";");
+        out.push(step.halted ? `end ${text}` : `${format(step).replace("Main:", "")} ${text}`.trim());
+        if (step.halted) return { out, session, step };
+      }
+    };
+    const f = "static int f() {\nSystem.out.println(\"f\");\nreturn 1;\n}";
+
+    it.each([
+      ["in an assignment", "int x =\nf() + 1;", [4, 7], ["4", "7", "end f;"]],
+      ["as an argument", "System.out.println(\nf());", [4, 7], ["4", "7", "end f;1;"]],
+      ["in a condition", "if (\nf() > 5) { }", [4, 7], ["4", "7", "end f;"]],
+      ["with breakpoints on both lines of the statement", "int x =\nf();\nx = 2;", [3, 4, 8, 5], ["4", "8", "5 f;", "end f;"]],
+      ["in a loop", "int n = 0;\nwhile (\nf() + n < 3) n++;", [5], ["5", "5 f;", "5 f;f;", "end f;f;f;"]],
+    ])("%s", (_name, body, lines, hits) => {
+      expect(run(body, f, ...lines).out).toEqual(hits);
+    });
+
+    it("in a return whose method fails", () => {
+      const { out, step } = run("g();", "static int g() {\nreturn\nf();\n}\nstatic int f() {\nreturn 1 / 0;\n}", 7);
+      expect(out).toEqual(["7", "end "]);
+      expect(step.trap?.kind).toBe("ArithmeticException");
+    });
+
+    it("also when it creates an object", () => {
+      const session = start("public class Main {\n  public static void main(String[] args) {\nMain m =\nnew Main();\nm = null;\n  }\n}\n");
+      const before = session.steps[0]!.heapSnapshot.objects.length;
+      const { step } = continueJavaDebugSession(session, { breakpoints: at(4) });
+      expect(format(step)).toBe("Main:4");
+      expect(step.heapSnapshot.objects.length).toBe(before);
+    });
+
+    it("again after going back", () => {
+      const { session } = run("int x =\nf();\nx = 2;", f, 3, 4);
+      while (session.currentIndex > 0) stepJavaDebugBack(session);
+      expect(format(continueJavaDebugSession(session, { breakpoints: at(3, 4) }).step)).toBe("Main:4");
+      expect(continueJavaDebugSession(session, { breakpoints: at(3, 4) }).step.halted).toBe(true);
+    });
   });
 
   it("are hit behind a call that takes more steps than are recorded", () => {

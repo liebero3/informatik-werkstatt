@@ -270,8 +270,8 @@ export class FunctionBuilder {
   }
 
   /** Marks the next instruction as a place where the debugger can stop; see `SourceStepPoint`. */
-  markStep(file: number, line: number, repeats = false): void {
-    this.lineTable.addStep(this.code.length, file, line, repeats);
+  markStep(file: number, line: number): void {
+    this.lineTable.addStep(this.code.length, file, line);
   }
 
   /**
