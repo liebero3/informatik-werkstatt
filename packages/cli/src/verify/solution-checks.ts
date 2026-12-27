@@ -204,17 +204,18 @@ function checkJavaMisconceptions(
 }
 
 /** Whether `method` can start a program: `void main()` or `void main(String[] args)`. */
-function isMainMethod({ name, returnType, params }: MethodSymbol): boolean {
+function isMainMethod({ name, returnType, params, bodyNode }: MethodSymbol): boolean {
   return (
     name === "main" &&
+    bodyNode !== null &&
     typeToString(returnType) === "void" &&
     (params.length === 0 || (params.length === 1 && typeToString(params[0]!.type) === "String[]"))
   );
 }
 
 /**
- * Starts the program in `className`. The engine itself prefers a class named `Main`; only its
- * generated runner class comes before that one.
+ * Starts the program in `className`. The engine itself would take `Main` or the first class that
+ * declares any `main`; only its generated runner class comes before those.
  */
 function createJavaLauncher(className: string, main: MethodSymbol): SourceFileInput {
   const target = main.isStatic ? className : `new ${className}()`;
@@ -288,7 +289,7 @@ function checkJava(
   }
   const mains = [...model.classes.values()].flatMap((cls) => {
     const main = cls.uri.startsWith("stdlib:///") ? undefined : cls.methods.find(isMainMethod);
-    return main !== undefined ? [{ className: cls.name, main }] : [];
+    return main !== undefined ? [{ className: cls.name, main, uri: cls.uri }] : [];
   });
   if (mains.length === 0) {
     return [
@@ -301,8 +302,20 @@ function checkJava(
     ];
   }
 
-  const declared = mains.find((m) => m.className === mainClass);
-  const launcher = declared !== undefined ? [createJavaLauncher(declared.className, declared.main)] : [];
+  const start =
+    mainClass === undefined || isCompactMain
+      ? (mains.find((m) => m.className === "Main") ?? mains[0]!)
+      : mains.find((m) => m.className === mainClass);
+  if (start === undefined) {
+    return [
+      warning(
+        "SOLUTION_NOT_EXECUTED",
+        `Declared mainClass '${mainClass}' has no main method of its own, so nothing was executed.`,
+      ),
+    ];
+  }
+  const launcher =
+    compilationMode === "standard" ? [createJavaLauncher(start.className, start.main)] : [];
   const [first, ...rest] = inputs;
   const response = executeJavaRequest({
     version: 1,
@@ -325,6 +338,17 @@ function checkJava(
   if (run.exitStatus === "awaiting_input") {
     return [
       warning("SOLUTION_NOT_EXECUTED", "Solution was only executed up to its first console input."),
+    ];
+  }
+  if (run.exitStatus === "compile_error") {
+    // The solution itself compiled above, so only the call of its main method can be wrong.
+    const reason = run.diagnostics.find((d) => d.severity === "error")?.headline ?? run.stderr;
+    return [
+      error(
+        "SOLUTION_RUN_FAILED",
+        `Class '${start.className}' cannot be started: ${reason}`,
+        start.uri.replace(/^ws:\/\/\//, ""),
+      ),
     ];
   }
   const detail =

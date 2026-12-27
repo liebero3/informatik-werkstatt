@@ -321,6 +321,7 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
       "  tiers:\n    - name: public\n      dir: ./tests\n      visibleToStudents: true\n      weight: 1\n",
       "  tiers: []\n",
     );
+    edit(`${JAVA}/oide.yaml`, "    mainClass: DruckerWarteschlange\n", "");
     write(`${JAVA}/solution/Main.java`, "public class Main { void main() {} }\n");
     expect(codes(verifyTask(JAVA).diagnostics, "warning")).toEqual(["TESTS_NOT_EXECUTED"]);
   });
@@ -345,6 +346,57 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
       write(`${JAVA}/solution/App.java`, app("int[] a = new int[1]; a[0] = 1;"));
       expect(verifyTask(JAVA).diagnostics, main).toEqual([]);
     }
+  });
+
+  it("does not run another class when the declared mainClass has no main method", () => {
+    withoutJavaTests();
+    write(`${JAVA}/starter/Main.java`, "public class Main { void main() {} }\n");
+    write(`${JAVA}/solution/App.java`, "public class App { void run() { int x = 1 / 0; } }\n");
+    edit(`${JAVA}/oide.yaml`, "libraries:", "mainClass: App\n    libraries:");
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { code: "SOLUTION_NOT_EXECUTED", message: expect.stringContaining("'App'") },
+    ]);
+  });
+
+  it("only starts main methods that have a body", () => {
+    withoutJavaTests();
+    const declaration = `${JAVA}/solution/Ablauf.java`;
+    for (const source of [
+      "public interface Ablauf { void main(); }\n",
+      "public abstract class Ablauf { abstract void main(); }\n",
+    ]) {
+      write(declaration, source);
+      expect(codes(verifyTask(JAVA).diagnostics, "warning"), source).toEqual([
+        "SOLUTION_NOT_EXECUTED",
+      ]);
+      write(`${JAVA}/solution/Zebra.java`, "public class Zebra { void main() { int x = 1 / 0; } }\n");
+      expect(codes(verifyTask(JAVA).diagnostics), source).toEqual(["SOLUTION_RUN_FAILED"]);
+      remove(`${JAVA}/solution/Zebra.java`);
+    }
+  });
+
+  it("says why a Java program cannot be started", () => {
+    withoutJavaTests();
+    write(`${JAVA}/solution/App.java`, "public class App { App(int x) {} void main() {} }\n");
+    const [first] = verifyTask(JAVA).diagnostics;
+    expect(first).toMatchObject({ code: "SOLUTION_RUN_FAILED", filePath: "solution/App.java" });
+    expect(first?.message).toMatch(/'App' cannot be started: .*\(int\)/);
+  });
+
+  it("does not count the tests of a nested tier for the outer one", () => {
+    const test = readFileSync(path.join(dir, JAVA, "tests/DruckerWarteschlangeTest.java"), "utf8");
+    const nested = `${JAVA}/tests/geheim/GeheimTest.java`;
+    write(nested, test.replace("class DruckerWarteschlangeTest", "class GeheimTest"));
+    edit(
+      `${JAVA}/oide.yaml`,
+      "hints:",
+      "    - name: hidden\n      dir: ./tests/geheim\n      visibleToStudents: false\n      weight: 0\nhints:",
+    );
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+    remove(`${JAVA}/tests/DruckerWarteschlangeTest.java`);
+    expect(verifyTask(JAVA).diagnostics).toMatchObject([
+      { code: "TESTS_MISSING", filePath: "./tests" },
+    ]);
   });
 
   it("runs a Java main program when there are no tests", () => {

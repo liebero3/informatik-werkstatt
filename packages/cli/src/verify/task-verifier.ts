@@ -503,8 +503,8 @@ export function verifyTaskDir(
   diagnostics.push(...scanDirectoryHygiene(absDir));
 
   // Open the starter and solution documents and run the solution.
-  // Wrong solutions may live in a subdirectory of the correct one, and a tier may be the task
-  // directory itself. Neither makes the files of the inner directory part of the outer one.
+  // Wrong solutions may live in a subdirectory of the correct one, and a tier may contain another
+  // tier or be the task directory itself. The files of the inner directory never belong to the outer.
   const readWithout = (dir: string, innerDirs: readonly (string | undefined)[]): TaskSourceFile[] => {
     const realTaskDir = realpathSync(absDir);
     const realDir = realpathSync(dir);
@@ -516,14 +516,20 @@ export function verifyTaskDir(
     );
   };
   const wrongDirs = misconceptions.map((m) => m.absDir);
-  const workDirs = [starterAbs, solutionAbs, variantBAbs, ...wrongDirs];
+  const tierInnerDirs = [
+    starterAbs,
+    solutionAbs,
+    variantBAbs,
+    ...wrongDirs,
+    ...tiers.map((tier) => tier.absDir),
+  ];
   try {
     diagnostics.push(
       ...checkTaskContents({
         manifest,
         starter: starterAbs !== undefined ? readWithout(starterAbs, wrongDirs) : undefined,
         solution: solutionAbs !== undefined ? readWithout(solutionAbs, wrongDirs) : undefined,
-        tiers: tiers.map((tier) => ({ ...tier, files: readWithout(tier.absDir, workDirs) })),
+        tiers: tiers.map((tier) => ({ ...tier, files: readWithout(tier.absDir, tierInnerDirs) })),
         misconceptions,
         sqlDatasets: collectSqlDatasets(
           absDir,
