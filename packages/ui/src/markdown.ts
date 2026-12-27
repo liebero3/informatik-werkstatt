@@ -64,46 +64,37 @@ const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 /** End of a word, bracket or code span: `*`, `**` or `[` right after it is an operator or index. */
 const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
 
-/**
- * Finds the `*` or `**` that closes emphasis opened just before `from`. Code spans are skipped
- * and a marker after whitespace or an opening bracket never closes, so `a * b` and `f(*x)` keep
- * their asterisks.
- */
-function findEmphasisEnd(input: string, from: number, marker: "*" | "**"): number {
-  let i = from;
-  while (i < input.length) {
-    if (input[i] === "`") {
-      const codeEnd = input.indexOf("`", i + 1);
-      i = codeEnd > i + 1 ? codeEnd + 1 : i + 1;
-      continue;
-    }
-    if (input[i] !== "*") {
-      i += 1;
-      continue;
-    }
-    let runEnd = i;
-    while (input[runEnd] === "*") {
-      runEnd += 1;
-    }
-    const runLength = runEnd - i;
-    const closes = marker === "**" ? runLength >= 2 : runLength !== 2;
-    if (i > from && closes && !/[\s([{]/.test(input[i - 1] ?? "")) {
-      // `**bold***italic*`: the third asterisk opens the next emphasis.
-      const opensNext =
-        runLength === 3 && input[from] !== "*" && WORD_CHAR_RE.test(input[runEnd] ?? "");
-      return marker === "**" && opensNext ? i : runEnd - marker.length;
-    }
-    i = runEnd;
-  }
-  return -1;
+/** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
+const MAX_NESTING = 16;
+
+/** Emphasis started by `markers` asterisks whose end has not been found yet. */
+interface OpenEmphasis {
+  markers: number;
+  readonly contentStart: number;
+  nodes: MarkdownInlineNode[];
 }
 
-/** Whether the `**` at `index` is the power operator (`a**2`, `(x + 1)**n`, `2**n`). */
-function isPowerOperator(input: string, index: number): boolean {
-  const before = input[index - 1] ?? "";
-  return (
-    /[\d)\]]/.test(before) || (OPERAND_END_RE.test(before) && /\d/.test(input[index + 2] ?? ""))
-  );
+/** Whether the asterisks from `start` to `end` can start emphasis. */
+function canStartEmphasis(input: string, start: number, end: number): boolean {
+  const before = input[start - 1] ?? "";
+  const after = input[end] ?? "";
+  if (after === "" || /[\s),;]/.test(after)) {
+    return false; // `a * b`, `COUNT(*)`, `t.*, u.*`
+  }
+  if (end - start === 1) {
+    return !OPERAND_END_RE.test(before); // `a*b`, `(a + b)*2`, `Schüler*innen`
+  }
+  // `2**n`, `(x + 1)**n` and `a**2` are powers, but `Haus**auf**gabe` is bold.
+  return !/[\d)\]]/.test(before) && !(OPERAND_END_RE.test(before) && /\d/.test(after));
+}
+
+function appendNode(target: MarkdownInlineNode[], node: MarkdownInlineNode): void {
+  const last = target.at(-1);
+  if (node.type === "text" && last?.type === "text") {
+    target[target.length - 1] = { type: "text", value: last.value + node.value };
+  } else {
+    target.push(node);
+  }
 }
 
 /**
@@ -111,76 +102,92 @@ function isPowerOperator(input: string, index: number): boolean {
  * Unmatched delimiters and raw HTML tags remain literal text nodes.
  */
 export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
-  const nodes: MarkdownInlineNode[] = [];
-  let textBuf = "";
+  const root: MarkdownInlineNode[] = [];
+  /** Innermost emphasis last. An end marker belongs to the nearest start it fits. */
+  const open: OpenEmphasis[] = [];
+  let lastSpace = -1;
   let i = 0;
-  // Once a marker has no closing partner, later ones have none either; keeps long input linear.
-  let boldMayClose = true;
-  let italicMayClose = true;
 
-  const flushText = (): void => {
-    if (textBuf.length > 0) {
-      nodes.push({ type: "text", value: textBuf });
-      textBuf = "";
+  const add = (node: MarkdownInlineNode): void => appendNode(open.at(-1)?.nodes ?? root, node);
+
+  /** Turns the start marker at `index` back into literal asterisks. */
+  const giveUp = (index: number): void => {
+    const parent = open[index - 1]?.nodes ?? root;
+    for (const { markers, nodes } of open.splice(index, 1)) {
+      appendNode(parent, { type: "text", value: "*".repeat(markers) });
+      nodes.forEach((node) => appendNode(parent, node));
     }
   };
 
+  /** Ends open emphasis with up to `markers` asterisks and returns how many are left over. */
+  const endEmphasis = (markers: number, insideWord: boolean): number => {
+    let left = markers;
+    while (left > 0) {
+      const bold = left === 2 || (left === 3 && open.at(-1)?.markers !== 1);
+      const index = open.findLastIndex((entry) =>
+        bold ? entry.markers >= 2 : entry.markers !== 2,
+      );
+      const entry = open[index];
+      // `*R*un` is emphasis, but `f(*args) und a*b` is not.
+      if (entry === undefined || (insideWord && lastSpace >= entry.contentStart)) {
+        break;
+      }
+      while (open.length > index + 1) {
+        giveUp(open.length - 1);
+      }
+      const node: MarkdownInlineNode = { type: bold ? "bold" : "italic", children: entry.nodes };
+      const width = bold ? 2 : 1;
+      left -= width;
+      entry.markers -= width;
+      if (entry.markers > 0) {
+        entry.nodes = [node];
+      } else {
+        open.pop();
+        add(node);
+      }
+    }
+    return left;
+  };
+
   while (i < input.length) {
-    const ch = input[i];
+    const ch = input[i] ?? "";
 
     // Inline code: `code`
     if (ch === "`") {
       const end = input.indexOf("`", i + 1);
-      if (end !== -1 && end > i + 1) {
-        flushText();
-        nodes.push({ type: "code", value: input.slice(i + 1, end) });
+      if (end > i + 1) {
+        add({ type: "code", value: input.slice(i + 1, end) });
         i = end + 1;
         continue;
       }
     }
 
-    const afterOperand = i > 0 && OPERAND_END_RE.test(input[i - 1] ?? "");
-
-    // Bold: **text**
-    if (
-      boldMayClose &&
-      ch === "*" &&
-      input[i + 1] === "*" &&
-      /[^\s)]/.test(input[i + 2] ?? "") &&
-      !isPowerOperator(input, i)
-    ) {
-      const end = findEmphasisEnd(input, i + 2, "**");
-      if (end !== -1) {
-        flushText();
-        nodes.push({
-          type: "bold",
-          children: parseInlineMarkdown(input.slice(i + 2, end)),
-        });
-        i = end + 2;
-        continue;
+    // Bold and italic: **text**, *text*
+    if (ch === "*") {
+      const start = i;
+      while (input[i] === "*") {
+        i += 1;
       }
-      boldMayClose = false;
-    }
-
-    // Italic: *text*, but not inside words (`a*b*c`, `Schüler*innen`)
-    if (
-      italicMayClose &&
-      ch === "*" &&
-      !textBuf.endsWith("*") &&
-      !afterOperand &&
-      /[^\s)*]/.test(input[i + 1] ?? "")
-    ) {
-      const end = findEmphasisEnd(input, i + 1, "*");
-      if (end !== -1) {
-        flushText();
-        nodes.push({
-          type: "italic",
-          children: parseInlineMarkdown(input.slice(i + 1, end)),
-        });
-        i = end + 1;
-        continue;
+      let left = i - start;
+      if (left <= 3) {
+        const before = input[start - 1] ?? "";
+        if (!/[\s([{]/.test(before)) {
+          const insideWord =
+            left < 3 && OPERAND_END_RE.test(before) && WORD_CHAR_RE.test(input[i] ?? "");
+          left = endEmphasis(left, insideWord);
+        }
+        if (left > 0 && canStartEmphasis(input, start, i)) {
+          open.push({ markers: left, contentStart: i, nodes: [] });
+          left = 0;
+          if (open.length > MAX_NESTING) {
+            giveUp(0);
+          }
+        }
       }
-      italicMayClose = false;
+      if (left > 0) {
+        add({ type: "text", value: "*".repeat(left) });
+      }
+      continue;
     }
 
     // Link: [label](url)
@@ -191,18 +198,14 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
         const safeHref =
           closeParen === -1 ? null : sanitizeLinkUrl(input.slice(closeBracket + 2, closeParen));
         // `liste[i](x)` is code, not a link with a bad address.
-        if (closeParen !== -1 && (safeHref !== null || !afterOperand)) {
+        const isIndex = OPERAND_END_RE.test(input[i - 1] ?? "");
+        if (closeParen !== -1 && (safeHref !== null || !isIndex)) {
           const label = input.slice(i + 1, closeBracket);
-          flushText();
           if (safeHref !== null) {
-            nodes.push({
-              type: "link",
-              href: safeHref,
-              children: parseInlineMarkdown(label),
-            });
+            add({ type: "link", href: safeHref, children: parseInlineMarkdown(label) });
           } else {
             // Unsafe protocol rejected: render only the plain label text, never a clickable link.
-            nodes.push({ type: "text", value: label });
+            add({ type: "text", value: label });
           }
           i = closeParen + 1;
           continue;
@@ -210,12 +213,17 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       }
     }
 
-    textBuf += ch ?? "";
+    if (/\s/.test(ch)) {
+      lastSpace = i;
+    }
+    add({ type: "text", value: ch });
     i += 1;
   }
 
-  flushText();
-  return nodes;
+  while (open.length > 0) {
+    giveUp(open.length - 1);
+  }
+  return root;
 }
 
 function nodesToText(nodes: MarkdownListItem): string {
@@ -263,9 +271,6 @@ const FENCE_RE = /^```([a-zA-Z0-9_-]*)\s*$/;
 const LETTERED_LINE_RE = /^\s*[a-zA-Z]\)\s+\S/;
 // `>=` and the Python prompt `>>>` at the start of a line are content, not quote markers.
 const QUOTE_RE = /^\s*>(?![>=])\s?(.*)$/;
-
-/** Bounds the recursion for input such as thousands of `> > > >`. */
-const MAX_NESTING = 16;
 
 /** Returns the content of a `> quoted` line, or `null` if the line is not a quote. */
 export function matchQuoteLine(line: string): string | null {

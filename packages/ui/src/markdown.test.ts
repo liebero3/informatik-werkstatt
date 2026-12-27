@@ -266,6 +266,27 @@ describe("Markdown emphasis", () => {
     expect(inlineMarkdownToText("`x`*2 + `y`*3 und `x`**2 + `y`**2")).toBe("x*2 + y*3 und x**2 + y**2");
   });
 
+  it.each([
+    ["Schreibe def f(**kwargs) und gib die **Schlüssel** aus", "Schreibe def f(**kwargs) und gib die Schlüssel aus"],
+    ["Nutze f(*args) für *alle* Werte", "Nutze f(*args) für alle Werte"],
+    ["Nutze f(*args) und a*b", "Nutze f(*args) und a*b"],
+    ["Nutze f(**kwargs) und a**2", "Nutze f(**kwargs) und a**2"],
+    ["**Berechne 2**n für n = 1..10**", "Berechne 2**n für n = 1..10"],
+    ["**Berechne a**2** und **Teil 2**", "Berechne a**2 und Teil 2"],
+    ["**Berechne (x + 1)**2**", "Berechne (x + 1)**2"],
+    ["**Nutze *args hier**", "Nutze *args hier"],
+    ["SELECT t.*, u.* FROM t", "SELECT t.*, u.* FROM t"],
+  ])("removes only the emphasis markers of %s", (source, expected) => {
+    expect(inlineMarkdownToText(source)).toBe(expected);
+  });
+
+  it.each([
+    "**".repeat(5_000) + "a" + "**".repeat(5_000),
+    "*a **b ".repeat(5_000) + "b** a* ".repeat(5_000),
+  ])("survives extremely nested emphasis (case %#)", (source) => {
+    expect(() => markdownToText(source)).not.toThrow();
+  });
+
   it("nests bold and italic", () => {
     expect(inlineMarkdownToText("***a*** *b **c*** **P**redict *R*un")).toBe("a b c Predict Run");
     expect(inlineMarkdownToText("***a***b **2. Teil** Haus**auf**gabe")).toBe("ab 2. Teil Hausaufgabe");
