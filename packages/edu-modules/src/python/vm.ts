@@ -2481,8 +2481,7 @@ class PythonVm {
 
   private wrapTurtle(engine: TurtleEngine): PyNativeVal {
     const anchor = (line: number) => {
-      // The line as id keeps anchors distinct between turtles, which share one encoder
-      engine.setSourceAnchor({ file: this.fileName, line, sourceId: line });
+      engine.setSourceAnchor({ file: this.fileName, line });
     };
     const selfObj: PyNativeVal = {
       kind: "native",

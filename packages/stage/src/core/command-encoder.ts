@@ -514,7 +514,7 @@ export class CommandBatchEncoder {
   private stringsPool: string[] = [];
   private stringIndexMap = new Map<string, number>();
   private anchorsPool: SourceAnchor[] = [];
-  private anchorIndexMap = new Map<string, number>();
+  private anchorIndexMap = new Map<string, SourceAnchor>();
   private rastersPool: ArrayBuffer[] = [];
 
   private currentSourceId = -1;
@@ -555,17 +555,20 @@ export class CommandBatchEncoder {
 
   /**
    * Sets the active source anchor attached to all subsequent commands until changed or cleared.
+   * Returns it with the id under which it is registered.
    */
-  setSourceAnchor(anchor: Omit<SourceAnchor, "sourceId"> & { readonly sourceId?: number } | null): void {
+  setSourceAnchor(
+    anchor: (Omit<SourceAnchor, "sourceId"> & { readonly sourceId?: number }) | null,
+  ): SourceAnchor | null {
     if (anchor === null) {
       this.currentSourceId = -1;
-      return;
+      return null;
     }
     const key = `${anchor.file}|${anchor.line}|${anchor.col ?? ""}|${anchor.blockId ?? ""}`;
     const existing = this.anchorIndexMap.get(key);
     if (existing !== undefined) {
-      this.currentSourceId = existing;
-      return;
+      this.currentSourceId = existing.sourceId;
+      return existing;
     }
     const assignedId = anchor.sourceId ?? this.nextSourceId;
     this.nextSourceId = Math.max(this.nextSourceId, assignedId + 1);
@@ -577,8 +580,9 @@ export class CommandBatchEncoder {
       ...(anchor.blockId !== undefined ? { blockId: anchor.blockId } : {}),
     };
     this.anchorsPool.push(normalized);
-    this.anchorIndexMap.set(key, assignedId);
+    this.anchorIndexMap.set(key, normalized);
     this.currentSourceId = assignedId;
+    return normalized;
   }
 
   /**
@@ -1013,7 +1017,7 @@ export class CommandBatchEncoder {
     if (activeAnchor !== undefined) {
       const key = `${activeAnchor.file}|${activeAnchor.line}|${activeAnchor.col ?? ""}|${activeAnchor.blockId ?? ""}`;
       this.anchorsPool.push(activeAnchor);
-      this.anchorIndexMap.set(key, activeAnchor.sourceId);
+      this.anchorIndexMap.set(key, activeAnchor);
     }
 
     this.batchCommandCount = 0;

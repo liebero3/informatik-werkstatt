@@ -155,7 +155,6 @@ export class TurtleEngine {
   private _fillBeginSeq = 0;
 
   private _currentAnchor: SourceAnchor | undefined;
-  private _nextAnchorId = 0;
 
   private readonly _segments: TurtleSegment[] = [];
   private readonly _polygons: TurtlePolygon[] = [];
@@ -264,22 +263,14 @@ export class TurtleEngine {
   setSourceAnchor(
     anchor: (Omit<SourceAnchor, "sourceId"> & { readonly sourceId?: number }) | null,
   ): this {
-    if (anchor === null) {
-      this._currentAnchor = undefined;
-      this.encoder.setSourceAnchor(null);
-      return this;
-    }
-    const sourceId = anchor.sourceId ?? this._nextAnchorId++;
-    const normalized: SourceAnchor = {
-      sourceId,
-      file: anchor.file,
-      line: anchor.line,
-      ...(anchor.col !== undefined ? { col: anchor.col } : {}),
-      ...(anchor.blockId !== undefined ? { blockId: anchor.blockId } : {}),
-    };
-    this._currentAnchor = normalized;
-    this.encoder.setSourceAnchor(normalized);
+    this._currentAnchor = this.encoder.setSourceAnchor(anchor) ?? undefined;
     return this;
+  }
+
+  /** The encoder with this turtle's anchor active; another turtle may have set its own since. */
+  private get anchoredEncoder(): CommandBatchEncoder {
+    this.encoder.setSourceAnchor(this._currentAnchor ?? null);
+    return this.encoder;
   }
 
   // --- Motion & Drawing API ---
@@ -302,7 +293,7 @@ export class TurtleEngine {
     this._heading = normalizeDegrees(
       this.headingMode === "compass" ? this._heading - deg : this._heading + deg,
     );
-    this.encoder.emitTurtleTurn(this.turtleId, prev, this._heading);
+    this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, this._heading);
     return this;
   }
 
@@ -314,7 +305,7 @@ export class TurtleEngine {
     if (!Number.isFinite(deg)) return this;
     const prev = this._heading;
     this._heading = normalizeDegrees(deg);
-    this.encoder.emitTurtleTurn(this.turtleId, prev, this._heading);
+    this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, this._heading);
     return this;
   }
 
@@ -333,7 +324,7 @@ export class TurtleEngine {
     if (this._heading !== 0) {
       const prev = this._heading;
       this._heading = 0;
-      this.encoder.emitTurtleTurn(this.turtleId, prev, 0);
+      this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, 0);
     }
     return this;
   }
@@ -370,7 +361,7 @@ export class TurtleEngine {
     this._fillRgba = this._rgba;
     this._fillOpacity = this._opacity;
     this._fillVertices = [{ x: this._x, y: this._y }];
-    this._fillBeginSeq = this.encoder.emitTurtleFillBegin(
+    this._fillBeginSeq = this.anchoredEncoder.emitTurtleFillBegin(
       this.turtleId,
       this._fillRgba,
       this._fillOpacity,
@@ -383,7 +374,7 @@ export class TurtleEngine {
     this._filling = false;
     const vertices = this._fillVertices.slice();
     this._fillVertices = [];
-    const seq = this.encoder.emitTurtleFillEnd(
+    const seq = this.anchoredEncoder.emitTurtleFillEnd(
       this.turtleId,
       this._fillRgba,
       this._fillOpacity,
@@ -404,7 +395,7 @@ export class TurtleEngine {
 
   dot(radius = 4): this {
     if (!Number.isFinite(radius) || radius <= 0) return this;
-    const seq = this.encoder.emitTurtleDot(
+    const seq = this.anchoredEncoder.emitTurtleDot(
       this.turtleId,
       this._x,
       this._y,
@@ -454,7 +445,7 @@ export class TurtleEngine {
     this._heading = normalizeDegrees(
       this.headingMode === "compass" ? this._heading - totalTurnDeg : this._heading + totalTurnDeg,
     );
-    this.encoder.emitTurtleTurn(this.turtleId, prev, this._heading);
+    this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, this._heading);
     return this;
   }
 
@@ -464,7 +455,7 @@ export class TurtleEngine {
 
   write(text: string, fontSize = 16): this {
     const size = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
-    const seq = this.encoder.emitTurtleText(
+    const seq = this.anchoredEncoder.emitTurtleText(
       this.turtleId,
       this._x,
       this._y,
@@ -489,7 +480,7 @@ export class TurtleEngine {
   setSpeed(n: number): this {
     if (Number.isFinite(n)) {
       this._speed = Math.max(0, Math.min(10, n));
-      this.encoder.emitTurtleStyle(
+      this.anchoredEncoder.emitTurtleStyle(
         this.turtleId,
         this._avatar,
         this._visible,
@@ -502,7 +493,7 @@ export class TurtleEngine {
 
   instant(enabled: boolean): this {
     this._instant = Boolean(enabled);
-    this.encoder.emitTurtleStyle(
+    this.anchoredEncoder.emitTurtleStyle(
       this.turtleId,
       this._avatar,
       this._visible,
@@ -522,7 +513,7 @@ export class TurtleEngine {
     this._texts.length = 0;
     this._filling = false;
     this._fillVertices = [];
-    this.encoder.emitClear(this._bgRgba);
+    this.anchoredEncoder.emitClear(this._bgRgba);
     return this;
   }
 
@@ -572,7 +563,7 @@ export class TurtleEngine {
     this._x = nx;
     this._y = ny;
 
-    const seq = this.encoder.emitTurtleMove(
+    const seq = this.anchoredEncoder.emitTurtleMove(
       this.turtleId,
       x1,
       y1,
