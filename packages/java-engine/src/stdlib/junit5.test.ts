@@ -391,4 +391,25 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     }
     expect(runJUnitTests(source).cases.map((c) => c.status)).toEqual(["error", "error"]);
   });
+
+  it("runs only the test classes of the given files, compiled together with the others", () => {
+    const files = [
+      { uri: "ws:///Queue.java", source: "public class Queue { int size() { return 0; } }" },
+      {
+        uri: "ws:///OpenTest.java",
+        source: "class OpenTest { @Test void open() { Assertions.assertEquals(0, new Queue().size()); } }",
+      },
+      {
+        uri: "ws:///OtherTest.java",
+        source: "class OtherTest { @Test void other() { Assertions.assertEquals(1, new Queue().size()); } }",
+      },
+    ];
+    const names = (testFileUris?: ReadonlySet<string>) =>
+      runJUnitTests(files, testFileUris === undefined ? {} : { testFileUris }).cases.map(
+        (c) => `${c.methodName}:${c.status}`,
+      );
+    expect(names()).toEqual(["open:passed", "other:failed"]);
+    expect(names(new Set(["ws:///OpenTest.java"]))).toEqual(["open:passed"]);
+    expect(names(new Set())).toEqual([]);
+  });
 });
