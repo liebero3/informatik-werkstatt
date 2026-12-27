@@ -4,7 +4,8 @@ import { SafeMarkdown } from "./SafeMarkdown.js";
 export type HintTierLevel = 1 | 2 | 3 | 4;
 
 export interface TieredHintItem {
-  readonly tier: HintTierLevel;
+  /** Position in the sequence; hints without `titleDe` need one of the four default titles. */
+  readonly tier: number;
   readonly titleDe?: string;
   readonly markdown: string;
 }
@@ -17,6 +18,14 @@ export const DEFAULT_HINT_TIER_TITLES_DE: Readonly<
   3: "Stufe 3 · Konkretes Muster",
   4: "Stufe 4 · Beispiel",
 };
+
+function hintTitle(hint: TieredHintItem): string {
+  return (
+    hint.titleDe ??
+    DEFAULT_HINT_TIER_TITLES_DE[hint.tier as HintTierLevel] ??
+    `Stufe ${hint.tier}`
+  );
+}
 
 /**
  * Pure clamping helper for revealed hint counts.
@@ -94,6 +103,10 @@ export interface TieredHintsPanelProps {
   readonly headingDe?: string;
   readonly initialRevealedCount?: number;
   readonly onHintReveal?: (revealedCount: number) => void;
+  /** Further hints that exist, but are not available yet. */
+  readonly lockedCount?: number;
+  /** Shown while `lockedCount` hints are missing. */
+  readonly lockedNoteDe?: string | null;
 }
 
 /**
@@ -105,6 +118,8 @@ export function TieredHintsPanel({
   headingDe = "Gestufte Hilfen",
   initialRevealedCount = 0,
   onHintReveal,
+  lockedCount = 0,
+  lockedNoteDe = null,
 }: TieredHintsPanelProps) {
   const sortedHints = [...hints].sort((a, b) => a.tier - b.tier);
   const [revealedCount, setRevealedCount] = useState<number>(() =>
@@ -152,7 +167,7 @@ export function TieredHintsPanel({
         }}
       >
         <strong style={{ fontSize: "0.95rem" }}>
-          {headingDe} ({effectiveRevealed}/{sortedHints.length})
+          {headingDe} ({effectiveRevealed}/{sortedHints.length + lockedCount})
         </strong>
         <div style={{ display: "flex", gap: "8px" }}>
           {hasMore && nextHint !== undefined ? (
@@ -162,7 +177,7 @@ export function TieredHintsPanel({
               style={{ minHeight: "44px" }}
               onClick={handleRevealNext}
             >
-              {nextHint.titleDe ?? DEFAULT_HINT_TIER_TITLES_DE[nextHint.tier]} zeigen
+              {hintTitle(nextHint)} zeigen
             </button>
           ) : null}
           {effectiveRevealed > 0 ? (
@@ -178,7 +193,7 @@ export function TieredHintsPanel({
         </div>
       </div>
 
-      {visibleHints.length === 0 ? (
+      {sortedHints.length === 0 ? null : visibleHints.length === 0 ? (
         <p style={{ margin: 0, fontSize: "0.85rem", opacity: 0.8 }}>
           Noch kein Hinweis geöffnet. Tippe auf den Knopf oben, um den ersten Denkanstoß zu sehen.
         </p>
@@ -204,13 +219,19 @@ export function TieredHintsPanel({
               }}
             >
               <div style={{ fontWeight: 700, marginBottom: "4px", fontSize: "0.9rem" }}>
-                {hint.titleDe ?? DEFAULT_HINT_TIER_TITLES_DE[hint.tier]}
+                {hintTitle(hint)}
               </div>
               <SafeMarkdown markdown={hint.markdown} />
             </li>
           ))}
         </ol>
       )}
+
+      {lockedCount > 0 && lockedNoteDe !== null ? (
+        <p role="status" style={{ margin: 0, fontSize: "0.85rem" }}>
+          {lockedNoteDe}
+        </p>
+      ) : null}
     </section>
   );
 }

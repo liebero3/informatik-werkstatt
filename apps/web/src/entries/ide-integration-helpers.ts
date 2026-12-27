@@ -107,9 +107,11 @@ export function buildSearchableProjectFiles(
   if (moduleKind === "web") {
     const webDoc = tryParseWebProjectDoc(source);
     if (webDoc !== null && webDoc.files.length > 0) {
+      const isLocked = workspaceFiles.find((f) => f.id === activeFileId)?.readOnly === true;
       return webDoc.files.map((f) => ({
         path: f.path,
         content: f.content,
+        ...(isLocked ? { isLocked: true, readOnly: true } : {}),
         ...(isWorkspaceFrozen ? { readOnly: true } : {}),
       }));
     }
