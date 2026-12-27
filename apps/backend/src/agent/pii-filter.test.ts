@@ -334,9 +334,63 @@ describe("pseudonymising submissions", () => {
     // Inside a placeholder: the whole name.
     const inside = column(shown[1]!, "son 2");
     expect(file.toOriginalColumn(2, inside, "start")).toBe(column(stored[1]!, "Ben B"));
-    expect(file.toOriginalColumn(2, inside, "end")).toBe(column(stored[1]!, "Ben B") + 4);
+    expect(file.toOriginalColumn(2, inside, "end")).toBe(column(stored[1]!, "Ben B") + 5);
+    // The end column is exclusive: a range up to a placeholder does not contain it.
+    const ofPlaceholder = column(shown[1]!, "Person 2");
+    expect(file.toOriginalColumn(2, ofPlaceholder, "end")).toBe(column(stored[1]!, "Ben B"));
+    expect(file.toOriginalColumn(2, ofPlaceholder + "Person 2".length, "end")).toBe(
+      column(stored[1]!, "Ben B") + 5,
+    );
     expect(file.toOriginalColumn(4, 4, "start")).toBe(4);
     expect(file.toOriginalColumn(99, 7, "start")).toBe(7);
+  });
+
+  it("gives every file its own name, whatever the names look like", () => {
+    for (const [paths, expected] of [
+      [["Person1/...", "Anna/..."], ["Person1/...", "Person1/_2..."]],
+      [["Person1/", "Anna/"], ["Person1/", "Person1/_2"]],
+      [["Person1/.env", "Anna/.env"], ["Person1/.env", "Person1/_2.env"]],
+      [["Person1", "Anna", "anna"], ["Person1", "Person1_2", "Person1_3"]],
+    ] as const) {
+      const files = redactAll(paths.map((path) => ({ path, content: "" })));
+      expect(files.map((file) => file.path)).toEqual(expected);
+    }
+  });
+
+  it("does not insert two replacements for the same place", () => {
+    expect(
+      redact(
+        "Anna_Loesung.java",
+        'class Anna_Loesung {} // siehe Anna_Loesung.java\nString f = "Anna_Loesung.java";',
+      ),
+    ).toBe(
+      'class Person1_Loesung {} // siehe Person1_Loesung.java\nString f = "Person1_Loesung.java";',
+    );
+    expect(
+      redactAll([
+        { path: "ben.py", content: "" },
+        { path: "main.py", content: 'import ben\nopen("ben.py")' },
+      ])[1]!.content,
+    ).toBe('import Person2\nopen("Person2.py")');
+    expect(redact("A.java", "// Max bauer@schule.example")).toBe(
+      "// Person 3 person2@example.invalid",
+    );
+    expect(redact("A.java", "// @author Max bauer@schule.example, Zoe Fremd")).toBe(
+      "// @author Person 3 person2@example.invalid, Person 4",
+    );
+    expect(redactAll([{ path: "Max.txt", content: "Bauer Max.txt" }])[0]!.content).toBe(
+      "Person 2 Person2.txt",
+    );
+    expect(redact("A.java", '"\\nanna@preview.local"')).toBe('"\\nperson1@example.invalid"');
+  });
+
+  it("knows a surname in the spelling of everybody who has it", () => {
+    const people = [person(1, "Tom", "Mcdonald"), person(2, "Tim", "McDonald")];
+    for (const spelling of ["Mcdonald", "McDonald", "MCDONALD"]) {
+      expect(
+        redactAll([{ path: "A.java", content: `// ${spelling}` }], 1, people)[0]!.content,
+      ).toBe("// Person 1");
+    }
   });
 
   it("stays fast on hostile input", () => {

@@ -142,7 +142,7 @@ interface NamePattern {
   readonly words: readonly string[];
   readonly people: number[];
   /** Accepted spellings of the last word without accents; undefined ignores upper and lower case. */
-  readonly exact: ReadonlySet<string> | undefined;
+  exact: ReadonlySet<string> | undefined;
 }
 
 /** Name patterns of a group of people; build once and share it between their submissions. */
@@ -319,8 +319,14 @@ export class NameIndex {
       );
       if (existing === undefined) {
         patterns.push({ words: sequence, people: [personId], exact });
-      } else if (!existing.people.includes(personId)) {
-        existing.people.push(personId);
+      } else {
+        if (!existing.people.includes(personId)) {
+          existing.people.push(personId);
+        }
+        // "Mcdonald" and "McDonald" share a pattern.
+        if (existing.exact !== undefined && exact !== undefined) {
+          existing.exact = new Set([...existing.exact, ...exact]);
+        }
       }
     }
   }
@@ -482,7 +488,10 @@ export class Redaction {
     this.redacted = path !== file.path || edits.length > 0;
   }
 
-  /** Maps a 1-based column of the text the agent read to the stored text. */
+  /**
+   * Maps a 1-based column of the text the agent read to the stored text. An "end" column is
+   * exclusive, as in `TargetRefV1`: it belongs to the character in front of it.
+   */
   toOriginalColumn(line: number, column: number, side: "start" | "end"): number {
     let lineStart = 0;
     for (let current = 1; current < line; current += 1) {
@@ -501,11 +510,15 @@ export class Redaction {
         continue;
       }
       const shownStart = edit.start - lineStart + shift;
-      if (edit.start >= lineEnd || target < shownStart) {
+      if (
+        edit.start >= lineEnd ||
+        target < shownStart ||
+        (side === "end" && target === shownStart)
+      ) {
         break;
       }
       if (target < shownStart + edit.text.length) {
-        return (side === "start" ? edit.start : edit.end - 1) - lineStart + 1;
+        return (side === "start" ? edit.start : edit.end) - lineStart + 1;
       }
       shift += edit.text.length - (edit.end - edit.start);
     }
@@ -521,6 +534,13 @@ function applyEdits(text: string, edits: readonly Edit[]): string {
     position = edit.end;
   }
   return result + text.slice(position);
+}
+
+/** `a/b.txt` becomes `a/b_2.txt`; the result always differs from `path`. */
+function numberedPath(path: string, copy: number): string {
+  const dot = path.indexOf(".", path.lastIndexOf("/") + 1);
+  const stemEnd = dot === -1 ? path.length : dot;
+  return `${path.slice(0, stemEnd)}_${copy}${path.slice(stemEnd)}`;
 }
 
 type PlaceholderStyle = "text" | "identifier";
@@ -556,7 +576,7 @@ export class SubmissionPseudonymizer {
       }
       let unique = path;
       for (let copy = 2; taken.has(unique); copy += 1) {
-        unique = path.replace(/([^./]+)((?:\.[^/]*)?)$/, `$1_${copy}$2`);
+        unique = numberedPath(path, copy);
       }
       taken.add(unique);
       renamedFiles.set(file.path, unique);
@@ -580,7 +600,7 @@ export class SubmissionPseudonymizer {
 
   /** Free text such as console output. */
   redactText(text: string): string {
-    return applyEdits(text, this.findNames(text, "string"));
+    return applyEdits(text, this.findSegmentEdits(text, "string", "prose", new Map()));
   }
 
   redactPath(path: string): string {
@@ -597,45 +617,51 @@ export class SubmissionPseudonymizer {
     renamedStems: ReadonlyMap<string, string>,
   ): readonly Edit[] {
     const language = languageOf(file.path);
-    const claimed: Edit[] = [
-      ...this.findEmails(file.content, language === "py"),
-      ...findIdentifiers(file.content, renamedStems),
-    ];
+    const stems = withoutImported(file.content, renamedStems);
+    const edits: Edit[] = [];
     for (const segment of segmentsOf(file.content, language)) {
       const text = file.content.slice(segment.start, segment.end);
-      let edits: readonly Edit[] = [];
-      if (segment.kind !== "code") {
-        edits = this.findNames(text, segment.kind);
-      } else if (language === "css") {
-        // `url(anna.svg)` needs no quotes.
-        edits = this.renamedFiles?.findIn(text) ?? [];
-      }
       // No spread: a file has more names than a call may have arguments.
-      for (const edit of edits) {
-        claimed.push({
+      for (const edit of this.findSegmentEdits(text, segment.kind, language, stems)) {
+        edits.push({
           ...edit,
           start: edit.start + segment.start,
           end: edit.end + segment.start,
         });
       }
     }
-    return withoutOverlaps(claimed);
+    return edits;
   }
 
-  private findNames(text: string, kind: SegmentKind): readonly Edit[] {
-    // In "\nAnna" the n belongs to the escape sequence, not to the name.
-    const scanned = kind === "string" ? text.replace(/\\[ntrbf0"'\\]/g, "  ") : text;
-    const words = wordsOf(scanned);
-    if (words.length === 0) {
+  private findSegmentEdits(
+    text: string,
+    kind: SegmentKind,
+    language: Language,
+    stems: ReadonlyMap<string, string>,
+  ): readonly Edit[] {
+    if (!/[\p{L}\p{N}]/u.test(text)) {
       return [];
     }
-    const known = withoutOverlaps([
-      ...this.findEmails(scanned),
-      ...(this.renamedFiles?.findIn(scanned) ?? []),
-      ...this.findKnownNames(scanned, words, "text"),
+    // In "\nAnna" the n belongs to the escape sequence, not to the name.
+    const scanned = kind === "string" ? text.replace(/\\[ntrbf0"'\\]/g, "  ") : text;
+    // In CSS code `url(anna.svg)` needs no quotes.
+    const hasLinks = kind !== "code" || language === "css";
+    const fixed = longestOnly([
+      ...this.findEmails(scanned, kind === "code" && language === "py"),
+      ...(hasLinks ? (this.renamedFiles?.findIn(scanned) ?? []) : []),
+      ...findIdentifiers(scanned, stems),
     ]);
+    if (kind === "code") {
+      return fixed;
+    }
+    // Names are only looked for in what is left, so that no edit cuts another one in half.
+    const rest = blankOut(scanned, fixed);
+    const known = byPosition([...fixed, ...this.findKnownNames(rest, wordsOf(rest), "text")]);
     const labels = kind === "string" ? AUTHOR_META_RE : AUTHOR_LABEL_RE;
-    return withoutOverlaps([...known, ...this.findLabelledNames(scanned, words, known, labels)]);
+    return byPosition([
+      ...known,
+      ...this.findLabelledNames(scanned, wordsOf(scanned), known, labels),
+    ]);
   }
 
   private findEmails(text: string, onlyKnown = false): readonly Edit[] {
@@ -734,7 +760,7 @@ export class SubmissionPseudonymizer {
       for (let count = 0; wordIndex < words.length && count < 12; count += 1) {
         const word = words[wordIndex]!;
         const gap = text.slice(previousEnd, word.start);
-        if (gap.includes("\n") || !/^[.,;:=&+/()-]{0,3}$/.test(gap.trim())) {
+        if (gap.includes("\n") || !/^[.,;:=&+/()@-]{0,3}$/.test(gap.trim())) {
           break;
         }
         if (JOINING_WORDS.has(word.folded) || knownWords.has(word)) {
@@ -875,40 +901,57 @@ function moduleNames(files: readonly SourceFile[]): ReadonlySet<string> {
   return names;
 }
 
-function findIdentifiers(
-  text: string,
-  renamed: ReadonlyMap<string, string>,
-): readonly Edit[] {
-  if (renamed.size === 0) {
+/** After `import java.util.List` the word means that class, not the learner's `List.java`. */
+function withoutImported(
+  content: string,
+  stems: ReadonlyMap<string, string>,
+): ReadonlyMap<string, string> {
+  if (stems.size === 0) {
+    return stems;
+  }
+  const own = new Map(stems);
+  for (const match of content.matchAll(/^[ \t]*import[ \t]+javax?\.([\w.]+)[ \t]*;/gm)) {
+    own.delete(match[1]!.slice(match[1]!.lastIndexOf(".") + 1));
+  }
+  return own;
+}
+
+function findIdentifiers(text: string, stems: ReadonlyMap<string, string>): readonly Edit[] {
+  if (stems.size === 0) {
     return [];
   }
-  // After `import java.util.List` the word means that class, not the learner's `List.java`.
-  const imported = new Set(
-    Array.from(
-      text.matchAll(/^[ \t]*import[ \t]+javax?\.([\w.]+)[ \t]*;/gm),
-      (match) => match[1]!.slice(match[1]!.lastIndexOf(".") + 1),
-    ),
-  );
   const edits: Edit[] = [];
   for (const match of text.matchAll(IDENTIFIER_RE)) {
-    const replacement = renamed.get(match[0]);
-    if (replacement !== undefined && !imported.has(match[0])) {
+    const replacement = stems.get(match[0]);
+    if (replacement !== undefined) {
       edits.push({ start: match.index, end: match.index + match[0].length, text: replacement });
     }
   }
   return edits;
 }
 
-/** Sorted by position. Where two edits overlap, the later one only keeps what is left of it. */
-function withoutOverlaps(edits: readonly Edit[]): readonly Edit[] {
+function byPosition(edits: readonly Edit[]): readonly Edit[] {
+  return [...edits].sort((a, b) => a.start - b.start);
+}
+
+/** Sorted by position. Of overlapping edits only the longest stays, the file name in "Anna.java". */
+function longestOnly(edits: readonly Edit[]): readonly Edit[] {
   const kept: Edit[] = [];
-  let position = 0;
-  // Stable sort: of two edits at the same position the one listed first wins.
-  for (const edit of [...edits].sort((a, b) => a.start - b.start)) {
-    if (edit.end > position) {
-      kept.push({ ...edit, start: Math.max(edit.start, position) });
-      position = edit.end;
+  for (const edit of byPosition(edits)) {
+    const previous = kept.at(-1);
+    if (previous === undefined || edit.start >= previous.end) {
+      kept.push(edit);
+    } else if (edit.end - edit.start > previous.end - previous.start) {
+      kept[kept.length - 1] = edit;
     }
   }
   return kept;
+}
+
+/** Same length, but nothing in the replaced places looks like a word or a gap between words. */
+function blankOut(text: string, edits: readonly Edit[]): string {
+  return applyEdits(
+    text,
+    edits.map((edit) => ({ ...edit, text: "\0".repeat(edit.end - edit.start) })),
+  );
 }

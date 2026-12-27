@@ -270,6 +270,71 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     expect(bundle.schemaVersion).toBe(1);
   });
 
+  it("stores a valid bundle even if people are called like words of the schema", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const login = async (username: string, displayName: string, role: string) => {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/auth/dev-login",
+        headers: { host: "localhost" },
+        payload: { username, displayName, role },
+      });
+      return (res.json() as { accessToken: string }).accessToken;
+    };
+    // The reporter herself is called like a severity as well.
+    const studentToken = await login("hint", "Ben Beispiel", "student");
+    const teacherToken = await login("triage-teacher", "T", "teacher");
+    backend.sessionService.ensureDemoUser({
+      username: "info@schule.example",
+      displayName: "Sekretariat",
+      schoolRole: "student",
+    });
+    backend.dbManager.writeTx((db) => {
+      db.exec(`INSERT INTO courses (school_id, slug, title, school_year)
+               SELECT school_id, 'if', 'IF', '2026/27' FROM users WHERE username = 'hint';
+               INSERT INTO course_memberships (course_id, user_id, role)
+               SELECT c.id, u.id, 'student' FROM courses c, users u
+                WHERE u.username IN ('hint', 'info@schule.example')`);
+    });
+
+    const base = makeSampleBugPayload();
+    const diagnostic = base.reproBundle.diagnostics[0]!;
+    const submitted = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${studentToken}` },
+      payload: {
+        ...base,
+        reproBundle: {
+          ...base.reproBundle,
+          diagnostics: ["info", "hint"].map((severity) => ({
+            ...diagnostic,
+            severity,
+            messageDe: "Sekretariat fragen",
+          })),
+          // Placeholders are longer than names, the limits of the schema stay the same.
+          stdinLog: "Ben ".repeat(1024),
+          errorStack: "Ben ".repeat(4096),
+        },
+      },
+    });
+    expect(submitted.statusCode).toBe(201);
+    const { publicId } = submitted.json() as { publicId: string };
+    const bundle = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/cockpit/bug-reports/${publicId}/bundle`,
+      headers: { host: "localhost", authorization: `Bearer ${teacherToken}` },
+    });
+    expect(bundle.statusCode).toBe(200);
+    const { diagnostics } = bundle.json() as ReproBundleV1;
+    expect(diagnostics.map((item) => item.severity)).toEqual(["info", "hint"]);
+    expect(diagnostics[0]!.messageDe).toBe("Person 2 fragen");
+    expect(bundle.body).not.toContain("Ben ");
+  });
+
   it("quarantines exam bug reports, emits proctor SSE alert, and DB trigger blocks agentApproved=true (409)", async () => {
     const { backend, dir } = createTestBackend();
     cleanupDirs.push(dir);

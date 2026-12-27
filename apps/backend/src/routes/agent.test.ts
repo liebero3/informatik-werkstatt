@@ -1213,6 +1213,33 @@ describe("Agent-API privacy", () => {
     ).toBe("Math.max");
   });
 
+  it("anchors hints next to and on a placeholder without cutting the name", async () => {
+    const submission = (await listSubmissions()).submissions[0]!;
+    const file = submission.files[0]!;
+    const shown = file.content.untrusted.split("\n")[1]!;
+    const marked = async (text: string) => {
+      const startCol = shown.indexOf(text) + 1;
+      const res = await hintFor(submission.submissionId, {
+        kind: "text_range",
+        filePath: file.path.untrusted,
+        startLine: 2,
+        startCol,
+        endLine: 2,
+        endCol: startCol + text.length,
+      });
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db.prepare("SELECT target_ref_json FROM workspace_issues ORDER BY id DESC LIMIT 1").get(),
+      ) as { target_ref_json: string };
+      const target = JSON.parse(row.target_ref_json) as Record<string, number>;
+      return ANNA_CODE.split("\n")[1]!.slice(target["startCol"]! - 1, target["endCol"]! - 1);
+    };
+    expect(await marked("public class ")).toBe("public class ");
+    expect(await marked("Person1_Loesung")).toBe("Anna_A_Loesung");
+    expect(await marked("son1")).toBe("Anna_A_Loesung");
+    expect(await marked(" {")).toBe(" {");
+  });
+
   it("keeps submissions of learners who object away from agents", async () => {
     const before = await listSubmissions();
     const [annaId, benId] = before.submissions.map((submission) => submission.submissionId);
