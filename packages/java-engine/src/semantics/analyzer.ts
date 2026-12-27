@@ -2310,7 +2310,8 @@ class SemanticAnalyzer {
       case SyntaxKind.DoWhileStmt: {
         const children = stmt.children();
         this.loopDepth++;
-        if (children[0]) this.checkStatement(children[0], scope);
+        // JLS §6.3.2.1: a body without braces introduces no pattern variables behind itself.
+        if (children[0]) this.checkStatement(children[0], new LexicalScope(scope));
         this.loopDepth--;
         const cond = children[1];
         if (cond) {
