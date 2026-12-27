@@ -9,6 +9,7 @@
 import {
   boxedType,
   choicesOf,
+  erasedType,
   isAssignableStrict,
   makeArrayType,
   makeClassType,
@@ -29,8 +30,8 @@ export interface TypeHierarchy extends TypeRelations {
   isInterface(name: string): boolean;
 }
 
-function isOpenType(type: JavaType): boolean {
-  return type.kind === "class" && type.openness !== undefined;
+function isOpenType(type: JavaType): type is Extract<JavaType, { kind: "class" | "array" }> {
+  return (type.kind === "class" || type.kind === "array") && type.openness !== undefined;
 }
 
 /** The nearest type all `types` fit into. Primitive types count as their wrapper classes. */
@@ -75,6 +76,11 @@ export interface InferredTypes {
   readonly types: ReadonlyMap<string, JavaType>;
   /** How far a place can still change the type arguments of the result, `null` if not at all. */
   readonly openness: "adjustable" | "unknown" | null;
+  /**
+   * Keys of the parameters that stand for an unnamed type which is both what `extends` asks for
+   * and what the place wants, e.g. a `Number` that is a `Comparable<Integer>` (JLS §4.9).
+   */
+  readonly intersections?: ReadonlySet<string>;
 }
 
 interface Bounds {
@@ -183,8 +189,7 @@ class Inference {
     return (
       upper.find(
         (t) =>
-          t.kind === "class" &&
-          t.typeArgs !== undefined &&
+          (t.kind === "array" || (t.kind === "class" && t.typeArgs !== undefined)) &&
           !mentionsTypeParam(t, keys) &&
           lower.every((l) => isAssignableStrict(t, l, this.hierarchy)),
       ) ?? null
@@ -197,11 +202,24 @@ class Inference {
     if (known?.equal.length === 0 && known.lower.length === 0) known.upper.push(boxedType(target));
   }
 
+  private narrowest(types: readonly JavaType[]): JavaType | undefined {
+    return types.find((t) => types.every((o) => isAssignableStrict(o, t, this.hierarchy)));
+  }
+
+  /** Neither type belongs to the other, but Java allows an object of both, even if one class is `final`. */
+  private canMeet(a: JavaType, b: JavaType): boolean {
+    if (a.kind !== "class" || b.kind !== "class") return false;
+    const { asSuper, isInterface } = this.hierarchy;
+    if (asSuper(a, b.name) !== null || asSuper(b, a.name) !== null) return false;
+    return isInterface(a.name) || isInterface(b.name);
+  }
+
   solve(result: JavaType): InferredTypes {
     this.useDeclaredBounds();
     const keys = new Set(this.bounds.keys());
     const types = new Map<string, JavaType>();
     let openness: InferredTypes["openness"] = null;
+    const intersections = new Set<string>();
     for (const { key, bound } of this.params) {
       const { equal, lower, upper } = this.bounds.get(key)!;
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
@@ -211,18 +229,21 @@ class Inference {
         types.set(key, this.placeFor(lower, upper, keys) ?? commonSuperType(lower, this.hierarchy));
         const isResult = result.kind === "class" && result.typeParam === key;
         const isAdjustable = isResult ? lower.some(isOpenType) : mentionsTypeParam(result, new Set([key]));
-        if (isResult && lower.every((t) => t.kind === "class" && t.openness === "unknown")) openness = "unknown";
+        if (isResult && lower.every((t) => isOpenType(t) && t.openness === "unknown")) openness = "unknown";
         else if (isAdjustable) openness ??= "adjustable";
       } else {
-        const wanted = [bound, ...upper].filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
-        const narrowest = wanted.find((t) => wanted.every((o) => isAssignableStrict(o, t, this.hierarchy)));
+        const least = mentionsTypeParam(bound, keys) ? erasedType(bound) : bound;
+        const places = upper.filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
         if (upper.length === 0 && mentionsTypeParam(result, new Set([key]))) openness = "unknown";
-        types.set(key, upperBound(narrowest ?? makeClassType(bound.kind === "class" ? bound.name : "Object")));
+        const both = this.narrowest([least, ...places]);
+        const place = both === undefined ? this.narrowest(places) : undefined;
+        if (place !== undefined && this.canMeet(least, place)) intersections.add(key);
+        types.set(key, upperBound(both ?? place ?? least));
       }
     }
     // A bound or a value may name other parameters: `<A, B extends A>`.
     for (const [key, type] of types) types.set(key, substituteTypeParams(type, types));
-    return { types, openness };
+    return { types, openness, intersections };
   }
 }
 

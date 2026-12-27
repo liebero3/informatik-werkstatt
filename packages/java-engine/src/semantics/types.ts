@@ -40,7 +40,13 @@ export type JavaType =
   | ClassType
   /** Only as a type argument: `?`, `? extends Bound` or `? super Bound`. */
   | { readonly kind: "wildcard"; readonly bound: JavaType | null; readonly isLower: boolean }
-  | { readonly kind: "array"; readonly element: JavaType }
+  | {
+      readonly kind: "array";
+      readonly element: JavaType;
+      /** See `ClassType`, e.g. `T[] make(T... values)` without values. */
+      readonly openness?: "unknown";
+      readonly choices?: readonly JavaType[];
+    }
   | { readonly kind: "error" };
 
 export const TYPE_BYTE: JavaType = { kind: "primitive", name: "byte" };
@@ -123,13 +129,14 @@ export function makeClassType(
 
 /** The types of the values between which `c ? a : b` or `switch` chooses, if they go to its place one by one. */
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
-  return type.kind === "class" || type.kind === "primitive" ? type.choices : undefined;
+  return type.kind === "class" || type.kind === "primitive" || type.kind === "array" ? type.choices : undefined;
 }
 
 /** The type without what only matters while its expression is checked. */
 export function settledType(type: JavaType): JavaType {
   if (type.kind === "primitive") return type.choices === undefined ? type : PRIMITIVE_TYPES[type.name];
-  if (type.kind !== "class" || (type.openness === undefined && type.choices === undefined)) return type;
+  if (type.kind !== "class" && type.kind !== "array") return type;
+  if (type.openness === undefined && type.choices === undefined) return type;
   const { openness: _openness, choices: _choices, ...settled } = type;
   return settled;
 }
@@ -369,6 +376,7 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
       return typesEqual(target.element, source.element);
     }
+    if (source.openness === "unknown") return true;
     return isAssignableStrict(target.element, source.element, rel);
   }
   return target.kind === source.kind;

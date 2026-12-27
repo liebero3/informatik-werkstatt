@@ -100,7 +100,7 @@ export class StartValueRules {
       case SyntaxKind.IdentifierExpr:
       case SyntaxKind.MemberAccessExpr: {
         const symbol = this.symbolOf(uri, node.id);
-        if (symbol?.kind === "static_const") return true;
+        if (symbol?.kind === "static_const") return symbol.type.kind === "primitive";
         if (symbol?.kind !== "field") return false;
         const isByName =
           node.kind === SyntaxKind.IdentifierExpr ||

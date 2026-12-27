@@ -446,10 +446,10 @@ export function formatJavaDouble(value: number): string {
   }
   // Scientific notation matching Java's `E` uppercase exponent without `+`
   const exp = value.toExponential();
-  const [mantissa, rawExp] = exp.split("e");
-  const cleanMantissa = mantissa!.includes(".") ? mantissa! : `${mantissa!}.0`;
+  // Java writes at least two digits and takes the nearest ones, `4.9E-324` for the least `double`.
+  const [mantissa, rawExp] = (exp.includes(".") ? exp : value.toExponential(1)).split("e");
   const cleanExp = rawExp!.startsWith("+") ? rawExp!.slice(1) : rawExp!;
-  return `${cleanMantissa}E${cleanExp}`;
+  return `${mantissa}E${cleanExp}`;
 }
 
 export function createJavaHostRuntime(

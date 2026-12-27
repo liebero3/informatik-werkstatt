@@ -1,11 +1,9 @@
 /**
- * Constants the compiler has to know: values that fit into a smaller type (JLS §5.2, §15.29) and
- * the ones the wrapper classes and `Math` offer.
+ * Limits of the smaller number types (JLS §5.2) and the constants the wrapper classes offer.
  *
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
  */
 
-import { TokenKind } from "../syntax/index.js";
 import { TYPE_BYTE, TYPE_CHAR, TYPE_DOUBLE, TYPE_INT, TYPE_LONG, TYPE_SHORT, WRAPPER_TYPES, type JavaType, type PrimitiveName } from "./types.js";
 
 /** The smaller types an `int` constant may go into, with their least and greatest value. */
@@ -29,37 +27,7 @@ export function narrowInt(name: PrimitiveName, value: number): number {
   }
 }
 
-/** Result of an operator for two `int` constants, `null` if there is none. */
-export function foldInt(operator: TokenKind, a: number, b: number): number | null {
-  switch (operator) {
-    case TokenKind.Plus:
-      return (a + b) | 0;
-    case TokenKind.Minus:
-      return (a - b) | 0;
-    case TokenKind.Star:
-      return Math.imul(a, b);
-    case TokenKind.Slash:
-      return b === 0 ? null : (a / b) | 0;
-    case TokenKind.Percent:
-      return b === 0 ? null : a % b | 0;
-    case TokenKind.Amp:
-      return a & b;
-    case TokenKind.Pipe:
-      return a | b;
-    case TokenKind.Caret:
-      return a ^ b;
-    case TokenKind.LtLt:
-      return a << b;
-    case TokenKind.GtGt:
-      return a >> b;
-    case TokenKind.GtGtGt:
-      return (a >>> b) | 0;
-    default:
-      return null;
-  }
-}
-
-interface LibraryConstant {
+export interface LibraryConstant {
   readonly type: JavaType;
   readonly value: number | bigint;
 }
@@ -92,14 +60,22 @@ const LIBRARY_CONSTANTS: Readonly<Record<string, Readonly<Record<string, Library
     MAX_VALUE: { type: TYPE_CHAR, value: 0xffff },
     MIN_VALUE: { type: TYPE_CHAR, value: 0 },
   },
+  Math: {
+    PI: { type: TYPE_DOUBLE, value: Math.PI },
+    E: { type: TYPE_DOUBLE, value: Math.E },
+  },
   Boolean: {
     TRUE: { type: WRAPPER_TYPES.boolean, value: 1 },
     FALSE: { type: WRAPPER_TYPES.boolean, value: 0 },
   },
 };
 
+/** All constants of a library class with their names. */
+export function libraryConstantsOf(className: string): readonly (readonly [string, LibraryConstant])[] {
+  return Object.hasOwn(LIBRARY_CONSTANTS, className) ? Object.entries(LIBRARY_CONSTANTS[className]!) : [];
+}
+
 /** A constant like `Integer.MAX_VALUE`. */
 export function findLibraryConstant(className: string, name: string): LibraryConstant | undefined {
-  const constants = Object.hasOwn(LIBRARY_CONSTANTS, className) ? LIBRARY_CONSTANTS[className]! : {};
-  return Object.hasOwn(constants, name) ? constants[name] : undefined;
+  return libraryConstantsOf(className).find(([constantName]) => constantName === name)?.[1];
 }

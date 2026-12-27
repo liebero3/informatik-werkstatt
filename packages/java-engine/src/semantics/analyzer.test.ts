@@ -212,4 +212,31 @@ describe("@oide/java-engine/semantics", () => {
     expect(model.hasErrors).toBe(false);
     expect(model.classes.has("$CompactMain")).toBe(true);
   });
+
+  it.each([
+    ["Main.<String, Integer>one(null);", 3, "einen Typ"],
+    ["Main.<int>one(5);", 3, "Integer"],
+    ["Main.<byte>one(null);", 3, "Byte"],
+  ])("explains wrong type arguments of a call: %s", (call, line, hint) => {
+    const model = analyzeProgram([
+      {
+        uri: "ws:///Main.java",
+        source: `public class Main { static <T> void one(T x) { }
+  public static void main(String[] args) {
+    ${call}
+  }
+}`,
+      },
+    ]);
+    expect(model.diagnostics).toHaveLength(1);
+    expect(model.diagnostics[0]!.lineCol.start.line).toBe(line);
+    expect(`${model.diagnostics[0]!.headline} ${model.diagnostics[0]!.message}`).toContain(hint);
+  });
+
+  it("reports type parameters bounded by each other instead of following them forever", () => {
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: "class Main<T extends U, U extends T> { void f(U u) { u.g(); int i = u + 1; } }" },
+    ]);
+    expect(model.diagnostics.filter((d) => d.code === "J210")).not.toHaveLength(0);
+  });
 });

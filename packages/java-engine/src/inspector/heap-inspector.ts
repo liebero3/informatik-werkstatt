@@ -218,7 +218,7 @@ function decodeInt(num: number, declaredType: string | undefined): HeapPrimitive
   if (declaredType === "boolean") {
     return { kind: "prim", type: "boolean", value: num !== 0 };
   }
-  return { kind: "prim", type: "int", value: num | 0 };
+  return { kind: "prim", type: declaredType === "byte" || declaredType === "short" ? declaredType : "int", value: num | 0 };
 }
 
 const CHAR_ESCAPES: Readonly<Record<string, string>> = {

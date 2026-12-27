@@ -6,7 +6,7 @@
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
  */
 
-import { SHADOWED_PREFIX } from "./java-throwables.js";
+import { withLibraryNames } from "./java-throwables.js";
 
 export const INTERFACES_URI = "stdlib:///lang/Interfaces.java";
 
@@ -79,9 +79,9 @@ export function qualifiedInterfaceName(name: string): string | null {
   return name === "Entry" ? "java.util.Map$Entry" : `${PACKAGES[name]}.${name}`;
 }
 
-/** Whether a program with this file needs the interfaces. */
+/** Whether a program with this file needs the interfaces; every enum is a `Comparable`. */
 export function usesInterfaces(source: string): boolean {
-  return /\b(?:Comparable|Iterable|Iterator|Collection|Set|Map)\b/.test(source);
+  return /\b(?:Comparable|Iterable|Iterator|Collection|Set|Map|enum)\b/.test(source);
 }
 
 /** Java source of the interfaces. Own classes of the same name take precedence, as in Java. */
@@ -91,7 +91,5 @@ export function getInterfacesSource(ownClassNames: ReadonlySet<string>): string 
 
 /** Library `source` in which an interface keeps its meaning although an own class has the same name. */
 export function withLibraryInterfaces(source: string, ownClassNames: ReadonlySet<string>): string {
-  const shadowed = Object.keys(PACKAGES).filter((name) => ownClassNames.has(name));
-  if (shadowed.length === 0) return source;
-  return source.replace(new RegExp(`\\b(?:${shadowed.join("|")})\\b`, "g"), (name) => SHADOWED_PREFIX + name);
+  return withLibraryNames(source, Object.keys(PACKAGES), ownClassNames);
 }

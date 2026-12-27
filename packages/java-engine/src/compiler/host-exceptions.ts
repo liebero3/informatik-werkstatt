@@ -24,15 +24,15 @@ import {
   type VmExceptionSupport,
   type VmTrap,
 } from "../vm/index.js";
+import { INT_ARRAY_CODES } from "./host-wrappers.js";
 import type { NullCheck } from "./null-messages.js";
+import { ARRAY_LETTERS } from "./qualified-names.js";
 
-/** How Java names arrays of simple types that the VM stores like an `int[]`. */
-const INT_ARRAY_LETTERS: Readonly<Partial<Record<number, string>>> = {
-  [ArrayElementCode.CHAR]: "C",
-  [ArrayElementCode.BOOLEAN]: "Z",
-  [ArrayElementCode.BYTE]: "B",
-  [ArrayElementCode.SHORT]: "S",
-};
+/** Letters in the class names of the arrays that the VM stores like an `int[]`, by their element code. */
+const INT_ARRAY_LETTERS: readonly string[] = Object.entries(INT_ARRAY_CODES).reduce<string[]>((letters, [name, code]) => {
+  letters[code] = ARRAY_LETTERS[name as keyof typeof INT_ARRAY_CODES];
+  return letters;
+}, []);
 
 /** What the compiler knows about the exceptions of a program. */
 export interface ExceptionTable {
@@ -140,7 +140,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
       case HeapRecordKind.LONG_ARRAY:
         return "[J";
       case HeapRecordKind.INT_ARRAY:
-        return `[${INT_ARRAY_LETTERS[rec.elementCode] ?? "I"}`;
+        return `[${INT_ARRAY_LETTERS[rec.elementCode]}`;
       case HeapRecordKind.REF_ARRAY:
         return table.arrayClassNames[rec.elementCode - ArrayElementCode.FIRST_OTHER] ?? "[Ljava.lang.String;";
       default:

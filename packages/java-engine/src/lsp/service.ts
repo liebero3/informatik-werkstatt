@@ -22,9 +22,11 @@ import type {
 import {
   analyzeProgram,
   describeType,
+  libraryConstantsOf,
   substituteTypeParams,
   typeToString,
   upperBound,
+  WRAPPER_TYPES,
   type ClassSymbol,
   type ClassType,
   type FieldSymbol,
@@ -165,7 +167,7 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Long": "Eine lange ganze Zahl als Objekt, zum Beispiel für `ArrayList<Long>`.",
   "Double": "Eine Kommazahl als Objekt, zum Beispiel für `ArrayList<Double>`.",
   "Boolean": "Ein Wahrheitswert als Objekt, zum Beispiel für `ArrayList<Boolean>`.",
-  "Number": "Gemeinsame Oberklasse von `Integer`, `Long` und `Double`.",
+  "Number": "Gemeinsame Oberklasse der Zahlen als Objekte, zum Beispiel `Integer` und `Double`.",
   "Byte.parseByte": "Macht aus einem Text eine ganze Zahl von -128 bis 127.",
   "Short.parseShort": "Macht aus einem Text eine ganze Zahl von -32768 bis 32767.",
   "Integer.parseInt": "Macht aus einem Text wie `\"42\"` eine ganze Zahl.",
@@ -424,15 +426,21 @@ const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "sin", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "cos", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "random", kind: "method", returnType: "double", params: [], docKey: "Math.random" },
-  { name: "PI", kind: "field", returnType: "double", params: [] },
-  { name: "E", kind: "field", returnType: "double", params: [] },
+  ...constantMembers("Math"),
 ];
+
+/** Constants like `Integer.MAX_VALUE`. */
+function constantMembers(className: string): readonly BuiltinMemberSpec[] {
+  return libraryConstantsOf(className).map(([name, { type }]) => ({
+    name, kind: "field", returnType: describeType(type), params: [],
+  }));
+}
 
 function method(name: string, returnType: string, params: BuiltinMemberSpec["params"], docKey?: string): BuiltinMemberSpec {
   return { name, kind: "method", returnType, params, ...(docKey !== undefined ? { docKey } : {}) };
 }
 
-/** `valueOf`, `toString` and `compare`, which all wrapper classes have, and what turns a text into a value. */
+/** `valueOf`, `compare` and the constants, which all wrapper classes have, and what turns a text into a value. */
 function wrapperClassMembers(wrapper: string, simple: string, parse: string | null): readonly BuiltinMemberSpec[] {
   const value = { name: simple.charAt(0), type: simple };
   const text = { name: "s", type: "String" };
@@ -442,25 +450,22 @@ function wrapperClassMembers(wrapper: string, simple: string, parse: string | nu
       : [method(parse, simple, [text], `${wrapper}.${parse}`), method("valueOf", wrapper, [text], "Wrapper.valueOf")]),
     method("valueOf", wrapper, [value], "Wrapper.valueOf"),
     method("compare", "int", [{ name: "x", type: simple }, { name: "y", type: simple }], "Wrapper.compare"),
+    ...constantMembers(wrapper),
   ];
 }
 
-/** `Integer.min(a, b)` and the like, the largest and the smallest value. */
+/** `Integer.min(a, b)` and the like. */
 function numberClassMembers(simple: string): readonly BuiltinMemberSpec[] {
   const values = [{ name: "a", type: simple }, { name: "b", type: simple }];
   return [
     method("min", simple, values, "Math.min"),
     method("max", simple, values, "Math.max"),
-    ...smallNumberMembers(simple),
+    toStringMember(simple),
   ];
 }
 
-function smallNumberMembers(simple: string): readonly BuiltinMemberSpec[] {
-  return [
-    method("toString", "String", [{ name: simple.charAt(0), type: simple }]),
-    { name: "MAX_VALUE", kind: "field", returnType: simple, params: [] },
-    { name: "MIN_VALUE", kind: "field", returnType: simple, params: [] },
-  ];
+function toStringMember(simple: string): BuiltinMemberSpec {
+  return method("toString", "String", [{ name: simple.charAt(0), type: simple }]);
 }
 
 const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -472,7 +477,7 @@ const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
 
 const BOOLEAN_MEMBERS: readonly BuiltinMemberSpec[] = [
   ...wrapperClassMembers("Boolean", "boolean", "parseBoolean"),
-  method("toString", "String", [{ name: "b", type: "boolean" }]),
+  toStringMember("boolean"),
 ];
 
 const OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -509,8 +514,8 @@ const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]>
   ["System", SYSTEM_MEMBERS],
   ["IO", IO_MEMBERS],
   ["Math", MATH_MEMBERS],
-  ["Byte", [...wrapperClassMembers("Byte", "byte", "parseByte"), ...smallNumberMembers("byte")]],
-  ["Short", [...wrapperClassMembers("Short", "short", "parseShort"), ...smallNumberMembers("short")]],
+  ["Byte", [...wrapperClassMembers("Byte", "byte", "parseByte"), toStringMember("byte")]],
+  ["Short", [...wrapperClassMembers("Short", "short", "parseShort"), toStringMember("short")]],
   ["Integer", [...wrapperClassMembers("Integer", "int", "parseInt"), ...numberClassMembers("int")]],
   ["Long", [...wrapperClassMembers("Long", "long", "parseLong"), ...numberClassMembers("long")]],
   ["Double", DOUBLE_MEMBERS],
@@ -536,11 +541,7 @@ const JAVA_KEYWORDS: readonly string[] = [
   "extends",
   "implements",
   "void",
-  "int",
-  "long",
-  "double",
-  "boolean",
-  "char",
+  ...Object.keys(WRAPPER_TYPES),
   "var",
   "if",
   "else",
@@ -1573,7 +1574,7 @@ export class JavaLanguageService {
         const tn = formatJavaType(sym.type);
         return {
           span,
-          signature: `static final ${tn} ${sym.name} = ${String(sym.value)}`,
+          signature: `static final ${tn} ${sym.name} = ${tn === "Boolean" ? sym.value !== 0 : sym.value}`,
           typeName: tn,
         };
       }

@@ -8,6 +8,7 @@
 import { FieldKind, type ClassDescriptor } from "../bytecode/isa.js";
 import type { PrimitiveName } from "../semantics/index.js";
 import {
+  ArrayElementCode,
   buildClassLayouts,
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -20,6 +21,15 @@ import {
   type HostFunction,
   type ObjId,
 } from "../vm/index.js";
+
+/** Element codes of the arrays that the VM stores like an `int[]`. */
+export const INT_ARRAY_CODES: Readonly<Record<Exclude<PrimitiveName, "long" | "double">, number>> = {
+  int: ArrayElementCode.PLAIN,
+  char: ArrayElementCode.CHAR,
+  boolean: ArrayElementCode.BOOLEAN,
+  byte: ArrayElementCode.BYTE,
+  short: ArrayElementCode.SHORT,
+};
 
 /** The classes every program has, right behind `String` and the static fields. */
 export const WRAPPER_CLASSES: readonly (ClassDescriptor & { readonly wraps: PrimitiveName })[] = [

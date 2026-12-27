@@ -92,6 +92,25 @@ public class Main {
     expect(names).toEqual(expect.arrayContaining(["byte[]", "short[]", "int[]"]));
   });
 
+  it.each(["byte", "short", "int", "long", "double", "char", "boolean"])("shows every %s with its type", (type) => {
+    const value = type === "boolean" ? "true" : "7";
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+         ${type} feld = ${value};
+         public static void main(String[] args) {
+           ${type} lokal = ${value}; ${type}[] reihe = { ${value} }; Main objekt = new Main();
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const shown = { kind: "prim", type };
+    expect(snapshot.stackFrames.flatMap((f) => f.locals).find((v) => v.name === "lokal")?.value).toMatchObject(shown);
+    expect(snapshot.objects.find((o) => o.className === "Main")?.fields[0]?.value).toMatchObject(shown);
+    expect(snapshot.objects.find((o) => o.className === `${type}[]`)?.elements?.[0]).toMatchObject(shown);
+  });
+
   it("shows text and cause of an exception, but not what the library keeps for itself", () => {
     const res = compileAndRunJavaWithStdlib(
       `class KontoException extends Exception {

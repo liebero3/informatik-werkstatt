@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { listImplementedJavaMethods } from "../semantics/analyzer.js";
+import { WRAPPER_TYPES, libraryConstantsOf } from "../semantics/index.js";
 import { JavaLanguageService } from "./index.js";
 
 const URI = "ws:///Main.java";
@@ -98,8 +99,8 @@ describe("editor help for the implemented Java methods", () => {
 
   it("offers nothing the workshop does not have", () => {
     for (const target of [
-      "s", "nummer", "zahl", "lang", "komma", "zeichen", "wahr",
-      "Math", "Integer", "Long", "Double", "Character", "Boolean", "String", "System.out", "IO",
+      "s", "nummer", "klein", "kurz", "zahl", "lang", "komma", "zeichen", "wahr",
+      "Math", "Byte", "Short", "Integer", "Long", "Double", "Character", "Boolean", "String", "System.out", "IO",
     ]) {
       const source = program(`${target}.`);
       const receiver = Object.keys(RECEIVERS).find((key) => RECEIVERS[key] === target) ?? target;
@@ -115,5 +116,36 @@ describe("editor help for the implemented Java methods", () => {
       expect(offered.length).toBeGreaterThan(0);
       expect(offered.filter((name) => !known.has(name)), target).toEqual([]);
     }
+  });
+
+  it.each(Object.entries(WRAPPER_TYPES))("knows %s and its class", (primitive, { name }) => {
+    const labels = (source: string, after: string): string[] =>
+      lsp.getCompletions(URI, source, source.indexOf(after) + after.length).map((item) => item.label);
+    expect(labels(program(primitive.slice(0, 2)), `\n    ${primitive.slice(0, 2)}`)).toContain(primitive);
+    const constants = libraryConstantsOf(name).map(([constant]) => constant);
+    expect(constants.length).toBeGreaterThan(1);
+    expect(labels(program(`${name}.`), `\n    ${name}.`)).toEqual(expect.arrayContaining(constants));
+    for (const constant of constants) {
+      const source = program(`Object o = ${name}.${constant};`);
+      expect(lsp.getHover(URI, source, source.indexOf(constant) + 1)?.signature).toMatch(new RegExp(`${constant} = \\S`));
+    }
+  });
+
+  // The editor asks while these are being typed; a prime step meets all kinds of positions.
+  it.each([
+    "class A extends B { static final int C = D; } class B extends A { static final int D = C; byte q = C; }",
+    "interface I { int X = J.Y; } interface J { int Y = I.X; } class A implements I { byte b = X; short s = J.Y; }",
+    "class A { static final int C = true ? D : 1; static final byte D = false ? 1 : C; char c = C; }",
+    "class A { static final int C = C, D = A.D; byte c = C; void f() { final int e = e + 1; byte g = e; switch (1) { case e: case C: } } }",
+    "class A { static final int C = 0x; byte b = C; byte d = 'ab'; char e = ''; byte g = 1 +; byte h = (byte); byte k = true ? 1 : ; byte n = (1; }",
+    "class A { static final int C = Z.Q; static final int D = Z.; byte b = C; byte c = D; byte e = this.; }",
+    "class A<T extends U, U extends T> { T x; void f(U u) { x = u; String s = x; x.foo(); int i = x + 1; for (int q : x) { } } }",
+    "class A { static <T> T[] m(T... x) { return x; } void f() { String[] a = m(m(m())); int b = m(m(), m())[; Number[] c = true ? m() : m(; A.<int, int>m(1); A.<>m(); } }",
+  ])("gets through unfinished and cyclic code: %s", (source) => {
+    for (let end = source.length; end > 0; end -= 13) {
+      expect(lsp.getCompletions(URI, source.slice(0, end), end)).toBeInstanceOf(Array);
+    }
+    lsp.getSignatureHelp(URI, source, source.lastIndexOf("(") + 1);
+    lsp.getHover(URI, source, source.lastIndexOf(" ") - 1);
   });
 });

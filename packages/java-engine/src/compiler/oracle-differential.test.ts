@@ -10,6 +10,7 @@ import {
   type OracleSourceFile,
 } from "../../../../tools/java-oracle/oracle-client.js";
 import { HeapRecordKind } from "../vm/index.js";
+import { WRAPPER_TYPES, type PrimitiveName } from "../semantics/index.js";
 import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import { compileAndRunJava } from "./run.js";
 
@@ -3776,6 +3777,133 @@ const PROGRAM_CASES: readonly DifferentialCase[] = readdirSync(PROGRAM_DIR)
     };
   });
 
+/** A larger and a smaller value of each simple type. */
+const VALUES_BY_TYPE: Readonly<Record<PrimitiveName, readonly [high: string, low: string]>> = {
+  byte: ["(byte) 100", "(byte) -7"],
+  short: ["(short) 30000", "(short) -7"],
+  int: ["1000", "-7"],
+  long: ["5000000000L", "-7L"],
+  double: ["2.5", "-7.0"],
+  char: ["'x'", "'7'"],
+  boolean: ["true", "false"],
+};
+
+/** Goes through everything that depends on the type, so that no table misses one. */
+function everyUseOf(type: PrimitiveName): string {
+  const [high, low] = VALUES_BY_TYPE[type];
+  const wrapper = WRAPPER_TYPES[type].name;
+  const isNumber = type !== "boolean";
+  return `import java.util.ArrayList;
+import java.util.HashMap;
+public class Main {
+  static ${type} vorgabe; ${wrapper} leer; final ${type}[] feld = new ${type}[2];
+  record R(${type} x, ${wrapper} y) { }
+  static class Box<T> { T v; Box(T v) { this.v = v; } T get() { return v; } }
+  static <T> T id(T x) { return x; }
+  static <T extends ${wrapper}> T eng(T x) { return x; }
+  static <T extends Comparable<T>> T max(T x, T y) { return x.compareTo(y) >= 0 ? x : y; }
+  static String art(${type} x) { return "einfach"; }
+  static String art(Object x) { return "Objekt"; }
+  static int zahl(${type}... xs) { int n = 0; for (${type} x : xs) n += x == ${high} ? 1 : 10; return n; }
+  static ${type} raus(${wrapper} x) { return x; }
+  public static void main(String[] args) {
+    ${type} a = ${high}, b = ${low}; ${wrapper} A = a, B = ${low}, N = null;
+    System.out.println("${type} " + vorgabe + new Main().leer + new Main().feld[1] + a + A + b + B + N);
+    System.out.println(A.equals(a) + " " + A.equals("x") + (A == a) + (a == A) + (B == b) + A.hashCode() + " " + A.compareTo(B) + " " + ${wrapper}.compare(a, b) + ${wrapper}.valueOf(a) + ${wrapper}.toString(b));
+    ${type}[] f = { a, B }; ${wrapper}[] F = { a, B }; ${type}[][] ff = { f, { b } }; F[1] = f[0]; f[1] = F[0];
+    System.out.println(f[1] + " " + F[1] + ff[1][0] + ff[0].length + (f == ff[0]));
+    ArrayList<${wrapper}> l = new ArrayList<>(); l.add(a); l.add(B); l.set(1, a); l.add(b);
+    for (${type} x : l) System.out.print(x + ";"); for (${wrapper} x : f) System.out.print(x + ";"); for (Object x : l) System.out.print(x);
+    System.out.println(l + " " + l.contains(a) + l.indexOf(b) + l.get(0).equals(l.get(1)));
+    HashMap<${wrapper}, ${wrapper}> m = new HashMap<>(); m.put(a, b); m.put(A, A); System.out.println(m + " " + m.get(a) + m.containsKey(B));
+    R r = new R(a, b); System.out.println(r + " " + r.equals(new R(A, B)) + r.equals(new R(b, a)) + r.hashCode() + r.x() + r.y());
+    System.out.println(new Box<>(a).get() + " " + new Box<${wrapper}>(B).v + id(a) + eng(B) + max(a, b) + art(a) + art(A) + art((Object) a) + zahl() + zahl(a) + zahl(a, B, b));
+    boolean q = l.size() == 3; ${type} t = q ? A : b; ${wrapper} T = q ? b : A; Object o = q ? a : "s"; Object o2 = q ? A : b;
+    System.out.println(t + " " + T + o + o2 + (o instanceof ${wrapper}) + (o2 instanceof ${wrapper}) + (${type}) o + ((${wrapper}) o2) + raus(A));
+${isNumber ? `    ${type} z = a; z++; z += 3; z -= 1; z *= 2; z /= 3; --z; ${wrapper} Z = b; Z++; Z = (${type}) (Z + 1); System.out.println(z + " " + Z + (a + B) + (-A) + (A > b) + (a % 3) + (int) a + (long) a + (double) a + (char) a + (byte) a + (short) a);`
+: `    ${type} z = a; z &= b; z |= a; z ^= a; System.out.println(z + " " + (A && !B) + (A & b) + (A ^ B));`}
+${isNumber && type !== "char" ? `    System.out.println(A.intValue() + " " + A.longValue() + A.doubleValue() + A.byteValue() + A.shortValue() + ${wrapper}.parse${type === "int" ? "Int" : wrapper}("12") + ${wrapper}.valueOf("-5"));` : ""}
+${type === "boolean" ? "" : `    System.out.println(${wrapper}.MIN_VALUE + " " + ${wrapper}.MAX_VALUE);`}
+${["byte", "short", "int", "char"].includes(type) ? `    switch (a) { case ${low}: System.out.println("b"); break; case ${high}: System.out.println("a"); } System.out.println(switch (B) { case ${low} -> 1; default -> 2; }); final ${type} K = ${high}; switch (A) { case K: System.out.println("K"); }` : ""}
+    try { a = N; } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    try { a = raus(null); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    try { a = l.get(0) == null ? a : m.get(${low}); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+    Object[] alle = { a, A, f, F, ff, new ${wrapper}[1][1] };
+    for (Object x : alle) try { String s = (String) x; } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    Object s = "s";
+    try { System.out.println((${type}) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${wrapper}) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${type}[]) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${wrapper}[]) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${type}[][]) s); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { System.out.println((${type}[]) (Object) F); } catch (ClassCastException e) { System.out.println(e.getMessage()); }
+    try { f[2] = a; } catch (ArrayIndexOutOfBoundsException e) { System.out.println(e.getMessage()); }
+    try { f = null; ${isNumber ? "f[0]++" : "f[0] = true"}; } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+  }
+}`;
+}
+
+const TYPE_CASES: readonly DifferentialCase[] = (Object.keys(VALUES_BY_TYPE) as PrimitiveName[]).map((type) => ({
+  name: `every use of ${type}`,
+  files: [{ name: "Main.java", source: everyUseOf(type) }],
+  withLibrary: true,
+}));
+
+const CONSTANTS_ACROSS_FILES: DifferentialCase = {
+  name: "constants in other files",
+  files: [
+    {
+      name: "Main.java",
+      source: `public class Main {
+  static final int A = 9;
+  public static void main(String[] args) {
+    byte b = Other.B; short s = Other.C; char c = Other.B; Byte d = Other.D;
+    switch (b) { case Other.B: System.out.println("B"); break; case Other.A: System.out.println("A"); }
+    System.out.println(b + s + d + (int) c);
+  }
+}`,
+    },
+    {
+      name: "Other.java",
+      source: `public class Other {
+  public static final int A = 5;
+  public static final int B = A + 1;
+  static final int C = Third.Z * B;
+  static final byte D = Main.A;
+}`,
+    },
+    { name: "Third.java", source: `class Third { static final int Z = (int) 3L; }` },
+  ],
+};
+
+/** Java folds a constant wherever it is declared, so also before its class is checked. */
+const CONSTANTS_OF_LATER_CLASSES: DifferentialCase = {
+  name: "constants of later classes",
+  files: [
+    {
+      name: "Main.java",
+      source: `class A {
+  static String s = "" + (true ? 'a' : B.Y) + switch (1) { case 1 -> 'a'; default -> B.Y; };
+  static int x = switch (65) { case B.Y -> 1; default -> 2; };
+  static byte b = B.Y;
+  static { boolean q = true; s += (q ? 'a' : B.X) + "" + (q ? B.Z : 'c'); }
+}
+public class Main {
+  int x = switch (1) { case ONE -> 1; default -> 2; };
+  static final int ONE = 1;
+  public static void main(String[] args) {
+    final int cycle = Left.L;
+    System.out.println(A.s + A.x + A.b + new Main().x + cycle);
+  }
+}
+class B { static final int Y = 65, X = C.V - 1; static final char Z = 'z'; }
+class C { static final short V = 66; }
+class Left { static final int L = Right.R; }
+class Right { static final int R = Left.L; }`,
+    },
+  ],
+};
+
 const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: string])[] = [
   ["an int in a Long", `public class Main { public static void main(String[] args) { Long x = 5; } }`],
   ["another element type behind new", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<Integer> x = new ArrayList<String>(); } }`],
@@ -3810,6 +3938,26 @@ const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: st
   ["a byte in an Integer", `public class Main { public static void main(String[] args) { byte b = 1; Integer i = b; } }`],
   ["a byte[] as an int[]", `public class Main { public static void main(String[] args) { int[] a = new byte[1]; } }`],
   ["a case label too large for a byte", `public class Main { public static void main(String[] args) { byte b = 1; switch (b) { case 200: } } }`],
+  ["constants that name each other", `public class Main { static final int A = Main.B; static final int B = Main.A; public static void main(String[] args) { byte x = A; } }`],
+  ["a constant made of itself", `public class Main { static final int A = Main.A + 1; public static void main(String[] args) { byte x = A; } }`],
+  ["a field of an object is no constant", `public class Main { public static void main(String[] args) { Z z = new Z(); byte b = z.A; } } class Z { static final int A = 5; }`],
+  ["a field of this is no constant", `public class Main { final int A = 5; void f() { byte b = this.A; } public static void main(String[] args) {  } }`],
+  ["a wrapper is no constant", `public class Main { static final Integer A = 5; public static void main(String[] args) { byte b = A; } }`],
+  ["a long constant in a byte", `public class Main { public static void main(String[] args) { final long L = 5; byte b = L; } }`],
+  ["a constant conditional that does not fit", `public class Main { public static void main(String[] args) { byte b = false ? 1 : 300; } }`],
+  ["a conditional that is no constant", `public class Main { public static void main(String[] args) { boolean q = true; byte b = q ? 1 : 2; } }`],
+  ["a number as a String", `public class Main { static <T extends Number> T number() { return null; } public static void main(String[] args) { String s = number(); } }`],
+  ["a number cast to a String", `public class Main { static <T extends Number> T number() { return null; } public static void main(String[] args) { String s = (String) number(); } }`],
+  ["a number as an unrelated class", `public class Main { static <T extends Number> T number() { return null; } public static void main(String[] args) { Z z = number(); } } class Z { }`],
+  ["a Comparable of other objects", `public class Main { static <T extends Integer> T whole() { return null; } public static void main(String[] args) { Comparable<String> x = whole(); } }`],
+  ["an array of numbers as texts", `public class Main { static <T extends Number> T[] numbers() { return null; } public static void main(String[] args) { String[] a = numbers(); } }`],
+  ["too many type arguments of a call", `public class Main { static <T> void one(T x) { } public static void main(String[] args) { Main.<String, Integer>one("hi"); } }`],
+  ["too few type arguments of a call", `public class Main { static <A, B> void two(A a, B b) { } public static void main(String[] args) { Main.<Integer>two(1, 2); } }`],
+  ["type arguments no overload has", `public class Main { static <T> void f(T x) { } static <A, B> void f(A x, B y) { } public static void main(String[] args) { Main.<String, Integer>f("hi"); } }`],
+  ["int as a type argument of a call", `public class Main { static <T> void one(T x) { } public static void main(String[] args) { Main.<int>one(5); } }`],
+  ["int as a type argument of a call without any", `public class Main { static void plain(int x) { } public static void main(String[] args) { Main.<int>plain(5); } }`],
+  ["a type parameter bounded by itself", `public class Main { static <T extends U, U extends T> void f(T x) { } public static void main(String[] args) {  } }`],
+  ["Map.Entry next to an own Map", `public class Main { public static void main(String[] args) { Map.Entry<String, String> e = null; } } class Map { }`],
 ];
 
 const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
@@ -3817,6 +3965,9 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   ...TEXT_DIFFERENTIAL_CASES,
   ...LANGUAGE_DIFFERENTIAL_CASES,
   ...PROGRAM_CASES,
+  ...TYPE_CASES,
+  CONSTANTS_ACROSS_FILES,
+  CONSTANTS_OF_LATER_CLASSES,
   ...GENERICS_COMPILE_ERROR_CASES.map(([name, source]) => ({
     name: `generics: ${name} does not compile`,
     files: [{ name: "Main.java", source }],

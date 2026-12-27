@@ -533,6 +533,27 @@ export function diagCyclicInheritance(
   });
 }
 
+/** `<T extends U, U extends T>` */
+export function diagCyclicTypeParameter(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J210",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' ist hier durch sich selbst festgelegt.`,
+    message: `Hinter 'extends' muss am Ende eine Klasse oder ein Interface stehen, nicht wieder '${name}'.`,
+    jlsRef: "JLS §4.4",
+  });
+}
+
 export function diagCannotExtendFinal(
   uri: FileUri,
   span: TextSpan,

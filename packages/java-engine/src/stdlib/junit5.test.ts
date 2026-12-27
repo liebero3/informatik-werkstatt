@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { WRAPPER_TYPES } from "../semantics/index.js";
 import { runJUnitTests } from "./junit5.js";
 
 describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
@@ -195,6 +196,29 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(valueFailReport.cases[1]?.status).toBe("failed");
     expect(valueFailReport.cases[1]?.message).toContain("boom");
   });
+
+  it.each(Object.entries(WRAPPER_TYPES).filter(([type]) => type !== "boolean"))(
+    "compares %s with its class in both directions",
+    (type, { name }) => {
+      const report = runJUnitTests(`
+        import org.junit.jupiter.api.Test;
+        import static org.junit.jupiter.api.Assertions.*;
+
+        public class PaareTest {
+          ${type} a = 5, b = 6; ${name} A = a, B = b;
+          @Test void gleich() {
+            assertEquals(a, a); assertEquals(a, A); assertEquals(A, a); assertEquals(A, A); assertEquals(A, a, "Text");
+            assertNotEquals(a, b); assertNotEquals(a, B); assertNotEquals(A, b); assertNotEquals(A, B); assertNotEquals(a, B, "Text");
+          }
+          @Test void einfach() { assertEquals(a, B); }
+          @Test void objekt() { assertEquals(A, b, "Text"); }
+          @Test void ungleich() { assertNotEquals(A, a); }
+        }
+      `);
+      expect(report.cases.map((c) => c.status)).toEqual(["passed", "failed", "failed", "failed"]);
+      expect(report.cases[2]?.message).toMatch(/^Text ==> expected: <\S+> but was: <\S+>$/);
+    },
+  );
 
   it("ANTI-SILENT-PASS: uncaught NullPointerException & ArithmeticException report status 'error'", () => {
     const source = `

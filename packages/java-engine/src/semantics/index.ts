@@ -60,6 +60,7 @@ export {
   diagBreakContinueOutsideLoop,
   diagCannotExtendFinal,
   diagCyclicInheritance,
+  diagCyclicTypeParameter,
   diagDuplicateDeclaration,
   diagFinalMutation,
   diagMissingReturn,
@@ -77,6 +78,7 @@ export {
 
 export { catchTypeNodes } from "./checked-exceptions.js";
 
+export { libraryConstantsOf } from "./constants.js";
 export { displayThrowableName, throwableClassName, usesAssertThrows, usesExceptions } from "./java-throwables.js";
 
 export {

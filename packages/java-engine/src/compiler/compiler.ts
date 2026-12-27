@@ -61,7 +61,9 @@ import {
   type SemanticModel,
 } from "../semantics/index.js";
 import {
+  parseDoubleLiteral,
   parseIntLiteral,
+  parseLongLiteral,
   readTextLiteral,
   SyntaxKind,
   syntaxKindName,
@@ -78,7 +80,7 @@ import {
   STRING_CLASS_ID,
   type HostIdValue,
 } from "./host-runtime.js";
-import { WRAPPER_CLASSES } from "./host-wrappers.js";
+import { INT_ARRAY_CODES, WRAPPER_CLASSES } from "./host-wrappers.js";
 import { arrayKindText, NullMessages, type NullCheck } from "./null-messages.js";
 import { qualifiedClassNames, runtimeClassName } from "./qualified-names.js";
 import { StartValueRules } from "./start-values.js";
@@ -232,14 +234,6 @@ const PARSERS: Partial<Record<PrimitiveName, HostIdValue>> = {
   long: HostId.LONG_PARSE_LONG,
   double: HostId.DOUBLE_PARSE_DOUBLE,
   boolean: HostId.BOOLEAN_PARSE_BOOLEAN,
-};
-
-/** Element codes of the arrays that the VM stores like an `int[]`. */
-const INT_ARRAY_CODES: Partial<Record<PrimitiveName, number>> = {
-  char: ArrayElementCode.CHAR,
-  boolean: ArrayElementCode.BOOLEAN,
-  byte: ArrayElementCode.BYTE,
-  short: ArrayElementCode.SHORT,
 };
 
 /** Classes whose objects the host creates; the ids of all others follow behind. */
@@ -486,33 +480,6 @@ function isStatementKind(kind: SyntaxKind): boolean {
     kind === SyntaxKind.AssertStmt ||
     kind === SyntaxKind.SynchronizedStmt
   );
-}
-
-// ---------------------------------------------------------------------------
-// Literal Parsing Helpers
-// ---------------------------------------------------------------------------
-
-function parseLongLiteral(raw: string): bigint {
-  const clean = raw.replace(/_/g, "").replace(/[lL]$/, "");
-  const neg = clean.startsWith("-");
-  const mag = neg ? clean.slice(1) : clean;
-  let val: bigint;
-  if (mag.startsWith("0x") || mag.startsWith("0X")) {
-    val = BigInt(mag);
-  } else if (mag.startsWith("0b") || mag.startsWith("0B")) {
-    val = BigInt(mag);
-  } else if (mag.length > 1 && mag.startsWith("0") && /^[0-7]+$/.test(mag)) {
-    val = BigInt(`0o${mag.slice(1)}`);
-  } else {
-    val = BigInt(mag);
-  }
-  if (neg) val = -val;
-  return BigInt.asIntN(64, val);
-}
-
-function parseDoubleLiteral(raw: string): number {
-  const clean = raw.replace(/_/g, "").replace(/[dDfF]$/, "");
-  return Number(clean);
 }
 
 // ---------------------------------------------------------------------------
@@ -2903,8 +2870,12 @@ class JavaBytecodeCompiler {
       case SyntaxKind.PostfixExpr:
         return this.compilePostfixExpr(fb, regs, node, dst, exprType);
 
-      case SyntaxKind.BinaryExpr:
-        return this.compileBinaryExpr(fb, regs, node, dst, exprType);
+      case SyntaxKind.BinaryExpr: {
+        const text = isStringType(exprType) ? this.model.constantText(this.currentUri, node) : null;
+        if (text === null) return this.compileBinaryExpr(fb, regs, node, dst, exprType);
+        this.emitLoadStringLiteral(fb, regs, dst, text);
+        return TYPE_STRING;
+      }
 
       case SyntaxKind.AssignmentExpr:
         return this.compileAssignmentExpr(fb, regs, node, dst);
@@ -4028,7 +3999,7 @@ class JavaBytecodeCompiler {
   /** Number stored with an array of `elemType` elements (see `ArrayElementCode`). */
   private arrayElementCode(elemType: JavaType): number {
     if (elemType.kind === "primitive") {
-      return INT_ARRAY_CODES[elemType.name] ?? ArrayElementCode.PLAIN;
+      return elemType.name === "long" || elemType.name === "double" ? ArrayElementCode.PLAIN : INT_ARRAY_CODES[elemType.name];
     }
     if (isStringType(elemType)) return ArrayElementCode.STRING;
     const index = this.arrayElementTypes().findIndex((t) => typesEqual(t, elemType));
