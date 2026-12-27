@@ -10,7 +10,7 @@
 import type { TextSpan } from "../contracts/index.js";
 import { SyntaxKind, SyntaxNode, TokenKind, type SyntaxToken } from "../syntax/index.js";
 import { isJavaName } from "./java-api.js";
-import type { StructureProblem } from "./structure-rules.js";
+import { FORBIDDEN_TYPE_NAMES, type StructureProblem } from "./structure-rules.js";
 import { UNSUPPORTED_MODIFIERS } from "./unsupported-syntax.js";
 
 type Report = (place: { readonly span: TextSpan }, jlsRef: string, headline: string, message: string) => void;
@@ -240,6 +240,9 @@ function checkTypeParameters(node: SyntaxNode, report: Report): void {
   const names = node.children().map((c) => tokenOf(c, TokenKind.Identifier));
   if (names.length === 0) report(node, "JLS §8.1.2", "In den spitzen Klammern fehlt ein Name.", "Schreibe zum Beispiel '<T>' oder lass die Klammern weg.");
   names.forEach((name, i) => {
+    if (name !== undefined && FORBIDDEN_TYPE_NAMES.has(name.text)) {
+      report(name, "JLS §8.1.2", `Ein Typparameter darf nicht '${name.text}' heißen.`, "Das Wort hat in Java schon eine Bedeutung. Nimm einen anderen Namen.");
+    }
     if (name === undefined || names.findIndex((n) => n?.text === name.text) === i) return;
     report(name, "JLS §8.1.2", `Den Typparameter '${name.text}' gibt es hier schon.`, "Gib jedem einen eigenen Namen.");
   });

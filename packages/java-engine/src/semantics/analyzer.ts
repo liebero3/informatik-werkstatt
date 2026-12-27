@@ -502,6 +502,8 @@ export interface SemanticModel {
   constantOf(uri: FileUri, node: SyntaxNode): ConstantValue | null;
   /** Value of a constant variable like `static final int MAX = 10`, otherwise `null` (JLS §4.12.4). */
   constantOfField(field: FieldSymbol): ConstantValue | null;
+  /** The pattern variables in the condition of this statement are also in scope behind it (JLS §6.3.2). */
+  bindsBehind(uri: FileUri, stmt: SyntaxNode): boolean;
   /** Code of the class `fromClassName` may use the `private` members of `className`. */
   canAccessPrivate(fromClassName: string, className: string): boolean;
 }
@@ -596,6 +598,8 @@ function methodSignatureKey(name: string, params: readonly ParameterSymbol[]): s
 class LexicalScope {
   readonly parent: LexicalScope | null;
   readonly vars = new Map<string, LocalVarSymbol>();
+  /** Those of `vars` that come from the condition of an earlier statement. */
+  readonly patternNames = new Set<string>();
 
   constructor(parent: LexicalScope | null) {
     this.parent = parent;
@@ -1115,20 +1119,6 @@ function isArgument(node: SyntaxNode): boolean {
   return parent !== null && isArgument(parent);
 }
 
-/** Whether the condition of a loop is missing or `true`, so that only a jump leaves the loop. */
-function isEndlessLoop(loop: SyntaxNode): boolean {
-  let condition: SyntaxNode | undefined;
-  if (loop.kind === SyntaxKind.ForStmt) {
-    const elements = loop.allElements().filter((e) => e instanceof SyntaxNode || e.kind === TokenKind.Semicolon);
-    const next = elements[elements.findIndex((e) => !(e instanceof SyntaxNode)) + 1];
-    if (!(next instanceof SyntaxNode)) return true;
-    condition = next;
-  } else {
-    condition = loop.children()[loop.kind === SyntaxKind.DoWhileStmt ? 1 : 0];
-  }
-  return condition?.kind === SyntaxKind.LiteralExpr && condition.tokens()[0]?.kind === TokenKind.TrueKeyword;
-}
-
 function isLoopKind(kind: SyntaxKind): boolean {
   return (
     kind === SyntaxKind.WhileStmt ||
@@ -1155,6 +1145,8 @@ class SemanticAnalyzer {
   private readonly typeParamCounts = new Map<string, number>(BUILTIN_TYPES.map((name) => [name, 0]));
   private readonly exprTypes = new Map<string, JavaType>();
   private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
+  /** Statements with pattern variables that are also in scope behind them. */
+  private readonly bindsBehind = new Set<string>();
   private readonly exprFlow = new Map<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
   private readonly diagnostics: Diagnostic[] = [];
   private readonly compilationMode: CompilationUnitMode;
@@ -1273,6 +1265,7 @@ class SemanticAnalyzer {
       isSubtype: isSubtypeFn,
       constantOf: (uri, node) => this.constants.valueOf(uri, node),
       constantOfField: (field) => this.constants.valueOfField(field),
+      bindsBehind: (uri, stmt) => this.bindsBehind.has(makeNodeKey(uri, stmt.id)),
       canAccessPrivate: (from, className) => this.canAccessPrivate(className, from),
     };
   }
@@ -2564,13 +2557,13 @@ class SemanticAnalyzer {
         }),
       );
     }
-    if (cls.isInterface && cls.annotations?.includes("FunctionalInterface") === true && open.size !== 1) {
+    if (cls.isInterface && cls.annotations?.includes("FunctionalInterface") === true && (open.size !== 1 || cls.openness === "sealed")) {
       this.diagnostics.push(
         diagNotAllowed(cls.uri, lineIndex, {
           span: cls.span,
           nodeId: cls.nodeId,
           headline: `'${cls.name}' passt nicht zu '@FunctionalInterface'.`,
-          message: `So ein Interface hat genau eine Methode ohne Inhalt, hier ${open.size === 0 ? "gibt es keine" : `sind es ${open.size}`}. Lass die Annotation weg oder ändere die Methoden.`,
+          message: cls.openness === "sealed" ? "Mit 'sealed' geht das nicht. Lass eines von beiden weg." : `So ein Interface hat genau eine Methode ohne Inhalt, hier ${open.size === 0 ? "gibt es keine" : `sind es ${open.size}`}. Lass die Annotation weg oder ändere die Methoden.`,
           jlsRef: "JLS §9.8",
         }),
       );
@@ -2870,27 +2863,10 @@ class SemanticAnalyzer {
           this.checkStatement(elseStmt, elseScope);
         }
         // JLS §6.3.2.2: Pattern variables in scope after an `if` statement when one branch cannot complete normally
-        if (thenStmt && !elseStmt) {
-          if (this.cannotCompleteNormally(thenStmt) && condFlow.whenFalse.length > 0) {
-            for (const sym of condFlow.whenFalse) {
-              if (!scope.vars.has(sym.name)) {
-                scope.vars.set(sym.name, sym);
-              }
-            }
-          }
-        } else if (thenStmt && elseStmt) {
-          const thenAbrupt = this.cannotCompleteNormally(thenStmt);
-          const elseAbrupt = this.cannotCompleteNormally(elseStmt);
-          if (thenAbrupt && !elseAbrupt) {
-            for (const sym of condFlow.whenFalse) {
-              if (!scope.vars.has(sym.name)) scope.vars.set(sym.name, sym);
-            }
-          } else if (!thenAbrupt && elseAbrupt) {
-            for (const sym of condFlow.whenTrue) {
-              if (!scope.vars.has(sym.name)) scope.vars.set(sym.name, sym);
-            }
-          }
-        }
+        const thenEnds = thenStmt === undefined || !this.alwaysReturns(thenStmt);
+        const elseEnds = elseStmt === undefined || !this.alwaysReturns(elseStmt);
+        if (!thenEnds && elseEnds) this.addBindingsBehind(stmt, scope, condFlow.whenFalse);
+        else if (thenEnds && !elseEnds) this.addBindingsBehind(stmt, scope, condFlow.whenTrue);
         return;
       }
 
@@ -2911,6 +2887,7 @@ class SemanticAnalyzer {
           condFlow = this.getExprFlow(cond.id);
         }
         if (children[1]) this.checkLoopBody(children[1], this.scopeWithBindings(scope, condFlow.whenTrue));
+        this.addBindingsBehindLoop(stmt, children[1], cond, scope);
         return;
       }
 
@@ -2927,11 +2904,15 @@ class SemanticAnalyzer {
             );
           }
         }
+        this.addBindingsBehindLoop(stmt, children[0], cond, scope);
         return;
       }
 
       case SyntaxKind.ForStmt: {
         const forScope = new LexicalScope(scope);
+        // Variables of the condition are only known in the body and in the last part of the brackets.
+        let passScope = forScope;
+        let condNode: SyntaxNode | null = null;
         const elems = stmt.allElements();
         let semiCount = 0;
         let seenRParen = false;
@@ -2956,12 +2937,15 @@ class SemanticAnalyzer {
                   diagTypeMismatch(this.currentUri, el.span, this.currentLineIndex, "boolean", typeToString(condType), el.id),
                 );
               }
+              condNode = el;
+              passScope = this.scopeWithBindings(forScope, this.getExprFlow(el.id).whenTrue);
             } else {
-              this.checkStatementExpression(el, forScope);
+              this.checkStatementExpression(el, passScope);
             }
           }
         }
-        if (bodyNode) this.checkLoopBody(bodyNode, forScope);
+        if (bodyNode) this.checkLoopBody(bodyNode, passScope);
+        this.addBindingsBehindLoop(stmt, bodyNode, condNode, scope);
         return;
       }
 
@@ -3313,12 +3297,13 @@ class SemanticAnalyzer {
     const selector = node.children()[0];
     if (!selector) return TYPE_ERROR;
     const type = this.checkExpression(selector, scope);
+    // Java does not look at the bound of `T extends Farbe`.
+    const isTypeParam = type.kind === "class" && type.typeParam !== undefined;
     const isAllowed =
       isErrorType(type) ||
-      isStringType(type) ||
-      isIntegerType(type) ||
+      (!isTypeParam && (isStringType(type) || isIntegerType(type))) ||
       (type.kind === "primitive" && (type.name === "int" || type.name === "char")) ||
-      (type.kind === "class" && this.classes.get(type.name)?.isEnum === true);
+      (!isTypeParam && type.kind === "class" && this.classes.get(type.name)?.isEnum === true);
     if (isAllowed) return type;
     const hasTypePattern = switchBlock?.children().some((rule) => {
       const label = findDirectChild(rule, SyntaxKind.SwitchLabel);
@@ -3455,6 +3440,9 @@ class SemanticAnalyzer {
         this.checkStatement(child, ruleScope);
       }
     }
+    // The next `case` knows the variables of this one, but not those of its conditions (JLS §6.3.2.6).
+    for (const name of ruleScope.patternNames) ruleScope.vars.delete(name);
+    ruleScope.patternNames.clear();
   }
 
   private isStatementKind(kind: SyntaxKind): boolean {
@@ -3839,7 +3827,8 @@ class SemanticAnalyzer {
     }
 
     // 3. Class name (only for static member access like `Foo.x`, `Math.abs`, `System.out`, `IO.println`)
-    const isInFrontOfDot = node.parent?.kind === SyntaxKind.MemberAccessExpr;
+    // A type parameter hides the class with the same name (JLS §6.4.1) and has no static members.
+    const isInFrontOfDot = node.parent?.kind === SyntaxKind.MemberAccessExpr && !this.activeTypeParams.has(name);
     if (!isInFrontOfDot && (this.classes.has(name) || BUILTIN_CLASS_NAMES.has(name))) {
       this.diagnostics.push(
         diagUnresolvedSymbol(this.currentUri, node.span, this.currentLineIndex, "Variable", name, node.id),
@@ -3953,7 +3942,21 @@ class SemanticAnalyzer {
       const isDirect =
         cls.interfaceNames.includes(name) &&
         ![cls.superClassName, ...cls.interfaceNames].some((n) => n !== null && n !== name && this.isSubtype(n, name));
-      if (keyword.kind === TokenKind.SuperKeyword && isDirect) return this.superType(cls, name);
+      if (keyword.kind === TokenKind.SuperKeyword && isDirect) {
+        const member = node.parent!;
+        if (member.parent?.kind === SyntaxKind.CallExpr && member.parent.children()[0] === member) return this.superType(cls, name);
+        const field = findDirectToken(member, TokenKind.Identifier)?.text ?? "";
+        this.diagnostics.push(
+          diagNotAllowed(this.currentUri, this.currentLineIndex, {
+            span: node.span,
+            nodeId: node.id,
+            headline: `Hinter '${name}.super' kann nur ein Methodenaufruf stehen.`,
+            message: `Schreibe '${name}.${field}'.`,
+            jlsRef: "JLS §15.11.2",
+          }),
+        );
+        return TYPE_ERROR;
+      }
     }
     if (this.inConstructorCall && name === cls?.name) {
       this.reportNotInStatic(node.span, "Referenz", name, `${name}.${keyword.text}`, node.id);
@@ -5163,7 +5166,8 @@ class SemanticAnalyzer {
       return TYPE_STRING;
     }
 
-    const cls = this.classes.get(className);
+    // A type parameter hides the class with the same name (JLS §6.4.1).
+    const cls = this.activeTypeParams.has(className) ? undefined : this.classes.get(className);
     if (
       (cls !== undefined || className === "Object") &&
       this.reportJavaOnlyOverload(node, `new ${className}`, cls?.constructors ?? [], argTypes, typeNode.span)
@@ -5752,25 +5756,24 @@ class SemanticAnalyzer {
     return child;
   }
 
-  private cannotCompleteNormally(stmt: SyntaxNode): boolean {
-    switch (stmt.kind) {
-      case SyntaxKind.ReturnStmt:
-      case SyntaxKind.ThrowStmt:
-      case SyntaxKind.BreakStmt:
-      case SyntaxKind.ContinueStmt:
-      case SyntaxKind.YieldStmt:
-        return true;
-      case SyntaxKind.Block:
-      case SyntaxKind.SynchronizedStmt:
-        return stmt.children().some((c) => this.cannotCompleteNormally(c));
-      case SyntaxKind.IfStmt: {
-        const ch = stmt.children();
-        if (ch.length < 3) return false;
-        return this.cannotCompleteNormally(ch[1]!) && this.cannotCompleteNormally(ch[2]!);
-      }
-      default:
-        return false;
+  /** Pattern variables of a condition that are also in scope behind `stmt` (JLS §6.3.2). */
+  private addBindingsBehind(stmt: SyntaxNode, scope: LexicalScope, bindings: readonly LocalVarSymbol[]): void {
+    if (bindings.length === 0) return;
+    for (let around = stmt.parent; around?.kind === SyntaxKind.LabeledStmt; around = around.parent) {
+      // `a: if (!(o instanceof String s)) break a;` also ends without an `s`.
+      if (this.jumpsTo(stmt, "break", findDirectToken(around, TokenKind.Identifier)?.text ?? "", true)) return;
     }
+    this.bindsBehind.add(makeNodeKey(this.currentUri, stmt.id));
+    for (const sym of bindings) {
+      if (scope.vars.has(sym.name)) continue;
+      scope.vars.set(sym.name, sym);
+      scope.patternNames.add(sym.name);
+    }
+  }
+
+  /** Behind a loop without `break`, its condition is `false`. */
+  private addBindingsBehindLoop(loop: SyntaxNode, body: SyntaxNode | null | undefined, cond: SyntaxNode | null | undefined, scope: LexicalScope): void {
+    if (cond && body && !this.jumpsTo(body, "break", null)) this.addBindingsBehind(loop, scope, this.getExprFlow(cond.id).whenFalse);
   }
 
   private checkSwitchExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
@@ -5943,6 +5946,20 @@ class SemanticAnalyzer {
     return parts.some((c) => this.jumpsTo(c, keyword, label, onlyLabeled || isNested));
   }
 
+  /** Whether the condition of a loop is missing or a constant `true`, so that only a jump leaves the loop (JLS §14.22). */
+  private isEndlessLoop(loop: SyntaxNode): boolean {
+    let condition: SyntaxNode | undefined;
+    if (loop.kind === SyntaxKind.ForStmt) {
+      const elements = loop.allElements().filter((e) => e instanceof SyntaxNode || e.kind === TokenKind.Semicolon);
+      const next = elements[elements.findIndex((e) => !(e instanceof SyntaxNode)) + 1];
+      if (!(next instanceof SyntaxNode)) return true;
+      condition = next;
+    } else {
+      condition = loop.children()[loop.kind === SyntaxKind.DoWhileStmt ? 1 : 0];
+    }
+    return condition !== undefined && this.constants.valueOf(this.currentUri, condition)?.value === true;
+  }
+
   /** Execution never goes on behind `stmt`. `label` is the name in front of it. */
   private alwaysReturns(stmt: SyntaxNode, label: string | null = null): boolean {
     switch (stmt.kind) {
@@ -5975,13 +5992,13 @@ class SemanticAnalyzer {
       case SyntaxKind.DoWhileStmt: {
         const body = stmt.children()[0];
         if (!body || this.jumpsTo(body, "break", label)) return false;
-        return isEndlessLoop(stmt) || (!this.jumpsTo(body, "continue", label) && this.alwaysReturns(body));
+        return this.isEndlessLoop(stmt) || (!this.jumpsTo(body, "continue", label) && this.alwaysReturns(body));
       }
 
       case SyntaxKind.ForStmt:
       case SyntaxKind.WhileStmt: {
         const body = stmt.children().at(-1);
-        return body !== undefined && isEndlessLoop(stmt) && !this.jumpsTo(body, "break", label);
+        return body !== undefined && this.isEndlessLoop(stmt) && !this.jumpsTo(body, "break", label);
       }
 
       case SyntaxKind.SwitchStmt: {

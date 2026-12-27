@@ -1293,6 +1293,71 @@ describe("variable values", () => {
     ]);
   });
 
+  it("shows the pattern variable of a loop behind the loop", () => {
+    const values = valuesOf(`public class Main {
+  static int f(Object o) {
+    while (!(o instanceof String s)) {
+      o = "ab";
+    }
+    int a = s.length();
+    for (int i = 0; !(o instanceof String t); i++) {
+      o = "abc";
+    }
+    do {
+      o = "abcd";
+    } while (!(o instanceof String u));
+    return a + t.length() + u.length();
+  }
+  public static void main(String[] args) {
+    f("x");
+    f(1);
+  }
+}
+`).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+    expect(values).toEqual([
+      "16:",
+      "3:",
+      '6: s="x"',
+      '7: s="x" a=1',
+      '11: s="x" a=1 t="x"',
+      '12: s="x" a=1 t="x"',
+      '13: s="x" a=1 t="x" u="abcd"',
+      "17:",
+      "3:",
+      "4:",
+      "3:",
+      '6: s="ab"',
+      '7: s="ab" a=2',
+      '11: s="ab" a=2 t="ab"',
+      '12: s="ab" a=2 t="ab"',
+      '13: s="ab" a=2 t="ab" u="abcd"',
+      "18:",
+    ]);
+  });
+
+  it("goes from a switch over the enum itself to the case of the constant that is being created", () => {
+    const values = valuesOf(`enum Ampel {
+  ROT, GRUEN;
+  final int dauer;
+  Ampel() {
+    switch (this) {
+      case ROT -> dauer = 30;
+      case GRUEN -> dauer = 20;
+    }
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    int d = Ampel.GRUEN.dauer;
+    System.out.println(d);
+  }
+}
+`);
+    expect(values.map((v) => v.replace(/ this=Objekt \S+/, ""))).toEqual([
+      "13:", "5:", "6:", "9:", "5:", "7:", "9:", "13:", "14: d=20", "15: d=20",
+    ]);
+  });
+
   it("ends every pattern variable of a condition that uses the name twice", () => {
     const values = valuesOf(`public class Main {
   static void f(Object o) {

@@ -214,13 +214,13 @@ class RegAllocator {
   popScope(keepVisible = false): void {
     if (this.scopes.length > 1) {
       this.scopes.pop();
-      const wm = this.scopeWatermarks.pop();
-      if (wm !== undefined) {
-        this.top = wm;
-      }
+      const wm = this.scopeWatermarks.pop() ?? this.top;
+      this.top = wm;
       const firstLocal = this.scopeDebugLocals.pop() ?? 0;
       for (let i = firstLocal; !keepVisible && i < this.debugLocals.length; i++) {
         const local = this.debugLocals[i]!;
+        // The pattern variable of a `for` loop can belong to the scope around the loop.
+        if (local.reg < wm) continue;
         local.toPc = Math.min(local.toPc, this.fb.currentPc);
       }
     }
@@ -923,6 +923,20 @@ class JavaBytecodeCompiler {
     fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
   }
 
+  /** Runs the code of `emit` unless all constants of the enum exist; Java's own methods for all of them only work from then on. */
+  private emitUnlessConstantsExist(fb: FunctionBuilder, regs: RegAllocator, cls: ClassSymbol, staticsReg: number, emit: () => void): void {
+    const last = cls.enumConstants?.at(-1);
+    if (last === undefined) return;
+    const saved = regs.currentTop;
+    const lastReg = regs.allocTemp();
+    const readyLabel = fb.createLabel();
+    fb.emitABC(OpCode.GET_FIELD, lastReg, staticsReg, this.staticFieldIndex.get(`${cls.name}.${last.name}`)!);
+    fb.emitJmpIfNz(lastReg, readyLabel);
+    emit();
+    fb.bindLabel(readyLabel);
+    regs.restoreTop(saved);
+  }
+
   /** Creates the constants of an enum in the order in which they are written. */
   private compileEnumConstants(fb: FunctionBuilder, regs: RegAllocator, cls: ClassSymbol): void {
     if (!cls.enumConstants || cls.enumConstants.length === 0) return;
@@ -1423,13 +1437,17 @@ class JavaBytecodeCompiler {
         const constants = cls.enumConstants ?? [];
         const lenReg = regs.allocTemp();
         const arrReg = regs.allocTemp();
-        this.emitLoadInt(fb, lenReg, constants.length);
-        this.emitNewArray(fb, arrReg, lenReg, makeClassType(cls.name));
-
         const staticsReg = regs.allocTemp();
         const sWin = regs.allocWindow(1);
         fb.emitABC(OpCode.CALL_HOST, sWin, 0, HostId.GET_STATICS_OBJ);
         fb.emitABC(OpCode.MOV, staticsReg, sWin, 0);
+        this.emitUnlessConstantsExist(fb, regs, cls, staticsReg, () => {
+          const message = `NullPointerException: ${cls.name}.values() geht erst, wenn alle Konstanten erzeugt sind`;
+          this.emitLoadStringLiteral(fb, regs, sWin, message);
+          fb.emitABC(OpCode.CALL_HOST, sWin, 1, HostId.TRAP_NULL_POINTER);
+        });
+        this.emitLoadInt(fb, lenReg, constants.length);
+        this.emitNewArray(fb, arrReg, lenReg, makeClassType(cls.name));
 
         const idxReg = regs.allocTemp();
         const elemReg = regs.allocTemp();
@@ -1460,6 +1478,8 @@ class JavaBytecodeCompiler {
         fb.emitABC(OpCode.CALL_HOST, sWin, 0, HostId.GET_STATICS_OBJ);
         fb.emitABC(OpCode.MOV, staticsReg, sWin, 0);
 
+        const unknownLabel = fb.createLabel();
+        this.emitUnlessConstantsExist(fb, regs, cls, staticsReg, () => fb.emitJmp(unknownLabel));
         const constants = cls.enumConstants ?? [];
         for (const ec of constants) {
           const nextLbl = fb.createLabel();
@@ -1481,6 +1501,7 @@ class JavaBytecodeCompiler {
           regs.restoreTop(cSaved);
         }
 
+        fb.bindLabel(unknownLabel);
         const prefixReg = regs.allocTemp();
         this.emitLoadStringLiteral(fb, regs, prefixReg, `No enum constant ${cls.name}.`);
         const msgWin = regs.allocWindow(2);
@@ -1786,21 +1807,7 @@ class JavaBytecodeCompiler {
         const elseBranch = children[2] ?? null;
         this.beginStep(fb, line);
 
-        const patVars = this.collectPatternVarNames(cond);
-        const escapesToEnclosing =
-          patVars.length > 0 &&
-          ((elseBranch === null && this.cannotCompleteNormally(thenBranch)) ||
-            (elseBranch !== null &&
-              this.cannotCompleteNormally(thenBranch) !== this.cannotCompleteNormally(elseBranch)));
-
-        if (patVars.length > 0 && !escapesToEnclosing) {
-          regs.pushScope();
-        }
-        for (const pv of patVars) {
-          if (regs.tryLookupLocal(pv) === undefined) {
-            regs.bindLocal(pv);
-          }
-        }
+        const hasOwnScope = this.openPatternScope(regs, stmt, cond);
 
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
@@ -1825,9 +1832,7 @@ class JavaBytecodeCompiler {
           regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
         }
 
-        if (patVars.length > 0 && !escapesToEnclosing) {
-          regs.popScope();
-        }
+        if (hasOwnScope) regs.popScope();
         return;
       }
 
@@ -1836,15 +1841,7 @@ class JavaBytecodeCompiler {
         const cond = children[0]!;
         const body = children[1]!;
 
-        const patVars = this.collectPatternVarNames(cond);
-        if (patVars.length > 0) {
-          regs.pushScope();
-          for (const pv of patVars) {
-            if (regs.tryLookupLocal(pv) === undefined) {
-              regs.bindLocal(pv);
-            }
-          }
-        }
+        const hasOwnScope = this.openPatternScope(regs, stmt, cond);
 
         const startLabel = fb.createLabel();
         const endLabel = fb.createLabel();
@@ -1862,11 +1859,10 @@ class JavaBytecodeCompiler {
           this.compileBody(fb, regs, body);
         });
 
-        if (patVars.length > 0) {
-          regs.popScope();
-        }
+        if (hasOwnScope) regs.popScope();
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
+        if (!hasOwnScope) regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
         return;
       }
 
@@ -1878,6 +1874,7 @@ class JavaBytecodeCompiler {
         const bodyLabel = fb.createLabel();
         const condLabel = fb.createLabel();
         const endLabel = fb.createLabel();
+        const hasOwnScope = this.openPatternScope(regs, stmt, cond);
 
         fb.bindLabel(bodyLabel);
         const condLine = this.lineAt(cond.span.from);
@@ -1893,13 +1890,13 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfNz(condReg, bodyLabel);
         regs.restoreTop(saved);
 
+        if (hasOwnScope) regs.popScope();
         fb.bindLabel(endLabel);
         return;
       }
 
       case SyntaxKind.ForStmt: {
         this.beginStep(fb, line);
-        regs.pushScope();
         const elems = stmt.allElements();
         let semiCount = 0;
         let seenRParen = false;
@@ -1920,6 +1917,8 @@ class JavaBytecodeCompiler {
           }
         }
 
+        const hasOwnScope = condNode !== null && this.openPatternScope(regs, stmt, condNode);
+        regs.pushScope();
         for (const init of inits) {
           if (init.kind === SyntaxKind.LocalVarDeclStmt) {
             this.compileLocalVarDeclStmt(fb, regs, init);
@@ -1940,6 +1939,7 @@ class JavaBytecodeCompiler {
           this.compileExpression(fb, regs, condNode, condReg);
           fb.emitJmpIfZero(condReg, endLabel);
           regs.restoreTop(s);
+          regs.endScopeInBranch(this.patternVarNamesOutOfScope(condNode, true));
         } else {
           // Only stays if the body has no code either; otherwise the loop starts there.
           this.beginStep(fb, line);
@@ -1957,6 +1957,8 @@ class JavaBytecodeCompiler {
         fb.emitJmp(condLabel);
         fb.bindLabel(endLabel);
         regs.popScope();
+        if (hasOwnScope) regs.popScope();
+        else if (condNode !== null) regs.endScopeInBranch(this.patternVarNamesOutOfScope(condNode, false));
         return;
       }
 
@@ -2235,11 +2237,19 @@ class JavaBytecodeCompiler {
       selType = TYPE_INT;
     }
     this.emitNullCheck(fb, regs, selReg, selType, "Cannot switch on null reference");
+    // While the constants of an enum are created, its static fields do not hold them yet. So the
+    // numbers of the constants are compared, as in Java.
+    const enumClass = selType.kind === "class" ? this.classLayouts.get(selType.name) : undefined;
+    if (enumClass !== undefined) {
+      fb.emitABC(OpCode.GET_FIELD, selReg, selReg, enumClass.fieldIndices.get("$ordinal")!);
+      selType = TYPE_INT;
+    }
 
     const rules = switchBlock.children().filter((c) => c.kind === SyntaxKind.SwitchRule);
     const endLabel = fb.createLabel();
     const ruleLabels = rules.map(() => fb.createLabel());
-    let defaultLabel = endLabel;
+    // Without `default`, the cases of an expression name all constants: what fits none of the others is the last one.
+    let defaultLabel = result ? ruleLabels.at(-1)! : endLabel;
 
     // Emit dispatch table
     for (let i = 0; i < rules.length; i++) {
@@ -2252,8 +2262,8 @@ class JavaBytecodeCompiler {
       for (const caseExpr of label.children()) {
         const saved = regs.currentTop;
         const caseReg = regs.allocTemp();
-        const caseType = this.compileCaseLabel(fb, regs, caseExpr, caseReg);
         const eqReg = regs.allocTemp();
+        const caseType = this.compileCaseLabel(fb, regs, caseExpr, enumClass, caseReg);
         if (isStringType(selType)) {
           const win = regs.allocWindow(2);
           fb.emitABC(OpCode.MOV, win, selReg, 0);
@@ -2397,8 +2407,16 @@ class JavaBytecodeCompiler {
     fb: FunctionBuilder,
     regs: RegAllocator,
     label: SyntaxNode,
+    enumClass: ClassLayoutInfo | undefined,
     dst: number,
   ): JavaType {
+    if (enumClass !== undefined) {
+      const symbol = this.getResolvedSymbol(withoutParentheses(label));
+      const constant = enumClass.classSym.enumConstants?.find((c) => symbol?.kind === "field" && c.name === symbol.symbol.name);
+      if (constant === undefined) throw this.untranslated(label);
+      this.emitLoadInt(fb, dst, constant.ordinal);
+      return TYPE_INT;
+    }
     this.inCaseLabel = true;
     const type = this.compileExpression(fb, regs, label, dst);
     this.inCaseLabel = false;
@@ -2604,9 +2622,7 @@ class JavaBytecodeCompiler {
     if (sym.kind === "system_in") {
       const saved = regs.currentTop;
       const win = regs.allocWindow(1);
-      // A learner's own class `InputStream` is a different one.
-      const library = this.classLayouts.get("InputStream");
-      this.emitLoadInt(fb, win, library?.classSym.uri.startsWith("stdlib:") ? library.classId : STATICS_CLASS_ID);
+      this.emitLoadInt(fb, win, this.systemInClassId());
       fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.GET_SYSTEM_IN);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
@@ -4143,6 +4159,19 @@ class JavaBytecodeCompiler {
     return lhsType;
   }
 
+  /** The class of `System.in`. A learner's own class `InputStream` is a different one. */
+  private systemInClassId(): number {
+    const library = this.classLayouts.get("InputStream");
+    if (library?.classSym.uri.startsWith("stdlib:")) return library.classId;
+    const name = "java.io.InputStream";
+    const existing = this.classNamesById.indexOf(name);
+    if (existing >= 0) return existing;
+    this.classNamesById.push(name);
+    this.classFieldNamesById.push([]);
+    this.classFieldTypesById.push([]);
+    return this.pb.addClass(name, []);
+  }
+
   private emitTypeMatchJump(
     fb: FunctionBuilder,
     regs: RegAllocator,
@@ -4161,6 +4190,10 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfNz(tagReg, trueLabel);
       } else if (targetType.name === "String") {
         this.emitLoadInt(fb, expReg, 1000 + STRING_CLASS_ID);
+        fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
+        fb.emitJmpIfZero(diffReg, trueLabel);
+      } else if (targetType.name === "java.io.InputStream") {
+        this.emitLoadInt(fb, expReg, 1000 + this.systemInClassId());
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
         fb.emitJmpIfZero(diffReg, trueLabel);
       } else if (targetType.name === "Integer") {
@@ -4213,6 +4246,17 @@ class JavaBytecodeCompiler {
     regs.restoreTop(saved);
   }
 
+  /** Reserves registers for the pattern variables in the condition of `stmt`; `true` if the caller has to close their scope. */
+  private openPatternScope(regs: RegAllocator, stmt: SyntaxNode, cond: SyntaxNode): boolean {
+    const names = this.collectPatternVarNames(cond);
+    const isOwn = names.length > 0 && !this.model.bindsBehind(this.currentUri, stmt);
+    if (isOwn) regs.pushScope();
+    for (const name of names) {
+      if (isOwn || regs.tryLookupLocal(name) === undefined) regs.bindLocal(name);
+    }
+    return isOwn;
+  }
+
   private collectPatternVarNames(expr: SyntaxNode): string[] {
     const out: string[] = [];
     const visit = (n: SyntaxNode): void => {
@@ -4254,27 +4298,6 @@ class JavaBytecodeCompiler {
     };
     const names = inScope(cond, outcome);
     return this.collectPatternVarNames(cond).filter((name) => !names.includes(name));
-  }
-
-  private cannotCompleteNormally(stmt: SyntaxNode): boolean {
-    switch (stmt.kind) {
-      case SyntaxKind.ReturnStmt:
-      case SyntaxKind.ThrowStmt:
-      case SyntaxKind.BreakStmt:
-      case SyntaxKind.ContinueStmt:
-      case SyntaxKind.YieldStmt:
-        return true;
-      case SyntaxKind.Block:
-      case SyntaxKind.SynchronizedStmt:
-        return stmt.children().some((c) => this.cannotCompleteNormally(c));
-      case SyntaxKind.IfStmt: {
-        const ch = stmt.children();
-        if (ch.length < 3) return false;
-        return this.cannotCompleteNormally(ch[1]!) && this.cannotCompleteNormally(ch[2]!);
-      }
-      default:
-        return false;
-    }
   }
 
   private compileInstanceofExpr(

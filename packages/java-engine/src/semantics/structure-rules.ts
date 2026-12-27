@@ -29,8 +29,8 @@ const FORBIDDEN_COMPONENTS: ReadonlySet<string> = new Set([
   "clone", "finalize", "getClass", "hashCode", "notify", "notifyAll", "toString", "wait",
 ]);
 
-/** Words with a meaning of their own that cannot be the name of a class (JLS §3.9). */
-const FORBIDDEN_CLASS_NAMES: ReadonlySet<string> = new Set(["var", "yield", "record", "sealed", "permits"]);
+/** Words with a meaning of their own that cannot be the name of a class or type parameter (JLS §3.9). */
+export const FORBIDDEN_TYPE_NAMES: ReadonlySet<string> = new Set(["var", "yield", "record", "sealed", "permits"]);
 
 function modifierOf(declaration: SyntaxNode, kinds: readonly TokenKind[]): SyntaxToken | undefined {
   return declaration
@@ -58,7 +58,7 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   const report = (place: { readonly span: TextSpan; readonly nodeId: number }, jlsRef: string, headline: string, message: string): void => {
     problems.push({ span: place.span, nodeId: place.nodeId, headline, message, jlsRef });
   };
-  if (FORBIDDEN_CLASS_NAMES.has(cls.name)) {
+  if (FORBIDDEN_TYPE_NAMES.has(cls.name)) {
     report(cls, "JLS §8.1", `Eine Klasse darf nicht '${cls.name}' heißen.`, "Das Wort hat in Java schon eine Bedeutung. Nimm einen anderen Namen.");
   }
   for (const names of [cls.interfaceNames, cls.permits ?? []]) {

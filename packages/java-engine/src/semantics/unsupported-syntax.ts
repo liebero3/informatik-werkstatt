@@ -207,12 +207,17 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
     case SyntaxKind.ConstructorDecl:
       return hasChild(node, SyntaxKind.TypeParameterList) ? GENERIC_METHOD : null;
 
-    case SyntaxKind.TypeParameter:
+    case SyntaxKind.TypeParameter: {
+      const name = node.tokens().find((t) => t.kind === TokenKind.Identifier)?.text;
+      if (name === "String" || name === "Object") {
+        return { feature: `einen Typparameter mit dem Namen '${name}'`, advice: `Er würde die Klasse '${name}' verdecken. Nimm einen anderen Namen, zum Beispiel 'T'.` };
+      }
       if (!hasToken(node, TokenKind.Amp)) return null;
       return {
         feature: "mehrere Schranken für einen Typparameter (&)",
         advice: "Nenne hinter 'extends' nur einen Typ.",
       };
+    }
 
     case SyntaxKind.RecordComponent:
       return hasToken(node, TokenKind.Ellipsis) ? VARIABLE_ARGUMENTS : null;
