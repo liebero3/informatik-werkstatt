@@ -42,8 +42,9 @@ export function hasEditableProgram(
   );
 }
 
+/** The closing sign is optional: searching for a missing one again and again takes minutes. */
 const JAVA_TEXT_AND_COMMENTS =
-  /"""(?:\\[\s\S]|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\/\/.*|\/\*[\s\S]*?\*\//g;
+  /"""(?:\\[\s\S]|[^\\])*?(?:"""|\\?$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g;
 
 /** Whether Java source contains `@Test`, with or without its package, outside comments and texts. */
 export function hasJUnitTest(source: string): boolean {

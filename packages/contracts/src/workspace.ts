@@ -226,6 +226,9 @@ export const AssignmentDetailSchema = Type.Object({
 });
 export type AssignmentDetail = Static<typeof AssignmentDetailSchema>;
 
+/** Limit for the task text of an assignment. */
+export const MAX_INSTRUCTIONS_LENGTH = 100_000;
+
 /**
  * Request body for `PATCH /api/v2/assignments/:assignmentId`.
  * Omitted fields stay unchanged; `null` clears an optional field.
@@ -242,7 +245,7 @@ export const UpdateAssignmentRequestSchema = Type.Object(
     templateSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
     continueFromSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
     dueAt: Type.Optional(Type.Union([IsoUtcTimestampSchema, Type.Null()])),
-    instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: MAX_INSTRUCTIONS_LENGTH })),
     starterFiles: Type.Optional(AssignmentStarterFilesSchema),
     /** Replaces all hints; an empty list removes them. */
     hints: Type.Optional(TaskHintsSchema),

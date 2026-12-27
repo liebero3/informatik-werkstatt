@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { CourseRole, ModuleKind, SchoolRole } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { SessionService } from "../auth/session-service.js";
-import { canManageCourse } from "../routes/courses.js";
+import { canManageCourse } from "../courses/assignment-access.js";
 
 const VALID_MODULE_KINDS: ReadonlySet<string> = new Set<ModuleKind>([
   "java",
