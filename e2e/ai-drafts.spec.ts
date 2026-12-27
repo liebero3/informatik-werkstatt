@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
 import { assertNoHorizontalOverflow, trackPageErrors, VIEWPORTS } from "./helpers.js";
 
 const SHARED_COURSE_SLUG = "2026-27/kl6-blocks";
@@ -106,6 +106,22 @@ async function rejectElsewhere(request: APIRequestContext, id: string, learner: 
   expect(rejected.status()).toBe(200);
 }
 
+/** A route handler that asks the server at once, but gives the page the answer only on `deliver`. */
+function holdBack() {
+  const fetched = Promise.withResolvers<void>();
+  const delivery = Promise.withResolvers<void>();
+  return {
+    fetched: fetched.promise,
+    deliver: async () => delivery.resolve(),
+    handler: async (route: Route) => {
+      const response = await route.fetch();
+      fetched.resolve();
+      await delivery.promise;
+      await route.fulfill({ response });
+    },
+  };
+}
+
 async function openInCockpit(page: Page, courseTitle: string, assignmentId: string): Promise<void> {
   await page.goto("/cockpit", { waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: /Dev-Login/i }).first().click();
@@ -152,6 +168,19 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
   await expect(group.getByText("Was passiert bei einem leeren Feld?")).toHaveCount(2);
   await writeText();
 
+  // The common text goes to the hints that were ticked when it was begun, and are still drafts.
+  await group.getByRole("button", { name: "Gemeinsamen Text schreiben" }).click();
+  await expect(group.getByText("Der Text gilt für 2 Hinweise.")).toBeVisible();
+  await expect(group.getByRole("checkbox", { name: "Ben B." })).toBeDisabled();
+  await rejectElsewhere(request, id, "Ben B.");
+  await group.getByRole("button", { name: "Text speichern" }).click();
+  await expect(group.getByText("Der Text gilt für 1 Hinweis.")).toBeVisible();
+  await group.getByRole("button", { name: "Abbrechen" }).click();
+  await page.getByText("Verworfen (1)").click();
+  await page.getByRole("button", { name: "Hinweis für Ben B. wiederherstellen" }).click();
+  await expect(group.getByRole("checkbox")).toHaveCount(2);
+  await expect(group.getByRole("checkbox", { name: "Ben B." })).toBeEnabled();
+
   // Somebody else rejects the hint while its text is being changed.
   await group.getByRole("button", { name: "Text für Ben B. ändern" }).click();
   await group.getByRole("textbox", { name: "Hinweis" }).fill("Mein halber Satz");
@@ -187,10 +216,18 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
   expect(await learnerHints.count()).toBe(1);
   await learner.unroute("**/ai-hints");
 
+  // An answer from before the hint was taken back arrives last.
+  const oldAnswer = holdBack();
+  await learner.route("**/ai-hints", oldAnswer.handler, { times: 1 });
+  await lookAgain();
+  await oldAnswer.fetched;
   await message.getByRole("button", { name: "Rückgängig" }).click();
   await expect(group.getByRole("checkbox")).toHaveCount(2);
   await lookAgain();
   await expect(learnerHints).toHaveCount(0);
+  await Promise.all([learner.waitForResponse("**/ai-hints"), oldAnswer.deliver()]);
+  await learner.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  expect(await learnerHints.count()).toBe(0);
   await expect(learner.getByRole("button", { name: "Mehr Ansichten" })).toHaveText("Mehr");
 
   await group.getByRole("checkbox", { name: "Ben B." }).check();
@@ -245,6 +282,8 @@ test("Plenumsvorschlag bringt eine Lösung auf den Beamer", async ({ page, conte
     page.getByRole("link", { name: "Beamer-Fenster öffnen" }).click(),
   ]);
   await expect(draft.getByRole("button", { name: /zeigen/ })).toHaveCount(2);
+  const inUse = holdBack();
+  await page.route("**/plenum-drafts/*", inUse.handler, { times: 1 });
   // Marks belong to the solution they were made for.
   await page.getByPlaceholder("z. B. 2, 5-8").fill("1");
   await expect(async () => {
@@ -255,7 +294,13 @@ test("Plenumsvorschlag bringt eine Lösung auf den Beamer", async ({ page, conte
   await expect(beamer.locator("body")).not.toContainText("Leitfrage");
   await expect(page.getByLabel("Lösung A auswählen").locator("option:checked")).toContainText("Lösung B");
 
+  // Hidden while the server is still noting that the suggestion is in use.
+  await inUse.fetched;
   await draft.getByRole("button", { name: "Ausblenden" }).click();
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 500)));
+  await Promise.all([page.waitForResponse("**/plenum-drafts/*"), inUse.deliver()]);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
   await expect(draft).toHaveCount(0);
+  await expect(page.getByText("Ausgeblendete Plenumsvorschläge (1)")).toBeVisible();
   expect(errors).toEqual([]);
 });

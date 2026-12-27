@@ -29,6 +29,7 @@ import {
   AI_OPT_OUT_SQL,
   ASSIGNMENT_ACCESS_SQL,
   belongsToUnfinishedExam,
+  nextHintVersion,
   type AssignmentAccessRow,
 } from "./agent.js";
 import { canManageCourse } from "./courses.js";
@@ -231,10 +232,8 @@ function changeHints<T extends { readonly issueId: string; readonly updatedAt: s
     if (row === undefined || row.updated_at !== hint.updatedAt || !update.allowed(stateOf(row))) {
       throw new RefusedError(DRAFTS_CHANGED);
     }
-    // Has to move even within a millisecond: it names the version, and an agent may replace a
-    // draft as long as it equals `created_at`.
-    const updatedAt = new Date(Math.max(Date.now(), Date.parse(row.updated_at) + 1)).toISOString();
-    write.run(...(update.values?.(hint) ?? []), updatedAt, row.id);
+    // Differs from `created_at` from now on, so that no agent replaces the hint.
+    write.run(...(update.values?.(hint) ?? []), nextHintVersion(row.updated_at), row.id);
   }
 }
 

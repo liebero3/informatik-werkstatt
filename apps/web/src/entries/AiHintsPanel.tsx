@@ -20,7 +20,10 @@ export function useReleasedAiHints(
       return;
     }
     let cancelled = false;
+    let lastRequest = 0;
+    let lastShown = 0;
     const load = async () => {
+      const request = ++lastRequest;
       const res = await apiFetch(
         `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(workspaceId)}/ai-hints`,
       );
@@ -28,7 +31,9 @@ export function useReleasedAiHints(
         return; // Overloaded or restarting: what is on display stays.
       }
       const loaded = res.ok ? ((await res.json()) as ReleasedAiHintsResponse).hints : [];
-      if (!cancelled) {
+      // Answers may overtake each other; an older one could bring back a hint that was withdrawn.
+      if (!cancelled && request > lastShown) {
+        lastShown = request;
         setHints(loaded);
       }
     };

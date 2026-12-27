@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type PlenumDraft,
@@ -30,7 +30,12 @@ export function PlenumDraftsPanel({
   const [error, setError] = useState<string | null>(null);
   const url = `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignmentId)}/plenum-drafts`;
 
-  const send = async (path: string, init?: RequestInit) => {
+  // One after the other: whoever shows a solution and then hides the suggestion wants it hidden.
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const send = (path: string, init?: RequestInit) => {
+    queue.current = queue.current.then(() => sendNow(path, init));
+  };
+  const sendNow = async (path: string, init?: RequestInit) => {
     setError(null);
     try {
       const res = await apiFetch(path, init);
@@ -47,12 +52,12 @@ export function PlenumDraftsPanel({
     }
   };
   useEffect(() => {
-    void send(url);
+    send(url);
     // The component is mounted anew for every assignment.
   }, []);
 
   const setStatus = (draft: PlenumDraft, status: PlenumDraftPatch["status"]) =>
-    void send(`${url}/${encodeURIComponent(draft.briefingId)}`, {
+    send(`${url}/${encodeURIComponent(draft.briefingId)}`, {
       method: "PATCH",
       body: JSON.stringify({ status } satisfies PlenumDraftPatch),
     });

@@ -240,24 +240,27 @@ function AiDraftsReview({
   const openEditor = (hints: readonly AiHintDraft[]) =>
     setEditing({ hints, title: hints[0]!.title ?? "", body: hints[0]!.body });
 
-  /** `drafts` are those of its group, in case the texts have changed since the editor was opened. */
-  const renderEditor = ({ hints, title, body }: Editing, drafts: readonly AiHintDraft[]) => (
+  const allHints = data?.groups.flatMap(({ hints }) => hints) ?? [];
+  // As they are now: somebody else may have decided or replaced some since the editor was opened.
+  const edited =
+    editing === null
+      ? []
+      : allHints.filter((hint) => hint.state === "open" && isSameHint(editing.hints, hint));
+
+  const renderEditor = ({ hints, title, body }: Editing) => (
     <form
       class="oide-ctrl-ai-editor"
       aria-label="Text ändern"
       onSubmit={(event) => {
         event.preventDefault();
-        const current = drafts.filter((draft) => isSameHint(hints, draft));
         void saveTexts(
-          current.map(({ issueId, updatedAt }) => ({ issueId, updatedAt, title, body })),
-          current,
+          edited.map(({ issueId, updatedAt }) => ({ issueId, updatedAt, title, body })),
+          edited,
         );
       }}
     >
       {hints.length > 1 ? (
-        <p class="oide-ctrl-subtitle">
-          Die {hints.length} ausgewählten Hinweise bekommen denselben Text.
-        </p>
+        <p class="oide-ctrl-subtitle">Der Text gilt für {countHints(edited.length)}.</p>
       ) : null}
       <label class="oide-ctrl-field">
         <span class="oide-ctrl-field-label">Überschrift (optional)</span>
@@ -295,13 +298,14 @@ function AiDraftsReview({
     </form>
   );
 
-  const renderDraft = (hint: AiHintDraft, drafts: readonly AiHintDraft[]) => (
+  const renderDraft = (hint: AiHintDraft, isGroupEdited: boolean) => (
     <li key={hint.issueId} class="oide-ctrl-ai-hint">
       <div class="oide-ctrl-row">
         <label class="oide-checkbox oide-ctrl-ai-tick">
           <input
             type="checkbox"
             checked={isTicked(hint)}
+            disabled={isGroupEdited}
             onChange={(e) =>
               setTicks({ ...ticks, [hint.issueId]: e.currentTarget.checked })
             }
@@ -323,7 +327,7 @@ function AiDraftsReview({
         <SafeMarkdown markdown={hint.body} />
       </div>
       {editing?.hints.length === 1 && editing.hints[0]!.issueId === hint.issueId ? (
-        renderEditor(editing, drafts)
+        renderEditor(editing)
       ) : (
         <div>
           <button
@@ -347,16 +351,18 @@ function AiDraftsReview({
     }
     const ticked = drafts.filter(isTicked);
     const label = group.label ?? "Einzelne Hinweise";
-    const isEdited =
-      editing !== null && drafts.some((draft) => isSameHint(editing.hints, draft));
+    const isEdited = drafts.some((draft) => isSameHint(edited, draft));
     return (
       <section key={group.clusterKey ?? ""} class="oide-ctrl-card" aria-label={label}>
         <div class="oide-ctrl-row" style={{ justifyContent: "space-between" }}>
           <h3 class="oide-ctrl-subheading">{label}</h3>
           <span class="oide-ctrl-badge">{countHints(drafts.length)}</span>
         </div>
-        <ul class="oide-ctrl-list">{drafts.map((hint) => renderDraft(hint, drafts))}</ul>
-        {isEdited && editing.hints.length > 1 ? renderEditor(editing, drafts) : null}
+        <ul class="oide-ctrl-list">{drafts.map((hint) => renderDraft(hint, isEdited))}</ul>
+        {/* An agent may have moved some of the hints to another group: still one editor. */}
+        {editing !== null && editing.hints.length > 1 && drafts.includes(edited[0]!)
+          ? renderEditor(editing)
+          : null}
         {isEdited ? (
           <p class="oide-ctrl-subtitle">
             Speichere den geänderten Text oder brich ab, bevor du Hinweise freigibst oder verwirfst.
@@ -395,12 +401,6 @@ function AiDraftsReview({
       </section>
     );
   };
-
-  const allHints = data?.groups.flatMap(({ hints }) => hints) ?? [];
-  // Somebody else may decide a hint while its text is being changed; its editor is gone then.
-  const isEditorGone =
-    editing !== null &&
-    !allHints.some((hint) => hint.state === "open" && isSameHint(editing.hints, hint));
 
   const renderHandled = (state: Exclude<AiHintState, "open">, title: string, action: string) => {
     const hints = allHints.filter((hint) => hint.state === state);
@@ -476,7 +476,7 @@ function AiDraftsReview({
         </div>
       ) : null}
 
-      {editing !== null && isEditorGone ? (
+      {editing !== null && edited.length === 0 ? (
         <section
           class="oide-ctrl-ai-editor"
           aria-label="Nicht gespeicherter Text"

@@ -344,6 +344,17 @@ describe("AI hints in the cockpit", () => {
     expect(late.body.code).toBe("drafts_changed");
     expect((await readHints()).map(({ state }) => state)).toEqual(["open", "open"]);
 
+    // The version moves on even if the clock does not: two changes may share a millisecond.
+    const ahead = new Date(Date.now() + 60_000).toISOString();
+    run("UPDATE workspace_issues SET created_at = ?, updated_at = ?", ahead, ahead);
+    for (const body of ["Dritter Text", "Vierter Text"]) {
+      const before = (await readHints())[1]!.updatedAt;
+      expect((await sendHints(emptyListHint(benId, { body }))).body.results).toMatchObject([
+        { status: "replaced" },
+      ]);
+      expect(Date.parse((await readHints())[1]!.updatedAt)).toBeGreaterThan(Date.parse(before));
+    }
+
     // Nor twice, nor in another assignment.
     const [annasHint] = await readHints();
     await decide("release", [annasHint!]);
