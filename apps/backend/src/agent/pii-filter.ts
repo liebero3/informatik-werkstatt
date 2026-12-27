@@ -777,13 +777,14 @@ export class SubmissionPseudonymizer {
         addRuns(this.fileRuns, content.text);
       }
     }
-    for (const text of texts) {
+    for (const report of texts) {
+      const { text } = readable(report, "");
       for (const run of text.normalize("NFC").match(RUN_RE) ?? []) {
         if (!this.fileRuns.has(run) && CAMEL_BORDER_RE.test(run)) {
           this.pathRuns.add(run);
         }
       }
-      this.addMentionedPaths(readable(text, "").text);
+      this.addMentionedPaths(text);
     }
     const shownPaths = new Map(this.redactions.map((file) => [file.originalPath, file.path]));
     for (const path of paths) {

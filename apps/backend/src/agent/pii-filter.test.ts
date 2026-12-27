@@ -660,6 +660,15 @@ describe("pseudonymising submissions", () => {
     expect(redactReport(pseudonymizer, "BAUERLoesung.test1")).toBe("NACHNAME2Loesung.test1");
   });
 
+  it("hides deleted classes whose name is written with escapes", () => {
+    for (const name of ["Müller", "M\\u00fcller", "M&uuml;ller"]) {
+      const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+      expect(redactReport(pseudonymizer, `expected ${name}Loesung`)).toBe(
+        "expected Nachname2Loesung",
+      );
+    }
+  });
+
   it("stays fast on long reports about long files", () => {
     for (const [content, words] of [
       ["a".repeat(500_000), () => "aB"],

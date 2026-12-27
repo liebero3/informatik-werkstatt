@@ -36,7 +36,6 @@ import { sha256Hex } from "../auth/session-service.js";
 import type { BackendConfig } from "../config.js";
 import {
   fileModeOf,
-  initialWorkspaceFiles,
   readStarterFiles,
 } from "../courses/assignment-files.js";
 import type { DatabaseManager } from "../db/database-manager.js";
@@ -50,6 +49,7 @@ import {
   AI_OPT_OUT_SQL,
   ASSIGNMENT_ACCESS_SQL,
   LEARNER_SQL,
+  visibleStarterFiles,
   SUBMISSIONS_NOTICE,
   assignmentAccessParams,
   checkAssignmentAccess,
@@ -147,14 +147,6 @@ function readSubmissionHeads(db: DatabaseSync, assignmentId: number): readonly S
     }
   }
   return heads;
-}
-
-/** Today's files learners start with, without hidden tests. */
-function visibleStarterFiles(assignment: ResolvedAssignment) {
-  return initialWorkspaceFiles(
-    assignment.kind,
-    readStarterFiles({ config_json: assignment.configJson }),
-  ).filter((file) => fileModeOf(file) !== "hidden");
 }
 
 /** Whether a submission only has the starter files. A starter file that was deleted is no work. */

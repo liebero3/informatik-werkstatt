@@ -63,7 +63,11 @@ import {
   readAssignmentPeople,
   type Redaction,
 } from "../agent/pii-filter.js";
-import { fileModeOf, readStarterFiles } from "../courses/assignment-files.js";
+import {
+  fileModeOf,
+  initialWorkspaceFiles,
+  readStarterFiles,
+} from "../courses/assignment-files.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
 
@@ -379,17 +383,21 @@ interface SubmissionFile {
   readonly updatedAt: string;
 }
 
+/** Today's files learners start with, without hidden tests. */
+export function visibleStarterFiles(assignment: ResolvedAssignment) {
+  return initialWorkspaceFiles(
+    assignment.kind,
+    readStarterFiles({ config_json: assignment.configJson }),
+  ).filter((file) => fileModeOf(file) !== "hidden");
+}
+
 export function createSubmissionReader(
   db: DatabaseSync,
   assignment: ResolvedAssignment,
 ): SubmissionReader {
   const nameIndex = new NameIndex(readAssignmentPeople(db, assignment));
-  const starterPaths = new Set(
-    // Learners do not know the names of hidden tests: a file of the same name is their own.
-    readStarterFiles({ config_json: assignment.configJson })
-      .filter((file) => fileModeOf(file) !== "hidden")
-      .map((file) => file.path),
-  );
+  // Learners do not know the names of hidden tests: a file of the same name is their own.
+  const starterPaths = new Set(visibleStarterFiles(assignment).map((file) => file.path));
   const fileStmt = db.prepare(
     `SELECT id, path, content_text, content_sha256, updated_at, is_locked
        FROM workspace_files

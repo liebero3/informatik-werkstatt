@@ -368,6 +368,18 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect((await list()).assignments[0]!.title).toBe(title);
     });
 
+    it("names the default file like the submissions do", async () => {
+      run("UPDATE users SET last_name = 'Main' WHERE id = ?", ben.userId);
+      assignmentId = await createAssignment(courseId, "q1-lds/leer", { starterFiles: [] });
+      await open(anna);
+      const { files } = (await submissions()).submissions[0]!;
+      const { starterFiles } = await context();
+      expect(files.map((file) => [file.path.untrusted, file.content.untrusted])).toEqual(
+        starterFiles.map((file) => [file.path, file.content]),
+      );
+      expect(starterFiles[0]!.path).toBe("Main.java");
+    });
+
     it("replaces the names of course members", async () => {
       run(
         "UPDATE assignments SET instructions_md = 'Annabell beginnt.', title = 'Benedikts Schlange' WHERE id = ?",
