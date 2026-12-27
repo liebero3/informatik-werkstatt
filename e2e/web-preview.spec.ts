@@ -28,6 +28,10 @@ function inspector(page: Page) {
   return page.locator('section[aria-label="Bühne und Inspektor"]');
 }
 
+const FREE_WORKSHOP = "/app/werkstatt/web";
+const PROJECT_HTML =
+  '<!doctype html><html><head></head><body><h1>Seite</h1><script src="app.js"></script></body></html>';
+
 /** Creates web projects that differ only in app.js and returns their routes. */
 async function createProjects(page: Page, scripts: readonly string[]): Promise<string[]> {
   const loginResponse = page.waitForResponse(/\/api\/v2\/auth\/dev-login$/);
@@ -39,12 +43,8 @@ async function createProjects(page: Page, scripts: readonly string[]): Promise<s
       schema: "oide.web.v1",
       entryHtml: "index.html",
       files: [
-        {
-          path: "index.html",
-          mimeType: "text/html",
-          content:
-            '<!doctype html><html><head></head><body><h1>Seite</h1><script src="app.js"></script></body></html>',
-        },
+        { path: "index.html", mimeType: "text/html", content: PROJECT_HTML },
+        { path: "style.css", mimeType: "text/css", content: "" },
         { path: "app.js", mimeType: "text/javascript", content: script },
       ],
     };
@@ -64,8 +64,8 @@ async function createProjects(page: Page, scripts: readonly string[]): Promise<s
 
 /**
  * Presses buttons, replaces the text of the open file (steps starting with "type:") and opens
- * projects (steps starting with "/") the way the browser's back button does, so the web view
- * stays mounted. Works inside the page because Playwright's own input would wait for a sandbox
+ * projects (steps starting with "/") the way the browser's back button does. The web view stays
+ * mounted on the way from a project to the free workshop; between projects it is replaced. Works inside the page because Playwright's own input would wait for a sandbox
  * that an endless loop is blocking.
  */
 async function act(page: Page, ...steps: readonly string[]): Promise<void> {
@@ -253,6 +253,20 @@ test("Web: opening another project or template ends the running page", async ({ 
   await expect(body).toHaveText("Seite");
   await expect(page.getByText(RUN_HINT)).toBeVisible();
 
+  // And for the free workshop with these files, although the web view stays mounted.
+  await act(page, FREE_WORKSHOP);
+  await replaceFile(page, "index.html", PROJECT_HTML);
+  await replaceFile(page, "style.css", "");
+  await page.keyboard.press("Delete");
+  await replaceFile(page, "app.js", alpha);
+  await act(page, alphaRoute!);
+  await expect(body).toHaveText("Seite");
+  await runButton(page).click();
+  await expect(body).toContainText("ALPHA LÄUFT");
+  await act(page, FREE_WORKSHOP);
+  await expect(body).toHaveText("Seite");
+  await expect(page.getByText(RUN_HINT)).toBeVisible();
+
   // The same holds for loading a template.
   await act(page, alphaRoute!);
   await expect(body).toHaveText("Seite");
@@ -373,15 +387,25 @@ test("Web: an endless loop is not blamed on the project or template opened next"
       ["Vorschau startet neu…", LOOP_HINT],
     );
 
-    // 1. A run that is still pending must not start the JavaScript of the next project.
+    // 1. A run that is still pending must not start the JavaScript of the next project, whose
+    // preview works at once because it gets a new iframe.
     await act(page, loopRoute!);
     await expect(body).toHaveText("Seite");
     await act(page, "Ausführen", "Ausführen", betaRoute!);
-    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false]);
     await expect(page.getByText("Sandbox bereit")).toBeVisible();
     await expect(body).toHaveText("Seite");
     await page.waitForTimeout(600);
     await expect(body).toHaveText("Seite");
+    expect(await restarts.jsonValue()).toEqual([]);
+
+    // The free workshop keeps the blocked iframe, so its preview has to be restarted.
+    await act(page, loopRoute!);
+    await expect(body).toHaveText("Seite");
+    await act(page, "Ausführen", "Ausführen", FREE_WORKSHOP);
+    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false]);
+    await expect(page.getByText("Sandbox bereit")).toBeVisible();
+    await expect(innerPreview(page).locator("#toggle-btn")).toBeVisible();
+    await expect(page.getByText(RUN_HINT)).toBeVisible();
 
     // 2. The same holds for a template loaded while the loop is blocking.
     await act(page, loopRoute!);

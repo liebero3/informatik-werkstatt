@@ -22,6 +22,7 @@ import {
   inferMimeTypeFromPath,
   normalizeWebFilePath,
   parseWebProjectDocument,
+  resolveSandboxUrl,
   serializeWebProjectDocument,
   type WebProjectDocument,
   type WebProjectFile,
@@ -37,7 +38,7 @@ export interface WebWorkspaceViewProps {
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
-  /** Optional Zone-4 sandbox bootstrap URL or relative path. @default "/sandbox.html" */
+  /** Optional Zone-4 sandbox bootstrap URL or relative path. @default `resolveSandboxUrl()` */
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
@@ -426,7 +427,7 @@ export function WebWorkspaceView({
   fontSizePx,
   wordWrap,
   tabSize,
-  sandboxUrl = "/sandbox.html",
+  sandboxUrl = resolveSandboxUrl(),
   onChange,
   onEditorReady,
   onSecondarySlotChange,

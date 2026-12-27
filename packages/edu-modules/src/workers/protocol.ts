@@ -6,6 +6,7 @@
  */
 
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import type { SourceLocation } from "@oide/java-engine/bytecode";
 import type { CompilationUnitMode, Diagnostic, QuickFix } from "@oide/java-engine/contracts";
 import type { JavaExecutionExitStatus } from "@oide/java-engine/compiler";
 import type {
@@ -42,13 +43,31 @@ export interface WorkerSourceFile {
 
 // --- Java Execution Worker Protocol ---
 
-export interface JavaExecRunRequest extends WorkerMessageBase {
+/** Limits of a run started with "Ausführen"; the server grader has its own, lower limits. */
+export interface JavaRunLimits {
+  readonly timeLimitMs?: number;
+  /** Most bytecode instructions; default: no limit besides the time. */
+  readonly stepBudget?: number;
+}
+
+const DEFAULT_JAVA_TIME_LIMIT_MS = 10_000;
+
+/** The limits of a run, with the defaults for missing and impossible values. */
+export function resolveJavaRunLimits(limits: JavaRunLimits = {}): Required<JavaRunLimits> {
+  const valid = (value: number | undefined, fallback: number): number =>
+    value !== undefined && Number.isFinite(value) && value >= 0 ? value : fallback;
+  return {
+    timeLimitMs: valid(limits.timeLimitMs, DEFAULT_JAVA_TIME_LIMIT_MS),
+    stepBudget: valid(limits.stepBudget, Number.MAX_SAFE_INTEGER),
+  };
+}
+
+export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly kind: "java:run";
   readonly source: string;
   readonly uri?: string;
   readonly extraFiles?: readonly WorkerSourceFile[];
   readonly compilationMode?: CompilationUnitMode;
-  readonly stepBudget?: number;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
 }
@@ -72,6 +91,8 @@ export interface JavaExecRunPayload {
   readonly awaitingInput?: boolean;
   readonly inputPrompt?: string;
   readonly trap?: VmTrap;
+  /** Line of the learner's code that caused `trap`. */
+  readonly trapLocation?: SourceLocation;
   readonly stepsExecuted: number;
   readonly stagePackets: readonly CommandBatchPacket[];
   readonly hasStageOutput: boolean;
@@ -107,6 +128,8 @@ export interface PythonExecRunRequest extends WorkerMessageBase {
   readonly maxSteps?: number;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
+  /** Project files by path for `GridWorld.load(...)`. */
+  readonly files?: Readonly<Record<string, string>>;
 }
 
 export type PythonExecRequest = PythonExecRunRequest;

@@ -110,6 +110,10 @@ const OP_RET_VOID = 92;
 const OP_CALL_HOST = 93;
 const OP_HALT = 94;
 
+export const OUT_OF_MEMORY_MESSAGE =
+  "Der Speicher ist voll. Das Programm legt zu viele oder zu große Objekte, Listen oder Texte an. Vielleicht enthält es eine Endlosschleife.";
+
+const HOST_CALLS_PER_SLICE = 256;
 const TAG_UNINIT = ValueTag.UNINIT;
 const TAG_INT = ValueTag.INT;
 const TAG_LONG = ValueTag.LONG;
@@ -149,6 +153,19 @@ export const VmTrapKind = {
   InvalidFieldAccess: "InvalidFieldAccess",
   HostCallError: "HostCallError",
   AssertionFailedError: "AssertionFailedError",
+  UnsupportedOperationException: "UnsupportedOperationException",
+  PatternSyntaxException: "PatternSyntaxException",
+  DuplicateFormatFlagsException: "DuplicateFormatFlagsException",
+  FormatFlagsConversionMismatchException: "FormatFlagsConversionMismatchException",
+  IllegalFormatArgumentIndexException: "IllegalFormatArgumentIndexException",
+  IllegalFormatCodePointException: "IllegalFormatCodePointException",
+  IllegalFormatConversionException: "IllegalFormatConversionException",
+  IllegalFormatFlagsException: "IllegalFormatFlagsException",
+  IllegalFormatPrecisionException: "IllegalFormatPrecisionException",
+  IllegalFormatWidthException: "IllegalFormatWidthException",
+  MissingFormatArgumentException: "MissingFormatArgumentException",
+  MissingFormatWidthException: "MissingFormatWidthException",
+  UnknownFormatConversionException: "UnknownFormatConversionException",
 } as const;
 
 export type VmTrapKindValue = (typeof VmTrapKind)[keyof typeof VmTrapKind];
@@ -524,6 +541,8 @@ export class RegisterVm {
 
   // Re-entrancy guard
   private inHostCall = false;
+  /** Host calls until `runSlice` returns; 0 = unlimited (all other run modes). */
+  private hostCallsLeft = 0;
 
   // Time-travel debug delta ringbuffer
   private readonly deltaRing: DeltaRingBuffer;
@@ -691,6 +710,8 @@ export class RegisterVm {
    * active call frames `0..callDepth`.
    */
   collectGarbage(): number {
+    // Nearly full memory means one collection per few objects: let the caller check the clock.
+    this.requestYield();
     const functions = this.functions;
     const frameFuncId = this.frameFuncId;
     const frameRegBase = this.frameRegBase;
@@ -795,6 +816,11 @@ export class RegisterVm {
     this.inHostCall = true;
     try {
       ret = hostFn(ctx);
+      if (ret.kind === "trap" && ret.trapKind === VmTrapKind.OutOfMemoryError) {
+        // Host allocations never collect garbage themselves: free unused objects, then retry.
+        this.collectGarbage();
+        ret = hostFn(ctx);
+      }
     } catch (err: unknown) {
       if (err instanceof VmReentrancyError) {
         throw err;
@@ -846,6 +872,23 @@ export class RegisterVm {
       }
     }
     return { kind: "ok" };
+  }
+
+  /**
+   * Like `runFast`, but also returns (with `VmYield.StepLimit`) after at most
+   * `HOST_CALLS_PER_SLICE` host calls or when a host function calls `requestYield()`.
+   * Lets the caller check clock and memory between slices.
+   */
+  runSlice(stepBudget: number): VmRunResult {
+    this.hostCallsLeft = HOST_CALLS_PER_SLICE;
+    const result = this.runFast(stepBudget);
+    this.hostCallsLeft = 0;
+    return result;
+  }
+
+  /** Ends the current `runSlice` after the running instruction; no effect in other run modes. */
+  requestYield(): void {
+    if (this.hostCallsLeft > 0) this.hostCallsLeft = 1;
   }
 
   // -------------------------------------------------------------------------
@@ -1471,12 +1514,13 @@ export class RegisterVm {
             this.collectGarbage();
             obj = heap.allocObject(layout);
             if (obj === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           regsNum[dst] = obj.objId;
           regsTag[dst] = TAG_REF;
+          if (this.hostCallsLeft === 1) stepBudget = steps;
           pc += 1;
           break;
         }
@@ -1557,12 +1601,13 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocIntArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           regsNum[dst] = arr.objId;
           regsTag[dst] = TAG_REF;
+          if (this.hostCallsLeft === 1) stepBudget = steps;
           pc += 1;
           break;
         }
@@ -1591,12 +1636,13 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocDoubleArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           regsNum[dst] = arr.objId;
           regsTag[dst] = TAG_REF;
+          if (this.hostCallsLeft === 1) stepBudget = steps;
           pc += 1;
           break;
         }
@@ -1625,12 +1671,13 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocRefArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           regsNum[dst] = arr.objId;
           regsTag[dst] = TAG_REF;
+          if (this.hostCallsLeft === 1) stepBudget = steps;
           pc += 1;
           break;
         }
@@ -1805,12 +1852,13 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocLongArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
           regsNum[dst] = arr.objId;
           regsTag[dst] = TAG_REF;
+          if (this.hostCallsLeft === 1) stepBudget = steps;
           pc += 1;
           break;
         }
@@ -1994,6 +2042,7 @@ export class RegisterVm {
               ...(hostResult.prompt !== undefined ? { inputPrompt: hostResult.prompt } : {}),
             };
           }
+          if (this.hostCallsLeft > 0 && --this.hostCallsLeft === 0) stepBudget = steps;
           pc += 1;
           break;
         }
@@ -2672,7 +2721,7 @@ export class RegisterVm {
             this.collectGarbage();
             obj = heap.allocObject(layout);
             if (obj === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap object quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -2760,7 +2809,7 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocIntArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -2787,7 +2836,7 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocDoubleArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -2814,7 +2863,7 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocRefArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);
@@ -2995,7 +3044,7 @@ export class RegisterVm {
             this.collectGarbage();
             arr = heap.allocLongArray(len);
             if (arr === null) {
-              return failTrap(VmTrapKind.OutOfMemoryError, "Heap quota exceeded");
+              return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
           }
           const dst = regBase + ((instr >>> 8) & 0xff);

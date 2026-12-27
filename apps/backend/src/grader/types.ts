@@ -1,9 +1,16 @@
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
-import type { BlockProgramDocument } from "@oide/edu-modules/blocks";
+import type { BlockProgramDocument } from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
 
-export type GraderEngine = "java" | "python" | "blocks" | "automata" | "sql";
+const GRADER_ENGINES = ["java", "python", "blocks", "automata", "sql"] as const;
+
+export type GraderEngine = (typeof GRADER_ENGINES)[number];
+
+/** Web pages and structograms are not graded automatically. */
+export function isGraderEngine(kind: string): kind is GraderEngine {
+  return (GRADER_ENGINES as readonly string[]).includes(kind);
+}
 
 export type NonSqliteGraderEngine = Exclude<GraderEngine, "sql">;
 
@@ -14,7 +21,9 @@ export type UnifiedGraderErrorCode =
   | "payload_too_large"
   | "crashed"
   | "grader_busy"
-  | "invalid_request";
+  | "invalid_request"
+  /** The hidden tests of the assignment check nothing. */
+  | "hidden_tests_invalid";
 
 export const MAX_GRADE_PAYLOAD_BYTES = 1 * 1024 * 1024; // 1 MiB
 
@@ -31,6 +40,8 @@ export interface JavaGraderSourceFile {
   readonly path: string;
   readonly content: string;
   readonly hidden?: boolean;
+  /** Read-only file of the assignment; learners must not declare its classes again. */
+  readonly locked?: boolean;
 }
 
 export interface JavaGradeRequest {
@@ -54,6 +65,8 @@ export interface PythonHiddenAssertion {
 export interface PythonGradeRequest {
   readonly engine: "python";
   readonly source: string;
+  /** Visible project files by path for `GridWorld.load(...)`. Never contains hidden test files. */
+  readonly files?: Readonly<Record<string, string>>;
   readonly maxSteps?: number;
   readonly timeoutMs?: number;
   readonly expectedStdout?: string;
@@ -72,6 +85,8 @@ export interface BlocksGradeRequest {
   readonly turtleAssertions?: TurtleAssertions;
   readonly gridGoalRequired?: boolean;
   readonly forbidCollisions?: boolean;
+  /** Expectations come from a hidden test: only report whether they are met. */
+  readonly hiddenExpectations?: boolean;
 }
 
 export interface AutomataGradeRequest {
@@ -81,6 +96,8 @@ export interface AutomataGradeRequest {
   readonly wordTests?: readonly WordTestCase[];
   readonly maxStates?: number;
   readonly timeoutMs?: number;
+  /** The reference comes from a hidden test: no counterexample. */
+  readonly hiddenReference?: boolean;
 }
 
 export interface SqlGradeRequest {
@@ -137,6 +154,25 @@ export interface UnifiedGradeResponse {
   readonly durationMs: number;
   readonly errorCode?: UnifiedGraderErrorCode;
   readonly errorMessage?: string;
+}
+
+/** Whether a request carries hidden tests, so internal error texts might quote them. */
+export function usesHiddenTests(request: UnifiedGradeRequest): boolean {
+  switch (request.engine) {
+    case "java":
+      return request.files.some((file) => file.hidden === true);
+    case "python":
+      return (request.hiddenAssertions?.length ?? 0) > 0;
+    case "blocks":
+      return request.hiddenExpectations === true;
+    case "automata":
+      return (
+        request.hiddenReference === true ||
+        (request.wordTests?.some((test) => test.hidden === true) ?? false)
+      );
+    case "sql":
+      return request.datasets?.some((dataset) => dataset.hidden === true) ?? false;
+  }
 }
 
 /**

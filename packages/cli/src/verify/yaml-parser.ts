@@ -142,6 +142,67 @@ function findMappingColon(text: string): number {
   return -1;
 }
 
+/** Sets a mapping entry; duplicate keys are an error in YAML 1.2 (section 3.2.1.1). */
+function setUniqueKey(
+  map: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  lineNo: number,
+): void {
+  if (Object.hasOwn(map, key)) {
+    throw new Error(`Duplicate mapping key '${key}' at line ${lineNo}`);
+  }
+  map[key] = value;
+}
+
+interface BlockScalarHeader {
+  readonly folded: boolean;
+  readonly chomping: "strip" | "clip" | "keep";
+  readonly indentIndicator: number | null;
+}
+
+/** Parses `|` / `>` with optional chomping and indentation indicators in either order. */
+function parseBlockScalarHeader(text: string): BlockScalarHeader | null {
+  const match = /^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?$/.exec(text);
+  if (match === null) {
+    return null;
+  }
+  const chomp = match[2] ?? match[5];
+  const digit = match[3] ?? match[4];
+  return {
+    folded: match[1] === ">",
+    chomping: chomp === "-" ? "strip" : chomp === "+" ? "keep" : "clip",
+    indentIndicator: digit !== undefined ? Number(digit) : null,
+  };
+}
+
+/**
+ * Folds the lines of a `>` scalar: single line breaks become spaces, blank lines stay as line
+ * breaks, and more-indented lines keep the breaks around them.
+ */
+function foldLines(lines: readonly string[]): string {
+  let out = "";
+  let previous: string | null = null;
+  let blanks = 0;
+  for (const line of lines) {
+    if (line.length === 0) {
+      blanks += 1;
+      continue;
+    }
+    if (previous === null) {
+      out += "\n".repeat(blanks);
+    } else if (/^[ \t]/.test(previous) || /^[ \t]/.test(line)) {
+      out += "\n".repeat(blanks + 1);
+    } else {
+      out += blanks === 0 ? " " : "\n".repeat(blanks);
+    }
+    out += line;
+    previous = line;
+    blanks = 0;
+  }
+  return out;
+}
+
 function unquoteKey(raw: string): string {
   const trimmed = raw.trim();
   let key: string;
@@ -159,7 +220,7 @@ function unquoteKey(raw: string): string {
   return assertSafeKey(key);
 }
 
-function parseScalar(raw: string, depth: number): unknown {
+function parseScalar(raw: string, depth: number, lineNo: number): unknown {
   assertDepth(depth);
   const trimmed = raw.trim();
   if (trimmed.length === 0 || trimmed === "null" || trimmed === "~") {
@@ -179,7 +240,7 @@ function parseScalar(raw: string, depth: number): unknown {
     const inner = trimmed.slice(1, -1).trim();
     if (inner.length === 0) return [];
     return splitTopLevel(inner, ",").map((item) =>
-      parseScalar(item, depth + 1),
+      parseScalar(item, depth + 1, lineNo),
     );
   }
 
@@ -193,8 +254,8 @@ function parseScalar(raw: string, depth: number): unknown {
         throw new Error(`Invalid inline mapping entry: '${entry.trim()}'`);
       }
       const k = unquoteKey(entry.slice(0, colonIdx));
-      const v = parseScalar(entry.slice(colonIdx + 1), depth + 1);
-      obj[k] = v;
+      const v = parseScalar(entry.slice(colonIdx + 1), depth + 1, lineNo);
+      setUniqueKey(obj, k, v, lineNo);
     }
     return obj;
   }
@@ -220,40 +281,43 @@ export function parseYamlSubset(source: string): unknown {
   }
 
   const rawLines = source.replace(/\r\n/g, "\n").split("\n");
-  const lines: RawLine[] = [];
-  for (let i = 0; i < rawLines.length; i += 1) {
-    const line = rawLines[i]!;
-    const stripped = stripInlineComment(line);
-    if (
-      stripped.trim().length === 0 ||
-      stripped.trim() === "---" ||
-      stripped.trim() === "..."
-    ) {
-      continue;
-    }
-    let indent = 0;
-    while (indent < stripped.length && stripped[indent] === " ") {
-      indent += 1;
-    }
-    if (stripped[indent] === "\t") {
-      throw new Error(`Tab indentation is not allowed in YAML (line ${i + 1})`);
-    }
-    lines.push({
-      lineNo: i + 1,
-      indent,
-      text: stripped.slice(indent),
-    });
-  }
-
-  if (lines.length === 0) {
-    return null;
+  if (rawLines.at(-1) === "") {
+    rawLines.pop(); // Line break at the end of the file, not an extra blank line.
   }
 
   let cursor = 0;
+  // Logical line at the cursor. Built on demand: only the parser knows whether a raw line is
+  // structure (comments and blank lines are skipped) or block scalar text (kept verbatim).
+  let current: RawLine | undefined;
+
+  function peekLine(): RawLine | undefined {
+    while (current === undefined && cursor < rawLines.length) {
+      const stripped = stripInlineComment(rawLines[cursor]!);
+      const trimmed = stripped.trim();
+      if (trimmed.length === 0 || trimmed === "---" || trimmed === "...") {
+        cursor += 1;
+        continue;
+      }
+      let indent = 0;
+      while (stripped[indent] === " ") {
+        indent += 1;
+      }
+      if (stripped[indent] === "\t") {
+        throw new Error(`Tab indentation is not allowed in YAML (line ${cursor + 1})`);
+      }
+      current = { lineNo: cursor + 1, indent, text: stripped.slice(indent) };
+    }
+    return current;
+  }
+
+  function advance(): void {
+    cursor += 1;
+    current = undefined;
+  }
 
   function parseBlock(minIndent: number, depth: number): unknown {
     assertDepth(depth);
-    const first = lines[cursor];
+    const first = peekLine();
     if (first === undefined || first.indent < minIndent) {
       return null;
     }
@@ -263,33 +327,49 @@ export function parseYamlSubset(source: string): unknown {
     if (findMappingColon(first.text) >= 0) {
       return parseMapping(first.indent, depth);
     }
-    cursor += 1;
-    return parseScalar(first.text, depth);
+    advance();
+    return parseScalar(first.text, depth, first.lineNo);
   }
 
-  function parseBlockScalar(parentIndent: number, folded: boolean): string {
-    const parts: string[] = [];
-    let scalarIndent: number | null = null;
-    while (cursor < lines.length) {
-      const line = lines[cursor]!;
-      if (line.indent <= parentIndent) {
-        break;
+  /** Reads the raw lines of a block scalar whose header line was just consumed. */
+  function parseBlockScalar(parentIndent: number, header: BlockScalarHeader): string {
+    let blockIndent =
+      header.indentIndicator !== null ? parentIndent + header.indentIndicator : null;
+    const content: string[] = [];
+    while (cursor < rawLines.length) {
+      const raw = rawLines[cursor]!;
+      const lineIndent = raw.length - raw.replace(/^ +/, "").length;
+      const isBlank = lineIndent === raw.length;
+      if (!isBlank) {
+        if (blockIndent === null && lineIndent > parentIndent) {
+          blockIndent = lineIndent;
+        }
+        if (blockIndent === null || lineIndent < blockIndent) {
+          break;
+        }
       }
-      if (scalarIndent === null) {
-        scalarIndent = line.indent;
-      }
-      const prefixSpaces = Math.max(0, line.indent - scalarIndent);
-      parts.push(" ".repeat(prefixSpaces) + line.text);
-      cursor += 1;
+      content.push(blockIndent === null ? "" : raw.slice(blockIndent));
+      advance();
     }
-    return folded ? parts.join(" ") : parts.join("\n");
+
+    let end = content.length;
+    while (end > 0 && content[end - 1] === "") {
+      end -= 1;
+    }
+    const trailingBlanks = content.length - end;
+    const text = header.folded
+      ? foldLines(content.slice(0, end))
+      : content.slice(0, end).join("\n");
+    if (header.chomping === "keep") {
+      return text + "\n".repeat(trailingBlanks + (end > 0 ? 1 : 0));
+    }
+    return header.chomping === "clip" && end > 0 ? `${text}\n` : text;
   }
 
   function parseSequence(seqIndent: number, depth: number): unknown[] {
     assertDepth(depth);
     const arr: unknown[] = [];
-    while (cursor < lines.length) {
-      const line = lines[cursor]!;
+    for (let line = peekLine(); line !== undefined; line = peekLine()) {
       if (line.indent < seqIndent) {
         break;
       }
@@ -302,55 +382,22 @@ export function parseYamlSubset(source: string): unknown {
         break;
       }
 
-      const rest = line.text === "-" ? "" : line.text.slice(2).trim();
-      cursor += 1;
-
+      const rest = line.text.slice(1).trimStart();
       if (rest.length === 0) {
+        advance();
         arr.push(parseBlock(seqIndent + 1, depth + 1));
         continue;
       }
-
-      const colonIdx = findMappingColon(rest);
-      if (colonIdx >= 0) {
-        const itemObj = createSafeMap();
-        const key = unquoteKey(rest.slice(0, colonIdx));
-        const valRaw = rest.slice(colonIdx + 1).trim();
-        const itemIndent = seqIndent + 2;
-
-        if (valRaw === "|" || valRaw === ">") {
-          itemObj[key] = parseBlockScalar(itemIndent, valRaw === ">");
-        } else if (valRaw.length === 0) {
-          itemObj[key] = parseBlock(itemIndent + 1, depth + 1);
-        } else {
-          itemObj[key] = parseScalar(valRaw, depth + 1);
-        }
-
-        // Parse sibling mapping keys belonging to this sequence object item.
-        while (cursor < lines.length) {
-          const next = lines[cursor]!;
-          if (next.indent < itemIndent) {
-            break;
-          }
-          if (next.indent === itemIndent && findMappingColon(next.text) >= 0) {
-            const cIdx = findMappingColon(next.text);
-            const k = unquoteKey(next.text.slice(0, cIdx));
-            const vRaw = next.text.slice(cIdx + 1).trim();
-            cursor += 1;
-            if (vRaw === "|" || vRaw === ">") {
-              itemObj[k] = parseBlockScalar(next.indent, vRaw === ">");
-            } else if (vRaw.length === 0) {
-              itemObj[k] = parseBlock(next.indent + 1, depth + 1);
-            } else {
-              itemObj[k] = parseScalar(vRaw, depth + 1);
-            }
-          } else {
-            break;
-          }
-        }
-        arr.push(itemObj);
-      } else {
-        arr.push(parseScalar(rest, depth + 1));
+      const header = parseBlockScalarHeader(rest);
+      if (header !== null) {
+        advance();
+        arr.push(parseBlockScalar(seqIndent, header));
+        continue;
       }
+      // Compact form (`- key: value`): the item starts on this line, right after the dash.
+      const itemIndent = seqIndent + line.text.length - rest.length;
+      current = { lineNo: line.lineNo, indent: itemIndent, text: rest };
+      arr.push(parseBlock(itemIndent, depth + 1));
     }
     return arr;
   }
@@ -361,8 +408,7 @@ export function parseYamlSubset(source: string): unknown {
   ): Record<string, unknown> {
     assertDepth(depth);
     const obj = createSafeMap();
-    while (cursor < lines.length) {
-      const line = lines[cursor]!;
+    for (let line = peekLine(); line !== undefined; line = peekLine()) {
       if (line.indent < mapIndent) {
         break;
       }
@@ -377,30 +423,37 @@ export function parseYamlSubset(source: string): unknown {
       }
       const key = unquoteKey(line.text.slice(0, colonIdx));
       const valRaw = line.text.slice(colonIdx + 1).trim();
-      cursor += 1;
-
-      if (valRaw === "|" || valRaw === ">") {
-        obj[key] = parseBlockScalar(mapIndent, valRaw === ">");
-      } else if (valRaw.length === 0) {
-        const next = lines[cursor];
-        if (next === undefined || next.indent < mapIndent) {
-          obj[key] = null;
-        } else if (
-          next.indent === mapIndent &&
-          (next.text === "-" || next.text.startsWith("- "))
-        ) {
-          obj[key] = parseSequence(mapIndent, depth + 1);
-        } else if (next.indent > mapIndent) {
-          obj[key] = parseBlock(next.indent, depth + 1);
-        } else {
-          obj[key] = null;
-        }
-      } else {
-        obj[key] = parseScalar(valRaw, depth + 1);
-      }
+      advance();
+      setUniqueKey(obj, key, parseMappingValue(valRaw, mapIndent, depth + 1, line.lineNo), line.lineNo);
     }
     return obj;
   }
 
-  return parseBlock(lines[0]!.indent, 0);
+  function parseMappingValue(
+    valRaw: string,
+    mapIndent: number,
+    depth: number,
+    lineNo: number,
+  ): unknown {
+    const header = parseBlockScalarHeader(valRaw);
+    if (header !== null) {
+      return parseBlockScalar(mapIndent, header);
+    }
+    if (valRaw.length > 0) {
+      return parseScalar(valRaw, depth, lineNo);
+    }
+    const next = peekLine();
+    // The dashes of a nested sequence may sit at the same indentation as its key.
+    if (next?.indent === mapIndent && (next.text === "-" || next.text.startsWith("- "))) {
+      return parseSequence(mapIndent, depth);
+    }
+    return parseBlock(mapIndent + 1, depth);
+  }
+
+  const document = parseBlock(0, 0);
+  const leftover = peekLine();
+  if (leftover !== undefined) {
+    throw new Error(`Unexpected content at line ${leftover.lineNo}`);
+  }
+  return document;
 }
