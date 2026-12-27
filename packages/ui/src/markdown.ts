@@ -14,6 +14,7 @@ export type MarkdownBlockNode =
   | { readonly type: "heading"; readonly level: 1 | 2 | 3; readonly children: readonly MarkdownInlineNode[] }
   | { readonly type: "paragraph"; readonly children: readonly MarkdownInlineNode[] }
   | { readonly type: "code_block"; readonly language: string; readonly code: string }
+  | { readonly type: "rule" }
   | { readonly type: "quote"; readonly children: readonly MarkdownBlockNode[] }
   | {
       readonly type: "list";
@@ -60,44 +61,38 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
   return parsed.href;
 }
 
-/** Start of an operand: a word, bracket, code span or number. */
-const OPERAND_START_RE = /^(?:[\p{L}_([`]|[-+.]?\p{N})/u;
-/** End of an operand: a word, bracket or code span. */
-const OPERAND_END_RE = /[\p{L}\p{N}_)\]`]/u;
-const STRAIGHT_QUOTE_RE = /["']/;
-/** Python string prefix such as in `f"..."` and `rb'...'`. */
-const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/iu;
-/** What follows the quote in `r'\\d'` or `r'.*'`, but not in `f'(x)` or at the end of `f'.`. */
-const STRING_START_RE = /^(?:[^\s.(),;:!?=*]|\.\S)/;
-/** Bold punctuation such as `**;**` or `**(**`; its brackets are not part of a pair. */
-const BOLD_SYMBOLS_RE = /\*\*([^\p{L}\p{N}\s*`"'„“”]+)\*\*(?![\p{L}\p{N}*/])/uy;
+/** Start of an operand: a word, bracket or number. */
+const OPERAND_START_RE = /^(?:[\p{L}_([]|[-+.]?\p{N})/u;
+/** End of an operand: a word or bracket. */
+const OPERAND_END_RE = /[\p{L}\p{N}_)\]]$/u;
 const WORD_RE = /^[\p{L}\p{N}_]+$/u;
 
-/** Bounds the nesting for input such as thousands of `> > > >` or `*a **b *c`. */
+/** Bounds the nesting for input such as thousands of `> > > >`, `((((` or `*a **b *c`. */
 const MAX_NESTING = 16;
-const MAX_SCOPES = 64;
-
-/** A pair of brackets or quotes. Emphasis never crosses it: `f(*args) und *alle*`. */
-interface Scope {
-  readonly closer: string;
-  readonly parent: Scope | null;
-  /** Position of the closing character; infinite as long as there is none. */
-  end: number;
-}
 
 const BRACKET_CLOSERS: Readonly<Record<string, string>> = { "(": ")", "[": "]", "{": "}" };
+
+/**
+ * Complete strings by their opening quote. Escaped quotes, code and the apostrophe in `geht's`
+ * do not end them.
+ */
+const STRING_RES: Readonly<Record<string, readonly RegExp[]>> = {
+  '"': [/"((?:\\.|`[^`]+`|[^"\\`])*)"/y],
+  "'": [/'((?:\\.|`[^`]+`|[^'\\`]|(?<=[\p{L}\p{N}])'(?=[\p{L}\p{N}]))*)'(?![\p{L}\p{N}(])/uy],
+  "„": [/„((?:`[^`]+`|[^„“”`])*)[“”]/y, /„((?:`[^`]+`|[^„“”"`])*)"/y],
+  "“": [/“((?:`[^`]+`|[^„“”`])*)”/y],
+};
+/** Python string prefix such as in `f'...'` and `rb'...'`. */
+const STRING_PREFIX_RE = /(?<![\p{L}\p{N}_])[bfr]{1,2}$/u;
+/** Bold punctuation such as `**;**` or `**(**`; its brackets are not part of a pair. */
+const BOLD_SYMBOLS_RE = /\*\*([^\p{L}\p{N}\s*`"'„“”]+)\*\*(?![\p{L}\p{N}*/])/uy;
 
 /** One to three asterisks that may start or end bold (2) and italic (1) text. */
 interface EmphasisMarker {
   readonly type: "marker";
   readonly length: number;
-  readonly canStart: boolean;
-  readonly canEnd: boolean;
-  /** The asterisks are part of a symbol such as `/*` and never a marker. */
-  readonly isLiteral: boolean;
-  /** Position in the input and innermost bracket or string around it. */
-  readonly position: number;
-  readonly scope: Scope;
+  canStart: boolean;
+  canEnd: boolean;
   /** Widths of the emphasis that ends or starts here, in source order. */
   readonly ends: (1 | 2)[];
   readonly starts: (1 | 2)[];
@@ -105,149 +100,119 @@ interface EmphasisMarker {
   unused: number;
 }
 
-type InlineToken = MarkdownInlineNode | EmphasisMarker;
-
-/**
- * Follows the open brackets and quotes. Straight quotes look the same at both ends, but
- * `"-"*20` is a product and `"**Text**"` is bold.
- */
-class ScopeTracker {
-  private readonly input: string;
-  private readonly open: Scope[] = [{ closer: "", parent: null, end: Infinity }];
-
-  constructor(input: string) {
-    this.input = input;
-  }
-
-  current(): Scope {
-    return this.open[this.open.length - 1]!;
-  }
-
-  /** Whether the straight quote `ch` was started but not ended yet. */
-  isQuoteOpen(ch: string): boolean {
-    return this.open.some((scope) => scope.closer === ch);
-  }
-
-  /** Has to be called for every character outside of code and links. */
-  visit(index: number): void {
-    const ch = this.input[index] ?? "";
-    const closer = BRACKET_CLOSERS[ch];
-    if (closer !== undefined) {
-      this.start(closer);
-    } else if (ch === ")" || ch === "]" || ch === "}") {
-      this.close(ch, index);
-    } else if (ch === "„") {
-      this.start('"'); // often closed by a straight quote
-    } else if (ch === "“" || ch === "”") {
-      this.close('"', index);
-    } else if (STRAIGHT_QUOTE_RE.test(ch)) {
-      // `geht's` and `f'(x)` contain an apostrophe and `5"` a unit, but `f'...'` is a string.
-      const next = this.input[index + 1] ?? "";
-      const startsString =
-        STRING_START_RE.test(this.input.slice(index + 1, index + 3)) &&
-        STRING_PREFIX_RE.test(this.input.slice(Math.max(0, index - 3), index));
-      const afterWord =
-        (ch === "'" ? WORD_RE : /\d/).test(this.input[index - 1] ?? "") && !startsString;
-      const isApostrophe = ch === "'" && afterWord && WORD_RE.test(next);
-      if (this.isQuoteOpen(ch) && !isApostrophe) {
-        this.close(ch, index);
-      } else if (!afterWord) {
-        this.start(ch);
-      }
-    }
-  }
-
-  private start(closer: string): void {
-    if (this.open.length < MAX_SCOPES) {
-      this.open.push({ closer, parent: this.current(), end: Infinity });
-    }
-  }
-
-  private close(closer: string, index: number): void {
-    const start = this.open.findLastIndex((scope) => scope.closer === closer);
-    if (start > 0) {
-      // Pairs inside that are still open were none, as in `(Rock 'n Roll)`.
-      this.open[start]!.end = index;
-      this.open.length = start;
-    }
-  }
+/** A complete string or pair of brackets. Emphasis never crosses it: `f(*args) und *alle*`. */
+interface InlineGroup {
+  readonly type: "group";
+  readonly isBracket: boolean;
+  readonly nodes: readonly MarkdownInlineNode[];
 }
 
-// Whether the asterisks belong to `/*`, `*/`, `<*>`, `"*"` or a path such as `/*.java`.
-function isSymbolPart(input: string, start: number, end: number): boolean {
-  const before = input[start - 1] ?? "";
-  const after = input[end] ?? "";
-  if (before === after && /[^\p{L}\p{N}_\s`]/u.test(before)) {
-    return true;
-  }
-  const slashEndsWord = /[^\s([{<"'„,;]/.test(input[start - 2] ?? "");
-  const wordFollowsSlash = /[^\s)\]}>"'“”.,;:!?]/.test(input[end + 1] ?? "");
-  // `src/*` and `src/*.java`, but `**src/**.` is bold.
-  const isWildcard = end - start === 1 && /^[\s.]?$/.test(after);
-  return (
-    (before === "/" && (isWildcard || !slashEndsWord)) ||
-    (after === "/" && !wordFollowsSlash)
-  );
-}
+type InlineToken = MarkdownInlineNode | InlineGroup | EmphasisMarker;
 
-/**
- * Emphasis starts before text, but not after an operand, and ends after text, but not before an
- * operand. So `a * b`, `COUNT(*)`, `a**n`, `2*(a + b)` and `f(*a,*b)` keep their asterisks.
- */
-function classifyMarker(
-  input: string,
-  start: number,
-  end: number,
-  scopes: ScopeTracker,
-): EmphasisMarker {
-  const before = input[start - 1] ?? "";
-  const after = input[end] ?? "";
-  const quoteBefore = STRAIGHT_QUOTE_RE.test(before);
-  const quoteAfter = STRAIGHT_QUOTE_RE.test(after);
-  const followsOperand = OPERAND_END_RE.test(before) || (quoteBefore && !scopes.isQuoteOpen(before));
-  const precedesOperand =
-    OPERAND_START_RE.test(input.slice(end, end + 2)) || (quoteAfter && !scopes.isQuoteOpen(after));
-  const followsText = /[^\s([{<„]/.test(before) && !(quoteBefore && scopes.isQuoteOpen(before));
-  // `**>= 50**` is bold, but `(**)` and `„**“` are symbols.
-  const isEnclosed = /^(?:\(\)|\[\]|\{\}|<>|„[“”]|[([{<„][,;])$/.test(before + after);
-  const precedesText =
-    (end - start === 1 ? /[^\s)\]},;]/ : /\S/).test(after) &&
-    !/^=\s/.test(input.slice(end, end + 2)) && // `x *= 2`
-    !isEnclosed &&
-    !(quoteAfter && scopes.isQuoteOpen(after));
-  const isLiteral = isSymbolPart(input, start, end);
-  return {
-    type: "marker",
-    length: end - start,
-    ends: [],
-    starts: [],
-    unused: end - start,
-    isLiteral,
-    position: start,
-    scope: scopes.current(),
-    // `**/*.ts` is a path.
-    canStart: !isLiteral && precedesText && !followsOperand && input.slice(end, end + 2) !== "/*",
-    // `**Achtung:**Text` is common although a space is missing.
-    canEnd: !isLiteral && followsText && (!precedesOperand || /[.:!?]/.test(before)),
-  };
+/** An open bracket and the tokens after it. */
+interface Frame {
+  readonly opener: string;
+  readonly closer: string;
+  readonly tokens: InlineToken[];
 }
 
 function appendNode<T extends { readonly type: string }>(
   target: (T | MarkdownInlineNode)[],
-  node: MarkdownInlineNode,
+  node: T | MarkdownInlineNode,
 ): void {
   const last = target.at(-1);
-  if (node.type === "text" && last?.type === "text" && "value" in last) {
+  if (node.type === "text" && "value" in node && last?.type === "text" && "value" in last) {
     target[target.length - 1] = { type: "text", value: last.value + node.value };
   } else {
     target.push(node);
   }
 }
 
-/** Splits the input into code, links, emphasis markers and the text between them. */
+/**
+ * Reads `f'` in `f'(x)* und *g'` as a prime, not as the start of a string: a prime is followed by
+ * a symbol, and the next quote is a prime of another single letter.
+ */
+function isPrime(before: string, content: string): boolean {
+  if (before.endsWith("f") && content.startsWith("(")) {
+    return true;
+  }
+  return (
+    !/^(?:[^\s.(),;:!?=*+/|-]|\.\S)/.test(content) &&
+    /(?<![\p{L}\p{N}])\p{L}$/u.test(content) &&
+    !/^[^*]*(?<![^\s([{])\*+[^\s*]/.test(content)
+  );
+}
+
+/** Returns the content of the string that starts at `index`, or `null` if there is none. */
+function matchString(input: string, index: number): string | null {
+  const quote = input[index] ?? "";
+  const before = input.slice(Math.max(0, index - 3), index);
+  const hasPrefix = quote === "'" && STRING_PREFIX_RE.test(before);
+  // `5"` is a unit, `Jens'` ends with an apostrophe.
+  if ((quote === '"' && /\d$/.test(before)) || (quote === "'" && !hasPrefix && /[\p{L}\p{N}_]$/u.test(before))) {
+    return null;
+  }
+  for (const pattern of STRING_RES[quote] ?? []) {
+    pattern.lastIndex = index;
+    const content = pattern.exec(input)?.[1];
+    if (content !== undefined) {
+      return hasPrefix && isPrime(before, content) ? null : content;
+    }
+  }
+  return null;
+}
+
+// Whether the asterisks belong to `/*`, `*/`, `<*>`, `|*|`, `java.util.*;` or a path such as `/*.java`.
+function isSymbolPart(input: string, start: number, end: number): boolean {
+  const before = input[start - 1] ?? "";
+  const after = input[end] ?? "";
+  if ((before === after && /[^\p{L}\p{N}_\s`]/u.test(before)) || before + after === "<>") {
+    return true;
+  }
+  if (end - start === 1 && before === "." && /[,:;]/.test(after)) {
+    return true;
+  }
+  const slashEndsWord = /[^\s([{<"'„,;]/.test(input[start - 2] ?? "");
+  const wordFollowsSlash = /[^\s)\]}>"'“”.,;:!?]/.test(input[end + 1] ?? "");
+  // `src/*` and `src/*.java`, but `**src/**.` is bold and `*src/*` is italic.
+  const isWildcard =
+    end - start === 1 &&
+    /^[\s.]?$/.test(after) &&
+    !/(?:^|[\s(])\*[^\s*/][^\s*]*$/.test(input.slice(Math.max(0, start - 80), start));
+  return (
+    (before === "/" && (isWildcard || !slashEndsWord)) ||
+    (after === "/" && !wordFollowsSlash) ||
+    (/^[\s([{]?$/.test(before) && input.slice(end, end + 2) === "/*")
+  );
+}
+
+/** Splits the input into code, links, strings, brackets, emphasis markers and the text between them. */
 function tokenizeInline(input: string): InlineToken[] {
-  const tokens: InlineToken[] = [];
-  const scopes = new ScopeTracker(input);
+  const root: Frame = { opener: "", closer: "", tokens: [] };
+  const frames = [root];
+  const add = (token: InlineToken): void => appendNode(frames.at(-1)!.tokens, token);
+  /** Turns the brackets from `index` on into text because they are never closed. */
+  const dissolveFrames = (index: number): void => {
+    for (const { opener, tokens } of frames.splice(index)) {
+      add({ type: "text", value: opener });
+      tokens.forEach(add);
+    }
+  };
+  const closeFrame = (closer: string): boolean => {
+    const index = frames.findLastIndex((frame) => frame.closer === closer);
+    if (index === -1) {
+      return false;
+    }
+    dissolveFrames(index + 1);
+    const { opener, tokens } = frames.pop()!;
+    addGroup(opener, resolveEmphasis(tokens, true), closer);
+    return true;
+  };
+  const addGroup = (opener: string, content: readonly MarkdownInlineNode[], closer: string): void => {
+    const nodes: MarkdownInlineNode[] = [{ type: "text", value: opener }];
+    [...content, { type: "text", value: closer } as const].forEach((node) => appendNode(nodes, node));
+    add({ type: "group", isBracket: opener in BRACKET_CLOSERS, nodes });
+  };
   let i = 0;
 
   while (i < input.length) {
@@ -257,30 +222,30 @@ function tokenizeInline(input: string): InlineToken[] {
     if (ch === "`") {
       const end = input.indexOf("`", i + 1);
       if (end > i + 1) {
-        tokens.push({ type: "code", value: input.slice(i + 1, end) });
+        add({ type: "code", value: input.slice(i + 1, end) });
         i = end + 1;
         continue;
       }
     }
 
     // Bold and italic: **text**, *text*
-    BOLD_SYMBOLS_RE.lastIndex = i;
-    const symbols = /[^\s(„]/.test(input[i - 1] ?? "") ? undefined : BOLD_SYMBOLS_RE.exec(input)?.[1];
-    if (symbols !== undefined) {
-      tokens.push({ type: "bold", children: [{ type: "text", value: symbols }] });
-      i += symbols.length + 4;
-      continue;
-    }
     if (ch === "*") {
+      BOLD_SYMBOLS_RE.lastIndex = i;
+      const symbols = /[^\s([{"'„“]/.test(input[i - 1] ?? "") ? undefined : BOLD_SYMBOLS_RE.exec(input)?.[1];
+      if (symbols !== undefined) {
+        add({ type: "bold", children: [{ type: "text", value: symbols }] });
+        i += symbols.length + 4;
+        continue;
+      }
       const start = i;
       while (input[i] === "*") {
         i += 1;
       }
       const length = i - start;
-      if (length <= 3) {
-        tokens.push(classifyMarker(input, start, i, scopes));
+      if (length <= 3 && !isSymbolPart(input, start, i)) {
+        add({ type: "marker", length, canStart: false, canEnd: false, ends: [], starts: [], unused: length });
       } else {
-        appendNode(tokens, { type: "text", value: "*".repeat(length) });
+        add({ type: "text", value: "*".repeat(length) });
       }
       continue;
     }
@@ -297,10 +262,10 @@ function tokenizeInline(input: string): InlineToken[] {
         if (closeParen !== -1 && (safeHref !== null || !isIndex)) {
           const label = input.slice(i + 1, closeBracket);
           if (safeHref !== null) {
-            tokens.push({ type: "link", href: safeHref, children: parseInlineMarkdown(label) });
+            add({ type: "link", href: safeHref, children: parseInlineMarkdown(label) });
           } else {
             // Unsafe protocol rejected: render only the plain label text, never a clickable link.
-            appendNode(tokens, { type: "text", value: label });
+            add({ type: "text", value: label });
           }
           i = closeParen + 1;
           continue;
@@ -308,20 +273,48 @@ function tokenizeInline(input: string): InlineToken[] {
       }
     }
 
-    scopes.visit(i);
-    appendNode(tokens, { type: "text", value: ch });
+    const content = matchString(input, i);
+    if (content !== null) {
+      const end = i + content.length + 1;
+      addGroup(ch, resolveEmphasis(tokenizeInline(content), true), input[end] ?? "");
+      i = end + 1;
+      continue;
+    }
+
     i += 1;
+    const closer = BRACKET_CLOSERS[ch];
+    if (closer !== undefined && frames.length <= MAX_NESTING) {
+      frames.push({ opener: ch, closer, tokens: [] });
+      continue;
+    }
+    // The first bracket of `**a) Text**)` ends nothing.
+    const isEnumerator =
+      ch === ")" &&
+      /\s[^()]*\)/y.test(input.slice(i)) &&
+      /(?:^|[\s(])\*{1,3}(?:[a-zA-Z]|\d{1,2})$/.test(input.slice(Math.max(0, i - 7), i - 1));
+    if (isEnumerator || !/[)\]}]/.test(ch) || !closeFrame(ch)) {
+      add({ type: "text", value: ch });
+    }
   }
-  return tokens;
+  dissolveFrames(1);
+  return root.tokens;
 }
 
-/** Innermost pair around the marker; brackets and quotes that are never closed do not count. */
-function closedScope(marker: EmphasisMarker): Scope {
-  let scope = marker.scope;
-  while (scope.end === Infinity && scope.parent !== null) {
-    scope = scope.parent;
-  }
-  return scope;
+/**
+ * Emphasis starts before text, but not after an operand, and ends after text, but not before an
+ * operand. So `a * b`, `COUNT(*)`, `a**n`, `2*(a + b)` and `f(*a,*b)` keep their asterisks.
+ */
+function classifyMarker(marker: EmphasisMarker, previous?: InlineToken, next?: InlineToken): void {
+  const before = previous?.type === "text" ? previous.value.slice(-1) : "";
+  const after = next?.type === "text" ? next.value.slice(0, 2) : "";
+  const followsOperand =
+    previous?.type === "group" || previous?.type === "code" || OPERAND_END_RE.test(before);
+  const precedesOperand = next?.type === "group" || next?.type === "code" || OPERAND_START_RE.test(after);
+  // `*, x` and `*= 2` are code, `**, **` is not.
+  const precedesText = !/^(?:\s|=\s)/.test(after) && !(marker.length === 1 && /^[)\]},;]/.test(after));
+  marker.canStart = next !== undefined && precedesText && !followsOperand;
+  // `**Achtung:**Text` is common although a space is missing.
+  marker.canEnd = previous !== undefined && !/\s/.test(before) && (!precedesOperand || /[.:!?]/.test(before));
 }
 
 /** Pairs start and end markers. An end marker belongs to the nearest start it fits. */
@@ -332,15 +325,9 @@ function matchMarkers(tokens: readonly InlineToken[]): void {
     if (token.type !== "marker") {
       continue;
     }
-    while (open.length > 0 && closedScope(open.at(-1)!).end < token.position) {
-      open.pop();
-    }
-    const scope = closedScope(token);
     while (token.canEnd && token.unused > 0) {
       const isBold = token.unused === 2 || (token.unused === 3 && open.at(-1)?.unused !== 1);
-      const index = open.findLastIndex(
-        (start) => (isBold ? start.unused >= 2 : start.unused !== 2) && closedScope(start) === scope,
-      );
+      const index = open.findLastIndex(({ unused }) => (isBold ? unused >= 2 : unused !== 2));
       const start = open[index];
       if (start === undefined) {
         break;
@@ -361,43 +348,126 @@ function matchMarkers(tokens: readonly InlineToken[]): void {
   }
 }
 
+/** Whether the text joined to `tokens[index - 1]` runs up to a space without another marker. */
+function endsBeforeMarker(tokens: readonly InlineToken[], index: number): boolean {
+  for (const token of tokens.slice(index, index + MAX_NESTING)) {
+    if (token.type === "marker") {
+      return false;
+    }
+    if (token.type === "text" && /\s/.test(token.value)) {
+      return true;
+    }
+  }
+  return true;
+}
+
 /**
  * Whether unpaired markers at `index` and `index + 2` surround a word or code span that is joined
- * to other text, such as `**P**redict`, `*f*(x)` or `Haus**auf**gabe`.
+ * to other text, such as `**P**redict`, `*f*(x)` or `Haus**auf**gabe`. With `onlyCertain` the
+ * word must not look like an operand of a longer passage, such as `**a**n + 1**`.
  */
-function surroundsJoinedWord(tokens: readonly InlineToken[], index: number, insideBold: boolean): boolean {
+function surroundsJoinedWord(
+  tokens: readonly InlineToken[],
+  index: number,
+  { onlyCertain, inGroup, insideBold }: Record<"onlyCertain" | "inGroup" | "insideBold", boolean>,
+): boolean {
   const [marker, word, end, next] = tokens.slice(index, index + 4);
   if (
     marker?.type !== "marker" ||
     end?.type !== "marker" ||
     marker.unused < marker.length ||
     end.unused < end.length ||
-    end.isLiteral
+    (word?.type !== "code" && word?.type !== "text")
   ) {
     return false;
   }
+  const isWord = WORD_RE.test(word.value);
   const textAfter = next?.type === "text" ? next.value : "";
   if (marker.canStart) {
-    return (
+    const isJoined =
       end.length >= marker.length &&
-      (word?.type === "code" || (word?.type === "text" && WORD_RE.test(word.value))) &&
+      (word.type === "code" || isWord) &&
       // `*p*2`, `*p*-1` and `[*a*n]` are calculations.
       !/^[-+.]?\p{N}/u.test(textAfter) &&
-      !(marker.length === 1 && marker.scope.closer !== "")
+      !(marker.length === 1 && inGroup);
+    if (!isJoined || !onlyCertain) {
+      return isJoined;
+    }
+    const isLong = word.type === "code" || word.value.length > 1;
+    const isCall = next?.type === "group" && next.isBracket && (isLong || marker.length === 1);
+    return (
+      !end.canEnd &&
+      end.length === marker.length &&
+      (isCall || (isLong ? /^\p{L}/u : /^\p{L}{2}/u).test(textAfter)) &&
+      endsBeforeMarker(tokens, index + 3)
     );
   }
   const previous = tokens[index - 1];
   // Two letters or more in every part, because `a**b**c` is a power.
   return (
+    !onlyCertain &&
     !insideBold &&
     marker.length === 2 &&
     end.length === 2 &&
     previous?.type === "text" &&
     /\p{L}{2}$/u.test(previous.value) &&
-    word?.type === "text" &&
+    word.type === "text" &&
     /^\p{L}{2,}$/u.test(word.value) &&
     (end.canEnd || /^\p{L}{2}/u.test(textAfter))
   );
+}
+
+/** Pairs the markers at `index` and `index + 2` with each other. */
+function pairJoinedWord(tokens: readonly InlineToken[], index: number): void {
+  const start = tokens[index] as EmphasisMarker;
+  const end = tokens[index + 2] as EmphasisMarker;
+  start.starts.push(...(start.length === 3 ? ([1, 2] as const) : [start.length === 2 ? 2 : 1] as const));
+  end.ends.push(...[...start.starts].reverse());
+  end.unused -= start.length;
+  start.unused = 0;
+}
+
+/** Builds the nodes of one level: the whole input or the content of one group. */
+function resolveEmphasis(tokens: readonly InlineToken[], inGroup: boolean): MarkdownInlineNode[] {
+  tokens.forEach((token, index) => {
+    if (token.type === "marker") {
+      classifyMarker(token, tokens[index - 1], tokens[index + 1]);
+    }
+  });
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (surroundsJoinedWord(tokens, i, { onlyCertain: true, inGroup, insideBold: false })) {
+      pairJoinedWord(tokens, i);
+    }
+  }
+  matchMarkers(tokens);
+
+  const root: MarkdownInlineNode[] = [];
+  const open: { readonly width: 1 | 2; readonly nodes: MarkdownInlineNode[] }[] = [];
+  const add = (node: MarkdownInlineNode): void => appendNode(open.at(-1)?.nodes ?? root, node);
+
+  tokens.forEach((token, index) => {
+    if (token.type === "group") {
+      token.nodes.forEach(add);
+      return;
+    }
+    if (token.type !== "marker") {
+      add(token);
+      return;
+    }
+    const insideBold = open.some(({ width }) => width === 2);
+    if (surroundsJoinedWord(tokens, index, { onlyCertain: false, inGroup, insideBold })) {
+      pairJoinedWord(tokens, index);
+    }
+    for (const width of token.ends) {
+      const nodes = open.pop()?.nodes ?? [];
+      add({ type: width === 2 ? "bold" : "italic", children: nodes });
+    }
+    if (token.unused > 0) {
+      add({ type: "text", value: "*".repeat(token.unused) });
+    }
+    token.starts.forEach((width) => open.push({ width, nodes: [] }));
+  });
+  return root;
 }
 
 /**
@@ -405,49 +475,7 @@ function surroundsJoinedWord(tokens: readonly InlineToken[], index: number, insi
  * Unmatched delimiters and raw HTML tags remain literal text nodes.
  */
 export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
-  const tokens = tokenizeInline(input);
-  matchMarkers(tokens);
-
-  const root: MarkdownInlineNode[] = [];
-  const open: { readonly width: 1 | 2; readonly nodes: MarkdownInlineNode[] }[] = [];
-  const add = (node: MarkdownInlineNode): void => appendNode(open.at(-1)?.nodes ?? root, node);
-  const start = (width: 1 | 2): void => void open.push({ width, nodes: [] });
-  const end = (): void => {
-    const emphasis = open.pop();
-    if (emphasis !== undefined) {
-      add({ type: emphasis.width === 2 ? "bold" : "italic", children: emphasis.nodes });
-    }
-  };
-
-  for (let i = 0; i < tokens.length; i += 1) {
-    const token = tokens[i];
-    if (token?.type !== "marker") {
-      if (token !== undefined) {
-        add(token);
-      }
-      continue;
-    }
-    const word = tokens[i + 1];
-    const wordEnd = tokens[i + 2];
-    const insideBold = open.some(({ width }) => width === 2);
-    if (word?.type !== "marker" && word !== undefined && surroundsJoinedWord(tokens, i, insideBold)) {
-      const widths: (1 | 2)[] = token.length === 3 ? [1, 2] : [token.length === 2 ? 2 : 1];
-      widths.forEach(start);
-      add(word);
-      widths.forEach(end);
-      if (wordEnd?.type === "marker" && wordEnd.length > token.length) {
-        add({ type: "text", value: "*".repeat(wordEnd.length - token.length) });
-      }
-      i += 2;
-      continue;
-    }
-    token.ends.forEach(end);
-    if (token.unused > 0) {
-      add({ type: "text", value: "*".repeat(token.unused) });
-    }
-    token.starts.forEach(start);
-  }
-  return root;
+  return resolveEmphasis(tokenizeInline(input), false);
 }
 
 function nodesToText(nodes: MarkdownListItem): string {
@@ -463,6 +491,8 @@ function nodesToText(nodes: MarkdownListItem): string {
           return nodesToText(node.children);
         case "code_block":
           return ` ${node.code} `;
+        case "rule":
+          return " ";
         case "list":
           return node.items
             .map((item, index) => {
@@ -488,12 +518,24 @@ export function markdownToText(source: string): string {
 }
 
 const HEADING_RE = /^ {0,3}(#{1,3})\s+(.+)$/;
+/** Horizontal rule such as `---` or `* * *`. */
+const RULE_RE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
 const UNORDERED_ITEM_RE = /^\s*[-*]\s+(.+)$/;
 const ORDERED_ITEM_RE = /^\s*(\d{1,9})\.\s+(.+)$/;
 /** Opening fence with an optional language and title, as in `` ```python title="a.py" ``. */
-const FENCE_RE = /^(`{3,}|~{3,})([^`~]*)$/;
-/** A code fence may open directly after list markers, as in `` 1. ```python ``. */
-const FENCE_IN_ITEM_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)*(`{3,}|~{3,})[^`~]*$/;
+const FENCE_RE = /^(?:(`{3,})([^`]*)|(~{3,})((?:(?!~~~).)*))$/;
+const ITEM_MARKERS_RE = /^\s*(?:(?:[-*]|\d{1,9}\.)\s+)*/;
+
+function matchFence(line: string): { readonly fence: string; readonly info: string } | null {
+  const match = FENCE_RE.exec(line.trim());
+  return match === null ? null : { fence: match[1] ?? match[3] ?? "", info: (match[2] ?? match[4] ?? "").trim() };
+}
+
+/** Returns the fence of a code block that opens on this line, also after list markers. */
+function openingFence(line: string): string | undefined {
+  return matchFence(line.replace(ITEM_MARKERS_RE, ""))?.fence;
+}
+
 /** A code block ends at a line that consists of its fence: `` ```x``` `` inside of it is code. */
 function isClosingFence(trimmed: string, fence: string): boolean {
   return trimmed.startsWith(fence) && trimmed.replaceAll(fence[0]!, "") === "";
@@ -573,8 +615,9 @@ function dedentItemBody(body: readonly ListItemLine[], maxWidth: number): string
 function isPlainTextLine(line: string): boolean {
   return !(
     line.trim().length === 0 ||
-    FENCE_RE.test(line.trim()) ||
+    matchFence(line) !== null ||
     HEADING_RE.test(line) ||
+    RULE_RE.test(line) ||
     QUOTE_RE.test(line) ||
     UNORDERED_ITEM_RE.test(line) ||
     ORDERED_ITEM_RE.test(line)
@@ -600,7 +643,7 @@ function collectListItemBody(
 ): { readonly body: readonly ListItemLine[]; readonly next: number } {
   const body: ListItemLine[] = [];
   const markerLine = lines[markerIndex] ?? "";
-  let fence = FENCE_IN_ITEM_RE.exec(markerLine)?.[1];
+  let fence = openingFence(markerLine);
   let end = markerIndex + 1;
   for (let i = end; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
@@ -613,7 +656,7 @@ function collectListItemBody(
       body.push({ line, kind });
       continue;
     } else if (isListItemContinuation(line, markerLine)) {
-      fence = FENCE_IN_ITEM_RE.exec(line)?.[1];
+      fence = openingFence(line);
     } else {
       break;
     }
@@ -722,10 +765,10 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
     }
 
     // Fenced code block
-    const fenceMatch = FENCE_RE.exec(line.trim());
+    const fenceMatch = matchFence(line);
     if (fenceMatch !== null) {
-      const fence = fenceMatch[1] ?? "";
-      const language = /^[\w+#.-]*/.exec((fenceMatch[2] ?? "").trim())?.[0] ?? "";
+      const { fence, info } = fenceMatch;
+      const language = /^[\w+#.-]*/.exec(info)?.[0] ?? "";
       const fenceStart = i;
       i += 1;
       while (i < lines.length && !isClosingFence((lines[i] ?? "").trim(), fence)) {
@@ -763,6 +806,13 @@ function parseBlocks(lines: readonly string[], context: BlockContext): MarkdownB
         level,
         children: parseInlineMarkdown(content.trim()),
       });
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule
+    if (RULE_RE.test(line)) {
+      blocks.push({ type: "rule" });
       i += 1;
       continue;
     }

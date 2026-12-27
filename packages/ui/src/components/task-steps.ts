@@ -27,22 +27,6 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
-function isHorizontalRule(trimmed: string): boolean {
-  if (trimmed.length < 3) {
-    return false;
-  }
-  const ch = trimmed[0]!;
-  if (ch !== "-" && ch !== "*" && ch !== "_") {
-    return false;
-  }
-  for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed[i] !== ch && trimmed[i] !== " ") {
-      return false;
-    }
-  }
-  return true;
-}
-
 interface RawStep {
   readonly label: string;
   readonly kind: TaskStepKind;
@@ -58,12 +42,9 @@ const INNER_MARKERS: readonly { readonly kind: TaskStepKind; readonly pattern: R
   { kind: "bullet", pattern: /^\+()\s+(.+)$/ },
 ];
 
-/** Splits the lines of a text block at sub-tasks such as `a) …` and at horizontal rules. */
+/** Splits the lines of a text block at sub-tasks such as `a) …` and at small headings. */
 function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
   const steps = [first];
-  const startParagraph = (lineNumber: number): void => {
-    steps.push({ label: "", kind: "paragraph", lineNumber, lines: [] });
-  };
   lines.forEach((rawLine, index) => {
     const line = rawLine.trim();
     const lineNumber = first.lineNumber + index;
@@ -71,16 +52,12 @@ function splitTextBlock(first: RawStep, lines: readonly string[]): RawStep[] {
       first.lines.push(line); // `1. a) …` keeps its number.
       return;
     }
-    if (isHorizontalRule(line)) {
-      startParagraph(lineNumber + 1);
-      return;
-    }
     for (const { kind, pattern } of INNER_MARKERS) {
       const match = pattern.exec(line);
       if (match !== null) {
         steps.push({ label: match[1]!, kind, lineNumber, lines: [match[2]!] });
         if (kind === "heading") {
-          startParagraph(lineNumber + 1);
+          steps.push({ label: "", kind: "paragraph", lineNumber: lineNumber + 1, lines: [] });
         }
         return;
       }

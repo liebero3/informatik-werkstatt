@@ -71,6 +71,8 @@ function renderBlockNode(block: MarkdownBlockNode, index: number): ComponentChil
         <ul key={index}>{items}</ul>
       );
     }
+    case "rule":
+      return <hr key={index} />;
     case "quote":
       return <blockquote key={index}>{block.children.map(renderBlockNode)}</blockquote>;
   }

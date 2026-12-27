@@ -266,6 +266,25 @@ describe("Markdown lists", () => {
     ]);
   });
 
+  it("shows horizontal rules between other blocks", () => {
+    for (const rule of ["---", "- - -", "* * *", "***", "___", " ----"]) {
+      expect(parse("1. Eins", rule, "2. Zwei", "", "Text", rule, "Ende").map((b) => b.type)).toEqual([
+        "list", "rule", "list", "paragraph", "rule", "paragraph",
+      ]);
+    }
+    expect(parse("- -5", "** fett").map((b) => b.type)).toEqual(["list", "paragraph"]);
+  });
+
+  it("accepts a tilde in the title of a code block", () => {
+    const danach = { type: "list", ordered: true, items: [[text("Danach")]] };
+    expect(parse("```bash ~/run.sh", "x", "```", "1. Danach")).toEqual([
+      { type: "code_block", language: "bash", code: "x" },
+      danach,
+    ]);
+    expect(parse("~~~md `x`", "x", "~~~", "1. Danach")).toEqual([{ type: "code_block", language: "md", code: "x" }, danach]);
+    expect(parse("1. ```bash ~/run.sh", "x", "   ```", "2. Danach")).toHaveLength(1);
+  });
+
   it("accepts a file name, a space or more than three characters at the opening fence", () => {
     const code = (language: string, value: string) => ({ type: "code_block", language, code: value });
     const list = { type: "list", ordered: true, items: [[text("Eins")]] };
@@ -506,13 +525,65 @@ describe("Markdown emphasis", () => {
 
   it.each([
     "Nutze **kwargs und /** Doku */",
+    "f' *a' und f' b* '",
+    "r' **a' und r' b** '",
+    "b'= *a' und b'= b* '",
+    's = "a \\" *b" + "c* d"',
+    's = "a \\\\" + "*b" + "c*"',
+    "s = 'a \\' *b' + 'c* d'",
     "x **= 2 und /** Doku */",
     "f(**a, x = /** Doku */)",
     "Nutze **kwargs und „**“",
     "x *= 2 und t.*",
+    "t.*: t.*",
+    "int *p; import java.util.*; import java.io.*;",
+    "f(*a, **k) und t.* sowie g(*a, *k) und (t.*)",
     "x **= 2 und **y",
   ])("keeps the double asterisks of %s", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
+  });
+
+  it("resolves words joined to other text before looking further", () => {
+    expect(inlineMarkdownToText("*f*(x) und SELECT t.* FROM t")).toBe("f(x) und SELECT t.* FROM t");
+    for (const [source, visible] of [
+      ["**draw_petal**(95)", "draw_petal(95)"],
+      ["**Klasse**n", "Klassen"],
+      ["**P**redict", "Predict"],
+      ["**`int`**s", "ints"],
+      ["*f*(x)", "f(x)"],
+    ]) {
+      expect(inlineMarkdownToText(`${source} und Haus**tür** und **Achtung:***Text* bei ${source}`)).toBe(
+        `${visible} und Haustür und Achtung:Text bei ${visible}`,
+      );
+    }
+  });
+
+  it("formats italic paths and derivatives next to strings", () => {
+    expect(inlineMarkdownToText("Kopiere *src/* nach *build/lib/*, nicht src/* oder */*")).toBe(
+      "Kopiere src/ nach build/lib/, nicht src/* oder */*",
+    );
+    expect(inlineMarkdownToText("*f'(x)*, '*' und **f'(x)** + '-'*20")).toBe("f'(x), '*' und f'(x) + '-'*20");
+  });
+
+  it("tells strings from genitives, units and escaped quotes", () => {
+    expect(inlineMarkdownToText("**F's Liste** und **B's Liste**")).toBe("F's Liste und B's Liste");
+    expect(inlineMarkdownToText("Nutze f' ' und **a 'b'**")).toBe("Nutze f' ' und a 'b'");
+    expect(inlineMarkdownToText('Nutze "\\"" und **a "b"**')).toBe('Nutze "\\"" und a "b"');
+    expect(inlineMarkdownToText('Das Zeichen " steht in `"a"` und **`"`**')).toBe('Das Zeichen " steht in "a" und "');
+  });
+
+  it("formats lettered references and bold punctuation inside brackets and quotes", () => {
+    expect(inlineMarkdownToText("(z. B. **a) eins** und **b) zwei**) oder (siehe **1) Eingabe**)")).toBe(
+      "(z. B. a) eins und b) zwei) oder (siehe 1) Eingabe)",
+    );
+    expect(inlineMarkdownToText("(**a) Quadrat**) und (**b) Kreis**), f(**a) und g(**b)")).toBe(
+      "(a) Quadrat) und (b) Kreis), f(**a) und g(**b)",
+    );
+    for (const [open, close] of [['"', '"'], ["'", "'"], ["[", "]"], ["{", "}"], ["(", ")"], ["„", "“"]]) {
+      expect(inlineMarkdownToText(`${open}**(**${close}, ${open}**;**${close}, ${open}**; und ,**${close}`)).toBe(
+        `${open}(${close}, ${open};${close}, ${open}; und ,${close}`,
+      );
+    }
   });
 
   it("formats bold text with code or quotes like plain bold text", () => {

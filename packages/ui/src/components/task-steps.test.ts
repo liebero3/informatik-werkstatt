@@ -157,6 +157,13 @@ describe("task-steps extraction (#119)", () => {
     expect(extractTaskSteps("1. a\n1. b\n\n5. c\n5. d").map((s) => s.label)).toEqual(["1.", "2.", "5.", "6."]);
   });
 
+  it("skips horizontal rules", () => {
+    for (const rule of ["---", "- - -", "* * *", "***", "_ _ _"]) {
+      const steps = extractTaskSteps(`1. Eins\n\n${rule}\n\n2. Zwei\nText\n${rule}\nEnde`);
+      expect(steps.map((s) => [s.text, s.lineNumber])).toEqual([["Eins", 1], ["Zwei", 5], ["Text", 6], ["Ende", 8]]);
+    }
+  });
+
   it("separates a small heading from the text directly below it", () => {
     const steps = extractTaskSteps("#### Teil A\nLies die Zahlen\nein.\n##### Teil B\na) erster");
     expect(steps.map((s) => [s.kind, s.text, s.lineNumber])).toEqual([
