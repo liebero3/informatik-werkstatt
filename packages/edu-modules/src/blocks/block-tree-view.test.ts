@@ -3,7 +3,9 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BlockProgramDocument } from "./ast.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
+import { BlockPalette } from "./BlockPalette.js";
 import { getBlocksPreset } from "./examples.js";
+import { getPaletteItems } from "./palette-items.js";
 
 /** The few DOM parts Preact needs to draw and update a tree; there is no DOM library in this repo. */
 class FakeNode {
@@ -42,7 +44,10 @@ class FakeNode {
   removeAttribute(name: string): void {
     this.attributes.delete(name);
   }
-  addEventListener(): void {}
+  readonly listeners = new Map<string, (event: unknown) => void>();
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.set(type.toLowerCase(), listener.bind(this));
+  }
   removeEventListener(): void {}
   /** Knows only the one selector the tree uses: the active insertion mark. */
   querySelector(): FakeNode | null {
@@ -95,6 +100,29 @@ describe("BlockTreeView", () => {
     expect(folds).toHaveLength(2);
   });
 
+  it("shows a paused block as paused, for eyes and screen readers", () => {
+    const [loop, ...others] = maze.fibers[0]!.blocks;
+    const doc = {
+      ...maze,
+      fibers: [{ ...maze.fibers[0]!, blocks: [{ ...loop!, disabled: true }, ...others] }],
+    };
+    const nodes = draw({ doc, onSelectBlock: () => {} });
+    expect(nodes.filter((node) => node.data === "Pausiert")).toHaveLength(1);
+    const labels = nodes.flatMap((node) => node.attributes.get("aria-label") ?? []);
+    expect(labels.filter((label) => label.endsWith(", pausiert"))).toEqual([
+      "Solange nicht am Ziel?, pausiert",
+    ]);
+  });
+
+  it("has grips only where blocks can be dragged", () => {
+    const grips = (props: Partial<BlockTreeViewProps>) =>
+      draw({ doc: maze, onSelectBlock: () => {}, ...props }).filter(
+        (node) => node.attributes.get("class") === "oide-blk-grip",
+      ).length;
+    expect(grips({})).toBe(0);
+    expect(grips({ onGripPointerDown: () => {} })).toBe(9);
+  });
+
   it("watches the insertion mark as soon as a frozen program is unlocked, and no longer after", async () => {
     const observed: unknown[] = [];
     let running = 0;
@@ -132,5 +160,118 @@ describe("BlockTreeView", () => {
     expect(observed).toEqual([root.querySelector()]);
     await show(true);
     expect(running).toBe(0);
+  });
+
+  describe("reports where the insertion mark is", () => {
+    /** Every mark that is drawn counts as visible. */
+    let reported: string | null = null;
+    beforeEach(() => {
+      reported = null;
+      vi.stubGlobal(
+        "IntersectionObserver",
+        class {
+          constructor(private readonly report: (entries: readonly unknown[]) => void) {}
+          observe(): void {
+            this.report([{ isIntersecting: true, boundingClientRect: { top: 0 }, rootBounds: null }]);
+          }
+          disconnect(): void {}
+        },
+      );
+    });
+    const start = { fiberId: maze.fibers[0]!.id, branch: "blocks", index: 0 } as const;
+    const watch = () => {
+      const root = new FakeNode("root");
+      const fixed = {
+        onSelectInsertionPoint: () => {},
+        onMarkVisibilityChange: (visibility: string) => {
+          reported = visibility;
+        },
+      };
+      return (props: BlockTreeViewProps) =>
+        act(() => {
+          render(h(BlockTreeView, { ...fixed, ...props }) as ComponentChild, root as unknown as Element);
+        });
+    };
+
+    it("again after a drag that ended because the program changed", async () => {
+      const show = watch();
+      await show({ doc: maze, insertionPoint: start });
+      expect(reported).toBe("visible");
+      await show({ doc: maze, insertionPoint: start, dropPoint: null });
+      // The drag only notices the new program after it was drawn once
+      const changed = { ...maze };
+      await show({ doc: changed, insertionPoint: start, dropPoint: null });
+      await show({ doc: changed, insertionPoint: start });
+      expect(reported).toBe("visible");
+    });
+
+    it("also in a Sonst that opens for it", async () => {
+      const condition: BlockProgramDocument = {
+        ...maze,
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              {
+                id: "if",
+                kind: "if_else",
+                cond: { kind: "boolean", value: true },
+                thenBody: [],
+                elseBody: [],
+              },
+            ],
+          },
+        ],
+      };
+      const show = watch();
+      await show({ doc: condition, insertionPoint: { fiberId: "main", branch: "blocks", index: 0 } });
+      await show({
+        doc: condition,
+        insertionPoint: { fiberId: "main", containerBlockId: "if", branch: "elseBody", index: 0 },
+      });
+      expect(reported).toBe("visible");
+    });
+  });
+});
+
+describe("BlockPalette", () => {
+  beforeEach(() => {
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", data),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("sorts blocks into categories only if there are more than eight", () => {
+    const buttonsFor = (count: number) => {
+      const root = new FakeNode("root");
+      const items = getPaletteItems("turtle").slice(0, count);
+      const props = { id: "p", items, onInsert: () => {}, onLeave: () => {}, isOverBin: null };
+      render(h(BlockPalette, props) as ComponentChild, root as unknown as Element);
+      return root.descendants.filter((node) => node.localName === "button").length;
+    };
+    expect(buttonsFor(8)).toBe(8);
+    expect(buttonsFor(9)).toBe(9 + 5);
+  });
+
+  it("shows every block of a short list, even if a category was chosen in a long one", async () => {
+    const root = new FakeNode("root");
+    const all = getPaletteItems("turtle");
+    const show = (items: typeof all) =>
+      act(() => {
+        const props = { id: "p", items, onInsert: () => {}, onLeave: () => {}, isOverBin: null };
+        render(h(BlockPalette, props) as ComponentChild, root as unknown as Element);
+      });
+    const buttons = () => root.descendants.filter((node) => node.localName === "button");
+    await show(all);
+    const variables = buttons().find((node) => node.childNodes[0]?.data === "Variablen")!;
+    await act(() => variables.listeners.get("click")!({ type: "click" }));
+    expect(buttons().length).toBeLessThan(all.length);
+
+    const motion = all.filter((item) => item.category === "motion");
+    await show(motion);
+    expect(buttons()).toHaveLength(motion.length);
   });
 });

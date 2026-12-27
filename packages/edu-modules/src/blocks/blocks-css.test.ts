@@ -66,4 +66,15 @@ describe("blocks.css touch targets", () => {
     expect(start).toBeGreaterThan(-1);
     expect(css.slice(start, css.indexOf("}", start))).toContain("min-height: var(--blk-target);");
   });
+
+  it("takes scrolling away from the finger only on the grips and the angle dial (iOS)", () => {
+    const rules = [...css.matchAll(/([^{}]+)\{[^{}]*touch-action:\s*none/g)].map(([, name]) =>
+      name!.trim().split(/\s+/).at(-1),
+    );
+    expect(rules.sort()).toEqual([".oide-blk-dial", ".oide-blk-grip"]);
+    const grip = css.slice(css.indexOf("  .oide-blk-grip {"));
+    const rule = grip.slice(0, grip.indexOf("}"));
+    expect(rule).toContain("width: var(--blk-target);");
+    expect(rule).toContain("min-height: var(--blk-target);");
+  });
 });

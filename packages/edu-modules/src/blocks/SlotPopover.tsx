@@ -1,5 +1,5 @@
 import type { ComponentChildren, RefObject } from "preact";
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 
 /** Distance to the slot and to the edge of the screen. */
 const GAP = 8;
@@ -45,77 +45,10 @@ export function placePopover(
   return { left: fits(left, box.width, screen.width) ? left : alignedLeft, top: besideTop };
 }
 
-/**
- * Opens and closes the box of a slot and keeps the keyboard focus inside the slot. `onLeave` runs
- * whenever the user is done with the slot, whether the box was open or not.
- */
-export function useSlotPopover(onLeave?: () => void) {
-  const [isOpen, setOpen] = useState(false);
-  const slotRef = useRef<HTMLSpanElement | null>(null);
-  const wantsFocus = useRef(false);
-
-  // After the render the slot can be another element, e.g. a field instead of an expression.
-  useLayoutEffect(() => {
-    if (wantsFocus.current) {
-      wantsFocus.current = false;
-      slotRef.current?.querySelector<HTMLElement>("[data-slot-trigger]")?.focus({
-        preventScroll: true,
-      });
-    }
-  });
-
-  const leave = () => {
-    setOpen(false);
-    onLeave?.();
-  };
-  /** Moves the focus to the slot with the next render. */
-  const focusSlot = () => {
-    // A focused button must not disappear: some browsers report that as leaving the slot.
-    slotRef.current?.querySelector<HTMLElement>("[popover]")?.focus({ preventScroll: true });
-    wantsFocus.current = true;
-  };
-  /** Closes the box without `onLeave`. */
-  const dismiss = () => {
-    focusSlot();
-    setOpen(false);
-  };
-  const close = () => {
-    dismiss();
-    onLeave?.();
-  };
-  const slotProps = {
-    ref: slotRef,
-    class: "oide-blk-slot",
-    // Editing a value neither selects the block nor moves the insertion mark.
-    onClick: (event: MouseEvent) => event.stopPropagation(),
-    // Tapping a button leaves the focus where it is, and with it the caret in the field. Safari
-    // would take the focus away from the whole slot, which closes the box before the tap counts.
-    onMouseDown: (event: MouseEvent) => {
-      if (!(event.target as Element).matches("input")) {
-        event.preventDefault();
-      }
-    },
-    onFocusOut: (event: FocusEvent) => {
-      if (slotRef.current?.contains(event.relatedTarget as Node | null) !== true) {
-        leave();
-      }
-    },
-    onKeyDown: (event: KeyboardEvent) => {
-      if (event.key === "Escape" && isOpen) {
-        event.preventDefault();
-        event.stopPropagation();
-        close();
-      }
-    },
-  };
-  return { isOpen, open: () => setOpen(true), close, dismiss, leave, focusSlot, slotRef, slotProps };
-}
-
 export interface SlotPopoverProps {
   readonly labelDe: string;
   /** Element the box belongs to; it also contains the box. */
   readonly slotRef: RefObject<HTMLElement | null>;
-  readonly onLeave: () => void;
   readonly children: ComponentChildren;
 }
 
@@ -123,7 +56,7 @@ export interface SlotPopoverProps {
  * Box next to a slot. It lives in the browser's top layer (`popover`), because the workspace pane
  * is a query container and would cut off or trap anything `position: fixed` in it.
  */
-export function SlotPopover({ labelDe, slotRef, onLeave, children }: SlotPopoverProps) {
+export function SlotPopover({ labelDe, slotRef, children }: SlotPopoverProps) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
@@ -141,21 +74,13 @@ export function SlotPopover({ labelDe, slotRef, onLeave, children }: SlotPopover
       popover.style.left = `${left}px`;
       popover.style.top = `${top}px`;
     };
-    // Touch does not always take the focus away, e.g. when a button is tapped in Safari.
-    const handlePointerDown = (event: PointerEvent) => {
-      if (!slot.contains(event.target as Node)) {
-        onLeave();
-      }
-    };
     popover.togglePopover(true);
     place();
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
-    document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
-      document.removeEventListener("pointerdown", handlePointerDown, true);
     };
   });
 

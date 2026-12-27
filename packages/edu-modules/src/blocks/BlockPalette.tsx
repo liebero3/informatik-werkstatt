@@ -1,8 +1,8 @@
 import { useMemo, useState } from "preact/hooks";
-import type { BlockProgramMode } from "./ast.js";
+import { TrashIcon } from "@oide/ui";
 import { BlockIcon } from "./block-icons.js";
 import type { BlockCategory } from "./block-registry.js";
-import { getPaletteItems, type PaletteItem } from "./palette-items.js";
+import type { PaletteItem } from "./palette-items.js";
 
 const CATEGORY_FILTERS: readonly {
   readonly id: BlockCategory | "all";
@@ -14,6 +14,9 @@ const CATEGORY_FILTERS: readonly {
   { id: "control", labelDe: "Steuerung" },
   { id: "vars", labelDe: "Variablen" },
 ];
+
+/** Up to this many blocks fit on one screen, so sorting them into categories only gets in the way. */
+const MAX_ITEMS_WITHOUT_CATEGORIES = 8;
 
 export interface PaletteButtonProps {
   readonly item: PaletteItem;
@@ -37,20 +40,23 @@ export function PaletteButton({ item, onInsert }: PaletteButtonProps) {
 
 export interface BlockPaletteProps {
   readonly id: string;
-  readonly mode: BlockProgramMode;
+  /** Blocks the pupil may use. */
+  readonly items: readonly PaletteItem[];
   /** Called with the chosen block; the caller decides where it goes (the insertion mark). */
   readonly onInsert: (item: PaletteItem) => void;
+  /** Escape: back to the program. */
+  readonly onLeave: () => void;
+  /** `null` while no block is dragged; the palette takes blocks back then. */
+  readonly isOverBin: boolean | null;
 }
 
 /** Building blocks to tap. Contains no knowledge about the program it inserts into. */
-export function BlockPalette({ id, mode, onInsert }: BlockPaletteProps) {
+export function BlockPalette({ id, items, onInsert, onLeave, isOverBin }: BlockPaletteProps) {
   const [filter, setFilter] = useState<BlockCategory | "all">("all");
+  const hasCategories = items.length > MAX_ITEMS_WITHOUT_CATEGORIES;
   const visibleItems = useMemo(
-    () =>
-      getPaletteItems(mode).filter(
-        (item) => filter === "all" || item.category === filter,
-      ),
-    [filter, mode],
+    () => items.filter((item) => !hasCategories || filter === "all" || item.category === filter),
+    [filter, hasCategories, items],
   );
   return (
     <div
@@ -58,30 +64,40 @@ export function BlockPalette({ id, mode, onInsert }: BlockPaletteProps) {
       class="oide-blk-palette"
       role="group"
       aria-label="Baustein-Palette (Tippen zum Einfügen)"
+      data-bin="palette"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          onLeave();
+        }
+      }}
     >
-      <div
-        class="oide-blk-palette-row"
-        data-scroll="true"
-        role="group"
-        aria-label="Baustein-Kategorien"
-      >
-        {CATEGORY_FILTERS.map((category) => (
-          <button
-            key={category.id}
-            type="button"
-            class="oide-btn"
-            aria-pressed={filter === category.id}
-            onClick={() => setFilter(category.id)}
-          >
-            {category.labelDe}
-          </button>
-        ))}
-      </div>
-      <div class="oide-blk-palette-row">
+      {hasCategories ? (
+        <div class="oide-blk-categories" role="group" aria-label="Baustein-Kategorien">
+          {CATEGORY_FILTERS.map((category) => (
+            <button
+              key={category.id}
+              type="button"
+              class="oide-btn"
+              aria-pressed={filter === category.id}
+              onClick={() => setFilter(category.id)}
+            >
+              {category.labelDe}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <div class="oide-blk-palette-items">
         {visibleItems.map((item) => (
           <PaletteButton key={item.labelDe} item={item} onInsert={onInsert} />
         ))}
       </div>
+      {isOverBin !== null ? (
+        <div class="oide-blk-bin" data-over={isOverBin}>
+          <TrashIcon size={32} />
+          <span>Hier loslassen zum Löschen</span>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -294,7 +294,32 @@ print("HEXAGON_OK")
     expect(res.failedTests).toBe(0);
   });
 
-  it("Blocks AST-VM: grades a robot program that sets, checks and removes marks", async () => {
+  it("Blocks AST-VM: skips paused blocks, so a paused solution does not count", async () => {
+    const { document } = getBlocksPreset("hexagon");
+    const paused = {
+      ...document,
+      fibers: document.fibers.map((fiber) => ({
+        ...fiber,
+        blocks: fiber.blocks.map((block) =>
+          block.kind === "repeat" ? { ...block, disabled: true } : block,
+        ),
+      })),
+    };
+    const res = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(paused),
+      turtleAssertions: { exactSegments: 6 },
+      expectedStdout: "Sechseck fertig!",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.passed).toBe(false);
+    expect(res.failedTests).toBe(1);
+  });
+
+  it.each([
+    ["sets, checks and removes marks", false, "true\nfalse"],
+    ["keeps its mark because removing it is paused", true, "true\ntrue"],
+  ])("Blocks AST-VM: grades a robot program that %s", async (_name, disabled, expectedStdout) => {
     const isMarked = { kind: "sensor", sensor: "grid_is_marked" };
     const res = await grader.grade({
       engine: "blocks",
@@ -308,13 +333,13 @@ print("HEXAGON_OK")
             blocks: [
               { id: "mark", kind: "grid_mark" },
               { id: "yes", kind: "say", text: isMarked },
-              { id: "unmark", kind: "grid_unmark" },
+              { id: "unmark", kind: "grid_unmark", disabled },
               { id: "no", kind: "say", text: isMarked },
             ],
           },
         ],
       }),
-      expectedStdout: "true\nfalse",
+      expectedStdout,
     });
     expect(res.ok).toBe(true);
     expect(res.passed).toBe(true);

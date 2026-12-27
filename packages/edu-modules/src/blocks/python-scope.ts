@@ -26,6 +26,11 @@ export function isForeignBlock(block: BlockNode, mode: BlockProgramDocument["mod
   return block.kind.startsWith(mode === "turtle" ? "grid_" : "turtle_");
 }
 
+/** Blocks that are only written down in the generated code, but do nothing. */
+function hasNoEffect(block: BlockNode, mode: BlockProgramDocument["mode"]): boolean {
+  return block.disabled === true || isForeignBlock(block, mode);
+}
+
 /** Variables a script assigns anywhere in its body, in order of appearance. */
 export function assignedVariables(
   blocks: readonly BlockNode[],
@@ -131,7 +136,7 @@ function visitBlocks(
   visit: (block: BlockNode) => void,
 ): void {
   for (const block of blocks) {
-    if (isForeignBlock(block, mode)) continue;
+    if (hasNoEffect(block, mode)) continue;
     visit(block);
     for (const body of childBodies(block)) visitBlocks(body, mode, visit);
   }
@@ -316,7 +321,7 @@ function analyzeValues(
     let state: Variables | undefined = before;
     for (const block of blocks) {
       if (state === undefined) return undefined;
-      if (isForeignBlock(block, doc.mode)) continue;
+      if (hasNoEffect(block, doc.mode)) continue;
       switch (block.kind) {
         case "set_var":
           state = new Map(state).set(block.name, read(block.value, state));

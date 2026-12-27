@@ -15,6 +15,7 @@ import {
   type BlockProgramDocument,
   type ExprNode,
 } from "./ast.js";
+import { withoutDisabledBlocks } from "./operations.js";
 
 /**
  * 100% isomorphic multi-fiber cooperative AST-VM for Kl. 6 Blocks (`oide.blocks.v1`).
@@ -178,7 +179,7 @@ function snapshotVars(vars: Map<string, BlockValue>): Readonly<Record<string, Bl
  */
 export class BlocksVm {
   run(input: BlockProgramDocument | string, options: BlocksVmOptions = {}): BlocksRunResult {
-    const doc = typeof input === "string" ? parseBlockProgram(input) : parseBlockProgram(input);
+    const doc = withoutDisabledBlocks(parseBlockProgram(input));
     const stepLimit =
       options.maxSteps !== undefined && Number.isFinite(options.maxSteps)
         ? Math.max(0, Math.min(MAX_STEPS, Math.floor(options.maxSteps)))

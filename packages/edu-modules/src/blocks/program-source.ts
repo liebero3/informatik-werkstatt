@@ -82,6 +82,22 @@ export type BlockEditResult =
   | { readonly status: "unchanged" }
   | { readonly status: "refused"; readonly reasonDe: string };
 
+/** Compares two programs by content; the order of fields in an object means nothing. */
+function isSameContent(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return false;
+  }
+  const entries = Object.entries(a);
+  const other = new Map(Object.entries(b));
+  return (
+    entries.length === other.size &&
+    entries.every(([key, value]) => other.has(key) && isSameContent(value, other.get(key)))
+  );
+}
+
 /**
  * Turns an edited document into the next file content, or explains why it must not be saved:
  * unreadable files are never overwritten, and a program that could not be opened again is never
@@ -97,7 +113,14 @@ export function prepareBlockEdit(
       reasonDe: "Das Programm konnte nicht gelesen werden und bleibt deshalb unverändert.",
     };
   }
-  if (next === opened.doc) {
+  // The beamer opt-out belongs to the pupil and survives every edit, even loading a template.
+  const optOut = opened.doc.meta?.showcaseOptOut;
+  const preserved =
+    optOut !== undefined && next.meta?.showcaseOptOut === undefined
+      ? { ...next, meta: { ...next.meta, showcaseOptOut: optOut } }
+      : next;
+  // Blocks round and limit what they get, so an edit can end where it began: "6,5" for 6.
+  if (isSameContent(preserved, opened.doc)) {
     return { status: "unchanged" };
   }
   const { valid, nodeCount, maxDepth } = validateBlockProgram(next);
@@ -112,11 +135,5 @@ export function prepareBlockEdit(
             : "Diese Änderung ist nicht möglich. Dein Programm bleibt, wie es war.",
     };
   }
-  // The beamer opt-out belongs to the pupil and survives every edit, even loading a template.
-  const optOut = opened.doc.meta?.showcaseOptOut;
-  const preserved =
-    optOut !== undefined && next.meta?.showcaseOptOut === undefined
-      ? { ...next, meta: { ...next.meta, showcaseOptOut: optOut } }
-      : next;
   return { status: "saved", source: serializeBlockProgram(preserved) };
 }

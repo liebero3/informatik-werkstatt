@@ -10,34 +10,18 @@ import {
   trackPageErrors,
   waitForLayoutSettle,
 } from "./helpers.js";
+import {
+  blockButton,
+  loadTemplate,
+  openBlocks,
+  paletteButton,
+  program,
+  readStructure,
+  replaceDialog,
+  seamAfter,
+  templateSelect,
+} from "./blocks-helpers.js";
 import { createDefaultBlocksSource } from "../packages/edu-modules/src/blocks/examples.js";
-
-async function openBlocks(page: Page, viewport: { width: number; height: number }): Promise<void> {
-  await page.setViewportSize({ width: viewport.width, height: viewport.height });
-  await page.goto("/app/werkstatt/blocks", { waitUntil: "domcontentloaded" });
-  await expect(program(page)).toBeVisible();
-}
-
-const program = (page: Page): Locator => page.getByRole("group", { name: "Blockprogramm" });
-
-const blockButton = (page: Page, name: string): Locator =>
-  program(page).getByRole("button", { name, exact: true });
-
-const seamAfter = (page: Page, name: string): Locator =>
-  program(page).getByRole("button", { name: `Hier einfügen: nach „${name}“`, exact: true });
-
-const paletteButton = (page: Page, name: string): Locator =>
-  page.locator("#oide-blocks-palette-drawer").getByRole("button", { name, exact: true });
-
-const templateSelect = (page: Page): Locator => page.getByLabel("Block-Vorlage auswählen");
-
-const replaceDialog = (page: Page): Locator =>
-  page.getByRole("alertdialog", { name: "Dein Programm durch die Vorlage ersetzen?" });
-
-async function loadTemplate(page: Page, id: string): Promise<void> {
-  await templateSelect(page).selectOption(id);
-  await replaceDialog(page).getByRole("button", { name: "Programm ersetzen" }).click();
-}
 
 const activeMark = (page: Page): Locator => program(page).locator(".oide-blk-seam[data-active=true]");
 
@@ -79,22 +63,6 @@ const TWO_SCRIPTS = JSON.stringify({
     },
   ],
 });
-
-/** Reads the nesting from the page: `Wiederhole 4 mal(…)`, both parts of a condition with `|`. */
-function readStructure(page: Page): Promise<string> {
-  return program(page).evaluate((root) => {
-    const read = (list: Element): string =>
-      [...list.children]
-        .filter((child) => child.matches("[data-block-id]"))
-        .map((block) => {
-          const name = block.querySelector(".oide-blk-name")?.getAttribute("aria-label") ?? "?";
-          const bodies = [...block.children].filter((c) => c.matches(".oide-blk-mouth"));
-          return bodies.length === 0 ? name : `${name}(${bodies.map(read).join(" | ")})`;
-        })
-        .join(", ");
-    return [...root.querySelectorAll("section")].map(read).join(" / ");
-  });
-}
 
 test.describe("Blocks puzzle editor (#148)", () => {
   // A save may still be on its way when a test is over.

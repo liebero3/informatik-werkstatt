@@ -13,7 +13,10 @@ import {
   insertAt,
   moveBlock,
   removeById,
+  toggleDisabled,
   updateBlock,
+  withoutDisabledBlocks,
+  wrapRange,
 } from "./operations.js";
 import { getPaletteItems } from "./palette-items.js";
 import {
@@ -61,6 +64,8 @@ function program(...scripts: readonly (readonly BlockNode[])[]): BlockProgramDoc
     ),
   };
 }
+
+const toggled = (block: BlockNode): BlockNode => ({ ...block, disabled: true });
 
 /** Compact picture of the structure: `r(a b)` is a loop, `i(a|b)` a condition. */
 function sketch(blocks: readonly BlockNode[]): string {
@@ -327,4 +332,56 @@ describe("properties under random editing", () => {
       }
     },
   );
+});
+
+describe("wrapRange", () => {
+  const doc = program([say("a"), repeat("r", [say("b"), say("c"), say("d")])], [say("z")]);
+
+  it.each([
+    [["a"], repeat("n"), "n(a) r(b c d) / z"],
+    [["a", "r"], repeat("n"), "n(a r(b c d)) / z"],
+    [["b", "c"], repeat("n"), "a r(n(b c) d) / z"],
+    [["c", "d"], ifElse("n"), "a r(b n(c d|)) / z"],
+    [["z"], ifElse("n"), "a r(b c d) / n(z|)"],
+  ])("puts neighbours into the new bracket: %j", (ids, wrapper, want) => {
+    expect(sketchDoc(wrapRange(doc, ids, wrapper))).toBe(want);
+  });
+
+  it("gives the bracket a free id and leaves the wrapped blocks alone", () => {
+    const next = wrapRange(doc, ["b", "c"], repeat("r"));
+    expect(sketchDoc(next)).toBe("a r(repeat-1(b c) d) / z");
+    expect(findBlockPath(next, "b")!.block).toBe(findBlockPath(doc, "b")!.block);
+  });
+
+  it("returns the same document if the blocks are no neighbours or the block is no bracket", () => {
+    for (const ids of [[], ["missing"], ["b", "d"], ["a", "b"], ["d", "z"]]) {
+      expect(wrapRange(doc, ids, repeat("n"))).toBe(doc);
+    }
+    expect(wrapRange(doc, ["a"], say("n"))).toBe(doc);
+  });
+});
+
+describe("paused blocks", () => {
+  it("are marked in the file only while they are paused, and survive moving and copying", () => {
+    const doc = program([say("a"), repeat("r", [say("b")])]);
+    const paused = toggleDisabled(doc, "r");
+    expect(findBlockPath(paused, "r")!.block.disabled).toBe(true);
+    const moved = moveBlock(paused, "r", top(0));
+    expect(sketchDoc(withoutDisabledBlocks(moved))).toBe("a");
+    expect(sketchDoc(withoutDisabledBlocks(duplicateBlock(moved, "r")))).toBe("a");
+    expect(serializeBlockProgram(toggleDisabled(paused, "r"))).toBe(serializeBlockProgram(doc));
+  });
+
+  it("are left out together with their content, at any depth and in every script", () => {
+    const doc = program(
+      [toggled(repeat("r", [say("x")])), ifElse("i", [toggled(say("y")), say("b")], [toggled(say("z"))])],
+      [toggled(say("c"))],
+    );
+    expect(sketchDoc(withoutDisabledBlocks(doc))).toBe("i(b|) / ");
+  });
+
+  it("cost nothing if there are none", () => {
+    const doc = program([say("a"), repeat("r", [say("b")])]);
+    expect(withoutDisabledBlocks(doc)).toBe(doc);
+  });
 });
