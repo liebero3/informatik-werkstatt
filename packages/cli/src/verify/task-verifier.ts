@@ -143,10 +143,23 @@ function collectFilesRecursive(
   realBase: string,
   diagnostics: VerifyDiagnostic[],
   out: string[] = [],
+  parentDirs: readonly string[] = [],
 ): string[] {
   if (!existsSync(dirPath)) {
     return out;
   }
+  const realDir = realpathSync(dirPath);
+  if (parentDirs.includes(realDir)) {
+    const relDir = path.relative(realBase, realDir) || ".";
+    diagnostics.push({
+      severity: "error",
+      code: "SYMLINK_CYCLE_DETECTED",
+      message: `A symlink leads back to its parent directory '${relDir}'.`,
+      filePath: relDir,
+    });
+    return out;
+  }
+  const dirs = [...parentDirs, realDir];
   const entries = readdirSync(dirPath, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.name === ".git" || entry.name === "node_modules") {
@@ -171,14 +184,14 @@ function collectFilesRecursive(
       }
       const st = statSync(realTarget);
       if (st.isDirectory()) {
-        collectFilesRecursive(realTarget, realBase, diagnostics, out);
+        collectFilesRecursive(realTarget, realBase, diagnostics, out, dirs);
       } else if (st.isFile()) {
         out.push(realTarget);
       }
       continue;
     }
     if (entry.isDirectory()) {
-      collectFilesRecursive(full, realBase, diagnostics, out);
+      collectFilesRecursive(full, realBase, diagnostics, out, dirs);
     } else if (entry.isFile()) {
       out.push(full);
     }

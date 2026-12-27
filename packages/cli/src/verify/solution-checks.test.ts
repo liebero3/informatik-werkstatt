@@ -488,6 +488,22 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     ]);
   });
 
+  it("reports directory symlinks that lead back to a parent directory", () => {
+    const loop = path.join(dir, PYTHON, "starter/loop");
+    for (const target of [".", ".."]) {
+      symlinkSync(target, loop);
+      expect(verifyTask(PYTHON).diagnostics, target).toMatchObject([
+        { severity: "error", code: "SYMLINK_CYCLE_DETECTED" },
+      ]);
+      rmSync(loop);
+    }
+    // Two links to the same directory are no cycle.
+    mkdirSync(path.join(dir, PYTHON, "bilder"));
+    symlinkSync("../bilder", path.join(dir, PYTHON, "starter/a"));
+    symlinkSync("../bilder", path.join(dir, PYTHON, "starter/b"));
+    expect(verifyTask(PYTHON).diagnostics).toEqual([]);
+  });
+
   it("does not read seeds outside of the task directory", () => {
     const outside = mkdtempSync(path.join(os.tmpdir(), "oide-verify-outside-"));
     try {
