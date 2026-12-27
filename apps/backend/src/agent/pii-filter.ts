@@ -2,8 +2,9 @@ import type { DatabaseSync } from "node:sqlite";
 
 /**
  * Replaces the names and e-mail addresses of a course in student files before an AI agent reads
- * them. This is pseudonymisation, not anonymisation: nicknames, typos, names inside identifiers
- * and lower-case names that are everyday words (`max`) stay readable.
+ * them. This is pseudonymisation, not anonymisation: nicknames, typos, names inside identifiers,
+ * lower-case names that are everyday words (`max`) and, outside of file names, lower-case surnames
+ * (`klein` is mostly a word) stay readable.
  *
  * - Names are only replaced in comments, strings, prose and file names, so `Math.max` survives a
  *   learner called Max. E-mail addresses are replaced everywhere, in Python code only those of the
@@ -90,8 +91,12 @@ const ACCOUNT_GAP_RE = /^[._-]{0,3}$/;
 const EMAIL_RE =
   /(?<![\p{L}\p{N}._%+-])[\p{L}\p{N}._%+-]{1,64}@(?:[\p{L}\p{N}-]{1,63}\.)+\p{L}{2,63}(?![\p{L}\p{N}])/gu;
 
-const FILE_NAME_RE =
-  /(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}_-]{1,120}\.(?:java|m?js|ts|css|py|sql|json|html?|svg|xml|txt|md|csv)(?![\p{L}\p{M}\p{N}_])/gu;
+const FILE_EXTENSION = String.raw`\.(?:java|m?js|ts|css|py|sql|json|html?|svg|xml|txt|md|csv)`;
+const FILE_EXTENSION_RE = new RegExp(`${FILE_EXTENSION}$`, "i");
+const FILE_NAME_RE = new RegExp(
+  String.raw`(?<![\p{L}\p{M}\p{N}_-])[\p{L}\p{M}\p{N}_-]{1,120}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
+  "gu",
+);
 
 /** Letters that do not decompose into a base letter and an accent. */
 const SPECIAL_LETTERS: Readonly<Record<string, string>> = {
@@ -170,11 +175,12 @@ export class NameIndex {
     return this.byAddress.get(fold(address));
   }
 
-  /** Longest name that starts at `words[index]`. */
+  /** Longest name that starts at `words[index]`. In file names lower case is no hint: `mueller.py`. */
   match(
     text: string,
     words: readonly Word[],
     index: number,
+    inFileName = false,
   ): { readonly people: readonly number[]; readonly wordCount: number; readonly end: number } | null {
     const first = words[index]!;
     // "Annas Lösung", "Bens Klasse"
@@ -183,7 +189,7 @@ export class NameIndex {
       : [first.folded];
     for (const candidate of candidates) {
       for (const pattern of this.byFirstWord.get(candidate) ?? []) {
-        const end = this.matchPattern(pattern, text, words, index);
+        const end = this.matchPattern(pattern, text, words, index, inFileName);
         if (end !== null) {
           return { people: pattern.people, wordCount: pattern.words.length, end };
         }
@@ -197,6 +203,7 @@ export class NameIndex {
     text: string,
     words: readonly Word[],
     index: number,
+    inFileName: boolean,
   ): number | null {
     for (const [offset, expected] of pattern.words.entries()) {
       const word = words[index + offset];
@@ -220,8 +227,9 @@ export class NameIndex {
       }
       if (isLast) {
         const raw = isGenitive ? word.raw.slice(0, -1) : word.raw;
+        const ignoresCase = inFileName && expected.length > 1 && !EVERYDAY_WORDS.has(expected);
         // "GROß" counts as all capitals.
-        if (pattern.exact !== undefined && !pattern.exact.has(plain(raw.replace(/(?<=\p{Lu})ß/gu, "ẞ")))) {
+        if (pattern.exact !== undefined && !ignoresCase && !pattern.exact.has(plain(raw.replace(/(?<=\p{Lu})ß/gu, "ẞ")))) {
           return null;
         }
         return isGenitive ? word.end - 1 : word.end;
@@ -610,11 +618,14 @@ export class SubmissionPseudonymizer {
         renamedNames.set(name, fileName(unique));
       }
       const original = file.path.split("/");
+      const shown = path.split("/");
       const classes = classNames(file.content);
       for (const [position, segment] of unique.split("/").entries()) {
         const stem = original[position]!.split(".")[0]!;
         const newStem = segment.split(".")[0]!;
-        if (stem !== newStem && (classes.has(stem) || modules.has(stem))) {
+        // A number that only tells two files apart ("Main_2.java") does not rename the class.
+        const hasName = shown[position] !== original[position];
+        if (hasName && stem !== newStem && (classes.has(stem) || modules.has(stem))) {
           renamedStems.set(stem, newStem);
         }
       }
@@ -628,14 +639,17 @@ export class SubmissionPseudonymizer {
     );
   }
 
-  /** Free text such as console output. */
-  redactText(text: string): string {
-    return applyEdits(text, this.findSegmentEdits(text, "string", "prose", new Map()));
+  /** Free text such as console output. In "prose" a label also marks unknown names: "Autor: …". */
+  redactText(text: string, kind: "string" | "prose" = "string"): string {
+    return applyEdits(text, this.findSegmentEdits(text, kind, "prose", new Map()));
   }
 
   redactPath(path: string): string {
     let result = path.normalize("NFC");
-    result = applyEdits(result, this.findEmails(result));
+    // In "anna@schule.example.java" the extension is no part of the address.
+    const stem = result.replace(FILE_EXTENSION_RE, "");
+    const inStem = this.findEmails(stem);
+    result = applyEdits(result, inStem.length > 0 ? inStem : this.findEmails(result));
     for (const pattern of [WORD_RE, CAMEL_WORD_RE]) {
       result = applyEdits(result, this.findKnownNames(result, wordsOf(result, pattern), "identifier"));
     }
@@ -676,9 +690,11 @@ export class SubmissionPseudonymizer {
     const scanned = kind === "string" ? text.replace(/\\[ntrbf0"'\\]/g, "  ") : text;
     // In CSS code `url(anna.svg)` needs no quotes.
     const hasLinks = kind !== "code" || language === "css";
-    const fixed = longestOnly([
-      ...this.findEmails(scanned, kind === "code" && language === "py"),
+    // Of two edits for exactly the same place the first one counts.
+    const fixed = withoutOverlaps([
       ...(hasLinks ? (this.renamedFiles?.findIn(scanned) ?? []) : []),
+      ...this.findEmails(scanned, kind === "code" && language === "py"),
+      ...findPlaceholders(scanned),
       ...findIdentifiers(scanned, stems),
       ...(kind !== "code" ? this.findFileNames(scanned) : []),
     ]);
@@ -743,7 +759,7 @@ export class SubmissionPseudonymizer {
   ): readonly Edit[] {
     const edits: Edit[] = [];
     for (let position = 0; position < words.length; position += 1) {
-      const match = this.index.match(text, words, position);
+      const match = this.index.match(text, words, position, style === "identifier");
       if (
         match !== null &&
         !(style === "text" && match.wordCount === 1 && isPartOfId(text, words[position]!))
@@ -803,7 +819,7 @@ export class SubmissionPseudonymizer {
       for (let count = 0; wordIndex < words.length && count < 12; count += 1) {
         const word = words[wordIndex]!;
         const gap = text.slice(previousEnd, word.start);
-        if (gap.includes("\n") || !/^[.,;:=&+/()@-]{0,3}$/.test(gap.trim())) {
+        if (gap.includes("\n") || !/^[ .,;:=&+/()@_[\]-]{0,5}$/.test(gap.trim())) {
           break;
         }
         if (JOINING_WORDS.has(word.folded) || knownWords.has(word)) {
@@ -970,19 +986,30 @@ function findIdentifiers(text: string, stems: ReadonlyMap<string, string>): read
   return edits;
 }
 
+/** Placeholders of the bug report filter stay; the names next to them must still be found. */
+function findPlaceholders(text: string): readonly Edit[] {
+  return Array.from(text.matchAll(/\[REDACTED_[A-Z]+\]/g), (match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+    text: match[0],
+  }));
+}
+
 function byPosition(edits: readonly Edit[]): readonly Edit[] {
   return [...edits].sort((a, b) => a.start - b.start);
 }
 
-/** Sorted by position. Of overlapping edits only the longest stays, the file name in "Anna.java". */
-function longestOnly(edits: readonly Edit[]): readonly Edit[] {
+/**
+ * Sorted by position, without edits inside of others: in "Anna.java" only the file name counts.
+ * Where two edits overlap in part, the later one keeps the rest, so that no name stays behind.
+ */
+function withoutOverlaps(edits: readonly Edit[]): readonly Edit[] {
   const kept: Edit[] = [];
-  for (const edit of byPosition(edits)) {
-    const previous = kept.at(-1);
-    if (previous === undefined || edit.start >= previous.end) {
-      kept.push(edit);
-    } else if (edit.end - edit.start > previous.end - previous.start) {
-      kept[kept.length - 1] = edit;
+  let position = 0;
+  for (const edit of [...edits].sort((a, b) => a.start - b.start || b.end - a.end)) {
+    if (edit.end > position) {
+      kept.push({ ...edit, start: Math.max(edit.start, position) });
+      position = edit.end;
     }
   }
   return kept;

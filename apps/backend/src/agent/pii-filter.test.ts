@@ -357,15 +357,19 @@ describe("pseudonymising submissions", () => {
       expect(files.map((file) => file.path)).toEqual(expected);
       expect(files.map((file) => file.content)).toEqual(paths.map(() => content));
     }
-    // Only the folder has the name of a person: "Main.java" means both files.
-    const [, second] = redactAll([
-      { path: "Anna/Main.java", content: "" },
-      { path: "anna/Main.java", content: "// Main.java, anna/Main.java" },
+    // Only the folder has the name of a person: "Main" and "Main.java" mean every such file.
+    const start = "class Main { void f() { new Main(); } }";
+    expect(
+      redactAll([
+        { path: "Anna/Main.java", content: "class Main { }" },
+        { path: "anna/Main.java", content: "class Main { } // Main.java, anna/Main.java" },
+        { path: "Main.java", content: start, keepPath: true },
+      ]).map((file) => [file.path, file.content]),
+    ).toEqual([
+      ["Person1/Main.java", "class Main { }"],
+      ["Person1/Main_2.java", "class Main { } // Main.java, Person1/Main_2.java"],
+      ["Main.java", start],
     ]);
-    expect(second).toMatchObject({
-      path: "Person1/Main_2.java",
-      content: "// Main.java, Person1/Main_2.java",
-    });
   });
 
   it("finds names inside the names of files that are not part of the submission", () => {
@@ -375,6 +379,45 @@ describe("pseudonymising submissions", () => {
     expect(redact("A.java", 'lies("LoesungBen.java"); LoesungBen.java')).toBe(
       'lies("LoesungPerson2.java"); LoesungBen.java',
     );
+  });
+
+  it("finds surnames in lower-case file names, but not everyday words", () => {
+    const people = [
+      person(1, "Jürgen", "Müller", { username: "j.mueller" }),
+      person(2, "Anna", "Schmidt"),
+      person(3, "Tim", "Lang"),
+      person(4, "Max", "I."),
+    ];
+    const paths = ["mueller.py", "schmidt_abgabe.html", "web/muller.css", "lang.py", "max_i.py"];
+    expect(
+      redactAll(paths.map((path) => ({ path, content: "" })), 1, people).map((file) => file.path),
+    ).toEqual(["Person1.py", "Person2_abgabe.html", "web/Person1.css", "lang.py", "max_i.py"]);
+    expect(
+      redactAll([{ path: "a.py", content: "# schmidt, siehe schmidt.py" }], 1, people)[0]!.content,
+    ).toBe("# schmidt, siehe Person2.py");
+  });
+
+  it("keeps the extension of files that are called like an address", () => {
+    const [known, unknown] = redactAll([
+      { path: "anna@preview.local.java", content: "// anna@preview.local.java, anna@preview.local" },
+      { path: "zoe@web.example", content: "" },
+    ]);
+    expect(known).toMatchObject({
+      path: "person1@example.invalid.java",
+      content: "// person1@example.invalid.java, person1@example.invalid",
+    });
+    expect(unknown!.path).toBe("person2@example.invalid");
+  });
+
+  it("does not leave a name behind where replacements overlap", () => {
+    for (const [path, content] of [
+      ["LoesungBen x.txt", "// LoesungBen x.txt.anna@preview.local"],
+      ["LoesungBen x.txt", "// LoesungBen x.txt.y@LoesungBen x.txt.anna@preview.local"],
+      ["LoesungAnna x.txt", "// LoesungAnna x.txt.foo@example.com"],
+    ] as const) {
+      const shown = redactAll([{ path, content: "" }, { path: "A.java", content }])[1]!.content;
+      expect(shown).not.toMatch(/ben|anna|foo/i);
+    }
   });
 
   it("does not take an initial in an account name for a word", () => {

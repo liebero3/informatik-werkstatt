@@ -269,6 +269,42 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
     expect(bundle.schemaVersion).toBe(1);
 
+    // Names nobody in the course has, next to the reporter, whose name is replaced first.
+    const labelled = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/bug-reports",
+      headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+      payload: {
+        ...base,
+        category: "other",
+        summary: "Autor: Zoe Fremd, Fehler in Zeile 1",
+        reproBundle: {
+          ...base.reproBundle,
+          files: [
+            {
+              path: "Main.java",
+              content:
+                "/** @author Anna A. (anna@preview.local), Zoe Fremd */\n// Autor: Anna A. und Kim Quast\nclass Main {}",
+            },
+          ],
+          errorStack: "// Autorin: Zoe Fremd\nError",
+        },
+      },
+    });
+    expect(labelled.statusCode).toBe(201);
+    const report = backend.dbManager.read((db) =>
+      db
+        .prepare(
+          "SELECT r.bundle_blob_sha256 AS sha, c.title FROM bug_reports r JOIN bug_clusters c ON c.id = r.cluster_id ORDER BY r.id DESC LIMIT 1",
+        )
+        .get(),
+    ) as { sha: string; title: string };
+    expect(report.title).toMatch(/^Autor: Person \d, /);
+    expect(report.title).not.toMatch(/zoe|fremd/i);
+    const labelledBundle = (await backend.casStore.get(report.sha)).data.toString("utf8");
+    expect(labelledBundle).toContain("[REDACTED_USER]");
+    expect(labelledBundle).not.toMatch(/zoe|fremd|kim|quast/i);
+
     // Reports may refer to files that are not attached.
     const withoutFiles = await backend.app.inject({
       method: "POST",
