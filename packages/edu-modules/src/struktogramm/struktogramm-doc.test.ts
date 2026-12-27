@@ -182,4 +182,49 @@ describe("struktogramm-doc", () => {
       expect(res.fallback.model).not.toBeNull();
     }
   });
+
+  describe("CaseNode branches", () => {
+    type RawNode = Record<string, unknown>;
+    const parseCase = (caseNode: RawNode) =>
+      parseStruktogrammDocument(
+        JSON.stringify({ version: 2, model: { type: "CaseNode", text: "note", ...caseNode } }),
+      );
+    const branch = (text: unknown, body: RawNode | null = null) => ({
+      type: "InsertCase",
+      text,
+      followElement: body,
+    });
+    const repeat = (count: number, wrap: (inner: RawNode | null) => RawNode) => {
+      let node: RawNode | null = null;
+      for (let i = 0; i < count; i += 1) {
+        node = wrap(node);
+      }
+      return node;
+    };
+    const sequence = (count: number) =>
+      repeat(count, (next) => ({ type: "TaskNode", text: "a", followElement: next }));
+    const loops = (count: number) =>
+      repeat(count, (inner) => ({ type: "HeadLoopNode", text: "x", child: inner }));
+
+    it("accepts branches within the limits", () => {
+      const res = parseCase({
+        cases: [branch("1", sequence(200)), branch("2", loops(100))],
+        defaultOn: true,
+        defaultNode: branch("sonst", sequence(200)),
+      });
+      expect(res).toMatchObject({ ok: true });
+    });
+
+    it.each([
+      ["too long", { cases: [branch("1", sequence(MAX_STRUKTOGRAMM_PATH_LENGTH))] }, "path length"],
+      ["too deep", { cases: [branch("1", loops(135))] }, "depth"],
+      ["an invalid node", { cases: [branch("1", { type: 123 })] }, "type"],
+      ["a label that is not text", { cases: [branch(5)] }, "text"],
+      ["no list of cases", {}, "cases"],
+    ])("rejects %s", (_name, caseNode, error) => {
+      const res = parseCase(caseNode);
+      expect(res.ok).toBe(false);
+      expect(res.ok ? "" : res.error).toContain(error);
+    });
+  });
 });

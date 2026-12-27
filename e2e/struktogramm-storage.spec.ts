@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { trackPageErrors } from "./helpers.js";
+import { trackPageErrors, waitForLayoutSettle } from "./helpers.js";
 
 /** Must outlast the editor's code report (700 ms) plus the autosave debounce (2500 ms). */
 const AUTOSAVE_SETTLE_MS = 4_000;
@@ -11,6 +11,8 @@ interface StoredFile {
 }
 
 interface DiagramTask {
+  readonly courseId: number | string;
+  readonly assignmentId: number | string;
   readonly path: string;
   readonly title: string;
 }
@@ -32,6 +34,9 @@ function diagramJson(
     2,
   )}\n`;
 }
+
+/** Passes the document checks, but the diagram library throws while drawing it. */
+const UNDRAWABLE_DIAGRAM = diagramJson({ type: "FunctionNode", text: "f", parameters: "kaputt" });
 
 function sequence(length: number): unknown {
   let node: unknown = null;
@@ -76,6 +81,8 @@ async function createDiagramTask(
   });
   expect(res.ok(), await res.text()).toBe(true);
   return {
+    courseId: course.id,
+    assignmentId: ((await res.json()) as { id: number | string }).id,
     path: `/app/kurs/${encodeURIComponent(course.slug)}/${encodeURIComponent(slug)}`,
     title: slug,
   };
@@ -113,21 +120,27 @@ function trackWrites(page: Page): string[] {
   return writes;
 }
 
+/** Collects the reports of documents that passed the checks but failed in the library. */
+function trackLoadFailures(page: Page): string[] {
+  const failures: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.text().includes("Struktogramm could not be loaded")) {
+      failures.push(msg.text());
+    }
+  });
+  return failures;
+}
+
 test.describe("Struktogramm storage safety", () => {
   test("opening a file never writes, and unreadable files stay read-only", async ({ page, request }) => {
     const pageErrors = trackPageErrors(page);
     const writes = trackWrites(page);
     const note = "# Hinweise der Lehrkraft\n<b>Bitte</b> lesen!\n";
-    // Passes the document checks, but the diagram library throws while loading it.
-    const brokenCase = diagramJson({
-      type: "CaseNode",
-      text: "x",
-      cases: [{ type: "InsertCase", text: 5, followElement: "kaputt" }],
-    });
+    const loadFailures = trackLoadFailures(page);
     const task = await createDiagramTask(request, "oeffnen", [
       { path: "diagram.json", content: diagramJson(sequence(140)) },
       { path: "hinweise.md", content: note },
-      { path: "defekt.json", content: brokenCase },
+      { path: "defekt.json", content: UNDRAWABLE_DIAGRAM },
     ]);
 
     await openAs(page, task.path, "Dev: Schüler");
@@ -144,9 +157,10 @@ test.describe("Struktogramm storage safety", () => {
     await page.waitForTimeout(AUTOSAVE_SETTLE_MS);
 
     await page.getByText("defekt.json").first().click();
-    await expect(page.getByLabel("Dateiinhalt")).toHaveText(brokenCase);
+    await expect(page.getByLabel("Dateiinhalt")).toHaveText(UNDRAWABLE_DIAGRAM);
     await expect(notice).toBeVisible();
     await expect(editor).toHaveCount(0);
+    expect(loadFailures).toHaveLength(1);
 
     // Returning to the readable file brings the editor back.
     await page.getByText("diagram.json").first().click();
@@ -156,11 +170,65 @@ test.describe("Struktogramm storage safety", () => {
     expect(writes).toEqual([]);
     const stored = await readStoredWorkspace(request, task);
     expect(stored.files.find((f) => f.path === "hinweise.md")?.content).toBe(note);
-    expect(stored.files.find((f) => f.path === "defekt.json")?.content).toBe(brokenCase);
+    expect(stored.files.find((f) => f.path === "defekt.json")?.content).toBe(UNDRAWABLE_DIAGRAM);
     expect(stored.files.find((f) => f.path === "diagram.json")?.content).toBe(
       diagramJson(sequence(140)),
     );
     expect(pageErrors).toEqual([]);
+  });
+
+  test("a diagram the library cannot draw is shown as text in read-only views too", async ({
+    page,
+    request,
+    browser,
+  }) => {
+    const task = await createDiagramTask(request, "nicht-darstellbar", [
+      { path: "diagram.json", content: UNDRAWABLE_DIAGRAM },
+    ]);
+    const pageErrors = trackPageErrors(page);
+    const loadFailures = trackLoadFailures(page);
+    // Workspaces of submitted exams are frozen and use the renderer instead of the editor.
+    await page.route("**/api/v2/assignments/*/open", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), frozen: true } });
+    });
+    await openAs(page, task.path, "Dev: Schüler");
+    await expect(page.getByLabel("Dateiinhalt")).toHaveText(UNDRAWABLE_DIAGRAM);
+    await expect(page.getByText("Klausur eingefroren").first()).toBeVisible();
+    await waitForLayoutSettle(page);
+    expect(loadFailures).toHaveLength(1);
+    expect(pageErrors).toEqual([]);
+
+    const headers = await apiLogin(request, "teacher");
+    const { id: workspaceId } = await readStoredWorkspace(request, task);
+    const session = await request.post(`/api/v2/courses/${task.courseId}/beamer-sessions`, {
+      headers,
+      data: { assignmentId: String(task.assignmentId) },
+    });
+    expect(session.ok(), await session.text()).toBe(true);
+    const { token, streamTopic } = (await session.json()) as { token: string; streamTopic: string };
+    const beamerContext = await browser.newContext();
+    try {
+      const beamerPage = await beamerContext.newPage();
+      const beamerErrors = trackPageErrors(beamerPage);
+      const beamerFailures = trackLoadFailures(beamerPage);
+      await beamerPage.goto(`/beamer#${new URLSearchParams({ token, topic: streamTopic })}`);
+      // The page only shows what is staged after it has connected.
+      await expect(async () => {
+        const staged = await request.post("/api/v2/beamer/stage", {
+          headers,
+          data: { beamerToken: token, workspaceId: String(workspaceId) },
+        });
+        expect(staged.ok(), await staged.text()).toBe(true);
+        await expect(beamerPage.getByText("diagram.json")).toBeVisible({ timeout: 1_000 });
+      }).toPass({ timeout: 10_000 });
+      await expect(beamerPage.getByLabel("Dateiinhalt")).toHaveText(UNDRAWABLE_DIAGRAM);
+      await waitForLayoutSettle(beamerPage);
+      expect(beamerFailures).toHaveLength(1);
+      expect(beamerErrors).toEqual([]);
+    } finally {
+      await beamerContext.close();
+    }
   });
 
   test("a teacher looking in does not block the student's next save", async ({

@@ -314,14 +314,11 @@ export function StruktogrammView({
           trackEdits();
         }
       };
-      if (readOnly) {
-        load();
-      } else {
-        // The editor initializes itself in an animation frame requested when it was attached.
-        // That step discards the code of a document loaded before it while the pane is hidden,
-        // so the document is loaded right after it, still within the same frame.
-        loadFrame = requestAnimationFrame(load);
-      }
+      // Both elements initialize themselves in an animation frame requested when they were
+      // attached. That step discards the editor's code loaded before it while the pane is hidden,
+      // and draws a document again that could not be drawn, outside the try block above.
+      // So the document is loaded right after it, still within the same frame.
+      loadFrame = requestAnimationFrame(load);
       return teardown;
     },
     [pseudocodeLock, readOnly],

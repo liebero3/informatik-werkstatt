@@ -116,25 +116,15 @@ function validateAst(root: unknown): string | null {
       }
     }
 
-    if (value["cases"] !== undefined) {
-      const cases = value["cases"];
-      if (!Array.isArray(cases)) {
-        return "Struktogramm node 'cases' must be an array";
-      }
-      for (let i = 0; i < cases.length; i += 1) {
-        const entry = cases[i];
-        if (!isPlainObject(entry)) {
-          return `Invalid 'cases[${i}]': must be an object`;
-        }
-        if (entry["header"] !== undefined && typeof entry["header"] !== "string") {
-          return `Invalid 'cases[${i}].header': must be a string`;
-        }
-        if (entry["child"] !== undefined && entry["child"] !== null) {
-          const err = validateSequence(entry["child"], depth + 1, pathLength);
-          if (err !== null) {
-            return `Invalid 'cases[${i}].child': ${err}`;
-          }
-        }
+    // Each entry is a node itself: the label with the branch as its `followElement`.
+    const cases = value["cases"];
+    if (cases === undefined ? value["type"] === "CaseNode" : !Array.isArray(cases)) {
+      return "Struktogramm node 'cases' must be an array";
+    }
+    for (const [i, entry] of ((cases ?? []) as unknown[]).entries()) {
+      const err = validateSequence(entry, depth + 1, pathLength);
+      if (err !== null) {
+        return `Invalid 'cases[${i}]': ${err}`;
       }
     }
 
