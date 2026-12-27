@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   MAX_TASK_HINTS,
   OIDE_API_PREFIX,
@@ -118,9 +118,10 @@ export function AssignmentEditor({
     void load();
   }, [load]);
 
-  // The editor replaces the list, so keyboard and screen reader users have to land in it.
+  // The editor replaces the list, so keyboard and screen reader users have to land in it. This has
+  // to happen before the form is painted: a later focus change would swallow what is typed by then.
   const isLoaded = detail !== null;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (isLoaded) {
       headingRef.current?.focus();
     }

@@ -224,6 +224,23 @@ test.describe("Teacher edits course assignments (#181)", () => {
     await expect(page.getByRole("button", { name: "Vom Admin bearbeiten" })).toBeVisible();
   });
 
+  test("takes the focus together with the form, never later while somebody types", async ({ page }) => {
+    await page.addInitScript(() => {
+      new MutationObserver((_records, observer) => {
+        const editor = document.querySelector('section[aria-label="Aufgabe bearbeiten"]');
+        if (editor?.querySelector("form") == null) {
+          return;
+        }
+        observer.disconnect();
+        const focused = document.activeElement;
+        document.documentElement.dataset["focusAtOpen"] =
+          focused !== null && editor.contains(focused) ? focused.tagName : "outside";
+      }).observe(document, { childList: true, subtree: true });
+    });
+    await createCourseWithAssignment(page, "Fokus");
+    await expect(page.locator("html")).toHaveAttribute("data-focus-at-open", /^H\d$/);
+  });
+
   test("asks before unsaved input gets lost", async ({ page }) => {
     await signInToCockpit(page);
     const otherCourse = await createCourse(page, "Andere");
