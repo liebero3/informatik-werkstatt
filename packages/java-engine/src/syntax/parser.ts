@@ -166,18 +166,22 @@ function isMemberOnlyModifier(kind: TokenKind): boolean {
   );
 }
 
-/** Keywords that start a statement, a branch or a declaration, but never an expression. */
+/** Keywords that continue a surrounding statement. */
+const CLAUSE_KEYWORDS: ReadonlySet<TokenKind> = new Set([
+  TokenKind.ElseKeyword,
+  TokenKind.CaseKeyword,
+  TokenKind.DefaultKeyword,
+  TokenKind.CatchKeyword,
+  TokenKind.FinallyKeyword,
+]);
+
+/** Keywords that start a statement or a declaration, but never an expression. */
 const NON_EXPRESSION_KEYWORDS: ReadonlySet<TokenKind> = new Set([
   TokenKind.IfKeyword,
-  TokenKind.ElseKeyword,
   TokenKind.WhileKeyword,
   TokenKind.DoKeyword,
   TokenKind.ForKeyword,
-  TokenKind.CaseKeyword,
-  TokenKind.DefaultKeyword,
   TokenKind.TryKeyword,
-  TokenKind.CatchKeyword,
-  TokenKind.FinallyKeyword,
   TokenKind.ReturnKeyword,
   TokenKind.ThrowKeyword,
   TokenKind.BreakKeyword,
@@ -1681,7 +1685,7 @@ class JavaParser {
       if (this.peekKind() === TokenKind.ThrowsKeyword) {
         children.push(this.parseThrowsClause());
       }
-      if (this.peekKind() === TokenKind.DefaultKeyword) {
+      if (this.peekKind() === TokenKind.DefaultKeyword && !this.isMemberDeclStart()) {
         // Annotation element default value
         children.push(this.bump());
         children.push(this.parseVariableInitializer());
@@ -2032,16 +2036,62 @@ class JavaParser {
       if (skipped === MAX_NESTING) return false;
     }
     if (isMemberOnlyModifier(this.tokens[i]!.kind)) return true;
+    if (this.tokens[i]!.kind === TokenKind.Lt) {
+      i = this.findTypeParametersEnd(i);
+      if (i === MEMO_FAIL) return false;
+    }
     // Local records are allowed (JLS 14.3)
     return !this.isRecordDeclAt(i) && this.isMethodHeaderAt(i, isAbstract);
   }
 
-  /** Whether a new line starts here with something that cannot continue an expression. */
+  /**
+   * Whether something starts here that cannot be part of an expression, so that the expression is
+   * missing. On the same line, a keyword like `if` may also be meant as a name.
+   */
   private isExpressionCutOff(): boolean {
-    return (
-      this.startsLine[this.cursor] === 1 &&
-      (NON_EXPRESSION_KEYWORDS.has(this.peekKind()) || this.isMemberDeclStart())
-    );
+    const k = this.peekKind();
+    if (CLAUSE_KEYWORDS.has(k) || this.isMemberDeclStart()) return true;
+    return this.startsLine[this.cursor] === 1 && (NON_EXPRESSION_KEYWORDS.has(k) || this.isVarDeclOnThisLine());
+  }
+
+  /** Whether `Type name` starts here, does not continue on the next line and is no parameter. */
+  private isVarDeclOnThisLine(): boolean {
+    const end = this.tryScanLocalVarDecl(this.cursor);
+    if (end === MEMO_FAIL || this.startsLine.subarray(this.cursor + 1, end).includes(1)) return false;
+    const next = this.tokens[end]!.kind;
+    const isParameter =
+      next === TokenKind.RParen ||
+      (next === TokenKind.Comma && this.tryScanLocalVarDecl(end + 1) !== MEMO_FAIL);
+    return !isParameter;
+  }
+
+  /** Index behind the `>` that closes the type parameters starting at token `index`. */
+  private findTypeParametersEnd(index: number): number {
+    let depth = 0;
+    for (let i = index; depth <= MAX_NESTING; i++) {
+      switch (this.tokens[i]!.kind) {
+        case TokenKind.Lt:
+          depth++;
+          break;
+        case TokenKind.Gt:
+        case TokenKind.GtGt:
+        case TokenKind.GtGtGt:
+          depth -= this.tokens[i]!.text.length;
+          if (depth <= 0) return i + 1;
+          break;
+        case TokenKind.Identifier:
+        case TokenKind.Comma:
+        case TokenKind.Dot:
+        case TokenKind.Amp:
+        case TokenKind.Question:
+        case TokenKind.ExtendsKeyword:
+        case TokenKind.SuperKeyword:
+          break;
+        default:
+          return MEMO_FAIL;
+      }
+    }
+    return MEMO_FAIL;
   }
 
   private isRecordDeclAt(index: number): boolean {
@@ -2050,8 +2100,8 @@ class JavaParser {
 
   /**
    * `void name(`, `Type name(...) {` or the constructor `Name(...) {` of the surrounding class.
-   * `Type name(...);` only counts with `allowsNoBody`, otherwise it may be a misspelled statement
-   * like `retrun name();` or the valid `yield name();`.
+   * `Type name(...);` only counts with `allowsNoBody` or in an interface if it cannot be a
+   * misspelled statement like `retrun name();` or the valid `yield name();`.
    */
   private isMethodHeaderAt(index: number, allowsNoBody: boolean): boolean {
     const first = this.tokens[index]!;
@@ -2079,10 +2129,16 @@ class JavaParser {
     const close = this.findBracketEnd(nameIndex + 2, TokenKind.RParen);
     if (close === MEMO_FAIL) return false;
     const next = this.tokens[close + 1]!.kind;
+    const mayBeStatement =
+      isConstructor ||
+      (first.kind === TokenKind.Identifier &&
+        /^[a-z]/.test(first.text) &&
+        nameIndex === index + 1 &&
+        close === firstParam);
     return (
       next === TokenKind.LBrace ||
       next === TokenKind.ThrowsKeyword ||
-      (allowsNoBody && next === TokenKind.Semicolon)
+      ((allowsNoBody || (this.isInInterface && !mayBeStatement)) && next === TokenKind.Semicolon)
     );
   }
 
@@ -2730,14 +2786,11 @@ class JavaParser {
   private parseReturnStmt(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `return`
-    const isNextLineDecl =
-      this.startsLine[this.cursor] === 1 && this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL;
     if (
       this.peekKind() !== TokenKind.Semicolon &&
       !this.isAtEof() &&
       this.peekKind() !== TokenKind.RBrace &&
-      !this.isExpressionCutOff() &&
-      !isNextLineDecl
+      !this.isExpressionCutOff()
     ) {
       children.push(this.parseExpression());
     }

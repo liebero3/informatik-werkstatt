@@ -773,6 +773,82 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     }
   });
 
+  it("keeps a declaration behind a missing expression in one piece", () => {
+    for (const start of ["x =", "int y =", "x = 1 +", "throw", "g(x,"]) {
+      for (const next of ["int z = 2;", 'String s = "a";', "final int z = 2;", "List<String> l = null;", "int[] b = a;"]) {
+        const { diagnostics } = parse(inMethod(start, next, "x = 3;"));
+        expect(diagnostics.map((d) => `${d.code}:${d.lineCol.start.line}`), `${start} ${next}`).toEqual(["J110:4"]);
+        expect(diagnostics[0]!.quickFixes, `${start} ${next}`).toEqual([]);
+      }
+    }
+    // The value on its own line is not the type of the line behind it
+    for (const start of ["x =", "return"]) {
+      const src = inMethod(start, "    y", "z = 2;");
+      expect(applyFixes(src), start).toBe(src.replace("    y", "    y;"));
+    }
+  });
+
+  it("does not let a missing expression swallow the next method or branch on the same line", () => {
+    expect(applyFixes("class A { void a() { return static void b() { } }")).toBe(
+      "class A { void a() { return; } static void b() { } }",
+    );
+    expect(applyFixes(inMethod("if (x > 1) { return else { x = 3; }"))).toBe(
+      inMethod("if (x > 1) { return; } else { x = 3; }"),
+    );
+    expect(applyFixes(inMethod("if (x > 1) return else x = 3;"))).toBe(inMethod("if (x > 1) return; else x = 3;"));
+    for (const label of ["case 2:", "default:"]) {
+      expect(applyFixes(inMethod(`switch (x) { case 1: return ${label} g(); }`)), label).toBe(
+        inMethod(`switch (x) { case 1: return; ${label} g(); }`),
+      );
+    }
+    for (const start of ["int x =", "throw", "x = 1 +"]) {
+      const { diagnostics } = parse(`class A { void a() { ${start} static void b() { } }`);
+      expect(diagnostics.map((d) => d.code), start).toEqual(["J110", "J002"]);
+      expect(diagnostics[1]!.quickFixes[0]!.edits[0]!.span.from, start).toBe(21 + start.length);
+    }
+  });
+
+  it("closes a default method in front of an interface method without a body", () => {
+    for (const member of ["int b();", "String b();", "String b(int y);", "List<String> b();", "int[] b() throws E;"]) {
+      const src = `interface A {\n    default void a() {\n        int x = 3;\n\n    ${member}\n}\n`;
+      expect(codesAndLines(src), member).toEqual(["J002:3"]);
+      expect(applyFixes(src), member).toBe(src.replace("3;\n", "3;\n    }\n"));
+    }
+    // Statements that look similar do not end the method
+    for (const line of ["retrun g();", "A();", "x = switch (x) { default: yield g(); };"]) {
+      const src = `interface A {\n  default void a(int x) {\n    ${line}\n    x = 1;\n`;
+      expect(codesAndLines(src), line).not.toContain("J002:2");
+      expect(parse(`${src}  }\n}\n`).diagnostics.map((d) => d.headline), line).not.toContain(
+        "Diese Deklaration darf nicht innerhalb einer Methode stehen.",
+      );
+    }
+  });
+
+  it("closes a method in front of a generic method or constructor", () => {
+    for (const member of [
+      "<U> List<U> b(List<U> l) {",
+      "<U, V extends Comparable<V>> void b() {",
+      "<U extends A & I<List<U>>> A(U u) {",
+      "public <U> U b() {",
+    ]) {
+      const src = `class A {\n    void a() {\n        int x = 3;\n\n    ${member}\n    }\n}\n`;
+      expect(codesAndLines(src), member).toEqual(["J002:3"]);
+      expect(applyFixes(src), member).toBe(src.replace("3;\n", "3;\n    }\n"));
+    }
+  });
+
+  it("asks for the ; of an interface method in front of a default method", () => {
+    const src = "interface A {\n    void a()\n    default int b() {\n        return 1;\n    }\n}\n";
+    expect(codesAndLines(src)).toEqual(["J001:2"]);
+    expect(applyFixes(src)).toBe(src.replace("a()", "a();"));
+    expect(codesAndLines("@interface A {\n  int a() default 1;\n  String b() default \"x\";\n}\n")).toEqual([]);
+  });
+
+  it("does not take a parameter list on its own line for a declaration", () => {
+    expect(codesAndLines(inMethod("g(", "    int x);", "x = 2;"))).toEqual(["J002:4"]);
+    expect(codesAndLines(inMethod("x =", "int b, c;"))).toEqual(["J110:4"]);
+  });
+
   it("offers `else if` for a condition behind else", () => {
     const src = inMethod("if (x > 1) { x = 2; } else (x < 1) { x = 3; } else { x = 4; }");
     const { diagnostics } = parse(src);
