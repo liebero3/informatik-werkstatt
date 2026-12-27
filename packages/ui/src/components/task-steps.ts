@@ -103,7 +103,7 @@ export function extractTaskSteps(markdown: string): readonly TaskStep[] {
     const trimmed = content.trim();
 
     if (fenceDepth !== null && depth >= fenceDepth) {
-      if (isCodeFenceLine(fenceDepth === 0 ? rawLine.trim() : trimmed)) {
+      if (depth === fenceDepth && isCodeFenceLine(trimmed)) {
         fenceDepth = null;
       }
       continue;

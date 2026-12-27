@@ -60,6 +60,7 @@ export function sanitizeLinkUrl(rawUrl: string): string | null {
   return parsed.href;
 }
 
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 /** Start of a word or bracket. */
 const OPERAND_START_RE = /[\p{L}\p{N}_([]/u;
 /** End of a word, bracket or code span: `*`, `**` or `[` right after it is an operator or index. */
@@ -106,7 +107,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
   const root: MarkdownInlineNode[] = [];
   /** Innermost emphasis last. An end marker belongs to the nearest start it fits. */
   const open: OpenEmphasis[] = [];
-  let lastSpace = -1;
+  let lastNonWordChar = -1;
   let i = 0;
 
   const add = (node: MarkdownInlineNode): void => appendNode(open.at(-1)?.nodes ?? root, node);
@@ -130,7 +131,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       );
       const entry = open[index];
       // `*R*un` is emphasis, but `f(*args) und a*b` is not.
-      if (entry === undefined || (insideWord && lastSpace >= entry.contentStart)) {
+      if (entry === undefined || (insideWord && lastNonWordChar >= entry.contentStart)) {
         break;
       }
       while (open.length > index + 1) {
@@ -172,14 +173,17 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       let left = i - start;
       if (left <= 3) {
         const before = input[start - 1] ?? "";
-        const insideWord =
-          left < 3 && OPERAND_END_RE.test(before) && OPERAND_START_RE.test(input[i] ?? "");
+        const betweenOperands =
+          OPERAND_END_RE.test(before) && OPERAND_START_RE.test(input[i] ?? "");
+        const insideWord = left < 3 && betweenOperands;
         if (!/[\s([{]/.test(before)) {
           left = endEmphasis(left, insideWord);
         }
         // `**Berechne a**n**`: bold does not start again inside a word of bold text.
         const isNestedBold = insideWord && open.some((entry) => entry.markers >= 2);
-        if (left > 0 && !isNestedBold && canStartEmphasis(input, start, i)) {
+        // `**x***y`: what is left over after the bold `x` is an operator.
+        const isLeftOperator = left < i - start && betweenOperands;
+        if (left > 0 && !isNestedBold && !isLeftOperator && canStartEmphasis(input, start, i)) {
           open.push({ markers: left, contentStart: i, nodes: [] });
           left = 0;
           if (open.length > MAX_NESTING) {
@@ -188,6 +192,7 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
         }
       }
       if (left > 0) {
+        lastNonWordChar = start;
         add({ type: "text", value: "*".repeat(left) });
       }
       continue;
@@ -216,8 +221,8 @@ export function parseInlineMarkdown(input: string): MarkdownInlineNode[] {
       }
     }
 
-    if (/\s/.test(ch)) {
-      lastSpace = i;
+    if (!WORD_CHAR_RE.test(ch)) {
+      lastNonWordChar = i;
     }
     add({ type: "text", value: ch });
     i += 1;

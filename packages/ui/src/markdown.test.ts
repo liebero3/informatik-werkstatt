@@ -250,6 +250,12 @@ describe("Markdown emphasis", () => {
     "f(**a) + g(**b)",
     "(a + b)*2 + (c + d)*3",
     "(a + b)**n + (c + d)**n",
+    "f(*a)*2",
+    "f(**a)**2",
+    "(*p)*2",
+    "x**n+y**m",
+    "f(x**a,y**b)",
+    "a**b*c**d",
   ])("keeps %s as plain text", (source) => {
     expect(parseInlineMarkdown(source)).toEqual([text(source)]);
   });
@@ -283,6 +289,9 @@ describe("Markdown emphasis", () => {
     ["**Berechne a**n für n = 1..10**", "Berechne a**n für n = 1..10"],
     ["**Nutze `x`**n**", "Nutze x**n"],
     ["**draw_petal**(95) und *f*(x)", "draw_petal(95) und f(x)"],
+    ["**(x+1)**2**", "(x+1)**2"],
+    ["**x***y + **a***b", "x*y + a*b"],
+    ["*x***y + *a***b", "x**y + a**b"],
     ["**Nutze *args hier**", "Nutze *args hier"],
     ["SELECT t.*, u.* FROM t", "SELECT t.*, u.* FROM t"],
   ])("removes only the emphasis markers of %s", (source, expected) => {

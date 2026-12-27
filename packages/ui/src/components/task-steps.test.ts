@@ -108,6 +108,9 @@ describe("task-steps extraction (#119)", () => {
       ["paragraph", "Danach"],
       ["paragraph", "Ende"],
     ]);
+    expect(texts("> ```python", "> > ```", "> x = 1", "> ```", "> Danach")).toEqual([
+      ["paragraph", "Danach"],
+    ]);
     expect(texts("```", "> kein Zitat", "```", "Ende")).toEqual([["paragraph", "Ende"]]);
     expect(() => extractTaskSteps("> ".repeat(50_000))).not.toThrow();
   });
