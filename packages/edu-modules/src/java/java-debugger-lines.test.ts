@@ -1403,6 +1403,94 @@ public class Main {
     ]);
   });
 
+  /** The expected lines are those of the Java 25 debugger. */
+  it("ends a pattern variable whose name is used again in a block, operand, case or loop", () => {
+    const session = start(`public class Main {
+  static int behindBlock(Object a, Object b) {
+    if (a instanceof Integer s || !(b instanceof String t)) return 0;
+    {
+      if (!(a instanceof String s)) return 1;
+      int m = s.length();
+    }
+    int n = t.length();
+    return n;
+  }
+  static int behindOperators(Object a, Object b) {
+    if (a instanceof Integer s || !(b instanceof String t)) return 0;
+    boolean and = a instanceof String s && s.length() > 1;
+    boolean or = !(a instanceof String s) || s.length() > 1;
+    int which = a instanceof String s ? s.length() : 0;
+    return which;
+  }
+  static void behindCase(Object o, int k) {
+    switch (k) {
+      case 1:
+        if (!(o instanceof String s)) return;
+        break;
+      case 2: {
+        if (!(o instanceof Integer s)) return;
+        int v = s;
+      }
+      int after = 1;
+    }
+  }
+  static int behindDo(Object a, Object b) {
+    do {
+    } while (!(b instanceof String t) || (a instanceof Integer s && false));
+    int n = t.length();
+    return n;
+  }
+  static int behindLoops(Object a, Object b) {
+    for (int i = 0; !(b instanceof String t) || (a instanceof String s && s.length() + i < 3); i++) {
+      int m = i;
+    }
+    while (!(b instanceof String u) || (a instanceof String s && s.isEmpty())) {
+    }
+    int n = t.length() + u.length();
+    return n;
+  }
+  public static void main(String[] args) {
+    behindBlock("hi", "ok");
+    behindOperators("hi", "ok");
+    behindCase(7, 2);
+    behindDo(42, "ok");
+    behindLoops("hi", "ok");
+  }
+}
+`);
+    const shown: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      const patterns = Object.keys(variables(rec)).filter((name) => ["s", "t", "u"].includes(name));
+      if (rec.frameDepth > session.steps[0]!.frameDepth) shown.push([`${rec.line}:`, ...patterns.sort()].join(" "));
+    }
+    expect(shown).toEqual([
+      "3:",
+      "5: t",
+      "6: s t",
+      "8: t",
+      "9: t",
+      "12:",
+      "13: t",
+      "14: t",
+      "15: t",
+      "16: t",
+      "19:",
+      "24:",
+      "25: s",
+      "27:",
+      "29:",
+      "32:",
+      "33: t",
+      "34: t",
+      "37:",
+      "38:",
+      "37:",
+      "40: t",
+      "42: t u",
+      "43: t u",
+    ]);
+  });
+
   it("ends a pattern variable with a loop body that has no braces", () => {
     const session = start(`public class Main {
   static void p(Object o) {

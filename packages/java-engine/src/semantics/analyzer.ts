@@ -248,16 +248,21 @@ const BUILTIN_CLASSES = [
 export type BuiltinClassName = (typeof BUILTIN_CLASSES)[number];
 const BUILTIN_CLASS_NAMES: ReadonlySet<string> = new Set(BUILTIN_CLASSES);
 
+/** The exception classes that can be named, each with its superclass. */
+const BUILTIN_EXCEPTIONS: ReadonlyMap<string, string> = new Map([
+  ["Exception", "Object"],
+  ["RuntimeException", "Exception"],
+  ["ArithmeticException", "RuntimeException"],
+  ["IllegalArgumentException", "RuntimeException"],
+  ["NullPointerException", "RuntimeException"],
+  ["ArrayIndexOutOfBoundsException", "RuntimeException"],
+]);
+
 /** Types that need no declaration, neither in the program nor in the library. */
 const BUILTIN_TYPES: readonly string[] = [
   // There are no `Character` objects, only `Character.isDigit(c)` and the like.
   ...BUILTIN_CLASSES.filter((name) => name !== "Character"),
-  "Exception",
-  "RuntimeException",
-  "ArithmeticException",
-  "IllegalArgumentException",
-  "NullPointerException",
-  "ArrayIndexOutOfBoundsException",
+  ...BUILTIN_EXCEPTIONS.keys(),
   // `System.in` next to an own class `InputStream`
   "java.io.InputStream",
 ];
@@ -502,8 +507,10 @@ export interface SemanticModel {
   constantOf(uri: FileUri, node: SyntaxNode): ConstantValue | null;
   /** Value of a constant variable like `static final int MAX = 10`, otherwise `null` (JLS §4.12.4). */
   constantOfField(field: FieldSymbol): ConstantValue | null;
-  /** The pattern variables in the condition of this statement are also in scope behind it (JLS §6.3.2). */
-  bindsBehind(uri: FileUri, stmt: SyntaxNode): boolean;
+  /** Pattern variables that are in scope in this branch, body or operand because of the condition in front of it (JLS §6.3). */
+  patternVarsIn(uri: FileUri, node: SyntaxNode): readonly LocalVarSymbol[];
+  /** Pattern variables in the condition of this statement that are also in scope behind it (JLS §6.3.2). */
+  patternVarsBehind(uri: FileUri, stmt: SyntaxNode): readonly LocalVarSymbol[];
   /** Code of the class `fromClassName` may use the `private` members of `className`. */
   canAccessPrivate(fromClassName: string, className: string): boolean;
 }
@@ -1145,8 +1152,8 @@ class SemanticAnalyzer {
   private readonly typeParamCounts = new Map<string, number>(BUILTIN_TYPES.map((name) => [name, 0]));
   private readonly exprTypes = new Map<string, JavaType>();
   private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
-  /** Statements with pattern variables that are also in scope behind them. */
-  private readonly bindsBehind = new Set<string>();
+  private readonly patternVarsIn = new Map<string, readonly LocalVarSymbol[]>();
+  private readonly patternVarsBehind = new Map<string, readonly LocalVarSymbol[]>();
   private readonly exprFlow = new Map<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
   private readonly diagnostics: Diagnostic[] = [];
   private readonly compilationMode: CompilationUnitMode;
@@ -1265,7 +1272,8 @@ class SemanticAnalyzer {
       isSubtype: isSubtypeFn,
       constantOf: (uri, node) => this.constants.valueOf(uri, node),
       constantOfField: (field) => this.constants.valueOfField(field),
-      bindsBehind: (uri, stmt) => this.bindsBehind.has(makeNodeKey(uri, stmt.id)),
+      patternVarsIn: (uri, node) => this.patternVarsIn.get(makeNodeKey(uri, node.id)) ?? [],
+      patternVarsBehind: (uri, stmt) => this.patternVarsBehind.get(makeNodeKey(uri, stmt.id)) ?? [],
       canAccessPrivate: (from, className) => this.canAccessPrivate(className, from),
     };
   }
@@ -2315,6 +2323,11 @@ class SemanticAnalyzer {
   private isSubtype(subClassName: string, superClassName: string): boolean {
     if (subClassName === superClassName) return true;
     if (superClassName === "Object") return true;
+    if (BUILTIN_EXCEPTIONS.has(superClassName) && !this.classes.has(superClassName) && !this.classes.has(subClassName)) {
+      let name = BUILTIN_EXCEPTIONS.get(subClassName);
+      while (name !== undefined && name !== superClassName) name = BUILTIN_EXCEPTIONS.get(name);
+      return name !== undefined;
+    }
     const visited = new Set<string>();
     const queue: string[] = [subClassName];
     while (queue.length > 0) {
@@ -2355,9 +2368,11 @@ class SemanticAnalyzer {
   /** `Box<Punkt>` needs `Punkt` to be what `class Box<T extends Form>` asks for (JLS §4.5). */
   private checkTypeArgumentBounds(): void {
     for (const { uri, lineIndex, node, type, owner, index } of this.usedTypeArguments.values()) {
-      const boundName = this.classes.get(owner)?.typeParams[index]?.boundName;
-      if (boundName === undefined || !this.classes.has(boundName) || type.kind !== "class") continue;
-      if (this.isSubtype(type.name, boundName)) continue;
+      const typeParams = this.classes.get(owner)?.typeParams ?? [];
+      const boundName = typeParams[index]?.boundName;
+      // `T extends U` depends on what `U` is.
+      if (boundName === undefined || typeParams.some((tp) => tp.name === boundName) || !this.typeParamCounts.has(boundName)) continue;
+      if (isAssignableStrict(makeClassType(boundName), type, (a, b) => this.isSubtype(a, b))) continue;
       this.diagnostics.push(diagTypeMismatch(uri, node.span, lineIndex, boundName, typeToString(type), node.id));
     }
   }
@@ -2855,11 +2870,11 @@ class SemanticAnalyzer {
         const thenStmt = children[1];
         const elseStmt = children[2];
         if (thenStmt) {
-          const thenScope = this.scopeWithBindings(scope, condFlow.whenTrue);
+          const thenScope = this.scopeInside(thenStmt, scope, condFlow.whenTrue);
           this.checkStatement(thenStmt, thenScope);
         }
         if (elseStmt) {
-          const elseScope = this.scopeWithBindings(scope, condFlow.whenFalse);
+          const elseScope = this.scopeInside(elseStmt, scope, condFlow.whenFalse);
           this.checkStatement(elseStmt, elseScope);
         }
         // JLS §6.3.2.2: Pattern variables in scope after an `if` statement when one branch cannot complete normally
@@ -2886,7 +2901,7 @@ class SemanticAnalyzer {
           }
           condFlow = this.getExprFlow(cond.id);
         }
-        if (children[1]) this.checkLoopBody(children[1], this.scopeWithBindings(scope, condFlow.whenTrue));
+        if (children[1]) this.checkLoopBody(children[1], this.scopeInside(children[1], scope, condFlow.whenTrue));
         this.addBindingsBehindLoop(stmt, children[1], cond, scope);
         return;
       }
@@ -2911,7 +2926,8 @@ class SemanticAnalyzer {
       case SyntaxKind.ForStmt: {
         const forScope = new LexicalScope(scope);
         // Variables of the condition are only known in the body and in the last part of the brackets.
-        let passScope = forScope;
+        const passScope = (part: SyntaxNode): LexicalScope =>
+          condNode === null ? forScope : this.scopeInside(part, forScope, this.getExprFlow(condNode.id).whenTrue);
         let condNode: SyntaxNode | null = null;
         const elems = stmt.allElements();
         let semiCount = 0;
@@ -2938,13 +2954,12 @@ class SemanticAnalyzer {
                 );
               }
               condNode = el;
-              passScope = this.scopeWithBindings(forScope, this.getExprFlow(el.id).whenTrue);
             } else {
-              this.checkStatementExpression(el, passScope);
+              this.checkStatementExpression(el, passScope(el));
             }
           }
         }
-        if (bodyNode) this.checkLoopBody(bodyNode, passScope);
+        if (bodyNode) this.checkLoopBody(bodyNode, passScope(bodyNode));
         this.addBindingsBehindLoop(stmt, bodyNode, condNode, scope);
         return;
       }
@@ -4464,7 +4479,7 @@ class SemanticAnalyzer {
           return TYPE_ERROR;
         }
         const specs = findBuiltinSpecs(OBJECT_METHODS, methodName);
-        const isObject = !["builtin_class", "class_ref", "system_in", "system_out"].includes(recvSym?.kind ?? "");
+        const isObject = !["builtin_class", "class_ref", "system_out"].includes(recvSym?.kind ?? "");
         if (specs && isObject) {
           // `zahl.toString(5)` means the method of the class `Integer`.
           const isStaticVariant = findBuiltinSpecs(STATIC_METHOD_TABLES[recvType.name] ?? {}, methodName)?.some(
@@ -5361,11 +5376,8 @@ class SemanticAnalyzer {
     const lhs = settledType(this.checkExpression(lhsNode, scope));
     const lhsFlow = this.getExprFlow(lhsNode.id);
     let rhsScope = scope;
-    if (opTok.kind === TokenKind.AmpAmp && lhsFlow.whenTrue.length > 0) {
-      rhsScope = this.scopeWithBindings(scope, lhsFlow.whenTrue);
-    } else if (opTok.kind === TokenKind.PipePipe && lhsFlow.whenFalse.length > 0) {
-      rhsScope = this.scopeWithBindings(scope, lhsFlow.whenFalse);
-    }
+    if (opTok.kind === TokenKind.AmpAmp) rhsScope = this.scopeInside(rhsNode, scope, lhsFlow.whenTrue);
+    else if (opTok.kind === TokenKind.PipePipe) rhsScope = this.scopeInside(rhsNode, scope, lhsFlow.whenFalse);
     const rhs = settledType(this.checkExpression(rhsNode, rhsScope));
     const rhsFlow = this.getExprFlow(rhsNode.id);
     if (opTok.kind === TokenKind.AmpAmp) {
@@ -5625,8 +5637,8 @@ class SemanticAnalyzer {
       );
     }
     const condFlow = this.getExprFlow(cond.id);
-    const t1 = this.checkExpression(thenExpr, this.scopeWithBindings(scope, condFlow.whenTrue));
-    const t2 = this.checkExpression(elseExpr, this.scopeWithBindings(scope, condFlow.whenFalse));
+    const t1 = this.checkExpression(thenExpr, this.scopeInside(thenExpr, scope, condFlow.whenTrue));
+    const t2 = this.checkExpression(elseExpr, this.scopeInside(elseExpr, scope, condFlow.whenFalse));
     if (elseExpr.kind === SyntaxKind.AssignmentExpr) {
       // Java reads `a ? b : c = 1` as `(a ? b : c) = 1`.
       this.diagnostics.push(diagNotAVariable(this.currentUri, node.span, this.currentLineIndex, node.id));
@@ -5748,8 +5760,10 @@ class SemanticAnalyzer {
     this.exprFlow.set(makeNodeKey(this.currentUri, nodeId), flow);
   }
 
-  private scopeWithBindings(parent: LexicalScope, bindings: readonly LocalVarSymbol[]): LexicalScope {
+  /** Scope for `node`, which only runs if the condition in front of it has matched `bindings`. */
+  private scopeInside(node: SyntaxNode, parent: LexicalScope, bindings: readonly LocalVarSymbol[]): LexicalScope {
     const child = new LexicalScope(parent);
+    if (bindings.length > 0) this.patternVarsIn.set(makeNodeKey(this.currentUri, node.id), bindings);
     for (const sym of bindings) {
       child.vars.set(sym.name, sym);
     }
@@ -5763,9 +5777,8 @@ class SemanticAnalyzer {
       // `a: if (!(o instanceof String s)) break a;` also ends without an `s`.
       if (this.jumpsTo(stmt, "break", findDirectToken(around, TokenKind.Identifier)?.text ?? "", true)) return;
     }
-    this.bindsBehind.add(makeNodeKey(this.currentUri, stmt.id));
+    this.patternVarsBehind.set(makeNodeKey(this.currentUri, stmt.id), bindings);
     for (const sym of bindings) {
-      if (scope.vars.has(sym.name)) continue;
       scope.vars.set(sym.name, sym);
       scope.patternNames.add(sym.name);
     }

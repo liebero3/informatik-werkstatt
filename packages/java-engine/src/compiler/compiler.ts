@@ -50,6 +50,7 @@ import {
   type ConstructorSymbol,
   type FieldSymbol,
   type JavaType,
+  type LocalVarSymbol,
   type MethodSymbol,
   type ResolvedSymbol,
   type SemanticModel,
@@ -87,11 +88,10 @@ export interface LocalSlotDebugInfo {
   readonly toPc: number;
   /**
    * Code that gives the variable a value. It has one once execution runs through one of these
-   * ranges to its end; jumping there from outside skips the assignment. Missing for parameters.
+   * ranges to its end; jumping there from outside skips the assignment. Missing for parameters
+   * and pattern variables, which always have a value where they are in scope.
    */
   readonly stores?: readonly PcRange[];
-  /** Jumping or running to one of these instructions ends the scope of a pattern variable. */
-  readonly endPcs?: readonly number[];
   /** Copies of `finally` blocks within the scope, where the variable is not known. */
   readonly hidden?: readonly PcRange[];
   /** Declared type as written in Java; the VM itself stores `char` and `boolean` as `int`. */
@@ -180,18 +180,20 @@ type JumpScope =
   /** `try` with `finally`: whoever leaves it runs a copy of `block` first. */
   | { readonly kind: "finally"; readonly block: SyntaxNode; readonly firstLocal: number; readonly scopeCount: number };
 
+type DebugLocal = Omit<LocalSlotDebugInfo, "fromPc" | "toPc"> & {
+  fromPc: number;
+  toPc: number;
+  readonly stores?: PcRange[];
+  hidden?: PcRange[];
+};
+
 class RegAllocator {
   private top: number;
   private readonly fb: FunctionBuilder;
-  private readonly scopes: Map<string, number>[] = [new Map()];
+  /** Registers by the name of the variable, or by the node of a pattern variable: names like `s` can stand twice in a condition. */
+  private readonly scopes: Map<string | number, number>[] = [new Map()];
   private readonly scopeWatermarks: number[] = [];
-  readonly debugLocals: (Omit<LocalSlotDebugInfo, "fromPc" | "toPc"> & {
-    fromPc: number;
-    toPc: number;
-    readonly stores?: PcRange[];
-    readonly endPcs?: number[];
-    hidden?: PcRange[];
-  })[] = [];
+  readonly debugLocals: DebugLocal[] = [];
   private readonly scopeDebugLocals: number[] = [];
 
   constructor(fb: FunctionBuilder, initialRegCount: number) {
@@ -214,20 +216,14 @@ class RegAllocator {
   popScope(keepVisible = false): void {
     if (this.scopes.length > 1) {
       this.scopes.pop();
-      const wm = this.scopeWatermarks.pop() ?? this.top;
-      this.top = wm;
+      this.top = this.scopeWatermarks.pop() ?? this.top;
       const firstLocal = this.scopeDebugLocals.pop() ?? 0;
-      for (let i = firstLocal; !keepVisible && i < this.debugLocals.length; i++) {
-        const local = this.debugLocals[i]!;
-        // The pattern variable of a `for` loop can belong to the scope around the loop.
-        if (local.reg < wm) continue;
-        local.toPc = Math.min(local.toPc, this.fb.currentPc);
-      }
+      if (!keepVisible) this.endScope(this.debugLocals.slice(firstLocal));
     }
   }
 
   /** Reserves a register for a variable; `declareLocal` makes it known to the debugger. */
-  bindLocal(name: string, reg?: number): number {
+  bindLocal(name: string | number, reg?: number): number {
     const r = reg ?? this.allocTemp();
     this.scopes[this.scopes.length - 1]!.set(name, r);
     return r;
@@ -243,9 +239,15 @@ class RegAllocator {
     this.debugLocals.push({ name, reg, ...this.scopeFromHere(type), stores: [] });
   }
 
-  /** Like `declareLocal`, but the scope can also end within the block (see `endScopeInBranch`). */
-  declarePatternVar(name: string, reg: number, type: JavaType): void {
-    this.debugLocals.push({ name, reg, ...this.scopeFromHere(type), stores: [], endPcs: [] });
+  /** The pattern variable, which already has its value, is in scope from here on, until `endScope` or the end of the block. */
+  declarePatternVar({ name, declNodeId, type }: LocalVarSymbol): DebugLocal {
+    const local: DebugLocal = { name, reg: this.lookupLocal(declNodeId), ...this.scopeFromHere(runtimeType(type)) };
+    this.debugLocals.push(local);
+    return local;
+  }
+
+  endScope(locals: readonly DebugLocal[]): void {
+    for (const local of locals) local.toPc = Math.min(local.toPc, this.fb.currentPc);
   }
 
   private scopeFromHere(type?: JavaType): PcRange & { readonly type?: string } {
@@ -260,24 +262,6 @@ class RegAllocator {
   markStored(reg: number, fromPc: number): void {
     const local = this.debugLocals.findLast((l) => l.reg === reg);
     local?.stores?.push({ fromPc, toPc: this.fb.currentPc });
-  }
-
-  /**
-   * The variables called `names` are not in scope in the branch that starts here. A condition may
-   * declare the same name several times; all of them share one register.
-   */
-  endScopeInBranch(names: readonly string[]): void {
-    const regs = names.map((name) => this.tryLookupLocal(name));
-    for (const local of this.debugLocals) {
-      if (regs.includes(local.reg)) local.endPcs?.push(this.fb.currentPc);
-    }
-  }
-
-  /** The next group of a `switch` starts here: pattern variables of earlier groups are not in scope. */
-  endPatternScopes(): void {
-    for (const local of this.debugLocals.slice(this.scopeDebugLocals.at(-1))) {
-      local.endPcs?.push(this.fb.currentPc);
-    }
   }
 
   /** The code from `fromPc` up to here does not know the variables numbered `first` to `end`. */
@@ -298,20 +282,18 @@ class RegAllocator {
     this.scopes.push(...innerScopes);
   }
 
-  lookupLocal(name: string): number {
-    for (let i = this.scopes.length - 1; i >= 0; i--) {
-      const r = this.scopes[i]!.get(name);
-      if (r !== undefined) return r;
-    }
-    throw new Error(`Compiler error: unbound local '${name}'`);
+  lookupLocal(name: string | number): number {
+    const reg = this.tryLookupLocal(name);
+    if (reg === undefined) throw new Error(`Compiler error: unbound local '${name}'`);
+    return reg;
   }
 
-  tryLookupLocal(name: string): number | undefined {
-    for (let i = this.scopes.length - 1; i >= 0; i--) {
-      const r = this.scopes[i]!.get(name);
-      if (r !== undefined) return r;
-    }
-    return undefined;
+  tryLookupLocal(name: string | number): number | undefined {
+    return this.scopes.findLast((scope) => scope.has(name))?.get(name);
+  }
+
+  registerOf(variable: LocalVarSymbol): number {
+    return this.tryLookupLocal(variable.declNodeId) ?? this.lookupLocal(variable.name);
   }
 
   allocTemp(): number {
@@ -1772,7 +1754,8 @@ class JavaBytecodeCompiler {
   private compileStatement(fb: FunctionBuilder, regs: RegAllocator, stmt: SyntaxNode): void {
     const outerNode = this.currentNode;
     this.currentNode = stmt;
-    this.compileStatementNode(fb, regs, stmt);
+    this.inPatternScope(regs, stmt, () => this.compileStatementNode(fb, regs, stmt));
+    for (const variable of this.model.patternVarsBehind(this.currentUri, stmt)) regs.declarePatternVar(variable);
     this.currentNode = outerNode;
   }
 
@@ -1807,7 +1790,7 @@ class JavaBytecodeCompiler {
         const elseBranch = children[2] ?? null;
         this.beginStep(fb, line);
 
-        const hasOwnScope = this.openPatternScope(regs, stmt, cond);
+        const hasOwnScope = this.openPatternScope(regs, cond, stmt);
 
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
@@ -1817,19 +1800,16 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfZero(condReg, elseLabel);
         regs.restoreTop(saved);
 
-        regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
         this.compileBody(fb, regs, thenBranch);
 
         if (elseBranch !== null) {
           const endLabel = fb.createLabel();
           fb.emitJmp(endLabel);
           fb.bindLabel(elseLabel);
-          regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
           this.compileBody(fb, regs, elseBranch);
           fb.bindLabel(endLabel);
         } else {
           fb.bindLabel(elseLabel);
-          regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
         }
 
         if (hasOwnScope) regs.popScope();
@@ -1841,7 +1821,7 @@ class JavaBytecodeCompiler {
         const cond = children[0]!;
         const body = children[1]!;
 
-        const hasOwnScope = this.openPatternScope(regs, stmt, cond);
+        const hasOwnScope = this.openPatternScope(regs, cond, stmt);
 
         const startLabel = fb.createLabel();
         const endLabel = fb.createLabel();
@@ -1853,7 +1833,6 @@ class JavaBytecodeCompiler {
         this.compileExpression(fb, regs, cond, condReg);
         fb.emitJmpIfZero(condReg, endLabel);
         regs.restoreTop(saved);
-        regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, true));
 
         this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: startLabel }, () => {
           this.compileBody(fb, regs, body);
@@ -1862,7 +1841,6 @@ class JavaBytecodeCompiler {
         if (hasOwnScope) regs.popScope();
         fb.emitJmp(startLabel);
         fb.bindLabel(endLabel);
-        if (!hasOwnScope) regs.endScopeInBranch(this.patternVarNamesOutOfScope(cond, false));
         return;
       }
 
@@ -1874,7 +1852,7 @@ class JavaBytecodeCompiler {
         const bodyLabel = fb.createLabel();
         const condLabel = fb.createLabel();
         const endLabel = fb.createLabel();
-        const hasOwnScope = this.openPatternScope(regs, stmt, cond);
+        const hasOwnScope = this.openPatternScope(regs, cond, stmt);
 
         fb.bindLabel(bodyLabel);
         const condLine = this.lineAt(cond.span.from);
@@ -1917,7 +1895,7 @@ class JavaBytecodeCompiler {
           }
         }
 
-        const hasOwnScope = condNode !== null && this.openPatternScope(regs, stmt, condNode);
+        const hasOwnScope = condNode !== null && this.openPatternScope(regs, condNode, stmt);
         regs.pushScope();
         for (const init of inits) {
           if (init.kind === SyntaxKind.LocalVarDeclStmt) {
@@ -1939,7 +1917,6 @@ class JavaBytecodeCompiler {
           this.compileExpression(fb, regs, condNode, condReg);
           fb.emitJmpIfZero(condReg, endLabel);
           regs.restoreTop(s);
-          regs.endScopeInBranch(this.patternVarNamesOutOfScope(condNode, true));
         } else {
           // Only stays if the body has no code either; otherwise the loop starts there.
           this.beginStep(fb, line);
@@ -1958,7 +1935,6 @@ class JavaBytecodeCompiler {
         fb.bindLabel(endLabel);
         regs.popScope();
         if (hasOwnScope) regs.popScope();
-        else if (condNode !== null) regs.endScopeInBranch(this.patternVarNamesOutOfScope(condNode, false));
         return;
       }
 
@@ -2290,7 +2266,7 @@ class JavaBytecodeCompiler {
         const rule = rules[i]!;
         const isArrow = findDirectToken(rule, TokenKind.Arrow) !== null;
         fb.bindLabel(ruleLabels[i]!);
-        regs.endPatternScopes();
+        const firstLocal = regs.debugLocals.length;
         for (const child of rule.children()) {
           if (child.kind === SyntaxKind.SwitchLabel) continue;
           if (!isArrow || isStatementKind(child.kind)) {
@@ -2306,6 +2282,8 @@ class JavaBytecodeCompiler {
             this.compileUnusedExpression(fb, regs, child);
           }
         }
+        // The next group does not know the pattern variables of this one.
+        regs.endScope(regs.debugLocals.slice(firstLocal).filter((local) => local.stores === undefined));
         if (isArrow) {
           fb.emitJmp(endLabel);
         }
@@ -2396,7 +2374,7 @@ class JavaBytecodeCompiler {
     if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
     const outerNode = this.currentNode;
     this.currentNode = node;
-    const type = this.compileExpressionNode(fb, regs, node, dst);
+    const type = this.inPatternScope(regs, node, () => this.compileExpressionNode(fb, regs, node, dst));
     this.currentNode = outerNode;
     fb.setSourceLine(this.currentFile, outerLine);
     return type;
@@ -2498,12 +2476,7 @@ class JavaBytecodeCompiler {
 
       case SyntaxKind.TernaryExpr: {
         const children = node.children();
-        const patVars = this.collectPatternVarNames(children[0]!);
-        const unbound = patVars.filter((pv) => regs.tryLookupLocal(pv) === undefined);
-        if (unbound.length > 0) {
-          regs.pushScope();
-          for (const pv of unbound) regs.bindLocal(pv);
-        }
+        const hasOwnScope = this.openPatternScope(regs, children[0]!);
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
         this.compileExpression(fb, regs, children[0]!, condReg);
@@ -2512,21 +2485,17 @@ class JavaBytecodeCompiler {
         fb.emitJmpIfZero(condReg, elseLabel);
         regs.restoreTop(saved);
 
-        regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, true));
         this.beginBranch(fb, children[0]!, children[1]!);
         const t1 = this.compileExpression(fb, regs, children[1]!, dst);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
         fb.emitJmp(endLabel);
 
         fb.bindLabel(elseLabel);
-        regs.endScopeInBranch(this.patternVarNamesOutOfScope(children[0]!, false));
         this.beginBranch(fb, children[0]!, children[2]!);
         const t2 = this.compileExpression(fb, regs, children[2]!, dst);
         this.emitConvert(fb, regs, dst, dst, t2, exprType);
         fb.bindLabel(endLabel);
-        if (unbound.length > 0) {
-          regs.popScope();
-        }
+        if (hasOwnScope) regs.popScope();
         return exprType;
       }
 
@@ -2587,7 +2556,7 @@ class JavaBytecodeCompiler {
   ): void {
     const sym = this.getResolvedSymbol(node);
     if (sym?.kind === "local") {
-      fb.emitABC(OpCode.MOV, dst, regs.lookupLocal(sym.symbol.name), 0);
+      fb.emitABC(OpCode.MOV, dst, regs.registerOf(sym.symbol), 0);
       return;
     }
     if (sym?.kind !== "field") throw this.untranslated(node);
@@ -3703,7 +3672,7 @@ class JavaBytecodeCompiler {
     } else {
       const sym = this.getResolvedSymbol(target);
       if (sym?.kind === "local") {
-        const localReg = regs.lookupLocal(sym.symbol.name);
+        const localReg = regs.registerOf(sym.symbol);
         fb.emitABC(OpCode.MOV, oldVal, localReg, 0);
         applyDelta();
         fb.emitABC(OpCode.MOV, localReg, newVal, 0);
@@ -3737,44 +3706,26 @@ class JavaBytecodeCompiler {
 
     // Short-circuit `&&` and `||`
     if (opTok.kind === TokenKind.AmpAmp) {
-      const unbound = this.collectPatternVarNames(lhsNode).filter(
-        (pv) => regs.tryLookupLocal(pv) === undefined,
-      );
-      if (unbound.length > 0) {
-        regs.pushScope();
-        for (const pv of unbound) regs.bindLocal(pv);
-      }
+      const hasOwnScope = this.openPatternScope(regs, lhsNode);
       const endLabel = fb.createLabel();
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfZero(dst, endLabel);
-      regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, true));
       this.beginBranch(fb, lhsNode, rhsNode);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
-      if (unbound.length > 0) {
-        regs.popScope();
-      }
+      if (hasOwnScope) regs.popScope();
       return TYPE_BOOLEAN;
     }
 
     if (opTok.kind === TokenKind.PipePipe) {
-      const unbound = this.collectPatternVarNames(lhsNode).filter(
-        (pv) => regs.tryLookupLocal(pv) === undefined,
-      );
-      if (unbound.length > 0) {
-        regs.pushScope();
-        for (const pv of unbound) regs.bindLocal(pv);
-      }
+      const hasOwnScope = this.openPatternScope(regs, lhsNode);
       const endLabel = fb.createLabel();
       this.compileExpression(fb, regs, lhsNode, dst);
       fb.emitJmpIfNz(dst, endLabel);
-      regs.endScopeInBranch(this.patternVarNamesOutOfScope(lhsNode, false));
       this.beginBranch(fb, lhsNode, rhsNode);
       this.compileExpression(fb, regs, rhsNode, dst);
       fb.bindLabel(endLabel);
-      if (unbound.length > 0) {
-        regs.popScope();
-      }
+      if (hasOwnScope) regs.popScope();
       return TYPE_BOOLEAN;
     }
 
@@ -4123,7 +4074,7 @@ class JavaBytecodeCompiler {
 
     const sym = this.getResolvedSymbol(lhsNode);
     if (sym?.kind === "local") {
-      const localReg = regs.lookupLocal(sym.symbol.name);
+      const localReg = regs.registerOf(sym.symbol);
       const assignPc = fb.currentPc;
       if (opTok.kind === TokenKind.Assign) {
         const rt = this.compileExpression(fb, regs, rhsNode, rhsReg);
@@ -4246,58 +4197,36 @@ class JavaBytecodeCompiler {
     regs.restoreTop(saved);
   }
 
-  /** Reserves registers for the pattern variables in the condition of `stmt`; `true` if the caller has to close their scope. */
-  private openPatternScope(regs: RegAllocator, stmt: SyntaxNode, cond: SyntaxNode): boolean {
-    const names = this.collectPatternVarNames(cond);
-    const isOwn = names.length > 0 && !this.model.bindsBehind(this.currentUri, stmt);
+  /** In `node`, the pattern variables of the condition in front of it are in scope. */
+  private inPatternScope<T>(regs: RegAllocator, node: SyntaxNode, compileInside: () => T): T {
+    const variables = this.model.patternVarsIn(this.currentUri, node);
+    if (variables.length === 0) return compileInside();
+    const slots = variables.map((variable) => regs.declarePatternVar(variable));
+    const result = compileInside();
+    regs.endScope(slots);
+    return result;
+  }
+
+  /**
+   * Reserves registers for the pattern variables in `cond`, which belongs to `stmt` or stands within
+   * an expression. `true` if the caller has to close their scope.
+   */
+  private openPatternScope(regs: RegAllocator, cond: SyntaxNode, stmt?: SyntaxNode): boolean {
+    const unbound = this.collectPatternVars(cond).filter((id) => regs.tryLookupLocal(id) === undefined);
+    const isOwn = unbound.length > 0 && (stmt === undefined || this.model.patternVarsBehind(this.currentUri, stmt).length === 0);
     if (isOwn) regs.pushScope();
-    for (const name of names) {
-      if (isOwn || regs.tryLookupLocal(name) === undefined) regs.bindLocal(name);
-    }
+    for (const id of unbound) regs.bindLocal(id);
     return isOwn;
   }
 
-  private collectPatternVarNames(expr: SyntaxNode): string[] {
-    const out: string[] = [];
-    const visit = (n: SyntaxNode): void => {
-      if (n.kind === SyntaxKind.InstanceofExpr) {
-        const tp = findDirectChild(n, SyntaxKind.TypePattern);
-        if (tp !== null) {
-          const tok = findDirectToken(tp, TokenKind.Identifier);
-          if (tok !== null && !out.includes(tok.text)) {
-            out.push(tok.text);
-          }
-        }
-        return;
-      }
-      if (
-        n.kind === SyntaxKind.ParenthesizedExpr ||
-        n.kind === SyntaxKind.UnaryExpr ||
-        n.kind === SyntaxKind.BinaryExpr
-      ) {
-        for (const c of n.children()) visit(c);
-      }
-    };
-    visit(expr);
-    return out;
-  }
-
-  /** Pattern variables in `cond` that are out of scope where `cond` is known to be `outcome` (JLS §6.3.1). */
-  private patternVarNamesOutOfScope(cond: SyntaxNode, outcome: boolean): string[] {
-    const inScope = (expr: SyntaxNode, value: boolean): string[] => {
-      const children = expr.children();
-      const op = expr.tokens()[0]?.kind;
-      if (expr.kind === SyntaxKind.ParenthesizedExpr) return inScope(children[0]!, value);
-      if (expr.kind === SyntaxKind.UnaryExpr) return inScope(children[0]!, !value);
-      if (expr.kind === SyntaxKind.InstanceofExpr) {
-        return value ? this.collectPatternVarNames(expr) : [];
-      }
-      return op === (value ? TokenKind.AmpAmp : TokenKind.PipePipe)
-        ? children.flatMap((c) => inScope(c, value))
-        : [];
-    };
-    const names = inScope(cond, outcome);
-    return this.collectPatternVarNames(cond).filter((name) => !names.includes(name));
+  /** The nodes of the pattern variables that code outside of `expr` may know. */
+  private collectPatternVars(expr: SyntaxNode): readonly number[] {
+    if (expr.kind === SyntaxKind.InstanceofExpr) {
+      const pattern = findDirectChild(expr, SyntaxKind.TypePattern);
+      return pattern === null ? [] : [pattern.id];
+    }
+    const kinds: readonly SyntaxKind[] = [SyntaxKind.ParenthesizedExpr, SyntaxKind.UnaryExpr, SyntaxKind.BinaryExpr];
+    return kinds.includes(expr.kind) ? expr.children().flatMap((c) => this.collectPatternVars(c)) : [];
   }
 
   private compileInstanceofExpr(
@@ -4316,7 +4245,6 @@ class JavaBytecodeCompiler {
     const targetType = (typeNode && this.typeOfNode(typeNode)) ?? TYPE_INT;
 
     const typePat = findDirectChild(node, SyntaxKind.TypePattern);
-    const patTok = typePat ? findDirectToken(typePat, TokenKind.Identifier) : null;
 
     const saved = regs.currentTop;
     const objReg = regs.allocTemp();
@@ -4334,14 +4262,8 @@ class JavaBytecodeCompiler {
     this.emitLoadInt(fb, dst, 0);
     fb.emitJmp(endLabel);
     fb.bindLabel(trueLabel);
-    if (patTok !== null) {
-      const patReg = regs.tryLookupLocal(patTok.text);
-      if (patReg !== undefined) {
-        regs.declarePatternVar(patTok.text, patReg, targetType);
-        fb.emitABC(OpCode.MOV, patReg, objReg, 0);
-        regs.markStored(patReg, fb.currentPc - 1);
-      }
-    }
+    const patReg = typePat ? regs.tryLookupLocal(typePat.id) : undefined;
+    if (patReg !== undefined) fb.emitABC(OpCode.MOV, patReg, objReg, 0);
     this.emitLoadInt(fb, dst, 1);
     fb.bindLabel(endLabel);
     regs.restoreTop(saved);
