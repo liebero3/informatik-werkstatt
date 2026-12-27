@@ -116,6 +116,18 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     expect(capped.entries).toHaveLength(1);
   });
 
+  it("explains blocked alert, prompt and confirm calls in German", () => {
+    const call = (level: string, message: string) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level, message });
+
+    const alertCall = call("alert", "Hallo");
+    expect(alertCall).toMatchObject({ type: "console", level: "warn" });
+    expect(alertCall).toHaveProperty("message", expect.stringContaining('alert("Hallo") öffnet'));
+    expect(call("prompt", "Name?")).toHaveProperty("message", expect.stringContaining("immer null"));
+    expect(call("confirm", "Ok?")).toHaveProperty("message", expect.stringContaining("immer false"));
+    expect(call("toString", "x")).toBeNull();
+  });
+
   it("maps blob URLs and srcdoc errors back to virtual project file paths (#123)", () => {
     const urlMap: Record<string, string> = {
       "blob:null/1111-aaaa": "app.js",
