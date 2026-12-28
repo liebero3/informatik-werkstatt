@@ -6,6 +6,7 @@ import type {
 } from "@oide/contracts";
 import {
   applyUpdatedWebProjectFiles,
+  buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
@@ -13,6 +14,32 @@ import {
   offsetToLineColumn,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+
+describe("buildPythonDataFiles", () => {
+  it("passes the JSON files that the grader would pass, without hidden ones", () => {
+    const file = (path: string, hiddenFromStudents?: boolean): WorkspaceFile => ({
+      id: path,
+      path,
+      content: `Inhalt von ${path}`,
+      version: 1,
+      contentSha256: "a".repeat(64),
+      updatedAt: "2026-12-12T10:00:00.000Z",
+      ...(hiddenFromStudents !== undefined ? { hiddenFromStudents } : {}),
+    });
+    expect(
+      buildPythonDataFiles([
+        file("main.py"),
+        file("level.grid.json"),
+        file("offen.json", false),
+        file("geheim.grid.json", true),
+        file("hidden_tests/welt.json"),
+      ]),
+    ).toEqual({
+      "level.grid.json": "Inhalt von level.grid.json",
+      "offen.json": "Inhalt von offen.json",
+    });
+  });
+});
 
 const SAMPLE_WEB_DOC = JSON.stringify(
   {

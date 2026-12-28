@@ -1,5 +1,7 @@
 import type { ModuleKind } from "@oide/contracts";
 
+export { createDefaultJavaClassContent, JAVA_FILE_NAME_RE } from "./java-file-name.js";
+
 /**
  * Lightweight, dependency-free workshop metadata, starter documents, and
  * Beamer-opt-out helpers for Zone 1 shell (`ide.tsx`) so the initial bundle
@@ -51,7 +53,7 @@ for i in range(12):
     draw_petal(95)
     t.left(30)
 
-print(f"Fertig! Position: ({t.x:.1f}, {t.y:.1f}), Richtung: {t.heading:.0f}°")
+print(f"Fertig! Position: ({round(t.x)}, {round(t.y)}), Richtung: {t.heading:.0f}°")
 `;
 
 export const DEFAULT_AUTOMATA_SOURCE = `${JSON.stringify(

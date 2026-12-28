@@ -87,7 +87,10 @@ export const DEFAULT_WORKSHOP_IMPORTERS: WorkshopImporterMap = {
     return { kind: "sql", SqlWorkspaceView: mod.SqlWorkspaceView };
   },
   blocks: async () => {
-    const mod = await import("@oide/edu-modules/blocks");
+    const [mod] = await Promise.all([
+      import("@oide/edu-modules/blocks"),
+      import("@oide/edu-modules/blocks/blocks.css"),
+    ]);
     return { kind: "blocks", BlocksWorkspaceView: mod.BlocksWorkspaceView };
   },
   web: async () => {

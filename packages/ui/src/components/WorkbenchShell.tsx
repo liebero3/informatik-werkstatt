@@ -573,7 +573,8 @@ export interface WorkbenchShellProps {
   readonly topBarActions?: readonly WorkbenchToolbarAction[];
   readonly overflowMenuFooter?: ComponentChildren;
   readonly hideCompactTabs?: boolean;
-  readonly isKeyboardOpen?: boolean;
+  /** From `useVisualViewport`, the only place that detects the virtual keyboard. */
+  readonly isKeyboardOpen: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
   readonly bottomRight?: ComponentChildren;
@@ -646,51 +647,6 @@ function useWideDesktopViewport(): boolean {
 
 function useThreePaneDesktopViewport(): boolean {
   return useMediaQuery("(min-width: 1366px)");
-}
-
-const VIRTUAL_KEYBOARD_DROP_PX = 150;
-const PINCH_ZOOM_SCALE_THRESHOLD = 1.05;
-
-/**
- * Pure helper detecting an open virtual keyboard from `visualViewport` metrics.
- * Guards against iOS pinch-zoom (`scale > 1.05`) so zooming never falsely hides `.oide-mobile-nav`.
- */
-export function isVirtualKeyboardHeightDrop(
-  innerHeight: number,
-  viewportHeight: number,
-  scale = 1,
-): boolean {
-  if (typeof scale === "number" && scale > PINCH_ZOOM_SCALE_THRESHOLD) {
-    return false;
-  }
-  return innerHeight - viewportHeight > VIRTUAL_KEYBOARD_DROP_PX;
-}
-
-/**
- * Detects an open virtual keyboard via `visualViewport` height drop (> 150px)
- * so `.oide-mobile-nav` hides automatically and never obscures typed code on iOS/iPadOS.
- */
-function useVirtualKeyboardDetected(): boolean {
-  const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || window.visualViewport === null || window.visualViewport === undefined) {
-      return;
-    }
-    const vv = window.visualViewport;
-    const check = () => {
-      setOpen(isVirtualKeyboardHeightDrop(window.innerHeight, vv.height, vv.scale));
-    };
-    check();
-    vv.addEventListener("resize", check, { passive: true });
-    window.addEventListener("resize", check, { passive: true });
-    return () => {
-      vv.removeEventListener("resize", check);
-      window.removeEventListener("resize", check);
-    };
-  }, []);
-
-  return open;
 }
 
 /**
@@ -840,7 +796,7 @@ export function WorkbenchShell({
   topBarActions,
   overflowMenuFooter,
   hideCompactTabs = false,
-  isKeyboardOpen = false,
+  isKeyboardOpen,
   drawerContent,
   bottomLeft,
   bottomRight,
@@ -868,8 +824,6 @@ export function WorkbenchShell({
   const isCompact = useCompactViewport();
   const isWideDesktop = useWideDesktopViewport();
   const isThreePaneDesktop = useThreePaneDesktopViewport();
-  const detectedKeyboardOpen = useVirtualKeyboardDetected();
-  const keyboardOpen = isKeyboardOpen || detectedKeyboardOpen;
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
     createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
   );
@@ -1310,7 +1264,7 @@ export function WorkbenchShell({
         data-dragging={draggingSplit ? "true" : "false"}
         data-compact-tab={compactTab}
         data-has-mobile-nav={!hideCompactTabs ? "true" : "false"}
-        data-keyboard-open={keyboardOpen ? "true" : "false"}
+        data-keyboard-open={isKeyboardOpen ? "true" : "false"}
         data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
         data-three-pane={isThreePaneActive ? "true" : "false"}
         data-layout-preset={effectiveLayoutPreset}

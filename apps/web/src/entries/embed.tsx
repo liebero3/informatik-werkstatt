@@ -18,13 +18,18 @@ import {
 import {
   EMBED_UNSUPPORTED_RUN_MESSAGE_DE,
   EMBED_UNSUPPORTED_TESTS_MESSAGE_DE,
+  LOW_EMBED_MAX_HEIGHT_PX,
   computeExpandedEmbedHeightPx,
   decodeEmbedHashState,
   defaultEmbedFileForModule,
   defaultEmbedFilePathForModule,
+  embedNoticeDe,
+  embedWorkbenchHref,
   isCompactEmbedHeight,
+  isEmbedStageDemoParam,
   resolveEmbedModuleKind,
   resolveEmbedStageDemo,
+  resolveEmbedTemplate,
   resolveEmbedViewMode,
   resolveInitialEmbedTheme,
   type EmbedStageDemoId,
@@ -77,12 +82,12 @@ function EmbedApp() {
   const [theme, setTheme] = useState<ThemeId>(() =>
     resolveInitialEmbedTheme(window.location.search),
   );
-  const [viewMode] = useState<EmbedViewMode>(() =>
+  const [requestedViewMode] = useState<EmbedViewMode>(() =>
     resolveEmbedViewMode(window.location.pathname, window.location.search),
   );
   const [moduleKind] = useState<ModuleKind>(() => {
     const hashState = decodeEmbedHashState(window.location.hash);
-    if (viewMode === "sql") {
+    if (requestedViewMode === "sql") {
       return "sql";
     }
     return (
@@ -91,12 +96,27 @@ function EmbedApp() {
     );
   });
   const [initialStageDemo] = useState<EmbedStageDemoId>(() => resolveInitialStageDemo());
+  const [template] = useState<string | null>(() => resolveEmbedTemplate(window.location.search));
+  const [hostFiles] = useState<readonly EmbedFile[] | null>(
+    () => decodeEmbedHashState(window.location.hash)?.files ?? null,
+  );
+  const [hasHostFiles, setHasHostFiles] = useState<boolean>(hostFiles !== null);
+  // The stage only plays its built-in demos: code from the host page must stay readable instead,
+  // and a demo nobody asked for must not pass for the requested template.
+  const [showsStageDemo] = useState<boolean>(
+    () =>
+      template === null ||
+      isEmbedStageDemoParam(new URLSearchParams(window.location.search).get("demo")),
+  );
+  const viewMode: EmbedViewMode =
+    requestedViewMode === "stage" && (hasHostFiles || !showsStageDemo) ? "code" : requestedViewMode;
   const [files, setFiles] = useState<readonly EmbedFile[]>(() => {
-    const hashState = decodeEmbedHashState(window.location.hash);
-    if (hashState !== null && hashState.files.length > 0) {
-      return hashState.files;
+    if (hostFiles !== null) {
+      return hostFiles;
     }
-    return [defaultEmbedFileForModule(moduleKind)];
+    const starter = defaultEmbedFileForModule(moduleKind);
+    // Never pass the generic starter off as the requested template (SQL keeps its sandbox query).
+    return [template !== null && viewMode === "code" ? { ...starter, content: "" } : starter];
   });
   const [output, setOutput] = useState<string>("");
   const [SqlViewComp, setSqlViewComp] = useState<ComponentType<SqlWorkspaceViewProps> | null>(null);
@@ -298,11 +318,12 @@ function EmbedApp() {
         case "oide:set-files": {
           if (msg.files.length > 0) {
             setFiles(msg.files);
+            setHasHostFiles(true);
           }
           break;
         }
         case "oide:run": {
-          if (viewMode === "sql") {
+          if (requestedViewMode === "sql") {
             setSqlExternalRunSeq((prev) => prev + 1);
             break;
           }
@@ -356,13 +377,51 @@ function EmbedApp() {
     return () => {
       window.removeEventListener("message", onMessage);
     };
-  }, [executeEmbedSql, moduleKind, postToHost, viewMode]);
+  }, [executeEmbedSql, moduleKind, postToHost, requestedViewMode]);
 
   const activeFile = files[0] ?? {
     path: defaultEmbedFilePathForModule(moduleKind),
     content: "",
   };
   const isCompactHeight = isCompactEmbedHeight(viewportHeight);
+
+  const notice = embedNoticeDe(template, requestedViewMode, moduleKind, hasHostFiles);
+  const showCodeView = viewMode === "code" && (notice === null || hasHostFiles);
+  const showFrameLabel = viewportHeight > LOW_EMBED_MAX_HEIGHT_PX && (viewMode !== "code" || showCodeView);
+
+  const workbenchLink = (
+    <a
+      class="oide-btn oide-btn--compact"
+      href={embedWorkbenchHref(template, moduleKind)}
+      target="_blank"
+      rel="noopener"
+      style={{ textDecoration: "none" }}
+    >
+      In der Werkbank öffnen
+    </a>
+  );
+
+  const embedNotice =
+    notice !== null ? (
+      <div
+        role="note"
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: "6px 10px",
+          padding: "6px 8px",
+          borderBottom: "1px solid var(--oide-border)",
+          background: "var(--oide-surface-raised)",
+          fontSize: "13px",
+          overflowWrap: "anywhere",
+          flexShrink: 0,
+        }}
+      >
+        <span>{notice}</span>
+        {showCodeView ? null : workbenchLink}
+      </div>
+    ) : null;
 
   const embedFrameBar = (
     <div
@@ -378,7 +437,7 @@ function EmbedApp() {
         display: "flex",
         flexWrap: "wrap",
         alignItems: "center",
-        justifyContent: "space-between",
+        justifyContent: showFrameLabel ? "space-between" : "flex-end",
         gap: "6px",
         padding: "4px 8px",
         borderBottom: "1px solid var(--oide-border)",
@@ -387,9 +446,11 @@ function EmbedApp() {
         flexShrink: 0,
       }}
     >
-      <span class="oide-code" style={{ color: "var(--oide-fg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-        {viewMode === "stage" ? "Bühne" : activeFile.path}
-      </span>
+      {showFrameLabel ? (
+        <span class="oide-code" style={{ color: "var(--oide-fg-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {viewMode === "stage" ? "Bühne" : activeFile.path}
+        </span>
+      ) : null}
       <div style={{ display: "inline-flex", alignItems: "center", gap: "4px", flexWrap: "wrap" }}>
         <button
           type="button"
@@ -425,6 +486,7 @@ function EmbedApp() {
         }}
       >
         {embedFrameBar}
+        {embedNotice}
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0 }}>
           {StageViewComp !== null ? (
             <StageViewComp
@@ -468,6 +530,7 @@ function EmbedApp() {
         }}
       >
         {embedFrameBar}
+        {embedNotice}
         <div style={{ flex: "1 1 auto", minHeight: 0, minWidth: 0 }}>
           {SqlViewComp !== null ? (
             <SqlViewComp
@@ -510,6 +573,22 @@ function EmbedApp() {
     );
   }
 
+  if (!showCodeView) {
+    return (
+      <div
+        data-theme={theme}
+        style={{
+          minHeight: "100dvh",
+          background: "var(--oide-bg)",
+          color: "var(--oide-fg)",
+        }}
+      >
+        {embedNotice}
+        {embedFrameBar}
+      </div>
+    );
+  }
+
   const showCodeEditor = !isCompactHeight || codeCompactPane === "editor";
   const showCodeOutput = !isCompactHeight ? output.length > 0 : codeCompactPane === "result";
 
@@ -526,6 +605,7 @@ function EmbedApp() {
       }}
     >
       {embedFrameBar}
+      {embedNotice}
       <header
         style={{
           display: "flex",
@@ -568,15 +648,7 @@ function EmbedApp() {
             {EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
           </span>
         )}
-        <button
-          type="button"
-          class="oide-btn oide-btn--compact"
-          disabled={true}
-          aria-disabled="true"
-          title={EMBED_UNSUPPORTED_RUN_MESSAGE_DE}
-        >
-          ▶ Start (nur Werkbank)
-        </button>
+        {workbenchLink}
       </header>
       <textarea
         ref={codeTextareaRef}

@@ -58,12 +58,13 @@ export type PyStmt =
     }
   | { readonly kind: "WhileStmt"; readonly test: PyExpr; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
   | { readonly kind: "ForStmt"; readonly target: PyAssignTarget; readonly iter: PyExpr; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
-  | { readonly kind: "DefStmt"; readonly name: string; readonly params: readonly PyParam[]; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
-  | { readonly kind: "ClassStmt"; readonly name: string; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number }
+  | { readonly kind: "DefStmt"; readonly name: string; readonly params: readonly PyParam[]; readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string>; readonly line: number; readonly col: number }
+  | { readonly kind: "ClassStmt"; readonly name: string; readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string>; readonly line: number; readonly col: number }
   | { readonly kind: "ReturnStmt"; readonly value: PyExpr | null; readonly line: number; readonly col: number }
   | { readonly kind: "BreakStmt"; readonly line: number; readonly col: number }
   | { readonly kind: "ContinueStmt"; readonly line: number; readonly col: number }
   | { readonly kind: "PassStmt"; readonly line: number; readonly col: number }
+  | { readonly kind: "GlobalStmt"; readonly names: readonly string[]; readonly line: number; readonly col: number }
   | { readonly kind: "ImportStmt"; readonly names: readonly PyImportAlias[]; readonly line: number; readonly col: number }
   | { readonly kind: "FromImportStmt"; readonly module: string; readonly names: readonly PyImportAlias[]; readonly line: number; readonly col: number }
   | { readonly kind: "WithStmt"; readonly context: PyExpr; readonly alias: string | null; readonly body: readonly PyStmt[]; readonly line: number; readonly col: number };
@@ -129,11 +130,19 @@ export type PyExpr =
 
 const AUG_OPS = new Set<PythonTokenKind>(["+=", "-=", "*=", "/=", "//=", "%="]);
 
+function unexpectedInExpression(tok: PythonToken): string {
+  return tok.kind === "NEWLINE"
+    ? "Unerwartetes Zeilenende im Ausdruck."
+    : `Unerwartetes Token '${tok.value || tok.kind}' im Ausdruck.`;
+}
+
 class PythonParser {
   private readonly tokens: readonly PythonToken[];
   private pos = 0;
   private depth = 0;
   private nodeCount: { count: number };
+  /** Names declared `global` in the function or class currently being parsed (`null` at module level). */
+  private globalNames: Set<string> | null = null;
 
   constructor(tokens: readonly PythonToken[], initialDepth = 0, sharedNodeCount = { count: 0 }) {
     this.tokens = tokens;
@@ -201,7 +210,9 @@ class PythonParser {
     const tok = this.peek();
     if (tok.kind !== kind) {
       throw new PythonSyntaxError(
-        `Erwartet: ${expectedDesc}, gefunden: '${tok.value || tok.kind}'.`,
+        `Erwartet: ${expectedDesc}, gefunden: ${
+          tok.kind === "NEWLINE" ? "Zeilenende" : `'${tok.value || tok.kind}'`
+        }.`,
         tok.line,
         tok.col,
       );
@@ -231,7 +242,7 @@ class PythonParser {
     if (this.peek().kind !== "EOF") {
       const tok = this.peek();
       throw new PythonSyntaxError(
-        `Unerwartetes Token '${tok.value || tok.kind}' im Ausdruck.`,
+        unexpectedInExpression(tok),
         tok.line,
         tok.col,
       );
@@ -332,6 +343,16 @@ class PythonParser {
       }
       const value = this.parseTupleOrExpr();
       return { kind: "ReturnStmt", value, line: tok.line, col: tok.col };
+    }
+    if (tok.kind === "global") {
+      this.advance();
+      const names: string[] = [];
+      do {
+        const name = this.expect("IDENT", "Variablenname nach 'global'").value;
+        names.push(name);
+        this.globalNames?.add(name);
+      } while (this.match(","));
+      return { kind: "GlobalStmt", names, line: tok.line, col: tok.col };
     }
     if (tok.kind === "import") {
       return this.parseImportStmt();
@@ -496,8 +517,26 @@ class PythonParser {
     this.expect("(", "'('");
     const params = this.parseParamList(")");
     this.expect(")", "')'");
+    const { body, globalNames } = this.parseScopeBody();
+    const clash = params.find((p) => globalNames.has(p.name));
+    if (clash !== undefined) {
+      throw new PythonSyntaxError(
+        `'${clash.name}' kann nicht zugleich Parameter und 'global' sein.`,
+        clash.line,
+        clash.col,
+      );
+    }
+    return { kind: "DefStmt", name, params, body, globalNames, line: tok.line, col: tok.col };
+  }
+
+  /** Body of a function or class. `global` applies to all of it, but not to the scope around it. */
+  private parseScopeBody(): { readonly body: readonly PyStmt[]; readonly globalNames: ReadonlySet<string> } {
+    const enclosingGlobalNames = this.globalNames;
+    const globalNames = new Set<string>();
+    this.globalNames = globalNames;
     const body = this.parseSuite();
-    return { kind: "DefStmt", name, params, body, line: tok.line, col: tok.col };
+    this.globalNames = enclosingGlobalNames;
+    return { body, globalNames };
   }
 
   private parseClassStmt(): PyStmt {
@@ -512,8 +551,8 @@ class PythonParser {
       }
       this.expect(")", "')'");
     }
-    const body = this.parseSuite();
-    return { kind: "ClassStmt", name, body, line: tok.line, col: tok.col };
+    const { body, globalNames } = this.parseScopeBody();
+    return { kind: "ClassStmt", name, body, globalNames, line: tok.line, col: tok.col };
   }
 
   private parseWithStmt(): PyStmt {
@@ -983,7 +1022,7 @@ class PythonParser {
     }
 
     throw new PythonSyntaxError(
-      `Unerwartetes Token '${tok.value || tok.kind}' im Ausdruck.`,
+      unexpectedInExpression(tok),
       tok.line,
       tok.col,
     );

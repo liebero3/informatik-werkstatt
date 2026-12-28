@@ -18,8 +18,8 @@ export const CODE_SYMBOLS = [
 export type CodeSymbol = (typeof CODE_SYMBOLS)[number];
 
 export interface CodeSymbolBarProps {
-  /** Current virtual keyboard inset in px (shown only when > 120px). */
-  readonly keyboardInsetPx: number;
+  /** True while the virtual keyboard is open; the bar is hidden otherwise. */
+  readonly isKeyboardOpen: boolean;
   /** True when the native iPadOS thin-app provides its own `inputAccessoryView`. */
   readonly hasNativeAccessoryBar?: boolean;
   /** Profile toggle (enabled in `workshop` and `sek2`). */
@@ -31,17 +31,17 @@ export interface CodeSymbolBarProps {
 }
 
 /**
- * Compact touch quick-symbol bar shown when the virtual keyboard inset exceeds 120px
+ * Compact touch quick-symbol bar shown while the virtual keyboard is open
  * and no native iPadOS accessory bar is active (#103).
  */
 export function CodeSymbolBar({
-  keyboardInsetPx,
+  isKeyboardOpen,
   hasNativeAccessoryBar = false,
   enabled = true,
   tabSize = 2,
   onInsertSymbol,
 }: CodeSymbolBarProps) {
-  if (!enabled || hasNativeAccessoryBar || keyboardInsetPx <= 120) {
+  if (!enabled || hasNativeAccessoryBar || !isKeyboardOpen) {
     return null;
   }
 

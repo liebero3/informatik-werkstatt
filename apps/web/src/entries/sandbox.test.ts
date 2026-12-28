@@ -7,11 +7,12 @@ describe("Zone-4 sandbox console & error bridge (#123)", () => {
     const script = buildSandboxConsoleBridgeScript(7);
     expect(script.startsWith("<script>")).toBe(true);
     expect(script.endsWith("</script>")).toBe(true);
-    expect(script).toContain("r:7");
+    expect(script).toContain("runId:7");
     expect(script).toContain(">100");
     expect(script).toContain(".slice(0,1e3)");
     expect(script).toContain("onerror=");
     expect(script).toContain("onunhandledrejection=");
+    expect(script).toContain('"alert","prompt","confirm"');
     expect(script).not.toContain("eval(");
     expect(script).not.toContain("innerHTML");
   });

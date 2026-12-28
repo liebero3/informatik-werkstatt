@@ -1,8 +1,9 @@
-import type {
-  CollabParticipant,
-  ModuleKind,
-  WorkspaceFile,
-  WorkspaceSnapshotSummary,
+import {
+  isPythonDataFile,
+  type CollabParticipant,
+  type ModuleKind,
+  type WorkspaceFile,
+  type WorkspaceSnapshotSummary,
 } from "@oide/contracts";
 import type { SearchableProjectFile } from "@oide/ui";
 import type {
@@ -12,6 +13,20 @@ import type {
 } from "@oide/ui/snapshot-history";
 import type { JavaProjectFile } from "@oide/edu-modules/java";
 import type { CollabSyncStatus } from "./collab-client.js";
+
+/**
+ * Level files a Python program may open with `GridWorld.load("level.grid.json")`. The grader passes
+ * the same ones, so files that only teachers can see are left out here too.
+ */
+export function buildPythonDataFiles(
+  workspaceFiles: readonly WorkspaceFile[],
+): Readonly<Record<string, string>> {
+  return Object.fromEntries(
+    workspaceFiles
+      .filter((f) => f.hiddenFromStudents !== true && isPythonDataFile(f.path))
+      .map((f) => [f.path, f.content]),
+  );
+}
 
 interface RawWebProjectFile {
   readonly path: string;

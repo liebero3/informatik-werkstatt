@@ -1,5 +1,5 @@
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
-import type { BlockProgramDocument } from "@oide/edu-modules/blocks";
+import type { BlockProgramDocument } from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
 
@@ -65,6 +65,8 @@ export interface PythonHiddenAssertion {
 export interface PythonGradeRequest {
   readonly engine: "python";
   readonly source: string;
+  /** Visible project files by path for `GridWorld.load(...)`. Never contains hidden test files. */
+  readonly files?: Readonly<Record<string, string>>;
   readonly maxSteps?: number;
   readonly timeoutMs?: number;
   readonly expectedStdout?: string;
