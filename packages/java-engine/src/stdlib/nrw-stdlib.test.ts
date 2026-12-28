@@ -470,6 +470,15 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
       expect(res.stdout).toBe(output);
     });
 
+    it("tells the two classes apart in messages about the program", () => {
+      expect(errorsOf(run("class Vertex { int x; }", "new Graph().addVertex(new Vertex());"))).toEqual([
+        "ws:///Main.java Hier wird ein Wert vom Typ '(Vertex)' erwartet, aber der Ausdruck hat den Typ '(Vertex)'. Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek.",
+      ]);
+      expect(errorsOf(run(OTHER_LIST, `${GRAPH} List l = g.getVertices();`))).toEqual([
+        "ws:///Main.java Hier wird ein Wert vom Typ 'List' erwartet, aber der Ausdruck hat den Typ 'List<Vertex>'.",
+      ]);
+    });
+
     it("reports a mistake in the own List only there", () => {
       const broken = ownVersion("List").replace("return this.", "return this.fehlt + this.");
       expect(errorsOf(run(broken, GRAPH)).every((e) => e.startsWith("ws:///Main.java"))).toBe(true);

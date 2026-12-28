@@ -143,7 +143,7 @@ export function formatHeapValueShort(val: HeapValue): string {
       return `"${clipped}"`;
     }
     case "ref":
-      return `→ #${val.objId}`;
+      return val.wrapped === undefined ? `→ #${val.objId}` : `${val.wrapped.text} → #${val.objId}`;
   }
 }
 

@@ -76,6 +76,42 @@ public class Main {
     ]);
   });
 
+  it("names arrays of byte and short by their type", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+         public static void main(String[] args) {
+           byte[] b = { 1, -128 };
+           short[] s = { 300 };
+           int[] i = { 7 };
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const names = snapshot.objects.map((o) => o.className);
+    expect(names).toEqual(expect.arrayContaining(["byte[]", "short[]", "int[]"]));
+  });
+
+  it.each(["byte", "short", "int", "long", "double", "char", "boolean"])("shows every %s with its type", (type) => {
+    const value = type === "boolean" ? "true" : "7";
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+         ${type} feld = ${value};
+         public static void main(String[] args) {
+           ${type} lokal = ${value}; ${type}[] reihe = { ${value} }; Main objekt = new Main();
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const shown = { kind: "prim", type };
+    expect(snapshot.stackFrames.flatMap((f) => f.locals).find((v) => v.name === "lokal")?.value).toMatchObject(shown);
+    expect(snapshot.objects.find((o) => o.className === "Main")?.fields[0]?.value).toMatchObject(shown);
+    expect(snapshot.objects.find((o) => o.className === `${type}[]`)?.elements?.[0]).toMatchObject(shown);
+  });
+
   it("shows text and cause of an exception, but not what the library keeps for itself", () => {
     const res = compileAndRunJavaWithStdlib(
       `class KontoException extends Exception {
@@ -95,6 +131,38 @@ public class Main {
       snapshot.objects.find((o) => o.className === className)?.fields.map((f) => f.name);
     expect(fields("KontoException")).toEqual(["message", "cause", "betrag"]);
     expect(fields("RuntimeException")).toEqual(["message", "cause"]);
+  });
+
+  it("shows numbers as objects with their value and what they are", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `public class Main {
+         public static void main(String[] args) {
+           Integer a = 127, b = 127, c = 128, d = 128;
+           Double half = 0.5;
+           ArrayList<Integer> list = new ArrayList<>();
+           for (int i = 1; i <= 3; i++) list.add(i);
+           HashMap<String, Integer> ages = new HashMap<>();
+           ages.put("Ada", 36);
+           for (Integer x : list) { while (true) { } }
+         }
+       }`,
+      { stepBudget: 5_000 },
+    );
+    expect(res.exitStatus).toBe("step_limit");
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const variable = (name: string) => {
+      const value = snapshot.stackFrames.flatMap((f) => f.locals).find((v) => v.name === name)?.value;
+      return value?.kind === "ref" ? value : null;
+    };
+    expect(variable("a")?.wrapped).toEqual({ className: "Integer", text: "127" });
+    expect(variable("half")?.wrapped).toEqual({ className: "Double", text: "0.5" });
+    // Why `a == b`, but not `c == d`.
+    expect(variable("a")?.objId).toBe(variable("b")?.objId);
+    expect(variable("c")?.objId).not.toBe(variable("d")?.objId);
+    expect(snapshot.objects.map((o) => o.adtSummary ?? "").filter((text) => text.startsWith("[1, 2, 3"))).toHaveLength(1);
+    // Neither the iterator of the loop nor what the library counts for itself.
+    expect(snapshot.objects.filter((o) => /Iterator|\$/.test(o.className))).toEqual([]);
+    expect(snapshot.objects.flatMap((o) => o.fields.map((f) => f.name)).filter((n) => n.includes("$"))).toEqual([]);
   });
 
   it("shows exceptions from Java under their full name next to a class of the program with that name", () => {

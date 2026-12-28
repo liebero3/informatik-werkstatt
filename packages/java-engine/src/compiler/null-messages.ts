@@ -7,6 +7,7 @@
 
 import type { FileUri } from "../contracts/index.js";
 import {
+  isWrapperType,
   typeToString,
   type JavaType,
   type MethodSymbol,
@@ -41,7 +42,8 @@ export class NullMessages {
   }
 
   /** `action`: what the program tried; `source`: expression that was `null`. */
-  message(action: string, uri: FileUri, source: SyntaxNode | undefined): string {
+  message(action: string, uri: FileUri, source: SyntaxNode | string | undefined): string {
+    if (typeof source === "string") return `${action} because ${source} is null`;
     const node = source && this.withoutWrapping(source);
     const text = node && this.describe(uri, node, MAX_DEPTH);
     if (!text) return action;
@@ -71,7 +73,9 @@ export class NullMessages {
     const receiverName = receiverType?.kind === "class" ? receiverType.name : "";
     // These have their own versions of the methods of `Object`.
     const isOwnVersion =
-      ["String", "Integer"].includes(receiverName) || this.model.classes.get(receiverName)?.isEnum === true;
+      receiverName === "String" ||
+      (receiverType !== undefined && isWrapperType(receiverType)) ||
+      this.model.classes.get(receiverName)?.isEnum === true;
     const className = isOwnVersion ? receiverName : declaringClass;
     // The compiler tells overloads apart by a suffix: `substring1`, `indexOfChar`.
     const name = rawName === "toCharArray" ? rawName : rawName.replace(/(?:\d|(?<=indexOf|IndexOf|replace)Char)$/, "");
@@ -80,7 +84,7 @@ export class NullMessages {
       return rawName.endsWith("IndexOfChar") || rawName === "indexOfChar" ? "int" : this.typeText(type);
     });
     const isShort = className === "String" || className === "Object";
-    const owner = isShort ? className : (this.classNames.get(className) ?? `java.lang.${className}`);
+    const owner = isShort ? className : (isOwnVersion ? (this.classNames.get(className) ?? className) : `java.lang.${className}`);
     return `${owner}.${name}(${params.join(", ")})`;
   }
 

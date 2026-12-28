@@ -71,11 +71,11 @@ public class Main { public static void main(String[] args) { Random a = new Rand
   });
 
   it("names the simple type to use instead of a wrapper class", () => {
-    for (const type of ["Character", "java.lang.Character"]) {
-      const [first] = diagnosticsFor(`${type} c = 'a';`);
+    for (const type of ["Float", "java.lang.Float"]) {
+      const [first] = diagnosticsFor(`${type} c = 1;`);
       expect(first).toMatchObject({
         code: "J205",
-        headline: "Die Werkstatt unterstützt 'Character' nicht als Typ.",
+        headline: "Die Werkstatt unterstützt 'Float' nicht als Typ.",
       });
     }
   });
@@ -257,11 +257,11 @@ describe("full Java names next to an own class of the same name", () => {
     }
   });
 
-  it("still names the simple type for java.lang.Character", () => {
-    for (const code of [inMain(`java.lang.Character r = null;`), `class U { java.lang.Character r; }`]) {
-      for (const found of diagnosticsInEveryOrder(code, "class Character { }")) {
+  it("still names the simple type for java.lang.Float", () => {
+    for (const code of [inMain(`java.lang.Float r = null;`), `class U { java.lang.Float r; }`]) {
+      for (const found of diagnosticsInEveryOrder(code, "class Float { }")) {
         expect(found).toEqual([
-          { number: "J205", headline: "Die Werkstatt unterstützt 'java.lang.Character' nicht als Typ." },
+          { number: "J205", headline: "Die Werkstatt unterstützt 'java.lang.Float' nicht als Typ." },
         ]);
       }
     }
@@ -335,11 +335,24 @@ describe("wrong number of arguments for a method the workshop has", () => {
   /** An expression for each receiver of the method tables. */
   const RECEIVERS: Readonly<Record<string, string>> = {
     "String object": "s",
+    "Number object": "nummer",
+    "Byte object": "klein",
+    "Short object": "kurz",
     "Integer object": "zahl",
+    "Long object": "lang",
+    "Double object": "komma",
+    "Character object": "zeichen",
+    "Boolean object": "wahr",
     "Object object": "new Main()",
   };
   /** Java has these variants, the workshop does not: J205 is right. */
-  const JAVA_ONLY = new Set(["String object.indexOf/3", "Integer.parseInt/2", "Integer.toString/2", "Integer.valueOf/2"]);
+  const JAVA_ONLY = new Set([
+    "String object.indexOf/3",
+    "Byte.parseByte/2", "Byte.valueOf/2", "Short.parseShort/2", "Short.valueOf/2",
+    "Integer.parseInt/2", "Integer.toString/2", "Integer.valueOf/2",
+    "Long.parseLong/2", "Long.toString/2", "Long.valueOf/2",
+    "Double object.isNaN/1", "Double object.isInfinite/1",
+  ]);
 
   const cases = listImplementedJavaMethods().flatMap(({ receiver, name, overloads, minArgs, maxArgs }) => {
     const counts = new Set(overloads?.map((params) => params.length) ?? []);
@@ -353,7 +366,7 @@ describe("wrong number of arguments for a method the workshop has", () => {
     expect(new Set(cases.map(([receiver]) => receiver))).toEqual(
       new Set([
         ...Object.keys(RECEIVERS),
-        "Math", "Integer", "Double", "Character", "String", "System.out", "IO",
+        "Math", "Byte", "Short", "Integer", "Long", "Double", "Character", "Boolean", "String", "System.out", "IO",
       ]),
     );
   });
@@ -363,7 +376,9 @@ describe("wrong number of arguments for a method the workshop has", () => {
     for (const argument of ["1", "s", "'x'"]) {
       const args = Array.from({ length: count }, () => argument).join(", ");
       const call = `${RECEIVERS[receiver] ?? receiver}.${name}(${args})`;
-      const diagnostics = diagnosticsFor(`Integer zahl = 5; ${call};`);
+      const diagnostics = diagnosticsFor(
+        `Number nummer = 5; Byte klein = 5; Short kurz = 5; Integer zahl = 5; Long lang = 5L; Double komma = 1.5; Character zeichen = 'a'; Boolean wahr = true; ${call};`,
+      );
       if (diagnostics.some((d) => d.code === "J205") && JAVA_ONLY.has(`${receiver}.${name}/${count}`)) {
         continue;
       }
@@ -385,6 +400,21 @@ describe("wrong number of arguments for a method the workshop has", () => {
 });
 
 describe("variants of a method that only Java has", () => {
+  it("does not round what Java would ask for a float", () => {
+    const codesOf = (value: string): string[] =>
+      analyzeProgram([{
+        uri: "ws:///Main.java",
+        source: `public class Main { static boolean ja;
+          static <T> T any() { return null; } static <T extends Number> T number() { return null; }
+          static <T extends Integer> T whole() { return null; } static <T extends Double> T real() { return null; }
+          public static void main(String[] args) { Object o = Math.round(${value}); } }`,
+      }]).diagnostics.map((d) => d.code);
+    for (const value of ["any()", "(any())", "number()", "ja ? any() : 1", "ja ? 'c' : number()", "switch (1) { case 1 -> any(); default -> 5L; }"]) {
+      expect(codesOf(value), value).toEqual(["J205"]);
+    }
+    for (const value of ["whole()", "real()", "ja ? any() : 1.5", "ja ? whole() : 'c'"]) expect(codesOf(value), value).toEqual([]);
+  });
+
   it.each([
     [`b.append(new char[2]);`, "StringBuilder.append", "char[]"],
     [`b.insert(0, 5);`, "StringBuilder.insert", "int, int"],
@@ -393,7 +423,7 @@ describe("variants of a method that only Java has", () => {
     [`boolean c = "Baum".contains(b);`, "String.contains", "StringBuilder"],
     [`String t = String.join(b, "a", "b");`, "String.join", "StringBuilder, String, String"],
     [`Object o = new Object();`, "new Object", ""],
-    [`String t = Double.toString(1.5);`, "Double.toString", "double"],
+    [`String t = Long.toString(5, 2);`, "Long.toString", "int, int"],
   ])("%s", (call, name, args) => {
     expect(diagnosticsWithStdlib(`StringBuilder b = new StringBuilder(); ${call}`)).toMatchObject([
       { code: "J205", headline: `Die Werkstatt unterstützt '${name}' nicht mit diesen Angaben (${args}).` },

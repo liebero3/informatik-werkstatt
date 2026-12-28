@@ -236,6 +236,13 @@ function checkMember(node: SyntaxNode, report: Report): void {
   }
 }
 
+/** `int... x[]`: the brackets behind the name do not go with the dots. */
+function checkParameter(node: SyntaxNode, report: Report): void {
+  const bracket = tokenOf(node, TokenKind.LBracket);
+  if (bracket === undefined || tokenOf(node, TokenKind.Ellipsis) === undefined) return;
+  report(bracket, "JLS §8.4.1", "Hinter dem Namen eines Parameters mit '...' stehen keine eckigen Klammern.", "Schreibe sie vor die drei Punkte, zum Beispiel 'int[]... x'.");
+}
+
 function checkTypeParameters(node: SyntaxNode, report: Report): void {
   const names = node.children().map((c) => tokenOf(c, TokenKind.Identifier));
   if (names.length === 0) report(node, "JLS §8.1.2", "In den spitzen Klammern fehlt ein Name.", "Schreibe zum Beispiel '<T>' oder lass die Klammern weg.");
@@ -293,6 +300,22 @@ function checkCaseLabel(node: SyntaxNode, report: Report): void {
   report(guard, "JLS §14.11.1", "'when' passt nicht zu einem festen Wert.", "Trenne mehrere Werte mit einem Komma, oder prüfe die Bedingung hinter dem Fall mit 'if'.");
 }
 
+/** The types in `a.<String>f()` and `new <String>A()`. */
+function checkCalledTypeArguments(list: SyntaxNode, report: Report): void {
+  const place = list.parent;
+  if (place?.kind !== SyntaxKind.MemberAccessExpr && place?.kind !== SyntaxKind.NewExpr) return;
+  if (list.children().length === 0) {
+    report(list, "JLS §15.12", "In den spitzen Klammern fehlt ein Typ.", "Ergänze ihn oder lass die Klammern weg. Java findet den Typ meist selbst.");
+  } else if (place.kind === SyntaxKind.NewExpr) {
+    const last = childOf(place, SyntaxKind.TypeReference)?.allElements().at(-1);
+    if (last instanceof SyntaxNode && last.kind === SyntaxKind.TypeArgumentList && last.children().length === 0) {
+      report(list, "JLS §15.9", "Typen vor dem Namen der Klasse passen nicht zu '<>' dahinter.", `Lass '${list.text().trim()}' weg.`);
+    }
+  } else if (place.parent?.kind !== SyntaxKind.CallExpr || place.parent.children()[0] !== place) {
+    report(list, "JLS §15.11", "Vor dem Namen eines Attributs stehen keine Typen in spitzen Klammern.", `Lass '${list.text().trim()}' weg.`);
+  }
+}
+
 /** `f(1, )`: Java allows a comma at the end only in braces. */
 function checkLastComma(node: SyntaxNode, report: Report): void {
   const elements = node.allElements();
@@ -326,11 +349,17 @@ export function findSyntaxProblems(root: SyntaxNode): readonly StructureProblem[
       case SyntaxKind.ConstructorDecl:
         checkMember(node, report);
         break;
+      case SyntaxKind.Parameter:
+        checkParameter(node, report);
+        break;
       case SyntaxKind.TypeParameterList:
         checkTypeParameters(node, report);
         checkLastComma(node, report);
         break;
       case SyntaxKind.TypeArgumentList:
+        checkCalledTypeArguments(node, report);
+        checkLastComma(node, report);
+        break;
       case SyntaxKind.ParameterList:
       case SyntaxKind.RecordHeader:
       case SyntaxKind.ArgumentList:
