@@ -63,7 +63,21 @@ async function createAssignment(
   return { slug, change };
 }
 
-async function openAsStudent(page: Page, slug: string): Promise<void> {
+/**
+ * An account only gets one check at a time and one waiting. Tests that click „Prüfen“ therefore
+ * name their own `learner`, so that they do not displace each other when they run in parallel.
+ */
+async function openAsStudent(
+  page: Page,
+  slug: string,
+  learner?: "anna" | "ben" | "clara",
+): Promise<void> {
+  if (learner !== undefined) {
+    const username = `${learner}@preview.local`;
+    await page.route("**/api/v2/auth/dev-login", (route) =>
+      route.continue({ postData: { ...route.request().postDataJSON(), username } }),
+    );
+  }
   await page.goto(
     `/app/kurs/${encodeURIComponent(SHARED_COURSE_SLUG)}/${encodeURIComponent(slug)}`,
   );
@@ -203,7 +217,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
         bodies.push(res.text().catch(() => ""));
       }
     });
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "anna");
 
     // The first editable file is open, although a read-only one comes first.
     const tabs = page.getByRole("tablist", { name: "Java-Projektdateien" });
@@ -317,7 +331,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       [{ path: "main.py", content: "print('Vorlage')\n" }],
       "python",
     );
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "ben");
     await expect(editorText(page)).toContainText("Vorlage");
 
     // Not saved yet: the lock reaches the server first.
@@ -350,7 +364,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expectGraded(page, "weiter");
 
     // Everything is still there after opening the task again.
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "ben");
     await expect(editorText(page)).toContainText("weiter");
     await page.getByRole("tab", { name: "Projektdateien" }).click();
     await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
@@ -468,7 +482,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       [{ path: "main.py", content: "print('Vorlage')\n" }],
       "python",
     );
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "clara");
     await expect(editorText(page)).toContainText("Vorlage");
     const saved = page.waitForResponse((res) => res.request().method() === "PUT" && res.ok());
     await editorText(page).fill("print('mein Text')\n");
@@ -484,7 +498,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     );
     await expect(editorText(page)).toContainText("mein Text");
 
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "clara");
     await expect(editorText(page)).toContainText("weiter");
     await expectReadOnly(page, false);
     await editorText(page).fill("print('geschafft')\n");
