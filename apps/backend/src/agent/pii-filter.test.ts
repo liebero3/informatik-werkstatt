@@ -731,6 +731,23 @@ describe("pseudonymising submissions", () => {
     );
   });
 
+  it("hides deleted classes with a name without capitals", () => {
+    const names = ["حدادLoesung", "Loesungحداد", "LOESUNGحداد", "حدادloesung"];
+    const filter = () => new SubmissionPseudonymizer(new NameIndex([person(1, "يوسف", "حداد")]), 1);
+    // The way the file itself would be shown.
+    const shown = names.map((name) => filter().redactFiles([{ path: `${name}.java`, content: "" }])[0]!.path);
+    expect(shown).toEqual([
+      "nachname1Loesung.java",
+      "Loesungnachname1.java",
+      "LOESUNGnachname1.java",
+      "nachname1loesung.java",
+    ]);
+    expect(names.map((name) => redactReport(filter(), `${name}.java`))).toEqual(shown);
+    expect(names.map((name) => redactReport(filter(), `${name}.test1`))).toEqual(
+      shown.map((path) => path.replace(".java", ".test1")),
+    );
+  });
+
   it("hides deleted classes whose name is written with escapes", () => {
     for (const name of ["Müller", "M\\u00fcller", "M&uuml;ller"]) {
       const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);

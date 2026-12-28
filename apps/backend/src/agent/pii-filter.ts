@@ -149,7 +149,8 @@ const LETTERS_RE = /\p{L}[\p{L}\p{M}]*/gu;
 const CAMEL_RE =
   /(?:\p{Lu}\p{M}*)+(?![\p{M}\p{Ll}])|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|(?:[\p{Lt}\p{Lm}\p{Lo}]\p{M}*)+/gu;
 /** Where `CAMEL_RE` splits an identifier: `LoesungAnna`, `ANNALoesung`. */
-const CAMEL_BORDER_RE = /\p{Ll}\p{M}*\p{Lu}|\p{Lu}\p{M}*\p{Lu}\p{M}*\p{Ll}/u;
+const CAMEL_BORDER_RE =
+  /\p{Ll}\p{M}*\p{Lu}|\p{Lu}\p{M}*\p{Lu}\p{M}*\p{Ll}|[\p{Lu}\p{Ll}]\p{M}*[\p{Lt}\p{Lm}\p{Lo}]|[\p{Lt}\p{Lm}\p{Lo}]\p{M}*[\p{Lu}\p{Ll}]/u;
 /** Identifiers, and the parts of a path between dots, slashes and hyphens. */
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** The parts of an account name such as `max.bauer`. */
