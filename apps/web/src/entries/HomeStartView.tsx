@@ -33,8 +33,10 @@ import {
   type HomeSummaryResponse,
   type WorkStatusBadgeMeta,
 } from "./home-start-helpers.js";
+import { AiFeedbackSettingPanel, type ApiFetch } from "./AiFeedbackSettingPanel.js";
 
 export interface HomeStartViewProps {
+  readonly apiFetch: ApiFetch;
   readonly principal: Principal | null;
   readonly sharedDevice: boolean;
   readonly devSharedDeviceChecked: boolean;
@@ -227,6 +229,7 @@ function getStatusPillStyle(tone: WorkStatusBadgeMeta["tone"]): Record<string, s
 }
 
 export function HomeStartView({
+  apiFetch,
   principal,
   sharedDevice,
   devSharedDeviceChecked,
@@ -841,6 +844,8 @@ export function HomeStartView({
                 <input
                   type="checkbox"
                   checked={devSharedDeviceChecked}
+                  // Before signing in, only the iPad app itself knows that its device is shared.
+                  disabled={sharedDevice}
                   onChange={(event) =>
                     onDevSharedDeviceChange(event.currentTarget.checked)
                   }
@@ -1884,6 +1889,12 @@ export function HomeStartView({
             <span>Übung öffnen</span>
           </button>
         </section>
+
+        {principal?.schoolRole === "student" &&
+        principal.sessionScope.kind !== "exam_only" &&
+        principal.examLockAttemptId === undefined ? (
+          <AiFeedbackSettingPanel key={principal.userId} apiFetch={apiFetch} />
+        ) : null}
       </main>
 
       {wipeConfirmOpen && sharedDevice && principal !== null ? (
