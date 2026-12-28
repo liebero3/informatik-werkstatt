@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 
 /**
  * Selector covering all natively keyboard-focusable elements inside a modal dialog.
@@ -151,7 +151,8 @@ export function useDialogFocusTrap(
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  useEffect(() => {
+  // Before the dialog can be seen: a key pressed right then must already count.
+  useLayoutEffect(() => {
     if (!open || typeof document === "undefined") {
       return;
     }

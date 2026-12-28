@@ -410,6 +410,24 @@ test.describe("School login", () => {
     await expect(comment(page)).toHaveValue("Leerfall fehlt");
   });
 
+  test("emptying the device in the IDE also clears unsaved feedback in the cockpit", async ({
+    page,
+    context,
+  }) => {
+    await logInToCockpit(page);
+    await writeComment(page, "Leerfall fehlt");
+    await context.clearCookies();
+    const other = await context.newPage();
+    await other.goto(`${base}/app`);
+    await other.getByRole("checkbox", { name: /Gemeinsames Gerät/ }).check();
+    await schoolLogin(other).click();
+    await other.getByRole("button", { name: "iPad leeren" }).first().click();
+    await other.getByRole("button", { name: "Ja, iPad leeren" }).click();
+    await expect(schoolLogin(page)).toBeVisible();
+    await expect(cockpitUser(page)).toHaveCount(0);
+    await expect(comment(page)).toHaveCount(0);
+  });
+
   test("on a shared device, an expired login leaves the text to copy and nothing behind", async ({
     page,
   }) => {
@@ -690,11 +708,38 @@ test.describe("School login", () => {
     await expect(editor).toContainText("class Zurueck {}");
   });
 
+  test("every tab hears of another account that came back from a login window", async ({
+    page,
+    context,
+  }) => {
+    await page.goto(`${base}${TASK_PATH}`);
+    await schoolLogin(page).click();
+    const editor = page.locator(".cm-content").first();
+    await expect(editor).toBeVisible();
+    test.skip(!(await hasSessionCookie(page)), "This browser keeps no secure cookie from http.");
+    const second = await context.newPage();
+    await second.goto(`${base}/app`);
+    await expect(second.getByText("Frau Muster").first()).toBeVisible();
+
+    await context.clearCookies();
+    await editor.fill("class Offen {}");
+    const ended = (tab: Page) => tab.getByRole("alert", { name: "Nicht mehr angemeldet" });
+    person = OTHER_TEACHER;
+    await ended(page).getByRole("link", { name: "Neu anmelden" }).click();
+    for (const tab of [page, second]) {
+      await expect(ended(tab)).toContainText("ein anderes Konto angemeldet");
+      await expect(tab.getByText("Herr Beispiel")).toHaveCount(0);
+    }
+  });
+
   test("the cockpit tries a one-time code again after an outage", async ({ page }) => {
     await page.route("**/auth/exchange", (route) => route.abort());
     await page.goto(`${base}${await logInWithoutCookies()}`);
     const alert = page.getByRole("alert");
     await expect(alert).toContainText("Keine Verbindung zum Server", { timeout: 20_000 });
+    // Signing in elsewhere would lose the code, and nobody is known to be signed out.
+    await expect(page.getByRole("link", { name: /Schul-Login/ })).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Anmeldung Lehrkraft" })).toHaveCount(0);
     await page.unroute("**/auth/exchange");
     await alert.getByRole("button", { name: "Erneut versuchen" }).click();
     await expect(cockpitUser(page)).toHaveText("Frau Muster");

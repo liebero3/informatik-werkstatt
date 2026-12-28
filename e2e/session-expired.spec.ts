@@ -17,6 +17,7 @@ const devStudent = (page: Page) => page.getByRole("button", { name: "Dev: Schül
 const signOut = (page: Page) => page.getByRole("button", { name: "Abmelden", exact: true });
 const loginBox = (page: Page) => page.getByRole("region", { name: "Anmeldung" });
 
+const CLEARED_DE = "In einem anderen Tab wurde abgemeldet. Auch diese Seite ist jetzt leer.";
 const NO_COOKIE_DE = "WebKit keeps no Secure cookie from plain http";
 
 /** Ends the session behind the token of this page, as its age would. */
@@ -30,6 +31,16 @@ async function endSession(page: Page, request: Request): Promise<string> {
 
 const nextSave = (page: Page) =>
   page.waitForRequest((request) => SAVE_URL.test(request.url()) && request.method() === "PUT");
+
+/** Signs in on a shared device in this tab and empties the device. */
+async function wipeDevice(other: Page): Promise<void> {
+  await other.goto("/app");
+  await other.getByLabel(/Gemeinsames Gerät/).check();
+  await devStudent(other).click();
+  await other.getByRole("button", { name: "iPad leeren" }).first().click();
+  await other.getByRole("button", { name: "Ja, iPad leeren" }).click();
+  await expect(other.getByText(/bereit für die nächste Person/)).toBeVisible();
+}
 
 /** Opens a task and saves once, so that the request shows the token of the page. */
 async function openAndSave(page: Page, options: { sharedDevice?: boolean } = {}) {
@@ -150,15 +161,10 @@ test.describe("Signing out in one tab", () => {
     await cockpit.getByLabel(/Gemeinsames Gerät/).check();
     await cockpit.getByRole("button", { name: /Dev-Login/ }).first().click();
     await expect(cockpit.locator(".oide-ctrl-user-name")).toBeVisible();
-    const other = await context.newPage();
-    await other.goto("/app");
-    await other.getByLabel(/Gemeinsames Gerät/).check();
-    await devStudent(other).click();
-    await other.getByRole("button", { name: "iPad leeren" }).first().click();
-    await other.getByRole("button", { name: "Ja, iPad leeren" }).click();
-    await expect(other.getByText(/bereit für die nächste Person/)).toBeVisible();
+    await wipeDevice(await context.newPage());
 
     await expect(loginBox(page)).toBeVisible();
+    await expect(page.getByText(CLEARED_DE)).toBeVisible();
     await expect(page.getByText("Schüler:in (Dev)")).toHaveCount(0);
     await expect(cockpit.getByRole("region", { name: "Anmeldung Lehrkraft" })).toBeVisible();
     await expect(page).toHaveURL(/\/app$/);
@@ -179,16 +185,49 @@ test.describe("Signing out in one tab", () => {
     await signOut(other).click();
     await expect(loginBox(other)).toBeVisible();
 
-    await other.getByLabel(/Gemeinsames Gerät/).check();
     await devStudent(other).click();
     // By now the first sign-out has long arrived.
     await expect(editorText(page)).toContainText("# GAST");
-    await other.getByRole("button", { name: "iPad leeren" }).first().click();
-    await other.getByRole("button", { name: "Ja, iPad leeren" }).click();
-    await expect(page.getByText(/bereit für die nächste Person/)).toBeVisible();
+    await wipeDevice(other);
+    await expect(page.getByText(CLEARED_DE)).toBeVisible();
     await page.getByRole("button", { name: "Python", exact: true }).first().click();
     await expect(editorText(page)).toBeVisible();
     await expect(editorText(page)).not.toContainText("# GAST");
+  });
+
+  test("wiping the device also clears unsaved text of an account that is not marked as shared", async ({
+    page,
+    context,
+  }) => {
+    await openAndSave(page);
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 500 }));
+    await typeAtStart(page, "MEIN");
+    await expect(statusBar(page).getByText("Speicherfehler")).toBeVisible();
+    await wipeDevice(await context.newPage());
+    await expect(loginBox(page)).toBeVisible();
+    await expect(editorText(page)).toHaveCount(0);
+    await expect(page.getByText("Schüler:in (Dev)")).toHaveCount(0);
+  });
+
+  test("a tab whose session may still be open does not claim to be empty", async ({
+    page,
+    context,
+  }) => {
+    await openAndSave(page, { sharedDevice: true });
+    let answerLogout = () => {};
+    const answered = new Promise<void>((resolve) => (answerLogout = resolve));
+    await page.route("**/auth/logout", async (route) => {
+      await answered;
+      await route.fulfill({ status: 500 });
+    });
+    const logout = page.waitForRequest("**/auth/logout");
+    await wipeDevice(await context.newPage());
+    await logout;
+    await expect(page.getByText(CLEARED_DE)).toHaveCount(0);
+    answerLogout();
+    await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
+    await expect(loginBox(page)).toBeVisible();
+    await expect(page.getByText(CLEARED_DE)).toHaveCount(0);
   });
 
   test("works where the browser refuses to connect the tabs", async ({ page }) => {
@@ -285,6 +324,21 @@ test.describe("When the connection fails while signing in", () => {
     await expect(page.getByText(/nicht eingeschrieben/)).toHaveCount(0);
     await page.getByRole("button", { name: "Erneut versuchen" }).first().click();
     await expect(editorText(page)).toContainText("start");
+  });
+
+  test("courses that cannot be loaded again do not look like a missing enrolment", async ({
+    page,
+  }) => {
+    await openAndSave(page);
+    await page.route("**/api/v2/courses", (route) => route.fulfill({ json: [] }));
+    await page.reload();
+    await devStudent(page).click();
+    await expect(page.getByText(/nicht eingeschrieben/)).toBeVisible();
+    await page.unroute("**/api/v2/courses");
+    await page.route("**/api/v2/courses", (route) => route.abort());
+    await page.getByRole("button", { name: "Kurse neu laden" }).click();
+    await expect(page.getByText(/Prüfe die Verbindung/).first()).toBeVisible();
+    await expect(page.getByText(/nicht eingeschrieben/)).toHaveCount(0);
   });
 
   test("a start from the LMS survives an outage and names an old code", async ({ page }) => {

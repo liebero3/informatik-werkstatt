@@ -280,7 +280,7 @@ export class AuthClient {
   async signInAgain(session: TokenExchangeResponse | null): Promise<boolean> {
     if (session !== null) {
       if (this.principal !== null && this.principal.userId !== session.principal.userId) {
-        await this.revokeToken(session.accessToken);
+        await this.revokeToken(session.accessToken).catch(() => {});
         return false;
       }
       this.adoptSession(session);
@@ -320,37 +320,60 @@ export class AuthClient {
 
   /**
    * To be called when the server answered `401` to a request that was sent while `sentAs` was signed
-   * in here. A late answer to an earlier session says nothing about the current one.
+   * in here. A late answer to an earlier session says nothing about the current one: if that belongs
+   * to the same account, this returns `true`, and the request can be sent again.
    */
-  reportUnauthorized(sentAs: Principal | null): void {
-    if (sentAs !== null && sentAs === this.principal) {
-      this.setSessionEnd("expired");
+  reportUnauthorized(sentAs: Principal | null): boolean {
+    if (sentAs === null) {
+      return false;
     }
+    if (sentAs === this.principal) {
+      this.setSessionEnd("expired");
+      return false;
+    }
+    return sentAs.userId === this.principal?.userId;
   }
 
   /**
    * Ends the session of this page but keeps showing its account, so that unsaved text can still be
-   * signed in for. The cookie may belong to somebody else by now and is left alone.
+   * signed in for. If the server cannot be told, the session runs out by itself.
    */
   async endOwnSession(): Promise<void> {
-    const { accessToken, principal } = this;
-    if (principal === null) {
-      return;
-    }
-    this.setSessionEnd("expired");
-    if (accessToken !== null) {
-      await this.revokeToken(accessToken);
+    if (this.principal !== null) {
+      this.setSessionEnd("expired");
+      await this.revokeToken(this.accessToken).catch(() => {});
     }
   }
 
-  /** If this fails, nobody knows the token any more, and the session runs out by itself. */
-  private async revokeToken(accessToken: string): Promise<void> {
-    await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
+  /**
+   * Like `logout`, but for a page that follows a logout in another tab. The cookie may belong to
+   * somebody else by now and is left alone.
+   */
+  async followLogout(): Promise<void> {
+    try {
+      await this.revokeToken(this.accessToken);
+    } finally {
+      this.clearSession();
+    }
+  }
+
+  private async revokeToken(accessToken: string | null): Promise<void> {
+    if (accessToken === null) {
+      return;
+    }
+    const response = await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}` },
       credentials: "omit",
       signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
-    }).catch(() => {});
+    });
+    if (!response.ok && response.status !== 401) {
+      throw new AuthClientError(
+        `Logout failed with HTTP ${response.status}`,
+        response.status,
+        "logout_failed",
+      );
+    }
   }
 
   private setSessionEnd(sessionEnd: SessionEnd | null): void {

@@ -838,14 +838,14 @@ function AccountCockpit({
 
   const hasUnsavedInput = () => editorDirtyRef.current || grading.hasDrafts;
   // Somebody signed out in another tab. Unsaved input waits for its account, unless the device is
-  // for everybody.
-  const followSignOutRef = useRef<() => void>(() => {});
-  followSignOutRef.current = () => {
+  // for everybody or is to be ready for the next person.
+  const followSignOutRef = useRef<(isWipe: boolean) => void>(() => {});
+  followSignOutRef.current = (isWipe) => {
     if (principal === null) {
       return;
     }
     void authClient.endOwnSession();
-    if (sharedDeviceChecked || !hasUnsavedInput()) {
+    if (isWipe || sharedDeviceChecked || !hasUnsavedInput()) {
       authClient.clearSession();
     } else {
       setSessionExpired(true);
@@ -855,7 +855,7 @@ function AccountCockpit({
     () =>
       listenToOtherTabs((message) => {
         if (message.kind === "signed-out") {
-          followSignOutRef.current();
+          followSignOutRef.current(message.isWipe);
         }
       }),
     [],
@@ -1329,6 +1329,8 @@ function AccountCockpit({
       : null;
 
   const shownError = errorMsg ?? (signInMessage?.kind === "error" ? signInMessage.textDe : null);
+  /** Nobody can sign in for now, and it is not known whether somebody still is. */
+  const retrySignIn = errorMsg === null ? signInMessage?.onRetry : undefined;
   const shownNotice = notice ?? (signInMessage?.kind === "notice" ? signInMessage.textDe : null);
 
   const schoolLoginHref = buildSchoolLoginHref({
@@ -1405,7 +1407,7 @@ function AccountCockpit({
                   Abmelden
                 </button>
               </>
-            ) : authPending ? null : (
+            ) : authPending || retrySignIn !== undefined ? null : (
               <>
                 <a
                   href={schoolLoginHref}
@@ -1439,11 +1441,11 @@ function AccountCockpit({
           ) : shownError !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
               <span>{shownError}</span>
-              {errorMsg === null && signInMessage?.onRetry !== undefined ? (
+              {retrySignIn !== undefined ? (
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
-                  onClick={signInMessage.onRetry}
+                  onClick={retrySignIn}
                 >
                   Erneut versuchen
                 </button>
@@ -1466,7 +1468,7 @@ function AccountCockpit({
                 Anmeldung wird geprüft…
               </p>
             </div>
-          ) : principal === null ? (
+          ) : principal === null && retrySignIn !== undefined ? null : principal === null ? (
             <div class="oide-ctrl-signin-wrap">
               <section
                 class="oide-ctrl-signin-card"

@@ -2323,6 +2323,7 @@ function IdeApp() {
       setRouteStatusNotice(
         "Die Aufgabe konnte nicht geladen werden, weil deine Kurse fehlen. Prüfe die Verbindung und tippe bei den Kursen auf „Erneut versuchen“.",
       );
+      return;
     }
     if (!coursesLoaded) {
       return;
@@ -4470,11 +4471,14 @@ function IdeApp() {
       }),
     ])
       .catch(() => {})
-      .then(() => (isFollowing ? authClient.clearSession() : authClient.logout()))
+      .then(() => (isFollowing ? authClient.followLogout() : authClient.logout()))
       .then(
         () =>
           setWipeHandoverNotice(
-            "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+            // Only the other tab knows whether the whole device is ready.
+            isFollowing
+              ? "In einem anderen Tab wurde abgemeldet. Auch diese Seite ist jetzt leer."
+              : "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
           ),
         () => setAuthError(LOGOUT_FAILED_DE),
       )
@@ -4569,11 +4573,9 @@ function IdeApp() {
         setTimeout(resolve, 800);
       }),
     ]).finally(() => {
-      if (isFollowing) {
-        authClient.clearSession();
-        return;
-      }
-      void authClient.logout().catch(() => setAuthError(LOGOUT_FAILED_DE));
+      void (isFollowing ? authClient.followLogout() : authClient.logout()).catch(() =>
+        setAuthError(LOGOUT_FAILED_DE),
+      );
     });
     nativeHost.setAuthToken(null);
     window.history.replaceState(null, "", "/app");
@@ -4741,7 +4743,10 @@ function IdeApp() {
     }
   }, [activeWorkspace, openSaveConflicts, saveEngine]);
 
-  /** The person at the other tab is done, but text that could not be saved waits for its account. */
+  /**
+   * The person at the other tab is done, but text that could not be saved waits for its account,
+   * unless the device is for everybody or is to be ready for the next person.
+   */
   const followSignOut = async (isWipe: boolean) => {
     if (principal === null) {
       if (isWipe) {
@@ -4754,13 +4759,14 @@ function IdeApp() {
       saveEngine.flushAll().catch(() => {}),
       new Promise((resolve) => setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS)),
     ]);
-    void authClient.endOwnSession();
-    if (sharedDevice) {
+    if (isWipe || sharedDevice) {
       handleSharedWipe(true);
     } else if (
-      !hasAnyPendingFreeDraft &&
-      (workspaceId === undefined || !hasTextToDecide(workspaceId))
+      hasAnyPendingFreeDraft ||
+      (workspaceId !== undefined && hasTextToDecide(workspaceId))
     ) {
+      void authClient.endOwnSession();
+    } else {
       handleLogout(true);
     }
   };

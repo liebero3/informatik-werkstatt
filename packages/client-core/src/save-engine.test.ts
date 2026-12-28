@@ -36,7 +36,7 @@ describe("SaveEngine", () => {
     vi.useRealTimers();
   });
 
-  it("keeps the text of an ended session and saves it after signing in again", async () => {
+  describe("when the session has ended", () => {
     const principal = {
       userId: "7",
       schoolId: "1",
@@ -48,38 +48,75 @@ describe("SaveEngine", () => {
       deviceKind: "web",
       sessionScope: { kind: "full" },
     } as const;
-    const authClient = new AuthClient({
-      initialAccessToken: "oides_ended_token_123456",
-      initialPrincipal: principal,
-    });
-    const engine = new SaveEngine({
-      sharedDevice: true,
-      authClient,
-      dirtyJournal: new MemoryOnlyDirtyJournal(),
-      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
-      fetch: async (_url, init) =>
-        new Headers(init?.headers).get("Authorization") === "Bearer oides_new_token_1234567"
-          ? jsonResponse({
-              outcome: "saved",
-              version: 2,
-              contentSha256: SHA,
-              showcaseOptOut: false,
-            })
-          : new Response(null, { status: 401 }),
-    });
-    engine.registerFile({ workspaceId: "ws", fileId: "1", content: "", version: 1 });
-    engine.markDirty("ws", "1", "typed");
-    expect((await engine.flushAll("ws")).ok).toBe(false);
-    expect(authClient.getState().sessionEnd).toBe("expired");
-
-    await authClient.signInAgain({
+    const newSession = {
       accessToken: "oides_new_token_1234567",
       tokenType: "Bearer",
       expiresAt: "2026-12-29T08:00:00.000Z",
-      principal,
+      principal: { ...principal },
+    } as const;
+    const setup = (refuse: () => Promise<Response>) => {
+      const authClient = new AuthClient({
+        initialAccessToken: "oides_ended_token_123456",
+        initialPrincipal: principal,
+      });
+      const { engine, pageEvents } = setupEngine(
+        async (request, init) =>
+          new Headers(init.headers).get("Authorization") === `Bearer ${newSession.accessToken}`
+            ? savedResponse(request)
+            : refuse(),
+        { authClient },
+      );
+      const leave = () => {
+        const event = new Event("beforeunload", { cancelable: true });
+        pageEvents.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      return { authClient, engine, leave };
+    };
+    const refuse = async () => new Response(null, { status: 401 });
+
+    it("keeps the text and saves it after signing in again", async () => {
+      const { authClient, engine } = setup(refuse);
+      engine.markDirty("ws", "f", "typed");
+      expect((await engine.flushAll("ws")).ok).toBe(false);
+      expect(authClient.getState().sessionEnd).toBe("expired");
+
+      await authClient.signInAgain(newSession);
+      expect((await engine.flushAll("ws")).ok).toBe(true);
+      expect(engine.getFileState("ws", "f")).toMatchObject({ content: "typed", dirty: false });
+      engine.dispose();
     });
-    expect((await engine.flushAll("ws")).ok).toBe(true);
-    expect(engine.getFileState("ws", "1")).toMatchObject({ content: "typed", dirty: false });
+
+    it("sends a save again that was still running for the old session", async () => {
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      const { authClient, engine } = setup(() => answered.then(refuse));
+      engine.markDirty("ws", "f", "typed");
+      const save = engine.flushFile("ws", "f");
+      await authClient.signInAgain(newSession);
+      answer();
+      await save;
+      expect(authClient.getState().sessionEnd).toBeNull();
+      expect(engine.getFileState("ws", "f")).toMatchObject({ dirty: false, lastFailureKind: null });
+      engine.dispose();
+    });
+
+    it("asks before leaving, also right after more was typed", async () => {
+      const { authClient, engine, leave } = setup(refuse);
+      expect(leave()).toBe(false);
+      engine.markDirty("ws", "f", "typed");
+      await engine.flushFile("ws", "f");
+      engine.markDirty("ws", "f", "typed on");
+      expect(leave()).toBe(true);
+
+      await authClient.signInAgain(newSession);
+      await engine.flushAll("ws");
+      await authClient.endOwnSession();
+      expect(leave()).toBe(false);
+      engine.markDirty("ws", "f", "typed after signing out elsewhere");
+      expect(leave()).toBe(true);
+      engine.dispose();
+    });
   });
 
   it("has nothing pending any more when it reports the last save", async () => {

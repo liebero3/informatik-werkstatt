@@ -961,14 +961,15 @@ export class SaveEngine {
    */
   private readonly handleBeforeUnload = (event: Event): void => {
     const plan = this.keepaliveScheduler.planPagehide(this.buildKeepaliveItems());
-    const isOffline = globalThis.navigator?.onLine === false;
+    const cannotSave =
+      globalThis.navigator?.onLine === false || this.authClient.getState().sessionEnd !== null;
     const failing = plan.usedNativeBypass
       ? []
       : plan.sent.filter((item) => {
           const state = this.files.get(item.id);
           return (
             state !== undefined &&
-            (isOffline || state.retryCount > 0 || state.lastFailureKind === "error")
+            (cannotSave || state.retryCount > 0 || state.lastFailureKind === "error")
           );
         });
     const hasConflict = [...this.files.values()].some(
@@ -1138,8 +1139,8 @@ export class SaveEngine {
         ) {
           continue;
         }
-        if (response.status === 401) {
-          this.authClient.reportUnauthorized(principal);
+        if (response.status === 401 && this.authClient.reportUnauthorized(principal)) {
+          continue;
         }
 
         if (this.files.get(key) !== state) {

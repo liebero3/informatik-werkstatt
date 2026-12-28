@@ -376,6 +376,21 @@ describe("AuthClient", () => {
       expect(fetchMock).toHaveBeenCalledOnce();
       expect(fetchMock.mock.calls[0]![1]).toMatchObject({ method: "POST", credentials: "omit" });
       expect(client.getState()).toMatchObject({ status: "authenticated", sessionEnd: "expired" });
+
+      await client.followLogout();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1]![1]).toMatchObject({ method: "POST", credentials: "omit" });
+      expect(client.getState().status).toBe("anonymous");
+    });
+
+    it("says so if the session may still be open after following a logout", async () => {
+      const client = new AuthClient({
+        fetch: async () => new Response(null, { status: 500 }),
+        initialAccessToken: "oides_own_token_1234567",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+      await expect(client.followLogout()).rejects.toThrow(AuthClientError);
+      expect(client.getState().status).toBe("anonymous");
     });
   });
 

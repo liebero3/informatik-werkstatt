@@ -149,12 +149,15 @@ export function useAccountTabs(options: AccountTabsOptions): SessionEnd | null {
         return;
       }
       const state = authClient.getState();
-      if (
-        message.kind === "signed-in" &&
-        state.principal !== null &&
-        !state.hasBearerToken &&
-        (state.sessionEnd !== null || message.userId !== state.principal.userId)
-      ) {
+      if (state.principal === null || state.hasBearerToken) {
+        return;
+      }
+      const mayHaveChangedCookie =
+        message.kind === "signed-in"
+          ? state.sessionEnd !== null || message.userId !== state.principal.userId
+          : // The login of another page may have put somebody else into the cookie.
+            message.kind === "login-finished" && message.code === null;
+      if (mayHaveChangedCookie) {
         void authClient.signInAgain(null).catch(() => {});
       }
     });
