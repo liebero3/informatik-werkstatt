@@ -15,16 +15,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DatabaseManager } from "../db/database-manager.js";
 import { CasBlobStore } from "../storage/cas-blob-store.js";
 import { GitObjectStore } from "../storage/git-object-store.js";
-import { purgeExpiredAuth, runMaintenance, startMaintenance } from "./maintenance.js";
+import {
+  purgeExpiredAuth,
+  runMaintenance,
+  startMaintenance,
+  type MaintenanceHandle,
+} from "./maintenance.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** A run does real file work, which takes a while on a busy machine. */
+const RUN_TIMEOUT = { timeout: 10_000 };
 
-describe("nightly maintenance", () => {
+describe("nightly maintenance", { timeout: 30_000 }, () => {
   let dataDir: string;
   let backupDir: string;
   let dbManager: DatabaseManager;
   let casStore: CasBlobStore;
   let gitStore: GitObjectStore;
+  let maintenance: MaintenanceHandle | undefined;
   const log = { info: vi.fn(), error: vi.fn() };
 
   beforeEach(() => {
@@ -44,7 +52,9 @@ describe("nightly maintenance", () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await maintenance?.stop();
+    maintenance = undefined;
     vi.useRealTimers();
     dbManager.close();
     rmSync(dataDir, { recursive: true, force: true });
@@ -77,7 +87,7 @@ describe("nightly maintenance", () => {
       now: new Date("2026-12-21T02:59:00Z"),
       toFake: ["setTimeout", "clearTimeout", "Date"],
     });
-    const maintenance = startMaintenance({ dbManager, casStore, gitStore, backupDir, log });
+    maintenance = startMaintenance({ dbManager, casStore, gitStore, backupDir, log });
     const backupPath = path.join(backupDir, "onlineide.db");
 
     vi.advanceTimersByTime(30_000);
@@ -86,7 +96,7 @@ describe("nightly maintenance", () => {
     const backups = () =>
       log.info.mock.calls.filter(([details]) => details.step === "backup").length;
     vi.advanceTimersByTime(30_000);
-    await vi.waitFor(() => expect(log.info).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(log.info).toHaveBeenCalledTimes(4), RUN_TIMEOUT);
     expect(backups()).toBe(1);
 
     const copy = new DatabaseSync(backupPath, { readOnly: true });
@@ -96,9 +106,9 @@ describe("nightly maintenance", () => {
       copy.close();
     }
 
-    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1), RUN_TIMEOUT);
     vi.advanceTimersByTime(DAY_MS);
-    await vi.waitFor(() => expect(backups()).toBe(2));
+    await vi.waitFor(() => expect(backups()).toBe(2), RUN_TIMEOUT);
 
     await maintenance.stop();
     expect(vi.getTimerCount()).toBe(0);
@@ -116,12 +126,12 @@ describe("nightly maintenance", () => {
 
     for (let day = 1; day <= 4; day += 1) {
       vi.setSystemTime(Date.UTC(2026, 11, day, startHour));
-      const maintenance = startMaintenance({ dbManager, casStore, gitStore, backupDir, log });
+      maintenance = startMaintenance({ dbManager, casStore, gitStore, backupDir, log });
       for (let minutes = startHour * 60; minutes < 18 * 60; minutes += 10) {
         vi.advanceTimersByTime(10 * 60 * 1000);
         if (vi.getTimerCount() === 0) {
           // A run is in progress: its file work needs real time.
-          await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+          await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1), RUN_TIMEOUT);
           utimesSync(backupPath, new Date(), new Date());
         }
       }

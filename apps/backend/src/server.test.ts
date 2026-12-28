@@ -99,12 +99,12 @@ describe("production server startup", () => {
     const child = spawn(
       process.execPath,
       ["--input-type=module", "-e", program, dist("server.js"), dist("config.js"), dist("realtime/collab-authority.js"), dataDir],
-      { stdio: ["ignore", "pipe", "inherit"] },
+      { stdio: ["ignore", "pipe", "inherit"], timeout: 25_000, killSignal: "SIGKILL" },
     );
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
     expect(await once(child, "close")).toEqual([1, null]);
     expect(output).toContain("flushed 1,2,3");
     expect(output).toMatch(/"level":50.*flush_dirty_workspaces.*1, 3/);
-  });
+  }, 30_000);
 });

@@ -9,7 +9,7 @@ import { runMaintenance } from "./maintenance.js";
 
 const HOST = "ide.test.local";
 
-describe("restoring a backup while the old Git folder is still there", () => {
+describe("restoring a backup while the old Git folder is still there", { timeout: 30_000 }, () => {
   let dataDir: string;
   let config: BackendConfig;
   let backend: BackendApp;

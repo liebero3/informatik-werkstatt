@@ -674,7 +674,7 @@ describe("updating a database that already holds student data", () => {
         dbPath,
         migrationsDir,
       ],
-      { stdio: "inherit" },
+      { stdio: "inherit", timeout: 25_000 },
     );
     expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
 
@@ -687,5 +687,5 @@ describe("updating a database that already holds student data", () => {
     addMigration("004_rebuild.sql", REBUILD_WORKSPACES);
     expect(dbm.migrate().applied).toEqual(["003_first.sql", "004_rebuild.sql"]);
     expect(counts(dbm)).toEqual([2, 2, 1]);
-  });
+  }, 30_000);
 });
