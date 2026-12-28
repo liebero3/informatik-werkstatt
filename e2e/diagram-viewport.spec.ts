@@ -104,7 +104,7 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
     page,
   }) => {
     const viewport = await openAutomata(page, VIEWPORTS.laptop);
-    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").first();
+    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").last();
     await expect.poll(() => findFitProblems(viewport)).toEqual([]);
     const percent = await readZoomPercent(viewport);
     const start = await centerOf(state);
@@ -154,7 +154,7 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
   test("trackpad pinch zooms as far as the fingers move", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "Pinch input needs the Chrome DevTools Protocol");
     const viewport = await openAutomata(page, VIEWPORTS.laptop);
-    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").first();
+    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").last();
     await expect.poll(() => findFitProblems(viewport)).toEqual([]);
     const percent = await readZoomPercent(viewport);
     const start = await centerOf(state);
@@ -177,7 +177,7 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
 
   test("Safari trackpad pinch zooms the diagram instead of the page", async ({ page }) => {
     const viewport = await openAutomata(page, VIEWPORTS.laptop);
-    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").first();
+    const state = viewport.locator(`${STATE} >> nth=1`).locator("circle").last();
     await expect.poll(() => findFitProblems(viewport)).toEqual([]);
     const percent = await readZoomPercent(viewport);
     const start = await centerOf(state);
@@ -318,6 +318,52 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
       await touch("touchEnd", [{ id: 0, x: c.x + 10 }]);
       expect([await circle.getAttribute("cx"), await circle.getAttribute("cy")]).toEqual(
         documentPosition,
+      );
+    });
+
+    test("a second finger turns a started drag into a pinch and leaves the state in place", async ({
+      page,
+      browserName,
+    }) => {
+      test.skip(browserName !== "chromium", "Multi-touch input needs the Chrome DevTools Protocol");
+      const viewport = await openAutomata(page, VIEWPORTS.tabletLandscape);
+      const firstState = viewport.locator(STATE).first();
+      const circle = firstState.locator("circle").last();
+      await expect.poll(() => findFitProblems(viewport)).toEqual([]);
+      const percent = await readZoomPercent(viewport);
+      const readPosition = async () => [
+        await circle.getAttribute("cx"),
+        await circle.getAttribute("cy"),
+      ];
+      const position = await readPosition();
+      const c = await centerOf(circle);
+      const cdp = await page.context().newCDPSession(page);
+      const first = (x: number) => ({ id: 0, x, y: c.y });
+      const second = (x: number) => ({ id: 1, x, y: c.y });
+      const touch = (
+        type: "touchStart" | "touchMove" | "touchEnd",
+        touchPoints: readonly { readonly id: number; readonly x: number; readonly y: number }[],
+      ) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: [...touchPoints] });
+
+      await touch("touchStart", [first(c.x)]);
+      await touch("touchMove", [first(c.x - 10)]);
+      await expect.poll(readPosition).not.toEqual(position);
+      await touch("touchStart", [first(c.x - 10), second(c.x + 30)]);
+      await touch("touchMove", [first(c.x - 30), second(c.x + 50)]);
+      await expect.poll(readPosition).toEqual(position);
+      await expect.poll(() => readZoomPercent(viewport)).toBeGreaterThanOrEqual(percent * 2 - 2);
+
+      // The first finger goes on as a pan, although it went down on the state
+      await touch("touchEnd", [second(c.x + 50)]);
+      const zoomed = await centerOf(circle);
+      await touch("touchMove", [first(c.x)]);
+      await expect.poll(async () => (await centerOf(circle)).x).toBeCloseTo(zoomed.x + 30, 0);
+      await touch("touchEnd", [first(c.x)]);
+      await expect(firstState).toHaveAttribute("aria-pressed", "false");
+      expect(await readPosition()).toEqual(position);
+      await expect(page.getByRole("button", { name: "Rückgängig" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
       );
     });
   });

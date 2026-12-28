@@ -487,7 +487,8 @@ export function DiagramViewport({
       // By then the browser has scrolled as far as it can.
       requestAnimationFrame(() => {
         const viewportEl = viewportRef.current;
-        if (viewportEl === null) {
+        // The element can be deleted by now, or the focus is already on the next one.
+        if (viewportEl === null || !target.matches(":focus")) {
           return;
         }
         const area = viewportEl.getBoundingClientRect();
@@ -616,6 +617,10 @@ export function DiagramViewport({
       pressedPointerRef.current = null;
       isMovingViewRef.current = true;
       event.stopPropagation();
+      // An element that is being dragged loses its finger and can break off the drag.
+      for (const pointerId of pointers.keys()) {
+        viewportRef.current?.setPointerCapture(pointerId);
+      }
     }
   }, []);
 
@@ -668,6 +673,9 @@ export function DiagramViewport({
 
   const handlePointerEndCapture = useCallback(
     (event: PointerEvent) => {
+      if (event.type === "lostpointercapture" && event.target !== event.currentTarget) {
+        return; // the viewport has taken the pointer over from a diagram element
+      }
       const pointers = pointersRef.current;
       if (pointers.delete(event.pointerId) && pointers.size === 0) {
         isMovingViewRef.current = false;

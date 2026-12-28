@@ -5726,8 +5726,8 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <AutomataView
+            key={programKey}
             source={source}
-            fileKey={programKey}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}

@@ -19,7 +19,7 @@ const stateNamed = (name: string) => `g[role="button"][aria-label^="Zustand ${na
 const edges = (viewport: Locator) =>
   viewport.locator('g[role="button"][aria-label^="Übergang von "]');
 const edgePanel = (page: Page) => page.getByText(/^Kante q\d → q\d:$/);
-const FOCUS_RING = '[stroke="var(--oide-focus-ring)"]';
+const FOCUS_RING = ".oide-diagram-focus-ring:visible";
 const undoButton = (page: Page) => page.getByRole("button", { name: "Rückgängig" });
 const redoButton = (page: Page) => page.getByRole("button", { name: "Wiederholen" });
 
@@ -146,6 +146,14 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(edges(viewport)).toHaveCount(3);
     await page.keyboard.press("ControlOrMeta+z");
     await expect(edges(viewport)).toHaveCount(4);
+    await expect(edgePanel(page)).toHaveCount(0);
+
+    // A new state is selected instead of the arrow
+    await edges(viewport).locator("text").getByText("1", { exact: true }).first().click();
+    await expect(edgePanel(page)).toBeVisible();
+    await page.getByRole("button", { name: "+ Zustand" }).click();
+    await expect(viewport.locator(stateNamed("q2"))).toHaveAttribute("aria-pressed", "true");
+    await expect(edgePanel(page)).toHaveCount(0);
   });
 
   test("states and arrows can be reached, moved and deleted with the keyboard", async ({
@@ -200,6 +208,39 @@ test.describe("Automata editor — drawing and editing", () => {
     await page.keyboard.press("ControlOrMeta+z");
     await expect.poll(() => documentPosition(viewport, "q1")).toEqual([x, y]);
     await expect(viewport.locator(FOCUS_RING)).toHaveCount(1);
+
+    // Undo can take the focused state away; when it comes back it has no focus and shows no ring
+    await page.getByRole("button", { name: "+ Zustand" }).press("Enter");
+    const q2 = viewport.locator(stateNamed("q2"));
+    await q2.press("Enter");
+    await expect(viewport.locator(FOCUS_RING)).toHaveCount(1);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(q2).toHaveCount(0);
+    await page.keyboard.press("ControlOrMeta+Shift+z");
+    await expect(q2).toHaveCount(1);
+    await expect(viewport.locator(FOCUS_RING)).toHaveCount(0);
+  });
+
+  test("deleting a state right after it got the focus does not move the view away", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "Safari tabs through elements only when set up to");
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await settled(viewport);
+    const q1 = viewport.locator(stateNamed("q1"));
+    await viewport.focus();
+    await page.keyboard.press("Tab"); // from now on focus is keyboard focus
+    // Both within one frame, as with a fast typist on a slow computer
+    await q1.evaluate((el) => {
+      (el as SVGGElement).focus();
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true }));
+    });
+    await expect(q1).toHaveCount(0);
+    const deleted = await settled(viewport);
+    await viewport.getByRole("button", { name: "Diagramm einpassen" }).click();
+    const fitted = await settled(viewport);
+    expect(Math.hypot(deleted.x - fitted.x, deleted.y - fitted.y)).toBeLessThan(1);
   });
 
   test("keyboard focus brings hidden parts into view without breaking the fit button", async ({
@@ -271,7 +312,7 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(grammar).toHaveValue(original);
   });
 
-  test("undo steps stay with their file, even if another one has the same content", async ({
+  test("undo steps, selection and results stay with their file, even if another one has the same content", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -311,11 +352,30 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(states).toHaveCount(1);
     await expect(redoButton(page)).toHaveAttribute("aria-disabled", "false");
 
-    await page.getByRole("tab", { name: "Projektdateien" }).click();
-    await page.getByRole("button", { name: "zweiter.json" }).click();
+    const openFile = async (path: string) => {
+      await page.getByRole("tab", { name: "Projektdateien" }).click();
+      await page.getByRole("button", { name: path }).click();
+    };
+    await openFile("zweiter.json");
     await expect(redoButton(page)).toHaveAttribute("aria-disabled", "true");
     await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
     await expect(states).toHaveCount(1);
+
+    // Selection, results and typed grammar belong to one file as well
+    await states.first().click();
+    await expect(states.first()).toHaveAttribute("aria-pressed", "true");
+    await page.getByRole("tab", { name: "Simulation" }).click();
+    await page.getByRole("button", { name: "Alle testen" }).click();
+    await expect(page.getByText(/^Testsuite: /)).toBeVisible();
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
+    await grammar.fill("S -> b S | ε\n");
+    await openFile("automaton.json");
+    await expect(states.first()).toHaveAttribute("aria-pressed", "false");
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    await expect(grammar).not.toHaveValue("S -> b S | ε\n");
+    await page.getByRole("tab", { name: "Simulation" }).click();
+    await expect(page.getByText(/^Testsuite: /)).toHaveCount(0);
   });
 
   test("an own drawing comes back after loading an example or converting it", async ({ page }) => {

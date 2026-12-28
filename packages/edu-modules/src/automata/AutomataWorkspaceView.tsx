@@ -61,8 +61,6 @@ export type AutomataInspectorTab = "simulator" | "table" | "transform" | "gramma
 
 export interface AutomataWorkspaceViewProps {
   readonly source: string;
-  /** Undo steps belong to one file and must not follow into another. */
-  readonly fileKey?: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
   readonly referenceDocument?: AutomatonDocument;
@@ -159,7 +157,6 @@ function HistoryButton({
  */
 export function AutomataWorkspaceView({
   source,
-  fileKey,
   readOnly = false,
   referenceDocument,
   onChange,
@@ -233,11 +230,6 @@ export function AutomataWorkspaceView({
 
   const [history, setHistory] = useState(EMPTY_HISTORY);
   const presetSwitchesRef = useRef<readonly PresetSwitch[]>([]);
-  // A new `key` for the view would also forget the chosen example when a free drawing gets saved.
-  useLayoutEffect(() => {
-    setHistory(EMPTY_HISTORY);
-    presetSwitchesRef.current = [];
-  }, [fileKey]);
 
   // Drag state for repositioning SVG state circles
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -256,8 +248,6 @@ export function AutomataWorkspaceView({
     readonly stateId: string;
     readonly position: Point;
   } | null>(null);
-  /** State or edge that shows the focus ring. SVG groups get no outline in every browser. */
-  const [focusRingKey, setFocusRingKey] = useState<string | null>(null);
 
   useEffect(() => {
     setAlphabetInput(doc.alphabet.join(", "));
@@ -343,6 +333,21 @@ export function AutomataWorkspaceView({
     setLastPartition(null);
     setTransformMessage(null);
     setTransformError(null);
+  }, []);
+
+  const selectState = useCallback((stateId: string) => {
+    setSelectedStateId(stateId);
+    setSelectedEdgeKey(null);
+  }, []);
+
+  const selectEdge = useCallback((edgeKey: string) => {
+    setSelectedEdgeKey(edgeKey);
+    setSelectedStateId(null);
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedStateId(null);
+    setSelectedEdgeKey(null);
   }, []);
 
   // Graph editing actions
@@ -460,8 +465,8 @@ export function AutomataWorkspaceView({
       isAccepting: false,
     };
     emitDoc({ ...doc, states: [...doc.states, newState] });
-    setSelectedStateId(id);
-  }, [doc, emitDoc]);
+    selectState(id);
+  }, [doc, emitDoc, selectState]);
 
   const handleToggleStart = useCallback(
     (stateId: string) => {
@@ -536,11 +541,14 @@ export function AutomataWorkspaceView({
   }, [doc, emitDoc, newFrom, newSymbol, newTo]);
 
   const handleDeleteTransitions = useCallback(
-    (transitionIds: readonly string[]) => {
+    (edge: GraphEdge, transitionIds: readonly string[]) => {
       emitDoc({
         ...doc,
         transitions: doc.transitions.filter((t) => !transitionIds.includes(t.id)),
       });
+      if (transitionIds.length === edge.transitions.length) {
+        setSelectedEdgeKey(null);
+      }
       focusDiagram();
     },
     [doc, emitDoc, focusDiagram],
@@ -558,21 +566,6 @@ export function AutomataWorkspaceView({
     },
     [doc, emitDoc],
   );
-
-  const selectState = useCallback((stateId: string) => {
-    setSelectedStateId(stateId);
-    setSelectedEdgeKey(null);
-  }, []);
-
-  const selectEdge = useCallback((edgeKey: string) => {
-    setSelectedEdgeKey(edgeKey);
-    setSelectedStateId(null);
-  }, []);
-
-  const clearSelection = useCallback(() => {
-    setSelectedStateId(null);
-    setSelectedEdgeKey(null);
-  }, []);
 
   const handleStateKeyDown = (event: KeyboardEvent, state: AutomatonState) => {
     const move = KEY_MOVES[event.key];
@@ -600,7 +593,7 @@ export function AutomataWorkspaceView({
     if (event.key === "Enter" || event.key === " ") {
       selectEdge(edge.key);
     } else if (!readOnly && (event.key === "Delete" || event.key === "Backspace")) {
-      handleDeleteTransitions(edge.transitions.map((t) => t.id));
+      handleDeleteTransitions(edge, edge.transitions.map((t) => t.id));
     } else {
       return;
     }
@@ -608,17 +601,8 @@ export function AutomataWorkspaceView({
     event.stopPropagation();
   };
 
-  const focusRingHandlers = (key: string) => ({
-    onFocus: (event: FocusEvent) => {
-      if ((event.currentTarget as Element).matches(":focus-visible")) {
-        setFocusRingKey(key);
-      }
-    },
-    onBlur: () => {
-      setFocusRingKey(null);
-      setHistory(endStep);
-    },
-  });
+  /** Arrow keys in a row are one step, but only until the focus leaves the state. */
+  const handleStateBlur = () => setHistory(endStep);
 
   const toDiagramPoint = useCallback((event: PointerEvent): Point | null => {
     const ctm = svgRef.current?.getScreenCTM() ?? null;
@@ -1412,7 +1396,6 @@ export function AutomataWorkspaceView({
                   : isSelected
                     ? "var(--oide-accent, #2563eb)"
                     : "var(--oide-fg-muted, #475569)";
-                const focusKey = `edge:${edge.key}`;
 
                 return (
                   <g
@@ -1427,14 +1410,18 @@ export function AutomataWorkspaceView({
                       selectEdge(edge.key);
                     }}
                     onKeyDown={(e) => handleEdgeKeyDown(e, edge)}
-                    {...focusRingHandlers(focusKey)}
                   >
-                    {/* Wide invisible line that fingers can hit; shows the keyboard focus */}
+                    <path
+                      class="oide-diagram-focus-ring"
+                      d={edge.pathD}
+                      stroke-opacity="0.35"
+                      stroke-width={EDGE_HIT_WIDTH}
+                    />
+                    {/* Wide invisible line that fingers can hit */}
                     <path
                       d={edge.pathD}
                       fill="none"
-                      stroke={focusRingKey === focusKey ? "var(--oide-focus-ring)" : "transparent"}
-                      stroke-opacity="0.35"
+                      stroke="transparent"
                       stroke-width={EDGE_HIT_WIDTH}
                       pointer-events="stroke"
                     />
@@ -1474,7 +1461,6 @@ export function AutomataWorkspaceView({
             {/* States */}
             <g aria-label="Zustände">
               {shownStates.map((state) => {
-                const focusKey = `state:${state.id}`;
                 const isActive = activeStateSet.has(state.id);
                 const isSelected = selectedStateId === state.id;
 
@@ -1512,18 +1498,15 @@ export function AutomataWorkspaceView({
                       e.stopPropagation();
                       selectState(state.id);
                     }}
-                    {...focusRingHandlers(focusKey)}
+                    onBlur={handleStateBlur}
                   >
-                    {focusRingKey === focusKey ? (
-                      <circle
-                        cx={state.x}
-                        cy={state.y}
-                        r={NODE_RADIUS + 9}
-                        fill="none"
-                        stroke="var(--oide-focus-ring)"
-                        stroke-width="3"
-                      />
-                    ) : null}
+                    <circle
+                      class="oide-diagram-focus-ring"
+                      cx={state.x}
+                      cy={state.y}
+                      r={NODE_RADIUS + 9}
+                      stroke-width="3"
+                    />
 
                     {state.isStart ? (
                       <line
@@ -1853,7 +1836,7 @@ export function AutomataWorkspaceView({
                 class="oide-btn oide-btn--compact"
                 disabled={readOnly}
                 title="Übergang löschen"
-                onClick={() => handleDeleteTransitions([t.id])}
+                onClick={() => handleDeleteTransitions(selectedEdge, [t.id])}
               >
                 <CloseIcon size={11} />
                 <span>{formatTransitionSymbol(t.symbol)}</span>
