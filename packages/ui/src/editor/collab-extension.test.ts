@@ -540,6 +540,25 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(state.doc.toString()).toBe(server);
   });
 
+  it("keeps the undo steps if a resync only brings other line endings", () => {
+    let state = EditorState.create({
+      doc: "a = 1\nb = 2",
+      extensions: [historyCompartment.of(history()), collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+    fakeView.dispatch({ changes: { from: 4, to: 5, insert: "9" } });
+    syncAndReconfigureCollab(fakeView, "a = 9\r\nb = 2", [], undefined);
+    undo({ state, dispatch: (tr) => (state = tr.state) });
+    expect(state.doc.toString()).toBe("a = 1\nb = 2");
+  });
+
   it("undo after a resync leaves the partner's text alone", () => {
     let state = EditorState.create({
       doc: "a = 1\nb = 2",

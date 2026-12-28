@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { isHtmlPath, type ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
   CodeEditorCm6,
   createSizeLimit,
+  EditorDocumentContext,
   EyeIcon,
   formatRunTooltipDe,
   isRunShortcutEvent,
@@ -483,6 +484,7 @@ export function WebWorkspaceView({
     [onSelectFile, stored],
   );
   const [newFileName, setNewFileName] = useState<string>("");
+  const editorDocument = useContext(EditorDocumentContext);
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("desktop");
   const [viewportRotated, setViewportRotated] = useState<boolean>(false);
   const [viewportScaleMode, setViewportScaleMode] = useState<ViewportScaleMode>("fit");
@@ -969,6 +971,8 @@ export function WebWorkspaceView({
       setFileError(`Datei „${normalized}“ existiert bereits.`);
       return;
     }
+    // A deleted file with this name may have left its undo steps.
+    editorDocument?.leftFiles.delete(normalized);
     const added = await addFile({
       path: normalized,
       mimeType: inferMimeTypeFromPath(normalized),
@@ -977,7 +981,7 @@ export function WebWorkspaceView({
     if (added) {
       setNewFileName("");
     }
-  }, [addFile, canAddFiles, doc.files, newFileName]);
+  }, [addFile, canAddFiles, doc.files, editorDocument, newFileName]);
 
   const executeDeleteFile = async (pathToDelete: string) => {
     setPendingConfirm(null);

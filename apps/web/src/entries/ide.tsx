@@ -359,6 +359,14 @@ export function resolveNonCollidingJavaFileName(
   return `${stem}${suffix}.java`;
 }
 
+let lastFreeJavaFileId = 1;
+
+/** Never the id of a deleted file, because the editor tells files apart by it. The template file has id 1. */
+function newFreeJavaFileId(): number {
+  lastFreeJavaFileId += 1;
+  return lastFreeJavaFileId;
+}
+
 export function prepareParsonsJavaDraft(
   existingDraft: FreeWorkshopDraft | undefined,
   parsonsCode: string,
@@ -375,12 +383,9 @@ export function prepareParsonsJavaDraft(
       : "QueueZaehler.java";
   const className = targetFilePath.replace(/\.java$/i, "");
   const wrappedCode = `public class ${className} {\n${parsonsCode}\n}\n`;
-  // Also new after "replace": the editor tells files apart by their id. The template file has id 1.
-  const nextId =
-    (existingDraft?.files ?? []).reduce((max, item) => Math.max(max, item.id), 1) + 1;
   const nextFiles: readonly JavaProjectFile[] = [
     ...existingFiles,
-    { id: nextId, path: targetFilePath, content: wrappedCode },
+    { id: newFreeJavaFileId(), path: targetFilePath, content: wrappedCode },
   ];
   return {
     source: wrappedCode,
@@ -801,6 +806,7 @@ function IdeApp() {
   // Pure in-memory RAM drafts for free workshops (#96, 0 bytes browser storage)
   const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
   const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
+  const [freeDraftResets, setFreeDraftResets] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
 
@@ -2006,6 +2012,7 @@ function IdeApp() {
       }
       freeDraftsRef.current.delete(moduleKind);
       setFreeDraftRevision((rev) => rev + 1);
+      setFreeDraftResets((count) => count + 1);
       setResetDraftConfirmOpen(false);
       const spec = getDefaultWorkshopSpec(moduleKind);
       setActiveFilePath(spec.filePath);
@@ -3626,10 +3633,9 @@ function IdeApp() {
       if (prevFiles.some((f) => f.path === newPath)) {
         return;
       }
-      const nextId = prevFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
       const nextFiles: readonly JavaProjectFile[] = [
         ...prevFiles,
-        { id: nextId, path: newPath, content: initialContent },
+        { id: newFreeJavaFileId(), path: newPath, content: initialContent },
       ];
       setGuestJavaFiles(nextFiles);
       setActiveFilePath(newPath);
@@ -7169,7 +7175,7 @@ function IdeApp() {
         theme={theme}
         module={activeModule}
         activeFilePath={effectiveEditorFilePath}
-        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}`}
+        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}:${freeDraftResets}`}
         editorFileKey={activeFile?.id ?? String(guestJavaFiles.find((f) => f.path === activeFilePath)?.id ?? activeFilePath)}
         topBarActions={toolbarActions}
         commands={paletteCommands}

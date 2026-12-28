@@ -23,7 +23,6 @@ import {
   Transaction,
   type Extension,
   type Text,
-  type TransactionSpec,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -236,12 +235,12 @@ export function syncAndReconfigureCollab(
 
   const mountsSession = nextCollab !== undefined && nextCollab.enabled !== false;
   const currentDoc = view.state.doc.toString();
-  if (currentDoc !== targetValue) {
+  // Compare with the normalized text, because the editor turns "\r\n" into "\n".
+  const nextDoc = view.state.toText(targetValue);
+  if (currentDoc !== nextDoc.toString()) {
     clearPendingEmits(pendingEmits);
     // Resync: change only what differs. Replacing the whole text would move the
     // caret to the start of the file, and whatever is typed next would land there.
-    // Compare with the normalized text, because the editor turns "\r\n" into "\n".
-    const nextDoc = view.state.toText(targetValue);
     const change = computeMinimalChange(currentDoc, nextDoc.toString());
     const caret = view.state.selection.main.head;
     view.dispatch({
@@ -293,21 +292,28 @@ export function switchFile(
   resumeFile(view, left);
 }
 
+function lockedText(state: EditorState): string {
+  const regions = state.field(lockedRegionsField, false) ?? [];
+  return regions.map(({ from, to }) => state.sliceDoc(from, to)).join("\n");
+}
+
 /**
  * A change of the shown file from outside the editor, e.g. a quick fix or a loaded example. It is
  * one undo step: if undo skipped it, earlier steps would cut into text they do not know.
  */
-export function buildExternalChange(
-  state: EditorState,
-  change: MinimalTextChange,
-): TransactionSpec {
+export function applyExternalChange(view: CollabSyncViewLike, change: MinimalTextChange): void {
+  const { state } = view;
   const changes = state.changes(change);
-  return {
+  view.dispatch({
     changes,
     // Text inserted at the cursor belongs in front of it, like a semicolon added by a quick fix.
     selection: state.selection.map(changes, change.from === change.to ? 1 : -1),
     annotations: [externalSyncAnnotation.of(true), isolateHistory.of("full")],
-  };
+  });
+  // Undo is not stopped by `lockedRegionsGuard`.
+  if (lockedText(view.state) !== lockedText(state)) {
+    resetHistory(view);
+  }
 }
 
 export interface EditorTooltipRect {
@@ -1115,7 +1121,7 @@ export function CodeEditorCm6({
       view.state.toText(value).toString(),
     );
     if (decision.action === "apply") {
-      view.dispatch(buildExternalChange(view.state, decision));
+      applyExternalChange(view, decision);
     }
   }, [value]);
 

@@ -162,6 +162,84 @@ test.describe("Undo stays in its file", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test.describe("a new file does not take over the steps of a deleted one with the same name", () => {
+    /** Types and takes it back, so that only the undo steps tell the old file from a new one. */
+    async function typeAndUndo(page: Page): Promise<void> {
+      const before = await editor(page).innerText();
+      await editor(page).click();
+      await page.keyboard.insertText("weg");
+      await expect(editor(page)).toContainText("weg");
+      await page.keyboard.press("ControlOrMeta+z");
+      expect(await editor(page).innerText()).toBe(before);
+    }
+
+    async function expectNothingToRedo(page: Page): Promise<void> {
+      const before = await editor(page).innerText();
+      await editor(page).focus();
+      await page.keyboard.press("ControlOrMeta+Shift+Z");
+      expect(await editor(page).innerText()).toBe(before);
+    }
+
+    test("java", async ({ page }) => {
+      await openWorkshop(page, "java");
+      const addFile = async () => {
+        await page.getByRole("button", { name: "+ Neue Datei" }).click();
+        await page.getByLabel("Dateiname für neue Java-Datei").fill("Hund.java");
+        await page.getByRole("button", { name: "Datei anlegen" }).click();
+        await expect(editor(page)).toContainText("class Hund");
+      };
+      await addFile();
+      await typeAndUndo(page);
+      await page.getByRole("button", { name: "Hund.java löschen" }).click();
+      await page
+        .getByRole("region", { name: "Datei löschen bestätigen" })
+        .getByRole("button", { name: "Bestätigen" })
+        .click();
+      await expect(editor(page)).toContainText("class Main");
+      await addFile();
+      await expectNothingToRedo(page);
+    });
+
+    test("web", async ({ page }) => {
+      await openWorkshop(page, "web");
+      const newFile = page.getByRole("textbox", { name: "Quelltext von neu.css" });
+      const addFile = async () => {
+        const nameField = page.getByRole("textbox", { name: "Neuer Dateiname" });
+        await nameField.fill("neu.css");
+        await nameField.press("Enter");
+        await expect(newFile).toBeVisible();
+      };
+      await addFile();
+      await typeAndUndo(page);
+      await page.getByRole("button", { name: "neu.css löschen" }).click();
+      await page.getByRole("button", { name: "Datei löschen", exact: true }).click();
+      await expect(newFile).toHaveCount(0);
+      await addFile();
+      await expectNothingToRedo(page);
+    });
+  });
+
+  for (const kind of ["java", "web"]) {
+    test(`resetting the free workshop (${kind}) leaves nothing to undo`, async ({ page }) => {
+      await openWorkshop(page, kind);
+      const template = await editor(page).innerText();
+      await editor(page).click();
+      await page.keyboard.insertText("weg");
+      await expect(editor(page)).toContainText("weg");
+      await page.getByRole("button", { name: "Weitere Aktionen" }).first().click();
+      await page.getByRole("menuitem", { name: "Auf Vorlage zurücksetzen" }).click();
+      await page
+        .getByRole("alertdialog")
+        .getByRole("button", { name: "Auf Vorlage zurücksetzen" })
+        .click();
+      await expect(editor(page)).not.toContainText("weg");
+      expect(await editor(page).innerText()).toBe(template);
+      await editor(page).focus();
+      await page.keyboard.press("ControlOrMeta+z");
+      expect(await editor(page).innerText()).toBe(template);
+    });
+  }
+
   test("leaving a task takes its undo steps along", async ({ page }) => {
     await openProject(page, { "Main.java": MAIN });
     const saved = page.waitForResponse((res) => res.request().method() === "PUT");

@@ -4,9 +4,11 @@ import { getSyncedVersion, sendableUpdates } from "@codemirror/collab";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
+  applyExternalChange,
   buildCollabExtension,
-  buildExternalChange,
   collabCompartment,
+  lockedRegionsField,
+  lockedRegionsGuard,
   switchFile,
 } from "./CodeEditorCm6.js";
 import { computeMinimalChange } from "./editor-sync.js";
@@ -16,12 +18,21 @@ import { historyCompartment, leaveFile } from "./file-history.js";
 function createView(doc: string) {
   let state = EditorState.create({
     doc,
-    extensions: [historyCompartment.of(history()), collabCompartment.of([])],
+    extensions: [
+      historyCompartment.of(history()),
+      collabCompartment.of([]),
+      lockedRegionsField,
+      lockedRegionsGuard,
+    ],
   });
+  /** All states in between, as view plugins would see them. */
+  const seen: EditorState[] = [];
   const dispatch = (spec: TransactionSpec) => {
     state = state.update(spec).state;
+    seen.push(state);
   };
   return {
+    seen,
     get state() {
       return state;
     },
@@ -31,8 +42,7 @@ function createView(doc: string) {
     undo: () => undo({ state, dispatch: (tr) => (state = tr.state) }),
     redo: () => redo({ state, dispatch: (tr) => (state = tr.state) }),
     receive(next: string) {
-      const change = computeMinimalChange(state.doc.toString(), next);
-      dispatch(buildExternalChange(state, change));
+      applyExternalChange(this, computeMinimalChange(state.doc.toString(), next));
     },
   };
 }
@@ -79,8 +89,12 @@ describe("undo steps per file", () => {
       ),
     });
     expect(getSyncedVersion(view.state)).toBe(3);
+    view.seen.length = 0;
     switchFile(view, "Datei B", undefined);
-    expect(() => sendableUpdates(view.state)).toThrow();
+    // Not even for a moment: the pair session sends after every single change.
+    for (const state of view.seen) {
+      expect(() => sendableUpdates(state)).toThrow();
+    }
   });
 });
 
@@ -108,6 +122,23 @@ describe("changes from outside as undo steps", () => {
     view.redo();
     view.redo();
     expect(view.text()).toBe(fixed);
+  });
+
+  it("does not let undo change a locked region that was replaced from outside", () => {
+    const task = (name: string) =>
+      `// @oide:locked-start\nclass ${name} {\n// @oide:locked-end\nint a;`;
+    const view = createView(task("Main"));
+    const typed = `${task("Main")} // x`;
+    view.dispatch({ changes: { from: view.state.doc.length, insert: " // x" }, userEvent: "input" });
+    // A change next to the region is a normal step.
+    view.receive(typed.replace("int a", "int b"));
+    view.undo();
+    expect(view.text()).toBe(typed);
+
+    const updated = `${task("App")} // x`;
+    view.receive(updated);
+    expect(view.undo()).toBe(false);
+    expect(view.text()).toBe(updated);
   });
 
   it.each([

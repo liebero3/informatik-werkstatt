@@ -2,6 +2,7 @@ export * from "./profiles.js";
 export * from "./shortcuts.js";
 export * from "./markdown.js";
 export * from "./module-sdk.js";
+export { EditorDocumentContext } from "./editor/editor-document.js";
 export * from "./editor/editor-sync.js";
 export * from "./editor/locked-regions.js";
 export * from "./editor/smart-quotes.js";

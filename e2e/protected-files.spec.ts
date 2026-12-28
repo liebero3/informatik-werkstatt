@@ -551,6 +551,8 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
     await result.getByRole("button", { name: "main.py:1" }).click();
     await expect(editorText(page)).toContainText("print(1 / 0)");
+    // Only now has the editor jumped to the line. Before, the jump would end the selection of `fill`.
+    await expect(editorText(page)).toBeFocused();
 
     await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
     await check.click();
