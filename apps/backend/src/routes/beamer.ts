@@ -246,6 +246,7 @@ export function registerBeamerRoutes(
   );
 
   // GET /api/v2/courses/:courseId/beamer-candidates — Atomic teacher-only list of non-opt-out workspaces (0 PII)
+  // Exam work never gets onto the beamer, here and in the two routes below.
   app.get(
     `${OIDE_API_PREFIX}/courses/:courseId/beamer-candidates`,
     {
@@ -321,6 +322,7 @@ export function registerBeamerRoutes(
                      FROM workspaces w
                     WHERE w.course_id = ?
                       AND w.assignment_id = ?
+                      AND w.exam_attempt_id IS NULL
                       AND w.showcase_opt_out = 0
                     ORDER BY w.id ASC`,
                 )
@@ -334,6 +336,7 @@ export function registerBeamerRoutes(
                               AND f.is_hidden_test = 0) AS file_count
                      FROM workspaces w
                     WHERE w.course_id = ?
+                      AND w.exam_attempt_id IS NULL
                       AND w.showcase_opt_out = 0
                     ORDER BY w.id ASC`,
                 )
@@ -387,6 +390,7 @@ export function registerBeamerRoutes(
                      FROM workspaces
                     WHERE course_id = ?
                       AND assignment_id = ?
+                      AND exam_attempt_id IS NULL
                       AND showcase_opt_out = 0
                     ORDER BY id ASC`,
                 )
@@ -396,6 +400,7 @@ export function registerBeamerRoutes(
                   `SELECT id, kind, updated_at
                      FROM workspaces
                     WHERE course_id = ?
+                      AND exam_attempt_id IS NULL
                       AND showcase_opt_out = 0
                     ORDER BY id ASC`,
                 )
@@ -484,7 +489,7 @@ export function registerBeamerRoutes(
       const ws = dbManager.read((db) => {
         return db
           .prepare(
-            "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ?",
+            "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ? AND exam_attempt_id IS NULL",
           )
           .get(wsId) as
           | {
@@ -529,7 +534,7 @@ export function registerBeamerRoutes(
         const secondaryWs = dbManager.read((db) => {
           return db
             .prepare(
-              "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ?",
+              "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ? AND exam_attempt_id IS NULL",
             )
             .get(secondaryWsId) as
             | {

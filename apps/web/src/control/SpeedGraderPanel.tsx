@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -16,11 +16,13 @@ import {
 import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
 import {
   DIDACTIC_CHIPS,
-  buildSubmissionsUrl,
   formatBlindSubmissionLabel,
   insertDidacticChip,
   resolveSpeedGraderKeyAction,
 } from "./speedgrader-helpers.js";
+import { BLANK_FEEDBACK_DRAFT, type FeedbackDraft, type GradingState } from "./grading-drafts.js";
+import { UnsavedDrafts } from "./UnsavedDrafts.js";
+import { useSubmissions } from "./use-submissions.js";
 
 export interface SubmissionFileItem {
   readonly id: string;
@@ -60,8 +62,11 @@ export interface SpeedGraderPanelProps {
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
-  readonly selectedAssignmentId?: string;
-  readonly onSelectAssignment?: (assignmentId: string) => void;
+  /** Empty: all assignments of the course. */
+  readonly assignmentId: string;
+  readonly onSelectAssignment: (assignmentId: string) => void;
+  readonly grading: GradingState;
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -73,66 +78,59 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
     selectedCourseId,
     onSelectCourse,
     assignments,
-    selectedAssignmentId,
+    assignmentId,
     onSelectAssignment,
+    grading: { feedback: desk, blindMode, setBlindMode },
+    sessionExpired,
     apiFetch,
     onNotice,
     onError,
   } = props;
 
-  const [localAssignmentId, setLocalAssignmentId] = useState<string>(
-    selectedAssignmentId ?? "",
+  const { submissions, isLoaded, isEmpty, loading, reload } = useSubmissions(
+    desk,
+    apiFetch,
+    { courseId: selectedCourseId, assignmentId, blind: blindMode, sessionExpired },
+    onError,
   );
-  const assignmentId = selectedAssignmentId ?? localAssignmentId;
-  const setAssignmentId = (nextId: string) => {
-    setLocalAssignmentId(nextId);
-    onSelectAssignment?.(nextId);
-  };
-  const [blindMode, setBlindMode] = useState<boolean>(false);
-  const [submissions, setSubmissions] = useState<readonly SubmissionItem[]>([]);
-  const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);
-  const [loading, setLoading] = useState<boolean>(false);
-
-  // Feedback form state
-  const [comment, setComment] = useState<string>("");
-  const [scoreText, setScoreText] = useState<string>("");
-  const [reviewStatus, setReviewStatus] = useState<"reviewed" | "needs_revision">(
-    "reviewed",
-  );
   const [saving, setSaving] = useState<boolean>(false);
 
-  const loadSubmissions = useCallback(
-    async (cId: string, aId: string, blind: boolean) => {
-      if (cId.length === 0) {
-        setSubmissions([]);
-        return;
-      }
-      setLoading(true);
-      onError(null);
-      try {
-        const res = await apiFetch(buildSubmissionsUrl(cId, aId, blind));
-        if (!res.ok) {
-          throw new Error(`Abgaben konnten nicht geladen werden (HTTP ${res.status})`);
-        }
-        const list = (await res.json()) as SubmissionItem[];
-        setSubmissions(list);
-        setSelectedIndex((prev) =>
-          list.length === 0 ? 0 : Math.min(prev, list.length - 1),
-        );
-        setSelectedFileIndex(0);
-      } catch (err: unknown) {
-        onError(err instanceof Error ? err.message : "Fehler beim Laden der Abgaben");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [apiFetch, onError],
+  const selectedIndex = Math.max(
+    0,
+    submissions.findIndex((s) => s.workspaceId === desk.selectedWorkspaceId),
   );
+  const current = submissions[selectedIndex] ?? null;
+  const currentFile =
+    current !== null ? (current.files[selectedFileIndex] ?? current.files[0] ?? null) : null;
 
-  useEffect(() => {
-    void loadSubmissions(selectedCourseId, assignmentId, blindMode);
-  }, [assignmentId, blindMode, loadSubmissions, selectedCourseId]);
+  const selectSubmission = (submission: SubmissionItem | undefined) => {
+    if (submission !== undefined) {
+      desk.select(submission.workspaceId);
+      setSelectedFileIndex(0);
+    }
+  };
+
+  const { comment, scoreText, reviewStatus } =
+    (current !== null ? desk.drafts[current.workspaceId] : undefined) ?? BLANK_FEEDBACK_DRAFT;
+  const changeDraft = (change: (draft: FeedbackDraft) => Partial<FeedbackDraft>) => {
+    if (current !== null) {
+      // Stay here when the list gets another order, as for blind grading.
+      desk.select(current.workspaceId);
+      desk.change(current.workspaceId, change);
+    }
+  };
+
+  const blindModeRef = useRef<boolean>(blindMode);
+  blindModeRef.current = blindMode;
+  const switchBlindMode = useCallback(
+    (nextBlindMode: boolean) => {
+      // It may still name the learner of the last feedback.
+      onNotice(null);
+      setBlindMode(nextBlindMode);
+    },
+    [onNotice, setBlindMode],
+  );
 
   // Dual keyboard ergonomics: j/k navigate next/prev, b toggles blind grading (ignored inside inputs/textareas!)
   useEffect(() => {
@@ -153,20 +151,15 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
       );
       if (result.action === "next" || result.action === "prev") {
         event.preventDefault();
-        setSelectedIndex(result.nextIndex);
-        setSelectedFileIndex(0);
+        selectSubmission(submissions[result.nextIndex]);
       } else if (result.action === "toggle_blind") {
         event.preventDefault();
-        setBlindMode(result.nextBlindMode);
+        switchBlindMode(result.nextBlindMode);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [blindMode, selectedIndex, submissions.length]);
-
-  const current = submissions[selectedIndex] ?? null;
-  const currentFile =
-    current !== null ? (current.files[selectedFileIndex] ?? current.files[0] ?? null) : null;
+  }, [blindMode, desk.select, selectedIndex, submissions, switchBlindMode]);
 
   const handleSaveFeedback = async (event: Event) => {
     event.preventDefault();
@@ -216,11 +209,13 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
           errBody.message ?? `Feedback konnte nicht gespeichert werden (HTTP ${res.status})`,
         );
       }
-      setComment("");
-      setScoreText("");
-      await loadSubmissions(selectedCourseId, assignmentId, blindMode);
+      desk.discardSaved(current.workspaceId, { comment, scoreText, reviewStatus });
+      await reload();
       onNotice(
-        `Feedback für ${current.blind ? formatBlindSubmissionLabel(selectedIndex) : current.studentLabel} gespeichert.`,
+        // Blind grading may have been switched on while saving: then name nobody.
+        blindModeRef.current === current.blind
+          ? `Feedback für ${current.blind ? formatBlindSubmissionLabel(selectedIndex) : current.studentLabel} gespeichert.`
+          : "Feedback gespeichert.",
       );
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : "Fehler beim Speichern des Feedbacks");
@@ -257,7 +252,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
             aria-label="Aufgabe filtern"
             class="oide-select oide-ctrl-select"
             value={assignmentId}
-            onChange={(e) => setAssignmentId(e.currentTarget.value)}
+            onChange={(e) => onSelectAssignment(e.currentTarget.value)}
           >
             <option value="">Alle Aufgaben</option>
             {assignments.map((a) => (
@@ -270,7 +265,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
             type="button"
             class={`oide-btn${blindMode ? " oide-btn--primary" : ""}`}
             aria-pressed={blindMode}
-            onClick={() => setBlindMode((prev) => !prev)}
+            onClick={() => switchBlindMode(!blindMode)}
           >
             {blindMode ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
             <span>{blindMode ? "Blind: AN (b)" : "Blind: AUS (b)"}</span>
@@ -278,7 +273,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
           <button
             type="button"
             class="oide-btn"
-            onClick={() => void loadSubmissions(selectedCourseId, assignmentId, blindMode)}
+            onClick={() => void reload()}
           >
             <HistoryIcon size={14} />
             <span>Aktualisieren</span>
@@ -288,11 +283,22 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
 
       {loading ? <div class="oide-ctrl-empty">Abgaben werden geladen…</div> : null}
 
-      {!loading && submissions.length === 0 ? (
+      {!loading && isEmpty ? (
         <div class="oide-ctrl-empty">
           Noch keine Schüler-Abgaben in diesem Kurs/dieser Aufgabe vorhanden.
         </div>
       ) : null}
+
+      {sessionExpired && !isLoaded ? (
+        <div class="oide-ctrl-empty">Die Abgaben erscheinen wieder, sobald du angemeldet bist.</div>
+      ) : null}
+
+      <UnsavedDrafts
+        drafts={desk.drafts}
+        submissions={submissions}
+        isLoaded={isLoaded}
+        onSelect={selectSubmission}
+      />
 
       {current !== null ? (
         <>
@@ -301,10 +307,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
               type="button"
               class="oide-btn"
               disabled={selectedIndex <= 0}
-              onClick={() => {
-                setSelectedIndex((i) => Math.max(0, i - 1));
-                setSelectedFileIndex(0);
-              }}
+              onClick={() => selectSubmission(submissions[selectedIndex - 1])}
             >
               <StepBackIcon size={14} />
               <span>Zurück (k)</span>
@@ -327,10 +330,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
               type="button"
               class="oide-btn"
               disabled={selectedIndex >= submissions.length - 1}
-              onClick={() => {
-                setSelectedIndex((i) => Math.min(submissions.length - 1, i + 1));
-                setSelectedFileIndex(0);
-              }}
+              onClick={() => selectSubmission(submissions[selectedIndex + 1])}
             >
               <span>Weiter (j)</span>
               <StepForwardIcon size={14} />
@@ -386,7 +386,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
                       type="button"
                       class="oide-btn oide-btn--compact"
                       onClick={() =>
-                        setComment((prev) => insertDidacticChip(prev, chip.tag))
+                        changeDraft((d) => ({ comment: insertDidacticChip(d.comment, chip.tag) }))
                       }
                     >
                       {chip.label}
@@ -400,7 +400,10 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
                   class="oide-ctrl-textarea"
                   placeholder="Rückmeldung eingeben oder didaktischen Chip antippen…"
                   value={comment}
-                  onInput={(e) => setComment(e.currentTarget.value)}
+                  onInput={(e) => {
+                    const { value } = e.currentTarget;
+                    changeDraft(() => ({ comment: value }));
+                  }}
                 />
 
                 <div class="oide-ctrl-row-nowrap">
@@ -411,18 +414,20 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
                     class="oide-ctrl-input"
                     placeholder="Punkte (optional)"
                     value={scoreText}
-                    onInput={(e) => setScoreText(e.currentTarget.value)}
+                    onInput={(e) => {
+                      const { value } = e.currentTarget;
+                      changeDraft(() => ({ scoreText: value }));
+                    }}
                     style={{ width: "136px", flexShrink: 0 }}
                   />
                   <select
                     aria-label="Bewertungsstatus"
                     class="oide-select oide-ctrl-select"
                     value={reviewStatus}
-                    onChange={(e) =>
-                      setReviewStatus(
-                        e.currentTarget.value as "reviewed" | "needs_revision",
-                      )
-                    }
+                    onChange={(e) => {
+                      const value = e.currentTarget.value as FeedbackDraft["reviewStatus"];
+                      changeDraft(() => ({ reviewStatus: value }));
+                    }}
                     style={{ flex: "1 1 auto" }}
                   >
                     <option value="reviewed">Geprüft (reviewed)</option>

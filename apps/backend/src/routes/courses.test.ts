@@ -245,6 +245,25 @@ describe("SpeedGrader 2.0 Course Submissions & Feedback Routes", () => {
     expect(afterList[0]!.score).toBe(8.5);
     expect(afterList[0]!.feedback[0]!.body).toContain("#leerfall");
 
+    // A later comment without points (as the oral protocol sends it) keeps the points given before.
+    const commentOnlyRes = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${course.id}/submissions/${ws.id}/feedback`,
+      headers: { ...teacherAuthHeaders, "x-csrf-token": teacherCsrf },
+      payload: { comment: "Im Gespräch sicher erklärt.", status: "reviewed" },
+    });
+    expect(commentOnlyRes.statusCode).toBe(201);
+    const regradedRes = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${course.id}/submissions?assignmentId=${assignment.id}`,
+      headers: teacherAuthHeaders,
+    });
+    expect(regradedRes.json()[0]).toMatchObject({
+      submissionStatus: "reviewed",
+      score: 8.5,
+      scoreMax: 10,
+    });
+
     // 6. Multi-tenant isolation: Teacher in a different school gets 403!
     const otherSchoolTeacherLogin = await backend.app.inject({
       method: "POST",

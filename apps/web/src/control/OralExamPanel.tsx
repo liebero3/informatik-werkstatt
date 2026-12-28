@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -13,15 +13,20 @@ import {
   StopIcon,
 } from "@oide/ui";
 import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
-import { buildSubmissionsUrl } from "./speedgrader-helpers.js";
+import {
+  BLANK_ORAL_EXAM_DRAFT,
+  type GradingState,
+  type OralExamDraft,
+} from "./grading-drafts.js";
 import type { SubmissionItem } from "./SpeedGraderPanel.js";
+import { UnsavedDrafts } from "./UnsavedDrafts.js";
+import { useSubmissions } from "./use-submissions.js";
 import {
   ORAL_EXAM_DEFAULT_SECONDS,
   ORAL_RUBRIC_OPTIONS,
   formatCountdownTimer,
   formatOralExamProtocol,
   generateOralExamQuestions,
-  type OralRubricLevel,
 } from "./oral-exam-helpers.js";
 
 export interface OralExamPanelProps {
@@ -29,8 +34,11 @@ export interface OralExamPanelProps {
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
-  readonly selectedAssignmentId?: string;
-  readonly onSelectAssignment?: (assignmentId: string) => void;
+  /** Empty: all assignments of the course. */
+  readonly assignmentId: string;
+  readonly onSelectAssignment: (assignmentId: string) => void;
+  readonly grading: GradingState;
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -46,101 +54,68 @@ export function OralExamPanel({
   selectedCourseId,
   onSelectCourse,
   assignments,
-  selectedAssignmentId,
+  assignmentId,
   onSelectAssignment,
+  grading: { oralExam: desk },
+  sessionExpired,
   apiFetch,
   onNotice,
   onError,
 }: OralExamPanelProps) {
-  const [localAssignmentId, setLocalAssignmentId] = useState<string>(
-    selectedAssignmentId ?? "",
+  const { submissions, isLoaded, isEmpty, loading, reload } = useSubmissions(
+    desk,
+    apiFetch,
+    { courseId: selectedCourseId, assignmentId, blind: false, sessionExpired },
+    onError,
   );
-  const assignmentId = selectedAssignmentId ?? localAssignmentId;
-  const setAssignmentId = (nextId: string) => {
-    setLocalAssignmentId(nextId);
-    onSelectAssignment?.(nextId);
-  };
-  const [submissions, setSubmissions] = useState<readonly SubmissionItem[]>([]);
-  const [selectedIndex, setSelectedIndex] = useState<number>(0);
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);
-  const [loading, setLoading] = useState<boolean>(false);
-
-  // 5:00 countdown timer state
-  const [remainingSeconds, setRemainingSeconds] = useState<number>(
-    ORAL_EXAM_DEFAULT_SECONDS,
-  );
   const [timerRunning, setTimerRunning] = useState<boolean>(false);
-
-  // Assessment protocol state
-  const [rubric, setRubric] = useState<OralRubricLevel>("secure");
-  const [checkedQuestionIds, setCheckedQuestionIds] = useState<readonly string[]>(
-    [],
-  );
-  const [notes, setNotes] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
 
-  const loadSubmissions = useCallback(
-    async (cId: string, aId: string) => {
-      if (cId.length === 0) {
-        setSubmissions([]);
-        return;
-      }
-      setLoading(true);
-      onError(null);
-      try {
-        const res = await apiFetch(buildSubmissionsUrl(cId, aId, false));
-        if (!res.ok) {
-          throw new Error(
-            `Abgaben konnten nicht geladen werden (HTTP ${res.status})`,
-          );
-        }
-        const list = (await res.json()) as SubmissionItem[];
-        setSubmissions(list);
-        setSelectedIndex((prev) =>
-          list.length === 0 ? 0 : Math.min(prev, list.length - 1),
-        );
-        setSelectedFileIndex(0);
-      } catch (err: unknown) {
-        onError(
-          err instanceof Error
-            ? err.message
-            : "Fehler beim Laden der Abgaben",
-        );
-      } finally {
-        setLoading(false);
-      }
-    },
-    [apiFetch, onError],
+  const selectedIndex = Math.max(
+    0,
+    submissions.findIndex((s) => s.workspaceId === desk.selectedWorkspaceId),
   );
-
-  useEffect(() => {
-    void loadSubmissions(selectedCourseId, assignmentId);
-  }, [assignmentId, loadSubmissions, selectedCourseId]);
-
-  // Clean interval lifecycle for the 5-minute countdown timer
-  useEffect(() => {
-    if (!timerRunning) {
-      return;
-    }
-    const timerId = window.setInterval(() => {
-      setRemainingSeconds((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => {
-      window.clearInterval(timerId);
-    };
-  }, [timerRunning]);
-
   const current = submissions[selectedIndex] ?? null;
+  const currentId = current?.workspaceId ?? null;
   const currentFile =
     current !== null
       ? (current.files[selectedFileIndex] ?? current.files[0] ?? null)
       : null;
+
+  const selectSubmission = (submission: SubmissionItem | undefined) => {
+    if (submission !== undefined) {
+      desk.select(submission.workspaceId);
+      setSelectedFileIndex(0);
+    }
+  };
+
+  const { rubric, checkedQuestionIds, notes, remainingSeconds } =
+    (currentId !== null ? desk.drafts[currentId] : undefined) ?? BLANK_ORAL_EXAM_DRAFT;
+  const changeDraft = (change: (draft: OralExamDraft) => Partial<OralExamDraft>) => {
+    if (currentId !== null) {
+      desk.select(currentId);
+      desk.change(currentId, change);
+    }
+  };
+
+  // The countdown belongs to one learner and pauses when another one is selected.
+  useEffect(() => setTimerRunning(false), [currentId]);
+
+  const isTimeUp = remainingSeconds === 0;
+  useEffect(() => {
+    if (!timerRunning || isTimeUp || currentId === null) {
+      return;
+    }
+    const timerId = window.setInterval(() => {
+      desk.change(currentId, (d) => ({
+        remainingSeconds: Math.max(0, d.remainingSeconds - 1),
+      }));
+    }, 1000);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [currentId, desk.change, isTimeUp, timerRunning]);
 
   const questions = useMemo(
     () =>
@@ -152,21 +127,12 @@ export function OralExamPanel({
     [current],
   );
 
-  // Reset per-student ephemeral protocol state when switching submissions
-  useEffect(() => {
-    setCheckedQuestionIds([]);
-    setNotes("");
-    setRubric("secure");
-    setTimerRunning(false);
-    setRemainingSeconds(ORAL_EXAM_DEFAULT_SECONDS);
-  }, [current?.workspaceId]);
-
   const toggleQuestionChecked = (questionId: string) => {
-    setCheckedQuestionIds((prev) =>
-      prev.includes(questionId)
-        ? prev.filter((id) => id !== questionId)
-        : [...prev, questionId],
-    );
+    changeDraft((d) => ({
+      checkedQuestionIds: d.checkedQuestionIds.includes(questionId)
+        ? d.checkedQuestionIds.filter((id) => id !== questionId)
+        : [...d.checkedQuestionIds, questionId],
+    }));
   };
 
   const handleSaveProtocol = async (event: Event) => {
@@ -175,6 +141,7 @@ export function OralExamPanel({
       return;
     }
     setSaving(true);
+    setTimerRunning(false);
     onError(null);
     onNotice(null);
     try {
@@ -225,8 +192,8 @@ export function OralExamPanel({
         );
       }
 
-      setTimerRunning(false);
-      await loadSubmissions(selectedCourseId, assignmentId);
+      desk.discardSaved(current.workspaceId, { rubric, checkedQuestionIds, notes });
+      await reload();
       onNotice(
         `Kurzgespräch-Protokoll für ${current.studentLabel} gespeichert (${rubricOption.labelDe}).`,
       );
@@ -275,7 +242,7 @@ export function OralExamPanel({
             aria-label="Aufgabe für Kurzgespräch filtern"
             class="oide-select oide-ctrl-select"
             value={assignmentId}
-            onChange={(e) => setAssignmentId(e.currentTarget.value)}
+            onChange={(e) => onSelectAssignment(e.currentTarget.value)}
           >
             <option value="">Alle Aufgaben</option>
             {assignments.map((a) => (
@@ -287,7 +254,7 @@ export function OralExamPanel({
           <button
             type="button"
             class="oide-btn"
-            onClick={() => void loadSubmissions(selectedCourseId, assignmentId)}
+            onClick={() => void reload()}
           >
             <HistoryIcon size={14} />
             <span>Aktualisieren</span>
@@ -302,10 +269,7 @@ export function OralExamPanel({
             type="button"
             class="oide-btn"
             disabled={selectedIndex <= 0}
-            onClick={() => {
-              setSelectedIndex((prev) => Math.max(0, prev - 1));
-              setSelectedFileIndex(0);
-            }}
+            onClick={() => selectSubmission(submissions[selectedIndex - 1])}
           >
             <StepBackIcon size={14} />
             <span>Zurück</span>
@@ -316,14 +280,12 @@ export function OralExamPanel({
             value={String(selectedIndex)}
             disabled={submissions.length === 0}
             style={{ flex: "1 1 180px", maxWidth: "360px" }}
-            onChange={(e) => {
-              setSelectedIndex(Number(e.currentTarget.value));
-              setSelectedFileIndex(0);
-            }}
+            onChange={(e) => selectSubmission(submissions[Number(e.currentTarget.value)])}
           >
             {submissions.map((sub, idx) => (
               <option key={sub.workspaceId} value={String(idx)}>
                 {idx + 1}/{submissions.length}: {sub.studentLabel} — {sub.assignmentTitle}
+                {desk.drafts[sub.workspaceId] !== undefined ? " · nicht gespeichert" : ""}
               </option>
             ))}
             {submissions.length === 0 ? (
@@ -334,12 +296,7 @@ export function OralExamPanel({
             type="button"
             class="oide-btn"
             disabled={selectedIndex >= submissions.length - 1}
-            onClick={() => {
-              setSelectedIndex((prev) =>
-                Math.min(submissions.length - 1, prev + 1),
-              );
-              setSelectedFileIndex(0);
-            }}
+            onClick={() => selectSubmission(submissions[selectedIndex + 1])}
           >
             <span>Weiter</span>
             <StepForwardIcon size={14} />
@@ -357,6 +314,7 @@ export function OralExamPanel({
           <button
             type="button"
             class={`oide-btn${timerRunning ? "" : " oide-btn--primary"}`}
+            disabled={current === null || isTimeUp}
             onClick={() => setTimerRunning((prev) => !prev)}
           >
             {timerRunning ? <StopIcon size={14} /> : <PlayIcon size={14} />}
@@ -367,7 +325,7 @@ export function OralExamPanel({
             class="oide-btn"
             onClick={() => {
               setTimerRunning(false);
-              setRemainingSeconds(ORAL_EXAM_DEFAULT_SECONDS);
+              changeDraft(() => ({ remainingSeconds: ORAL_EXAM_DEFAULT_SECONDS }));
             }}
           >
             Reset
@@ -375,12 +333,25 @@ export function OralExamPanel({
         </div>
       </div>
 
-      {loading ? (
-        <div class="oide-ctrl-empty">Abgaben werden geladen…</div>
-      ) : current === null ? (
-        <div class="oide-ctrl-empty">
-          Noch keine Abgaben für den ausgewählten Kurs/Filter vorhanden.
-        </div>
+      <UnsavedDrafts
+        drafts={desk.drafts}
+        submissions={submissions}
+        isLoaded={isLoaded}
+        onSelect={selectSubmission}
+      />
+
+      {current === null ? (
+        loading ? (
+          <div class="oide-ctrl-empty">Abgaben werden geladen…</div>
+        ) : isEmpty ? (
+          <div class="oide-ctrl-empty">
+            Noch keine Abgaben für den ausgewählten Kurs/Filter vorhanden.
+          </div>
+        ) : sessionExpired ? (
+          <div class="oide-ctrl-empty">
+            Die Abgaben erscheinen wieder, sobald du angemeldet bist.
+          </div>
+        ) : null
       ) : (
         <div class="oide-ctrl-split-code">
           {/* Left: Student Code with Line Numbers */}
@@ -491,7 +462,7 @@ export function OralExamPanel({
                     type="button"
                     class={`oide-btn${rubric === opt.id ? " oide-btn--primary" : ""}`}
                     aria-pressed={rubric === opt.id}
-                    onClick={() => setRubric(opt.id)}
+                    onClick={() => changeDraft(() => ({ rubric: opt.id }))}
                   >
                     {opt.labelDe}
                   </button>
@@ -507,7 +478,10 @@ export function OralExamPanel({
                 class="oide-ctrl-textarea"
                 placeholder="z. B. Nächster Schritt: Leerfall bei Queue sichern, Terminierung sicher erklärt…"
                 value={notes}
-                onInput={(e) => setNotes(e.currentTarget.value)}
+                onInput={(e) => {
+                  const { value } = e.currentTarget;
+                  changeDraft(() => ({ notes: value }));
+                }}
               />
             </label>
 

@@ -308,6 +308,98 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
     expect(stageOk.json().topic).not.toContain("oideb_");
   });
 
+  it("shows free projects but never exam work when a beamer session covers the whole course", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "frau.beamer", role: "teacher" },
+    });
+    const teacher = login.json() as {
+      accessToken: string;
+      principal: { userId: string; schoolId: string };
+    };
+    const headers = {
+      host: "localhost",
+      authorization: `Bearer ${teacher.accessToken}`,
+    };
+    const { id: courseId } = (
+      await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/courses",
+        headers,
+        payload: { slug: "2026-27/beamer-all", title: "Beamer", schoolYear: "2026/27" },
+      })
+    ).json() as { id: string };
+
+    const [freeId, examId] = backend.dbManager.writeTx((db) => {
+      const userId = Number(teacher.principal.userId);
+      const exam = db
+        .prepare(
+          `INSERT INTO exams (school_id, course_id, title, kind, state, duration_minutes, created_by)
+           SELECT school_id, id, 'Klausur', 'java', 'running', 60, ? FROM courses WHERE id = ?`,
+        )
+        .run(userId, Number(courseId));
+      const attempt = db
+        .prepare("INSERT INTO exam_attempts (exam_id, user_id) VALUES (?, ?)")
+        .run(Number(exam.lastInsertRowid), userId);
+      return [null, Number(attempt.lastInsertRowid)].map((attemptId) =>
+        String(
+          db
+            .prepare(
+              `INSERT INTO workspaces (owner_id, course_id, exam_attempt_id, kind, name)
+               VALUES (?, ?, ?, 'java', 'Arbeit')`,
+            )
+            .run(userId, Number(courseId), attemptId).lastInsertRowid,
+        ),
+      );
+    }) as [string, string];
+
+    const candidates = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/courses/${courseId}/beamer-candidates`,
+      headers,
+    });
+    expect(
+      (candidates.json() as { workspaceId: string }[]).map((c) => c.workspaceId),
+    ).toEqual([freeId]);
+
+    const { token } = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${courseId}/beamer-sessions`,
+        headers,
+        payload: {},
+      })
+    ).json() as { token: string };
+    const views = await backend.app.inject({
+      method: "GET",
+      url: "/api/v2/beamer/workspaces",
+      headers: { host: "localhost", authorization: `Bearer ${token}` },
+    });
+    expect((views.json() as { slotId: string }[]).map((v) => v.slotId)).toEqual([
+      `slot-${freeId}`,
+    ]);
+
+    const stage = async (payload: object) =>
+      (
+        await backend.app.inject({
+          method: "POST",
+          url: "/api/v2/beamer/stage",
+          headers,
+          payload: { beamerToken: token, ...payload },
+        })
+      ).statusCode;
+    expect(await stage({ workspaceId: freeId })).toBe(200);
+    expect(await stage({ workspaceId: examId })).toBe(404);
+    expect(await stage({ workspaceId: freeId, secondaryWorkspaceId: examId })).toBe(404);
+  });
+
   it("enforces strict multi-tenant school_id and course_memberships isolation across courses and beamer", async () => {
     const { backend, dir } = createTestBackend();
     cleanupDirs.push(dir);

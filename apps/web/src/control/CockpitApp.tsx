@@ -64,6 +64,8 @@ import {
   buildCourseCanonicalSlug,
 } from "./slug-helpers.js";
 import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
+import { useGradingState } from "./grading-drafts.js";
+import { SessionExpiredBanner } from "./SessionExpiredBanner.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
 import { HelpQueuePanel } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
@@ -125,6 +127,17 @@ function parseOptionalPositiveInt(raw: string): number | undefined {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
+/** The projection has a session of its own, which ends before the sign-in does. */
+const INVALID_BEAMER_TOKEN = "invalid_beamer_token";
+const BEAMER_SESSION_ENDED_DE =
+  "Beamer-Sitzung abgelaufen oder nicht mehr berechtigt. Bitte neu starten.";
+
+async function readErrorBody(
+  res: Response,
+): Promise<{ readonly code?: string; readonly message?: string }> {
+  return res.json().catch(() => ({}));
+}
+
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
@@ -148,6 +161,16 @@ export function CockpitApp() {
   );
   const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>("");
+  /** „Alle Aufgaben“ in the filters; the lesson keeps its own assignment meanwhile. */
+  const [showsAllAssignments, setShowsAllAssignments] = useState<boolean>(false);
+  const selectAssignment = (assignmentId: string) => {
+    setShowsAllAssignments(assignmentId.length === 0);
+    if (assignmentId.length > 0) {
+      setSelectedAssignmentId(assignmentId);
+    }
+  };
+  const grading = useGradingState();
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [openHelpCount, setOpenHelpCount] = useState<number>(0);
   // The open editor survives switching tabs or courses, so nothing typed gets lost.
   const [editing, setEditing] = useState<{
@@ -290,6 +313,7 @@ export function CockpitApp() {
 
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
+      const sentAs = authClient.getPrincipal();
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -300,11 +324,19 @@ export function CockpitApp() {
           ...(init.headers as Record<string, string> | undefined),
         },
       });
-      return fetch(path, {
+      const res = await fetch(path, {
         ...init,
         headers,
         credentials: authClient.getCredentialsMode(),
       });
+      const expired =
+        res.status === 401 &&
+        (await readErrorBody(res.clone())).code !== INVALID_BEAMER_TOKEN;
+      // A late answer to an earlier sign-in says nothing about the current one.
+      if (authClient.getPrincipal() === sentAs) {
+        setSessionExpired(expired);
+      }
+      return res;
     },
     [authClient],
   );
@@ -439,9 +471,7 @@ export function CockpitApp() {
       }
       if (res.status === 401 || res.status === 403) {
         resetBeamerState();
-        setErrorMsg(
-          "Beamer-Sitzung abgelaufen oder nicht mehr berechtigt. Bitte neu starten.",
-        );
+        setErrorMsg(BEAMER_SESSION_ENDED_DE);
         return;
       }
       if (!res.ok) {
@@ -573,16 +603,25 @@ export function CockpitApp() {
     };
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
+  // Nothing passes from one account to another. Signing in again to the same one keeps everything.
+  const userId = principal?.userId ?? null;
+  const clearGrading = grading.clear;
+  useEffect(() => {
+    setCourses([]);
+    setSelectedCourseId("");
+    setAssignments([]);
+    setSelectedAssignmentId("");
+    setShowsAllAssignments(false);
+    setEditing(null);
+    setBugClusters([]);
+    setOpenHelpCount(0);
+    setSessionExpired(false);
+    clearGrading();
+    resetBeamerState();
+  }, [clearGrading, resetBeamerState, userId]);
+
   useEffect(() => {
     if (principal === null) {
-      setCourses([]);
-      setSelectedCourseId("");
-      setAssignments([]);
-      setSelectedAssignmentId("");
-      setEditing(null);
-      setBugClusters([]);
-      setOpenHelpCount(0);
-      resetBeamerState();
       return;
     }
     void loadCourses().catch((err: unknown) => {
@@ -590,7 +629,7 @@ export function CockpitApp() {
         err instanceof Error ? err.message : "Fehler beim Laden der Kurse",
       );
     });
-  }, [loadCourses, principal, resetBeamerState]);
+  }, [loadCourses, principal]);
 
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
@@ -636,6 +675,7 @@ export function CockpitApp() {
     assignmentSelection.status === "missing"
       ? ""
       : (effectiveAssignment?.id ?? "");
+  const filterAssignmentId = showsAllAssignments ? "" : activeAssignmentId;
 
   const canEdit =
     selectedCourse !== null &&
@@ -656,7 +696,15 @@ export function CockpitApp() {
     setMoreMenuOpen(false);
   }, []);
 
-  const handleDevLogin = async () => {
+  const confirmAccount = (nextUserId: string) =>
+    nextUserId === userId ||
+    !(editorDirtyRef.current || grading.hasDrafts) ||
+    window.confirm(
+      "Das ist ein anderes Konto. Deine nicht gespeicherten Eingaben gehen dabei verloren. Trotzdem wechseln?",
+    );
+
+  /** Resolves to an error message, or null after signing in. */
+  const handleDevLogin = async (): Promise<string | null> => {
     setErrorMsg(null);
     setNotice(null);
     const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
@@ -674,23 +722,23 @@ export function CockpitApp() {
       }),
     });
     if (res.status === 404) {
-      setErrorMsg(
-        "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).",
-      );
-      return;
+      return "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).";
     }
     if (!res.ok) {
-      setErrorMsg(`Dev-Login fehlgeschlagen (HTTP ${res.status})`);
-      return;
+      return `Dev-Login fehlgeschlagen (HTTP ${res.status})`;
     }
     const data = (await res.json()) as {
       accessToken: string;
       expiresAt: string;
       principal: Principal;
     };
+    if (!confirmAccount(data.principal.userId)) {
+      return null;
+    }
     authClient.setAccessToken(data.accessToken, data.expiresAt);
     await authClient.fetchMe();
     setNotice("Als Lehrkraft (Dev-Login) angemeldet.");
+    return null;
   };
 
   const handleCreateCourse = async (event: Event) => {
@@ -820,7 +868,7 @@ export function CockpitApp() {
           type="button"
           class="oide-ctrl-assignment-pick"
           aria-pressed={isSelected}
-          onClick={() => setSelectedAssignmentId(assign.id)}
+          onClick={() => selectAssignment(assign.id)}
         >
           <span class="oide-ctrl-full-title">{assign.title}</span>
           <span class="oide-ctrl-row" style={{ marginTop: "4px" }}>
@@ -874,7 +922,7 @@ export function CockpitApp() {
       setErrorMsg("Bitte zuerst einen Kurs auswählen.");
       return;
     }
-    const boundAssignmentId = activeAssignmentId;
+    const boundAssignmentId = filterAssignmentId;
     const res = await apiFetch(
       `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/beamer-sessions`,
       {
@@ -1009,9 +1057,12 @@ export function CockpitApp() {
     });
 
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as {
-        message?: string;
-      };
+      const errBody = await readErrorBody(res);
+      if (errBody.code === INVALID_BEAMER_TOKEN) {
+        resetBeamerState();
+        setErrorMsg(BEAMER_SESSION_ENDED_DE);
+        return;
+      }
       setErrorMsg(
         errBody.message ?? `Projektion fehlgeschlagen (HTTP ${res.status})`,
       );
@@ -1146,7 +1197,10 @@ export function CockpitApp() {
                   type="button"
                   class="oide-btn oide-btn--compact"
                   onClick={() => {
-                    if (!confirmDiscardEditor()) {
+                    if (
+                      (editorDirtyRef.current || grading.hasDrafts) &&
+                      !window.confirm(DISCARD_CHANGES_QUESTION)
+                    ) {
                       return;
                     }
                     resetBeamerState();
@@ -1168,7 +1222,7 @@ export function CockpitApp() {
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
-                  onClick={() => void handleDevLogin()}
+                  onClick={() => void handleDevLogin().then(setErrorMsg)}
                 >
                   Dev-Login
                 </button>
@@ -1180,7 +1234,15 @@ export function CockpitApp() {
 
       <main class="oide-ctrl-main">
         <div class="oide-ctrl-container">
-          {errorMsg !== null ? (
+          {sessionExpired && principal !== null ? (
+            <SessionExpiredBanner
+              authClient={authClient}
+              loginHref={oidcLoginHref}
+              onDevLogin={handleDevLogin}
+              confirmAccount={confirmAccount}
+              onResumed={() => setErrorMsg(null)}
+            />
+          ) : errorMsg !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
               <span>{errorMsg}</span>
             </div>
@@ -1220,7 +1282,7 @@ export function CockpitApp() {
                   <button
                     type="button"
                     class="oide-btn"
-                    onClick={() => void handleDevLogin()}
+                    onClick={() => void handleDevLogin().then(setErrorMsg)}
                   >
                     Dev-Login (Lehrkraft)
                   </button>
@@ -1464,7 +1526,7 @@ export function CockpitApp() {
                             value={activeAssignmentId}
                             disabled={assignments.length === 0}
                             onChange={(e) =>
-                              setSelectedAssignmentId(e.currentTarget.value)
+                              selectAssignment(e.currentTarget.value)
                             }
                           >
                             {assignments.length === 0 ? (
@@ -1783,8 +1845,10 @@ export function CockpitApp() {
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
-                  selectedAssignmentId={activeAssignmentId}
-                  onSelectAssignment={setSelectedAssignmentId}
+                  assignmentId={filterAssignmentId}
+                  onSelectAssignment={selectAssignment}
+                  grading={grading}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1797,8 +1861,10 @@ export function CockpitApp() {
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
-                  selectedAssignmentId={activeAssignmentId}
-                  onSelectAssignment={setSelectedAssignmentId}
+                  assignmentId={filterAssignmentId}
+                  onSelectAssignment={selectAssignment}
+                  grading={grading}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1850,9 +1916,9 @@ export function CockpitApp() {
                       <select
                         aria-label="Aufgabe filtern (optional)"
                         class="oide-select oide-ctrl-select oide-ctrl-touch-select"
-                        value={activeAssignmentId}
+                        value={filterAssignmentId}
                         onChange={(e) =>
-                          setSelectedAssignmentId(e.currentTarget.value)
+                          selectAssignment(e.currentTarget.value)
                         }
                       >
                         <option value="">Alle Aufgaben im Kurs</option>
