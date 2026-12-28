@@ -1749,6 +1749,47 @@ describe("SaveEngine requests without an answer (#212)", () => {
     engine.dispose();
   });
 
+  it("saves on after the same person signed in again in another tab", async () => {
+    let csrfToken = "first";
+    const saved: string[] = [];
+    const fetchMock = async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/auth/me")) {
+        return Response.json({ principal: { userId: "7" }, csrfToken });
+      }
+      if (new Headers(init?.headers).get("X-CSRF-Token") !== csrfToken) {
+        return Response.json({ code: "csrf_invalid" }, { status: 403 });
+      }
+      const { content, expectedVersion } = JSON.parse(String(init?.body)) as FileSaveRequest;
+      saved.push(content);
+      return jsonResponse({
+        outcome: "saved",
+        version: expectedVersion + 1,
+        contentSha256: SHA,
+        showcaseOptOut: false,
+      });
+    };
+    const authClient = new AuthClient({ fetch: fetchMock });
+    await authClient.fetchMe();
+    const onError = vi.fn();
+    const engine = new SaveEngine({
+      sharedDevice: false,
+      authClient,
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: fetchMock,
+      onError,
+    });
+    for (const fileId of ["1", "2"]) {
+      engine.registerFile({ workspaceId: "ws", fileId, content: "", version: 1 });
+      engine.markDirty("ws", fileId, `text ${fileId}`);
+    }
+    csrfToken = "second";
+    await engine.flushAll("ws");
+    expect(saved.sort()).toEqual(["text 1", "text 2"]);
+    expect(onError).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+
   it("discardChanges aborts the running request and sends nothing any more", async () => {
     const { engine, requests, events, journal, sendKeepalive } = createHangingEngine();
     engine.markDirty("ws_1", "f_1", "v2");

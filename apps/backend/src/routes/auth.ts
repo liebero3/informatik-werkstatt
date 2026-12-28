@@ -1,11 +1,12 @@
 import { Type, type Static } from "typebox";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
   ApiErrorSchema,
   AuthMeResponseSchema,
   AuthPreferencesResponseSchema,
   OIDE_API_PREFIX,
   OIDE_PROTOCOL_VERSION,
+  SESSION_COOKIE_NAME,
   SchoolRoleSchema,
   TokenExchangeRequestSchema,
   TokenExchangeResponseSchema,
@@ -16,12 +17,13 @@ import {
 } from "@oide/contracts";
 import type { BackendConfig } from "../config.js";
 import type { DatabaseManager } from "../db/database-manager.js";
-import type { OidcAdapter } from "../auth/oidc-adapter.js";
+import { PKCE_TTL_SECONDS, type OidcAdapter } from "../auth/oidc-adapter.js";
 import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   type SessionService,
 } from "../auth/session-service.js";
+import { parseCookieHeader } from "../http/security.js";
 
 const MAX_APP_STATE_JSON_BYTES = 4096;
 const VALID_THEMES = new Set<ThemeId>(["light", "dark", "hc-light", "hc-dark"]);
@@ -138,14 +140,33 @@ type DevLoginRequest = Static<typeof DevLoginRequestSchema>;
 
 const OidcLoginQuerySchema = Type.Object({
   redirectTo: Type.Optional(Type.String({ maxLength: 512 })),
+  /** The session is marked as shared and never kept in a cookie. */
+  sharedDevice: Type.Optional(Type.Literal("true")),
+  /** For the iPad app, which needs a token of its own to save while the page sleeps. */
+  mode: Type.Optional(Type.Literal("bearer")),
 });
 type OidcLoginQuery = Static<typeof OidcLoginQuerySchema>;
 
 const OidcCallbackQuerySchema = Type.Object({
-  code: Type.String({ minLength: 1 }),
-  state: Type.String({ minLength: 1 }),
+  code: Type.Optional(Type.String()),
+  state: Type.Optional(Type.String()),
+  error: Type.Optional(Type.String()),
 });
 type OidcCallbackQuery = Static<typeof OidcCallbackQuerySchema>;
+
+/**
+ * Holds the `state` of the login this browser started. Only the browser that brings it back gets a
+ * session cookie. Otherwise somebody could finish their own login in another browser and leave it
+ * signed in to their account. Without the cookie (e.g. in a frame) the one-time code remains.
+ */
+const LOGIN_STATE_COOKIE_NAME = "__Host-oide_login";
+const LOGIN_STATE_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
+
+/** Logins return to the IDE or the cockpit; a fragment is dropped, because it can carry a code. */
+function toLoginReturnPath(redirectTo: string): string {
+  const { pathname = "", search = "" } = URL.parse(redirectTo, "https://oide.invalid") ?? {};
+  return pathname === "/cockpit" || pathname.startsWith("/app/") ? `${pathname}${search}` : "/app";
+}
 
 export interface RegisterAuthRoutesOptions {
   readonly config: BackendConfig;
@@ -160,6 +181,15 @@ export function registerAuthRoutes(
 ): void {
   const { config, sessionService, oidcAdapter } = options;
   const dbManager = resolveDbManager(options);
+
+  /** Ends the session this browser still keeps in its cookie, if any. */
+  const endCookieSession = (request: FastifyRequest): void => {
+    const rawToken = parseCookieHeader(request.headers.cookie, SESSION_COOKIE_NAME);
+    const current = rawToken !== null ? sessionService.authenticateCookie(rawToken) : null;
+    if (current !== null) {
+      sessionService.revokeSession(current.sessionIdHash);
+    }
+  };
 
   // POST /api/v2/auth/exchange — Safari-iframe safe one-time code -> Bearer token.
   app.post(
@@ -394,7 +424,14 @@ export function registerAuthRoutes(
         });
       }
       const query = request.query as OidcLoginQuery;
-      const { authorizationUrl } = oidcAdapter.startLogin(query.redirectTo);
+      const sharedDevice = query.sharedDevice === "true";
+      const { authorizationUrl, state } = oidcAdapter.startLogin(query.redirectTo, sharedDevice);
+      if (!sharedDevice && query.mode !== "bearer") {
+        reply.header(
+          "Set-Cookie",
+          `${LOGIN_STATE_COOKIE_NAME}=${state}; ${LOGIN_STATE_COOKIE_ATTRIBUTES}; Max-Age=${PKCE_TTL_SECONDS}`,
+        );
+      }
       return reply.redirect(authorizationUrl, 302);
     },
   );
@@ -420,21 +457,57 @@ export function registerAuthRoutes(
           message: "OIDC authentication is not configured on this server",
         });
       }
-      const query = request.query as OidcCallbackQuery;
-      try {
-        const result = await oidcAdapter.handleCallback(
-          query.code,
-          query.state,
+      const { code, state = "", error } = request.query as OidcCallbackQuery;
+      const loginState = parseCookieHeader(request.headers.cookie, LOGIN_STATE_COOKIE_NAME);
+      if (loginState !== null) {
+        reply.header(
+          "Set-Cookie",
+          `${LOGIN_STATE_COOKIE_NAME}=; ${LOGIN_STATE_COOKIE_ATTRIBUTES}; Max-Age=0`,
         );
-        const handoffUrl = `/app/dock-handoff#code=${encodeURIComponent(result.exchangeCode)}&next=${encodeURIComponent(result.redirectTo)}`;
-        return reply.redirect(handoffUrl, 303);
+      }
+      // The browser shows the answer as a page, so every outcome leads back into the app.
+      const redirectFailed = (reason: "cancelled" | "failed") =>
+        reply.redirect(
+          `${toLoginReturnPath(oidcAdapter.findRedirectPath(state))}#login_error=${reason}`,
+          303,
+        );
+      if (error !== undefined || code === undefined) {
+        request.log.warn({ error }, "OIDC login ended without a code");
+        return redirectFailed(error === "access_denied" ? "cancelled" : "failed");
+      }
+
+      try {
+        const { userId, sharedDevice, redirectTo } = await oidcAdapter.handleCallback(code, state);
+        const returnPath = toLoginReturnPath(redirectTo);
+
+        if (loginState === state) {
+          const session = sessionService.createSession({ userId, authMethod: "oidc" });
+          endCookieSession(request);
+          reply.header("Set-Cookie", buildSessionCookieHeader(session.accessToken));
+          return reply.redirect(returnPath, 303);
+        }
+
+        if (sharedDevice) {
+          // Otherwise a reload would bring back whoever used the device before.
+          endCookieSession(request);
+          reply.header("Set-Cookie", buildClearSessionCookieHeader());
+        }
+        const exchange = sessionService.createExchangeCode({
+          userId,
+          purpose: "tab_handoff",
+          authMethod: "oidc",
+          sharedDevice,
+        });
+        const codeParam = `code=${encodeURIComponent(exchange.code)}`;
+        return reply.redirect(
+          returnPath.startsWith("/cockpit")
+            ? `${returnPath}#${codeParam}`
+            : `/app/dock-handoff#${codeParam}&next=${encodeURIComponent(returnPath)}`,
+          303,
+        );
       } catch (err: unknown) {
         request.log.warn({ err }, "OIDC callback verification failed");
-        return reply.code(401).send({
-          code: "oidc_callback_failed",
-          message:
-            err instanceof Error ? err.message : "OIDC authentication failed",
-        });
+        return redirectFailed("failed");
       }
     },
   );
@@ -480,7 +553,7 @@ export function registerAuthRoutes(
         if (body.mode === "cookie") {
           reply.header(
             "Set-Cookie",
-            buildSessionCookieHeader(session.accessToken, session.expiresAt),
+            buildSessionCookieHeader(session.accessToken),
           );
           return reply.code(200).send({
             accessToken: session.accessToken,

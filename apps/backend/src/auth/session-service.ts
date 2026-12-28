@@ -125,12 +125,9 @@ function rowToPrincipal(row: SessionJoinRow): Principal {
   };
 }
 
-export function buildSessionCookieHeader(
-  rawToken: string,
-  expiresAtIso: string,
-): string {
-  const expiresUtc = new Date(expiresAtIso).toUTCString();
-  return `${SESSION_COOKIE_NAME}=${rawToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Expires=${expiresUtc}`;
+/** The cookie ends with the browser session; the server ends the session itself after its TTL. */
+export function buildSessionCookieHeader(rawToken: string): string {
+  return `${SESSION_COOKIE_NAME}=${rawToken}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
 export function buildClearSessionCookieHeader(): string {

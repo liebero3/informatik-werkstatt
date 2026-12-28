@@ -114,6 +114,104 @@ describe("AuthClient", () => {
     expect(client.getState().status).toBe("anonymous");
   });
 
+  describe("when another tab signed in again", () => {
+    /** The cookie session of the browser; every tab reads its CSRF token once. */
+    const makeBrowser = () => {
+      const session = { userId: "usr_42", csrfToken: "first", isOpen: true };
+      const fetchSession = async (url: string | URL | Request, init?: RequestInit) => {
+        if (!session.isOpen) {
+          return new Response(null, { status: 401 });
+        }
+        if (String(url).endsWith("/auth/me")) {
+          return Response.json({
+            principal: { ...SAMPLE_PRINCIPAL, userId: session.userId, sharedDevice: false },
+            csrfToken: session.csrfToken,
+          });
+        }
+        if (new Headers(init?.headers).get("X-CSRF-Token") !== session.csrfToken) {
+          return new Response(null, { status: 403 });
+        }
+        session.isOpen = false;
+        return new Response(null, { status: 204 });
+      };
+      return { session, client: new AuthClient({ fetch: fetchSession }) };
+    };
+
+    it("renews the CSRF token only for the same account", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      expect(await client.renewCsrfToken("first")).toBe(false);
+
+      session.csrfToken = "second";
+      expect(await client.renewCsrfToken("first")).toBe(true);
+      expect(client.getState().csrfToken).toBe("second");
+      // For another request that was still refused with the first one.
+      expect(await client.renewCsrfToken("first")).toBe(true);
+
+      Object.assign(session, { userId: "usr_43", csrfToken: "third" });
+      expect(await client.renewCsrfToken("second")).toBe(false);
+      expect(client.getState().csrfToken).toBe("second");
+      expect(client.getPrincipal()?.userId).toBe("usr_42");
+    });
+
+    it("sends a refused request again once, and only if a newer token exists", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      const sent: Array<string | undefined> = [];
+      let isPermitted = true;
+      const save = () =>
+        client.sendWithCurrentCsrfToken(async () => {
+          const token = client.buildAuthHeaders()["X-CSRF-Token"];
+          sent.push(token);
+          return new Response(null, {
+            status: isPermitted && token === session.csrfToken ? 200 : 403,
+          });
+        });
+
+      session.csrfToken = "second";
+      expect((await save()).status).toBe(200);
+      expect(sent.splice(0)).toEqual(["first", "second"]);
+
+      // The account lacks the permission; the token is current.
+      isPermitted = false;
+      expect((await save()).status).toBe(403);
+      expect(sent.splice(0)).toEqual(["second"]);
+
+      // Never in the name of somebody else who took over the browser.
+      isPermitted = true;
+      Object.assign(session, { userId: "usr_43", csrfToken: "third" });
+      expect((await save()).status).toBe(403);
+      expect(sent).toEqual(["second"]);
+    });
+
+    it("still signs the browser out", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      session.csrfToken = "second";
+      await client.logout();
+      expect(session.isOpen).toBe(false);
+      expect(client.getState().status).toBe("anonymous");
+    });
+  });
+
+  it("reports a logout that leaves the session cookie valid", async () => {
+    let logoutStatus = 500;
+    const client = new AuthClient({
+      fetch: async (url) =>
+        String(url).endsWith("/auth/me")
+          ? Response.json({ principal: SAMPLE_PRINCIPAL, csrfToken: "csrf" })
+          : new Response(null, { status: logoutStatus }),
+    });
+    await client.fetchMe();
+    await expect(client.logout()).rejects.toMatchObject({ code: "logout_failed", status: 500 });
+    expect(client.getState().status).toBe("anonymous");
+
+    // The session is gone already.
+    logoutStatus = 401;
+    await client.fetchMe();
+    await expect(client.logout()).resolves.toBeUndefined();
+  });
+
   it("throws AuthClientError on failed code exchange", async () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 400 }));
     const client = new AuthClient({ fetch: fetchMock });

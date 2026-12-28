@@ -128,6 +128,7 @@ import {
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
 import { canManageCourse } from "../course-permissions.js";
+import { buildSchoolLoginHref, describeLoginError, LOGOUT_FAILED_DE } from "../school-login.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -194,13 +195,14 @@ interface LaunchHistoryState {
   readonly oideLmsLaunch?: boolean;
 }
 
+function isLmsLaunch(): boolean {
+  return (window.history.state as LaunchHistoryState | null)?.oideLmsLaunch === true;
+}
+
 /** The bearer token is gone after a reload; people from the LMS sign in by opening its link again. */
 function cameFromLms(): boolean {
   // Only configured LMS origins may frame the IDE (`frame-ancestors`).
-  return (
-    window.self !== window.top ||
-    (window.history.state as LaunchHistoryState | null)?.oideLmsLaunch === true
-  );
+  return window.self !== window.top || isLmsLaunch();
 }
 
 interface MissingAssignment {
@@ -1367,16 +1369,30 @@ function IdeApp() {
       return unsubscribe;
     }
 
+    const loginError = describeLoginError(window.location.hash);
+    if (loginError !== null) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+    if (isLmsLaunch() || nativeHost.isAvailable()) {
+      // The cookie can belong to another account that signed in with the school login before.
+      // The iPad app needs a token; a window it opened may have left a cookie.
+      setAuthPending(false);
+      return unsubscribe;
+    }
+
     void authClient
       .fetchMe()
       .then((me) => {
-        if (me !== null && !me.principal.sharedDevice) {
+        if (me === null) {
+          setAuthError(loginError);
+        } else if (!me.principal.sharedDevice) {
           hydratedUserIdRef.current = me.principal.userId;
           applyHydratedPreferences(me.preferences);
         }
       })
       .catch(() => {
         // Offline / unauthenticated standalone mode remains usable.
+        setAuthError(loginError);
       })
       .finally(() => setAuthPending(false));
     return unsubscribe;
@@ -1384,13 +1400,14 @@ function IdeApp() {
     applyHydratedPreferences,
     authClient,
     clearAllFreeDrafts,
+    nativeHost,
     resetGradeState,
     resetMissingAssignment,
     resetUiPreferences,
   ]);
 
   const apiFetch = useCallback(
-    async (path: string, init: RequestInit = {}): Promise<Response> => {
+    (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -1403,7 +1420,7 @@ function IdeApp() {
         headers,
         credentials: authClient.getCredentialsMode(),
       });
-    },
+    }),
     [authClient],
   );
 
@@ -1967,13 +1984,13 @@ function IdeApp() {
       if (mode === "push") {
         // After Back and Forward the address is already the new one.
         if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
-          window.history.pushState({ oideRoute: nextRoute }, "", nextUrl);
+          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
         }
       } else if (
         window.location.pathname !== targetPath ||
         window.location.search !== ""
       ) {
-        window.history.replaceState({ oideRoute: nextRoute }, "", nextUrl);
+        window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
       }
       routeRef.current = nextRoute;
       setRoute(nextRoute);
@@ -4375,7 +4392,7 @@ function IdeApp() {
         setTimeout(resolve, 800);
       }),
     ]).finally(() => {
-      void authClient.logout();
+      void authClient.logout().catch(() => setAuthError(LOGOUT_FAILED_DE));
     });
     nativeHost.setAuthToken(null);
     window.history.replaceState(null, "", "/app");
@@ -5478,6 +5495,10 @@ function IdeApp() {
   );
 
   const isGuestUser = principal === null;
+  const schoolLoginHref = buildSchoolLoginHref({
+    returnTo: formatIdeRoute(route),
+    sharedDevice: devSharedDeviceChecked,
+  });
   const handleRequestLogin = useCallback(() => {
     navigateToRoute({ kind: "home" }, "push");
   }, [navigateToRoute]);
@@ -6131,7 +6152,7 @@ function IdeApp() {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <a
-              href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(formatIdeRoute(route))}`}
+              href={schoolLoginHref}
               class="oide-btn oide-btn--primary"
             >
               Schul-Login (OIDC)
@@ -6142,7 +6163,7 @@ function IdeApp() {
                 checked={devSharedDeviceChecked}
                 onChange={(e) => setDevSharedDeviceChecked(e.currentTarget.checked)}
               />
-              <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+              <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
             </label>
             <div style={{ display: "flex", gap: "6px" }}>
               <button
@@ -6916,7 +6937,7 @@ function IdeApp() {
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}
           authError={authError}
-          oidcRedirectTo={formatIdeRoute(route)}
+          schoolLoginHref={schoolLoginHref}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
           pendingRoutePanel={missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}

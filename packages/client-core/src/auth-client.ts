@@ -18,7 +18,7 @@ export type FetchLike = (
 
 /**
  * Snapshot of the in-memory authentication state.
- * Never persisted to browser storage (`localStorage`, `sessionStorage`, `IndexedDB`, or cookies).
+ * Never persisted by scripts. Only the server may keep a session, in an `HttpOnly` cookie.
  */
 export interface AuthState {
   readonly status: "anonymous" | "authenticated";
@@ -217,17 +217,7 @@ export class AuthClient {
    * Returns `null` and clears RAM state on `401` / `403`.
    */
   async fetchMe(): Promise<AuthMeResponse | null> {
-    const response = await this.fetchImpl(
-      `${this.baseUrl}${OIDE_API_PREFIX}/auth/me`,
-      {
-        method: "GET",
-        headers: this.buildAuthHeaders({
-          includeCsrf: false,
-          extra: { Accept: "application/json" },
-        }),
-        credentials: this.getCredentialsMode(),
-      },
-    );
+    const response = await this.requestMe();
 
     if (response.status === 401 || response.status === 403) {
       this.clearSession();
@@ -249,23 +239,91 @@ export class AuthClient {
     return data;
   }
 
+  private requestMe(): Promise<Response> {
+    return this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
+      method: "GET",
+      headers: this.buildAuthHeaders({
+        includeCsrf: false,
+        extra: { Accept: "application/json" },
+      }),
+      credentials: this.getCredentialsMode(),
+    });
+  }
+
+  /**
+   * All tabs share the session cookie, so a new login in another tab outdates the CSRF token here.
+   * Fetches the current one for the same account. Returns whether a request that was refused with
+   * `403` when it carried `refusedToken` is worth sending again.
+   */
+  async renewCsrfToken(refusedToken: string | null): Promise<boolean> {
+    if (this.accessToken !== null || this.csrfToken === null) {
+      return false;
+    }
+    if (this.csrfToken !== refusedToken) {
+      return true;
+    }
+    const response = await this.requestMe();
+    if (!response.ok) {
+      return false;
+    }
+    const { principal, csrfToken } = (await response.json()) as AuthMeResponse;
+    if (
+      csrfToken === undefined ||
+      csrfToken === refusedToken ||
+      principal.userId !== this.principal?.userId
+    ) {
+      return false;
+    }
+    this.csrfToken = csrfToken;
+    return true;
+  }
+
+  /**
+   * Sends a request again once if it was refused because of an outdated CSRF token.
+   * `send` has to call `buildAuthHeaders` each time.
+   */
+  async sendWithCurrentCsrfToken(send: () => Promise<Response>): Promise<Response> {
+    const { csrfToken } = this;
+    const response = await send();
+    return response.status === 403 && (await this.renewCsrfToken(csrfToken).catch(() => false))
+      ? send()
+      : response;
+  }
+
   /**
    * Logs out on the server (`POST /api/v2/auth/logout`) and unconditionally wipes
-   * all in-RAM credentials and session metadata.
+   * all in-RAM credentials and session metadata. Throws if the session cookie is still valid
+   * afterwards, because a reload would then sign in again.
    */
   async logout(): Promise<void> {
-    const headers = this.buildAuthHeaders({
-      includeCsrf: true,
-      extra: { Accept: "application/json" },
-    });
-    const credentials = this.getCredentialsMode();
+    const usesCookie = this.accessToken === null;
+    const requestLogout = () =>
+      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
+        method: "POST",
+        headers: this.buildAuthHeaders({
+          includeCsrf: true,
+          extra: { Accept: "application/json" },
+        }),
+        credentials: this.getCredentialsMode(),
+      });
 
     try {
-      await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
-        method: "POST",
-        headers,
-        credentials,
-      });
+      let response = await requestLogout();
+      if (usesCookie && response.status === 403) {
+        // Another tab signed in again. Whoever it was, this browser is to be signed out.
+        const me = await this.requestMe();
+        if (me.ok) {
+          this.csrfToken = ((await me.json()) as AuthMeResponse).csrfToken ?? null;
+          response = await requestLogout();
+        }
+      }
+      if (usesCookie && !response.ok && response.status !== 401) {
+        throw new AuthClientError(
+          `Logout failed with HTTP ${response.status}`,
+          response.status,
+          "logout_failed",
+        );
+      }
     } finally {
       this.clearSession();
     }

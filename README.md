@@ -45,7 +45,7 @@ Informatik-Werkstatt unifies seven interactive computer science workbenches, a s
 
 - **Zero `'unsafe-eval'`, zero `COOP`/`COEP`/`SharedArrayBuffer`, zero Service Workers** across all 4 zones.
 - **Zero local browser storage on shared devices** (`auth.sharedDevice === true` disables `localStorage`/`IndexedDB`/`CacheStorage` completely).
-- **Safari cross-origin iframe safe:** No reliance on third-party cookies; one-time token exchange → `Authorization: Bearer`.
+- **Safari cross-origin iframe safe:** No reliance on third-party cookies; one-time token exchange → `Authorization: Bearer`. Outside iframes, a school login is kept in an `HttpOnly` session cookie, but never on a shared device or in the iPad app.
 - **SQLite & Storage Lockdown:** 38 `STRICT` WAL tables with 0 BLOBs in SQLite (binary payloads stored in CAS `/data/blobs/sha256/`), 4-ref Git object store (`baseline`, `autosave`, `submission`, `exam-frozen`), `node:sqlite` Authorizer lockdown, and parent-`SIGKILL` watchdog.
 - **Exam 2.0 Cryptographic Integrity:** Immutable `refs/oide/exam-frozen` commits with `Oide-Receipt-Sha256`, deterministic ZIP archives signed with Ed25519 (`MANIFEST.json`, `MANIFEST.sig`, `PUBLIC_KEY.pem`, `AKTE.txt`), and offline verification via `verifyExamArchive()`.
 - **Canonical Slugs Only:** External LMS/course references (`continueFromSlug`, templates, assignments) resolve strictly via canonical multi-segment slugs — never numeric LMS IDs.
