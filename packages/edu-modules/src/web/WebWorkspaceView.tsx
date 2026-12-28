@@ -204,6 +204,15 @@ const HIDDEN_ERROR_MESSAGE = "Script error.";
 const HIDDEN_ERROR_HINT_DE =
   "Fehler im JavaScript in der HTML-Datei. Dieser Browser verrät nicht, wo. Verschiebe den Code in eine eigene Datei wie app.js, dann nennt die Konsole Zeile und Grund.";
 
+/** Turns `a%20b.svg` into `a b.svg`. File names may also contain a `%` that encodes nothing. */
+function decodeUrlPath(path: string): string {
+  try {
+    return path.replace(/(?:%[\da-f]{2})+/gi, decodeURIComponent);
+  } catch {
+    return path;
+  }
+}
+
 /** Finds script files, `<script>`, `onclick="…"` and other handlers, and `javascript:` links. */
 function projectHasJavaScript(doc: WebProjectDocument): boolean {
   if (doc.files.some((f) => /\.m?js$/i.test(f.path))) {
@@ -364,10 +373,11 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
   }
   if (rawLevel === "link" || rawLevel === "load") {
     const address = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
-    const path = typeof obj["path"] === "string" ? obj["path"] : null;
+    const path = typeof obj["path"] === "string" ? decodeUrlPath(obj["path"]) : null;
     const directive = typeof obj["directive"] === "string" ? obj["directive"] : "";
     return rawLevel === "link"
-      ? { type: "link", runId, address, path }
+      ? // Like on a web server, the address of a folder means its index.html.
+        { type: "link", runId, address, path: path?.replace(/(^|\/)$/, "$1index.html") ?? null }
       : { type: "load", runId, address, path, directive };
   }
   const dialogHint =

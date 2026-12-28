@@ -29,13 +29,16 @@ export function normalizeSandboxPath(rawPath: string): string {
 /** Stands for the project folder. The CSP blocks it, so missing files are reported. */
 const PROJECT_URL = "https://projekt.invalid/";
 
-/** Path of the project file that `ref` means in the file `from`; `null` for other addresses. */
+/**
+ * Path of the project file that `ref` means in the file `from`; `null` for other addresses.
+ * Special characters are written as in a URL, for example `a%20b.svg`.
+ */
 export function resolveProjectPath(ref: string, from: string): string | null {
   try {
     const u = new URL(ref, PROJECT_URL + from);
-    return u.href.startsWith(PROJECT_URL) ? decodeURIComponent(u.pathname.slice(1)) : null;
+    return u.href.startsWith(PROJECT_URL) ? u.pathname.slice(1) : null;
   } catch {
-    return ref;
+    return null;
   }
 }
 
@@ -80,7 +83,7 @@ export function buildSandboxSrcdoc(
 } {
   const entryHtml = normalizeSandboxPath(msg.entryHtml ?? "index.html");
   const imports: Record<string, string> = {};
-  let urls = new Map<string | null, string>();
+  const urls = new Map<string | null, string>();
   // Messages show addresses within the project as plain paths.
   const urlMap: Record<string, string> = { [PROJECT_URL]: "" };
   const addUrl = (path: string, type: string, text: string): string => {
@@ -96,14 +99,14 @@ export function buildSandboxSrcdoc(
   const embed = (text: string, from: string): string =>
     text
       .replace(
-        /\b((?:from|import)\s*\(?\s*["'`])((?:\.\.?\/)+|\/(?!\/))/g,
+        /\b((?:from|import\s*\(?)\s*["'`])((?:\.\.?\/)+|\/(?!\/))/g,
         (_, start: string, folder: string) => start + new URL(folder, PROJECT_URL + from).href,
       )
       .replace(
-        // The first part skips the `href` of links, which the bridge handles.
-        /<a(?:rea)?\s(?:(?!src)[^>])*?href\s*=|(\b(?:src|href)\s*=\s*)(?:(\\?["'`])(.*?)\2|([^\s"'`>]+))/gi,
-        (all, start?: string, quote = "", quoted?: string, bare?: string) => {
-          const u = start && urls.get(resolveProjectPath(quoted ?? bare!, entryHtml));
+        // Skips the `href` of links, which the bridge handles: in a single tag and within JavaScript.
+        /(\b(?:src|(?<!^<a(?:rea)?\s[^]*|<a(?:rea)?\s[^>]*)href)\s*=\s*)(?:(\\?["'`])(.*?)\2|([^\s"'`>]+))/gi,
+        (all, start: string, quote = "", quoted?: string, bare?: string) => {
+          const u = urls.get(resolveProjectPath(quoted ?? bare!, entryHtml));
           return u ? start + quote + u + quote : all;
         },
       );
@@ -117,16 +120,18 @@ export function buildSandboxSrcdoc(
     else if (/\.m?js$/i.test(p)) scripts.push([p, c]);
     // Links to pages are handled by the bridge.
     else if (!/\.html?$/i.test(p))
-      urls.set(p, addUrl(p, /\.css$/i.test(p) ? "text/css" : f.mimeType.replace(/;.*/, ""), c));
+      urls.set(resolveProjectPath(p, ""), addUrl(p, /\.css$/i.test(p) ? "text/css" : f.mimeType.replace(/;.*/, ""), c));
   }
-  // Scripts can name the files collected so far, wherever these are in the list.
-  urls = new Map([
-    ...urls,
-    ...scripts.map(([p, c]): [string, string] => [
-      p,
-      (imports[new URL(p, PROJECT_URL).href] = addUrl(p, "text/javascript", `${embed(c, p)}\n//# sourceURL=${p}`)),
-    ]),
-  ]);
+  // Scripts can name the files collected so far, wherever these are in the list. Therefore all of
+  // them are converted before the first one is added.
+  for (const [p, u] of scripts.map(([p, c]) => [
+    p,
+    addUrl(p, "text/javascript", `${embed(c, p)}\n//# sourceURL=${p}`),
+  ]) as [string, string][]) {
+    const path = resolveProjectPath(p, "");
+    imports[PROJECT_URL + path] = u;
+    urls.set(path, u);
+  }
 
   // Only scripts and tags are changed, not the text of the page.
   const html = page
@@ -142,8 +147,13 @@ export function buildSandboxSrcdoc(
   const inj =
     `<script type="importmap">${serializeJsonForScript({ imports })}</script>` +
     `<script src="data:text/javascript,${encodeURIComponent(`(${msg.bridge})?.(${runId})`)}"></script>`;
-  const next = html.replace(/<head\b[^>]*>/i, (m) => m + inj);
-  return { html: next === html ? inj + html : next, entryHtml, urlMap };
+  return {
+    // Browsers put scripts before `<html>` into the head. Before the doctype, they would switch the
+    // page to quirks mode.
+    html: html.replace(/^(\s|<!--[^]*?-->)*(<!doctype[^>]*>)?/i, (start) => start + inj),
+    entryHtml,
+    urlMap,
+  };
 }
 
 export function isValidSandboxInitEvent(

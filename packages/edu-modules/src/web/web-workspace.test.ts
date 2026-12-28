@@ -141,6 +141,18 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     });
   });
 
+  it("decodes the paths of links and takes a folder for its index.html", () => {
+    const link = (path: string | null) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level: "link", message: "x", path });
+    expect(link("")).toMatchObject({ path: "index.html" });
+    expect(link("seiten/")).toMatchObject({ path: "seiten/index.html" });
+    expect(link("seiten/a.html")).toMatchObject({ path: "seiten/a.html" });
+    expect(link("f%C3%BCr%20dich/")).toMatchObject({ path: "für dich/index.html" });
+    expect(link("100%%20neu.html")).toMatchObject({ path: "100% neu.html" });
+    expect(link("%ff.html")).toMatchObject({ path: "%ff.html" });
+    expect(link(null)).toMatchObject({ path: null });
+  });
+
   it("explains errors whose details the browser hides", () => {
     const report = (level: string, message: string) =>
       parseSandboxConsoleMessage({ type: "console", runId: 1, level, message, file: "", line: 0 });

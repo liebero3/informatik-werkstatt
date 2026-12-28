@@ -50,7 +50,7 @@ describe("Zone-4 sandbox page (#123)", () => {
     );
   });
 
-  it("puts the bridge with the run id once into <head> and never into <header>", () => {
+  it("puts the bridge with the run id in front of the page once", () => {
     const { html } = build({
       "index.html": `<!doctype html><html><head><title>T</title></head><body><header><h1>Titel</h1></header></body></html>`,
       "app.js": `console.log("<head>");`,
@@ -87,6 +87,27 @@ describe("Zone-4 sandbox page (#123)", () => {
     expect(main).toContain('from "paket";');
     expect(main).toContain("import(`https://projekt.invalid/js/${name}.js`);");
     expect(main).toContain('import("https://projekt.invalid/" + name);');
+  });
+
+  it("does not change paths in ordinary function calls", () => {
+    const script = `Array.from("/abc"); Array.from("./x"); teile.from("../y");`;
+    const { html } = build({
+      "index.html": `<head></head><script>${script}</script><script type="module" src="app.js"></script>`,
+      "app.js": script,
+    });
+    expect(html).toContain(`<script>${script}</script>`);
+    expect(decodeAttribute(html, 'type="module" src="')).toContain(script);
+  });
+
+  it.each([
+    ["<!doctype html>", "\n<html lang='de'><h1>Kopf</h1>"],
+    ["<!-- Seite -->\n<!DOCTYPE html>", "<header>Kopf</header>"],
+    ["<!doctype html>", "<!-- <head> --><html lang='de'><head></head></html>"],
+    ["", "<h1>Kopf</h1>"],
+  ])("only keeps %j before the bridge", (start, rest) => {
+    const { html } = build({ "index.html": start + rest });
+    expect(html.startsWith(`${start}<script type="importmap">`)).toBe(true);
+    expect(html.endsWith(`</script>${rest}`)).toBe(true);
   });
 
   it.each([
@@ -128,16 +149,18 @@ describe("Zone-4 sandbox page (#123)", () => {
   });
 
   it("leaves links, missing files and other addresses as they are", () => {
-    const page = `<head></head><a class="x" href="style.css">CSS</a><a href="seite2.html">2</a><img src="fehlt.svg"><img src="https://example.org/style.css"><script>if (src == null) href = "#";</script>`;
+    const page = `<head></head><a class="x" href="style.css">CSS</a><a class="src" onclick="if (a > b) c.src='x'" href="style.css">CSS</a><a href="seite2.html">2</a><img src="fehlt.svg"><img src="https://example.org/style.css"><script>if (src == null) href = "#";</script>`;
     const { html } = build({ "index.html": page, "seite2.html": "", "style.css": "" });
     expect(html.replace(/<script type="importmap">.*?<\/script><script src=.*?<\/script>/, "")).toBe(page);
   });
 
   it("resolves addresses relative to the page", () => {
-    expect(resolveProjectPath("./a%20b.svg?v=1#x", "index.html")).toBe("a b.svg");
+    expect(resolveProjectPath("./a%20b.svg?v=1#x", "index.html")).toBe("a%20b.svg");
     expect(resolveProjectPath("../style.css", "seiten/a.html")).toBe("style.css");
-    expect(resolveProjectPath("für.html", "seiten/a.html")).toBe("seiten/für.html");
+    expect(resolveProjectPath("für.html", "seiten/a.html")).toBe("seiten/f%C3%BCr.html");
     expect(resolveProjectPath("100%.svg", "index.html")).toBe("100%.svg");
+    expect(resolveProjectPath("../100%.svg", "seiten/a.html")).toBe("100%.svg");
+    expect(resolveProjectPath("https://[ungültig", "index.html")).toBeNull();
     expect(resolveProjectPath("https://projekt.invalid/js/a.js", "index.html")).toBe("js/a.js");
     expect(resolveProjectPath("https://example.org/a.js", "index.html")).toBeNull();
     expect(resolveProjectPath("//example.org/a.js", "index.html")).toBeNull();
@@ -148,5 +171,15 @@ describe("Zone-4 sandbox page (#123)", () => {
       "seiten/a.html",
     );
     expect(decodeAttribute(html, '<link href="')).toBe("p {}");
+
+    const named = build({
+      "index.html": `<head></head><img src="100% süß.svg"><img src='100%%20s%C3%BC%C3%9F.svg'><script src="a b.js"></script>`,
+      "100% süß.svg": "<svg/>",
+      "a b.js": "f();",
+    });
+    expect(decodeAttribute(named.html, '<img src="')).toBe("<svg/>");
+    expect(decodeAttribute(named.html, "<img src='")).toBe("<svg/>");
+    expect(decodeAttribute(named.html, '<script crossorigin src="')).toContain("f();");
+    expect(named.html).toContain('"https://projekt.invalid/a%20b.js":');
   });
 });

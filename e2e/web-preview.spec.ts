@@ -638,3 +638,46 @@ test("Web: missing files and blocked content are explained and disappear once co
   await replaceFile(page, "index.html", "<h1>Titel</h1>");
   await expect(output).not.toContainText("logo.png");
 });
+
+test("Web: pages in folders name the files that they mean, and folder links open index.html", async ({
+  page,
+}) => {
+  const output = await runProject(
+    page,
+    '<!-- <head> --><!doctype html><html lang="fr"><h1>Start</h1><a href="seiten/info.html">Info</a><script src="app.js"></script>',
+    `document.querySelector("h1").append(" " + document.compatMode + " " + document.documentElement.lang);
+const fehler = new TypeError("app");
+fehler.stack = "global code@app.js:1:1"; // like Safari
+class KontoFehler extends Error {
+  constructor(text) { super(text); this.name = "KontoFehler"; }
+}
+console.log(fehler, new KontoFehler("leer"));`,
+    {
+      "logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>',
+      "seiten/info.html": `<!doctype html><html><head><link rel="stylesheet" href="/weg.css"></head><body><h1>Info</h1>
+<img src="../oben.png"><img src="oben.png"><img src="unten.png"><video src="../film.mp4"></video><a href="../">Start</a> <a href="https://example.org/a.pdf" download>PDF</a>
+<script>const namen = ["../logo.svg"]; const bild = new Image(); bild.src = namen[0]; document.body.append(bild);</script></body></html>`,
+    },
+  );
+  const preview = innerPreview(page);
+  await expect(preview.locator("h1")).toHaveText("Start CSS1Compat fr");
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("TypeError: app");
+  await expect(output).toContainText("KontoFehler: leer");
+  await expect(output).not.toContainText(" Error: leer");
+  await showTab(page, "Vorschau");
+  await preview.getByRole("link", { name: "Info" }).click();
+  await expect(preview.locator("h1")).toHaveText("Info");
+  await preview.getByRole("link", { name: "PDF" }).click();
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("nicht öffnen: https://example.org/a.pdf");
+  for (const path of ["weg.css", "oben.png", "seiten/oben.png", "seiten/unten.png", "film.mp4"]) {
+    await expect(output).toContainText(`Die Datei „${path}“ gibt es im Projekt nicht.`);
+  }
+  await expect(output).toContainText("Die Datei „logo.svg“ gibt es im Projekt.");
+  await expect(output).not.toContainText("„seiten/logo.svg“");
+  await expect(output).not.toContainText("„seiten/film.mp4“");
+  await showTab(page, "Vorschau");
+  await preview.getByRole("link", { name: "Start" }).click();
+  await expect(preview.locator("h1")).toHaveText("Start CSS1Compat fr");
+});

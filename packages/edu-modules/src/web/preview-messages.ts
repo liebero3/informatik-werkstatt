@@ -47,7 +47,7 @@ export function describeLoadProblem(
     return "Das Formular wird in der Vorschau nicht abgeschickt. Verarbeite die Eingaben mit JavaScript und rufe event.preventDefault() auf.";
   }
   if (directive === "connect-src") {
-    return `JavaScript kann in der Vorschau keine Daten nachladen: ${path ?? address}`;
+    return `JavaScript kann in der Vorschau keine Daten nachladen: ${address}`;
   }
   if (directive === "frame-src") {
     return "Die Vorschau kann keine anderen Seiten einbetten (<iframe>).";
@@ -56,7 +56,7 @@ export function describeLoadProblem(
     return `Inhalte aus dem Internet sind in der Vorschau gesperrt: ${address}`;
   }
   if (!files.some((f) => f.path === path)) {
-    return describeMissingFile(path, files);
+    return describeMissingFile(path || address, files);
   }
   return /\.m?js$/i.test(path)
     ? `Die Datei „${path}“ gibt es im Projekt, aber die Vorschau kann sie an dieser Stelle nicht laden. Binde sie direkt in der HTML-Datei ein.`

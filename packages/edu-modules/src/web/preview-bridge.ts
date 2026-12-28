@@ -39,10 +39,13 @@ function previewBridge(runId: number): void {
         return String(x);
       }
       if (x instanceof Error) {
-        // Safari leaves the message out of the stack.
+        // Chromium starts the stack with a title, Safari does not. That title is also outdated if the
+        // program changes `name`, so only the calls are taken from there.
         // A file whose name contains a space appears in it with its whole content as a `data:` URL.
         const stack = (x.stack ?? "").replace(/data:[^:\s]+/g, "…");
-        return stack.includes(x.message) ? stack : `${String(x)}\n${stack}`;
+        const title = String(x);
+        const calls = stack.slice(Math.max(0, stack.search(/^ +at /m)));
+        return calls.startsWith(title) ? calls : `${title}\n${calls}`;
       }
       if (x instanceof Node) {
         // The start tag is enough to recognize an element.
@@ -88,14 +91,18 @@ function previewBridge(runId: number): void {
     };
   }
 
-  const reportedUrls = new Set<string>();
+  const reportedAddresses = new Set<string>();
   /** Blocked elements cause two events and `fetch` in a loop many: report every address once. */
-  const reportLoadProblem = (url: unknown, name: string | null, directive?: string): void => {
-    if (typeof url === "string" && /^https?:/.test(url) && !reportedUrls.has(url)) {
-      reportedUrls.add(url);
-      postLimited("load", name ?? url, { directive });
+  const reportLoadProblem = (url: unknown, address: string, directive?: string): void => {
+    if (typeof url === "string" && /^https?:/.test(url) && !reportedAddresses.has(address)) {
+      reportedAddresses.add(address);
+      postLimited("load", address, { directive });
     }
   };
+  const urlOf = (el: any): unknown => el.src || el.href;
+  /** The address as written in the page. The resolved one does not reveal a leading `../`. */
+  const writtenAddress = (el: Element): string =>
+    el.getAttribute("src") ?? el.getAttribute("href") ?? "";
 
   addEventListener(
     "error",
@@ -107,8 +114,8 @@ function previewBridge(runId: number): void {
           col: event.colno,
         });
       } else if ((event as Event).target instanceof Element) {
-        const el = (event as Event).target as HTMLImageElement & HTMLLinkElement;
-        reportLoadProblem(el.src || el.href, el.getAttribute("src") ?? el.getAttribute("href"));
+        const el = (event as Event).target as Element;
+        reportLoadProblem(urlOf(el), writtenAddress(el));
       }
     },
     true,
@@ -118,13 +125,17 @@ function previewBridge(runId: number): void {
     // Relative addresses are resolved against the address of the sandbox page.
     const sandboxFolder = new URL(".", document.baseURI).href;
     const url = event.blockedURI;
-    reportLoadProblem(url, url.replace(sandboxFolder, ""), event.effectiveDirective);
+    const el = [...document.querySelectorAll("[src],[href]")].find((e) => urlOf(e) === url);
+    reportLoadProblem(
+      url,
+      el ? writtenAddress(el) : url.replace(sandboxFolder, ""),
+      event.effectiveDirective,
+    );
   });
 
   // The sandbox blocks every navigation, which would leave an empty preview.
   addEventListener("click", (event) => {
-    const link =
-      event.target instanceof Element ? event.target.closest(":any-link:not([download])") : null;
+    const link = event.target instanceof Element ? event.target.closest(":any-link") : null;
     const href = (link?.getAttribute("href") ?? "").trim();
     if (link === null || event.defaultPrevented || /^javascript:/i.test(href)) {
       return;

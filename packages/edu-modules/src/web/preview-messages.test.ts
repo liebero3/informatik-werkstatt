@@ -15,6 +15,7 @@ describe("messages about files, blocked content and links of the web preview", (
     expect(load("ap.js")).toBe("Die Datei „ap.js“ gibt es im Projekt nicht. Meinst du „app.js“?");
     expect(load("styles.css")).toContain("Meinst du „css/style.css“?");
     expect(load("Logo.svg")).toContain("Meinst du „logo.svg“?");
+    expect(load("", "", "./")).toBe("Die Datei „./“ gibt es im Projekt nicht.");
     expect(load("bild.png")).toBe("Die Datei „bild.png“ gibt es im Projekt nicht.");
   });
 
