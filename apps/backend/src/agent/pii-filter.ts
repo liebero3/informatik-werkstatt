@@ -154,15 +154,15 @@ const ACCOUNT_PART_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 const WORD_AT_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/uy;
 /** Between the words of one name: `Anna Bauer`, `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `Lia D'Angelo`. */
 const NAME_GAP_RE = new RegExp(
-  String.raw`^(?:[ \t\u00a0]{0,3}[,.]?[ \t\u00a0]{0,3}|[_-]|[ \u00a0][a-z]['’]` +
-    String.raw`|[ \u00a0_-](?!(?:und|and)[ \u00a0_-])(?:(?:${PARTICLES.replaceAll(" ", "|")})[ \u00a0_-]){1,3})$`,
-  "i",
+  String.raw`^(?:[\t\p{Zs}]{0,3}[,.]?[\t\p{Zs}]{0,3}|[_-]|\p{Zs}[a-z]['’]` +
+    String.raw`|[\p{Zs}_-](?!(?:und|and)[\p{Zs}_-])(?:(?:${PARTICLES.replaceAll(" ", "|")})[\p{Zs}_-]){1,3})$`,
+  "iu",
 );
 /** "A. Bauer", "A., Bauer", "A._Bauer", but not "anna - B.x" */
 const INITIAL_BEFORE_RE =
-  /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.(?:[ \t\u00a0]{0,3},?[ \t\u00a0]{0,3}|[_-])$/u;
+  /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.(?:[\t\p{Zs}]{0,3},?[\t\p{Zs}]{0,3}|[_-])$/u;
 /** "Anna B.", "Bauer, A."; the dot stays. */
-const INITIAL_BEHIND_RE = /^(?=[^\p{L}])(?:[ \t\u00a0]{0,3},?[ \t\u00a0]{0,3}|[_-])\p{Lu}\p{M}*(?=\.)/u;
+const INITIAL_BEHIND_RE = /^(?=[^\p{L}])(?:[\t\p{Zs}]{0,3},?[\t\p{Zs}]{0,3}|[_-])\p{Lu}\p{M}*(?=\.)/u;
 /** Begins with a letter or digit: `--` and `<!--` in front of an address are comment marks. */
 const EMAIL_RE =
   /[\p{L}\p{N}_][\p{L}\p{M}\p{N}._%+-]{0,63}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
@@ -245,7 +245,7 @@ export class NameIndex {
       for (const count of this.accountParts.get(canonical(text.slice(start, end))) ?? []) {
         const last = parts[first + count - 1];
         const person = last && this.accounts.get(canonical(text.slice(start, last.end)));
-        if (last !== undefined && person !== undefined) {
+        if (last !== undefined && person !== undefined && !isPartOfNumber(text, start, last.end)) {
           found.push({ start, end: last.end, person });
           first += count - 1;
           break;
@@ -475,13 +475,26 @@ function readLetterEscape(escape: string): string {
       : "ß";
 }
 
+/** Blanks numbers: an account such as `123456` may be one, but `person1` without quotes is no JSON. */
+function blankJsonNumbers(stored: string): string {
+  try {
+    JSON.parse(stored);
+  } catch {
+    return stored;
+  }
+  return stored.replace(/"(?:[^"\\]+|\\.)*"|[-+.\w]+/g, (token) =>
+    token.startsWith('"') ? token : "\0".repeat(token.length),
+  );
+}
+
 /**
  * The text a reader sees, with composed letters. JSON files contain other files: each of their
  * strings becomes lines of its own, so that nothing is taken for a name across the end of a string.
  */
 function readable(stored: string, path: string): DecodedText {
-  const plainText: DecodedText = { text: stored, offsets: undefined };
-  const outer = /\.json$/i.test(path)
+  const isJson = /\.json$/i.test(path);
+  const plainText = { text: isJson ? blankJsonNumbers(stored) : stored, offsets: undefined };
+  const outer = isJson
     ? decode(plainText, JSON_SYNTAX_RE, (found) => (found === '"' ? "\n" : readJsonEscape(found)))
     : plainText;
   const letters = decode(outer, LETTER_ESCAPE_RE, readLetterEscape);
@@ -888,9 +901,10 @@ function personsBeside(
   position: number,
 ): ReadonlyMap<number, number> {
   const people = new Map<number, number>();
-  let own: ReadonlyMap<number, string> | undefined;
   for (const step of [-1, 1]) {
     let weight = NEXT_TO_EACH_OTHER;
+    // Words of somebody else in between end the name: `for max in lang` with an Anna In.
+    let own = names[position]!.entries;
     for (let distance = 1; distance <= 3; distance += 1) {
       const near = names[position + step * (distance - 1)]!;
       const other = names[position + step * distance];
@@ -899,15 +913,23 @@ function personsBeside(
         break;
       }
       weight = gap!.includes(",") ? 1 : weight;
-      own ??= new Map(names[position]!.entries.map(({ person, word }) => [person, word]));
-      for (const { person, word } of other.entries) {
-        if (own.has(person) && own.get(person) !== word) {
-          people.set(person, (people.get(person) ?? 0) + weight);
-        }
+      own = own.filter(({ person, word }) =>
+        other.entries.some((entry) => entry.person === person && entry.word !== word),
+      );
+      for (const person of new Set(own.map((entry) => entry.person))) {
+        people.set(person, (people.get(person) ?? 0) + weight);
       }
     }
   }
   return people;
+}
+
+/** The 2026 of `28.12.2026` and the 1234 of `1234.56` are no account. */
+function isPartOfNumber(text: string, start: number, end: number): boolean {
+  return (
+    /^\p{N}+$/u.test(text.slice(start, end)) &&
+    (/\p{N}\.$/u.test(text.slice(Math.max(0, start - 2), start)) || /^\.\p{N}/u.test(text.slice(end, end + 2)))
+  );
 }
 
 /** True inside of hashes and colours: the "ada" of `7f1ada20c9`, but not that of `Ada10b`. */
@@ -915,7 +937,8 @@ function isPartOfId(text: string, word: NameWord): boolean {
   const before = /[\p{L}\p{N}]{0,64}$/u.exec(text.slice(Math.max(0, word.start - 64), word.start))![0];
   const after = /^[\p{L}\p{N}]{0,64}/u.exec(text.slice(word.end, word.end + 64))![0];
   const run = before + word.raw + after;
-  if (before + after === "" || !/^[0-9a-f]+$/i.test(run)) {
+  const isWritten = /^[A-Z][a-z]+$/.test(word.raw);
+  if (isWritten || before + after === "" || !/^[0-9a-f]+$/i.test(run)) {
     return false;
   }
   const isColour =

@@ -88,6 +88,7 @@ function randomPeople(): readonly Member[] {
           account,
           `${account}@schule.example`,
           `s12345${index}`,
+          `12345${index}`,
           `${first.charAt(0)}.${lettersIn(last).join("")}`,
         ]),
         display_name: pick([`${first} ${last}`, `${last}, ${first}`, `Frau ${last}, ${first} (Klasse 10b)`]),
@@ -183,7 +184,9 @@ function randomFile(people: readonly Member[], names: boolean, index: number): S
   if (extension === "py" || below(3) > 0) {
     return { path: `${stem}.${extension}`, content };
   }
-  const project = { entryHtml: `${stem}.html`, files: [{ path: `${stem}.html`, content }] };
+  const files = [{ path: `${stem}.html`, content }];
+  // Numbers may look like an account, but have to stay numbers.
+  const project = { entryHtml: `${stem}.html`, files, sizes: [123_450 + below(4), -123_451, true, null] };
   return { path: `${stem}.web.json`, content: JSON.stringify(project, null, pick([0, 2])) };
 }
 

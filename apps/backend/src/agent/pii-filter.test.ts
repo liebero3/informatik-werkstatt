@@ -1073,6 +1073,43 @@ describe("pseudonymising submissions", () => {
     expect(show("Bauer, A. Schmidt", 1, ["Anna", "Bauer"], ["Anton", "Schmidt"])).toBe("Nachname1. Nachname2");
   });
 
+  it("keeps numbers in JSON that look like an account", () => {
+    const people = [
+      { ...person(1, "Anna", "Bauer"), username: "1024" },
+      { ...person(2, "Tim", "Kern"), username: "tim.k", email: "10042@schule.example" },
+      { ...person(3, "Mia", "Falk"), username: "1e1000" },
+    ];
+    const show = (path: string, content: string) => redactAll([{ path, content }], 1, people)[0]!.content;
+    const numbers = '"x":1024, "y" : -1024,"z":[1024,10042, 1e1000,null]';
+    expect(show("a.json", `{${numbers},"1024":"1024 \\"1024\\" 10042 Anna","b":"1e1000"}`)).toBe(
+      `{${numbers},"person1":"person1 \\"person1\\" person2 Person1","b":"person3"}`,
+    );
+    expect(show("a.json", "2024")).toBe("2024");
+    // A broken file is only a text.
+    expect(show("a.json", '{"x": 1024, Anna}')).toBe('{"x": person1, Person1}');
+    expect(show("a.txt", "Konto 1024. 1024.5 und 3.1024")).toBe("Konto person1. 1024.5 und 3.1024");
+  });
+
+  it("does not look for the other half of a name behind somebody else's", () => {
+    const names = [["Max", "Lang"], ["Bo", "Li"], ["Anna", "In"], ["Tim", "Min"], ["Lisa", "Is"], ["Ben", "Not"], ["Max-Moritz", "Link"]];
+    const people = names.map(([first, last], index) => person(index + 1, first!, last!));
+    for (const text of [
+      "for max in lang: pass", "if max is not lang: pass", "SELECT MAX, MIN, LANG FROM t", "for bo in li: pass",
+    ]) {
+      expect(redactAll([{ path: "max_in_lang.py", content: text }], 1, people)[0]).toMatchObject({ path: "max_in_lang.py", content: text });
+    }
+    expect(redactAll([{ path: "a.txt", content: "max-moritz link; MAX LANG" }], 1, people)[0]!.content).toBe(
+      "person2-person2 nachname2; PERSON1 NACHNAME1",
+    );
+  });
+
+  it("tells a name from a colour and knows all kinds of spaces", () => {
+    const people = [person(1, "Ada", "Bauer")];
+    expect(redactAll([{ path: "a.py", content: "#Ada1 #Ada #ada1 #ada5b0 7f1ada20c9; Ada\u202fB.; A.\u2009Bauer" }], 1, people)[0]!.content).toBe(
+      "#Person1_1 #Person1 #ada1 #ada5b0 7f1ada20c9; Person1.; Nachname1",
+    );
+  });
+
   it("takes no operator for a part of the name", () => {
     const people = [person(1, "Anna", "Bauer"), person(2, "Tim", "To"), person(3, "Mia", "Li")];
     const text = "anna - B.x; A. - Anna; Anna, - B.x; Anna___B.x; A. ToString(); A. LiTest; fooLi A.";
