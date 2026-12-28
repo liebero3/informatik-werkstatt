@@ -61,7 +61,9 @@ export class NullMessages {
   }
 
   private methodText(method: MethodSymbol, receiverType: JavaType | null): string {
-    const owner = !method.isStatic && receiverType?.kind === "class" ? receiverType.name : method.className;
+    // The method can also belong to an interface next to the class, e.g. to `I` in `A & I`.
+    const isFromReceiver = receiverType?.kind === "class" && this.model.isSubtype(receiverType.name, method.className);
+    const owner = !method.isStatic && isFromReceiver ? receiverType.name : method.className;
     const params = method.params.map((p) => this.typeText(p.type)).join(", ");
     return `${this.classNames.get(owner) ?? owner}.${method.name}(${params})`;
   }

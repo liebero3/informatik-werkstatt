@@ -30,6 +30,15 @@ import {
   type GridWorldDocument,
 } from "@oide/stage/core";
 import {
+  MAX_STAGE_BYTES,
+  packetBytes,
+  PLOT_POINT_BYTES,
+  RECORD_BYTES,
+  STAGE_OBJECT_BYTES,
+  textBytes,
+  TOO_MUCH_ON_STAGE_MESSAGE,
+} from "../stage/stage-memory.js";
+import {
   collectStagePacketTransferables,
   isDedicatedWorkerGlobalScope,
   resolveJavaRunLimits,
@@ -40,30 +49,6 @@ import {
   type JavaExecRunPayload,
   type WorkerSourceFile,
 } from "./protocol.js";
-
-/** Most memory for everything a program draws or labels, as kept by the stages and as sent on. */
-const MAX_STAGE_BYTES = 512 * 1024 * 1024;
-const TOO_MUCH_ON_STAGE_MESSAGE =
-  "Das Programm hat zu viele Bilder, Diagramme oder Beschriftungen erzeugt. Vielleicht enthält es eine Endlosschleife.";
-/** Rough fixed cost of one canvas or plot. */
-const STAGE_OBJECT_BYTES = 8 * 1024;
-/** Rough cost of one packet or plot series besides its data. */
-const RECORD_BYTES = 512;
-const PLOT_POINT_BYTES = 32;
-
-function textBytes(...texts: readonly (string | undefined)[]): number {
-  return texts.reduce((sum, text) => sum + (text?.length ?? 0) * 2, 0);
-}
-
-function packetBytes(packet: CommandBatchPacket): number {
-  return (packet.rasters ?? []).reduce(
-    (sum, raster) => sum + raster.byteLength,
-    RECORD_BYTES +
-      packet.ops.byteLength +
-      packet.floats.byteLength +
-      textBytes(...packet.strings),
-  );
-}
 
 function buildJavaSourceInputs(
   source: string,

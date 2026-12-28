@@ -24,6 +24,7 @@ import {
   TYPE_NULL,
   TYPE_OBJECT,
   upperBound,
+  withInterfaces,
   type ClassType,
   type JavaType,
   type TypeRelations,
@@ -92,34 +93,44 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
   const shared = hierarchy
     .superNames(first)
     .filter((name) => name !== "Object" && boxed.every((t) => hierarchy.asSuper(t, name) !== null));
-  const name = shared.find((n) => !hierarchy.isInterface(n)) ?? shared[0];
-  if (name === undefined || !isUsable(name)) return TYPE_OBJECT;
+  // The nearest class and the nearest interfaces: `Dog` and `Cat` can both be an `Animal` and a `Pet`.
+  const nearest = shared.filter((name) => isUsable(name) && !shared.some((o) => o !== name && hierarchy.isSubclass(o, name)));
+  const isSharedClass = nearest.some((name) => !hierarchy.isInterface(name));
+  // That numbers are `Comparable`, too, is of no use: only with the same class.
+  const names = isSharedClass && boxed.every(isWrapperType) ? nearest.slice(0, 1) : nearest;
+  const [name, ...alsoIs] = names.map((n) => asShared(boxed, n, hierarchy, depth, place));
+  if (name === undefined) return TYPE_OBJECT;
+  if (alsoIs.length > 0) return withInterfaces(name, alsoIs);
   // Java names `Serializable` before `Comparable`, which the workshop does not know.
   const isEnum = boxed.map((t) => hierarchy.isEnum(t.name));
   const isMixture =
-    name === shared[0] && hierarchy.isInterface(name) &&
+    hierarchy.isInterface(name.name) &&
     !isEnum.every(Boolean) &&
     boxed.every((t, i) => isEnum[i] || isStringType(t) || isWrapperType(t));
-  const mark = (type: JavaType): JavaType => (isMixture ? ({ ...type, isMixture } as JavaType) : type);
-  const seen = boxed.map((t) => hierarchy.asSuper(t, name)!);
+  return isMixture ? { ...name, isMixture } : name;
+}
+
+/** Of `Box` and `Box<?>`, the first one counts for `c ? a : b`, but between `<` and `>` it is always the raw one. */
+function rawFirst(types: readonly JavaType[], hierarchy: TypeHierarchy): readonly JavaType[] {
+  const isRaw = (t: JavaType): boolean => t.kind === "class" && t.typeArgs === undefined && hierarchy.limitsOf(t).length > 0;
+  return [...types.filter(isRaw), ...types.filter((t) => !isRaw(t))];
+}
+
+/** `types`, which all belong to the class or interface `name`, as the type they have in common. */
+function asShared(types: readonly ClassType[], name: string, hierarchy: TypeHierarchy, depth: number, place: "value" | "typeParam"): ClassType {
+  const seen = types.map((t) => hierarchy.asSuper(t, name)!);
   const { typeArgs: args, outer } = seen[0]!;
-  if (args === undefined || seen.some((t) => t.typeArgs === undefined)) return mark(makeClassType(name));
+  if (args === undefined || seen.some((t) => t.typeArgs === undefined)) return makeClassType(name);
   const ownCount = args.length - outerParamCount(outer);
-  return mark(
-    makeClassType(
-      name,
-      args.map((arg, i) => {
-        // Of `Chain<String>.Node` and `Chain<Integer>.Node` Java takes the first one.
-        if (i >= ownCount) return arg;
-        const all = seen.map((t) => t.typeArgs![i]!);
-        if (all.every((other) => sameType(arg, other))) return arg;
-        const bound = depth > 0 ? commonSuperType(all.map(upperBound), hierarchy, depth - 1, place) : TYPE_OBJECT;
-        return { kind: "wildcard", bound: sameType(bound, TYPE_OBJECT) ? null : bound, isLower: false };
-      }),
-      undefined,
-      outer,
-    ),
-  );
+  const typeArgs = args.map((arg, i): JavaType => {
+    // Of `Chain<String>.Node` and `Chain<Integer>.Node` Java takes the first one.
+    if (i >= ownCount) return arg;
+    const all = seen.map((t) => t.typeArgs![i]!);
+    if (all.every((other) => sameType(arg, other))) return arg;
+    const bound = depth > 0 ? commonSuperType(rawFirst(all.map(upperBound), hierarchy), hierarchy, depth - 1, place) : TYPE_OBJECT;
+    return { kind: "wildcard", bound: sameType(bound, TYPE_OBJECT) ? null : bound, isLower: false };
+  });
+  return makeClassType(name, typeArgs, undefined, outer);
 }
 
 export interface InferableParam {

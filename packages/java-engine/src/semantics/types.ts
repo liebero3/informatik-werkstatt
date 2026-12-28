@@ -36,6 +36,8 @@ export interface ClassType {
   readonly typeArgs?: readonly JavaType[];
   /** The generic classes around an inner class, from the inside to the outside. */
   readonly outer?: readonly OuterClass[];
+  /** Other interfaces of the value: `c ? dog : cat` can be an `Animal` and a `Pet` at once (JLS §4.9). */
+  readonly alsoIs?: readonly ClassType[];
   /** The value has the unknown type with this `limit`, as `box.value` of a `Box<?>` has. */
   readonly limitOf?: () => JavaType;
   /** `key` of the type parameter this type is. */
@@ -170,6 +172,43 @@ export function makeClassType(
   };
 }
 
+export function withInterfaces(type: ClassType, alsoIs: readonly ClassType[]): ClassType {
+  return alsoIs.length > 0 ? { ...type, alsoIs } : type;
+}
+
+/** The type and its other interfaces one by one. Whoever looks for what a value can do or fits needs all of them. */
+export function allTypesOf(type: JavaType): readonly JavaType[] {
+  if (type.kind !== "class" || type.alsoIs === undefined) return [type];
+  const { alsoIs, ...first } = type;
+  return [first, ...alsoIs];
+}
+
+/** `A` for `A & I`, also as what is stored in an array. */
+export function withoutInterfaces(type: JavaType): JavaType {
+  if (type.kind !== "array") return allTypesOf(type)[0]!;
+  const element = withoutInterfaces(type.element);
+  return element === type.element ? type : { ...type, element };
+}
+
+/** The names of the class and the interfaces in which the members of a value are. */
+export function classNamesOf(type: JavaType): readonly string[] {
+  return allTypesOf(type).flatMap((t) => (t.kind === "class" ? [t.name] : []));
+}
+
+/** The one of `allTypesOf(type)` that has the members of the class `className`. */
+export function typeWithMembersOf(
+  type: JavaType,
+  className: string,
+  isSubclass: (sub: string, sup: string) => boolean,
+): ClassType | undefined {
+  return allTypesOf(type).find((t): t is ClassType => t.kind === "class" && isSubclass(t.name, className));
+}
+
+/** Not for `A & I`, `T extends A` or `? extends A`: those are no `A` and have no `private` members (JLS §4.4, §4.9). */
+export function isClassItself(type: JavaType): boolean {
+  return type.kind === "class" && type.alsoIs === undefined && type.typeParam === undefined && type.limitOf === undefined;
+}
+
 /** The types of the values between which `c ? a : b` or `switch` chooses, if they go to its place one by one. */
 export function choicesOf(type: JavaType): readonly JavaType[] | undefined {
   return type.kind === "class" || type.kind === "primitive" || type.kind === "array" ? type.choices : undefined;
@@ -210,6 +249,10 @@ export function substituteTypeParams(
     return { ...type, bound };
   }
   if (type.kind === "class") {
+    if (type.alsoIs !== undefined) {
+      const [first, ...alsoIs] = allTypesOf(type).map((t) => substituteTypeParams(t, subst));
+      return withInterfaces(first as ClassType, alsoIs as ClassType[]);
+    }
     if (type.typeParam !== undefined) {
       const mapped = subst.get(type.typeParam);
       if (mapped !== undefined) return mapped;
@@ -267,7 +310,7 @@ export function mentionsTypeParam(type: JavaType, keys: ReadonlySet<string>): bo
     case "class":
       return (
         (type.typeParam !== undefined && keys.has(type.typeParam)) ||
-        (type.typeArgs ?? []).some((arg) => mentionsTypeParam(arg, keys))
+        [...(type.typeArgs ?? []), ...(type.alsoIs ?? [])].some((part) => mentionsTypeParam(part, keys))
       );
     default:
       return false;
@@ -278,7 +321,7 @@ export function mentionsTypeParam(type: JavaType, keys: ReadonlySet<string>): bo
 export function hasFixedType(type: JavaType): boolean {
   if (type.kind === "array") return hasFixedType(type.element);
   if (type.kind === "wildcard") return type.fixed !== undefined || (type.bound !== null && hasFixedType(type.bound));
-  return type.kind === "class" && (type.typeArgs ?? []).some(hasFixedType);
+  return type.kind === "class" && [...(type.typeArgs ?? []), ...(type.alsoIs ?? [])].some(hasFixedType);
 }
 
 export function isStringType(t: JavaType): boolean {
@@ -349,11 +392,15 @@ function describeInnerClass(name: string, typeArgs: readonly JavaType[], outer: 
 
 /** The type as learners write it: `ArrayList<String>`, `T`. */
 export function describeType(t: JavaType): string {
-  if (t.kind === "array") return `${describeType(t.element)}[]`;
+  if (t.kind === "array") {
+    const element = describeType(t.element);
+    return allTypesOf(t.element).length > 1 ? `(${element})[]` : `${element}[]`;
+  }
   if (t.kind === "wildcard") {
     return t.bound === null ? "?" : `? ${t.isLower ? "super" : "extends"} ${describeType(t.bound)}`;
   }
   if (t.kind !== "class") return typeToString(t);
+  if (t.alsoIs !== undefined) return allTypesOf(t).map(describeType).join(" & ");
   if (t.typeParam !== undefined) return typeParamName(t.typeParam);
   const name = simpleClassName(t);
   return t.typeArgs === undefined ? name : describeInnerClass(name, t.typeArgs, t.outer ?? []);
@@ -386,11 +433,11 @@ export function sameType(a: JavaType, b: JavaType): boolean {
   if (a.kind !== "class" || b.kind !== "class") return typesEqual(a, b);
   if (a.typeParam !== b.typeParam) return false;
   if (a.typeParam !== undefined) return true;
-  return (
-    typesEqual(a, b) &&
-    a.typeArgs?.length === b.typeArgs?.length &&
-    (a.typeArgs ?? []).every((arg, i) => sameType(arg, b.typeArgs![i]!))
-  );
+  return typesEqual(a, b) && areSameTypes(a.typeArgs, b.typeArgs) && areSameTypes(a.alsoIs, b.alsoIs);
+}
+
+export function areSameTypes(a: readonly JavaType[] = [], b: readonly JavaType[] = []): boolean {
+  return a.length === b.length && a.every((type, i) => sameType(type, b[i]!));
 }
 
 /** What the rules for types need to know about the classes of the program. */
@@ -424,7 +471,7 @@ export function upperBound(arg: JavaType): JavaType {
 function mentionsUnknown(type: JavaType): boolean {
   if (type.kind === "array") return mentionsUnknown(type.element);
   if (type.kind === "wildcard") return type.origin !== undefined || (type.bound !== null && mentionsUnknown(type.bound));
-  return type.kind === "class" && type.typeArgs?.some(mentionsUnknown) === true;
+  return type.kind === "class" && [...(type.typeArgs ?? []), ...(type.alsoIs ?? [])].some(mentionsUnknown);
 }
 
 /**
@@ -432,7 +479,10 @@ function mentionsUnknown(type: JavaType): boolean {
  * an `ArrayList<? extends Number>`, which takes other lists of numbers, too (JLS §4.10.5, §14.4.1).
  */
 export function typeOfVar(type: JavaType): JavaType {
-  return withoutUnknowns(type, type.kind === "class" && type.limitOf !== undefined ? [type.limitOf] : []);
+  if (type.kind === "array") return { ...type, element: typeOfVar(type.element) };
+  if (type.kind !== "class" || type.limitOf === undefined) return withoutUnknowns(type, []);
+  const { limitOf, ...known } = type;
+  return withoutUnknowns(known, [limitOf]);
 }
 
 /** `open`: the limits the type is already part of, as in `class Tree<T extends ArrayList<T>>`. */
@@ -441,9 +491,13 @@ function withoutUnknowns(type: JavaType, open: readonly (() => JavaType)[]): Jav
     const element = withoutUnknowns(type.element, open);
     return element === type.element ? type : { ...type, element };
   }
-  if (type.kind !== "class" || type.typeArgs?.some(mentionsUnknown) !== true) return type;
+  if (type.kind !== "class" || !mentionsUnknown(type)) return type;
+  if (type.alsoIs !== undefined) {
+    const [first, ...alsoIs] = allTypesOf(type).map((t) => withoutUnknowns(t, open));
+    return withInterfaces(first as ClassType, alsoIs as ClassType[]);
+  }
   const extending = (bound: JavaType): JavaType => ({ kind: "wildcard", bound, isLower: false });
-  const typeArgs = type.typeArgs.map((arg): JavaType => {
+  const typeArgs = type.typeArgs?.map((arg): JavaType => {
     if (!mentionsUnknown(arg)) return arg;
     if (arg.kind !== "wildcard") return extending(withoutUnknowns(arg, open));
     const { limit } = arg;
@@ -451,13 +505,14 @@ function withoutUnknowns(type: JavaType, open: readonly (() => JavaType)[]): Jav
     const upper = withoutUnknowns(upperBound(arg), limit === undefined ? open : [...open, limit]);
     return sameType(upper, TYPE_OBJECT) ? { kind: "wildcard", bound: arg.bound, isLower: arg.isLower } : extending(upper);
   });
-  return { ...type, typeArgs };
+  return { ...type, ...(typeArgs !== undefined ? { typeArgs } : {}) };
 }
 
 /** `Stall<?>` and `Stall<? extends Tier>` are the same for a `class Stall<T extends Tier>` (JLS §4.5.1). */
 function isSameTypeArg(a: JavaType, b: JavaType, rel: TypeRelations): boolean {
   if (sameType(a, b)) return true;
   if (a.kind !== "class" || b.kind !== "class" || !typesEqual(a, b) || a.typeParam !== undefined || b.typeParam !== undefined) return false;
+  if (a.alsoIs !== undefined || b.alsoIs !== undefined) return false;
   const [aArgs, bArgs] = [a, b].map((type) => rel.asSuper(type, type.name)?.typeArgs);
   return (
     aArgs !== undefined && aArgs.length === bArgs?.length &&
@@ -490,6 +545,7 @@ export function isSubtypeOf(target: JavaType, source: JavaType, rel: TypeRelatio
   if (target.kind === "array" && source.kind === "array" && target.element.kind !== "primitive" && source.element.kind !== "primitive") {
     return isSubtypeOf(target.element, source.element, rel);
   }
+  if (target.kind === "class" && target.alsoIs !== undefined) return allTypesOf(target).every((t) => isSubtypeOf(t, source, rel));
   if (target.kind === "class" && target.typeArgs !== undefined && source.kind === "class" && !isOpen(source)) {
     if (rel.asSuper(source, target.name)?.typeArgs === undefined) return false;
   }
@@ -520,6 +576,7 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
   // `take(nothing(null))`: the call can still give an object of any class.
   if (source.kind === "class" && source.openness === "unknown" && source.typeArgs === undefined) return isReferenceType(target);
   if (target.kind === "class") {
+    if (target.alsoIs !== undefined) return allTypesOf(target).every((t) => isAssignableStrict(t, source, rel));
     if (target.typeParam !== undefined) {
       if (source.kind !== "class" || source.typeParam === undefined) return false;
       return (
@@ -622,7 +679,7 @@ export function erasedType(t: JavaType): JavaType {
     return element === t.element ? t : makeArrayType(element);
   }
   if (t.kind === "class" && t.isMixture === true) return TYPE_OBJECT;
-  if (t.kind !== "class" || (t.typeArgs === undefined && t.typeParam === undefined)) return settledType(t);
+  if (t.kind !== "class" || (t.typeArgs === undefined && isClassItself(t))) return settledType(t);
   return makeClassType(t.name);
 }
 
@@ -652,6 +709,10 @@ export function canCast(
   if (isNumericType(target) && isNumericType(source)) return true;
   if (isAssignable(target, source, rel)) return true;
   if (source.kind === "primitive" || source.kind === "null" || source.kind === "void") return false;
+  const [targets, sources] = [allTypesOf(target), allTypesOf(source)];
+  if (targets.length > 1 || sources.length > 1) {
+    return targets.every((t) => sources.every((s) => canCast(t, s, rel, isInterface, isFinalClass)));
+  }
   if (target.kind === "primitive") {
     // `(int) object` checks for an `Integer` and takes its value. Of a `T` it depends on what `T` extends.
     const from = withoutTypeParams(source, rel);

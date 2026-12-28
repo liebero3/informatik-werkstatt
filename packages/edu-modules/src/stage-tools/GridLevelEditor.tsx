@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type {
-  GridDirectionName,
-  GridWorldDocument,
-  GridWorldTheme,
+import {
+  tileNameToCode,
+  type GridDirectionName,
+  type GridWorldDocument,
+  type GridWorldTheme,
 } from "@oide/stage/core";
+import { gridTileColor } from "@oide/stage/renderer";
 import {
   createStarterMazeLevel,
   resizeGridLevel,
@@ -319,7 +321,10 @@ export function GridLevelEditor({
                 width: "12px",
                 height: "12px",
                 borderRadius: "3px",
-                background: swatch,
+                background:
+                  toolId === "floor" || toolId === "wall" || toolId === "water"
+                    ? gridTileColor(tileNameToCode(toolId), level.theme)
+                    : swatch,
                 border: "1px solid rgba(15, 23, 42, 0.35)",
                 display: "inline-block",
               }}
@@ -497,23 +502,19 @@ export function GridLevelEditor({
           const y = Math.floor(idx / level.cols);
           const hasRobot = primaryActor !== undefined && primaryActor.x === x && primaryActor.y === y;
 
-          let bg = "#f8fafc";
+          const bg = gridTileColor(tileNameToCode(cell.tile), level.theme);
           let fg = "#0f172a";
           let glyph = "";
 
           if (cell.tile === "wall") {
-            bg = "#334155";
             fg = "#f8fafc";
           } else if (cell.tile === "water") {
-            bg = "#56B4E9";
             fg = "#0f172a";
             glyph = "~";
           } else if (cell.tile === "goal") {
-            bg = "#009E73";
             fg = "#ffffff";
             glyph = "★";
           } else if (cell.tile === "start") {
-            bg = "#dbeafe";
             fg = "#0072B2";
           }
 

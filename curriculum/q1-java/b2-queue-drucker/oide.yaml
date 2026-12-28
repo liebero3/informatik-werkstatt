@@ -21,6 +21,7 @@ runtime:
       - nrw-linear
     mainClass: DruckerWarteschlange
 files:
+  statement: ./aufgabe.md
   starterDir: ./starter
   solutionDir: ./solution
   lockedRegions:

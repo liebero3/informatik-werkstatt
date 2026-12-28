@@ -2,6 +2,67 @@ import { describe, expect, it } from "vitest";
 import { analyzeProgram } from "./analyzer.js";
 
 describe("@oide/java-engine/semantics", () => {
+  // javac also takes `c.RED` and `h.c.RED`, against JLS §14.11.1: they look like values but Java never reads them.
+  it("only allows the name of the enum in front of a constant behind case", () => {
+    const codesFor = (label: string): readonly string[] =>
+      analyzeProgram([
+        {
+          uri: "ws:///Main.java",
+          source: `
+            enum Color { RED, BLUE }
+            class Holder { Color c; }
+            class Main { void f(Color c, Holder h) { switch (c) { case ${label}: break; case BLUE: } } }
+          `,
+        },
+      ]).diagnostics.map((d) => d.code);
+    for (const label of ["RED", "Color.RED", "(Color.RED)"]) expect(codesFor(label), label).toEqual([]);
+    for (const label of ["c.RED", "h.c.RED", "Color.BLUE.RED"]) expect(codesFor(label), label).toEqual(["J223"]);
+  });
+
+  it("copes with unfinished code", () => {
+    const programs = [
+      `class Pair<A, B> { A a; B b; }
+      class Same<T> extends Pair<T, T> { }
+      class Main {
+        void main(String[] args) {
+          Pair<String, Integer> p = new Pair<>();
+          Pair<String, Integer> q = new Pair<String, Integer>();
+          var x = args.length > 0 ? p : q;
+          var y = switch (args.length) { case 1 -> p; case 2 -> new Same<String>(); default -> new Pair<Object, String>(); };
+        }
+      }`,
+      `sealed interface Shape permits Circle, Square { double area(); }
+      record Circle(double r) implements Shape { Circle { if (r < 0) r = 0; } public double area() { return Math.PI * r * r; } }
+      non-sealed class Square implements Shape { final int a[] = {1, 2}; public double area() { return a[0] * a[1]; } }
+      enum Color { RED(1), BLUE(2); private final int n; Color(int n) { this.n = n; } }
+      @Deprecated(since = "1") class Main {
+        static <T> void main(final String... args) throws Exception {
+          Object o = new int[2][];
+          outer: for (int i = 0, j = 3; i < j; i++) { if (o instanceof final Shape s && s.area() > 1) continue outer; }
+          switch (Color.RED) { case RED, BLUE: System.out.println(o); break; default: assert false : "x"; }
+          int number = switch (Color.RED) { case RED -> 1; case Color.BLUE -> 2; };
+          try { synchronized (o) { o.<String>hashCode(); } } catch (Exception | Error e) { } finally { o = null; }
+        }
+      }`,
+    ];
+    const analyze = (source: string): unknown => analyzeProgram([{ uri: "ws:///Main.java", source }]);
+    for (const program of programs) {
+      for (const { 0: token, index } of program.matchAll(/\w+|"\w*"|[^\s\w]/g)) {
+        const before = program.slice(0, index);
+        const behind = program.slice(index + token.length);
+        for (const source of [before + token, before + behind]) {
+          expect(() => analyze(source), source).not.toThrow();
+        }
+      }
+      for (const { 0: list, index } of program.matchAll(/<[^<>;()]*>/g)) {
+        for (const shorter of ["", "<>", list.replace(/,.*/, ">")]) {
+          const source = program.slice(0, index) + shorter + program.slice(index + list.length);
+          expect(() => analyze(source), source).not.toThrow();
+        }
+      }
+    }
+  }, 30_000);
+
   it("indexes multi-file classes, inheritance, and method overloads", () => {
     const model = analyzeProgram([
       {
@@ -300,5 +361,13 @@ describe("@oide/java-engine/semantics", () => {
     const [first, ...others] = analyzeProgram([{ uri: "ws:///Box.java", source }]).diagnostics;
     expect(others).toEqual([]);
     expect(`${first!.code} ${first!.headline} ${first!.message}`).toContain(hint);
+  });
+
+  it("rejects a package in a file with methods outside of all classes", () => {
+    const model = analyzeProgram(
+      [{ uri: "ws:///Main.java", source: "package a;\nvoid main() { IO.println(1); }" }],
+      { compilationMode: "compact_source" },
+    );
+    expect(model.diagnostics.map((d) => d.headline)).toEqual(["'package' geht nur, wenn alles in einer Klasse steht."]);
   });
 });

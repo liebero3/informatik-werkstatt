@@ -60,11 +60,11 @@ import {
   diagNotAllowed,
   diagNotConstant,
   diagNotEnumConstant,
+  diagPrimitiveTypeArgument,
   diagRecursiveConstructor,
   diagOverloadAmbiguous,
   diagMisplacedWildcard,
   diagNoClassAsBound,
-  diagPrimitiveTypeArgument,
   diagPrivateMember,
   diagStaticFieldInEnum,
   diagStringEqualityWarning,
@@ -131,7 +131,7 @@ import {
   usesInterfaces,
   type JavaInterfaceName,
 } from "./java-interfaces.js";
-import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSwitchProblems, isEndlessLoop } from "./structure-rules.js";
+import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSealedProblems, findSwitchProblems, findVarProblem, isOwnName, type CodeLookup } from "./structure-rules.js";
 import { hasBody, MethodResolver, withTypeParamsOf, type Member } from "./method-resolution.js";
 import {
   binaryNumericPromotion,
@@ -150,6 +150,8 @@ import {
   isReferenceType,
   isStringType,
   isSubtypeOf,
+  classNamesOf,
+  isClassItself,
   isVoidType,
   isNumberType,
   isWrapperType,
@@ -181,6 +183,7 @@ import {
   TYPE_STRING,
   TYPE_VOID,
   typesEqual,
+  typeWithMembersOf,
   typeToString,
   unaryNumericPromotion,
   TYPE_NUMBER,
@@ -192,6 +195,7 @@ import {
   type Wildcard,
 } from "./types.js";
 import { findDeclaredTypeName, findDeclaredTypes, isTypeDeclaration } from "./declared-types.js";
+import { findSyntaxProblems } from "./syntax-rules.js";
 import { findUnsupportedSyntax, RESERVED_CLASS_NAMES } from "./unsupported-syntax.js";
 
 // ---------------------------------------------------------------------------
@@ -331,6 +335,13 @@ function isText(type: JavaType): boolean {
   return isStringType(type) && type.kind === "class" && type.typeParam === undefined;
 }
 
+/** Types that need no declaration, neither in the program nor in the library. */
+const BUILTIN_TYPES: ReadonlySet<string> = new Set([
+  ...BUILTIN_CLASSES,
+  // `System.in` next to an own class `InputStream`
+  "java.io.InputStream",
+]);
+
 /** From the narrowest to the widest. */
 const VISIBILITIES = ["private", "package", "protected", "public"] as const;
 export type Visibility = (typeof VISIBILITIES)[number];
@@ -369,6 +380,11 @@ export interface ClassSymbol {
   readonly isFinal: boolean;
   /** Declared `abstract`. */
   readonly isAbstract?: boolean;
+  /** `sealed` or `non-sealed` in front of the declaration. */
+  readonly openness?: "sealed" | "non-sealed" | null;
+  /** The names behind `permits`; `null` without that word. */
+  readonly permits?: readonly string[] | null;
+  readonly annotations?: readonly string[];
   readonly isRecord?: boolean;
   readonly isEnum?: boolean;
   readonly recordComponents?: readonly ParameterSymbol[];
@@ -646,6 +662,10 @@ export interface SemanticModel {
   constantOf(uri: FileUri, node: SyntaxNode): ConstantValue | null;
   /** Value of a constant variable like `static final int MAX = 10`, otherwise `null` (JLS §4.12.4). */
   constantOfField(field: FieldSymbol): ConstantValue | null;
+  /** Pattern variables that are in scope in this branch, body or operand because of the condition in front of it (JLS §6.3). */
+  patternVarsIn(uri: FileUri, node: SyntaxNode): readonly LocalVarSymbol[];
+  /** Pattern variables in the condition of this statement that are also in scope behind it (JLS §6.3.2). */
+  patternVarsBehind(uri: FileUri, stmt: SyntaxNode): readonly LocalVarSymbol[];
   /** Code of the class `fromClassName` may use the `private` members of `className`. */
   canAccessPrivate(fromClassName: string, className: string): boolean;
 }
@@ -747,6 +767,8 @@ function methodSignatureKey(name: string, params: readonly ParameterSymbol[]): s
 class LexicalScope {
   readonly parent: LexicalScope | null;
   readonly vars = new Map<string, LocalVarSymbol>();
+  /** Those of `vars` that come from the condition of an earlier statement. */
+  readonly patternNames = new Set<string>();
 
   constructor(parent: LexicalScope | null) {
     this.parent = parent;
@@ -1293,6 +1315,8 @@ interface ClassHeader {
   readonly superClassName: string | null;
   readonly interfaceNames: readonly string[];
   readonly superTypeArgs: ReadonlyMap<string, readonly JavaType[]>;
+  /** `null` without `permits`. */
+  readonly permits: readonly string[] | null;
   /** The type parameters that can be named in the class. */
   readonly inside: TypeParamScope;
 }
@@ -1372,14 +1396,38 @@ function visibilityOf(node: SyntaxNode): Visibility {
   return hasModifier(node, TokenKind.PublicKeyword) ? "public" : "package";
 }
 
-/** Methods every object has from `Object`, with the type they return. */
-const OBJECT_METHOD_TYPES: ReadonlyMap<string, JavaType> = new Map([
-  ["equals(Object)", TYPE_BOOLEAN],
-  ["hashCode()", TYPE_INT],
-  ["toString()", TYPE_STRING],
+/** `sealed` and `non-sealed` are not words of their own for the parser. */
+function opennessOf(node: SyntaxNode): "sealed" | "non-sealed" | null {
+  const words = findDirectChild(node, SyntaxKind.ModifierList)?.tokens().map((t) => t.text) ?? [];
+  if (!words.includes("sealed")) return null;
+  return words.includes("non") ? "non-sealed" : "sealed";
+}
+
+type Overridden = Pick<MethodSymbol, "className" | "returnType" | "typeParams" | "isStatic" | "isFinal" | "visibility">;
+
+function inObject(returnType: JavaType, rest: Pick<Overridden, "isFinal" | "visibility"> = {}): Overridden {
+  return { className: "Object", returnType, isStatic: false, visibility: "public", ...rest };
+}
+
+/** The methods every object has from `Object`. The workshop only runs some of them, see `OBJECT_METHODS`. */
+const DECLARED_IN_OBJECT: ReadonlyMap<string, Overridden> = new Map([
+  ["equals(Object)", inObject(TYPE_BOOLEAN)],
+  ["hashCode()", inObject(TYPE_INT)],
+  ["toString()", inObject(TYPE_STRING)],
+  ["clone()", inObject(TYPE_OBJECT, { visibility: "protected" })],
+  ["finalize()", inObject(TYPE_VOID, { visibility: "protected" })],
+  ["getClass()", inObject(TYPE_OBJECT, { isFinal: true })],
+  ["notify()", inObject(TYPE_VOID, { isFinal: true })],
+  ["notifyAll()", inObject(TYPE_VOID, { isFinal: true })],
+  ["wait()", inObject(TYPE_VOID, { isFinal: true })],
+  ["wait(long)", inObject(TYPE_VOID, { isFinal: true })],
+  ["wait(long,int)", inObject(TYPE_VOID, { isFinal: true })],
 ]);
 
-type Overridden = Pick<MethodSymbol, "className" | "returnType" | "isStatic" | "isFinal" | "visibility">;
+/** Those a class may replace and an interface may declare again without adding anything (JLS §9.2). */
+const PUBLIC_OBJECT_METHODS: ReadonlySet<string> = new Set(
+  [...DECLARED_IN_OBJECT].flatMap(([signature, m]) => (m.visibility === "public" && m.isFinal !== true ? [signature] : [])),
+);
 
 /**
  * Why `method`, which returns `own`, cannot take the place of `inherited` in objects of `cls`.
@@ -1393,8 +1441,8 @@ function findOverridingProblem(
   mayErase: boolean,
   isSubtype: TypeRelations,
 ): OverridingProblem | null {
-  if (method.isStatic !== inherited.isStatic) return { kind: "static", isStatic: method.isStatic };
   if (inherited.isFinal === true) return { kind: "final" };
+  if (method.isStatic !== inherited.isStatic) return { kind: "static", isStatic: method.isStatic };
   if (cls.isInterface && inherited.className === "Object" && hasBody(method)) return { kind: "default" };
   const { visibility = "public" } = inherited;
   if (VISIBILITIES.indexOf(method.visibility ?? "public") < VISIBILITIES.indexOf(visibility)) {
@@ -1467,12 +1515,6 @@ function isStatementExpression(node: SyntaxNode): boolean {
   }
 }
 
-/** `A` or `Color.RED`, without any call that would have to run (JLS §6.5). */
-function isName(node: SyntaxNode): boolean {
-  if (node.kind === SyntaxKind.IdentifierExpr) return true;
-  return node.kind === SyntaxKind.MemberAccessExpr && isName(node.children()[0]!);
-}
-
 /** The value of a `switch` goes to the parameter of a method, where Java converts no `int` to `char` (JLS §5.3). */
 function isArgument(node: SyntaxNode): boolean {
   let parent = node.parent;
@@ -1521,6 +1563,16 @@ function qualifiedSelfKeyword(node: SyntaxNode): SyntaxToken | null {
   return findDirectToken(node, TokenKind.ThisKeyword) ?? findDirectToken(node, TokenKind.SuperKeyword);
 }
 
+let lastThrowables: { readonly source: string; readonly mode: CompilationUnitMode; readonly parseResult: ParseResult } | null = null;
+
+/** The exception classes are the same for nearly all programs; while typing, every change needs them again. */
+function parseThrowables(source: string, mode: CompilationUnitMode): ParseResult {
+  if (lastThrowables?.source !== source || lastThrowables.mode !== mode) {
+    lastThrowables = { source, mode, parseResult: parseJava(source, { uri: THROWABLES_URI, compilationMode: mode }) };
+  }
+  return lastThrowables.parseResult;
+}
+
 class SemanticAnalyzer {
   private readonly files: ParsedFileUnit[] = [];
   private readonly lineIndices = new Map<FileUri, LineIndex>();
@@ -1530,6 +1582,8 @@ class SemanticAnalyzer {
   private readonly libraryClassNames = new Set<string>();
   private readonly exprTypes = new Map<string, JavaType>();
   private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
+  private readonly patternVarsIn = new Map<string, readonly LocalVarSymbol[]>();
+  private readonly patternVarsBehind = new Map<string, readonly LocalVarSymbol[]>();
   private readonly exprFlow = new Map<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
   private readonly diagnostics: Diagnostic[] = [];
   private readonly compilationMode: CompilationUnitMode;
@@ -1624,7 +1678,7 @@ class SemanticAnalyzer {
     isEnum: (name) => this.classes.get(name)?.isEnum === true,
     boundOf: (key) => this.typeParamsByKey.get(key)?.bound ?? TYPE_OBJECT,
     asSuper: (type, name) => this.asSuper(type, name),
-    superNames: (type) => (type.kind === "class" ? this.superTypesOf(type.name) : []),
+    superNames: (type) => (type.kind === "class" ? this.superTypesOf(type) : []),
     limitsOf: ({ name, typeArgs = [] }) => {
       const params = this.classes.get(name)?.allTypeParams ?? [];
       const known = new Map(params.map((tp, i) => [tp.key, typeArgs[i] ?? tp.type]));
@@ -1633,7 +1687,7 @@ class SemanticAnalyzer {
   };
   /** From here on, no class gets another method or superclass. */
   private areClassesComplete = false;
-  /** What `collectMethods` found, for each class of an object. */
+  /** What `collectMethods` found, for each class of an object or `A & I`. */
   private readonly collectedMethods = new Map<string, Map<string, readonly MethodSymbol[]>>();
   /**
    * About the first place that cannot run although maybe no other message says so. The learner
@@ -1648,14 +1702,17 @@ class SemanticAnalyzer {
     for (const input of inputs) this.addFile(input);
     this.hasExceptions = inputs.some(({ uri, source }) => !uri.startsWith("stdlib:") && usesExceptions(source));
     if (this.hasExceptions) {
-      this.addFile({ uri: THROWABLES_URI, source: getThrowablesSource(this.ownClassNames) });
+      const source = getThrowablesSource(this.ownClassNames);
+      this.addFile({ uri: THROWABLES_URI, source }, parseThrowables(source, this.compilationMode));
     }
     this.hasInterfaces = inputs.some(({ source }) => usesInterfaces(source));
     if (this.hasInterfaces) this.addFile({ uri: INTERFACES_URI, source: getInterfacesSource(this.ownClassNames) });
   }
 
-  private addFile({ uri, source }: SourceFileInput): void {
-    const parseResult = parseJava(source, { uri, compilationMode: this.compilationMode });
+  private addFile(
+    { uri, source }: SourceFileInput,
+    parseResult = parseJava(source, { uri, compilationMode: this.compilationMode }),
+  ): void {
     this.files.push({ uri, parseResult });
     this.lineIndices.set(uri, parseResult.lineIndex);
     this.diagnostics.push(...parseResult.diagnostics);
@@ -1722,6 +1779,8 @@ class SemanticAnalyzer {
       isSubtype: isSubtypeFn,
       constantOf: (uri, node) => this.constants.valueOf(uri, node),
       constantOfField: (field) => this.constants.valueOfField(field),
+      patternVarsIn: (uri, node) => this.patternVarsIn.get(makeNodeKey(uri, node.id)) ?? [],
+      patternVarsBehind: (uri, stmt) => this.patternVarsBehind.get(makeNodeKey(uri, stmt.id)) ?? [],
       canAccessPrivate: (from, className) => this.canAccessPrivate(className, from),
     };
   }
@@ -1792,6 +1851,8 @@ class SemanticAnalyzer {
   private collectClassNames(root: SyntaxNode, uri: FileUri, names: Set<string>): void {
     for (const { name, enclosing, node } of findDeclaredTypes(root, this.isCompactSource(root) ? [COMPACT_CLASS_NAME] : [])) {
       const around = enclosing.at(-1) ?? null;
+      // The first type of a name counts, the others are reported.
+      if (names.has(name)) continue;
       names.add(name);
       if (!this.declarations.has(name)) this.declarations.set(name, this.readDeclaration(node, name, uri, around));
       this.outermostClassNames.set(name, enclosing[0] ?? name);
@@ -1832,6 +1893,11 @@ class SemanticAnalyzer {
   private reportUnsupportedSyntax({ uri, parseResult }: ParsedFileUnit, reservedNames: readonly string[]): void {
     for (const { node, feature, advice } of findUnsupportedSyntax(parseResult.root, reservedNames)) {
       this.diagnostics.push(diagUnsupportedSyntax(uri, node.span, parseResult.lineIndex, feature, advice, node.id));
+    }
+    // Unfinished code has gaps the parser already reports.
+    if (parseResult.diagnostics.some((d) => d.severity === "error")) return;
+    for (const problem of findSyntaxProblems(parseResult.root)) {
+      this.diagnostics.push(diagNotAllowed(uri, parseResult.lineIndex, problem));
     }
   }
 
@@ -1957,7 +2023,7 @@ class SemanticAnalyzer {
       this.activeTypeParams.set(name, { name, key, boundName, type, bound: TYPE_OBJECT });
     }
     return declared.map(({ node: paramNode, name, key, boundNodes }) => {
-      let [bound = TYPE_OBJECT] = boundNodes.map((boundNode) => this.resolveTypeNode(boundNode, uri, lineIndex, true));
+      let [bound = TYPE_OBJECT] = boundNodes.map((boundNode) => this.resolveTypeNode(boundNode, uri, lineIndex));
       if (isCyclic(name)) {
         this.diagnostics.push(diagCyclicTypeParameter(uri, paramNode.span, lineIndex, name, paramNode.id));
         bound = TYPE_OBJECT;
@@ -2088,7 +2154,8 @@ class SemanticAnalyzer {
     const interfaceNames: string[] = [];
     const superTypeArgs = new Map<string, readonly JavaType[]>();
     const elems = node.allElements();
-    let clause: "none" | "extends" | "implements" = "none";
+    let clause: "none" | "extends" | "implements" | "permits" = "none";
+    let permits: string[] | null = null;
     for (let i = 0; i < elems.length; i++) {
       const el = elems[i]!;
       if (el instanceof SyntaxToken) {
@@ -2103,12 +2170,17 @@ class SemanticAnalyzer {
         if (el.kind === TokenKind.LBrace) {
           break;
         }
-        // The types behind `permits` are subclasses.
-        if (el.kind === TokenKind.Identifier && el.text === "permits") clause = "none";
+        if (el.kind === TokenKind.Identifier && el.text === "permits") {
+          clause = "permits";
+          permits = [];
+        }
       } else if (el instanceof SyntaxNode && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el, uri);
-        if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
-          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false, "superclass");
+        if (clause === "permits") {
+          // `Shape.Circle` is the class `Circle` written inside of `Shape`.
+          permits?.push(el.tokens().at(-1)?.text ?? "");
+        } else if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
+          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, "superclass");
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           if (clause === "extends") {
             if (isInterface) {
@@ -2122,7 +2194,7 @@ class SemanticAnalyzer {
         }
       }
     }
-    return { typeParams, superClassName, interfaceNames, superTypeArgs, inside };
+    return { typeParams, superClassName, interfaceNames, superTypeArgs, permits, inside };
   }
 
   private indexClassDecl(
@@ -2144,7 +2216,7 @@ class SemanticAnalyzer {
 
     const header = this.headerOf(className);
     if (header === null) return;
-    const { typeParams, superClassName, interfaceNames, superTypeArgs } = header;
+    const { typeParams, superClassName, interfaceNames, superTypeArgs, permits } = header;
     const savedTypeParams = this.typeParameterScope();
     this.restoreTypeParameters(header.inside);
 
@@ -2153,6 +2225,9 @@ class SemanticAnalyzer {
       isInterface,
       isFinal: !isInterface && hasModifier(node, TokenKind.FinalKeyword),
       isAbstract: hasModifier(node, TokenKind.AbstractKeyword),
+      openness: opennessOf(node),
+      permits,
+      annotations: extractAnnotations(node),
       superClassName,
       interfaceNames,
       superTypeArgs,
@@ -2240,7 +2315,7 @@ class SemanticAnalyzer {
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el, uri);
         if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
-          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false, "superclass");
+          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, "superclass");
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
         }
@@ -2258,7 +2333,7 @@ class SemanticAnalyzer {
           this.diagnostics.push(diagMisplacedVarargs(uri, comp.span, lineIndex, comp.id));
         }
         const typeNode = comp.children().find((c) => isTypeNodeKind(c.kind));
-        let compType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, true) : TYPE_ERROR;
+        let compType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex) : TYPE_ERROR;
         if (findDirectToken(comp, TokenKind.Ellipsis) !== null) {
           compType = makeArrayType(compType);
         }
@@ -2459,7 +2534,7 @@ class SemanticAnalyzer {
       } else if (inImplements && el.kind === SyntaxKind.TypeReference) {
         const refName = this.extractTypeReferenceName(el, uri);
         if (refName.length > 0 && !this.reportTypeParameter(el, uri, lineIndex)) {
-          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, false, "superclass");
+          const typeArgs = this.resolveTypeArguments(el, uri, lineIndex, "superclass");
           if (typeArgs !== undefined) superTypeArgs.set(refName, typeArgs);
           interfaceNames.push(refName);
         }
@@ -2657,7 +2732,7 @@ class SemanticAnalyzer {
     const savedTypeParams = this.typeParameterScope();
     if (modifiers.isStatic) this.enterStaticScope();
     const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
-    const baseType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, true) : TYPE_ERROR;
+    const baseType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex) : TYPE_ERROR;
     this.restoreTypeParameters(savedTypeParams);
 
     // First field name is a direct Identifier token of FieldDecl; optional tail is in first VariableDeclarator
@@ -2778,7 +2853,7 @@ class SemanticAnalyzer {
     const voidTok = findDirectToken(node, TokenKind.VoidKeyword);
     if (voidTok === null) {
       const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
-      returnType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, true) : TYPE_ERROR;
+      returnType = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex) : TYPE_ERROR;
     }
     const extraDims = countTrailingArrayBrackets(node);
     for (let d = 0; d < extraDims; d++) returnType = makeArrayType(returnType);
@@ -2840,7 +2915,7 @@ class SemanticAnalyzer {
     const clause = findDirectChild(node, SyntaxKind.ThrowsClause);
     if (clause === null) return [];
     return clause.children().flatMap((typeNode) => {
-      const type = this.resolveTypeNode(typeNode, uri, lineIndex, true);
+      const type = this.resolveTypeNode(typeNode, uri, lineIndex);
       if (isErrorType(type)) return [];
       this.throwsNodes.push({ uri, lineIndex, node: typeNode, type });
       return [type];
@@ -2916,7 +2991,7 @@ class SemanticAnalyzer {
       }
       const isFinal = hasModifier(child, TokenKind.FinalKeyword);
       const typeNode = child.children().find((c) => isTypeNodeKind(c.kind));
-      let type = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex, true) : TYPE_ERROR;
+      let type = typeNode ? this.resolveTypeNode(typeNode, uri, lineIndex) : TYPE_ERROR;
       if (findDirectToken(child, TokenKind.Ellipsis) !== null) type = makeArrayType(type);
       const extraDims = countTrailingArrayBrackets(child);
       for (let d = 0; d < extraDims; d++) type = makeArrayType(type);
@@ -3040,6 +3115,10 @@ class SemanticAnalyzer {
   }
 
   private asSuper(type: ClassType, name: string): ClassType | null {
+    if (type.alsoIs !== undefined) {
+      const part = typeWithMembersOf(type, name, (sub, sup) => this.asSuper(makeClassType(sub), sup) !== null);
+      return part === undefined ? null : this.asSuper(part, name);
+    }
     if (type.typeParam !== undefined) {
       const bound = this.hierarchy.boundOf(type.typeParam);
       return bound.kind === "class" ? this.asSuper(bound, name) : null;
@@ -3096,6 +3175,11 @@ class SemanticAnalyzer {
     return cls.isFinal || cls.isRecord === true || cls.isEnum === true;
   }
 
+  /** Name of the direct superclass, or `null` if it is just `Object`. */
+  private superClassOf(name: string): string | null {
+    return this.classes.get(name)?.superClassName ?? null;
+  }
+
   private isSubtype(subClassName: string, superClassName: string): boolean {
     if (subClassName === superClassName) return true;
     if (superClassName === "Object") return true;
@@ -3103,19 +3187,13 @@ class SemanticAnalyzer {
     const visited = new Set<string>();
     const queue: string[] = [subClassName];
     while (queue.length > 0) {
-      const curName = queue.shift()!;
-      if (visited.has(curName)) continue;
-      visited.add(curName);
-      const cur = this.classes.get(curName);
-      if (cur === undefined) continue;
-      if (cur.superClassName !== null) {
-        if (cur.superClassName === superClassName) return true;
-        queue.push(cur.superClassName);
-      }
-      for (const iface of cur.interfaceNames) {
-        if (iface === superClassName) return true;
-        queue.push(iface);
-      }
+      const name = queue.shift()!;
+      if (visited.has(name)) continue;
+      visited.add(name);
+      const superName = this.superClassOf(name);
+      const superNames = [...(superName !== null ? [superName] : []), ...(this.classes.get(name)?.interfaceNames ?? [])];
+      if (superNames.includes(superClassName)) return true;
+      queue.push(...superNames);
     }
     return false;
   }
@@ -3185,9 +3263,8 @@ class SemanticAnalyzer {
   /** `Box<Punkt>` needs `Punkt` to be what `class Box<T extends Form>` asks for (JLS §4.5). */
   private checkTypeArgumentBounds(): void {
     for (const { uri, lineIndex, node, owner, count, isTypeParam } of this.typeArgumentCounts) {
-      const hasNone =
-        isTypeParam || owner === "String" || owner === "Object" || BUILTIN_CLASS_NAMES.has(owner) || this.numberClass(owner) !== null;
-      const expected = hasNone ? 0 : this.classes.get(owner)?.typeParams.length;
+      const isGeneric = !isTypeParam && this.numberClass(owner) === null && !BUILTIN_TYPES.has(owner);
+      const expected = isGeneric ? this.declarations.get(owner)?.typeParams.length : 0;
       // `<>` is only right behind `new`.
       if (expected !== undefined && (count !== expected || count === 0)) {
         this.diagnostics.push(diagTypeArgumentCount(uri, node.span, lineIndex, owner, expected, count, node.id));
@@ -3229,18 +3306,28 @@ class SemanticAnalyzer {
     return this.canCast(this.withoutTypeParam(upperBound(bound)), this.withoutTypeParam(value));
   }
 
+  private isKnownClass(name: string): boolean {
+    return BUILTIN_TYPES.has(name) || this.ownClassNames.has(name) || this.libraryClassNames.has(name);
+  }
+
   /** The wrapper class of Java or `Number` with this name, unless the learner has a class of the same name. */
   private numberClass(name: string): ClassType | null {
     return this.ownClassNames.has(name) ? null : numberClassNamed(name);
   }
 
+  /** The types in `x.<String>f()` or `new <String>A()`. Java checks them also if the method has no type parameters. */
+  private writtenTypeArgs(node: SyntaxNode): readonly JavaType[] | undefined {
+    const list = findDirectChild(node, SyntaxKind.TypeArgumentList);
+    return list?.children().map((child) => this.resolveTypeArgument(child, this.currentUri, this.currentLineIndex));
+  }
+
   /** A type between `<` and `>` where no `?` may stand. */
-  private resolveTypeArgument(node: SyntaxNode, uri: FileUri, lineIndex: LineIndex, validateClassExists: boolean): JavaType {
+  private resolveTypeArgument(node: SyntaxNode, uri: FileUri, lineIndex: LineIndex): JavaType {
     if (node.kind === SyntaxKind.WildcardType) {
       this.diagnostics.push(diagMisplacedWildcard(uri, node.span, lineIndex, node.id));
       return TYPE_ERROR;
     }
-    const type = this.resolveTypeNode(node, uri, lineIndex, validateClassExists);
+    const type = this.resolveTypeNode(node, uri, lineIndex);
     if (type.kind !== "primitive") return type;
     this.diagnostics.push(diagPrimitiveTypeArgument(uri, node.span, lineIndex, type.name, describeType(boxedType(type)), node.id));
     return TYPE_ERROR;
@@ -3252,17 +3339,16 @@ class SemanticAnalyzer {
     owner: string,
     uri: FileUri,
     lineIndex: LineIndex,
-    validateClassExists: boolean,
     canBeWildcard: boolean,
   ): JavaType[] {
     const args: JavaType[] = [];
     for (const child of list?.children() ?? []) {
       let type: JavaType;
       if (isTypeNodeKind(child.kind) || (child.kind === SyntaxKind.WildcardType && !canBeWildcard)) {
-        type = this.resolveTypeArgument(child, uri, lineIndex, validateClassExists);
+        type = this.resolveTypeArgument(child, uri, lineIndex);
       } else if (child.kind === SyntaxKind.WildcardType) {
         const boundNode = child.children().find((c) => isTypeNodeKind(c.kind));
-        const bound = boundNode ? this.resolveTypeArgument(boundNode, uri, lineIndex, validateClassExists) : null;
+        const bound = boundNode ? this.resolveTypeArgument(boundNode, uri, lineIndex) : null;
         type = { kind: "wildcard", bound, isLower: findDirectToken(child, TokenKind.SuperKeyword) !== null };
       } else {
         continue;
@@ -3282,7 +3368,6 @@ class SemanticAnalyzer {
     node: SyntaxNode,
     uri: FileUri,
     lineIndex: LineIndex,
-    validateClassExists: boolean,
     place: "type" | "superclass" | "new" = "type",
   ): readonly JavaType[] | undefined {
     const names: string[] = [];
@@ -3302,17 +3387,18 @@ class SemanticAnalyzer {
       const isTypeParam = names.length === 1 && this.activeTypeParams.has(owner);
       const outer = isTypeParam ? [] : this.outerOf(owner);
       const expected = this.declarations.get(owner)?.typeParams ?? [];
-      const own = this.resolveTypeArgumentList(list, owner, uri, lineIndex, validateClassExists, place === "type");
+      const own = this.resolveTypeArgumentList(list, owner, uri, lineIndex, place === "type");
       const isDiamond = place === "new" && list !== null && own.length === 0 && i === lists.length - 1;
       const reportCount = (name: string, count: number): void => {
         this.typeArgumentCounts.push({ uri, lineIndex, node, owner: name, count, isTypeParam });
       };
-      if (list !== null && !isDiamond) reportCount(owner, own.length);
+      if (list !== null && !(isDiamond && expected.length > 0)) reportCount(owner, own.length);
 
       let outerArgs: readonly JavaType[] | undefined = [];
       if (outer.length > 0) outerArgs = i > 0 ? around : this.outerArgsInReach(node, owner, uri, lineIndex);
       else if (isAroundWritten && this.declarations.has(owner)) {
         this.diagnostics.push(diagStaticMemberOfGeneric(uri, node.span, lineIndex, names[i - 1]!, owner, node.id));
+        isAroundWritten = false;
       }
       const isComplete = own.length > 0 || isDiamond || expected.length === 0;
       if (!isComplete && isAroundWritten && list === null) reportCount(owner, 0);
@@ -3322,7 +3408,7 @@ class SemanticAnalyzer {
         reportCount(outer.find((cls) => cls.typeParams.length > 0)!.name, 0);
         outerArgs = Array.from({ length: outerParamCount(outer) }, () => TYPE_ERROR);
       }
-      if (outerArgs !== undefined && outerArgs.length > 0) {
+      if (this.declarations.has(owner)) {
         while (own.length > expected.length) own.pop();
         while (isComplete && !isDiamond && own.length < expected.length) own.push(TYPE_ERROR);
       }
@@ -3357,14 +3443,11 @@ class SemanticAnalyzer {
   }
 
   /**
-   * Java classes the workshop lacks are always reported, other unknown names only with
-   * `validateClassExists`.
    */
   private resolveTypeNode(
     node: SyntaxNode,
     uri: FileUri,
     lineIndex: LineIndex,
-    validateClassExists: boolean,
   ): JavaType {
     if (node.kind === SyntaxKind.PrimitiveType) {
       const tok = node.tokens()[0];
@@ -3395,7 +3478,7 @@ class SemanticAnalyzer {
     if (node.kind === SyntaxKind.ArrayType) {
       const baseChild = node.children()[0];
       if (!baseChild) return TYPE_ERROR;
-      const elem = this.resolveTypeNode(baseChild, uri, lineIndex, validateClassExists);
+      const elem = this.resolveTypeNode(baseChild, uri, lineIndex);
       return makeArrayType(elem);
     }
 
@@ -3404,25 +3487,17 @@ class SemanticAnalyzer {
       if (name === "") return TYPE_ERROR;
       // Active class/interface generic type parameter (e.g. `ContentType` -> erased bound with `typeParam`)
       const typeParam = this.typeParameterOf(node, name);
-      if (typeParam === undefined && validateClassExists && this.reportTypeParameter(node, uri, lineIndex)) return TYPE_ERROR;
-      const typeArgs = this.resolveTypeArguments(node, uri, lineIndex, validateClassExists);
+      if (typeParam === undefined && this.reportTypeParameter(node, uri, lineIndex)) return TYPE_ERROR;
+      const typeArgs = this.resolveTypeArguments(node, uri, lineIndex);
       if (name === "String") return TYPE_STRING;
       if (name === "Object") return TYPE_OBJECT;
       if (typeParam !== undefined) return typeParam.type;
       if (findDirectToken(node, TokenKind.Dot) === null && this.reportOutOfReach(node, name, uri, lineIndex)) return TYPE_ERROR;
       const numberClass = this.numberClass(name);
       if (numberClass !== null) return numberClass;
-      const isJavaClass = isJavaApiClass(name);
-      if (
-        (validateClassExists || isJavaClass) &&
-        !this.ownClassNames.has(name) &&
-        !this.libraryClassNames.has(name) &&
-        !BUILTIN_CLASS_NAMES.has(name) &&
-        // `System.in` next to an own class `InputStream`
-        name !== "java.io.InputStream"
-      ) {
+      if (!this.isKnownClass(name)) {
         this.diagnostics.push(
-          isJavaClass
+          isJavaApiClass(name)
             ? diagUnsupportedJavaClass(uri, node.span, lineIndex, name, primitiveTypeForWrapper(name), node.id)
             : diagUnresolvedSymbol(uri, node.span, lineIndex, "Typ", name, node.id),
         );
@@ -3495,6 +3570,9 @@ class SemanticAnalyzer {
       );
     }
     this.checkOverriding(cls);
+    for (const problem of findSealedProblems(cls, this.classes)) this.diagnostics.push(diagNotAllowed(cls.uri, lineIndex, problem));
+    /** Methods an object of `cls` still needs a body for. */
+    const open: MethodSymbol[] = [];
     const isConcrete = !cls.isInterface && cls.isAbstract !== true;
     const reported = new Set<string>();
     for (const superCls of this.classes.values()) {
@@ -3502,10 +3580,11 @@ class SemanticAnalyzer {
       for (const m of superCls.methods) {
         const sig = methodSignatureKey(m.name, m.params);
         if (m.isStatic || m.isPrivate === true || reported.has(sig)) continue;
-        if (superCls.isInterface && OBJECT_METHOD_TYPES.has(sig)) continue;
+        if (superCls.isInterface && PUBLIC_OBJECT_METHODS.has(sig)) continue;
         const target = this.methodResolver.resolve(cls.name, m);
         // Then the method is there but does not fit, which `checkOverriding` has explained.
         if (cls.methods.some((own) => own.uri === cls.uri && this.methodResolver.isNameClash(cls.name, own, m))) continue;
+        if (target?.isAbstract === true && !open.some((o) => this.methodResolver.isEquivalent(cls.name, o, m))) open.push(m);
         const hasTarget = target !== null && (hasBody(target) || target.isAbstract !== true);
         const isMissing = isConcrete && !hasTarget;
         const isConflict =
@@ -3522,6 +3601,29 @@ class SemanticAnalyzer {
         );
       }
     }
+    for (const iface of this.classes.values()) {
+      if (iface.typeParams.length === 0 || !this.methodResolver.inheritsDifferentTypeArgs(cls.name, iface.name)) continue;
+      this.diagnostics.push(
+        diagNotAllowed(cls.uri, lineIndex, {
+          span: cls.span,
+          nodeId: cls.nodeId,
+          headline: `'${cls.name}' bekommt '${iface.name}' mit verschiedenen Typen.`,
+          message: `Eine Klasse kann '${iface.name}' nur einmal mit denselben Typen in spitzen Klammern haben. Prüfe auch die Oberklasse und die anderen Interfaces.`,
+          jlsRef: "JLS §8.1.5",
+        }),
+      );
+    }
+    if (cls.isInterface && cls.annotations?.includes("FunctionalInterface") === true && (open.length !== 1 || cls.openness === "sealed")) {
+      this.diagnostics.push(
+        diagNotAllowed(cls.uri, lineIndex, {
+          span: cls.span,
+          nodeId: cls.nodeId,
+          headline: `'${cls.name}' passt nicht zu '@FunctionalInterface'.`,
+          message: cls.openness === "sealed" ? "Mit 'sealed' geht das nicht. Lass eines von beiden weg." : `So ein Interface hat genau eine Methode ohne Inhalt, hier ${open.length === 0 ? "gibt es keine" : `sind es ${open.length}`}. Lass die Annotation weg oder ändere die Methoden.`,
+          jlsRef: "JLS §9.8",
+        }),
+      );
+    }
   }
 
   /**
@@ -3532,8 +3634,8 @@ class SemanticAnalyzer {
     const lineIndex = this.lineIndices.get(cls.uri)!;
     const isSub = this.hierarchy;
     const reported = new Set<MethodSymbol>();
-    const report = (method: MethodSymbol, inheritedFrom: string, problem: OverridingProblem | null): void => {
-      if (problem === null || reported.has(method)) return;
+    const report = (method: MethodSymbol, inheritedFrom: string, problem: OverridingProblem): void => {
+      if (reported.has(method)) return;
       reported.add(method);
       const isOwn = method.className === cls.name;
       const name = problem.kind === "sameErasure" ? this.displayFullSignatureSeenFrom(cls.name, method) : displaySignature(method);
@@ -3544,18 +3646,32 @@ class SemanticAnalyzer {
         ),
       );
     };
-    const check = (method: MethodSymbol, inherited: Overridden & Pick<MethodSymbol, "typeParams">, mayErase: boolean): void => {
+    const check = (method: MethodSymbol, inherited: Overridden, mayErase: boolean): void => {
       const seen = this.methodResolver.typeSeenFrom(cls.name, method, method.returnType);
       // `<T> T f()` in both classes: the two `T` mean the same.
       const returnType = withTypeParamsOf(seen, method.typeParams ?? [], inherited.typeParams ?? []);
-      report(method, inherited.className, findOverridingProblem(cls, method, returnType, inherited, mayErase, isSub));
+      const problem = findOverridingProblem(cls, method, returnType, inherited, mayErase, isSub);
+      if (problem !== null) report(method, inherited.className, problem);
     };
     for (const m of cls.methods) {
-      const signature = methodSignatureKey(m.name, m.params);
-      const returnType = OBJECT_METHOD_TYPES.get(signature);
-      if (returnType === undefined) continue;
-      if (m.typeParams !== undefined) report(m, "Object", { kind: "sameErasure", wanted: signature });
-      else check(m, { className: "Object", returnType, isStatic: false, isFinal: false, visibility: "public" }, false);
+      const inherited = this.methodOfObject(cls, m);
+      if (inherited !== undefined && m.typeParams !== undefined) {
+        report(m, "Object", { kind: "sameErasure", wanted: methodSignatureKey(m.name, m.params) });
+      } else if (inherited !== undefined) {
+        check(m, inherited, false);
+      }
+      const type = m.name === "equals" && m.params.length === 1 ? m.params[0]!.type : TYPE_ERROR;
+      if (type.kind === "class" && type.name === "Object" && type.typeParam !== undefined) {
+        this.diagnostics.push(
+          diagNotAllowed(cls.uri, lineIndex, {
+            span: m.span,
+            nodeId: m.nodeId,
+            headline: `'${displaySignature(m)}' und 'equals(Object)' sind für Java dieselbe Methode.`,
+            message: "Ersetzt wird die Methode aus 'Object' damit aber nicht. Schreibe 'equals(Object o)'.",
+            jlsRef: "JLS §8.4.2",
+          }),
+        );
+      }
     }
     const inherited: MethodSymbol[] = [];
     for (const superCls of this.classes.values()) {
@@ -3598,7 +3714,14 @@ class SemanticAnalyzer {
           const visibility = atRunTime === null || atRunTime === method ? "public" : (atRunTime.visibility ?? "public");
           if (visibility !== "public") report(atRunTime!, m.className, { kind: "visibility", needed: "public" });
         }
-        if (method === null || method.className === m.className) continue;
+        if (method === null) continue;
+        const { visibility } = this.methodOfObject(cls, method) ?? {};
+        if (visibility === "protected" && this.classes.get(method.className)?.isInterface === true) {
+          // The class has `clone()` from `Object`, which cannot be the public one of the interface.
+          if (cls.isAbstract === true || hasBody(method)) report(method, "Object", { kind: "visibility", needed: "public" });
+          continue;
+        }
+        if (method.className === m.className) continue;
         // Classes of the library fit among themselves.
         if (method.uri.startsWith("stdlib:")) continue;
         const isOpen = method.className !== cls.name && !hasBody(method);
@@ -3629,6 +3752,12 @@ class SemanticAnalyzer {
     return methods.map((m) => withTypeParamsOf(this.methodResolver.typeSeenFrom(cls.name, m, m.returnType), m.typeParams ?? [], names));
   }
 
+  /** The method of `Object` with the signature of `method`. An interface only has the public ones (JLS §9.2). */
+  private methodOfObject(cls: ClassSymbol, method: MethodSymbol): Overridden | undefined {
+    const found = DECLARED_IN_OBJECT.get(methodSignatureKey(method.name, method.params));
+    return cls.isInterface && found?.visibility !== "public" ? undefined : found;
+  }
+
   /** Of methods that a class only inherits, one has to fit all others if none replaces them (JLS §8.4.8.3). */
   private fitTogether(cls: ClassSymbol, inherited: readonly MethodSymbol[]): boolean {
     const types = this.returnTypesSeenFrom(cls, inherited);
@@ -3638,7 +3767,7 @@ class SemanticAnalyzer {
 
   private overridesNothing(cls: ClassSymbol, method: MethodSymbol): boolean {
     if (method.isStatic) return true;
-    if (OBJECT_METHOD_TYPES.has(methodSignatureKey(method.name, method.params))) return false;
+    if (this.methodOfObject(cls, method) !== undefined) return false;
     // A record has a method for each component.
     if (cls.recordComponents?.some((c) => c.name === method.name) && method.params.length === 0) return false;
     const superClasses = [...this.classes.values()].filter((c) => c !== cls && this.isSubtype(cls.name, c.name));
@@ -3688,7 +3817,15 @@ class SemanticAnalyzer {
       );
     }
     if (cls.isInterface) return;
-    for (const { field, ctor } of findFieldsWithoutValue(cls)) {
+    const lookup: CodeLookup = {
+      fieldOf: ({ id }) => {
+        const symbol = this.resolvedSymbols.get(makeNodeKey(cls.uri, id));
+        return symbol?.kind === "field" ? symbol.symbol : null;
+      },
+      constantOf: (condition) => this.constants.valueOf(cls.uri, condition),
+      isEndlessLoop: (loop) => this.isEndlessLoop(loop),
+    };
+    for (const { field, ctor } of findFieldsWithoutValue(cls, lookup)) {
       const place = ctor ?? field;
       this.diagnostics.push(diagFinalWithoutValue(this.currentUri, place.span, this.currentLineIndex, field.name, place.nodeId));
     }
@@ -3866,35 +4003,18 @@ class SemanticAnalyzer {
         const thenStmt = children[1];
         const elseStmt = children[2];
         if (thenStmt) {
-          const thenScope = this.scopeWithBindings(scope, condFlow.whenTrue);
+          const thenScope = this.scopeInside(thenStmt, scope, condFlow.whenTrue);
           this.checkStatement(thenStmt, thenScope);
         }
         if (elseStmt) {
-          const elseScope = this.scopeWithBindings(scope, condFlow.whenFalse);
+          const elseScope = this.scopeInside(elseStmt, scope, condFlow.whenFalse);
           this.checkStatement(elseStmt, elseScope);
         }
         // JLS §6.3.2.2: Pattern variables in scope after an `if` statement when one branch cannot complete normally
-        if (thenStmt && !elseStmt) {
-          if (this.cannotCompleteNormally(thenStmt) && condFlow.whenFalse.length > 0) {
-            for (const sym of condFlow.whenFalse) {
-              if (!scope.vars.has(sym.name)) {
-                scope.vars.set(sym.name, sym);
-              }
-            }
-          }
-        } else if (thenStmt && elseStmt) {
-          const thenAbrupt = this.cannotCompleteNormally(thenStmt);
-          const elseAbrupt = this.cannotCompleteNormally(elseStmt);
-          if (thenAbrupt && !elseAbrupt) {
-            for (const sym of condFlow.whenFalse) {
-              if (!scope.vars.has(sym.name)) scope.vars.set(sym.name, sym);
-            }
-          } else if (!thenAbrupt && elseAbrupt) {
-            for (const sym of condFlow.whenTrue) {
-              if (!scope.vars.has(sym.name)) scope.vars.set(sym.name, sym);
-            }
-          }
-        }
+        const thenEnds = thenStmt === undefined || !this.alwaysReturns(thenStmt);
+        const elseEnds = elseStmt === undefined || !this.alwaysReturns(elseStmt);
+        if (!thenEnds && elseEnds) this.addBindingsBehind(stmt, scope, condFlow.whenFalse);
+        else if (thenEnds && !elseEnds) this.addBindingsBehind(stmt, scope, condFlow.whenTrue);
         return;
       }
 
@@ -3909,7 +4029,8 @@ class SemanticAnalyzer {
           this.checkExpressionAt(cond, TYPE_BOOLEAN, scope);
           condFlow = this.getExprFlow(cond.id);
         }
-        if (children[1]) this.checkLoopBody(children[1], this.scopeWithBindings(scope, condFlow.whenTrue));
+        if (children[1]) this.checkLoopBody(children[1], this.scopeInside(children[1], scope, condFlow.whenTrue));
+        this.addBindingsBehindLoop(stmt, children[1], cond, scope);
         return;
       }
 
@@ -3921,11 +4042,16 @@ class SemanticAnalyzer {
         if (cond) {
           this.checkExpressionAt(cond, TYPE_BOOLEAN, scope);
         }
+        this.addBindingsBehindLoop(stmt, children[0], cond, scope);
         return;
       }
 
       case SyntaxKind.ForStmt: {
         const forScope = new LexicalScope(scope);
+        // Variables of the condition are only known in the body and in the last part of the brackets.
+        const passScope = (part: SyntaxNode): LexicalScope =>
+          condNode === null ? forScope : this.scopeInside(part, forScope, this.getExprFlow(condNode.id).whenTrue);
+        let condNode: SyntaxNode | null = null;
         const elems = stmt.allElements();
         let semiCount = 0;
         let seenRParen = false;
@@ -3945,12 +4071,14 @@ class SemanticAnalyzer {
               }
             } else if (semiCount === 1) {
               this.checkExpressionAt(el, TYPE_BOOLEAN, forScope);
+              condNode = el;
             } else {
-              this.checkStatementExpression(el, forScope);
+              this.checkStatementExpression(el, passScope(el));
             }
           }
         }
-        if (bodyNode) this.checkLoopBody(bodyNode, forScope);
+        if (bodyNode) this.checkLoopBody(bodyNode, passScope(bodyNode));
+        this.addBindingsBehindLoop(stmt, bodyNode, condNode, scope);
         return;
       }
 
@@ -3982,10 +4110,11 @@ class SemanticAnalyzer {
 
         let declaredType: JavaType = elemType;
         if (typeNode) {
-          if (typeNode.kind === SyntaxKind.TypeReference && this.extractTypeReferenceName(typeNode) === "var") {
-            declaredType = typeOfVar(elemType);
+          if (this.isVarType(typeNode)) {
+            declaredType = this.checkVarDeclaration(stmt, typeNode) ? typeOfVar(elemType) : TYPE_ERROR;
           } else {
-            declaredType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+            declaredType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex);
+            for (let d = countTrailingArrayBrackets(stmt); d > 0; d--) declaredType = makeArrayType(declaredType);
             this.requireAssignable(typeNode, declaredType, elemType);
           }
         }
@@ -4170,7 +4299,7 @@ class SemanticAnalyzer {
   private checkCatchClause(clause: SyntaxNode, scope: LexicalScope): void {
     const typeNodes = catchTypeNodes(clause);
     const types = typeNodes.map((typeNode) => {
-      const type = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+      const type = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex);
       if (type.kind === "class" && type.typeParam !== undefined) {
         const bound = this.isThrowable(type) ? type.name : null;
         this.reportException(typeNode, { kind: "typeParameterCaught", name: describeType(type), bound });
@@ -4201,7 +4330,8 @@ class SemanticAnalyzer {
     } else if (varTok !== null) {
       const symbol: LocalVarSymbol = {
         name: varTok.text,
-        type: this.commonThrowable(types),
+        // What the types share, e.g. their superclass, is the type of `e` in `catch (A | B e)`.
+        type: types.length === 0 || types.some(isErrorType) ? TYPE_ERROR : commonSuperType(types, this.hierarchy),
         // With several types, nothing else may be assigned (JLS §14.20).
         isFinal: types.length > 1 || hasModifier(clause, TokenKind.FinalKeyword),
         declNodeId: clause.id,
@@ -4212,16 +4342,6 @@ class SemanticAnalyzer {
     }
     const block = findDirectChild(clause, SyntaxKind.Block);
     if (block) this.checkBlock(block, catchScope);
-  }
-
-  /** Nearest common superclass, the type of `e` in `catch (A | B e)`. */
-  private commonThrowable(types: readonly JavaType[]): JavaType {
-    const [first] = types;
-    if (first?.kind !== "class" || types.some(isErrorType)) return TYPE_ERROR;
-    const common = this.superTypesOf(first.name).find((name) =>
-      types.every((t) => t.kind === "class" && this.isSubtype(t.name, name)),
-    );
-    return makeClassType(common ?? first.name);
   }
 
   private checkStatementExpression(expr: SyntaxNode, scope: LexicalScope): void {
@@ -4358,16 +4478,17 @@ class SemanticAnalyzer {
     const selector = node.children()[0];
     if (!selector) return TYPE_ERROR;
     const type = this.checkExpression(selector, scope);
+    const labels = (switchBlock?.children() ?? []).flatMap((rule) => findDirectChild(rule, SyntaxKind.SwitchLabel)?.children() ?? []);
+    // For the values behind `case`, Java does not look at the bound of `T extends Farbe` or `? extends Farbe`.
+    const isBounded = type.kind === "class" && (type.typeParam !== undefined || type.limitOf !== undefined);
     const isAllowed =
       isErrorType(type) ||
-      isStringType(type) ||
-      [TYPE_INT, TYPE_CHAR, TYPE_BYTE, TYPE_SHORT].some((t) => typesEqual(unboxedType(type), t)) ||
-      (type.kind === "class" && this.classes.get(type.name)?.isEnum === true);
+      (!(isBounded && labels.length > 0) &&
+        (isStringType(type) ||
+          [TYPE_INT, TYPE_CHAR, TYPE_BYTE, TYPE_SHORT].some((t) => typesEqual(unboxedType(type), t)) ||
+          (type.kind === "class" && this.classes.get(type.name)?.isEnum === true)));
     if (isAllowed) return type;
-    const hasTypePattern = switchBlock?.children().some((rule) => {
-      const label = findDirectChild(rule, SyntaxKind.SwitchLabel);
-      return label !== null && findDirectChild(label, SyntaxKind.TypePattern) !== null;
-    });
+    const hasTypePattern = labels.some((label) => label.kind === SyntaxKind.TypePattern);
     if (!hasTypePattern) {
       this.diagnostics.push(
         diagTypeMismatch(this.currentUri, selector.span, this.currentLineIndex, "int, char, String oder Enum", describeType(type), selector.id),
@@ -4434,8 +4555,12 @@ class SemanticAnalyzer {
 
   /** `node`, which is already checked, names a constant of `enumCls`, only `name` if it is given. */
   private isEnumConstant(node: SyntaxNode, enumCls: ClassSymbol, name?: string): boolean {
-    if (!isName(withoutParentheses(node))) return false;
-    const symbol = this.resolvedSymbols.get(makeNodeKey(this.currentUri, withoutParentheses(node).id));
+    const label = withoutParentheses(node);
+    const symbolOf = ({ id }: SyntaxNode): ResolvedSymbol | undefined => this.resolvedSymbols.get(makeNodeKey(this.currentUri, id));
+    // Only the name of the enum may stand in front, nothing that has a value (JLS §14.11.1).
+    const [front] = label.children();
+    if (label.kind !== SyntaxKind.IdentifierExpr && (front === undefined || symbolOf(front)?.kind !== "class_ref")) return false;
+    const symbol = symbolOf(label);
     if (symbol?.kind !== "field" || symbol.symbol.className !== enumCls.name) return false;
     const constant = enumCls.enumConstants?.find((c) => c.name === symbol.symbol.name);
     return constant !== undefined && (name === undefined || constant.name === name);
@@ -4477,6 +4602,9 @@ class SemanticAnalyzer {
       }
     }
     if (!isArrow) this.checkReachable(rule.children().filter((child) => child !== label));
+    // The next `case` knows the variables of this one, but not those of its conditions (JLS §6.3.2.6).
+    for (const name of ruleScope.patternNames) ruleScope.vars.delete(name);
+    ruleScope.patternNames.clear();
   }
 
   private isStatementKind(kind: SyntaxKind): boolean {
@@ -4503,17 +4631,27 @@ class SemanticAnalyzer {
     );
   }
 
+  /** Whether the variables get the type of their values. `typeNode` is `var`, or wrongly `var[]`. */
+  private isVarType(typeNode: SyntaxNode | undefined): boolean {
+    if (typeNode?.kind === SyntaxKind.ArrayType) return this.isVarType(typeNode.children()[0]);
+    return typeNode?.kind === SyntaxKind.TypeReference && this.extractTypeReferenceName(typeNode) === "var";
+  }
+
+  private checkVarDeclaration(declaration: SyntaxNode, typeNode: SyntaxNode): boolean {
+    const problem = findVarProblem(declaration, typeNode);
+    if (problem !== null) this.diagnostics.push(diagNotAllowed(this.currentUri, this.currentLineIndex, problem));
+    return problem === null;
+  }
+
   private checkLocalVarDeclStmt(node: SyntaxNode, scope: LexicalScope): void {
     const isFinal = hasModifier(node, TokenKind.FinalKeyword);
     const typeNode = node.children().find((c) => isTypeNodeKind(c.kind));
-    const isVar =
-      typeNode !== undefined &&
-      typeNode.kind === SyntaxKind.TypeReference &&
-      this.extractTypeReferenceName(typeNode) === "var";
+    const isVar = this.isVarType(typeNode);
+    const isValidVar = isVar && this.checkVarDeclaration(node, typeNode!);
     const baseType = isVar
       ? TYPE_ERROR
       : typeNode
-        ? this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true)
+        ? this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex)
         : TYPE_ERROR;
 
     for (const decl of node.children()) {
@@ -4534,14 +4672,14 @@ class SemanticAnalyzer {
           );
           varType = TYPE_ERROR;
         } else {
-          const inferred = this.checkExpression(initNode, scope);
+          const inferred = initNode.kind === SyntaxKind.ArrayInitializer ? TYPE_ERROR : this.checkExpression(initNode, scope);
           if (inferred.kind === "null" || inferred.kind === "void") {
             this.diagnostics.push(
               diagTypeMismatch(this.currentUri, initNode.span, this.currentLineIndex, "konkreter Typ für 'var'", describeType(inferred), initNode.id),
             );
             varType = TYPE_ERROR;
           } else {
-            varType = typeOfVar(settledType(inferred));
+            varType = isValidVar ? typeOfVar(settledType(inferred)) : TYPE_ERROR;
           }
         }
       } else if (initNode !== null) {
@@ -4576,6 +4714,19 @@ class SemanticAnalyzer {
     scope: LexicalScope,
   ): JavaType {
     if (initNode.kind === SyntaxKind.ArrayInitializer) {
+      if (expectedType.kind !== "array" && !isErrorType(expectedType)) {
+        const type = describeType(expectedType);
+        this.diagnostics.push(
+          diagNotAllowed(this.currentUri, this.currentLineIndex, {
+            span: initNode.span,
+            nodeId: initNode.id,
+            headline: "Eine Liste in geschweiften Klammern passt nur zu einem Array.",
+            message: `Hier ist nur Platz für einen Wert vom Typ '${type}'. Soll es ein Array sein, schreibe '${type}[]'.`,
+            jlsRef: "JLS §10.6",
+          }),
+        );
+        return TYPE_ERROR;
+      }
       let elemExpected = expectedType.kind === "array" ? expectedType.element : TYPE_ERROR;
       const typeNode = typeNodeOfInitializer(initNode);
       if (typeNode !== undefined && !this.isKnownAtRunTime(elemExpected)) {
@@ -4677,7 +4828,7 @@ class SemanticAnalyzer {
           return this.setNodeType(node.id, TYPE_ERROR);
         }
         if (this.reportLoneSuper(node)) return this.setNodeType(node.id, TYPE_ERROR);
-        return this.setNodeType(node.id, this.superType(this.currentClass, this.currentClass.superClassName));
+        return this.setNodeType(node.id, this.superclassType(this.currentClass, node));
       }
 
       case SyntaxKind.IdentifierExpr:
@@ -4807,7 +4958,7 @@ class SemanticAnalyzer {
 
     // 2. Field in current class or superclass
     if (this.currentClass !== null) {
-      const field = this.lookupField(this.currentClass.name, name, node, node.span);
+      const field = this.lookupField(makeClassType(this.currentClass.name), name, node, node.span);
       if (field === "reported") return TYPE_ERROR;
       if (field !== null) {
         if (!field.isStatic && this.currentIsStatic) {
@@ -4846,14 +4997,15 @@ class SemanticAnalyzer {
     return TYPE_ERROR;
   }
 
-  /** The field `fieldName` of the class. `"reported"`: Java forbids to use the name there. */
+  /** The field `fieldName` of the object. `"reported"`: Java forbids to use the name there. */
   private lookupField(
-    className: string,
+    receiver: JavaType,
     fieldName: string,
     node: SyntaxNode,
     span: TextSpan,
   ): FieldSymbol | "reported" | null {
-    const [field, other] = this.findFields(className, fieldName);
+    const fields = new Set(classNamesOf(receiver).flatMap((name) => this.findFields(name, fieldName)));
+    const [field, other] = [...fields].filter((f) => f.isPrivate !== true || isClassItself(receiver));
     if (field !== undefined && other !== undefined) {
       this.diagnostics.push(
         diagAmbiguousField(this.currentUri, span, this.currentLineIndex, fieldName, field.className, other.className, node.id),
@@ -4861,7 +5013,7 @@ class SemanticAnalyzer {
       return "reported";
     }
     if (field !== undefined && (field.isPrivate !== true || this.canAccessPrivate(field.className))) return field;
-    const hidden = field ?? this.findInSuperclasses(className, (c) => c.fields.get(fieldName));
+    const hidden = field ?? this.findInSuperclasses(receiver, (c) => c.fields.get(fieldName));
     if (hidden === undefined) return null;
     this.reportPrivate(node, span, `Das Attribut '${fieldName}'`, hidden.className);
     return "reported";
@@ -4878,10 +5030,10 @@ class SemanticAnalyzer {
     return [...new Set(inherited.filter((f) => f.isPrivate !== true))];
   }
 
-  private findInSuperclasses<T>(className: string, find: (cls: ClassSymbol) => T | undefined): T | undefined {
-    for (const name of this.superTypesOf(className)) {
+  private findInSuperclasses<T>(type: JavaType, find: (cls: ClassSymbol) => T | undefined): T | undefined {
+    for (const name of this.superTypesOf(type)) {
       const cls = this.classes.get(name);
-      const found = cls === undefined ? undefined : find(cls);
+      const found = cls && find(cls);
       if (found !== undefined) return found;
     }
     return undefined;
@@ -4904,6 +5056,12 @@ class SemanticAnalyzer {
     return [...outer.map((cls) => cls.name).reverse(), name].join(".");
   }
 
+  /** Where to look for the members of an object: for a `T extends A` in `A`, but without its `private` ones. */
+  private receiverType(type: JavaType): JavaType {
+    const receiver = this.withoutTypeParam(type);
+    return receiver === type || receiver.kind !== "class" ? receiver : { ...receiver, limitOf: () => receiver };
+  }
+
   /** What stands behind `extends` for a type parameter; every other type stays what it is. */
   private withoutTypeParam(type: JavaType): JavaType {
     if (type.kind !== "class" || type.typeParam === undefined) return type;
@@ -4913,6 +5071,21 @@ class SemanticAnalyzer {
   /** Superclass or interface with the types behind its name, e.g. `Box<String>`. */
   private superType(cls: ClassSymbol, name: string | null): JavaType {
     return name === null ? TYPE_OBJECT : makeClassType(name, cls.superTypeArgs.get(name), undefined, this.outerOf(name));
+  }
+
+  /** The type of `super` in `cls`. */
+  private superclassType(cls: ClassSymbol, node: SyntaxNode): JavaType {
+    if (!cls.isInterface) return this.superType(cls, cls.superClassName);
+    this.diagnostics.push(
+      diagNotAllowed(this.currentUri, this.currentLineIndex, {
+        span: node.span,
+        nodeId: node.id,
+        headline: `'super' gibt es im Interface '${cls.name}' nicht.`,
+        message: "Ein Interface hat keine Oberklasse. Die default-Methode eines anderen Interfaces rufst du mit 'Name.super.methode()' auf.",
+        jlsRef: "JLS §15.11.2",
+      }),
+    );
+    return TYPE_ERROR;
   }
 
   /** `super` is no value, it only stands in front of a dot or of the arguments for a constructor. */
@@ -4934,13 +5107,27 @@ class SemanticAnalyzer {
     if (keyword.kind === TokenKind.SuperKeyword && this.reportLoneSuper(node)) return TYPE_ERROR;
     if (cls !== null && !this.currentIsStatic) {
       if (name === cls.name) {
-        return keyword.kind === TokenKind.ThisKeyword ? this.ownType(cls) : this.superType(cls, cls.superClassName);
+        return keyword.kind === TokenKind.ThisKeyword ? this.ownType(cls) : this.superclassType(cls, node);
       }
       // An interface another superclass or interface already extends does not count (JLS §15.12.1).
       const isDirect =
         cls.interfaceNames.includes(name) &&
         ![cls.superClassName, ...cls.interfaceNames].some((n) => n !== null && n !== name && this.isSubtype(n, name));
-      if (keyword.kind === TokenKind.SuperKeyword && isDirect) return this.superType(cls, name);
+      if (keyword.kind === TokenKind.SuperKeyword && isDirect) {
+        const member = node.parent!;
+        if (member.parent?.kind === SyntaxKind.CallExpr && member.parent.children()[0] === member) return this.superType(cls, name);
+        const field = findDirectToken(member, TokenKind.Identifier)?.text ?? "";
+        this.diagnostics.push(
+          diagNotAllowed(this.currentUri, this.currentLineIndex, {
+            span: node.span,
+            nodeId: node.id,
+            headline: `Hinter '${name}.super' kann nur ein Methodenaufruf stehen.`,
+            message: `Schreibe '${name}.${field}'.`,
+            jlsRef: "JLS §15.11.2",
+          }),
+        );
+        return TYPE_ERROR;
+      }
     }
     if (this.inConstructorCall && name === cls?.name) {
       this.reportNotInStatic(node.span, "Referenz", name, `${name}.${keyword.text}`, node.id);
@@ -4967,7 +5154,7 @@ class SemanticAnalyzer {
     if (!targetNode || !memberTok) return TYPE_ERROR;
     const memberName = memberTok.text;
 
-    const targetType = this.withoutTypeParam(this.checkExpression(targetNode, scope));
+    const targetType = this.receiverType(this.checkExpression(targetNode, scope));
     const targetSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, targetNode.id));
 
     // Built-in static fields / `System.out` & `System.in`
@@ -5004,7 +5191,7 @@ class SemanticAnalyzer {
 
     // Class field (static or instance)
     if (targetType.kind === "class") {
-      const field = this.lookupField(targetType.name, memberName, node, memberTok.span);
+      const field = this.lookupField(targetType, memberName, node, memberTok.span);
       if (field === "reported") return TYPE_ERROR;
       if (field !== null) {
         if (targetSym?.kind === "class_ref" && !field.isStatic) {
@@ -5065,6 +5252,8 @@ class SemanticAnalyzer {
         ? this.currentClass?.superClassName ?? null
         : this.currentClass?.name ?? null;
       if (targetClassName === null || targetClassName === "Object") {
+        // The constructor of `Object` takes nothing.
+        if (argTypes.length > 0) return this.reportArgumentMismatch(node, "()", argTypes, callee.span);
         this.setResolvedSymbol(node.id, { kind: "ctor_chain", kindName: isSuper ? "super" : "this", symbol: null });
         return TYPE_VOID;
       }
@@ -5093,6 +5282,8 @@ class SemanticAnalyzer {
       });
       return TYPE_VOID;
     }
+
+    const writtenTypeArgs = this.writtenTypeArgs(callee);
 
     // 2. Unqualified call: `foo(args)` -> method on current class (or superclass)
     if (callee.kind === SyntaxKind.IdentifierExpr) {
@@ -5151,7 +5342,7 @@ class SemanticAnalyzer {
         }
       }
 
-      if (this.currentClass !== null && this.reportPrivateMethod(node, this.currentClass.name, methodName, nameTok.span)) {
+      if (this.currentClass !== null && this.reportPrivateMethod(node, makeClassType(this.currentClass.name), methodName, nameTok.span)) {
         return TYPE_ERROR;
       }
       return this.checkInheritedJavaCall(node, methodName, argNodes, argTypes, nameTok.span);
@@ -5164,7 +5355,7 @@ class SemanticAnalyzer {
       if (!recvNode || !memberTok) return TYPE_ERROR;
       const methodName = memberTok.text;
 
-      const recvType = this.withoutTypeParam(this.checkExpression(recvNode, scope));
+      const recvType = this.receiverType(this.checkExpression(recvNode, scope));
       const recvSym = this.resolvedSymbols.get(makeNodeKey(this.currentUri, recvNode.id));
 
       // `System.out.println(...)` / `System.out.print(...)`
@@ -5338,18 +5529,15 @@ class SemanticAnalyzer {
           if (this.reportJavaOnlyOverload(node, name, candidates, argNodes, argTypes, memberTok.span)) {
             return TYPE_ERROR;
           }
-          const typeArgsNode = findDirectChild(callee, SyntaxKind.TypeArgumentList);
           const call = this.resolveCall(
             candidates,
             (m) => this.methodSignature(recvType, m),
             argNodes,
             argTypes,
             memberTok.span,
-            `${recvType.name}.${methodName}`,
+            `${typeToString(recvType)}.${methodName}`,
             node.id,
-            typeArgsNode
-              ?.children()
-              .map((child) => this.resolveTypeArgument(child, this.currentUri, this.currentLineIndex, true)),
+            writtenTypeArgs,
           );
           if (call !== null) {
             const resolved = call.symbol;
@@ -5391,22 +5579,24 @@ class SemanticAnalyzer {
           }
           return TYPE_ERROR;
         }
-        if (this.reportPrivateMethod(node, recvType.name, methodName, memberTok.span)) return TYPE_ERROR;
+        if (this.reportPrivateMethod(node, recvType, methodName, memberTok.span)) return TYPE_ERROR;
 
-        const signature = [...OBJECT_METHOD_TYPES.keys()].find((key) => key.startsWith(`${methodName}(`));
-        if (recvNode.kind === SyntaxKind.SuperExpr && this.currentClass?.isRecord === true && signature !== undefined) {
+        const signature = [...PUBLIC_OBJECT_METHODS].find((key) => key.startsWith(`${methodName}(`));
+        const isQualifiedSuper = qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword;
+        const isInterfaceSuper = isQualifiedSuper && this.classes.get(recvType.name)?.isInterface === true;
+        const isSuper = isQualifiedSuper || recvNode.kind === SyntaxKind.SuperExpr;
+        if (isSuper && !isInterfaceSuper && this.currentClass?.isRecord === true && signature !== undefined) {
           // `Record` declares these methods without a body.
           this.diagnostics.push(
             diagSuperWithoutBody(this.currentUri, memberTok.span, this.currentLineIndex, "Record", signature, node.id),
           );
           return TYPE_ERROR;
         }
-        const withoutBody =
-          qualifiedSelfKeyword(recvNode)?.kind === TokenKind.SuperKeyword && this.classes.get(recvType.name)?.isInterface
-            ? this.findInSuperclasses(recvType.name, (c) =>
-                c.methods.find((m) => m.name === methodName && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))),
-              )
-            : undefined;
+        const withoutBody = isInterfaceSuper
+          ? this.findInSuperclasses(recvType, (c) =>
+              c.methods.find((m) => m.name === methodName && PUBLIC_OBJECT_METHODS.has(methodSignatureKey(m.name, m.params))),
+            )
+          : undefined;
         if (withoutBody !== undefined) {
           this.diagnostics.push(
             diagSuperWithoutBody(
@@ -5416,7 +5606,7 @@ class SemanticAnalyzer {
           return TYPE_ERROR;
         }
         const specs = findBuiltinSpecs(OBJECT_METHODS, methodName);
-        const isObject = !["builtin_class", "class_ref", "system_in", "system_out"].includes(recvSym?.kind ?? "");
+        const isObject = !["builtin_class", "class_ref", "system_out"].includes(recvSym?.kind ?? "");
         if (specs && isObject) {
           // `zahl.toString(5)` means the method of the class `Integer`.
           const isStaticVariant = findBuiltinSpecs(STATIC_METHOD_TABLES[typeToString(recvType)] ?? {}, methodName)?.some(
@@ -6054,18 +6244,25 @@ class SemanticAnalyzer {
       const isLibraryClass = cls === undefined || cls.uri.startsWith("stdlib:");
       if (isLibraryClass && isJavaApiMethod(current, methodName, kind)) return current;
       if (cls?.isEnum && isJavaApiMethod("Enum", methodName, kind)) return "Enum";
-      current = cls?.superClassName ?? null;
+      current = this.superClassOf(current);
     }
     return isJavaApiMethod("Object", methodName, kind) ? "Object" : null;
+  }
+
+  /** `I` for a method of `I` in an `A & I`. */
+  private partWith(receiver: ClassType, member: Member): ClassType {
+    if (receiver.alsoIs === undefined) return receiver;
+    return typeWithMembersOf(receiver, member.className, (sub, sup) => this.isSubtype(sub, sup)) ?? receiver;
   }
 
   /** `Box` without type arguments: its methods and fields have none either (JLS §4.8). */
   private isRawMember(receiver: JavaType, member: Member): boolean {
     if (receiver.kind !== "class" || member.isStatic === true) return false;
     const hasTypeParams = (name: string): boolean => (this.classes.get(name)?.allTypeParams.length ?? 0) > 0;
+    const { name, typeArgs } = this.partWith(receiver, member);
     return (
-      (receiver.typeArgs === undefined && hasTypeParams(receiver.name) && hasTypeParams(member.className)) ||
-      this.methodResolver.isRawFor(receiver.name, member)
+      (typeArgs === undefined && hasTypeParams(name) && hasTypeParams(member.className)) ||
+      this.methodResolver.isRawFor(name, member)
     );
   }
 
@@ -6074,9 +6271,10 @@ class SemanticAnalyzer {
     // `int` and `String` mean the same for all objects.
     if (receiver.kind !== "class" || isPlainType(type)) return type;
     if (this.isRawMember(receiver, member)) return erasedType(type);
-    const cls = this.classes.get(receiver.name);
-    const seen = this.methodResolver.typeSeenFrom(receiver.name, member, type);
-    const { typeArgs } = this.withLimits(receiver);
+    const owner = this.partWith(receiver, member);
+    const cls = this.classes.get(owner.name);
+    const seen = this.methodResolver.typeSeenFrom(owner.name, member, type);
+    const { typeArgs } = this.withLimits(owner);
     if (cls === undefined || cls.allTypeParams.length === 0 || typeArgs === undefined) return seen;
     return substituteTypeParams(
       seen,
@@ -6097,7 +6295,7 @@ class SemanticAnalyzer {
   private readableType(type: JavaType): JavaType {
     if (type.kind === "array") return makeArrayType(this.readableType(type.element));
     const read = upperBound(type);
-    return type.kind === "wildcard" && type.limit !== undefined && read.kind === "class" ? { ...read, limitOf: type.limit } : read;
+    return type.kind === "wildcard" && read.kind === "class" ? { ...read, limitOf: type.limit ?? (() => read) } : read;
   }
 
   private paramTypes(receiver: JavaType, method: MethodSymbol): readonly JavaType[] {
@@ -6122,7 +6320,8 @@ class SemanticAnalyzer {
    */
   private throwsInObject(receiver: JavaType, method: MethodSymbol): readonly JavaType[] {
     if (method.throws === undefined || receiver.kind !== "class") return [];
-    const clauses = this.methodResolver.declarationsOf(receiver.name, method).map((m) =>
+    const declarations = classNamesOf(receiver).flatMap((name) => this.methodResolver.declarationsOf(name, method));
+    const clauses = declarations.map((m) =>
       (m.throws ?? []).map((type) =>
         this.memberType(receiver, m, withTypeParamsOf(type, m.typeParams ?? [], method.typeParams ?? [])),
       ),
@@ -6139,14 +6338,23 @@ class SemanticAnalyzer {
   /** The methods with this name that can be called on the object from here, without overridden ones. */
   private collectMethods(receiver: JavaType, methodName: string): readonly MethodSymbol[] {
     if (receiver.kind !== "class") return [];
-    // `private` methods depend on the class the call is in.
-    const key = `${methodName} ${this.currentClass?.name ?? ""}`;
-    const remembered = this.collectedMethods.get(receiver.name)?.get(key);
+    const names = classNamesOf(receiver);
+    // `private` methods depend on the class the call is in, and a `T extends Box` does not have those of `Box`.
+    const isItself = isClassItself(receiver);
+    const key = `${methodName} ${isItself ? (this.currentClass?.name ?? "") : "?"}`;
+    const owner = names.join(" & ");
+    const remembered = this.collectedMethods.get(owner)?.get(key);
     if (remembered !== undefined) return remembered;
     let isForAllTypeArgs = true;
     const result: MethodSymbol[] = [];
     const visited = new Set<string>();
-    const queue: string[] = [receiver.name];
+    // In an `A & I`, each method has its own type to be seen from.
+    const isSame = (a: MethodSymbol, b: MethodSymbol): boolean => {
+      if (names.length === 1) return this.canStandFor(receiver.name, a, b) || this.canStandFor(receiver.name, b, a);
+      const [own, other] = [this.paramTypes(receiver, a), this.paramTypes(receiver, b)];
+      return own.length === other.length && own.every((type, i) => typesEqual(type, other[i]!));
+    };
+    const queue = [...names];
     while (queue.length > 0) {
       const curName = queue.shift()!;
       if (visited.has(curName)) continue;
@@ -6156,13 +6364,12 @@ class SemanticAnalyzer {
       for (const m of cur.methods) {
         if (m.name !== methodName) continue;
         // Subclasses inherit neither `private` methods nor the `static` ones of an interface (JLS §8.4.8).
-        if (curName !== receiver.name && (m.isPrivate === true || (cur.isInterface && m.isStatic))) continue;
+        const isOwn = curName === receiver.name && isItself;
+        if (!isOwn && (m.isPrivate === true || (cur.isInterface && m.isStatic))) continue;
         if (m.isPrivate === true && !this.canAccessPrivate(curName)) continue;
         // `String toString();` in an interface adds nothing to the method every object has (JLS §9.2).
-        if (cur.isInterface && !hasBody(m) && OBJECT_METHOD_TYPES.has(methodSignatureKey(m.name, m.params))) continue;
-        const index = result.findIndex(
-          (o) => this.canStandFor(receiver.name, o, m) || this.canStandFor(receiver.name, m, o),
-        );
+        if (cur.isInterface && !hasBody(m) && PUBLIC_OBJECT_METHODS.has(methodSignatureKey(m.name, m.params))) continue;
+        const index = result.findIndex((o) => isSame(o, m));
         const known = result[index];
         if (known === undefined) {
           result.push(m);
@@ -6170,15 +6377,15 @@ class SemanticAnalyzer {
           result[index] = m;
         } else {
           isForAllTypeArgs = false;
-          if (this.returnsMore(receiver, m, known)) result[index] = m;
+          if (this.isPreferred(receiver, m, known)) result[index] = m;
         }
       }
       if (cur.superClassName !== null) queue.push(cur.superClassName);
       for (const iface of cur.interfaceNames) queue.push(iface);
     }
     if (this.areClassesComplete && isForAllTypeArgs) {
-      const ofClass = this.collectedMethods.get(receiver.name) ?? new Map<string, readonly MethodSymbol[]>();
-      this.collectedMethods.set(receiver.name, ofClass.set(key, result));
+      const ofClass = this.collectedMethods.get(owner) ?? new Map<string, readonly MethodSymbol[]>();
+      this.collectedMethods.set(owner, ofClass.set(key, result));
     }
     return result;
   }
@@ -6198,13 +6405,14 @@ class SemanticAnalyzer {
     return !this.isFromInterface(method) && this.isFromInterface(known) && hasBody(method) && this.canStandFor(className, method, known);
   }
 
-  /** Two unrelated types declare the same method; the more exact return type counts (JLS §15.12.2.5). */
-  private returnsMore(receiver: JavaType, method: MethodSymbol, known: MethodSymbol): boolean {
+  /** Two unrelated types declare the same method; code in a class counts, then the more exact return type (JLS §15.12.2.5). */
+  private isPreferred(receiver: JavaType, method: MethodSymbol, known: MethodSymbol): boolean {
     if (this.isSubtype(known.className, method.className)) return false;
+    const [isOwnCode, isKnownCode] = [method, known].map((m) => hasBody(m) && !this.classes.get(m.className)?.isInterface);
+    if (isOwnCode !== isKnownCode) return isOwnCode === true;
     const own = this.memberType(receiver, method, method.returnType);
     const other = this.memberType(receiver, known, known.returnType);
-    const isSub = this.hierarchy;
-    return !typesEqual(own, other) && canReplaceReturnType(own, other, isSub);
+    return canReplaceReturnType(own, other, this.hierarchy) && !canReplaceReturnType(other, own, this.hierarchy);
   }
 
   /** None of the class' own methods fits the call as well as the one from `Object`, e.g. next to `equals(Punkt p)`. */
@@ -6225,8 +6433,8 @@ class SemanticAnalyzer {
   }
 
   /** Explains why a method that exists cannot be called from here. */
-  private reportPrivateMethod(node: SyntaxNode, className: string, methodName: string, span: TextSpan): boolean {
-    const method = this.findInSuperclasses(className, (c) =>
+  private reportPrivateMethod(node: SyntaxNode, receiver: JavaType, methodName: string, span: TextSpan): boolean {
+    const method = this.findInSuperclasses(receiver, (c) =>
       c.methods.find((m) => m.name === methodName && m.isPrivate === true),
     );
     if (method === undefined || findBuiltinSpecs(OBJECT_METHODS, methodName)) return false;
@@ -6596,6 +6804,7 @@ class SemanticAnalyzer {
     const argTypes = argNodes.map((a) => this.checkExpression(a, scope));
 
     if (!typeNode) return TYPE_ERROR;
+    this.writtenTypeArgs(node);
     const className = this.extractTypeReferenceName(typeNode);
     const typeParam = this.typeParameterOf(typeNode, className);
     if (typeParam !== undefined || this.numberClass(className) !== null) {
@@ -6604,9 +6813,9 @@ class SemanticAnalyzer {
       return TYPE_ERROR;
     }
     if (this.reportTypeParameter(typeNode, this.currentUri, this.currentLineIndex)) return TYPE_ERROR;
+    const typeArgs = this.resolveTypeArguments(typeNode, this.currentUri, this.currentLineIndex, "new");
 
     if (className === "String") {
-      this.resolveTypeArguments(typeNode, this.currentUri, this.currentLineIndex, true);
       const [textType, ...furtherTypes] = argTypes;
       const canBe = (type: JavaType): boolean => textType !== undefined && this.canGive(argNodes[0]!, textType, type, isAssignableStrict);
       const isText = canBe(TYPE_STRING);
@@ -6656,7 +6865,6 @@ class SemanticAnalyzer {
       return makeClassType(className);
     }
 
-    const typeArgs = this.resolveTypeArguments(typeNode, this.currentUri, this.currentLineIndex, true, "new");
     // `new Box<>(5)`: the types follow from the arguments and the place the object goes to (JLS §15.9.3).
     const lastPart = typeNode.allElements().at(-1);
     const isDiamond = lastPart instanceof SyntaxNode && lastPart.kind === SyntaxKind.TypeArgumentList && lastPart.children().length === 0;
@@ -6664,10 +6872,6 @@ class SemanticAnalyzer {
     const type = isDiamond ? makeClassType(className) : calledType;
     const constructors = this.usableConstructors(node, cls, typeNode.span);
     if (constructors === null) return type;
-    if (isDiamond && cls.typeParams.length === 0) {
-      this.diagnostics.push(diagTypeArgumentCount(this.currentUri, typeNode.span, this.currentLineIndex, className, 0, 0, node.id));
-      return type;
-    }
     const call = this.resolveCall(
       constructors,
       (c): CallSignature =>
@@ -6697,7 +6901,7 @@ class SemanticAnalyzer {
   private checkArrayCreationExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
     const baseTypeNode = node.children().find((c) => isTypeNodeKind(c.kind));
     if (!baseTypeNode) return TYPE_ERROR;
-    const baseType = this.resolveTypeNode(baseTypeNode, this.currentUri, this.currentLineIndex, true);
+    const baseType = this.resolveTypeNode(baseTypeNode, this.currentUri, this.currentLineIndex);
 
     let dims = 0;
     for (const tok of node.tokens()) {
@@ -6841,11 +7045,8 @@ class SemanticAnalyzer {
     const lhs = settledType(this.checkExpression(lhsNode, scope));
     const lhsFlow = this.getExprFlow(lhsNode.id);
     let rhsScope = scope;
-    if (opTok.kind === TokenKind.AmpAmp && lhsFlow.whenTrue.length > 0) {
-      rhsScope = this.scopeWithBindings(scope, lhsFlow.whenTrue);
-    } else if (opTok.kind === TokenKind.PipePipe && lhsFlow.whenFalse.length > 0) {
-      rhsScope = this.scopeWithBindings(scope, lhsFlow.whenFalse);
-    }
+    if (opTok.kind === TokenKind.AmpAmp) rhsScope = this.scopeInside(rhsNode, scope, lhsFlow.whenTrue);
+    else if (opTok.kind === TokenKind.PipePipe) rhsScope = this.scopeInside(rhsNode, scope, lhsFlow.whenFalse);
     const rhs = settledType(this.checkExpression(rhsNode, rhsScope));
     const rhsFlow = this.getExprFlow(rhsNode.id);
     if (opTok.kind === TokenKind.AmpAmp) {
@@ -7060,8 +7261,6 @@ class SemanticAnalyzer {
       return false;
     }
     // A `final` field gets its value once, as `x = 1` or `this.x = 1`, never as `other.x`, `A.x` or `x++` (JLS §16).
-    const isOwnName =
-      lhsNode.kind === SyntaxKind.IdentifierExpr || withoutParentheses(lhsNode.children()[0]!).kind === SyntaxKind.ThisExpr;
     if (sym?.kind === "local" && sym.symbol.isFinal) {
       this.diagnostics.push(
         diagFinalMutation(this.currentUri, lhsNode.span, this.currentLineIndex, sym.symbol.name, lhsNode.id),
@@ -7071,7 +7270,7 @@ class SemanticAnalyzer {
       sym.symbol.isFinal &&
       (!isPlainAssignment ||
         this.isBehindThisCall ||
-        !isOwnName ||
+        !isOwnName(lhsNode) ||
         this.assignableFinals !== (sym.symbol.isStatic ? "static" : "instance") ||
         sym.symbol.className !== this.currentClass?.name ||
         sym.symbol.initializerNode !== null ||
@@ -7093,8 +7292,8 @@ class SemanticAnalyzer {
 
     this.checkExpressionAt(cond, TYPE_BOOLEAN, scope);
     const condFlow = this.getExprFlow(cond.id);
-    const t1 = this.checkExpression(thenExpr, this.scopeWithBindings(scope, condFlow.whenTrue));
-    const t2 = this.checkExpression(elseExpr, this.scopeWithBindings(scope, condFlow.whenFalse));
+    const t1 = this.checkExpression(thenExpr, this.scopeInside(thenExpr, scope, condFlow.whenTrue));
+    const t2 = this.checkExpression(elseExpr, this.scopeInside(elseExpr, scope, condFlow.whenFalse));
     if (elseExpr.kind === SyntaxKind.AssignmentExpr) {
       // Java reads `a ? b : c = 1` as `(a ? b : c) = 1`.
       this.diagnostics.push(diagNotAVariable(this.currentUri, node.span, this.currentLineIndex, node.id));
@@ -7114,7 +7313,7 @@ class SemanticAnalyzer {
     const exprNode = node.children()[node.children().length - 1];
     if (!typeNode || !exprNode || exprNode === typeNode) return TYPE_ERROR;
 
-    const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+    const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex);
     const type = this.checkExpression(exprNode, scope);
     const sourceType = settledType(type);
     // `(int) smallest()` with `<T extends Comparable<T>>`: nobody knows what it compares with (JLS §5.1.10).
@@ -7151,7 +7350,7 @@ class SemanticAnalyzer {
     }
     let targetType: JavaType = TYPE_ERROR;
     if (typeNode) {
-      targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
+      targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex);
       if (targetType.kind === "primitive") {
         this.diagnostics.push(
           diagUnsupportedSyntax(
@@ -7191,7 +7390,7 @@ class SemanticAnalyzer {
           const sym: LocalVarSymbol = {
             name: varTok.text,
             type: targetType,
-            isFinal: false,
+            isFinal: hasModifier(node, TokenKind.FinalKeyword),
             declNodeId: typePat.id,
             span: varTok.span,
           };
@@ -7218,7 +7417,7 @@ class SemanticAnalyzer {
     // `Box<String>` says nothing about the `B` of a `Pair<A, B> extends Box<A>`.
     const known = new Map<string, JavaType>();
     const own = this.ownType(cls);
-    for (const name of from.kind === "class" ? [from.name, ...this.superTypesOf(from.name)] : []) {
+    for (const name of from.kind === "class" ? [from.name, ...this.superTypesOf(from)] : []) {
       const [pattern, type] = [this.asSuper(own, name), this.asSuper(from as ClassType, name)];
       if (pattern !== null && type?.typeArgs !== undefined) collectTypeArgs(pattern, type, known);
     }
@@ -7240,33 +7439,33 @@ class SemanticAnalyzer {
     this.exprFlow.set(makeNodeKey(this.currentUri, nodeId), flow);
   }
 
-  private scopeWithBindings(parent: LexicalScope, bindings: readonly LocalVarSymbol[]): LexicalScope {
+  /** Scope for `node`, which only runs if the condition in front of it has matched `bindings`. */
+  private scopeInside(node: SyntaxNode, parent: LexicalScope, bindings: readonly LocalVarSymbol[]): LexicalScope {
     const child = new LexicalScope(parent);
+    if (bindings.length > 0) this.patternVarsIn.set(makeNodeKey(this.currentUri, node.id), bindings);
     for (const sym of bindings) {
       child.vars.set(sym.name, sym);
     }
     return child;
   }
 
-  private cannotCompleteNormally(stmt: SyntaxNode): boolean {
-    switch (stmt.kind) {
-      case SyntaxKind.ReturnStmt:
-      case SyntaxKind.ThrowStmt:
-      case SyntaxKind.BreakStmt:
-      case SyntaxKind.ContinueStmt:
-      case SyntaxKind.YieldStmt:
-        return true;
-      case SyntaxKind.Block:
-      case SyntaxKind.SynchronizedStmt:
-        return stmt.children().some((c) => this.cannotCompleteNormally(c));
-      case SyntaxKind.IfStmt: {
-        const ch = stmt.children();
-        if (ch.length < 3) return false;
-        return this.cannotCompleteNormally(ch[1]!) && this.cannotCompleteNormally(ch[2]!);
-      }
-      default:
-        return false;
+  /** Pattern variables of a condition that are also in scope behind `stmt` (JLS §6.3.2). */
+  private addBindingsBehind(stmt: SyntaxNode, scope: LexicalScope, bindings: readonly LocalVarSymbol[]): void {
+    if (bindings.length === 0) return;
+    for (let around = stmt.parent; around?.kind === SyntaxKind.LabeledStmt; around = around.parent) {
+      // `a: if (!(o instanceof String s)) break a;` also ends without an `s`.
+      if (this.jumpsTo(stmt, "break", findDirectToken(around, TokenKind.Identifier)?.text ?? "", true)) return;
     }
+    this.patternVarsBehind.set(makeNodeKey(this.currentUri, stmt.id), bindings);
+    for (const sym of bindings) {
+      scope.vars.set(sym.name, sym);
+      scope.patternNames.add(sym.name);
+    }
+  }
+
+  /** Behind a loop without `break`, its condition is `false`. */
+  private addBindingsBehindLoop(loop: SyntaxNode, body: SyntaxNode | null | undefined, cond: SyntaxNode | null | undefined, scope: LexicalScope): void {
+    if (cond && body && !this.jumpsTo(body, "break", null)) this.addBindingsBehind(loop, scope, this.getExprFlow(cond.id).whenFalse);
   }
 
   private checkSwitchExpr(node: SyntaxNode, scope: LexicalScope): JavaType {
@@ -7367,8 +7566,8 @@ class SemanticAnalyzer {
     return sym.symbol.typeParams?.some((tp) => tp.key === typeParam) === true;
   }
 
-  /** Superclasses, nearest first, then the interfaces of all of them. */
-  private superTypesOf(className: string): readonly string[] {
+  /** The classes and interfaces of the type with their superclasses, nearest first, then the interfaces of all of them. */
+  private superTypesOf(type: JavaType): readonly string[] {
     const classNames: string[] = [];
     const interfaceNames: string[] = [];
     const visit = (name: string, target: string[]): void => {
@@ -7376,11 +7575,15 @@ class SemanticAnalyzer {
       if (cls === undefined || target.includes(name)) return;
       target.push(name);
       for (const iface of cls.interfaceNames) visit(iface, interfaceNames);
-      if (cls.superClassName !== null) visit(cls.superClassName, target);
+      const superName = this.superClassOf(name);
+      if (superName !== null) visit(superName, target);
     };
-    visit(className, classNames);
-    const builtin = this.builtinSuperTypes(className).map((t) => t.name);
-    return [...(builtin.length > 0 ? [className, ...builtin] : classNames), ...interfaceNames];
+    for (const name of classNamesOf(type)) {
+      const builtin = this.builtinSuperTypes(name).map((t) => t.name);
+      if (builtin.length > 0) classNames.push(name, ...builtin);
+      else visit(name, classNames);
+    }
+    return [...new Set([...classNames, ...interfaceNames])];
   }
 
   // -------------------------------------------------------------------------
@@ -7402,6 +7605,20 @@ class SemanticAnalyzer {
     const replacesJumps = last && this.alwaysReturns(findDirectChild(last, SyntaxKind.Block)!);
     const parts = replacesJumps ? [last] : node.children();
     return parts.some((c) => this.jumpsTo(c, keyword, label, onlyLabeled || isNested));
+  }
+
+  /** Whether the condition of a loop is missing or a constant `true`, so that only a jump leaves the loop (JLS §14.22). */
+  private isEndlessLoop(loop: SyntaxNode): boolean {
+    let condition: SyntaxNode | undefined;
+    if (loop.kind === SyntaxKind.ForStmt) {
+      const elements = loop.allElements().filter((e) => e instanceof SyntaxNode || e.kind === TokenKind.Semicolon);
+      const next = elements[elements.findIndex((e) => !(e instanceof SyntaxNode)) + 1];
+      if (!(next instanceof SyntaxNode)) return true;
+      condition = next;
+    } else {
+      condition = loop.children()[loop.kind === SyntaxKind.DoWhileStmt ? 1 : 0];
+    }
+    return condition !== undefined && this.constants.valueOf(this.currentUri, condition)?.value === true;
   }
 
   /** Execution never goes on behind `stmt`. `label` is the name in front of it. */
@@ -7436,13 +7653,13 @@ class SemanticAnalyzer {
       case SyntaxKind.DoWhileStmt: {
         const body = stmt.children()[0];
         if (!body || this.jumpsTo(body, "break", label)) return false;
-        return isEndlessLoop(stmt) || (!this.jumpsTo(body, "continue", label) && this.alwaysReturns(body));
+        return this.isEndlessLoop(stmt) || (!this.jumpsTo(body, "continue", label) && this.alwaysReturns(body));
       }
 
       case SyntaxKind.ForStmt:
       case SyntaxKind.WhileStmt: {
         const body = stmt.children().at(-1);
-        return body !== undefined && isEndlessLoop(stmt) && !this.jumpsTo(body, "break", label);
+        return body !== undefined && this.isEndlessLoop(stmt) && !this.jumpsTo(body, "break", label);
       }
 
       case SyntaxKind.SwitchStmt: {

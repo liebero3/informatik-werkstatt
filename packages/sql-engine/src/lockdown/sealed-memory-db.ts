@@ -1,5 +1,11 @@
 import type { DatabaseSync as NodeDatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
-import type { SqlParamValue, SqlQueryExecutor, SqlRow } from "../schema/introspect.js";
+import type {
+  SqlParamValue,
+  SqlQueryExecutor,
+  SqlQueryTable,
+  SqlRow,
+} from "../schema/introspect.js";
+import { labelResultColumns, toSqlRow } from "./result-table.js";
 
 /**
  * Global symbol where `grader-lockdown.mjs` installs the pre-captured sealed DB factory
@@ -38,9 +44,12 @@ export interface SealedRunResult {
   readonly lastInsertRowid: number | bigint;
 }
 
+/**
+ * Rows are arrays in column order, because a record would drop columns of the same name.
+ * Integers beyond the safe `number` range are returned as `bigint`.
+ */
 export interface SealedStatement {
-  all(...params: readonly SqlParamValue[]): SqlRow[];
-  get(...params: readonly SqlParamValue[]): SqlRow | undefined;
+  all(...params: readonly SqlParamValue[]): unknown[][];
   run(...params: readonly SqlParamValue[]): SealedRunResult;
   columns(): readonly SealedColumnMetadata[];
 }
@@ -70,19 +79,35 @@ interface NodeSqliteModule {
   };
 }
 
+function narrowSafeInteger(value: unknown): unknown {
+  return typeof value === "bigint" &&
+    value >= Number.MIN_SAFE_INTEGER &&
+    value <= Number.MAX_SAFE_INTEGER
+    ? Number(value)
+    : value;
+}
+
 function wrapStatement(stmt: StatementSync): SealedStatement {
+  stmt.setReturnArrays(true);
+  stmt.setReadBigInts(true);
+
   const facade = Object.create(null) as {
-    all: (...params: readonly SqlParamValue[]) => SqlRow[];
-    get: (...params: readonly SqlParamValue[]) => SqlRow | undefined;
+    all: (...params: readonly SqlParamValue[]) => unknown[][];
     run: (...params: readonly SqlParamValue[]) => SealedRunResult;
     columns: () => readonly SealedColumnMetadata[];
   };
 
-  facade.all = (...params: readonly SqlParamValue[]): SqlRow[] =>
-    stmt.all(...(params as unknown as SQLInputValue[])) as SqlRow[];
-
-  facade.get = (...params: readonly SqlParamValue[]): SqlRow | undefined =>
-    stmt.get(...(params as unknown as SQLInputValue[])) as SqlRow | undefined;
+  facade.all = (...params: readonly SqlParamValue[]): unknown[][] => {
+    const rows: unknown[][] = [];
+    for (const row of stmt.iterate(...(params as unknown as SQLInputValue[]))) {
+      const cells = row as unknown as unknown[];
+      for (let i = 0; i < cells.length; i += 1) {
+        cells[i] = narrowSafeInteger(cells[i]);
+      }
+      rows.push(cells);
+    }
+    return rows;
+  };
 
   facade.run = (...params: readonly SqlParamValue[]): SealedRunResult => {
     const res = stmt.run(...(params as unknown as SQLInputValue[]));
@@ -188,14 +213,30 @@ export function openSealedMemoryDb(options?: SealedMemoryDbOptions): SealedMemor
   return Object.freeze(facade);
 }
 
+/** Runs a prepared statement and reads its result set by position. */
+export function readQueryTable(
+  stmt: SealedStatement,
+  params: readonly SqlParamValue[] = [],
+): SqlQueryTable {
+  const meta = stmt.columns();
+  return {
+    columns: labelResultColumns(meta),
+    sqlNames: meta.map((col) => col.name),
+    rows: stmt.all(...params),
+  };
+}
+
 /**
  * Adapts a `SealedMemoryDb` to the portable `SqlQueryExecutor` interface.
  */
 export function createSealedQueryExecutor(db: SealedMemoryDb): SqlQueryExecutor {
   return {
     all(sql: string, params?: readonly SqlParamValue[]): SqlRow[] {
-      const stmt = db.prepare(sql);
-      return params !== undefined && params.length > 0 ? stmt.all(...params) : stmt.all();
+      const { columns, rows } = readQueryTable(db.prepare(sql), params);
+      return rows.map((cells) => toSqlRow(columns, cells));
+    },
+    query(sql: string): SqlQueryTable {
+      return readQueryTable(db.prepare(sql));
     },
   };
 }

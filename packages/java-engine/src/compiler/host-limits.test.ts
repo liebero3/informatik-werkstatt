@@ -50,6 +50,7 @@ const MISTAKES: readonly (readonly [name: string, body: string])[] = [
   ["change of a list during a loop", "java.util.ArrayList<Integer> l = new java.util.ArrayList<>(); l.add(1); l.add(2); for (int x : l) { l.add(x); }"],
   ["remove() without next()", "java.util.ArrayList<Integer> l = new java.util.ArrayList<>(); l.iterator().remove();"],
   ["add() on the keys of a map", 'new java.util.HashMap<String, Integer>().keySet().add("a");'],
+  ["number in a String[]", "Object[] all = new String[1]; all[0] = 1;"],
 ];
 
 const STAGE_CLASSES = ["Turtle", "GridRobot", "GridWorld", "PixelCanvas", "Plot"];
@@ -111,7 +112,7 @@ describe("limits of what a program calls outside the VM", { timeout: 30_000 }, (
 
     // The name says that the program made a mistake, or that it is a limit in any case.
     const CLEAR =
-      /^(?:NullPointer|\w*IndexOutOfBounds|ClassCast|NumberFormat|InputMismatch|NoSuchElement|AssertionFailed|\w*Format\w*|PatternSyntax|OutOfMemory|UnsupportedOperation)(?:Exception|Error)$/;
+      /^(?:NullPointer|\w*IndexOutOfBounds|ArrayStore|ClassCast|NumberFormat|InputMismatch|NoSuchElement|AssertionFailed|\w*Format\w*|PatternSyntax|OutOfMemory|UnsupportedOperation)(?:Exception|Error)$/;
     // A new one also belongs to `LIMITS` or `MISTAKES` above.
     expect(found.filter(({ kind }) => !CLEAR.test(kind)).map(({ text }) => text).sort()).toEqual([
       'ConcurrentModificationException "Die Sammlung wurde verändert, während eine Schleife sie durchläuft."',

@@ -1431,7 +1431,7 @@ class JavaParser {
     } finally {
       this.genericDepth--;
       if (this.genericDepth === 0) {
-        this.pendingGtCount = 0;
+        this.reportSpareGt();
       }
       this.exitNesting();
     }
@@ -1484,6 +1484,14 @@ class JavaParser {
     }
   }
 
+  /** `Box<String>>`: of the `>>`, only one closes something. */
+  private reportSpareGt(): void {
+    if (this.pendingGtCount === 0) return;
+    this.pendingGtCount = 0;
+    const end = this.previousTokenEndOffset();
+    this.pushDiag(diagExpectedSyntax(this.uri, { from: end - 1, to: end }, this.lineIndex, "weniger `>`"));
+  }
+
   private parseTypeArgumentList(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `<`
@@ -1510,7 +1518,7 @@ class JavaParser {
     } finally {
       this.genericDepth--;
       if (this.genericDepth === 0) {
-        this.pendingGtCount = 0;
+        this.reportSpareGt();
       }
       this.exitNesting();
     }

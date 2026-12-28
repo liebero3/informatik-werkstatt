@@ -4,7 +4,7 @@ import type { RegisterVm } from "../vm/index.js";
 interface TrackedFrame {
   readonly functionId: number;
   pc: number;
-  /** Variables of this call that are in scope and hold a value. */
+  /** Variables declared in this call that are in scope and hold a value. */
   readonly live: Set<LocalSlotDebugInfo>;
 }
 
@@ -40,21 +40,21 @@ export class LocalVariableTracker {
 
   hasValue(depth: number, slot: LocalSlotDebugInfo): boolean {
     const frame = this.frames[depth];
-    if (frame === undefined || !frame.live.has(slot)) return false;
+    if (frame === undefined || frame.pc < slot.fromPc || frame.pc >= slot.toPc) return false;
+    if (slot.stores !== undefined && !frame.live.has(slot)) return false;
     return slot.hidden?.some((r) => r.fromPc <= frame.pc && frame.pc < r.toPc) !== true;
   }
 
   private enterFrame(): void {
     const functionId = this.vm.currentFunctionId;
-    const parameters = (this.slotsByFunction[functionId] ?? []).filter((s) => s.stores === undefined);
-    this.frames.push({ functionId, pc: this.vm.currentPc, live: new Set(parameters) });
+    this.frames.push({ functionId, pc: this.vm.currentPc, live: new Set() });
   }
 
   private moveTo(frame: TrackedFrame, pc: number): void {
     const cameFrom = frame.pc;
     frame.pc = pc;
     for (const slot of this.slotsByFunction[frame.functionId] ?? []) {
-      if (pc < slot.fromPc || pc >= slot.toPc || slot.endPcs?.includes(pc) === true) {
+      if (pc < slot.fromPc || pc >= slot.toPc) {
         frame.live.delete(slot);
       } else if (slot.stores?.some((s) => s.toPc === pc && s.fromPc <= cameFrom && cameFrom < pc)) {
         frame.live.add(slot);

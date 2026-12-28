@@ -30,10 +30,18 @@ export interface JavaFileBarActionsState {
   readonly canDelete: boolean;
 }
 
+/** Whether learners keep a file they can edit if `path` is deleted. */
+export function hasOtherEditableFile(
+  files: readonly Pick<JavaFileBarItem, "path" | "isLocked">[],
+  path: string,
+): boolean {
+  return files.some((file) => file.path !== path && file.isLocked !== true);
+}
+
 /**
  * Computes which active-file controls and file-picker menu should be rendered
  * in `JavaWorkspaceView`. Guarantees that rename and delete are never enabled
- * for locked files, the last remaining file (delete), `readOnly`, or `examMode`.
+ * for locked files, the last file that is not locked (delete), `readOnly`, or `examMode`.
  */
 export function resolveJavaFileBarActions(
   input: ResolveJavaFileBarActionsInput,
@@ -51,6 +59,9 @@ export function resolveJavaFileBarActions(
     showFilePicker: files.length > 1,
     canCreate: canMutateWorkspace && input.hasCreateHandler,
     canRename: canMutateActive && input.hasRenameHandler,
-    canDelete: canMutateActive && input.hasDeleteHandler && files.length > 1,
+    canDelete:
+      canMutateActive &&
+      input.hasDeleteHandler &&
+      hasOtherEditableFile(files, activeFile.path),
   };
 }

@@ -3705,10 +3705,290 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       }
     `,
   },
+  {
+    name: "c ? a : b and switch keep the types behind the names of their classes",
+    source: `
+      import java.util.ArrayList;
+      import java.util.HashMap;
+      class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } }
+      class Dog extends Box<String> { Dog() { super("dog"); } }
+      class Cat extends Box<String> { Cat() { super("cat"); } }
+      interface Source<T> { T next(); }
+      class One implements Source<String> { public String next() { return "one"; } }
+      class Two implements Source<String> { public String next() { return "two"; } }
+      public class Main {
+        public static void main(String[] args) {
+          boolean first = args.length == 0;
+          ArrayList<String> list = new ArrayList<>();
+          list.add("hi");
+          var a = first ? list : null;
+          var b = switch (args.length) { case 0 -> list; default -> null; };
+          String text = a.get(0) + b.get(0).length();
+          String direct = (first ? (first ? list : null) : null).get(0);
+          HashMap<String, Integer> ages = new HashMap<>();
+          ages.put("Ada", 36);
+          var c = first ? ages : null;
+          int age = c.get("Ada");
+          String pet = (first ? new Dog() : new Cat()).get();
+          var d = first ? new Cat() : new Dog();
+          String other = d.value;
+          var e = first ? new One() : new Two();
+          String next = e.next();
+          System.out.println(text + direct + age + pet + other + next);
+        }
+      }
+    `,
+  },
+  {
+    name: "constants that are no enum constants behind case",
+    source: `
+      enum E { A, B; static final String S = "hello"; static final int X = 1; }
+      public class Main {
+        static int text(String t) { return switch (t) { case E.S -> 1; case "S" -> 2; default -> 3; }; }
+        public static void main(String[] args) {
+          System.out.println(text("S") + " " + text("hello") + " " + text("A"));
+          switch (args.length) { case E.X: System.out.println("one"); break; case 0: System.out.println("zero"); }
+        }
+      }
+    `,
+  },
+  {
+    name: "super of an interface in a record and final attributes set as (this).x",
+    source: `
+      interface Named { }
+      interface Rank { default int rank() { return 1; } }
+      interface High extends Rank { default int rank() { return Rank.super.rank() + 1; } }
+      record R(int x) implements Named, High {
+        public String toString() { return "R" + (Named.super.hashCode() == Named.super.hashCode()) + High.super.rank(); }
+      }
+      class A { final int x; final int y; { (this).y = 6; } A(int x) { ((this).x) = x; } }
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(new R(1) + " " + new A(5).x + new A(5).y);
+        }
+      }
+    `,
+  },
+  {
+    name: "c ? a : b and switch with different type arguments",
+    source: `
+      import java.util.ArrayList;
+      interface Named { default String named() { return "named"; } }
+      class Animal { int legs = 4; String sound() { return "?"; } }
+      class Hen extends Animal implements Named { String sound() { return "gack"; } }
+      class Cow extends Animal implements Named { String sound() { return "muh"; } }
+      class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { this.value = value; } }
+      class Pen<T extends Animal> { T animal; Pen(T animal) { this.animal = animal; } T get() { return animal; } }
+      class Dog extends Box<String> { Dog() { super("dog"); } }
+      class Cat extends Box<Integer> { Cat() { super(42); } }
+      interface Source<T> { T next(); }
+      class One implements Source<String> { public String next() { return "one"; } }
+      class Two implements Source<Integer> { public Integer next() { return 2; } }
+      interface Same<T> { }
+      class Red implements Same<Red> { }
+      class Blue implements Same<Blue> { }
+      public class Main {
+        static String show(String s) { return "S:" + s; }
+        static String show(Integer i) { return "I:" + i; }
+        static String show(Object o) { return "O:" + o; }
+        static String kind(Named n) { return "Named"; }
+        static String kind(Object o) { return "Object"; }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          var a = first ? new Dog() : new Cat();
+          System.out.println(show(a.get()) + show(a.value));
+          var b = switch (args.length) { case 1 -> new One(); case 2 -> null; default -> new Two(); };
+          System.out.println(show(b.next()));
+          var c = first ? new Box<String>("x") : new Box<Integer>(7);
+          Object value = c.get();
+          System.out.println(show(c.get()) + (c.get() instanceof Integer) + (c.value == value) + (Integer) c.get());
+          c.set(null);
+          c.value = null;
+          System.out.println(show(c.get()));
+          var d = first ? new Box<Hen>(new Hen()) : new Box<Cow>(new Cow());
+          Animal animal = d.get();
+          var other = d.get();
+          other = new Cow();
+          System.out.println(d.get().sound() + d.value.legs + animal.sound() + other.named() + kind(d.get()) + kind(other));
+          Box<String> text = new Box<String>("t");
+          Box raw = text;
+          System.out.println(show((first ? raw : text).get()) + show((first ? text : raw).get()));
+          var e = first ? new Box<Box<String>>(text) : new Box<Box<Integer>>(new Box<Integer>(1));
+          System.out.println(show(e.get().get()));
+          ArrayList<Box<String>> texts = new ArrayList<Box<String>>();
+          ArrayList<Box<Integer>> numbers = new ArrayList<Box<Integer>>();
+          numbers.add(new Box<Integer>(5));
+          var f = first ? texts : first ? null : numbers;
+          System.out.println(show(f.get(0).get()) + f.size());
+          var g = first ? new Hen() : new Cow();
+          g = new Hen();
+          System.out.println(g.sound() + g.named() + kind(g));
+          Same<?> h = first ? new Red() : new Blue();
+          var i = first ? new Red() : new Blue();
+          System.out.println(h != i);
+          var j = first ? new Pen<Hen>(new Hen()) : new Pen<Cow>(new Cow());
+          System.out.println(j.get().named() + j.animal.sound() + kind(j.get()));
+          var k = first ? new Box<String>("x") : new Box<Integer>(7);
+          k.value += "!";
+          System.out.println(show(k.value));
+          Integer wrapped = 1000;
+          var l = first ? null : first ? wrapped : wrapped;
+          var m = first ? wrapped : l;
+          System.out.println((l == wrapped) + " " + (m == null) + " " + (m == l) + show(m));
+        }
+      }
+    `,
+  },
+  {
+    name: "c ? a : b and switch with arrays of different types",
+    source: `
+      interface Named { }
+      class Animal { String sound() { return "?"; } }
+      class Hen extends Animal implements Named { String sound() { return "gack"; } }
+      class Cow extends Animal implements Named { String sound() { return "muh"; } }
+      public class Main {
+        static String kind(Animal[] a) { return "Animal[]"; }
+        static String kind(Object[] o) { return "Object[]"; }
+        static String kind(Object o) { return "Object"; }
+        static Named[] named(boolean first) { return first ? new Hen[] { new Hen() } : new Cow[2]; }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          Hen[] hens = { new Hen() };
+          Cow[] cows = { new Cow(), new Cow() };
+          var a = first ? hens : cows;
+          Animal[] b = switch (args.length) { case 1 -> hens; case 2 -> null; default -> cows; };
+          System.out.println(a[0].sound() + a.length + b[1].sound() + kind(a) + named(first).length);
+          for (var animal : first ? hens : cows) System.out.print(animal.sound());
+          String[] texts = { "x" };
+          Integer[] numbers = { 1, 2, 3 };
+          var c = first ? texts : numbers;
+          System.out.println(c[0] + "" + c.length + kind(c));
+          int[][] table = { { 1, 2 } };
+          String[][] words = { { "a" } };
+          var d = first ? words : table;
+          System.out.println(d.length + kind(d) + kind(d[0]) + kind(first ? words : new Integer[][] { { 1 } }));
+          int[] plain = { 1 };
+          var e = first ? texts : plain;
+          System.out.println(kind(e) + (e instanceof int[]));
+          for (int row[] : table) System.out.println(row.length);
+        }
+      }
+    `,
+  },
+  ...(
+    [
+      ["an Integer in a String[]", "String[] texts = { \"a\" }; Object[] all = texts; all[0] = \"b\"; all[0] = null; System.out.println(texts[0]); all[0] = 4;"],
+      ["an A in a B[]", "A a = new A(); A[] all = new B[2]; all[1] = new B(); System.out.println(all[1] != null); all[0] = a;"],
+      ["an Object[] in a String[][]", "Object[][] all = new String[1][1]; all[0] = new String[3]; System.out.println(all[0].length); all[0] = new Object[1];"],
+      ["a text added to the Integer of an Object[]", "Object[] all = new Integer[] { 1 }; System.out.println(all[0]); all[0] += \"x\";"],
+      ["a value of c ? a : b in the wrong array", "var all = args.length > 0 ? new String[1] : new Integer[1]; all[0] = 3; System.out.println(all[0]); all[0] = \"x\";"],
+    ] as const
+  ).map(([name, statements]) => ({
+    name: `ArrayStoreException: ${name}`,
+    source: `class A { } class B extends A { } public class Main { public static void main(String[] args) { ${statements} } }`,
+    expectException: "ArrayStoreException",
+  })),
+  {
+    name: "values that are a class and an interface at once",
+    source: `
+      interface Named {
+        int TAG = 42;
+        String call(String text);
+        default String only(int number) { return "Named:" + number; }
+        Object exact();
+      }
+      interface Loud { String exact(); default String loud() { return "!"; } }
+      interface Source<T> { T get(); }
+      class Animal {
+        int age = 3;
+        static final int LEGS = 4;
+        public String call(Object value) { return "Animal:" + value; }
+        String only(String text) { return "Animal:" + text; }
+        String sound() { return "..."; }
+      }
+      class Hen extends Animal implements Named, Loud, Source<Hen> {
+        public String call(String text) { return "Hen:" + text; }
+        public String exact() { return "hen"; }
+        public Hen get() { return this; }
+        String sound() { return "cluck"; }
+      }
+      class Cow extends Animal implements Named, Loud, Source<Cow> {
+        public String call(String text) { return "Cow:" + text; }
+        public String exact() { return "cows"; }
+        public Cow get() { return this; }
+        String sound() { return "moo"; }
+      }
+      class Calf extends Cow { }
+      class Fish extends Animal { }
+      class Box<T> { T value; Box(T value) { this.value = value; } }
+      public class Main {
+        static String kind(Animal a) { return "Animal"; }
+        static String kind(Object o) { return "Object"; }
+        static String name(Named n) { return "Named"; }
+        static String name(Object o) { return "Object"; }
+        static Animal animal(boolean first) { var x = first ? new Hen() : new Cow(); return x; }
+        static Named named(boolean first) { return first ? new Hen() : new Cow(); }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          var x = first ? new Hen() : new Cow();
+          System.out.println(x.call("hi") + x.call(3) + x.call(null) + x.only(5) + x.only("a"));
+          System.out.println(x.TAG + x.LEGS + x.age);
+          x.age += 2;
+          x.age++;
+          System.out.println("" + x.age + x.exact() + x.exact().length() + x.loud() + x.sound());
+          System.out.println(x.get().call("deep") + x.get().TAG + x.get().sound());
+          System.out.println((x instanceof Hen) + " " + (x instanceof Named) + (x instanceof Cow c ? c.sound() : "-") + (x instanceof Fish));
+          Named n = x;
+          Animal a = x;
+          System.out.println((x == n) + " " + (a == x) + (x == new Fish()) + (new Hen() == x) + ((Named) x).TAG + ((Animal) x).sound() + ((Cow) x).sound());
+          System.out.println(kind(x) + name(x) + animal(first).sound() + named(first).TAG);
+          var y = first ? new Hen() : args.length > 5 ? x : new Calf();
+          System.out.println(y.call("nested") + y.TAG + (first ? new Hen() : new Cow()).call("direct"));
+          y = new Hen();
+          y = x;
+          var z = first ? x : new Fish();
+          System.out.println(z.call("z") + z.sound() + (first ? null : (Fish) z).sound());
+          var box = first ? new Box<Hen>(new Hen()) : new Box<Cow>(new Cow());
+          System.out.println(box.value.call("box") + box.value.TAG + box.value.age);
+
+          var all = first ? new Hen[] { new Hen() } : new Cow[] { new Cow() };
+          System.out.println(all[0].call("array") + all[0].TAG + all[0].sound());
+          for (var one : all) System.out.println(one.call("each") + one.TAG);
+          for (Named one : all) System.out.println(one.call("each"));
+          Named[] names = all;
+          var table = first ? new Hen[][] { { new Hen() } } : new Cow[][] { { new Cow() } };
+          Animal[][] animals = table;
+          System.out.println(names[0].TAG + animals[0][0].sound() + table[0][0].call("table"));
+          for (var row : table) for (var one : row) System.out.println(one.TAG + one.sound());
+          Object[] arrays = { new Animal[1], new Named[1], new Loud[1], new Hen[1], new Object[1], all, new Animal[1][1], new Named[1][1], table };
+          for (Object o : arrays) {
+            System.out.print((o instanceof Animal[]) + " " + (o instanceof Named[]) + " " + (o instanceof Loud[]) + " ");
+            System.out.println((o instanceof Animal[][]) + " " + (o instanceof Named[][]) + " " + (o instanceof Cow[]));
+          }
+        }
+      }
+    `,
+  },
+  ...(
+    [
+      ["an A[] as an I[]", "I[] wrong = (I[]) (Object) new A[1];"],
+      ["an I[] as a J[]", "J[] wrong = (J[]) (Object) new I[1];"],
+      ["an A[][] as an I[][]", "I[][] wrong = (I[][]) (Object) new A[1][1];"],
+      ["one class as the other", "var x = args.length > 0 ? new B() : new C(); B wrong = (B) x;"],
+    ] as const
+  ).map(([name, statements]) => ({
+    name: `ClassCastException next to values that are an A, an I and a J: ${name}`,
+    source: `interface I { } interface J { } class A { } class B extends A implements I, J { } class C extends A implements I, J { } public class Main { public static void main(String[] args) { var all = args.length > 0 ? new B[1] : new C[1]; var table = args.length > 0 ? new B[1][1] : new C[1][1]; System.out.println(all.length + table.length); ${statements} } }`,
+    expectException: "ClassCastException",
+  })),
+  {
+    name: "a wrong index goes before a wrong value for the array",
+    source: `public class Main { public static void main(String[] args) { Object[] all = new String[1]; all[1] = 4; } }`,
+    expectException: "ArrayIndexOutOfBoundsException",
+  },
 ];
 
 
-/** Java refuses to compile each of these programs, and so does the workshop. */
 const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
   ["an int that is too large", "", "long x = 3000000000;"],
   ["an int that is too large behind a minus sign in parentheses", "", "int x = -(2147483648);"],
@@ -3895,6 +4175,69 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a type parameter as an interface of an interface", "interface T { } interface Box<T> extends T { }", ""],
   ["a type parameter as an interface of a record", "interface T { } record Box<T>(int x) implements T { }", ""],
   ["a type parameter as an enum", "enum T { A } class Box<T> { Object f() { return T.A; } }", ""],
+  ["a constant of an enum class and the same text behind case", 'enum E { A; static final String S = "hello"; }', 'switch ("") { case E.S: case "hello": }'],
+  ["a constant of an enum class and the same number behind case", "enum E { A; static final int X = 1; }", "switch (1) { case E.X -> { } case 1 -> { } }"],
+  ["R.super.toString() in a record", "record R(int x) { public String toString() { return R.super.toString(); } }", ""],
+  ["R.super.hashCode() in a record", "record R(int x) { public int hashCode() { return R.super.hashCode(); } }", ""],
+  ["R.super.equals() in a record", "record R(int x) { boolean same() { return R.super.equals(null); } }", ""],
+  ["super in an interface", "interface I { default String f() { return super.toString(); } }", ""],
+  ["the own name before super in an interface", "interface I { default String f() { return I.super.toString(); } }", ""],
+  ["instanceof between a Double and an own interface", "interface I { }", "Double d = null; System.out.println(d instanceof I);"],
+  ["a cast from a Long to an own interface", "interface I { }", "Long l = null; I i = (I) l;"],
+  ["a cast from an array of Double to an array of an own interface", "interface I { }", "Double[] d = null; I[] i = (I[]) d;"],
+  ["== between a Double and an own interface", "interface I { }", "Double d = null; I i = null; System.out.println(d == i);"],
+  ["a parameter that gets the value meant for a final field", "class A { final int x; A(int x) { x = 1; } }", ""],
+  ["a variable that gets the value meant for a static final field", "class A { static final int X; static { int X; X = 5; } }", ""],
+  ["a value for a box that holds a String or an Integer", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); x.set("a");'],
+  ["a value for an attribute that is a String or an Integer", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); x.value = "a";'],
+  ["a box that holds a String or an Integer as Box<String>", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); Box<String> y = x;'],
+  ["a String from a box that holds a String or an Integer", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); String y = x.get();'],
+  ["a value for the box in a box of which nobody knows what it holds", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'Box<Box<String>> a = null; Box<Box<Integer>> b = null; var x = switch (args.length) { case 0 -> a; default -> b; }; x.get().set("a");'],
+  ["a value of an unrelated attribute from subclasses of different boxes", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } } class A { int a; } class B { int b; } class Dog extends Box<A> { Dog() { super(null); } } class Cat extends Box<B> { Cat() { super(null); } }", "var x = args.length > 0 ? new Dog() : new Cat(); A y = x.get();"],
+  ["an A for a variable that is a B or a C", "class A { } class B extends A { } class C extends A { }", "var x = args.length > 0 ? new B[1] : new C[1]; B[] y = x;"],
+  ["a superclass without the interface for a variable that has both", "interface I { } class A { } class B extends A implements I { } class C extends A implements I { }", "var x = args.length > 0 ? new B() : new C(); x = new A();"],
+  ...(
+    [
+      ["an A[] for a variable that has arrays of both", "var x = args.length > 0 ? new B[1] : new C[1]; x = new A[] { new A() };"],
+      ["an A[][] for a variable that has arrays of both", "var x = args.length > 0 ? new B[1][1] : new C[1][1]; x = new A[1][1];"],
+      ["an A[] in an array of arrays of both", "var x = args.length > 0 ? new B[1][1] : new C[1][1]; x[0] = new A[1];"],
+      ["an attribute that both have", "var x = args.length > 0 ? new B() : new C(); System.out.println(x.SIZE);"],
+      ["a static method of the interface", "var x = args.length > 0 ? new B() : new C(); x.make();"],
+      ["a call that fits a method of both", "var x = args.length > 0 ? new B() : new C(); x.pick(null);"],
+      ["the less exact result of the class", "var x = args.length > 0 ? new B() : new C(); String s = x.code();"],
+      ["a final class without the interface", "var x = args.length > 0 ? new B() : new C(); System.out.println((E) x);"],
+      ["a comparison with a final class without the interface", "var x = args.length > 0 ? new B() : new C(); System.out.println(x == new E());"],
+      ["another type argument of the interface", "var x = args.length > 0 ? new B() : new C(); Source<String> s = x;"],
+      ["a String from an interface with another type argument", "var x = args.length > 0 ? new B() : new D(); var y = args.length > 0 ? x : new C(); y.get().length();"],
+    ] as const
+  ).map(([name, statements]): readonly [string, string, string] => [
+    `${name}, for a value that is an A and an I`,
+    'interface I { int SIZE = 1; static void make() { } default void pick(Integer n) { } String code(); } interface Source<T> { T get(); } class A { int SIZE = 2; void pick(String s) { } public Object code() { return ""; } } class B extends A implements I, Source<String> { public String get() { return ""; } public String code() { return ""; } } class C extends A implements I, Source<Integer> { public Integer get() { return 1; } public String code() { return ""; } } class D extends A implements I, Source<String> { public String get() { return ""; } public String code() { return ""; } } final class E extends A { }',
+    statements,
+  ]),
+  ...(
+    [
+      ["attribute", "B b, C c", "(b == null ? c : b).secret = 2;"],
+      ["method", "B b, C c", "(b == null ? c : b).hide();"],
+      ["attribute through a type parameter", "T t", "t.secret = 2;"],
+    ] as const
+  ).map(([name, param, statement]): readonly [string, string, string] => [
+    `a private ${name} of the class A within the same class, for a value that is more than an A`,
+    `class Outer { interface I { } static class A { private int secret; private void hide() { } } static class B extends A implements I { } static class C extends A implements I { } static class Use<T extends A> { void run(${param}) { ${statement} } } }`,
+    "",
+  ]),
+  ["a Box<String>[] from arrays of different boxes", "class Box<T> { }", "Box<String>[] a = null; Box<Integer>[] b = null; var x = args.length > 0 ? a : b; Box<String>[] y = x;"],
+  ["the length of an int[] or a String[]", "", "var x = args.length > 0 ? new int[1] : new String[1]; System.out.println(x.length);"],
+  ["var with brackets behind the name", "", "var x[] = new int[2];"],
+  ["var with brackets in front of the name", "", "var[] x = new int[2];"],
+  ["var with a list of values", "", "var x = {1, 2};"],
+  ["two variables with var", "", 'var a = 1, b = "hi"; System.out.println(a + b);'],
+  ["two variables with var in for", "", "for (var i = 0, j = 0; i < 2; i++) { }"],
+  ["var with brackets in for", "", "int[][] a = {{1}}; for (var row[] : a) { }"],
+  ["var without a value", "", "var x;"],
+  ["var with null", "", "var x = null;"],
+  ["a class named var", "class var { }", ""],
+  ["main with any number of int", "class A { static void main(int... numbers) { } static void run() { main(1, true); } }", ""],
   ["instanceof between arrays of unrelated classes", "class C { } class D { }", "C[] c = null; System.out.println(c instanceof D[]);"],
 ];
 

@@ -7,7 +7,7 @@
  */
 
 import type { ClassSymbol, MethodSymbol, TypeParamSymbol } from "./analyzer.js";
-import { erasedType, makeClassType, sameType, substituteTypeParams, typesEqual, typeToString, type ClassType, type JavaType } from "./types.js";
+import { areSameTypes, erasedType, makeClassType, sameType, substituteTypeParams, typesEqual, typeToString, type ClassType, type JavaType } from "./types.js";
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
@@ -134,10 +134,12 @@ export class MethodResolver {
 
   /**
    * The declarations a call of `method` on an object of type `className` stands for. That is more
-   * than one if the type inherits the abstract method from several places (JLS §8.4.8, §9.4.1.3).
+   * than one if the type inherits the abstract method from several places (JLS §8.4.8, §9.4.1.3),
+   * and none if `method` is a method of an interface the type does not have.
    */
   declarationsOf(className: string, method: MethodSymbol): readonly MethodSymbol[] {
-    if (hasBody(method) || method.isStatic) return [method];
+    const isFromInterface = this.classes.get(method.className)?.isInterface === true;
+    if (method.isStatic || (hasBody(method) && !isFromInterface)) return [method];
     const inClass = this.resolveInClasses(className, method);
     if (inClass !== null && hasBody(inClass)) return [inClass];
     return [...(inClass !== null ? [inClass] : []), ...this.interfaceMethods(className, method)];
@@ -282,20 +284,31 @@ export class MethodResolver {
   }
 
   /** What `target<A, B>` means for its subtype `className`, e.g. `[String]`; `null` if raw or unrelated. */
-  private typeArgsSeenFrom(className: string, target: string): readonly JavaType[] | null {
+  typeArgsSeenFrom(className: string, target: string): readonly JavaType[] | null {
+    return this.inheritedTypeArgs(className, target).find((args) => args !== null) ?? null;
+  }
+
+  /** `class A extends B implements I<String>` is not allowed if `B` is an `I<Integer>` (JLS §8.1.5). */
+  inheritsDifferentTypeArgs(className: string, target: string): boolean {
+    const [first, ...others] = this.inheritedTypeArgs(className, target);
+    return others.some((args) => !areSameTypes(args ?? [], first ?? []));
+  }
+
+  /** The type arguments of `target` for each direct supertype it is inherited from. */
+  private inheritedTypeArgs(className: string, target: string): readonly (readonly JavaType[] | null)[] {
     const cls = this.classes.get(className);
-    if (cls === undefined || cls.hasCyclicInheritance || className === target) return null;
+    if (cls === undefined || cls.hasCyclicInheritance || className === target) return [];
     const superNames = [...(cls.superClassName !== null ? [cls.superClassName] : []), ...cls.interfaceNames];
-    for (const superName of superNames) {
+    return superNames.flatMap((superName) => {
       const superArgs = cls.superTypeArgs.get(superName);
-      if (superName === target) return superArgs ?? null;
+      if (superName === target) return [superArgs ?? null];
       const superCls = this.classes.get(superName);
-      if (superArgs === undefined && superCls !== undefined && superCls.allTypeParams.length > 0) continue;
-      const args = this.isSubtype(superName, target) ? this.typeArgsSeenFrom(superName, target) : null;
-      if (args === null) continue;
-      const subst = substitution(superCls!, superArgs ?? []);
-      return args.map((t) => substituteTypeParams(t, subst));
-    }
-    return null;
+      if (superCls === undefined || !this.isSubtype(superName, target)) return [];
+      const args = this.typeArgsSeenFrom(superName, target);
+      // Without type arguments, a superclass has none in its own supertypes either (JLS §4.8).
+      if (args === null || (superArgs === undefined && superCls.allTypeParams.length > 0)) return [null];
+      const subst = substitution(superCls, superArgs ?? []);
+      return [args.map((type) => substituteTypeParams(type, subst))];
+    });
   }
 }

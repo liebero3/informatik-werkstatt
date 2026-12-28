@@ -9,6 +9,7 @@
 import type { TextSpan } from "../contracts/index.js";
 import { SyntaxKind, SyntaxNode, TokenKind, withoutParentheses, type SyntaxToken } from "../syntax/index.js";
 import type { ClassSymbol, ConstructorSymbol, FieldSymbol, ParameterSymbol } from "./analyzer.js";
+import type { ConstantValue } from "./constant-expressions.js";
 import { isErrorType, typesEqual, typeToString } from "./types.js";
 
 export interface StructureProblem {
@@ -22,12 +23,16 @@ export interface StructureProblem {
 /** Methods every enum gets from Java and cannot declare itself (JLS §8.9.2). */
 const ENUM_METHODS: ReadonlySet<string> = new Set([
   "values()", "valueOf(String)", "name()", "ordinal()", "equals(Object)", "hashCode()", "clone()", "finalize()", "getDeclaringClass()",
+  "describeConstable()",
 ]);
 
 /** Names of methods that every object has; the method of a component would replace them (JLS §8.10.1). */
 const FORBIDDEN_COMPONENTS: ReadonlySet<string> = new Set([
   "clone", "finalize", "getClass", "hashCode", "notify", "notifyAll", "toString", "wait",
 ]);
+
+/** Words with a meaning of their own that cannot be the name of a class or type parameter (JLS §3.9). */
+export const FORBIDDEN_TYPE_NAMES: ReadonlySet<string> = new Set(["var", "yield", "record", "sealed", "permits"]);
 
 function modifierOf(declaration: SyntaxNode, kinds: readonly TokenKind[]): SyntaxToken | undefined {
   return declaration
@@ -55,24 +60,18 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   const report = (place: { readonly span: TextSpan; readonly nodeId: number }, jlsRef: string, headline: string, message: string): void => {
     problems.push({ span: place.span, nodeId: place.nodeId, headline, message, jlsRef });
   };
-  const reportModifier = (declaration: SyntaxNode, kinds: readonly TokenKind[], place: string, jlsRef: string): void => {
-    const token = modifierOf(declaration, kinds);
-    if (token === undefined) return;
-    report({ span: token.span, nodeId: declaration.id }, jlsRef, `'${token.text}' ist ${place} nicht erlaubt.`, `Lass '${token.text}' weg.`);
-  };
-
-  if (cls.isEnum) reportModifier(node, [TokenKind.AbstractKeyword, TokenKind.FinalKeyword], "vor 'enum'", "JLS §8.9");
-  if (cls.isRecord) reportModifier(node, [TokenKind.AbstractKeyword], "vor 'record'", "JLS §8.10");
-
+  if (FORBIDDEN_TYPE_NAMES.has(cls.name)) {
+    report(cls, "JLS §8.1", `Eine Klasse darf nicht '${cls.name}' heißen.`, "Das Wort hat in Java schon eine Bedeutung. Nimm einen anderen Namen.");
+  }
+  for (const names of [cls.interfaceNames, cls.permits ?? []]) {
+    const twice = names.find((name, i) => names.indexOf(name) !== i);
+    if (twice !== undefined) report(cls, "JLS §8.1.5", `'${twice}' steht bei '${cls.name}' doppelt.`, "Nenne jeden Namen nur einmal.");
+  }
   for (const ctor of cls.constructors) {
-    const declaration = ctor.bodyNode?.parent;
-    if (declaration === undefined || declaration === null) continue;
     if (cls.isInterface) {
       report(ctor, "JLS §9.1.4", "Ein Interface hat keinen Konstruktor.", `Von '${cls.name}' gibt es keine eigenen Objekte. Schreibe den Konstruktor in eine Klasse.`);
     }
-    reportModifier(declaration, [TokenKind.StaticKeyword, TokenKind.FinalKeyword, TokenKind.AbstractKeyword], "vor einem Konstruktor", "JLS §8.8.3");
     if (!cls.isEnum) continue;
-    reportModifier(declaration, [TokenKind.PublicKeyword, TokenKind.ProtectedKeyword], "vor dem Konstruktor eines Enums", "JLS §8.9.2");
     const called = calledConstructor(ctor);
     if (called?.keyword === "super") {
       report(
@@ -85,11 +84,49 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   if (cls.isEnum) {
     for (const method of cls.methods) {
       const signature = signatureOf(method.name, method.params);
-      if (method.syntheticKind !== undefined || (!ENUM_METHODS.has(signature) && signature !== `compareTo(${cls.name})`)) continue;
+      const isInEnum = ENUM_METHODS.has(signature) || [cls.name, "Object"].some((type) => signature === `compareTo(${type})`);
+      if (method.syntheticKind !== undefined || !isInEnum) continue;
       report(method, "JLS §8.9.2", `'${signature}' gibt es in jedem Enum schon.`, "Java erlaubt hier keine eigene Fassung. Gib deiner Methode einen anderen Namen.");
     }
   }
-  if (cls.isRecord) findRecordProblems(cls, node, report, reportModifier);
+  if (cls.isRecord) findRecordProblems(cls, node, report);
+  return problems;
+}
+
+/** Only the classes that a `sealed` class names may extend it (JLS §8.1.1.2, §8.1.6). */
+export function findSealedProblems(cls: ClassSymbol, classes: ReadonlyMap<string, ClassSymbol>): readonly StructureProblem[] {
+  const problems: StructureProblem[] = [];
+  const report = (headline: string, message: string): void => {
+    problems.push({ span: cls.span, nodeId: cls.nodeId, headline, message, jlsRef: "JLS §8.1.1.2" });
+  };
+  const isBelow = (sub: ClassSymbol | undefined, sup: string): boolean =>
+    sub !== undefined && (sub.superClassName === sup || sub.interfaceNames.includes(sup));
+  // Without `permits`, these are the subclasses in the same file.
+  const permittedBy = (sealed: ClassSymbol): readonly string[] =>
+    sealed.permits ?? [...classes.values()].filter((c) => c.uri === sealed.uri && isBelow(c, sealed.name)).map((c) => c.name);
+
+  if (cls.openness !== "sealed" && cls.permits) report(`Vor '${cls.name}' fehlt 'sealed'.`, "'permits' gibt es nur zusammen mit 'sealed'.");
+  if (cls.openness === "sealed") {
+    if (permittedBy(cls).length === 0) report(`'${cls.name}' braucht mindestens eine Unterklasse.`, "Mit 'sealed' muss in derselben Datei oder hinter 'permits' eine stehen.");
+    for (const name of cls.permits ?? []) {
+      if (classes.has(name) && isBelow(classes.get(name), cls.name)) continue;
+      report(`'${name}' hinter 'permits' erbt nicht von '${cls.name}'.`, `Dort stehen nur Klassen und Interfaces, die '${cls.name}' direkt erweitern.`);
+    }
+  }
+
+  const sealedTypes = [cls.superClassName ?? "", ...cls.interfaceNames].flatMap((name) => classes.get(name) ?? []).filter((c) => c.openness === "sealed");
+  for (const sealed of sealedTypes) {
+    if (permittedBy(sealed).includes(cls.name)) continue;
+    report(`'${cls.name}' darf '${sealed.name}' nicht erweitern.`, `'${sealed.name}' ist 'sealed'. Nenne '${cls.name}' dort hinter 'permits'.`);
+  }
+  const isClosed = cls.isFinal || cls.isEnum === true || Boolean(cls.openness);
+  if (sealedTypes.length > 0 && !isClosed) {
+    const words = cls.isInterface ? "'sealed' oder 'non-sealed'" : "'final', 'sealed' oder 'non-sealed'";
+    report(`Vor '${cls.name}' fehlt ${words}.`, `'${sealedTypes[0]!.name}' ist 'sealed'. Seine Unterklassen legen fest, ob es weitere geben darf.`);
+  }
+  if (cls.openness === "non-sealed" && sealedTypes.length === 0) {
+    report(`'non-sealed' passt nicht zu '${cls.name}'.`, "Das Wort gibt es nur bei Unterklassen einer Klasse mit 'sealed'. Lass es weg.");
+  }
   return problems;
 }
 
@@ -97,15 +134,8 @@ function findRecordProblems(
   cls: ClassSymbol,
   node: SyntaxNode,
   report: (place: { readonly span: TextSpan; readonly nodeId: number }, jlsRef: string, headline: string, message: string) => void,
-  reportModifier: (declaration: SyntaxNode, kinds: readonly TokenKind[], place: string, jlsRef: string) => void,
 ): void {
   const components = cls.recordComponents ?? [];
-  const header = node.children().find((c) => c.kind === SyntaxKind.RecordHeader);
-  for (const component of header?.children() ?? []) {
-    const modifiers = component.children().find((c) => c.kind === SyntaxKind.ModifierList);
-    const [modifier] = modifiers?.tokens() ?? [];
-    if (modifier !== undefined) reportModifier(component, [modifier.kind], "vor der Komponente eines Records", "JLS §8.10.1");
-  }
   for (const component of components) {
     if (!FORBIDDEN_COMPONENTS.has(component.name)) continue;
     report(
@@ -171,6 +201,25 @@ function findRecordProblems(
   }
 }
 
+/** What is wrong with a local variable whose type is `var` (JLS §14.4.1). `typeNode` may also be `var[]`. */
+export function findVarProblem(declaration: SyntaxNode, typeNode: SyntaxNode): StructureProblem | null {
+  const report = (place: SyntaxNode | SyntaxToken, headline: string, message: string): StructureProblem => {
+    return { span: place.span, nodeId: declaration.id, headline, message, jlsRef: "JLS §14.4.1" };
+  };
+  const declarators = declaration.children().filter((c) => c.kind === SyntaxKind.VariableDeclarator);
+  const places = [typeNode, ...declarators, declaration];
+  const bracket = places.flatMap((n) => n.tokens()).find((t) => t.kind === TokenKind.LBracket);
+  if (bracket !== undefined) {
+    return report(bracket, "Neben 'var' dürfen keine eckigen Klammern stehen.", "Schreibe nur 'var x = ...' oder nenne den Typ, zum Beispiel 'int[] x = ...'.");
+  }
+  if (declarators.length > 1) {
+    return report(declarators[1]!, "Mit 'var' kannst du nur eine Variable auf einmal anlegen.", "Lege jede Variable für sich an oder nenne den Typ, zum Beispiel 'int a = 1, b = 2'.");
+  }
+  const list = declarators[0]?.children().find((c) => c.kind === SyntaxKind.ArrayInitializer);
+  if (list === undefined) return null;
+  return report(list, "Bei 'var' muss vor der Liste in geschweiften Klammern der Typ stehen.", "Schreibe zum Beispiel 'int[] x = {1, 2}' oder 'var x = new int[] {1, 2}'.");
+}
+
 /** `keyOf` gives what a `case` stands for as text, `null` if that is not known. */
 export function findSwitchProblems(switchBlock: SyntaxNode, keyOf: (caseExpr: SyntaxNode) => string | null): readonly StructureProblem[] {
   const problems: StructureProblem[] = [];
@@ -184,6 +233,7 @@ export function findSwitchProblems(switchBlock: SyntaxNode, keyOf: (caseExpr: Sy
     const label = rule.children().find((c) => c.kind === SyntaxKind.SwitchLabel);
     if (label === undefined) {
       if (i === 0) report(rule, "Diese Anweisung gehört zu keinem Fall.", "In 'switch' steht jede Anweisung hinter einem 'case' oder 'default'.");
+      if (isArrow) report(rule, "Hinter '->' steht nur eine Anweisung.", "Setze geschweifte Klammern um mehrere Anweisungen. Ein einzelnes Semikolon kannst du weglassen.");
       continue;
     }
     const hasArrow = rule.tokens().some((t) => t.kind === TokenKind.Arrow);
@@ -209,33 +259,29 @@ export function findSwitchProblems(switchBlock: SyntaxNode, keyOf: (caseExpr: Sy
   return problems;
 }
 
-/** Whether `code` contains `name = ...` or `this.name = ...`. */
-function assignsField(code: SyntaxNode, name: string): boolean {
+/** `x` or `this.x`: only so may a constructor name the `final` field it gives a value (JLS §16). */
+export function isOwnName(target: SyntaxNode): boolean {
+  if (target.kind === SyntaxKind.IdentifierExpr) return true;
+  return target.kind === SyntaxKind.MemberAccessExpr && withoutParentheses(target.children()[0]!).kind === SyntaxKind.ThisExpr;
+}
+
+/** What the analyzer knows about the code of a class. */
+export interface CodeLookup {
+  /** The field that a name stands for. */
+  fieldOf(name: SyntaxNode): FieldSymbol | null;
+  /** The value of a condition if it is constant, otherwise `null`. */
+  constantOf(condition: SyntaxNode): ConstantValue | null;
+  /** Whether only a jump leaves the loop. */
+  isEndlessLoop(loop: SyntaxNode): boolean;
+}
+
+/** Whether `code` contains `x = ...` or `this.x = ...` for the field `x`. */
+function assignsField(code: SyntaxNode, field: FieldSymbol, lookup: CodeLookup): boolean {
   if (code.kind === SyntaxKind.AssignmentExpr && code.tokens()[0]?.kind === TokenKind.Assign) {
     const target = withoutParentheses(code.children()[0]!);
-    const isOwn = target.kind === SyntaxKind.IdentifierExpr || target.children()[0]?.kind === SyntaxKind.ThisExpr;
-    if (isOwn && target.tokens().some((t) => t.kind === TokenKind.Identifier && t.text === name)) return true;
+    if (isOwnName(target) && lookup.fieldOf(target) === field) return true;
   }
-  return code.children().some((c) => assignsField(c, name));
-}
-
-function isLiteral(node: SyntaxNode, kind: TokenKind): boolean {
-  const value = withoutParentheses(node);
-  return value.kind === SyntaxKind.LiteralExpr && value.tokens()[0]?.kind === kind;
-}
-
-/** Whether the condition of a loop is missing or `true`, so that only a jump leaves the loop. */
-export function isEndlessLoop(loop: SyntaxNode): boolean {
-  let condition: SyntaxNode | undefined;
-  if (loop.kind === SyntaxKind.ForStmt) {
-    const elements = loop.allElements().filter((e) => e instanceof SyntaxNode || e.kind === TokenKind.Semicolon);
-    const next = elements[elements.findIndex((e) => !(e instanceof SyntaxNode)) + 1];
-    if (!(next instanceof SyntaxNode)) return true;
-    condition = next;
-  } else {
-    condition = loop.children()[loop.kind === SyntaxKind.DoWhileStmt ? 1 : 0];
-  }
-  return condition !== undefined && isLiteral(condition, TokenKind.TrueKeyword);
+  return code.children().some((c) => assignsField(c, field, lookup));
 }
 
 /** What runs even if the body never does: without the update of `for (init; condition; update)`. */
@@ -247,20 +293,25 @@ function partsBeforeFirstPass(loop: SyntaxNode): readonly SyntaxNode[] {
 }
 
 /**
- * How execution can leave `code` without having set the field `name`: "next" for the code behind
- * it, otherwise the jump, e.g. "return" or "break outer". `throw` needs no value (JLS §16).
+ * How execution can leave `code` without having set `field`: "next" for the code behind it,
+ * otherwise the jump, e.g. "return" or "break outer". `throw` needs no value (JLS §16).
  * An assignment anywhere in an expression counts, even behind `&&`. `labels`: those of `code` itself.
  */
-function waysWithoutValue(code: SyntaxNode | undefined, name: string, labels: readonly string[] = []): ReadonlySet<string> {
+function waysWithoutValue(
+  code: SyntaxNode | undefined,
+  field: FieldSymbol,
+  lookup: CodeLookup,
+  labels: readonly string[] = [],
+): ReadonlySet<string> {
   if (code === undefined) return new Set(["next"]);
   const parts = code.children();
   const waysOf = (...nodes: readonly (SyntaxNode | undefined)[]): Set<string> =>
-    new Set(nodes.flatMap((node) => [...waysWithoutValue(node, name)]));
+    new Set(nodes.flatMap((node) => [...waysWithoutValue(node, field, lookup)]));
   const inOrder = (nodes: readonly SyntaxNode[]): Set<string> => {
     const ways = new Set<string>(["next"]);
     for (const node of nodes) {
       ways.delete("next");
-      for (const way of waysWithoutValue(node, name)) ways.add(way);
+      for (const way of waysWithoutValue(node, field, lookup)) ways.add(way);
       if (!ways.has("next")) break;
     }
     return ways;
@@ -281,31 +332,33 @@ function waysWithoutValue(code: SyntaxNode | undefined, name: string, labels: re
       return inOrder(parts);
     case SyntaxKind.LabeledStmt: {
       const label = code.tokens()[0]!.text;
-      return end(new Set(waysWithoutValue(parts[0], name, [...labels, label])), `break ${label}`);
+      return end(new Set(waysWithoutValue(parts[0], field, lookup, [...labels, label])), `break ${label}`);
     }
-    case SyntaxKind.IfStmt:
-      if (assignsField(parts[0]!, name)) return new Set();
-      if (isLiteral(parts[0]!, TokenKind.TrueKeyword)) return waysOf(parts[1]);
-      return isLiteral(parts[0]!, TokenKind.FalseKeyword) ? waysOf(parts[2]) : waysOf(parts[1], parts[2]);
+    case SyntaxKind.IfStmt: {
+      if (assignsField(parts[0]!, field, lookup)) return new Set();
+      const constant = lookup.constantOf(parts[0]!)?.value;
+      if (constant === true) return waysOf(parts[1]);
+      return constant === false ? waysOf(parts[2]) : waysOf(parts[1], parts[2]);
+    }
     case SyntaxKind.WhileStmt:
     case SyntaxKind.DoWhileStmt:
     case SyntaxKind.ForStmt:
     case SyntaxKind.EnhancedForStmt: {
       const isDo = code.kind === SyntaxKind.DoWhileStmt;
       const body = isDo ? parts[0] : parts.at(-1);
-      if (!isDo && partsBeforeFirstPass(code).some((part) => assignsField(part, name))) return new Set();
+      if (!isDo && partsBeforeFirstPass(code).some((part) => assignsField(part, field, lookup))) return new Set();
       const ways = waysOf(body);
       for (const jump of ["continue", ...labels.map((label) => `continue ${label}`)]) end(ways, jump);
       // Behind the loop, after the condition was false.
       const isLeftAtCondition =
-        (code.kind === SyntaxKind.EnhancedForStmt || !isEndlessLoop(code)) &&
-        (!isDo || (ways.has("next") && !assignsField(parts[1]!, name)));
+        (code.kind === SyntaxKind.EnhancedForStmt || !lookup.isEndlessLoop(code)) &&
+        (!isDo || (ways.has("next") && !assignsField(parts[1]!, field, lookup)));
       ways.delete("next");
       if (isLeftAtCondition) ways.add("next");
       return end(ways, "break");
     }
     case SyntaxKind.SwitchStmt: {
-      if (assignsField(parts[0]!, name)) return new Set();
+      if (assignsField(parts[0]!, field, lookup)) return new Set();
       const rules = parts[1]?.children() ?? [];
       const ways = new Set<string>();
       let hasDefault = false;
@@ -330,20 +383,21 @@ function waysWithoutValue(code: SyntaxNode | undefined, name: string, labels: re
       return new Set([...ways, ...waysOf(...blocks)]);
     }
     default:
-      return new Set(assignsField(code, name) ? [] : ["next"]);
+      return new Set(assignsField(code, field, lookup) ? [] : ["next"]);
   }
 }
 
 /** `final` fields without a value, together with a constructor that can end without setting it (JLS §8.3.1.2). */
 export function findFieldsWithoutValue(
   cls: ClassSymbol,
+  lookup: CodeLookup,
 ): readonly { readonly field: FieldSymbol; readonly ctor: ConstructorSymbol | null }[] {
   const constants = new Set(cls.enumConstants?.map((c) => c.name));
   const components = new Set(cls.recordComponents?.map((c) => c.name));
   return [...cls.fields.values()].flatMap((field) => {
     if (!field.isFinal || field.initializerNode !== null || constants.has(field.name) || (cls.isEnum === true && field.name.startsWith("$"))) return [];
     const isSet = cls.initializers.some(
-      ({ isStatic, code }) => isStatic === field.isStatic && code.kind === "block" && assignsField(code.blockNode, field.name),
+      ({ isStatic, code }) => isStatic === field.isStatic && code.kind === "block" && assignsField(code.blockNode, field, lookup),
     );
     if (isSet) return [];
     if (field.isStatic) return [{ field, ctor: null }];
@@ -351,7 +405,7 @@ export function findFieldsWithoutValue(
       .filter(({ bodyNode, isCompactRecordCtor }) => {
         // Java stores the components itself.
         if (components.has(field.name) && (bodyNode === null || isCompactRecordCtor === true)) return false;
-        const ways = waysWithoutValue(bodyNode ?? undefined, field.name);
+        const ways = waysWithoutValue(bodyNode ?? undefined, field, lookup);
         return ways.has("next") || ways.has("return");
       })
       .filter((ctor) => calledConstructor(ctor)?.keyword !== "this")

@@ -1,4 +1,8 @@
 import type { ModuleKind } from "@oide/contracts";
+import { hasWebOptOut, setWebOptOut } from "../web/web-doc.js";
+
+export { createDefaultJavaClassContent, JAVA_FILE_NAME_RE } from "./java-file-name.js";
+export { parseWebProjectDocument, serializeWebProjectDocument } from "../web/web-doc.js";
 
 /**
  * Lightweight, dependency-free workshop metadata, starter documents, and
@@ -51,7 +55,7 @@ for i in range(12):
     draw_petal(95)
     t.left(30)
 
-print(f"Fertig! Position: ({t.x:.1f}, {t.y:.1f}), Richtung: {t.heading:.0f}°")
+print(f"Fertig! Position: ({round(t.x)}, {round(t.y)}), Richtung: {t.heading:.0f}°")
 `;
 
 export const DEFAULT_AUTOMATA_SOURCE = `${JSON.stringify(
@@ -248,8 +252,9 @@ export function hasModuleOptOut(kind: ModuleKind, source: string): boolean {
       return hasStruktogrammTopLevelOptOut(source);
     case "automata":
     case "blocks":
-    case "web":
       return hasJsonMetaOptOut(source);
+    case "web":
+      return hasWebOptOut(source);
     case "python":
       return source.split("\n", 1)[0]?.trim() === PYTHON_BEAMER_OPT_OUT_COMMENT;
     case "java":
@@ -267,8 +272,9 @@ export function setModuleOptOut(kind: ModuleKind, source: string, optOut: boolea
       return setStruktogrammTopLevelOptOut(source, optOut);
     case "automata":
     case "blocks":
-    case "web":
       return setJsonMetaOptOut(source, optOut);
+    case "web":
+      return setWebOptOut(source, optOut);
     case "python":
       return toggleLineCommentOptOut(source, PYTHON_BEAMER_OPT_OUT_COMMENT, optOut);
     case "java":

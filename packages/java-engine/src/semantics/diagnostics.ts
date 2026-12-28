@@ -1493,7 +1493,7 @@ export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: L
   });
 }
 
-/** A rule of Java about where something may stand, see `declaration-rules.ts`. */
+/** A rule of Java about where something may stand, see `structure-rules.ts` and `syntax-rules.ts`. */
 export function diagNotAllowed(
   uri: FileUri,
   lineIndex: LineIndex,

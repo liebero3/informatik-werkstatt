@@ -816,7 +816,7 @@ ${HASH_MAP_VIEWS}  public ArrayList<K> keys() {
 }
 `;
 
-export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
+export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
   private char[] buf;
   private int count;
 

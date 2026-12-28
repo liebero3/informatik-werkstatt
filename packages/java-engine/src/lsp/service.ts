@@ -20,12 +20,14 @@ import type {
   TextSpan,
 } from "../contracts/index.js";
 import {
+  allTypesOf,
   analyzeProgram,
   describeType,
   displayThrowableName,
   isNumberClass,
   libraryConstantsOf,
   numberClassNamed,
+  isClassItself,
   substituteTypeParams,
   typeToString,
   upperBound,
@@ -681,6 +683,14 @@ function docKeyOf(model: SemanticModel, className: string, member?: string): str
   return member === undefined ? name : `${name}.${member}`;
 }
 
+/** The class and the interfaces with the members of a value of this type. */
+function classesOf(model: SemanticModel, type: JavaType): readonly { readonly cls: ClassSymbol; readonly type: ClassType }[] {
+  return allTypesOf(type).flatMap((t) => {
+    const cls = t.kind === "class" ? model.classes.get(t.name) : undefined;
+    return t.kind === "class" && cls ? [{ cls, type: t }] : [];
+  });
+}
+
 function formatClassHeader(cls: ClassSymbol): string {
   const tp =
     cls.typeParams.length > 0
@@ -1074,9 +1084,10 @@ export class JavaLanguageService {
 
     // Instance member access on a class type
     if (recvType?.kind === "class") {
-      const cls = model.classes.get(recvType.name);
-      if (cls) {
-        this.collectClassMembers(model, cls, enclosingClass, recvType, false, addItem);
+      const seenMethodKeys = new Set<string>();
+      const from = isClassItself(recvType) ? enclosingClass : undefined;
+      for (const { cls, type } of classesOf(model, recvType)) {
+        this.collectClassMembers(model, cls, from, type, false, addItem, seenMethodKeys);
       }
       addBuiltinSpecs(objectMembers(recvType));
     }
@@ -1099,10 +1110,10 @@ export class JavaLanguageService {
       docKey?: string,
       boost?: number,
     ) => void,
+    seenMethodKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenMethodKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
@@ -1909,9 +1920,9 @@ export class JavaLanguageService {
               this.pushClassMethodSignatures(model, cls, methodName, undefined, true, signatures);
             }
           } else if (recvType?.kind === "class") {
-            const cls = model.classes.get(recvType.name);
-            if (cls) {
-              this.pushClassMethodSignatures(model, cls, methodName, recvType, false, signatures);
+            const seenKeys = new Set<string>();
+            for (const { cls, type } of classesOf(model, recvType)) {
+              this.pushClassMethodSignatures(model, cls, methodName, type, false, signatures, seenKeys);
             }
             if (signatures.length === 0) {
               this.pushBuiltinSignatures(objectMembers(recvType), methodName, signatures);
@@ -1993,10 +2004,10 @@ export class JavaLanguageService {
     receiver: ClassType | undefined,
     staticFilter: boolean | null,
     out: SignatureInformation[],
+    seenKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
@@ -2007,6 +2018,8 @@ export class JavaLanguageService {
       for (const m of cur.methods) {
         if (m.name !== methodName) continue;
         if (staticFilter !== null && m.isStatic !== staticFilter) continue;
+        // Only the interface itself has its `static` methods.
+        if (m.isStatic && cur.isInterface && cur !== cls) continue;
         const key = `${m.name}(${m.params.map((p) => typeToString(p.type)).join(",")})`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
