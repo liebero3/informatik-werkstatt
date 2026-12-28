@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import type { VNode } from "preact";
+import { h, type VNode } from "preact";
 import { describe, expect, it } from "vitest";
 import {
   BookIcon,
@@ -727,6 +727,13 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
     expect(error.severity).toBe("error");
     expect(error.hasError).toBe(true);
     expect(error.announcement).toBe("Speicherfehler");
+
+    const errorWithRetry = deriveCompactStatusSummary([
+      h("span", null, "Speicherfehler"),
+      h("button", { type: "button" }, "Erneut speichern"),
+    ]);
+    expect(errorWithRetry.label).toBe("Speicherfehler");
+    expect(errorWithRetry.announcement).toBe("Speicherfehler");
 
     const frozen = deriveCompactStatusSummary("Klausur eingefroren");
     expect(frozen.severity).toBe("warning");

@@ -1,8 +1,18 @@
-import { mkdirSync, readdirSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { writeVerifiedCopy } from "./verified-copy.js";
 
 export interface SlowTxInfo {
   readonly label: string;
@@ -118,6 +128,9 @@ export class DatabaseManager {
   /**
    * Idempotently applies all pending `.sql` migrations from `migrationsDir` in
    * lexicographical order and verifies `PRAGMA foreign_key_check` is clean.
+   *
+   * All pending migrations share one transaction, so an update happens completely or not at all.
+   * An existing database is copied to `<dbPath>.before-update` first.
    */
   migrate(): MigrationResult {
     this.assertOpen();
@@ -146,27 +159,83 @@ export class DatabaseManager {
     );
 
     for (const file of files) {
-      if (appliedSet.has(file)) {
-        alreadyApplied.push(file);
-        continue;
-      }
-
-      const sql = readFileSync(path.join(this.migrationsDir, file), "utf8");
-      this.writeTx((db) => {
-        db.exec(sql);
-        insertMigration.run(file);
-      }, `migrate:${file}`);
-      applied.push(file);
+      (appliedSet.has(file) ? alreadyApplied : applied).push(file);
     }
 
+    if (applied.length === 0) {
+      this.assertForeignKeysIntact();
+      return { applied, alreadyApplied };
+    }
+
+    if (alreadyApplied.length > 0) {
+      this.saveCopyBeforeUpdate();
+    }
+
+    // Rebuilding a table drops the old one. With foreign keys on, that would delete all dependent
+    // rows, and the setting cannot be changed inside a transaction.
+    this.writeDb.exec("PRAGMA foreign_keys = OFF");
+    try {
+      this.writeTx((db) => {
+        for (const file of applied) {
+          db.exec(readFileSync(path.join(this.migrationsDir, file), "utf8"));
+          insertMigration.run(file);
+        }
+        this.assertForeignKeysIntact();
+      }, "migrate");
+    } finally {
+      this.writeDb.exec("PRAGMA foreign_keys = ON");
+    }
+
+    return { applied, alreadyApplied };
+  }
+
+  private assertForeignKeysIntact(): void {
     const fkViolations = this.writeDb.prepare("PRAGMA foreign_key_check").all();
     if (fkViolations.length > 0) {
       throw new Error(
         `PRAGMA foreign_key_check failed with ${fkViolations.length} violation(s): ${JSON.stringify(fkViolations)}`,
       );
     }
+  }
 
-    return { applied, alreadyApplied };
+  private saveCopyBeforeUpdate(): void {
+    const copyPath = `${this.dbPath}.before-update`;
+    const tmpPath = `${copyPath}.tmp`;
+    try {
+      rmSync(tmpPath, { force: true });
+      writeVerifiedCopy(this.writeDb, tmpPath);
+      const fd = openSync(tmpPath, "r");
+      try {
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmpPath, copyPath);
+    } catch (err: unknown) {
+      rmSync(tmpPath, { force: true });
+      throw new Error(
+        `Could not save a copy of the database before the update to ${copyPath}. The database was not changed.`,
+        { cause: err },
+      );
+    }
+  }
+
+  /**
+   * Makes new workspaces start above `highestUsedId`. Git folders are named after workspace ids,
+   * so after a restored backup a reused id would attach a new workspace to someone else's work.
+   */
+  reserveWorkspaceIds(highestUsedId: number): void {
+    this.writeTx((db) => {
+      const { seq } = db
+        .prepare("SELECT MAX(seq) AS seq FROM sqlite_sequence WHERE name = 'workspaces'")
+        .get() as { seq: number | null };
+      if (highestUsedId > (seq ?? 0)) {
+        db.prepare("DELETE FROM sqlite_sequence WHERE name = 'workspaces'").run();
+        db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('workspaces', ?)").run(
+          highestUsedId,
+        );
+      }
+    }, "reserve-workspace-ids");
   }
 
   /**

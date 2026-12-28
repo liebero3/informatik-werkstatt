@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import {
   AdaptiveTabBar,
@@ -12,6 +12,15 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
+import {
+  EMPTY_HISTORY,
+  MAX_UNDO_STEPS,
+  countSteps,
+  endStep,
+  recordStep,
+  travel,
+  type HistoryDirection,
+} from "../blocks/history.js";
 import {
   EPSILON,
   checkEquivalence,
@@ -27,7 +36,6 @@ import {
   type AutomatonDocument,
   type AutomatonKind,
   type AutomatonState,
-  type AutomatonTransition,
   type EquivalenceCheckResult,
   type WordTestBatchReport,
 } from "./engine.js";
@@ -41,6 +49,13 @@ import {
   getAutomataPreset,
   type AutomataPresetId,
 } from "./examples.js";
+import {
+  NODE_RADIUS,
+  computeAutomatonViewBox,
+  layoutEdges,
+  type GraphEdge,
+  type Point,
+} from "./graph-geometry.js";
 
 export type AutomataInspectorTab = "simulator" | "table" | "transform" | "grammar";
 
@@ -54,227 +69,86 @@ export interface AutomataWorkspaceViewProps {
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
-const NODE_RADIUS = 28;
 const ACCEPT_INNER_RADIUS = 22;
 /** Smaller pointer movements (screen pixels) on a state are a click, not a drag. */
 const DRAG_THRESHOLD_PX = 4;
 
-interface GroupedEdge {
-  readonly key: string;
-  readonly from: string;
-  readonly to: string;
-  readonly transitions: readonly AutomatonTransition[];
-  readonly label: string;
-  readonly hasReverse: boolean;
+/** Width of the area around an arrow that a finger or the mouse can hit, in diagram units. */
+const EDGE_HIT_WIDTH = 24;
+/** Distance an arrow key moves a state, in diagram units. */
+const KEY_MOVE_STEP = 10;
+const KEY_MOVES: Readonly<Record<string, Point>> = {
+  ArrowUp: { x: 0, y: -KEY_MOVE_STEP },
+  ArrowDown: { x: 0, y: KEY_MOVE_STEP },
+  ArrowLeft: { x: -KEY_MOVE_STEP, y: 0 },
+  ArrowRight: { x: KEY_MOVE_STEP, y: 0 },
+};
+
+/** Marks the drawing and its inspector tabs: undo keys work while the focus is in one of them. */
+const UNDO_AREA = { "data-automata-area": "" };
+
+/** Loading an example also changes the tests, so undoing that step has to change them back. */
+interface PresetSwitch {
+  readonly before: string;
+  readonly after: string;
+  readonly from: AutomataPresetId;
+  readonly to: AutomataPresetId;
 }
 
-function groupTransitions(transitions: readonly AutomatonTransition[]): readonly GroupedEdge[] {
-  const byPair = new Map<string, AutomatonTransition[]>();
-  const pairSet = new Set<string>();
-
-  for (const t of transitions) {
-    const key = `${t.from}\0${t.to}`;
-    pairSet.add(key);
-    let list = byPair.get(key);
-    if (list === undefined) {
-      list = [];
-      byPair.set(key, list);
-    }
-    list.push(t);
+function getHistoryShortcut(event: KeyboardEvent): HistoryDirection | null {
+  if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) {
+    return null;
   }
-
-  const grouped: GroupedEdge[] = [];
-  for (const [key, list] of byPair.entries()) {
-    const first = list[0]!;
-    const reverseKey = `${first.to}\0${first.from}`;
-    const symbols = [...new Set(list.map((t) => formatTransitionSymbol(t.symbol)))].sort();
-    grouped.push({
-      key,
-      from: first.from,
-      to: first.to,
-      transitions: list,
-      label: symbols.join(", "),
-      hasReverse: first.from !== first.to && pairSet.has(reverseKey),
-    });
+  const key = event.key.toLowerCase();
+  if (key === "z") {
+    return event.shiftKey ? "redo" : "undo";
   }
-
-  return grouped;
+  return key === "y" && event.ctrlKey ? "redo" : null;
 }
 
-function computeEdgeGeometry(
-  fromState: AutomatonState,
-  toState: AutomatonState,
-  hasReverse: boolean,
-): { readonly pathD: string; readonly labelX: number; readonly labelY: number } {
-  if (fromState.id === toState.id) {
-    // Crisp top self-loop arc
-    const startX = fromState.x - 14;
-    const startY = fromState.y - NODE_RADIUS + 3;
-    const endX = fromState.x + 14;
-    const endY = fromState.y - NODE_RADIUS + 3;
-    const ctrl1X = fromState.x - 36;
-    const ctrl1Y = fromState.y - NODE_RADIUS - 54;
-    const ctrl2X = fromState.x + 36;
-    const ctrl2Y = fromState.y - NODE_RADIUS - 54;
-    return {
-      pathD: `M ${startX} ${startY} C ${ctrl1X} ${ctrl1Y}, ${ctrl2X} ${ctrl2Y}, ${endX} ${endY}`,
-      labelX: fromState.x,
-      labelY: fromState.y - NODE_RADIUS - 44,
-    };
-  }
-
-  const dx = toState.x - fromState.x;
-  const dy = toState.y - fromState.y;
-  const dist = Math.hypot(dx, dy) || 1;
-  const ux = dx / dist;
-  const uy = dy / dist;
-
-  // Normal vector for curved bidirectional edges
-  const nx = -uy;
-  const ny = ux;
-  const curveOffset = hasReverse ? 28 : 0;
-
-  const midX = (fromState.x + toState.x) / 2 + nx * curveOffset;
-  const midY = (fromState.y + toState.y) / 2 + ny * curveOffset;
-
-  // Compute exit/entry points along circle boundary toward control point
-  const startDx = midX - fromState.x;
-  const startDy = midY - fromState.y;
-  const startLen = Math.hypot(startDx, startDy) || 1;
-  const sx = fromState.x + (startDx / startLen) * NODE_RADIUS;
-  const sy = fromState.y + (startDy / startLen) * NODE_RADIUS;
-
-  const endDx = toState.x - midX;
-  const endDy = toState.y - midY;
-  const endLen = Math.hypot(endDx, endDy) || 1;
-  const ex = toState.x - (endDx / endLen) * (NODE_RADIUS + 4);
-  const ey = toState.y - (endDy / endLen) * (NODE_RADIUS + 4);
-
-  const labelOffset = hasReverse ? 14 : -12;
-  const labelX = (fromState.x + toState.x) / 2 + nx * (curveOffset * 0.65 + labelOffset);
-  const labelY = (fromState.y + toState.y) / 2 + ny * (curveOffset * 0.65 + labelOffset);
-
-  if (hasReverse) {
-    return {
-      pathD: `M ${sx} ${sy} Q ${midX} ${midY}, ${ex} ${ey}`,
-      labelX,
-      labelY,
-    };
-  }
-
-  return {
-    pathD: `M ${sx} ${sy} L ${ex} ${ey}`,
-    labelX,
-    labelY,
-  };
-}
-
-export interface AutomatonViewBox {
-  readonly minX: number;
-  readonly minY: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-/**
- * Computes a tight padded SVG viewBox covering all states, start arrows,
- * self-loop arcs, curved bidirectional edges, and edge labels so the entire
- * automaton fits cleanly inside any viewport size or aspect ratio (Issue #105).
- */
-export function computeAutomatonViewBox(
-  states: readonly AutomatonState[],
-  transitions: readonly AutomatonTransition[],
-  padding = 24,
-): AutomatonViewBox {
-  if (states.length === 0) {
-    return { minX: 0, minY: 0, width: 320, height: 200 };
-  }
-
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-
-  const includePoint = (x: number, y: number) => {
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      return;
-    }
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-  };
-
-  const stateMap = new Map<string, AutomatonState>();
-  for (const s of states) {
-    stateMap.set(s.id, s);
-    const leftExtra = s.isStart ? NODE_RADIUS + 42 : NODE_RADIUS + 6;
-    includePoint(s.x - leftExtra, s.y - NODE_RADIUS - 6);
-    includePoint(s.x + NODE_RADIUS + 6, s.y + NODE_RADIUS + 6);
-  }
-
-  const grouped = groupTransitions(transitions);
-  for (const edge of grouped) {
-    const fromState = stateMap.get(edge.from);
-    const toState = stateMap.get(edge.to);
-    if (fromState === undefined || toState === undefined) {
-      continue;
-    }
-    const geom = computeEdgeGeometry(fromState, toState, edge.hasReverse);
-    const labelHalfW = Math.max(16, edge.label.length * 4.5);
-    includePoint(geom.labelX - labelHalfW, geom.labelY - 14);
-    includePoint(geom.labelX + labelHalfW, geom.labelY + 14);
-
-    if (fromState.id === toState.id) {
-      // Self-loop cubic Bezier control envelope above the node
-      includePoint(fromState.x - 38, fromState.y - NODE_RADIUS - 58);
-      includePoint(fromState.x + 38, fromState.y - NODE_RADIUS);
-    } else if (edge.hasReverse) {
-      const dx = toState.x - fromState.x;
-      const dy = toState.y - fromState.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const nx = -dy / dist;
-      const ny = dx / dist;
-      const midX = (fromState.x + toState.x) / 2 + nx * 28;
-      const midY = (fromState.y + toState.y) / 2 + ny * 28;
-      includePoint(midX, midY);
-    }
-  }
-
-  if (
-    !Number.isFinite(minX) ||
-    !Number.isFinite(minY) ||
-    !Number.isFinite(maxX) ||
-    !Number.isFinite(maxY)
-  ) {
-    return { minX: 0, minY: 0, width: 320, height: 200 };
-  }
-
-  minX -= padding;
-  minY -= padding;
-  maxX += padding;
-  maxY += padding;
-
-  const rawWidth = maxX - minX;
-  const rawHeight = maxY - minY;
-  const targetWidth = Math.max(200, rawWidth);
-  const targetHeight = Math.max(140, rawHeight);
-
-  if (targetWidth > rawWidth) {
-    const extra = (targetWidth - rawWidth) / 2;
-    minX -= extra;
-  }
-  if (targetHeight > rawHeight) {
-    const extra = (targetHeight - rawHeight) / 2;
-    minY -= extra;
-  }
-
-  return {
-    minX: Math.floor(minX),
-    minY: Math.floor(minY),
-    width: Math.ceil(targetWidth),
-    height: Math.ceil(targetHeight),
-  };
+function HistoryButton({
+  labelDe,
+  shortcutDe,
+  iconPath,
+  isEnabled,
+  onClick,
+}: {
+  readonly labelDe: string;
+  readonly shortcutDe: string;
+  readonly iconPath: string;
+  readonly isEnabled: boolean;
+  readonly onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      class="oide-btn oide-btn--compact oide-btn--icon"
+      aria-label={labelDe}
+      title={`${labelDe} (${shortcutDe})`}
+      // Stays focusable, so that the last step does not throw keyboard users out of the bar
+      aria-disabled={!isEnabled}
+      style={isEnabled ? undefined : { opacity: 0.45, cursor: "default" }}
+      onClick={() => {
+        if (isEnabled) {
+          onClick();
+        }
+      }}
+    >
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d={iconPath} />
+      </svg>
+    </button>
+  );
 }
 
 /**
@@ -354,6 +228,9 @@ export function AutomataWorkspaceView({
   );
   const lastDocGrammarTextRef = useRef<string | undefined>(doc.grammarText);
 
+  const [history, setHistory] = useState(EMPTY_HISTORY);
+  const presetSwitchesRef = useRef<readonly PresetSwitch[]>([]);
+
   // Drag state for repositioning SVG state circles
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragStateRef = useRef<{
@@ -361,8 +238,21 @@ export function AutomataWorkspaceView({
     readonly pointerId: number;
     readonly startX: number;
     readonly startY: number;
-    hasMoved: boolean;
+    /** From the pointer to the center of the state, in diagram units. */
+    readonly grabOffset: Point;
+    /** Where the state is now; null until the pointer has really moved. */
+    position: Point | null;
   } | null>(null);
+  /** The document only changes when the state is dropped. Until then the viewBox stands still. */
+  const [dragged, setDragged] = useState<{
+    readonly stateId: string;
+    readonly position: Point;
+  } | null>(null);
+  // Undo or delete can take the state away below the pointer, which then never reports its release.
+  useLayoutEffect(() => {
+    dragStateRef.current = null;
+    setDragged(null);
+  }, [doc]);
 
   useEffect(() => {
     setAlphabetInput(doc.alphabet.join(", "));
@@ -378,14 +268,19 @@ export function AutomataWorkspaceView({
     }
   }, [doc]);
 
+  /** The only way to change the file, apart from undo. Steps in a row with one key are one step. */
   const emitDoc = useCallback(
-    (next: AutomatonDocument) => {
-      if (readOnly) {
-        return;
+    (next: AutomatonDocument, mergeKey: string | null = null): string | null => {
+      const nextSource = serializeAutomatonDocument(next);
+      // An unreadable file is shown as an empty automaton and must not become one by itself.
+      if (readOnly || nextSource === serializeAutomatonDocument(doc)) {
+        return null;
       }
-      onChange?.(serializeAutomatonDocument(next));
+      setHistory((prev) => recordStep(prev, source, nextSource, mergeKey));
+      onChange?.(nextSource);
+      return nextSource;
     },
-    [onChange, readOnly],
+    [doc, onChange, readOnly, source],
   );
 
   const diagnostics = useMemo(() => validateAutomatonDocument(doc), [doc]);
@@ -408,9 +303,16 @@ export function AutomataWorkspaceView({
     [doc.states],
   );
 
-  const groupedEdges = useMemo(
-    () => groupTransitions(doc.transitions),
-    [doc.transitions],
+  const shownStates = useMemo(
+    () =>
+      dragged === null
+        ? doc.states
+        : doc.states.map((s) => (s.id === dragged.stateId ? { ...s, ...dragged.position } : s)),
+    [doc.states, dragged],
+  );
+  const graphEdges = useMemo(
+    () => layoutEdges(shownStates, doc.transitions),
+    [doc.transitions, shownStates],
   );
 
   const parsedGrammar = useMemo(
@@ -429,6 +331,30 @@ export function AutomataWorkspaceView({
     [doc.states, doc.transitions],
   );
 
+  /** Results and messages describe the automaton they were made for. */
+  const clearResults = useCallback(() => {
+    setBatchReport(null);
+    setEquivResult(null);
+    setLastPartition(null);
+    setTransformMessage(null);
+    setTransformError(null);
+  }, []);
+
+  const selectState = useCallback((stateId: string) => {
+    setSelectedStateId(stateId);
+    setSelectedEdgeKey(null);
+  }, []);
+
+  const selectEdge = useCallback((edgeKey: string) => {
+    setSelectedEdgeKey(edgeKey);
+    setSelectedStateId(null);
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedStateId(null);
+    setSelectedEdgeKey(null);
+  }, []);
+
   // Graph editing actions
   const handleSelectPreset = useCallback(
     (presetId: AutomataPresetId) => {
@@ -436,25 +362,82 @@ export function AutomataWorkspaceView({
       setSelectedPresetId(presetId);
       setInputWord(preset.sampleWord);
       setStepIndex(0);
-      setBatchReport(null);
-      setEquivResult(null);
-      setLastPartition(null);
-      setTransformMessage(null);
-      setTransformError(null);
+      clearResults();
       setSelectedStateId(null);
       setSelectedEdgeKey(null);
       setGrammarDraft(preset.document.grammarText ?? automatonToGrammar(preset.document));
       const preservedOptOut = doc.meta?.showcaseOptOut;
-      emitDoc({
+      const after = emitDoc({
         ...preset.document,
         meta: {
           ...(preset.document.meta ?? {}),
           ...(preservedOptOut !== undefined ? { showcaseOptOut: preservedOptOut } : {}),
         },
       });
+      if (after !== null) {
+        presetSwitchesRef.current = [
+          ...presetSwitchesRef.current,
+          { before: source, after, from: selectedPresetId, to: presetId },
+        ].slice(-MAX_UNDO_STEPS);
+      }
     },
-    [doc.meta?.showcaseOptOut, emitDoc],
+    [clearResults, doc.meta?.showcaseOptOut, emitDoc, selectedPresetId, source],
   );
+
+  const travelHistory = useCallback(
+    (direction: HistoryDirection) => {
+      const next = readOnly ? null : travel(history, source, direction);
+      if (next === null) {
+        return;
+      }
+      setHistory(next);
+      clearResults();
+      const [before, after] =
+        direction === "undo" ? [next.present, source] : [source, next.present];
+      const presetSwitch = presetSwitchesRef.current.findLast(
+        (s) => s.before === before && s.after === after,
+      );
+      if (presetSwitch !== undefined) {
+        setSelectedPresetId(direction === "undo" ? presetSwitch.from : presetSwitch.to);
+      }
+      const target = parseAutomatonDocument(next.present);
+      if (target.ok) {
+        // A grammar that was typed but not converted yet is in no step and could not come back.
+        if (grammarDraft === (doc.grammarText ?? automatonToGrammar(doc))) {
+          setGrammarDraft(target.doc.grammarText ?? automatonToGrammar(target.doc));
+        }
+        lastDocGrammarTextRef.current = target.doc.grammarText;
+      }
+      onChange?.(next.present);
+    },
+    [clearResults, doc, grammarDraft, history, onChange, readOnly, source],
+  );
+
+  // On the document, because the focus is nowhere after some taps and clicks.
+  useLayoutEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const direction = getHistoryShortcut(event);
+      const target = event.target as Element;
+      if (
+        direction === null ||
+        (target !== document.body && target.closest("[data-automata-area]") === null) ||
+        target.matches("input, textarea") // these undo what was typed in them
+      ) {
+        return;
+      }
+      event.preventDefault();
+      travelHistory(direction);
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [travelHistory]);
+
+  /** Deleting takes the focused element away; the next Tab should start at the diagram again. */
+  const focusDiagram = useCallback(() => {
+    svgRef.current
+      ?.closest<HTMLElement>(".oide-diagram-viewport")
+      ?.focus({ preventScroll: true });
+  }, []);
 
   const handleKindChange = useCallback(
     (nextKind: AutomatonKind) => {
@@ -487,8 +470,8 @@ export function AutomataWorkspaceView({
       isAccepting: false,
     };
     emitDoc({ ...doc, states: [...doc.states, newState] });
-    setSelectedStateId(id);
-  }, [doc, emitDoc]);
+    selectState(id);
+  }, [doc, emitDoc, selectState]);
 
   const handleToggleStart = useCallback(
     (stateId: string) => {
@@ -525,8 +508,9 @@ export function AutomataWorkspaceView({
       );
       emitDoc({ ...doc, states: nextStates, transitions: nextTransitions });
       setSelectedStateId(null);
+      focusDiagram();
     },
-    [doc, emitDoc],
+    [doc, emitDoc, focusDiagram],
   );
 
   const handleAddTransition = useCallback(() => {
@@ -561,86 +545,147 @@ export function AutomataWorkspaceView({
     setNewSymbol("");
   }, [doc, emitDoc, newFrom, newSymbol, newTo]);
 
-  const handleDeleteTransition = useCallback(
-    (transitionId: string) => {
+  const handleDeleteTransitions = useCallback(
+    (edge: GraphEdge, transitionIds: readonly string[]) => {
       emitDoc({
         ...doc,
-        transitions: doc.transitions.filter((t) => t.id !== transitionId),
+        transitions: doc.transitions.filter((t) => !transitionIds.includes(t.id)),
       });
+      if (transitionIds.length === edge.transitions.length) {
+        setSelectedEdgeKey(null);
+      }
+      focusDiagram();
+    },
+    [doc, emitDoc, focusDiagram],
+  );
+
+  const moveState = useCallback(
+    (stateId: string, position: Point, mergeKey: string | null = null) => {
+      emitDoc(
+        {
+          ...doc,
+          states: doc.states.map((s) => (s.id === stateId ? { ...s, ...position } : s)),
+        },
+        mergeKey,
+      );
     },
     [doc, emitDoc],
   );
 
+  const handleStateKeyDown = (event: KeyboardEvent, state: AutomatonState) => {
+    const move = KEY_MOVES[event.key];
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      selectState(state.id);
+    } else if (!readOnly && (event.key === "Delete" || event.key === "Backspace")) {
+      handleDeleteState(state.id);
+    } else if (!readOnly && move !== undefined) {
+      selectState(state.id);
+      moveState(state.id, { x: state.x + move.x, y: state.y + move.y }, `move:${state.id}`);
+    } else {
+      return; // zooming and moving the view
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const handleEdgeKeyDown = (event: KeyboardEvent, edge: GraphEdge) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      selectEdge(edge.key);
+    } else if (!readOnly && (event.key === "Delete" || event.key === "Backspace")) {
+      handleDeleteTransitions(edge, edge.transitions.map((t) => t.id));
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  /** Arrow keys in a row are one step, but only until the focus leaves the state. */
+  const handleStateBlur = () => setHistory(endStep);
+
+  const toDiagramPoint = useCallback((event: PointerEvent): Point | null => {
+    const ctm = svgRef.current?.getScreenCTM() ?? null;
+    return ctm === null
+      ? null
+      : new DOMPoint(event.clientX, event.clientY).matrixTransform(ctm.inverse());
+  }, []);
+
   // Pointer drag handlers for SVG state circles (coordinate-mapped via CTM)
   const handleNodePointerDown = useCallback(
-    (stateId: string, event: PointerEvent) => {
+    (state: AutomatonState, event: PointerEvent) => {
       event.stopPropagation();
-      setSelectedStateId(stateId);
-      setSelectedEdgeKey(null);
-      if (readOnly) {
+      const pointer = toDiagramPoint(event);
+      if (readOnly || pointer === null || event.button !== 0) {
         return;
       }
       dragStateRef.current = {
-        stateId,
+        stateId: state.id,
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        hasMoved: false,
+        grabOffset: { x: state.x - pointer.x, y: state.y - pointer.y },
+        position: null,
       };
       const target = event.currentTarget as SVGGElement | null;
       if (target !== null && typeof target.setPointerCapture === "function") {
         target.setPointerCapture(event.pointerId);
       }
     },
-    [readOnly],
+    [readOnly, toDiagramPoint],
   );
 
   const handleNodePointerMove = useCallback(
     (event: PointerEvent) => {
       const drag = dragStateRef.current;
-      if (drag === null || drag.pointerId !== event.pointerId || readOnly) {
+      if (drag === null || drag.pointerId !== event.pointerId) {
         return;
       }
       event.stopPropagation();
-      // Selecting a state opens its tool row and shifts the diagram below the pointer,
-      // so a click with a slightly moving pointer must not count as a drag.
-      if (!drag.hasMoved) {
-        const distance = Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY);
-        if (distance < DRAG_THRESHOLD_PX) {
-          return;
-        }
-        drag.hasMoved = true;
-      }
-      const svg = svgRef.current;
-      if (svg === null) {
+      if (
+        drag.position === null &&
+        Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD_PX
+      ) {
         return;
       }
-      const ctm = svg.getScreenCTM();
-      if (ctm === null) {
+      const pointer = toDiagramPoint(event);
+      if (pointer === null) {
         return;
       }
-      const pt = svg.createSVGPoint();
-      pt.x = event.clientX;
-      pt.y = event.clientY;
-      const svgPt = pt.matrixTransform(ctm.inverse());
-
-      const nextX = Math.max(40, Math.round(svgPt.x));
-      const nextY = Math.max(40, Math.round(svgPt.y));
-
-      const nextStates = doc.states.map((s) =>
-        s.id === drag.stateId ? { ...s, x: nextX, y: nextY } : s,
-      );
-      emitDoc({ ...doc, states: nextStates });
+      drag.position = {
+        x: Math.round(pointer.x + drag.grabOffset.x),
+        y: Math.round(pointer.y + drag.grabOffset.y),
+      };
+      setDragged({ stateId: drag.stateId, position: drag.position });
     },
-    [doc, emitDoc, readOnly],
+    [toDiagramPoint],
   );
 
-  const handleNodePointerUp = useCallback((event: PointerEvent) => {
-    if (dragStateRef.current?.pointerId === event.pointerId) {
+  /**
+   * Ends the drag; a drag that the browser breaks off leaves the state where it was.
+   * The state is not selected before: its tool row would shift the diagram below the pointer.
+   */
+  const endDrag = useCallback(
+    (event: PointerEvent) => {
+      const drag = dragStateRef.current;
+      if (drag === null || drag.pointerId !== event.pointerId) {
+        return;
+      }
       event.stopPropagation();
       dragStateRef.current = null;
-    }
-  }, []);
+      setDragged(null);
+      if (event.type === "pointerup" && drag.position !== null) {
+        selectState(drag.stateId);
+        moveState(drag.stateId, drag.position);
+      }
+    },
+    [moveState, selectState],
+  );
 
   // Transformation & proof actions
   const handleNfaToDfa = useCallback(() => {
@@ -720,7 +765,7 @@ export function AutomataWorkspaceView({
   const selectedState = selectedStateId !== null ? (stateById.get(selectedStateId) ?? null) : null;
   const selectedEdge =
     selectedEdgeKey !== null
-      ? (groupedEdges.find((e) => e.key === selectedEdgeKey) ?? null)
+      ? (graphEdges.find((e) => e.key === selectedEdgeKey) ?? null)
       : null;
 
   // Transition matrix lookup for delta table
@@ -736,7 +781,7 @@ export function AutomataWorkspaceView({
 
   const renderSimulatorTab = useCallback(
     () => (
-      <div class="oide-stack">
+      <div class="oide-stack" {...UNDO_AREA}>
         <div style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", flex: 1, fontSize: "13px" }}>
             <span>Wort w:</span>
@@ -922,7 +967,7 @@ export function AutomataWorkspaceView({
 
   const renderTableTab = useCallback(
     () => (
-      <div class="oide-stack">
+      <div class="oide-stack" {...UNDO_AREA}>
         <div class="oide-table-wrap">
           <table class="oide-table oide-code">
             <thead>
@@ -1000,7 +1045,7 @@ export function AutomataWorkspaceView({
 
   const renderTransformTab = useCallback(
     () => (
-      <div class="oide-stack">
+      <div class="oide-stack" {...UNDO_AREA}>
         <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--oide-fg-muted)" }}>
           Formale Transformationen und mathematischer Äquivalenzbeweis (NRW-Abitur Q1/Q2):
         </p>
@@ -1126,7 +1171,7 @@ export function AutomataWorkspaceView({
 
   const renderGrammarTab = useCallback(
     () => (
-      <div class="oide-stack" style={{ flex: 1 }}>
+      <div class="oide-stack" style={{ flex: 1 }} {...UNDO_AREA}>
         <p style={{ margin: 0, fontSize: "0.83rem", color: "var(--oide-fg-muted)" }}>
           Rechtslineare Produktionen (z. B. <code class="oide-code">S -&gt; a A | b | ε</code>).
           Kommentare mit <code class="oide-code">#</code> oder <code class="oide-code">//</code>.
@@ -1287,19 +1332,28 @@ export function AutomataWorkspaceView({
     >
       <div style={{ flex: "1 1 auto", minHeight: "110px", position: "relative" }}>
         <DiagramViewport ariaLabel="Interaktiver Automaten-Graph">
+          {/* Empty area around the drawing, which fills only a part of the viewport */}
+          <div
+            aria-hidden="true"
+            style={{ position: "absolute", inset: "-1000%", zIndex: -1 }}
+            onClick={clearSelection}
+          />
           <svg
             ref={svgRef}
             width="100%"
             height="100%"
             viewBox={`${svgViewBox.minX} ${svgViewBox.minY} ${svgViewBox.width} ${svgViewBox.height}`}
             preserveAspectRatio="xMidYMid meet"
-            role="img"
+            role="group"
             aria-label={`Automat (${doc.kind.toUpperCase()}) mit ${doc.states.length} Zuständen`}
-            style={{ display: "block", width: "100%", height: "100%", userSelect: "none" }}
-            onClick={() => {
-              setSelectedStateId(null);
-              setSelectedEdgeKey(null);
+            style={{
+              display: "block",
+              width: "100%",
+              height: "100%",
+              userSelect: "none",
+              overflow: "visible", // a state can be dragged out of the viewBox
             }}
+            onClick={clearSelection}
           >
             <defs>
               <marker
@@ -1339,13 +1393,7 @@ export function AutomataWorkspaceView({
 
             {/* Transitions */}
             <g aria-label="Übergänge">
-              {groupedEdges.map((edge) => {
-                const fromState = stateById.get(edge.from);
-                const toState = stateById.get(edge.to);
-                if (fromState === undefined || toState === undefined) {
-                  return null;
-                }
-                const geom = computeEdgeGeometry(fromState, toState, edge.hasReverse);
+              {graphEdges.map((edge) => {
                 const isTraversed = edge.transitions.some((t) => traversedEdgeSet.has(t.id));
                 const isSelected = selectedEdgeKey === edge.key;
                 const strokeColor = isTraversed
@@ -1357,15 +1405,33 @@ export function AutomataWorkspaceView({
                 return (
                   <g
                     key={edge.key}
-                    style={{ cursor: "pointer" }}
+                    role="button"
+                    tabindex={0}
+                    aria-label={`Übergang von ${stateById.get(edge.from)?.label} nach ${stateById.get(edge.to)?.label} mit ${edge.label}`}
+                    aria-pressed={isSelected}
+                    style={{ cursor: "pointer", outline: "none" }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedEdgeKey(edge.key);
-                      setSelectedStateId(null);
+                      selectEdge(edge.key);
                     }}
+                    onKeyDown={(e) => handleEdgeKeyDown(e, edge)}
                   >
                     <path
-                      d={geom.pathD}
+                      class="oide-diagram-focus-ring"
+                      d={edge.pathD}
+                      stroke-opacity="0.35"
+                      stroke-width={EDGE_HIT_WIDTH}
+                    />
+                    {/* Wide invisible line that fingers can hit */}
+                    <path
+                      d={edge.pathD}
+                      fill="none"
+                      stroke="transparent"
+                      stroke-width={EDGE_HIT_WIDTH}
+                      pointer-events="stroke"
+                    />
+                    <path
+                      d={edge.pathD}
                       fill="none"
                       stroke={strokeColor}
                       stroke-width={isTraversed || isSelected ? "3" : "2"}
@@ -1375,12 +1441,17 @@ export function AutomataWorkspaceView({
                           : "url(#oide-aut-arrow)"
                       }
                     />
+                    {/* The outline in the background color keeps labels readable on crossing lines */}
                     <text
-                      x={geom.labelX}
-                      y={geom.labelY}
+                      x={edge.labelX}
+                      y={edge.labelY}
                       text-anchor="middle"
                       dominant-baseline="central"
                       fill={strokeColor}
+                      stroke="var(--oide-surface-sunken)"
+                      stroke-width="4"
+                      stroke-linejoin="round"
+                      paint-order="stroke"
                       font-size="13"
                       font-weight={isTraversed || isSelected ? "700" : "600"}
                       font-family="var(--oide-font-mono, monospace)"
@@ -1394,7 +1465,7 @@ export function AutomataWorkspaceView({
 
             {/* States */}
             <g aria-label="Zustände">
-              {doc.states.map((state) => {
+              {shownStates.map((state) => {
                 const isActive = activeStateSet.has(state.id);
                 const isSelected = selectedStateId === state.id;
 
@@ -1418,31 +1489,30 @@ export function AutomataWorkspaceView({
                   <g
                     key={state.id}
                     role="button"
-                    tabIndex={0}
+                    tabindex={0}
                     aria-label={`Zustand ${state.label}${state.isStart ? ", Startzustand" : ""}${state.isAccepting ? ", akzeptierend" : ""}${isSelected ? ", ausgewählt" : ""}`}
                     aria-pressed={isSelected}
-                    style={{ cursor: readOnly ? "pointer" : "grab" }}
-                    onPointerDown={(e) => handleNodePointerDown(state.id, e)}
+                    style={{ cursor: readOnly ? "pointer" : "grab", outline: "none" }}
+                    onPointerDown={(e) => handleNodePointerDown(state, e)}
                     onPointerMove={handleNodePointerMove}
-                    onPointerUp={handleNodePointerUp}
-                    onPointerCancel={handleNodePointerUp}
-                    onLostPointerCapture={() => {
-                      dragStateRef.current = null;
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setSelectedStateId(state.id);
-                        setSelectedEdgeKey(null);
-                      }
-                    }}
+                    onPointerUp={endDrag}
+                    onPointerCancel={endDrag}
+                    onLostPointerCapture={endDrag}
+                    onKeyDown={(e) => handleStateKeyDown(e, state)}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedStateId(state.id);
-                      setSelectedEdgeKey(null);
+                      selectState(state.id);
                     }}
+                    onBlur={handleStateBlur}
                   >
+                    <circle
+                      class="oide-diagram-focus-ring"
+                      cx={state.x}
+                      cy={state.y}
+                      r={NODE_RADIUS + 9}
+                      stroke-width="3"
+                    />
+
                     {state.isStart ? (
                       <line
                         x1={state.x - NODE_RADIUS - 36}
@@ -1605,7 +1675,7 @@ export function AutomataWorkspaceView({
   );
 
   return (
-    <div class="oide-workspace-pane">
+    <div class="oide-workspace-pane" {...UNDO_AREA}>
       {/* Top control bar — Responsive Wrapping Toolbar */}
       <div
         role="toolbar"
@@ -1688,6 +1758,27 @@ export function AutomataWorkspaceView({
           + Zustand
         </button>
 
+        <div
+          role="group"
+          aria-label="Verlauf"
+          style={{ display: "inline-flex", gap: "4px", flexShrink: 0 }}
+        >
+          <HistoryButton
+            labelDe="Rückgängig"
+            shortcutDe="Strg+Z"
+            iconPath="M8 4L3 9l5 5M3 9h11a6 6 0 0 1 0 12h-4"
+            isEnabled={!readOnly && countSteps(history, source, "undo") > 0}
+            onClick={() => travelHistory("undo")}
+          />
+          <HistoryButton
+            labelDe="Wiederholen"
+            shortcutDe="Strg+Umschalt+Z"
+            iconPath="M16 4l5 5-5 5M21 9H10a6 6 0 0 0 0 12h4"
+            isEnabled={!readOnly && countSteps(history, source, "redo") > 0}
+            onClick={() => travelHistory("redo")}
+          />
+        </div>
+
         {selectedState !== null ? (
           <div
             style={{
@@ -1750,7 +1841,7 @@ export function AutomataWorkspaceView({
                 class="oide-btn oide-btn--compact"
                 disabled={readOnly}
                 title="Übergang löschen"
-                onClick={() => handleDeleteTransition(t.id)}
+                onClick={() => handleDeleteTransitions(selectedEdge, [t.id])}
               >
                 <CloseIcon size={11} />
                 <span>{formatTransitionSymbol(t.symbol)}</span>

@@ -4842,8 +4842,9 @@ function IdeApp() {
               id: "run",
               labelDe:
                 moduleKind === "struktogramm"
-                  ? "Struktur aktualisieren"
+                  ? "Aktualisieren"
                   : "Ausführen",
+              ...(moduleKind === "struktogramm" ? { ariaLabel: "Struktur aktualisieren" } : {}),
               icon: <PlayIcon size={14} />,
               variant: "primary" as const,
               priority: "primary" as const,
@@ -5766,6 +5767,7 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <AutomataView
+            key={programKey}
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
