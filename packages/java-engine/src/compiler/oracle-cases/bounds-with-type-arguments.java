@@ -116,6 +116,24 @@ public class Main {
     names.put(three.list, "lists");
     System.out.println(deep + " " + deeper + " " + names.get(nested.list));
 
+    // `var` takes other lists of numbers, too, whatever `?` stands for.
+    var numbersOf = someTwo.list;
+    numbersOf = new ArrayList<Double>();
+    var above2 = above.all;
+    above2 = both(1, 2);
+    above2 = new ArrayList<Long>();
+    var lists = someThree.list;
+    lists = new ArrayList<ArrayList<Double>>();
+    var pairOf = new NumBox<?>[] { seven }[0].all;
+    pairOf = new ArrayList<Number>();
+    Number sum = above2.size() + lists.size() + pairOf.size();
+    for (var inside : someThree.list) { System.out.println(inside.get(0)); inside = new ArrayList<Double>(); sum = inside.size(); }
+    System.out.println(numbersOf.size() + " " + sum);
+    NumBox<? super Number> exactly = new NumBox<Number>();
+    ArrayList<Number> all = exactly.all;
+    exactly.all = new ArrayList<Number>();
+    System.out.println(all.size());
+
     Sorted<ArrayList<String>, String> sorted = new Sorted<>();
     sorted.list = both("pear", "zebra");
     Sorted<?, ?> someSorted = sorted;
@@ -126,6 +144,9 @@ public class Main {
     tree.children.add(new Trees());
     Tree<?> someTree = tree;
     System.out.println(someTree.children.get(0).size());
+    var children = someTree.children;
+    children = new ArrayList<Integer>();
+    System.out.println(children.size());
     Both<Nodes, Edges> graph = new Both<>();
     graph.node = new Nodes();
     graph.node.add(new Edges());

@@ -36,6 +36,7 @@ public class Main {
     Box<String> text = new Box<>("a");
     Box raw = text;
     Box<Integer> number = raw;
+    Box<ArrayList<String>> texts = raw;
     Box<Dog> dog = new Box<>(new Dog());
     Box<Dog> otherDog = new Box<>(new Dog());
     Box rawDog = dog;
@@ -70,13 +71,26 @@ public class Main {
         case 21 -> { dog.value = i > 0 ? otherDog.value : null; System.out.println("" + dog.value); }
         case 22 -> { Object o = (dog.value = otherDog.value); System.out.println(o); }
         case 23 -> { Object o = (Object) (i > 0 ? dog.value : null); System.out.println(o); }
+        case 24 -> { raw.value = new Dog(); System.out.println(number.value); System.out.println(String.valueOf(number.get()) + number.value); }
+        case 25 -> { raw.value = new Dog(); text.value += "!"; System.out.println(text.value); }
+        case 26 -> { raw.value = new Dog(); System.out.println("" + text.value + (text.get()) + ("x" + number.value)); }
+        case 27 -> System.out.println(String.format("%s %s", dog.value, dog.get()));
+        case 28 -> { raw.value = new Dog(); System.out.println(String.format("%s|%s", number.value, i)); System.out.printf("%s%n", number.get()); }
+        case 29 -> { raw.value = new ArrayList<String>(); String s = "x"; s += number.value; System.out.println(s + String.join("-", "a", "" + number.value)); }
+        case 30 -> { raw.value = new Dog(); System.out.println(texts.value + "!"); }
+        case 31 -> { raw.value = new Dog(); System.out.println(String.format("%s", text.value)); }
+        case 32 -> { raw.value = null; System.out.println(number.value + String.format("%s", number.value) + text.value); }
+        case 33 -> { raw.value = new Dog(); System.out.println(number.value.equals(5)); }
+        case 34 -> { raw.value = new Dog(); System.out.println(number.value.hashCode()); }
+        case 35 -> { raw.value = new Dog(); System.out.println(number.value.compareTo(5)); }
+        case 36 -> { raw.value = new Dog(); System.out.println(number.value.toString()); }
         default -> { raw.value = "five"; number.value += 1; System.out.println("done"); }
       }
     }
   }
 
   public static void main(String[] args) {
-    for (int i = 0; i < 25; i++) {
+    for (int i = 0; i < 38; i++) {
       System.out.print(i + ": ");
       try {
         new Uses().use(i);

@@ -36,6 +36,8 @@ export interface ClassType {
   readonly typeArgs?: readonly JavaType[];
   /** The generic classes around an inner class, from the inside to the outside. */
   readonly outer?: readonly OuterClass[];
+  /** The value has the unknown type with this `limit`, as `box.value` of a `Box<?>` has. */
+  readonly limitOf?: () => JavaType;
   /** `key` of the type parameter this type is. */
   readonly typeParam?: string;
   /** Only the wrapper classes of Java have it, not an own class of the same name. */
@@ -416,6 +418,40 @@ const WIDER_TYPES: Readonly<Record<PrimitiveName, readonly PrimitiveName[]>> = {
 export function upperBound(arg: JavaType): JavaType {
   if (arg.kind !== "wildcard") return arg;
   return arg.limit?.() ?? (arg.bound === null || arg.isLower ? TYPE_OBJECT : arg.bound);
+}
+
+/** Whether the type depends on what a `?` stands for, as the `ArrayList<T>` of a `Box<?>` does. */
+function mentionsUnknown(type: JavaType): boolean {
+  if (type.kind === "array") return mentionsUnknown(type.element);
+  if (type.kind === "wildcard") return type.origin !== undefined || (type.bound !== null && mentionsUnknown(type.bound));
+  return type.kind === "class" && type.typeArgs?.some(mentionsUnknown) === true;
+}
+
+/**
+ * The type of `x` in `var x = value`: nobody can name what a `?` stands for, so the list of a `NumBox<?>` becomes
+ * an `ArrayList<? extends Number>`, which takes other lists of numbers, too (JLS §4.10.5, §14.4.1).
+ */
+export function typeOfVar(type: JavaType): JavaType {
+  return withoutUnknowns(type, type.kind === "class" && type.limitOf !== undefined ? [type.limitOf] : []);
+}
+
+/** `open`: the limits the type is already part of, as in `class Tree<T extends ArrayList<T>>`. */
+function withoutUnknowns(type: JavaType, open: readonly (() => JavaType)[]): JavaType {
+  if (type.kind === "array") {
+    const element = withoutUnknowns(type.element, open);
+    return element === type.element ? type : { ...type, element };
+  }
+  if (type.kind !== "class" || type.typeArgs?.some(mentionsUnknown) !== true) return type;
+  const extending = (bound: JavaType): JavaType => ({ kind: "wildcard", bound, isLower: false });
+  const typeArgs = type.typeArgs.map((arg): JavaType => {
+    if (!mentionsUnknown(arg)) return arg;
+    if (arg.kind !== "wildcard") return extending(withoutUnknowns(arg, open));
+    const { limit } = arg;
+    if (limit !== undefined && open.includes(limit)) return { kind: "wildcard", bound: null, isLower: false };
+    const upper = withoutUnknowns(upperBound(arg), limit === undefined ? open : [...open, limit]);
+    return sameType(upper, TYPE_OBJECT) ? { kind: "wildcard", bound: arg.bound, isLower: arg.isLower } : extending(upper);
+  });
+  return { ...type, typeArgs };
 }
 
 /** `Stall<?>` and `Stall<? extends Tier>` are the same for a `class Stall<T extends Tier>` (JLS §4.5.1). */

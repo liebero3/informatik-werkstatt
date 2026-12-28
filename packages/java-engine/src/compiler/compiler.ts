@@ -3883,11 +3883,11 @@ class JavaBytecodeCompiler {
       // A single array is handed over as all the values, so it has to be one.
       const type = this.getExprType(argNode);
       const isArray = argNodes.length === 2 && type.kind === "array" && type.element.kind !== "primitive";
-      return { reg, type: this.compileExpression(fb, regs, argNode, reg, isArray ? type : null) };
+      return { reg, argNode, type: this.compileExpression(fb, regs, argNode, reg, isArray ? type : null) };
     });
     let tags = "";
     const slots: number[] = [];
-    for (const { reg, type } of values) {
+    for (const { reg, argNode, type } of values) {
       slots.push(reg);
       if (type.kind === "primitive") {
         tags += FormatArgTag[type.name];
@@ -3899,7 +3899,7 @@ class JavaBytecodeCompiler {
       } else {
         tags += FormatArgTag.ref;
         const textReg = regs.allocTemp();
-        this.emitToString(fb, regs, textReg, reg, type);
+        this.emitToString(fb, regs, textReg, reg, type, argNode);
         slots.push(textReg);
       }
     }
@@ -5117,15 +5117,16 @@ class JavaBytecodeCompiler {
     from: JavaType,
     node?: SyntaxNode,
   ): void {
-    if (isStringType(from)) {
+    const isObject = from.kind === "class" && from.name === "Object";
+    const canBeOther = node !== undefined && from.kind !== "primitive" && !isObject && this.isErasedRead(node);
+    if (isStringType(from) && !canBeOther) {
       if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
       return;
     }
 
     // Virtual bytecode dispatch for user classes overriding `toString()` (zero host re-entrancy!)
-    if (from.kind === "class" && !isWrapperType(from)) {
-      const impls = this.collectToStringImplementations(from.name);
-      const canBeOther = node !== undefined && from.name !== "Object" && this.isErasedRead(node);
+    if (canBeOther || (from.kind === "class" && !isWrapperType(from))) {
+      const impls = from.kind === "class" ? this.collectToStringImplementations(from.name) : [];
       if (impls.length > 0 || canBeOther) {
         const saved = regs.currentTop;
         const nullLabel = fb.createLabel();

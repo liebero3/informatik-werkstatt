@@ -164,6 +164,7 @@ import {
   describeType,
   sameType,
   unboxedType,
+  typeOfVar,
   upperBound,
   numberClassNamed,
   TYPE_BOOLEAN,
@@ -3077,6 +3078,8 @@ class SemanticAnalyzer {
     const typeArgs = type.typeArgs.map((arg, i) => {
       const param = params[i];
       if (param === undefined || arg.kind !== "wildcard" || arg.limit !== undefined || sameType(param.bound, TYPE_OBJECT)) return arg;
+      // Between `? super Number` and `T extends Number` is only `Number`.
+      if (arg.isLower && arg.bound !== null && sameType(arg.bound, param.bound)) return arg.bound;
       return { ...arg, limit: limitOf(arg, param) };
     });
     params.forEach((param, i) => {
@@ -3195,7 +3198,9 @@ class SemanticAnalyzer {
       const param = params[index];
       if (param === undefined || type.kind === "error") continue;
       const { typeArgs } = this.withLimits(makeClassType(owner, args));
-      const bound = substituteTypeParams(param.bound, new Map(params.map((p, i) => [p.key, typeArgs?.[i] ?? p.bound])));
+      // A `? super Number` counts as written here, also where only `Number` is possible.
+      const argFor = (i: number): JavaType | undefined => (args[i]?.kind === typeArgs?.[i]?.kind ? typeArgs?.[i] : args[i]);
+      const bound = substituteTypeParams(param.bound, new Map(params.map((p, i) => [p.key, argFor(i) ?? p.bound])));
       const value = type.kind === "wildcard" ? type.bound : type;
       if (value === null) continue;
       const fits =
@@ -3978,7 +3983,7 @@ class SemanticAnalyzer {
         let declaredType: JavaType = elemType;
         if (typeNode) {
           if (typeNode.kind === SyntaxKind.TypeReference && this.extractTypeReferenceName(typeNode) === "var") {
-            declaredType = elemType;
+            declaredType = typeOfVar(elemType);
           } else {
             declaredType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex, true);
             this.requireAssignable(typeNode, declaredType, elemType);
@@ -4268,7 +4273,7 @@ class SemanticAnalyzer {
     }
     const methodOf = (className: string, name: string): MethodSymbol =>
       this.classes.get(className)!.methods.find((m) => m.name === name)!;
-    const elementType = upperBound(seen.typeArgs?.[0] ?? TYPE_OBJECT);
+    const elementType = this.readableType(seen.typeArgs?.[0] ?? TYPE_OBJECT);
     this.setResolvedSymbol(loop.id, {
       kind: "iteration",
       iterator: methodOf(iterableName, "iterator"),
@@ -4536,7 +4541,7 @@ class SemanticAnalyzer {
             );
             varType = TYPE_ERROR;
           } else {
-            varType = settledType(inferred);
+            varType = typeOfVar(settledType(inferred));
           }
         }
       } else if (initNode !== null) {
@@ -6090,7 +6095,9 @@ class SemanticAnalyzer {
   }
 
   private readableType(type: JavaType): JavaType {
-    return type.kind === "array" ? makeArrayType(this.readableType(type.element)) : upperBound(type);
+    if (type.kind === "array") return makeArrayType(this.readableType(type.element));
+    const read = upperBound(type);
+    return type.kind === "wildcard" && type.limit !== undefined && read.kind === "class" ? { ...read, limitOf: type.limit } : read;
   }
 
   private paramTypes(receiver: JavaType, method: MethodSymbol): readonly JavaType[] {
