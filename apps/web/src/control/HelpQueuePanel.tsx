@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { OIDE_API_PREFIX, type CourseSummary } from "@oide/contracts";
 import { CheckIcon, HistoryIcon } from "@oide/ui";
+import { useLoaded, type Loaded } from "./use-loaded.js";
 
 export type HelpTopicTag =
   | "syntax"
@@ -36,6 +37,8 @@ interface HelpQueueResponseDto {
   readonly clusterAlerts: readonly HelpClusterAlertDto[];
 }
 
+const EMPTY_QUEUE: HelpQueueResponseDto = { requests: [], clusterAlerts: [] };
+
 const TOPIC_LABELS_DE: Readonly<Record<HelpTopicTag, string>> = {
   syntax: "Syntax",
   logic: "Logik",
@@ -52,6 +55,7 @@ export interface HelpQueuePanelProps {
   readonly selectedAssignmentTitle?: string | null;
   readonly onOpenAssignment?: () => void;
   readonly onQueueCountChange?: (count: number) => void;
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (message: string | null) => void;
   readonly onError: (message: string | null) => void;
@@ -64,66 +68,46 @@ export function HelpQueuePanel({
   selectedAssignmentTitle,
   onOpenAssignment,
   onQueueCountChange,
+  sessionExpired,
   apiFetch,
   onNotice,
   onError,
 }: HelpQueuePanelProps) {
-  const [requests, setRequests] = useState<readonly HelpQueueEntryDto[]>([]);
-  const [clusterAlerts, setClusterAlerts] = useState<
-    readonly HelpClusterAlertDto[]
-  >([]);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [loaded, setLoaded] = useState<Loaded<HelpQueueResponseDto> | null>(null);
+  const {
+    data: queue,
+    loading,
+    reload,
+    refresh,
+  } = useLoaded({
+    loaded,
+    setLoaded,
+    apiFetch,
+    url:
+      selectedCourseId.length > 0
+        ? `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests`
+        : null,
+    sessionExpired,
+    failureDe: "Live-Hilfe-Queue konnte nicht geladen werden",
+    onError,
+  });
+  const { requests, clusterAlerts } = queue ?? EMPTY_QUEUE;
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const loadQueue = useCallback(
-    async (courseId: string) => {
-      if (courseId.length === 0) {
-        setRequests([]);
-        setClusterAlerts([]);
-        onQueueCountChange?.(0);
-        return;
-      }
-      setLoading(true);
-      try {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`,
-        );
-        if (!res.ok) {
-          throw new Error(
-            `Live-Hilfe-Queue konnte nicht geladen werden (HTTP ${res.status})`,
-          );
-        }
-        const data = (await res.json()) as HelpQueueResponseDto;
-        setRequests(data.requests);
-        setClusterAlerts(data.clusterAlerts);
-        onQueueCountChange?.(data.requests.length);
-      } catch (err: unknown) {
-        onError(
-          err instanceof Error
-            ? err.message
-            : "Fehler beim Laden der Live-Hilfe-Queue",
-        );
-      } finally {
-        setLoading(false);
-      }
-    },
-    [apiFetch, onError, onQueueCountChange],
-  );
-
   useEffect(() => {
-    void loadQueue(selectedCourseId);
-  }, [loadQueue, selectedCourseId]);
+    if (queue !== null) {
+      onQueueCountChange?.(queue.requests.length);
+    }
+  }, [onQueueCountChange, queue]);
 
-  // Periodic gentle refresh while Live-Hilfe tab is open (every 5 s)
+  // Periodic gentle refresh while Live-Hilfe tab is open (5 s after the last answer)
   useEffect(() => {
-    if (selectedCourseId.length === 0) {
+    if (loading || sessionExpired || selectedCourseId.length === 0) {
       return;
     }
-    const timer = setInterval(() => {
-      void loadQueue(selectedCourseId);
-    }, 5_000);
-    return () => clearInterval(timer);
-  }, [loadQueue, selectedCourseId]);
+    const timer = setTimeout(() => void refresh(), 5_000);
+    return () => clearTimeout(timer);
+  }, [loading, refresh, selectedCourseId, sessionExpired]);
 
   const handleUpdateStatus = async (
     requestId: string,
@@ -152,7 +136,7 @@ export function HelpQueuePanel({
         );
         return;
       }
-      await loadQueue(selectedCourseId);
+      await reload();
       onNotice(
         status === "claimed"
           ? "Hilfe-Anfrage übernommen."
@@ -191,7 +175,7 @@ export function HelpQueuePanel({
             type="button"
             class="oide-btn oide-ctrl-touch-btn"
             disabled={loading || selectedCourseId.length === 0}
-            onClick={() => void loadQueue(selectedCourseId)}
+            onClick={() => void reload()}
           >
             <HistoryIcon size={14} />
             <span>{loading ? "Lädt…" : "Aktualisieren"}</span>
@@ -249,6 +233,14 @@ export function HelpQueuePanel({
 
       {selectedCourseId.length === 0 ? (
         <div class="oide-ctrl-empty">Bitte zuerst einen Kurs auswählen.</div>
+      ) : queue === null ? (
+        <div class="oide-ctrl-empty">
+          {sessionExpired
+            ? "Die Hilfe-Anfragen erscheinen wieder, sobald du angemeldet bist."
+            : loading
+              ? "Hilfe-Anfragen werden geladen…"
+              : "Die Hilfe-Anfragen sind gerade nicht verfügbar."}
+        </div>
       ) : requests.length === 0 ? (
         <div class="oide-ctrl-empty">
           Aktuell keine offenen Hilfe-Anfragen in diesem Kurs.

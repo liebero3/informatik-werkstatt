@@ -18,6 +18,7 @@ import {
   sameType,
   substituteTypeParams,
   TYPE_OBJECT,
+  typeToString,
   type ClassType,
   type JavaType,
   type TypeRelations,
@@ -28,6 +29,8 @@ const OBJECT_METHODS: readonly string[] = ["equals(Object)", "hashCode()", "toSt
 
 export interface FunctionSignature extends FunctionShape {
   readonly method: MethodSymbol;
+  /** What the method announces for this interface type. */
+  readonly throws: readonly JavaType[];
 }
 
 /**
@@ -68,7 +71,7 @@ export class FunctionalInterfaces {
   openMethods(interfaceName: string): readonly MethodSymbol[] {
     const known = this.known.get(interfaceName);
     if (known !== undefined) return known;
-    const open = new Map<string, MethodSymbol>();
+    const open: MethodSymbol[] = [];
     const visited = new Set<string>();
     const visit = (name: string): void => {
       const cls = this.classes.get(name);
@@ -76,17 +79,16 @@ export class FunctionalInterfaces {
       visited.add(name);
       for (const method of cls.methods) {
         if (method.isStatic || method.isPrivate === true) continue;
-        const signature = this.resolver.signatureSeenFrom(interfaceName, method);
-        if (OBJECT_METHODS.includes(signature) || open.has(signature)) continue;
+        const signature = `${method.name}(${this.resolver.seenFrom(interfaceName, method).params.map(typeToString).join(",")})`;
+        if (OBJECT_METHODS.includes(signature) || open.some((o) => this.resolver.isEquivalent(interfaceName, o, method))) continue;
         const target = this.resolver.inherited(interfaceName, method, this.relations) ?? method;
-        if (!hasBody(target)) open.set(signature, target);
+        if (!hasBody(target)) open.push(target);
       }
       for (const superName of cls.interfaceNames) visit(superName);
     };
     visit(interfaceName);
-    const methods = [...open.values()];
-    this.known.set(interfaceName, methods);
-    return methods;
+    this.known.set(interfaceName, open);
+    return open;
   }
 
   isInterface(type: JavaType): type is ClassType {
@@ -99,10 +101,12 @@ export class FunctionalInterfaces {
     const [method, ...others] = this.openMethods(type.name);
     if (method === undefined || others.length > 0) return null;
     const cls = this.classes.get(type.name)!;
-    const declared = method.params.map((p) => this.resolver.typeSeenFrom(type.name, method.className, p.type));
-    const returned = this.resolver.typeSeenFrom(type.name, method.className, method.returnType);
+    const seen = (t: JavaType): JavaType => this.resolver.typeSeenFrom(type.name, method, t);
+    const declared = method.params.map((p) => seen(p.type));
+    const returned = seen(method.returnType);
+    const thrown = (method.throws ?? []).map(seen);
     if (cls.typeParams.length > 0 && type.typeArgs === undefined) {
-      return { method, type, params: declared.map(erasedType), returnType: erasedType(returned) };
+      return { method, type, params: declared.map(erasedType), returnType: erasedType(returned), throws: thrown.map(erasedType) };
     }
     const args = this.namedArguments(cls, type, declared, paramTypes) ?? this.usableArguments(cls, type.typeArgs ?? []);
     if (args === null) return null;
@@ -112,6 +116,7 @@ export class FunctionalInterfaces {
       type: makeClassType(type.name, args),
       params: declared.map((p) => substituteTypeParams(p, known)),
       returnType: substituteTypeParams(returned, known),
+      throws: thrown.map((t) => substituteTypeParams(t, known)),
     };
   }
 

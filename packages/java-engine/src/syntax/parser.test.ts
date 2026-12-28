@@ -305,6 +305,45 @@ describe("PR #11 Reviewer Regression Suite (JLS edge cases)", () => {
     expect(allKinds.has(SyntaxKind.MethodRefExpr)).toBe(true);
   });
 
+  it("goes on with the outer type behind >> and >>>", () => {
+    const fields = ["Chain<Chain<String>>.Node a;", "List<List<String>>[] b;", "List<Chain<Chain<String>>.Node> c;", "A<B<C<D>>>[][] d;"];
+    const { root, diagnostics } = parseJava(`class Main { ${fields.join(" ")} }`);
+    expect(diagnostics).toEqual([]);
+    const body = root.children()[0]!.children().find((c) => c.kind === SyntaxKind.ClassBody)!;
+    const [node, array, inList, rows] = body.children().map((field) => field.children()[0]!);
+    const argumentsOf = (type: typeof node): readonly string[] =>
+      type!.children().find((c) => c.kind === SyntaxKind.TypeArgumentList)!.children().map((c) => c.text().trim());
+    expect(node!.kind).toBe(SyntaxKind.TypeReference);
+    expect(node!.tokens().map((t) => t.text)).toEqual(["Chain", ".", "Node"]);
+    expect(array!.kind).toBe(SyntaxKind.ArrayType);
+    expect(argumentsOf(array!.children()[0])[0]).toMatch(/^List<String>/);
+    expect(argumentsOf(inList)).toHaveLength(1);
+    expect(inList!.children()[0]!.children()[0]!.tokens().map((t) => t.text)).toEqual(["Chain", ".", "Node"]);
+    expect(rows!.children()[0]!.kind).toBe(SyntaxKind.ArrayType);
+  });
+
+  it("goes on with the outer list behind >> and >>>", () => {
+    const argumentsIn = (type: string): readonly string[] => {
+      const { root, diagnostics } = parseJava(`class Main { ${type} a; }`);
+      expect(diagnostics, type).toEqual([]);
+      const field = root.children()[0]!.children().find((c) => c.kind === SyntaxKind.ClassBody)!.children()[0]!;
+      return field.children()[0]!.children().find((c) => c.kind === SyntaxKind.TypeArgumentList)!.children().map((c) => c.text().trim());
+    };
+    for (const type of ["HashMap<ArrayList<ArrayList<Integer>>, String>", "HashMap<ArrayList<Map.Entry<String, Integer>>, String>", "Map<A<B<C<D>>>, String>"]) {
+      const [first, second, ...others] = argumentsIn(type);
+      expect([second, others], type).toEqual(["String", []]);
+      expect(first).toMatch(/^(ArrayList|A)</);
+    }
+    expect(argumentsIn("Triple<A<B<C>>, A<B<C<D>>>, A<? extends B<C>>>")).toHaveLength(3);
+
+    for (const params of ["A extends ArrayList<ArrayList<B>>, B extends Number", "A extends B<C<D<E>>>, F", "A extends B<C<D>> & E<C<D>>, F"]) {
+      const { root, diagnostics } = parseJava(`class Main<${params}> { <${params}> void f() { } }`);
+      expect(diagnostics, params).toEqual([]);
+      const list = root.children()[0]!.children().find((c) => c.kind === SyntaxKind.TypeParameterList)!;
+      expect(list.children().filter((c) => c.kind === SyntaxKind.TypeParameter), params).toHaveLength(2);
+    }
+  });
+
   it("does not leak pendingGtCount across declarations after an extra > in broken code", () => {
     const src = `class Leak {
     List<String>> a;

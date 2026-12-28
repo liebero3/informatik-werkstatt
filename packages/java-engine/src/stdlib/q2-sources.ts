@@ -10,8 +10,7 @@
  * Iron rule: 100% Pure-Java bytecode — zero JS re-entrancy, zero external deps.
  */
 
-import { usesFunctions, withLibraryInterfaces, type SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
+import { usesFunctions, type SourceFileInput } from "../semantics/index.js";
 
 /** Methods of `ArrayList` that take functions. */
 const ARRAY_LIST_FUNCTIONS = `  public void forEach(Consumer<? super E> action) {
@@ -1446,7 +1445,7 @@ ${HASH_MAP_VIEWS}${HASH_MAP_FUNCTIONS}  public ArrayList<K> keys() {
 }
 `;
 
-export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
+export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
   private char[] buf;
   private int count;
 
@@ -1607,15 +1606,10 @@ export const Q2_STDLIB_MODULES: readonly Q2StdlibModule[] = [
 ];
 
 /**
- * Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`),
- * automatically omitting any class that the user already declared in `userFiles`.
- * An own `Iterator` or `Entry` does not get in the way of the library's.
+ * Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`).
+ * Most programs need no maps. Then the editor only has to know the class.
  */
-export function getQ2StdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclaredNames = extractDeclaredTypeNames(userFiles);
-  // Most programs need no maps. Then the editor only has to know the class.
+export function getQ2StdlibSources(userFiles: readonly SourceFileInput[] = []): readonly SourceFileInput[] {
   const usesMaps = userFiles.some(({ source }) => source.includes("Map"));
   const hasFunctions = userFiles.some(({ source }) => usesFunctions(source));
   const sorts = userFiles.some(({ source }) => /\bsort\b/.test(source));
@@ -1625,13 +1619,8 @@ export function getQ2StdlibSources(
     ...(hasFunctions ? [] : [ARRAY_LIST_FUNCTIONS, ...Object.values(MAP_VIEW_FUNCTIONS)]),
     ...(sorts ? [] : [ARRAY_LIST_SORT]),
   ];
-  return Q2_STDLIB_MODULES.filter((mod) => {
-    if (userDeclaredNames.has(mod.className)) return false;
-    // `HashMap.keys()` depends on stdlib `ArrayList<K>`, so omit `HashMap` if the user replaced `ArrayList`.
-    if (mod.className === "HashMap" && userDeclaredNames.has("ArrayList")) return false;
-    return true;
-  }).map((mod) => ({
+  return Q2_STDLIB_MODULES.map((mod) => ({
     uri: `stdlib:///q2/${mod.fileName}`,
-    source: withLibraryInterfaces(withoutParts(mod.source, unused), userDeclaredNames),
+    source: withoutParts(mod.source, unused),
   }));
 }

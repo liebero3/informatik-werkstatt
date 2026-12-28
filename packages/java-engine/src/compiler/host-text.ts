@@ -25,7 +25,7 @@ import {
   toJavaLowerCase,
   toJavaUpperCase,
 } from "./java-chars.js";
-import { displayThrowableName } from "../semantics/java-throwables.js";
+import { withQualifiedNames } from "../semantics/java-throwables.js";
 import { formatJavaString, JavaFormatError, type JavaFormatArg } from "./java-format.js";
 import { readWrapped } from "./host-wrappers.js";
 import {
@@ -34,6 +34,7 @@ import {
   splitJavaString,
   type JavaRegex,
 } from "./java-regex.js";
+import { runtimeClassNameOf, type RuntimeClassNames } from "./qualified-names.js";
 
 /** Longest text a single call may build; the heap quota does not count characters. */
 export const MAX_TEXT_LENGTH = 1 << 24;
@@ -65,6 +66,7 @@ export const JOIN_ARRAY_COUNT = -1;
 
 export interface TextHostDependencies {
   readonly classNamesById: readonly string[];
+  readonly runtimeNames: RuntimeClassNames;
   readonly randomSeed: number;
   allocString(ctx: HostCallContext, text: string): HostCallReturn;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
@@ -246,11 +248,12 @@ export function createTextHostFunctions(
   function describeRef(ctx: HostCallContext, objId: ObjId, text: string): JavaFormatArg {
     const rec = objId === NULL_OBJ_ID ? null : ctx.heap.get(objId);
     if (rec === null) return { type: "null" };
-    if (rec.kind !== HeapRecordKind.OBJECT) return { type: "object", className: "Array", text };
+    const javaClassName = runtimeClassNameOf(rec, deps.runtimeNames);
+    if (rec.kind !== HeapRecordKind.OBJECT) return { type: "object", className: "Array", javaClassName, text };
     const wrapped = readWrapped(rec);
     if (wrapped !== null) return wrapped.type === "double" ? { ...wrapped, text } : wrapped;
-    const className = deps.classNamesById[rec.classId] ?? "Object";
-    return { type: "object", className: displayThrowableName(className), text };
+    const className = withQualifiedNames(deps.classNamesById[rec.classId] ?? "Object");
+    return { type: "object", className, javaClassName, text };
   }
 
   /** `null` when the program passes `null` instead of an array with the values. */

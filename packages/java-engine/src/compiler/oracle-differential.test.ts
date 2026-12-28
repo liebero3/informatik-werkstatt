@@ -3644,10 +3644,351 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
       }
     `,
   },
+  {
+    name: "class names in the text of objects and arrays without toString()",
+    source: `
+      class Top { }
+      class Outer { static class Deep { } }
+      public class Main {
+        static class Inner { }
+        enum Color { RED }
+        static void show(Object o) {
+          String text = "" + o;
+          String same = o.toString() + String.valueOf(o);
+          System.out.println(text.substring(0, text.indexOf("@")) + " " + same.startsWith(text));
+        }
+        public static void main(String[] args) {
+          show(new Top()); show(new Inner()); show(new Outer.Deep());
+          show(new int[1]); show(new long[1]); show(new double[1]); show(new boolean[1]); show(new char[1]);
+          show(new String[1]); show(new int[1][1]); show(new Inner[1]); show(new Top[1][1]); show(new Color[1]); show(new Integer[1]);
+          java.util.ArrayList<Inner> list = new java.util.ArrayList<>();
+          list.add(new Inner());
+          String text = list.toString();
+          System.out.println(text.substring(0, text.indexOf("@")));
+        }
+      }
+    `,
+  },
+  {
+    name: "a class inside a generic class hides the type parameter of the same name",
+    source: `
+      class T { static int number = 1; static class Sub { int w = 5; } }
+      class Outer { static class E { int q = 7; } }
+      class Bin<E> {
+        Outer.E x = new Outer.E();
+        int f() { return x.q; }
+        boolean isOuterT(Object o) { return o instanceof Outer.E; }
+      }
+      class Shelf<K> {
+        static class K { static class Part { int v = 4; } }
+        K.Part sub = new K.Part();
+      }
+      class Box<M> {
+        static class M { static int number = 2; int x = 3; }
+        M content = new M();
+        int sum() { M m = new M(); return m.x + content.x + M.number; }
+      }
+      class Bag<S> {
+        S content;
+        Bag(S content) { this.content = content; }
+        T.Sub sub = new T.Sub();
+        int read() { int S = T.number; return S + sub.w; }
+        boolean isT(Object o) { return o instanceof T; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          Bag<T> bag = new Bag<>(new T());
+          Bin<String> bin = new Bin<>();
+          System.out.println(bin.f() + " " + bin.isOuterT(bin.x) + " " + new Shelf<String>().sub.v);
+          System.out.println(new Box<String>().sum() + " " + bag.read() + " " + bag.isT(bag.content) + " " + bag.isT(bag));
+        }
+      }
+    `,
+  },
+  {
+    name: "c ? a : b and switch keep the types behind the names of their classes",
+    source: `
+      import java.util.ArrayList;
+      import java.util.HashMap;
+      class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } }
+      class Dog extends Box<String> { Dog() { super("dog"); } }
+      class Cat extends Box<String> { Cat() { super("cat"); } }
+      interface Source<T> { T next(); }
+      class One implements Source<String> { public String next() { return "one"; } }
+      class Two implements Source<String> { public String next() { return "two"; } }
+      public class Main {
+        public static void main(String[] args) {
+          boolean first = args.length == 0;
+          ArrayList<String> list = new ArrayList<>();
+          list.add("hi");
+          var a = first ? list : null;
+          var b = switch (args.length) { case 0 -> list; default -> null; };
+          String text = a.get(0) + b.get(0).length();
+          String direct = (first ? (first ? list : null) : null).get(0);
+          HashMap<String, Integer> ages = new HashMap<>();
+          ages.put("Ada", 36);
+          var c = first ? ages : null;
+          int age = c.get("Ada");
+          String pet = (first ? new Dog() : new Cat()).get();
+          var d = first ? new Cat() : new Dog();
+          String other = d.value;
+          var e = first ? new One() : new Two();
+          String next = e.next();
+          System.out.println(text + direct + age + pet + other + next);
+        }
+      }
+    `,
+  },
+  {
+    name: "constants that are no enum constants behind case",
+    source: `
+      enum E { A, B; static final String S = "hello"; static final int X = 1; }
+      public class Main {
+        static int text(String t) { return switch (t) { case E.S -> 1; case "S" -> 2; default -> 3; }; }
+        public static void main(String[] args) {
+          System.out.println(text("S") + " " + text("hello") + " " + text("A"));
+          switch (args.length) { case E.X: System.out.println("one"); break; case 0: System.out.println("zero"); }
+        }
+      }
+    `,
+  },
+  {
+    name: "super of an interface in a record and final attributes set as (this).x",
+    source: `
+      interface Named { }
+      interface Rank { default int rank() { return 1; } }
+      interface High extends Rank { default int rank() { return Rank.super.rank() + 1; } }
+      record R(int x) implements Named, High {
+        public String toString() { return "R" + (Named.super.hashCode() == Named.super.hashCode()) + High.super.rank(); }
+      }
+      class A { final int x; final int y; { (this).y = 6; } A(int x) { ((this).x) = x; } }
+      public class Main {
+        public static void main(String[] args) {
+          System.out.println(new R(1) + " " + new A(5).x + new A(5).y);
+        }
+      }
+    `,
+  },
+  {
+    name: "c ? a : b and switch with different type arguments",
+    source: `
+      import java.util.ArrayList;
+      interface Named { default String named() { return "named"; } }
+      class Animal { int legs = 4; String sound() { return "?"; } }
+      class Hen extends Animal implements Named { String sound() { return "gack"; } }
+      class Cow extends Animal implements Named { String sound() { return "muh"; } }
+      class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { this.value = value; } }
+      class Pen<T extends Animal> { T animal; Pen(T animal) { this.animal = animal; } T get() { return animal; } }
+      class Dog extends Box<String> { Dog() { super("dog"); } }
+      class Cat extends Box<Integer> { Cat() { super(42); } }
+      interface Source<T> { T next(); }
+      class One implements Source<String> { public String next() { return "one"; } }
+      class Two implements Source<Integer> { public Integer next() { return 2; } }
+      interface Same<T> { }
+      class Red implements Same<Red> { }
+      class Blue implements Same<Blue> { }
+      public class Main {
+        static String show(String s) { return "S:" + s; }
+        static String show(Integer i) { return "I:" + i; }
+        static String show(Object o) { return "O:" + o; }
+        static String kind(Named n) { return "Named"; }
+        static String kind(Object o) { return "Object"; }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          var a = first ? new Dog() : new Cat();
+          System.out.println(show(a.get()) + show(a.value));
+          var b = switch (args.length) { case 1 -> new One(); case 2 -> null; default -> new Two(); };
+          System.out.println(show(b.next()));
+          var c = first ? new Box<String>("x") : new Box<Integer>(7);
+          Object value = c.get();
+          System.out.println(show(c.get()) + (c.get() instanceof Integer) + (c.value == value) + (Integer) c.get());
+          c.set(null);
+          c.value = null;
+          System.out.println(show(c.get()));
+          var d = first ? new Box<Hen>(new Hen()) : new Box<Cow>(new Cow());
+          Animal animal = d.get();
+          var other = d.get();
+          other = new Cow();
+          System.out.println(d.get().sound() + d.value.legs + animal.sound() + other.named() + kind(d.get()) + kind(other));
+          Box<String> text = new Box<String>("t");
+          Box raw = text;
+          System.out.println(show((first ? raw : text).get()) + show((first ? text : raw).get()));
+          var e = first ? new Box<Box<String>>(text) : new Box<Box<Integer>>(new Box<Integer>(1));
+          System.out.println(show(e.get().get()));
+          ArrayList<Box<String>> texts = new ArrayList<Box<String>>();
+          ArrayList<Box<Integer>> numbers = new ArrayList<Box<Integer>>();
+          numbers.add(new Box<Integer>(5));
+          var f = first ? texts : first ? null : numbers;
+          System.out.println(show(f.get(0).get()) + f.size());
+          var g = first ? new Hen() : new Cow();
+          g = new Hen();
+          System.out.println(g.sound() + g.named() + kind(g));
+          Same<?> h = first ? new Red() : new Blue();
+          var i = first ? new Red() : new Blue();
+          System.out.println(h != i);
+          var j = first ? new Pen<Hen>(new Hen()) : new Pen<Cow>(new Cow());
+          System.out.println(j.get().named() + j.animal.sound() + kind(j.get()));
+          var k = first ? new Box<String>("x") : new Box<Integer>(7);
+          k.value += "!";
+          System.out.println(show(k.value));
+          Integer wrapped = 1000;
+          var l = first ? null : first ? wrapped : wrapped;
+          var m = first ? wrapped : l;
+          System.out.println((l == wrapped) + " " + (m == null) + " " + (m == l) + show(m));
+        }
+      }
+    `,
+  },
+  {
+    name: "c ? a : b and switch with arrays of different types",
+    source: `
+      interface Named { }
+      class Animal { String sound() { return "?"; } }
+      class Hen extends Animal implements Named { String sound() { return "gack"; } }
+      class Cow extends Animal implements Named { String sound() { return "muh"; } }
+      public class Main {
+        static String kind(Animal[] a) { return "Animal[]"; }
+        static String kind(Object[] o) { return "Object[]"; }
+        static String kind(Object o) { return "Object"; }
+        static Named[] named(boolean first) { return first ? new Hen[] { new Hen() } : new Cow[2]; }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          Hen[] hens = { new Hen() };
+          Cow[] cows = { new Cow(), new Cow() };
+          var a = first ? hens : cows;
+          Animal[] b = switch (args.length) { case 1 -> hens; case 2 -> null; default -> cows; };
+          System.out.println(a[0].sound() + a.length + b[1].sound() + kind(a) + named(first).length);
+          for (var animal : first ? hens : cows) System.out.print(animal.sound());
+          String[] texts = { "x" };
+          Integer[] numbers = { 1, 2, 3 };
+          var c = first ? texts : numbers;
+          System.out.println(c[0] + "" + c.length + kind(c));
+          int[][] table = { { 1, 2 } };
+          String[][] words = { { "a" } };
+          var d = first ? words : table;
+          System.out.println(d.length + kind(d) + kind(d[0]) + kind(first ? words : new Integer[][] { { 1 } }));
+          int[] plain = { 1 };
+          var e = first ? texts : plain;
+          System.out.println(kind(e) + (e instanceof int[]));
+          for (int row[] : table) System.out.println(row.length);
+        }
+      }
+    `,
+  },
+  ...(
+    [
+      ["an Integer in a String[]", "String[] texts = { \"a\" }; Object[] all = texts; all[0] = \"b\"; all[0] = null; System.out.println(texts[0]); all[0] = 4;"],
+      ["an A in a B[]", "A a = new A(); A[] all = new B[2]; all[1] = new B(); System.out.println(all[1] != null); all[0] = a;"],
+      ["an Object[] in a String[][]", "Object[][] all = new String[1][1]; all[0] = new String[3]; System.out.println(all[0].length); all[0] = new Object[1];"],
+      ["a text added to the Integer of an Object[]", "Object[] all = new Integer[] { 1 }; System.out.println(all[0]); all[0] += \"x\";"],
+      ["a value of c ? a : b in the wrong array", "var all = args.length > 0 ? new String[1] : new Integer[1]; all[0] = 3; System.out.println(all[0]); all[0] = \"x\";"],
+    ] as const
+  ).map(([name, statements]) => ({
+    name: `ArrayStoreException: ${name}`,
+    source: `class A { } class B extends A { } public class Main { public static void main(String[] args) { ${statements} } }`,
+    expectException: "ArrayStoreException",
+  })),
+  {
+    name: "values that are a class and an interface at once",
+    source: `
+      interface Named {
+        int TAG = 42;
+        String call(String text);
+        default String only(int number) { return "Named:" + number; }
+        Object exact();
+      }
+      interface Loud { String exact(); default String loud() { return "!"; } }
+      interface Source<T> { T get(); }
+      class Animal {
+        int age = 3;
+        static final int LEGS = 4;
+        public String call(Object value) { return "Animal:" + value; }
+        String only(String text) { return "Animal:" + text; }
+        String sound() { return "..."; }
+      }
+      class Hen extends Animal implements Named, Loud, Source<Hen> {
+        public String call(String text) { return "Hen:" + text; }
+        public String exact() { return "hen"; }
+        public Hen get() { return this; }
+        String sound() { return "cluck"; }
+      }
+      class Cow extends Animal implements Named, Loud, Source<Cow> {
+        public String call(String text) { return "Cow:" + text; }
+        public String exact() { return "cows"; }
+        public Cow get() { return this; }
+        String sound() { return "moo"; }
+      }
+      class Calf extends Cow { }
+      class Fish extends Animal { }
+      class Box<T> { T value; Box(T value) { this.value = value; } }
+      public class Main {
+        static String kind(Animal a) { return "Animal"; }
+        static String kind(Object o) { return "Object"; }
+        static String name(Named n) { return "Named"; }
+        static String name(Object o) { return "Object"; }
+        static Animal animal(boolean first) { var x = first ? new Hen() : new Cow(); return x; }
+        static Named named(boolean first) { return first ? new Hen() : new Cow(); }
+        public static void main(String[] args) {
+          boolean first = args.length > 0;
+          var x = first ? new Hen() : new Cow();
+          System.out.println(x.call("hi") + x.call(3) + x.call(null) + x.only(5) + x.only("a"));
+          System.out.println(x.TAG + x.LEGS + x.age);
+          x.age += 2;
+          x.age++;
+          System.out.println("" + x.age + x.exact() + x.exact().length() + x.loud() + x.sound());
+          System.out.println(x.get().call("deep") + x.get().TAG + x.get().sound());
+          System.out.println((x instanceof Hen) + " " + (x instanceof Named) + (x instanceof Cow c ? c.sound() : "-") + (x instanceof Fish));
+          Named n = x;
+          Animal a = x;
+          System.out.println((x == n) + " " + (a == x) + (x == new Fish()) + (new Hen() == x) + ((Named) x).TAG + ((Animal) x).sound() + ((Cow) x).sound());
+          System.out.println(kind(x) + name(x) + animal(first).sound() + named(first).TAG);
+          var y = first ? new Hen() : args.length > 5 ? x : new Calf();
+          System.out.println(y.call("nested") + y.TAG + (first ? new Hen() : new Cow()).call("direct"));
+          y = new Hen();
+          y = x;
+          var z = first ? x : new Fish();
+          System.out.println(z.call("z") + z.sound() + (first ? null : (Fish) z).sound());
+          var box = first ? new Box<Hen>(new Hen()) : new Box<Cow>(new Cow());
+          System.out.println(box.value.call("box") + box.value.TAG + box.value.age);
+
+          var all = first ? new Hen[] { new Hen() } : new Cow[] { new Cow() };
+          System.out.println(all[0].call("array") + all[0].TAG + all[0].sound());
+          for (var one : all) System.out.println(one.call("each") + one.TAG);
+          for (Named one : all) System.out.println(one.call("each"));
+          Named[] names = all;
+          var table = first ? new Hen[][] { { new Hen() } } : new Cow[][] { { new Cow() } };
+          Animal[][] animals = table;
+          System.out.println(names[0].TAG + animals[0][0].sound() + table[0][0].call("table"));
+          for (var row : table) for (var one : row) System.out.println(one.TAG + one.sound());
+          Object[] arrays = { new Animal[1], new Named[1], new Loud[1], new Hen[1], new Object[1], all, new Animal[1][1], new Named[1][1], table };
+          for (Object o : arrays) {
+            System.out.print((o instanceof Animal[]) + " " + (o instanceof Named[]) + " " + (o instanceof Loud[]) + " ");
+            System.out.println((o instanceof Animal[][]) + " " + (o instanceof Named[][]) + " " + (o instanceof Cow[]));
+          }
+        }
+      }
+    `,
+  },
+  ...(
+    [
+      ["an A[] as an I[]", "I[] wrong = (I[]) (Object) new A[1];"],
+      ["an I[] as a J[]", "J[] wrong = (J[]) (Object) new I[1];"],
+      ["an A[][] as an I[][]", "I[][] wrong = (I[][]) (Object) new A[1][1];"],
+      ["one class as the other", "var x = args.length > 0 ? new B() : new C(); B wrong = (B) x;"],
+    ] as const
+  ).map(([name, statements]) => ({
+    name: `ClassCastException next to values that are an A, an I and a J: ${name}`,
+    source: `interface I { } interface J { } class A { } class B extends A implements I, J { } class C extends A implements I, J { } public class Main { public static void main(String[] args) { var all = args.length > 0 ? new B[1] : new C[1]; var table = args.length > 0 ? new B[1][1] : new C[1][1]; System.out.println(all.length + table.length); ${statements} } }`,
+    expectException: "ClassCastException",
+  })),
+  {
+    name: "a wrong index goes before a wrong value for the array",
+    source: `public class Main { public static void main(String[] args) { Object[] all = new String[1]; all[1] = 4; } }`,
+    expectException: "ArrayIndexOutOfBoundsException",
+  },
 ];
 
 
-/** Java refuses to compile each of these programs, and so does the workshop. */
 const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declarations: string, statements: string])[] = [
   ["an int that is too large", "", "long x = 3000000000;"],
   ["an int that is too large behind a minus sign in parentheses", "", "int x = -(2147483648);"],
@@ -3806,6 +4147,97 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a cast from an interface to an enum without it", "interface I { } enum E { A }", "I i = null; E e = (E) i;"],
   ["a cast from a String to an own interface", "interface I { }", 'I i = (I) "a";'],
   ["a cast from an own interface to Integer", "interface I { }", "I i = null; Integer n = (Integer) i;"],
+  ...[
+    "Object f() { return new T(); }",
+    "int f() { return T.number; }",
+    "int f() { return T.count(); }",
+    "int x = T.count();",
+    "static int f() { return T.count(); }",
+    "static int x = T.number;",
+    "static Object f() { return new T.In(); }",
+    "static T.In in;",
+    "static class Inner { T.In in; int f() { return T.count(); } }",
+    "class Inner extends T { }",
+    "static class Inner extends T { }",
+  ].map((member) => [`a type parameter as a class: ${member}`, `class T { static int number; static int count() { return 1; } static class In { } } class Box<T> { ${member} }`, ""] as const),
+  ...[
+    "T.Sub x;",
+    "Object f() { return new T.Sub(); }",
+    "boolean f(Object o) { return o instanceof T.Sub; }",
+    "Object f(Object o) { return (T.Sub) o; }",
+    "int f() { return T.Sub.k; }",
+    "class Inner extends T.Sub { }",
+    "class Inner implements T.I { }",
+  ].map((member) => [`a class inside a type parameter: ${member}`, `class T { static class Sub { static int k; } interface I { } } class Box<T> { ${member} }`, ""] as const),
+  ["a class inside a type parameter as a superclass", "class T { static class Sub { } } class Box<T> extends T.Sub { }", ""],
+  ["a type parameter as a superclass", "class T { } class Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a class", "interface T { } class Box<T> implements T { }", ""],
+  ["a type parameter as an interface of an interface", "interface T { } interface Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a record", "interface T { } record Box<T>(int x) implements T { }", ""],
+  ["a type parameter as an enum", "enum T { A } class Box<T> { Object f() { return T.A; } }", ""],
+  ["a constant of an enum class and the same text behind case", 'enum E { A; static final String S = "hello"; }', 'switch ("") { case E.S: case "hello": }'],
+  ["a constant of an enum class and the same number behind case", "enum E { A; static final int X = 1; }", "switch (1) { case E.X -> { } case 1 -> { } }"],
+  ["R.super.toString() in a record", "record R(int x) { public String toString() { return R.super.toString(); } }", ""],
+  ["R.super.hashCode() in a record", "record R(int x) { public int hashCode() { return R.super.hashCode(); } }", ""],
+  ["R.super.equals() in a record", "record R(int x) { boolean same() { return R.super.equals(null); } }", ""],
+  ["super in an interface", "interface I { default String f() { return super.toString(); } }", ""],
+  ["the own name before super in an interface", "interface I { default String f() { return I.super.toString(); } }", ""],
+  ["instanceof between a Double and an own interface", "interface I { }", "Double d = null; System.out.println(d instanceof I);"],
+  ["a cast from a Long to an own interface", "interface I { }", "Long l = null; I i = (I) l;"],
+  ["a cast from an array of Double to an array of an own interface", "interface I { }", "Double[] d = null; I[] i = (I[]) d;"],
+  ["== between a Double and an own interface", "interface I { }", "Double d = null; I i = null; System.out.println(d == i);"],
+  ["a parameter that gets the value meant for a final field", "class A { final int x; A(int x) { x = 1; } }", ""],
+  ["a variable that gets the value meant for a static final field", "class A { static final int X; static { int X; X = 5; } }", ""],
+  ["a value for a box that holds a String or an Integer", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); x.set("a");'],
+  ["a value for an attribute that is a String or an Integer", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); x.value = "a";'],
+  ["a box that holds a String or an Integer as Box<String>", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); Box<String> y = x;'],
+  ["a String from a box that holds a String or an Integer", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'var x = args.length > 0 ? new Box<String>("a") : new Box<Integer>(1); String y = x.get();'],
+  ["a value for the box in a box of which nobody knows what it holds", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } }", 'Box<Box<String>> a = null; Box<Box<Integer>> b = null; var x = switch (args.length) { case 0 -> a; default -> b; }; x.get().set("a");'],
+  ["a value of an unrelated attribute from subclasses of different boxes", "class Box<T> { T value; T[] all; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { } } class A { int a; } class B { int b; } class Dog extends Box<A> { Dog() { super(null); } } class Cat extends Box<B> { Cat() { super(null); } }", "var x = args.length > 0 ? new Dog() : new Cat(); A y = x.get();"],
+  ["an A for a variable that is a B or a C", "class A { } class B extends A { } class C extends A { }", "var x = args.length > 0 ? new B[1] : new C[1]; B[] y = x;"],
+  ["a superclass without the interface for a variable that has both", "interface I { } class A { } class B extends A implements I { } class C extends A implements I { }", "var x = args.length > 0 ? new B() : new C(); x = new A();"],
+  ...(
+    [
+      ["an A[] for a variable that has arrays of both", "var x = args.length > 0 ? new B[1] : new C[1]; x = new A[] { new A() };"],
+      ["an A[][] for a variable that has arrays of both", "var x = args.length > 0 ? new B[1][1] : new C[1][1]; x = new A[1][1];"],
+      ["an A[] in an array of arrays of both", "var x = args.length > 0 ? new B[1][1] : new C[1][1]; x[0] = new A[1];"],
+      ["an attribute that both have", "var x = args.length > 0 ? new B() : new C(); System.out.println(x.SIZE);"],
+      ["a static method of the interface", "var x = args.length > 0 ? new B() : new C(); x.make();"],
+      ["a call that fits a method of both", "var x = args.length > 0 ? new B() : new C(); x.pick(null);"],
+      ["the less exact result of the class", "var x = args.length > 0 ? new B() : new C(); String s = x.code();"],
+      ["a final class without the interface", "var x = args.length > 0 ? new B() : new C(); System.out.println((E) x);"],
+      ["a comparison with a final class without the interface", "var x = args.length > 0 ? new B() : new C(); System.out.println(x == new E());"],
+      ["another type argument of the interface", "var x = args.length > 0 ? new B() : new C(); Source<String> s = x;"],
+      ["a String from an interface with another type argument", "var x = args.length > 0 ? new B() : new D(); var y = args.length > 0 ? x : new C(); y.get().length();"],
+    ] as const
+  ).map(([name, statements]): readonly [string, string, string] => [
+    `${name}, for a value that is an A and an I`,
+    'interface I { int SIZE = 1; static void make() { } default void pick(Integer n) { } String code(); } interface Source<T> { T get(); } class A { int SIZE = 2; void pick(String s) { } public Object code() { return ""; } } class B extends A implements I, Source<String> { public String get() { return ""; } public String code() { return ""; } } class C extends A implements I, Source<Integer> { public Integer get() { return 1; } public String code() { return ""; } } class D extends A implements I, Source<String> { public String get() { return ""; } public String code() { return ""; } } final class E extends A { }',
+    statements,
+  ]),
+  ...(
+    [
+      ["attribute", "B b, C c", "(b == null ? c : b).secret = 2;"],
+      ["method", "B b, C c", "(b == null ? c : b).hide();"],
+      ["attribute through a type parameter", "T t", "t.secret = 2;"],
+    ] as const
+  ).map(([name, param, statement]): readonly [string, string, string] => [
+    `a private ${name} of the class A within the same class, for a value that is more than an A`,
+    `class Outer { interface I { } static class A { private int secret; private void hide() { } } static class B extends A implements I { } static class C extends A implements I { } static class Use<T extends A> { void run(${param}) { ${statement} } } }`,
+    "",
+  ]),
+  ["a Box<String>[] from arrays of different boxes", "class Box<T> { }", "Box<String>[] a = null; Box<Integer>[] b = null; var x = args.length > 0 ? a : b; Box<String>[] y = x;"],
+  ["the length of an int[] or a String[]", "", "var x = args.length > 0 ? new int[1] : new String[1]; System.out.println(x.length);"],
+  ["var with brackets behind the name", "", "var x[] = new int[2];"],
+  ["var with brackets in front of the name", "", "var[] x = new int[2];"],
+  ["var with a list of values", "", "var x = {1, 2};"],
+  ["two variables with var", "", 'var a = 1, b = "hi"; System.out.println(a + b);'],
+  ["two variables with var in for", "", "for (var i = 0, j = 0; i < 2; i++) { }"],
+  ["var with brackets in for", "", "int[][] a = {{1}}; for (var row[] : a) { }"],
+  ["var without a value", "", "var x;"],
+  ["var with null", "", "var x = null;"],
+  ["a class named var", "class var { }", ""],
+  ["main with any number of int", "class A { static void main(int... numbers) { } static void run() { main(1, true); } }", ""],
   ["instanceof between arrays of unrelated classes", "class C { } class D { }", "C[] c = null; System.out.println(c instanceof D[]);"],
 ];
 
@@ -3870,6 +4302,13 @@ const STRUCTURE_ERROR_CASES: readonly (readonly [declarations: string, statement
   ["class X { final int v; X(int k) { if (k > 0) v = 1; } }", ""],
   ["class X { final int v; X(int k) { if (k > 0) return; v = 1; } }", ""],
   ["class X { final int v; X(int k) { switch (k) { case 1: v = 1; break; case 2: v = 2; } } }", ""],
+  ["class X { final int v; X(int k) { for (int i = 0; i < k; v = 1) { } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int i = 0; i < k; v = 1) { if (i > 2) continue a; } } }", ""],
+  ["class X { final int v; X(int k) { a: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: b: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: do { try { if (k++ == 0) continue a; } finally { k++; } v = 1; return; } while (k < 9); } }", ""],
+  ["class X { final int v; X(int k) { a: while (true) { do { if (k++ > 3) break a; } while (true); } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int e : new int[k]) { v = e; break a; } } }", ""],
   // JLS §8.8
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(x); } }", ""],
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(this.x); } }", ""],
@@ -4001,6 +4440,74 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
       }`,
   },
   {
+    name: "exceptions: class names in the messages of String.format",
+    source: `
+      class Exception extends RuntimeException { Exception(String text) { super(text); } }
+      public class Main {
+        static class Inner { }
+        static class MyError extends RuntimeException { }
+        enum Color { RED }
+        static void show(String format, Object o) {
+          try { System.out.println(String.format(format, o)); } catch (java.util.IllegalFormatException e) { System.out.println(e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          show("%d", new java.io.IOException("x")); show("%d", new java.lang.Exception("x")); show("%d", new Exception("x"));
+          show("%d", new RuntimeException()); show("%d", new java.util.ArrayList<String>()); show("%d", new java.util.HashMap<String, Integer>());
+          show("%d", new StringBuilder("x")); show("%d", new Inner()); show("%c", new MyError()); show("%.2f", Color.RED); show("%d", "x");
+          show("%d", new int[1]); show("%d", new char[1]); show("%d", new int[1][1]);
+          try { String.format("%d", (Object) new Inner[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", (Object) new String[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", 1.5); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: messages of casts to int and to the classes of numbers",
+    source: `
+      public class Main {
+        interface Cast { void run(Object o); }
+        static class ToInt implements Cast { public void run(Object o) { int x = (int) o; System.out.println(x); } }
+        static class ToInteger implements Cast { public void run(Object o) { Integer x = (Integer) o; System.out.println(x); } }
+        static class ToDouble implements Cast { public void run(Object o) { Double x = (Double) o; System.out.println(x == null); } }
+        static class ToLong implements Cast { public void run(Object o) { Long x = (Long) o; System.out.println(x == null); } }
+        public static void main(String[] args) {
+          Cast[] casts = { new ToInt(), new ToInteger(), new ToDouble(), new ToLong() };
+          Object[] all = { 5, "hi", new int[1], new String[1], new java.util.ArrayList<String>(), null };
+          for (Cast cast : casts) {
+            for (Object o : all) {
+              try { cast.run(o); }
+              catch (ClassCastException e) { System.out.println(e.getMessage()); }
+              catch (NullPointerException e) { System.out.println("null"); }
+            }
+          }
+        }
+      }`,
+  },
+  {
+    name: "own classes with the names of library classes and of classes inside them",
+    source: `
+      class List<T> {
+        private static class ListNode<T> { T content; ListNode<T> next; ListNode(T content) { this.content = content; } }
+        private ListNode<T> first;
+        void prepend(T content) { ListNode<T> node = new ListNode<>(content); node.next = first; first = node; }
+        T front() { return first.content; }
+      }
+      class ArrayList { int size = 7; }
+      class MapEntry { String key = "own"; }
+      class QueueNode { int number = 3; }
+      class Client { String name = "Ada"; }
+      public class Main {
+        public static void main(String[] args) {
+          List<String> list = new List<>();
+          list.prepend("b"); list.prepend("a");
+          java.util.HashMap<String, Integer> map = new java.util.HashMap<>();
+          map.put("x", 1); map.put("x", map.get("x") + 1);
+          System.out.println(list.front() + " " + map.get("x") + " " + map + " " + new ArrayList().size);
+          System.out.println(new MapEntry().key + new QueueNode().number + new Client().name);
+        }
+      }`,
+  },
+  {
     name: "exceptions: own classes with the names of java.lang classes",
     source: `
       class Exception { public String toString() { return "own"; } }
@@ -4105,6 +4612,9 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
         Age(int a, int b) { switch (a) { case 1: value = b; break; case 2: value = -b; break; default: throw new ArithmeticException(); } }
         Age(int a, int b, int c) { switch (a) { case 1 -> value = b; case 2 -> { value = c; } default -> throw new ArithmeticException("s"); } }
         Age(char c) { for (;;) { if (c == 'x') { value = 1; break; } if (c == 'y') throw new IllegalStateException("y"); c = 'x'; } }
+        Age(int[] a) { b: do { if (a.length > 9) continue b; value = a.length; return; } while (true); }
+        Age(long n) { outer: for (;;) { for (;;) { if (n++ > 3) continue outer; if (n > 2) break outer; } } value = (int) n; }
+        Age(int[] a, int n) { a: do { try { if (n++ < 2) continue a; } finally { n++; } } while (n < 5); value = n; }
         Age(double d) { try { if (d < 0) throw new IllegalStateException("d"); } finally { value = 7; } }
       }
       record Name(String text) {
@@ -4122,8 +4632,30 @@ const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
               System.out.println(age.value);
             } catch (RuntimeException e) { System.out.println(e); }
           }
+          System.out.println(new Age(new int[3]).value + " " + new Age(0L).value + " " + new Age(new int[0], 1).value);
           System.out.println(new Name("n"));
           try { new Name(null); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: throw, throws and instanceof with a type parameter",
+    source: `
+      class Box<T extends Exception> {
+        T content;
+        Box(T content) { this.content = content; }
+        void open() throws T { T t = content; if (t != null) throw t; }
+        void twice() throws T { open(); throw content; }
+        boolean isSame(T other) { return other instanceof T && content instanceof RuntimeException; }
+        String check() { try { open(); return "empty"; } catch (RuntimeException e) { return "run " + e; } catch (Exception e) { return "ex " + e; } }
+      }
+      public class Main {
+        public static void main(String[] args) throws Exception {
+          Box<Exception> a = new Box<>(new Exception("a"));
+          Box<RuntimeException> b = new Box<>(new IllegalStateException("b"));
+          System.out.println(a.check() + " " + b.check() + " " + new Box<Exception>(null).check());
+          System.out.println(a.isSame(new Exception()) + " " + b.isSame(new IllegalStateException()));
+          try { a.twice(); } catch (Exception e) { System.out.println(e); }
         }
       }`,
   },
@@ -4721,7 +5253,18 @@ const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string]
   ["a final field without a value behind catch", "class X { final int v; X(int k) { try { if (k < 0) throw new R(); v = k; } catch (R e) { } } }", ""],
   ["throw of ?: with two checked exceptions", "class C extends Exception { }", "throw args == null ? new A() : new C();"],
   ["a cause that is not always an exception", "", 'throw new RuntimeException(args == null ? "a" : new A());'],
+  ["catch of a type parameter", "class X<S extends Exception> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["catch of a type parameter together with a class", "class X<S extends Exception> { void f() { try { T.a(); } catch (S | RuntimeException e) { } } }", ""],
+  ["catch of a type parameter without a bound", "class X<S> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["instanceof with a type parameter", "class X<S extends Exception> { boolean f(Exception e) { return e instanceof S; } }", ""],
+  ["a pattern with a type parameter", "class X<S extends Exception> { boolean f(Object o) { return o instanceof S s; } }", ""],
+  ["instanceof with an array of a type parameter", "class X<S> { boolean f(Object o) { return o instanceof S[]; } }", ""],
+  ["new with a type parameter", "class X<S extends Exception> { void f() throws S { throw new S(); } }", ""],
+  ["an exception class with a type parameter", "class X<S> extends A { }", ""],
+  ["a thrown type parameter nobody handles", "class X<S extends Exception> { S s; void f() { throw s; } }", ""],
   ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
+  ["catch of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() { try { } catch (U.Sub e) { } } }", ""],
+  ["throws of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() throws U.Sub { } }", ""],
   ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
   ["assignment to a multi-catch parameter", "", "try { T.a(); } catch (A | R e) { e = null; }"],
   ["throw of a String", "", 'throw "x";'],
@@ -5346,6 +5889,154 @@ const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: st
   ["a text twice behind case, once as a constant in an enum", `public class Main { enum E { A; static final String S = "hello"; } public static void main(String[] args) { switch ("x") { case E.S -> { } case "hello" -> { } default -> { } } } }`],
   ["a number twice behind case, once as a constant in an enum", `public class Main { enum E { A; static final int X = 1; } public static void main(String[] args) { switch (2) { case E.X -> { } case 1 -> { } default -> { } } } }`],
   ["Map.Entry next to an own Map", `public class Main { public static void main(String[] args) { Map.Entry<String, String> e = null; } } class Map { }`],
+  ["a check for a type argument nothing tells", `class Box<T> { } class Label<T> extends Box<String> { } class Pair<A, B> extends Box<A> { } public class Main { public static void main(String[] args) { Box<String> b = new Label<Double>(); System.out.println(b instanceof Label<Integer>); } }`],
+  ["a check for the second of two type arguments", `class Box<T> { } class Label<T> extends Box<String> { } class Pair<A, B> extends Box<A> { } public class Main { public static void main(String[] args) { Box<String> b = new Pair<String, Integer>(); System.out.println(b instanceof Pair<String, Double>); } }`],
+  ["a raw value checked for a type argument", `class Box<T> { } class Label<T> extends Box<String> { } class Pair<A, B> extends Box<A> { } public class Main { public static void main(String[] args) { Box b = new Box<String>(); System.out.println(b instanceof Box<String>); } }`],
+  ["a cast from unknown numbers to texts", `class Box<T> { } class Label<T> extends Box<String> { } class Pair<A, B> extends Box<A> { } public class Main { public static void main(String[] args) { Box<? extends Number> b = null; Label<Integer> l = (Label<Integer>) b; } }`],
+  ["fewer type parameters than the inherited method", `import java.util.*; class A { <T, U> void f(ArrayList<T> a, ArrayList<U> b) { } } class B extends A { <T> void f(ArrayList<T> a, ArrayList<T> b) { } } public class Main { public static void main(String[] args) { } }`],
+  ["a type parameter with another bound", `import java.util.*; class A { <T> void f(ArrayList<T> a) { } } class B extends A { <T extends Number> void f(ArrayList<T> a) { } } public class Main { public static void main(String[] args) { } }`],
+  ["a generic method for one without type parameters", `class A { String f(Object x) { return null; } } class B extends A { <T> String f(T x) { return null; } } public class Main { public static void main(String[] args) { } }`],
+  ["a list of other elements as the parameter", `import java.util.*; class A { void f(ArrayList<String> a) { } } class B extends A { void f(ArrayList<Integer> a) { } } public class Main { public static void main(String[] args) { } }`],
+  ["a list of certain elements instead of a raw one", `import java.util.*; class A { void f(ArrayList a) { } } class B extends A { void f(ArrayList<String> a) { } } public class Main { public static void main(String[] args) { } }`],
+  ["a type parameter in equals", `class A { public <T> boolean equals(T o) { return true; } } public class Main { public static void main(String[] args) { } }`],
+  ["two interfaces with lists of different elements", `import java.util.*; interface A { void f(ArrayList<String> a); } interface B { void f(ArrayList<Integer> a); } interface C extends A, B { } public class Main { public static void main(String[] args) { } }`],
+  ["a type parameter that a raw superclass does not have", `import java.util.*; class A<T> { void f(ArrayList<String> a) { } } class B extends A { void f(ArrayList<String> a) { } } public class Main { public static void main(String[] args) { } }`],
+  ["elements of a list in a raw object", `import java.util.*; class A<T> { ArrayList<String> names = new ArrayList<>(); } public class Main { public static void main(String[] args) { A a = new A(); for (String s : a.names) { } } }`],
+  ["<> without new: a variable", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<> x = new ArrayList<>(); } }`],
+  ["<> without new: a String", `public class Main { public static void main(String[] args) { String<> x = "hi"; } }`],
+  ["<> without new: an Integer", `public class Main { public static void main(String[] args) { Integer<> x = 5; } }`],
+  ["<> without new: a type parameter", `public class Main { static <T> void f(T<> x) { } public static void main(String[] args) { } }`],
+  ["<> without new: a superclass", `import java.util.*; class A extends ArrayList<> { } public class Main { public static void main(String[] args) { } }`],
+  ["<> without new: an interface", `class A implements Comparable<> { public int compareTo(Object o) { return 0; } } public class Main { public static void main(String[] args) { } }`],
+  ["<> without new: a cast", `import java.util.*; public class Main { public static void main(String[] args) { Object o = null; ArrayList<String> x = (ArrayList<>) o; } }`],
+  ["<> without new: instanceof", `import java.util.*; public class Main { public static void main(String[] args) { Object o = null; System.out.println(o instanceof ArrayList<>); } }`],
+  ["<> without new: inside of other types", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<ArrayList<>> x = new ArrayList<>(); } }`],
+  ["<> without new: parameters and results", `import java.util.*; public class Main { static ArrayList<> f(HashMap<> m) { return null; } public static void main(String[] args) { } }`],
+  ["<> behind new String", `public class Main { public static void main(String[] args) { String s = new String<>("a"); } }`],
+  ["values of any number that are not last in a record", `record R(int... a, int b) { } public class Main { public static void main(String[] args) { } }`],
+  ["an exception the type argument names", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { T problem; void open() throws T { } } public class Main { public static void main(String[] args) { Box<Late> box = new Box<>(); box.open(); } }`],
+  ["a caught exception the type argument excludes", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { T problem; void open() throws T { } } public class Main { public static void main(String[] args) { Box<Late> box = new Box<>(); try { box.open(); } catch (Early e) { } catch (Late e) { } } }`],
+  ["an exception of an unknown type argument", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { T problem; void open() throws T { } } public class Main { public static void main(String[] args) { Box<?> box = new Box<Late>(); box.open(); } }`],
+  ["an exception of a raw object", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { T problem; void open() throws T { } } public class Main { public static void main(String[] args) { Box box = new Box<Late>(); box.open(); } }`],
+  ["an exception of a lower bound", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { T problem; void open() throws T { } } public class Main { public static void main(String[] args) { Box<? super Late> box = new Box<Late>(); box.open(); } }`],
+  ["an exception of an argument", `class Late extends Exception { } class Early extends Exception { } public class Main { static <T extends Exception> void fail(T t) throws T { throw t; } public static void main(String[] args) { fail(new Late()); } }`],
+  ["an exception named in front of the call", `class Late extends Exception { } class Early extends Exception { } public class Main { static <T extends Exception> void run() throws T { } public static void main(String[] args) { Main.<Late>run(); } }`],
+  ["an exception the place of the result asks for", `class Late extends Exception { } class Early extends Exception { } public class Main { static <T extends Exception> T make() throws T { return null; } public static void main(String[] args) { Late late = make(); } }`],
+  ["an exception whose bound is checked", `class Late extends Exception { } class Early extends Exception { } public class Main { static <T extends Late> void run() throws T { } public static void main(String[] args) { run(); } }`],
+  ["an exception of a new object without type arguments", `class Box<T extends Exception> { Box() throws T { } } public class Main { public static void main(String[] args) { new Box<>(); } }`],
+  ["an exception of an argument that is still open", `class Late extends Exception { } class Early extends Exception { } public class Main { static <T extends Exception> void run(Job<T> job) throws T { } public static void main(String[] args) { run(new Job<>()); } } class Job<T extends Exception> { }`],
+  ["an exception of the superclass constructor", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { Box() throws T { } } class LateBox extends Box<Late> { LateBox() { } } public class Main { public static void main(String[] args) { } }`],
+  ["an exception of the superclass constructor without an own one", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { Box() throws T { } } class LateBox extends Box<Late> { } public class Main { public static void main(String[] args) { } }`],
+  ["a wider exception than the type argument allows", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { T problem; void open() throws T { } } class Quiet extends Box<RuntimeException> { void open() throws Late { } } public class Main { public static void main(String[] args) { } }`],
+  ["Exception where only T is announced", `class Box<T extends Exception> { void open() throws T { throw new Exception(); } } public class Main { public static void main(String[] args) { } }`],
+  ["T where nothing is announced", `class Box<T extends Exception> { T problem; void open() { throw problem; } } public class Main { public static void main(String[] args) { } }`],
+  ["T where only a narrower type parameter is announced", `class Box<T extends Exception, U extends T> { void open(T t) throws U { throw t; } } public class Main { public static void main(String[] args) { } }`],
+  ["a class of its own caught although T is thrown", `class Late extends Exception { } class Early extends Exception { } class Box<T extends Exception> { void open(T t) { try { throw t; } catch (Late e) { } catch (Exception e) { } } } public class Main { public static void main(String[] args) { } }`],
+  ["throws with a type parameter for all types", `class Box { <T> void open() throws T { } } public class Main { public static void main(String[] args) { } }`],
+  ["catch with the type parameter of a method", `public class Main { static <T extends Exception> void run() { try { System.out.println(); } catch (T e) { } } public static void main(String[] args) { } }`],
+  ["catch with the type parameter of a class", `class Box<T extends Exception> { void run() { try { System.out.println(); } catch (T e) { } } } public class Main { public static void main(String[] args) { } }`],
+  ["catch with a type parameter among others", `class Box<T extends RuntimeException> { void run() { try { System.out.println(); } catch (IllegalStateException | T e) { } } } public class Main { public static void main(String[] args) { } }`],
+  ["an exception class that is part of a generic one", `class Box<T> { class Problem extends Exception { } } public class Main { public static void main(String[] args) { } }`],
+  ["an exception class deep in a generic one", `class Box<T> { class Part { class Problem extends RuntimeException { } } } public class Main { public static void main(String[] args) { } }`],
+  ["a static variable of type T", `class Box<T> { static T value; } public class Main { public static void main(String[] args) { } }`],
+  ["a static list of T", `import java.util.*; class Box<T> { static ArrayList<T> all = new ArrayList<>(); } public class Main { public static void main(String[] args) { } }`],
+  ["T behind new in a static variable", `import java.util.*; class Box<T> { static Object all = new ArrayList<T>(); } public class Main { public static void main(String[] args) { } }`],
+  ["T in a static block", `class Box<T> { static { T value = null; } } public class Main { public static void main(String[] args) { } }`],
+  ["T in a static class", `class Box<T> { static class Part { T value; } } public class Main { public static void main(String[] args) { } }`],
+  ["T in the superclass of a static class", `class Box<T> { static class Part extends Box<T> { } } public class Main { public static void main(String[] args) { } }`],
+  ["T in an enum of a generic class", `class Box<T> { enum Color { RED; T value; } } public class Main { public static void main(String[] args) { } }`],
+  ["T in a record of a generic class", `class Box<T> { record Part(T value) { } } public class Main { public static void main(String[] args) { } }`],
+  ["T in an interface of a generic class", `class Box<T> { interface Part { T value(); } } public class Main { public static void main(String[] args) { } }`],
+  ["T in a class of a generic interface", `interface Box<T> { class Part { T value; } } public class Main { public static void main(String[] args) { } }`],
+  ["T in a constant of an interface", `interface Box<T> { T NOTHING = null; } public class Main { public static void main(String[] args) { } }`],
+  ["T in a static method next to a class T", `class T { } class Box<T> { static void run() { T value = null; } } public class Main { public static void main(String[] args) { } }`],
+  ["T behind throws of a static method", `class Box<T extends Exception> { static void run() throws T { } } public class Main { public static void main(String[] args) { } }`],
+  ["an inner class in a static method of a generic class", `class Box<T> { class Node { } static void run() { Node node = null; } } public class Main { public static void main(String[] args) { } }`],
+  ["an inner class in a static method with its own T", `class Box<T> { class Node { } static <T> void run() { Node node = null; } } public class Main { public static void main(String[] args) { } }`],
+  ["a new array of inner classes", `class Box<T> { class Node { } Node[] nodes = new Node[3]; } public class Main { public static void main(String[] args) { } }`],
+  ["rows of inner classes", `class Box<T> { class Node { } Node[][] nodes = new Node[3][]; } public class Main { public static void main(String[] args) { } }`],
+  ["inner classes in braces", `class Box<T> { class Node { } Node[] nodes = { }; } public class Main { public static void main(String[] args) { } }`],
+  ["inner classes of the generic superclass", `class Box<T> { class Node { } } class Sub extends Box<String> { Node[] nodes = new Node[3]; } public class Main { public static void main(String[] args) { } }`],
+  ["a check for an inner class of a generic class", `class Box<T> { class Node { boolean isNode(Object o) { return o instanceof Node; } } } public class Main { public static void main(String[] args) { } }`],
+  ["generic elements in braces", `class Box<T> { } public class Main { public static void main(String[] args) { Box<String>[] all = { new Box<String>() }; } }`],
+  ["generic elements in braces of a list", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<String>[] all = { }; } }`],
+  ["generic elements in rows of braces", `import java.util.*; public class Main { public static void main(String[] args) { ArrayList<String>[][] all = { { new ArrayList<>() } }; } }`],
+  ["T in braces", `class Box<T> { T[] all = { null }; } public class Main { public static void main(String[] args) { } }`],
+  ["T in braces of a method", `public class Main { static <T> void run(T x) { T[] all = { x }; } public static void main(String[] args) {  } }`],
+  ["a new array of T with braces", `class Box<T> { Object all = new T[] { null }; } public class Main { public static void main(String[] args) { } }`],
+  ["a number for S extends T in a box of unknown numbers", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? extends Number> box = null; box.put(3); } }`],
+  ["a text for S extends T in a box of anything", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<?> box = null; box.put("a"); } }`],
+  ["a wide number for S extends T in a box above Integer", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Number n = 3.5; Box<? super Integer> box = null; box.put(n); } }`],
+  ["a type in front of a call in a box of unknown numbers", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? extends Number> box = null; box.<Integer>put(3); } }`],
+  ["an Integer out of a box of unknown numbers", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? extends Number> box = null; Integer n = box.none(); } }`],
+  ["two boxes of unknown types for one type parameter", `import java.util.*; class NumberBox<T extends Number> { T value; } public class Main { static <T extends Number> void join(NumberBox<T> a, NumberBox<T> b) { } public static void main(String[] args) { NumberBox<?> a = null; NumberBox<?> b = null; join(a, b); } }`],
+  ["a number next to a box of an unknown type", `import java.util.*; class NumberBox<T extends Number> { T value; } public class Main { static <T extends Number> void join(NumberBox<T> a, T b) { } public static void main(String[] args) { NumberBox<?> a = null; join(a, 3); } }`],
+  ["a list of unknown types that need an order", `import java.util.*; public class Main { static <T extends Comparable<T>> void sort(ArrayList<T> list) { } public static void main(String[] args) { ArrayList<? extends Integer> list = null; sort(list); } }`],
+  ["a list of unknown numbers where Integer is needed", `import java.util.*; public class Main { static <T extends Integer> void sum(ArrayList<T> list) { } public static void main(String[] args) { ArrayList<? extends Number> list = null; sum(list); } }`],
+  ["a list of lists of unknown types", `import java.util.*; public class Main { static <T> void show(ArrayList<ArrayList<T>> list) { } public static void main(String[] args) { ArrayList<ArrayList<?>> list = null; show(list); } }`],
+  ["a list of any lists of unknown types", `import java.util.*; public class Main { static <T> void show(ArrayList<? extends ArrayList<T>> list) { } public static void main(String[] args) { ArrayList<ArrayList<?>> list = null; show(list); } }`],
+  ["an array of lists of unknown types", `import java.util.*; public class Main { static <T> void show(ArrayList<T>[] lists) { } public static void main(String[] args) { ArrayList<?>[] lists = null; show(lists); } }`],
+  ["two unknown types of a map for one type parameter", `import java.util.*; public class Main { static <T> void show(HashMap<T, T> map) { } public static void main(String[] args) { HashMap<?, ?> map = null; show(map); } }`],
+  ["a list of an unknown type kept as a list of objects", `import java.util.*; public class Main { static <T> ArrayList<T> same(ArrayList<T> list) { return list; } public static void main(String[] args) { ArrayList<?> list = null; ArrayList<Object> all = same(list); } }`],
+  ["a number stored in a box of unknown numbers", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? extends Number> box = null; box.value = 3; } }`],
+  ["an object stored in a box of anything", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Object o = "a"; Box<?> box = null; box.value = o; } }`],
+  ["a text stored in a box above Integer", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? super Integer> box = null; box.value = "a"; } }`],
+  ["a number stored in the array of a box of unknown numbers", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? extends Number> box = null; box.all[0] = 3; } }`],
+  ["an array stored in a box of unknown numbers", `import java.util.*; class Box<T> { T value; T[] all; <S extends T> void put(S s) { } <S extends T> S none() { return null; } } public class Main { public static void main(String[] args) { Box<? extends Number> box = null; box.all = new Integer[1]; } }`],
+  ["a number in the inner class of a chain of texts", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); c.first.value = 3; } }`],
+  ["a text out of the inner class of a chain of numbers", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); String s = d.first.value; } }`],
+  ["the inner class of another chain", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); c.first = d.first; } }`],
+  ["the inner class of another chain as an argument", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); c.put(d.first); } }`],
+  ["the inner class of another chain in a variable", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); var n = c.first; n = d.first; } }`],
+  ["the inner class of another chain behind a dot", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); c.first.next = d.first; } }`],
+  ["the inner class of another chain with its type written", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); Chain<String>.Node n = d.first; } }`],
+  ["a text out of the inner class of a raw chain", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); Chain raw = c; String s = raw.first.value; } }`],
+  ["a text out of a raw inner class", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); Chain.Node n = c.first; String s = n.value; } }`],
+  ["a value in the inner class of an unknown chain", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<?> c = new Chain<String>(); c.first.value = "x"; } }`],
+  ["an inner class in an unknown chain", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); Chain<?> u = c; u.first = d.first; } }`],
+  ["a list in an unknown chain", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); Chain<?> u = c; u.list = new ArrayList<Integer>(); } }`],
+  ["the inner class of a chain in a list of others", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Chain<String> c = new Chain<>(); Chain<Integer> d = new Chain<>(); ArrayList<Chain<String>.Node> all = new ArrayList<>(); all.add(d.first); } }`],
+  ["the inner class of another chain in a subclass", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } class Names extends Chain<String> { void take(Chain<Integer> d) { first = d.first; } } public class Main { public static void main(String[] args) {  } }`],
+  ["a number for an inherited inner class", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } class Names extends Chain<String> { void fill() { Node n = new Node(); n.value = 3; } } public class Main { public static void main(String[] args) {  } }`],
+  ["a text out of the inner class of a raw superclass", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } class Names extends Chain { void fill() { Node n = new Node(); String s = n.value; } } public class Main { public static void main(String[] args) {  } }`],
+  ["a check for the inner class of a certain chain", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } public class Main { public static void main(String[] args) { Object o = null; System.out.println(o instanceof Chain<String>.Node); } }`],
+  ["another inner class as the result of an override", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } abstract class Maker<T> { class Part { T value; } abstract Part make(); } class Texts extends Maker<String> { Maker<Integer>.Part make() { return null; } } public class Main { public static void main(String[] args) {  } }`],
+  ["another inner class as the parameter of an override", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } abstract class Maker<T> { class Part { T value; } abstract void take(Part p); } class Texts extends Maker<String> { void take(Maker<Integer>.Part p) { } } public class Main { public static void main(String[] args) {  } }`],
+  ["methods only the chain of an inner class tells apart", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } class Two { void f(Chain<String>.Node n) { } void f(Chain<Integer>.Node n) { } } public class Main { public static void main(String[] args) {  } }`],
+  ["an inner class without its own type arguments", `import java.util.*; class Table<K> { class Cell<V> { K key; V value; } static class Entry { } Cell<Integer> cell; } public class Main { public static void main(String[] args) { Table<String>.Cell c = null; } }`],
+  ["an inner class with only its own type arguments", `import java.util.*; class Table<K> { class Cell<V> { K key; V value; } static class Entry { } Cell<Integer> cell; } public class Main { public static void main(String[] args) { Table.Cell<Integer> c = null; } }`],
+  ["other type arguments of an inner class", `import java.util.*; class Table<K> { class Cell<V> { K key; V value; } static class Entry { } Cell<Integer> cell; } public class Main { public static void main(String[] args) { Table<String> t = new Table<>(); Table<String>.Cell<String> c = t.cell; } }`],
+  ["type arguments in front of a static class", `import java.util.*; class Table<K> { class Cell<V> { K key; V value; } static class Entry { } Cell<Integer> cell; } public class Main { public static void main(String[] args) { Table<String>.Entry e = null; } }`],
+  ["a static class that uses an inner one", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } class Holder<T> { static class Part { Node n; } class Node { } } public class Main { public static void main(String[] args) {  } }`],
+  ["a static subclass of an inner class", `import java.util.*; class Chain<T> { class Node { T value; Node next; } Node first; void put(Node n) { } ArrayList<T> list; } class Holder<T> { class Node { } static class Part extends Node { } } public class Main { public static void main(String[] args) {  } }`],
+  ["a type argument above a type that does not fit the bound", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { NumBox<? super String> b = null; } }`],
+  ["a type argument above everything", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { NumBox<? super Object> b = null; } }`],
+  ["a type argument above a type without an order", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { Sorted<? super Object> b = null; } }`],
+  ["raw type arguments for a list of strings", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { ArrayList<ArrayList> raw = new ArrayList<>(); ArrayList<ArrayList<String>> list = raw; } }`],
+  ["a list of strings lists as a list of raw lists", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { ArrayList<ArrayList<String>> list = new ArrayList<>(); ArrayList<ArrayList> raw = list; } }`],
+  ["instanceof with more than a raw type argument tells", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { Box<ArrayList> b = null; System.out.println(b instanceof Lists<String>); } }`],
+  ["a cast from a raw type argument", `import java.util.*; class NumBox<T extends Number> { T value; } class Sorted<T extends Comparable<T>> { T value; } class Box<T> { T v; } class Lists<A> extends Box<ArrayList<A>> { } public class Main { public static void main(String[] args) { Box<ArrayList> b = null; Lists<String> l = (Lists<String>) b; } }`],
+  ["the values of two different inner classes as one of them", `import java.util.*; class Chain<T> { class Node { T value; } Node first; } class Pick { static <E> E pick(E a, E b) { return b; } } public class Main { public static void main(String[] args) { Chain<String>.Node n = Pick.pick(new Chain<String>().first, new Chain<Integer>().first); } }`],
+  ["a list of texts for var with the list of a NumBox<?>", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { NumBox<?> w = new NumBox<Integer>(); var list = w.list; list = new ArrayList<String>(); } }`],
+  ["a list of texts for var with the list of a NumBox<? extends Object>", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { NumBox<? extends Object> w = new NumBox<Integer>(); var list = w.list; list = new ArrayList<String>(); } }`],
+  ["a list of objects for var with the list of a NumBox<? super Integer>", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { NumBox<? super Integer> w = new NumBox<Number>(); var list = w.list; list = new ArrayList<Object>(); } }`],
+  ["a list of texts for var with the list of a NumberLists<?, ?>", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { NumberLists<?, ?> w = new NumberLists<ArrayList<Integer>, Integer>(); var list = w.list; list = new ArrayList<String>(); } }`],
+  ["a list of texts for var in a loop", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { ArrayList<NumBox<?>> boxes = new ArrayList<>(); for (var box : boxes) { var list = box.list; list = new ArrayList<String>(); } } }`],
+  ["a list of texts for var with the lists of a Tree<?>", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { Tree<?> w = null; var trees = w.trees; trees = new ArrayList<String>(); } }`],
+  ["a number for the var of a loop over lists of numbers", `import java.util.*; class NumBox<T extends Number> { ArrayList<T> list; T value; } class NumberLists<A extends ArrayList<B>, B extends Number> { A list; } class Tree<T extends ArrayList<T>> { ArrayList<T> trees; } public class Main { public static void main(String[] args) { NumBox<?> w = new NumBox<Integer>(); for (var n : w.list) { n = "a"; } } }`],
+  ["a list of texts for var with the lists above those of an Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); var above = o.above; above.add(new ArrayList<String>()); } }`],
+  ["a list of texts for var with the lists above those of a NumOuter<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { NumOuter<?> o = new NumOuter<Integer>(); var above = o.above; above.add(new ArrayList<String>()); } }`],
+  ["a box of a text for var with the boxes above those of an Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); var boxes = o.boxes; boxes.add(new Box<String>()); } }`],
+  ["a box of a text for the boxes above those of an Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); o.boxes.add(new Box<String>()); } }`],
+  ["a list of texts for the lists of an Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); o.lists.add(new ArrayList<String>()); } }`],
+  ["a list of the same Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); o.lists.add(o.lists.get(0)); } }`],
+  ["a named list of texts for the lists of an Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); o.byName.put("a", new ArrayList<String>()); } }`],
+  ["a box of a text in the box of an Outer<?>", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); o.nested.value = new Box<String>(); } }`],
+  ["a list of numbers for lists that take what an Outer<?> has", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); o.takers.add(new ArrayList<Integer>()); } }`],
+  ["a list of numbers for var with lists that take what an Outer<?> has", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<?> o = new Outer<Integer>(); var takers = o.takers; takers.add(new ArrayList<Integer>()); } }`],
+  ["a list of integers for lists that take what an Outer<? super Integer> has", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<? super Integer> o = new Outer<Number>(); o.takers.add(new ArrayList<Integer>()); } }`],
+  ["a list of texts for lists that give what an Outer<? super Integer> has", `import java.util.*; class Box<T> { T value; } class Outer<T> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); ArrayList<? super Box<T>> boxes = new ArrayList<>(); ArrayList<ArrayList<T>> lists = new ArrayList<>(); ArrayList<ArrayList<? super T>> takers = new ArrayList<>(); ArrayList<ArrayList<? extends T>> givers = new ArrayList<>(); Box<Box<T>> nested = new Box<>(); HashMap<String, ArrayList<T>> byName = new HashMap<>(); } class NumOuter<T extends Number> { ArrayList<? super ArrayList<T>> above = new ArrayList<>(); } public class Main { public static void main(String[] args) { Outer<? super Integer> o = new Outer<Number>(); o.givers.add(new ArrayList<String>()); } }`],
+  ["an inherited method with another return type for an interface", `import java.util.*; class Base { public Comparable<Integer> f(ArrayList x) { return 7; } } interface Face { Comparable<String> f(ArrayList<String> x); } class Sub extends Base implements Face { } public class Main { public static void main(String[] args) {  } }`],
 ];
 
 /** Statements with results like `ArrayList<?>` that neither Java nor the workshop accept. */

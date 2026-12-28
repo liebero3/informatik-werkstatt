@@ -12,7 +12,6 @@
  */
 
 import { usesExceptions, type SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const NRW_NET_HUB_SOURCE = `class $OideNetHub {
   private static int[] serverPorts;
@@ -396,23 +395,8 @@ export const NRW_CLIENT_SOURCE = `public abstract class Client {
 }
 `;
 
-/**
- * Returns `SourceFileInput[]` for NRW Q2 `Server` and `Client` classes (plus internal
- * `$OideNetHub`), omitting any class already declared by the user.
- */
-export function getNetStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
-  // Coupled bundle: if the user declares any of Server, Client, or $OideNetHub,
-  // omit the entire net-bridge bundle to avoid partial-override type collisions.
-  if (
-    userDeclared.has("Server") ||
-    userDeclared.has("Client") ||
-    userDeclared.has("$OideNetHub")
-  ) {
-    return [];
-  }
+/** Returns `SourceFileInput[]` for NRW Q2 `Server` and `Client` classes (plus internal `$OideNetHub`). */
+export function getNetStdlibSources(userFiles: readonly SourceFileInput[] = []): readonly SourceFileInput[] {
   // Otherwise the network would stay silent after an exception the program has caught.
   const hubSource = userFiles.some((f) => usesExceptions(f.source))
     ? NRW_NET_HUB_SOURCE.replace("/* try */", "try").replace("/* finally */", "finally")

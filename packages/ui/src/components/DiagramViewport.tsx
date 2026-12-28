@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
 export interface DiagramFitBounds {
   readonly x: number;
@@ -25,7 +25,7 @@ export interface DiagramViewportProps {
   readonly minScale?: number;
   readonly maxScale?: number;
   readonly initialScale?: number;
-  /** Automatically fits SVG content into the viewport on mount and resize until the user zooms/pans manually (#105). */
+  /** Automatically fits SVG content on mount, resize and content changes until the user zooms/pans manually (#105). */
   readonly autoFit?: boolean;
   /** Padding around fitted SVG content in pixels (default 24). */
   readonly fitPaddingPx?: number;
@@ -82,7 +82,11 @@ export function computeFitTransform(
 ): DiagramViewportTransform {
   const minScale = options.minScale ?? 0.4;
   const maxScale = options.maxScale ?? 3;
-  const paddingPx = Math.max(0, options.paddingPx ?? 24);
+  // On very small areas (phone landscape) a fixed padding would eat most of the space.
+  const paddingPx = Math.min(
+    Math.max(0, options.paddingPx ?? 24),
+    Math.min(viewportWidth, viewportHeight) * 0.1,
+  );
 
   if (
     !Number.isFinite(viewportWidth) ||
@@ -117,44 +121,220 @@ export function computeFitTransform(
   return { scale, offsetX, offsetY };
 }
 
-function measureSvgContentBounds(canvasEl: HTMLDivElement | null): DiagramFitBounds | null {
-  if (canvasEl === null) {
-    return null;
+/**
+ * Fits `contentBounds` so that the button bar does not cover it: uses the whole viewport
+ * when the buttons stay clear anyway, otherwise the larger of the areas below and beside the bar.
+ */
+export function computeFitAvoidingControls(
+  viewportWidth: number,
+  viewportHeight: number,
+  contentBounds: DiagramFitBounds,
+  controls: DiagramFitBounds | null,
+  options: DiagramFitOptions = {},
+): DiagramViewportTransform {
+  const full = computeFitTransform(viewportWidth, viewportHeight, contentBounds, options);
+  if (controls === null || controls.width <= 0 || controls.height <= 0) {
+    return full;
   }
-  const svg = canvasEl.querySelector("svg");
-  if (svg === null) {
-    return null;
+  const left = contentBounds.x * full.scale + full.offsetX;
+  const top = contentBounds.y * full.scale + full.offsetY;
+  const controlsBottom = controls.y + controls.height;
+  const isClear =
+    top >= controlsBottom ||
+    left >= controls.x + controls.width ||
+    left + contentBounds.width * full.scale <= controls.x;
+  if (isClear) {
+    return full;
   }
-  if (typeof svg.getBBox === "function") {
-    try {
-      const bbox = svg.getBBox();
-      if (bbox.width > 0 && bbox.height > 0) {
-        return {
-          x: bbox.x,
-          y: bbox.y,
-          width: bbox.width,
-          height: bbox.height,
-        };
-      }
-    } catch {
-      // Fallback to viewBox / explicit width & height when SVG is not yet laid out.
+
+  let best: DiagramViewportTransform | null = null;
+  const areas = [
+    { y: controlsBottom, width: viewportWidth, height: viewportHeight - controlsBottom },
+    { y: 0, width: controls.x, height: viewportHeight },
+  ];
+  for (const area of areas) {
+    if (area.width <= 0 || area.height <= 0) {
+      continue;
+    }
+    const fit = computeFitTransform(area.width, area.height, contentBounds, options);
+    const fitsArea =
+      contentBounds.width * fit.scale <= area.width &&
+      contentBounds.height * fit.scale <= area.height;
+    if (fitsArea && (best === null || fit.scale > best.scale)) {
+      best = { ...fit, offsetY: fit.offsetY + area.y };
     }
   }
+  return best ?? full;
+}
+
+/** Scales by `factor` while the content below the anchor point (viewport pixels) stays in place. */
+export function zoomAroundPoint(
+  view: DiagramViewportTransform,
+  factor: number,
+  anchor: { readonly x: number; readonly y: number },
+  minScale: number,
+  maxScale: number,
+): DiagramViewportTransform {
+  const scale = clamp(view.scale * factor, minScale, maxScale);
+  const ratio = scale / view.scale;
+  return {
+    scale,
+    offsetX: anchor.x - (anchor.x - view.offsetX) * ratio,
+    offsetY: anchor.y - (anchor.y - view.offsetY) * ratio,
+  };
+}
+
+/**
+ * Converts bounds in viewBox units to pixels for an SVG laid out in `box`
+ * with the default `preserveAspectRatio="xMidYMid meet"`.
+ */
+export function mapViewBoxBoundsToPixels(
+  bounds: DiagramFitBounds,
+  viewBox: DiagramFitBounds,
+  box: DiagramFitBounds,
+): DiagramFitBounds {
+  const unit = Math.min(box.width / viewBox.width, box.height / viewBox.height);
+  return {
+    x: box.x + (box.width - viewBox.width * unit) / 2 + (bounds.x - viewBox.x) * unit,
+    y: box.y + (box.height - viewBox.height * unit) / 2 + (bounds.y - viewBox.y) * unit,
+    width: bounds.width * unit,
+    height: bounds.height * unit,
+  };
+}
+
+/**
+ * How far an element has to move along one axis to be visible in a viewport of `size` pixels:
+ * not at all if nothing is cut off, otherwise `margin` pixels away from the edge.
+ */
+export function computeRevealShift(
+  start: number,
+  end: number,
+  size: number,
+  margin: number,
+): number {
+  if (start >= 0 && end <= size) {
+    return 0;
+  }
+  if (end - start > size - margin * 2) {
+    return (size - start - end) / 2;
+  }
+  return start < 0 ? margin - start : size - margin - end;
+}
+
+export type DiagramWheelAction =
+  | { readonly kind: "zoom"; readonly factor: number }
+  | { readonly kind: "pan"; readonly dx: number; readonly dy: number };
+
+/**
+ * Mouse wheels zoom, two-finger swipes on a trackpad pan, and trackpad pinches (reported by
+ * browsers as wheel events with `ctrlKey`) zoom in proportion to the finger movement.
+ * A mouse wheel is recognized by line-based deltas or by whole notches of 120 `wheelDeltaY` units.
+ * A fast swipe can hit such a value by chance, so `isSwiping` keeps a running swipe a swipe.
+ * Chromium reports a whole notch for every tiny pinch event too, so pinches are handled first.
+ */
+export function resolveDiagramWheelAction(
+  event: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "metaKey"> & {
+    readonly wheelDeltaY?: number;
+  },
+  isSwiping = false,
+): DiagramWheelAction {
+  // Read deltaMode first: Firefox only reports line-based deltas to pages that check it.
+  const isPixelMode = event.deltaMode === 0;
+  const { deltaX, deltaY } = event;
+  if (isPixelMode && (event.ctrlKey || event.metaKey)) {
+    // The clamp limits Ctrl + a real mouse wheel, which reports about 100 px per notch.
+    return { kind: "zoom", factor: clamp(Math.exp(-deltaY * 0.01), 0.8, 1.25) };
+  }
+  const wheelDeltaY = event.wheelDeltaY ?? 0;
+  const isMouseWheel =
+    !isSwiping &&
+    deltaX === 0 &&
+    deltaY !== 0 &&
+    (!isPixelMode || (wheelDeltaY !== 0 && wheelDeltaY % 120 === 0));
+  if (isMouseWheel) {
+    return { kind: "zoom", factor: deltaY < 0 ? 1.1 : 1 / 1.1 };
+  }
+  const pixelsPerUnit = isPixelMode ? 1 : 16;
+  return { kind: "pan", dx: -deltaX * pixelsPerUnit, dy: -deltaY * pixelsPerUnit };
+}
+
+/** Wheel events of one trackpad swipe follow each other faster than this. */
+const SWIPE_EVENT_GAP_MS = 150;
+
+/** Smaller movements (screen pixels) with one pointer may still become a click. */
+const PAN_THRESHOLD_PX = 4;
+
+/** Space (screen pixels) between the edge and an element that keyboard focus brings into view. */
+const REVEAL_MARGIN_PX = 16;
+
+/** Non-standard WebKit event; `scale` is relative to the start of the gesture. */
+interface SafariGestureEvent extends Event {
+  readonly scale: number;
+  readonly clientX: number;
+  readonly clientY: number;
+}
+
+interface PointerPosition {
+  readonly x: number;
+  readonly y: number;
+}
+
+/** Center of all active pointers and their mean distance from it (0 for a single pointer). */
+function measurePointers(pointers: ReadonlyMap<number, PointerPosition>) {
+  const points = [...pointers.values()];
+  const x = points.reduce((sum, p) => sum + p.x, 0) / points.length;
+  const y = points.reduce((sum, p) => sum + p.y, 0) / points.length;
+  const spread = points.reduce((sum, p) => sum + Math.hypot(p.x - x, p.y - y), 0) / points.length;
+  return { x, y, spread };
+}
+
+/** Measures the drawn content in unzoomed canvas pixels. */
+function measureSvgContentBounds(canvasEl: HTMLDivElement | null): DiagramFitBounds | null {
+  const svg = canvasEl?.querySelector("svg") ?? null;
+  if (canvasEl === null || svg === null) {
+    return null;
+  }
+  const canvasRect = canvasEl.getBoundingClientRect();
+  const svgRect = svg.getBoundingClientRect();
+  // The rects include the current zoom of the canvas, which must not affect the result.
+  const zoom = canvasRect.width / canvasEl.offsetWidth;
+  if (!(zoom > 0) || svgRect.width <= 0 || svgRect.height <= 0) {
+    return null;
+  }
+  const box: DiagramFitBounds = {
+    x: (svgRect.left - canvasRect.left) / zoom,
+    y: (svgRect.top - canvasRect.top) / zoom,
+    width: svgRect.width / zoom,
+    height: svgRect.height / zoom,
+  };
   const vb = svg.viewBox?.baseVal;
-  if (vb !== undefined && vb !== null && vb.width > 0 && vb.height > 0) {
-    return { x: vb.x, y: vb.y, width: vb.width, height: vb.height };
+  const viewBox =
+    vb !== undefined && vb !== null && vb.width > 0 && vb.height > 0
+      ? vb
+      : { x: 0, y: 0, width: box.width, height: box.height };
+  try {
+    const bbox = svg.getBBox();
+    if (bbox.width > 0 && bbox.height > 0) {
+      return mapViewBoxBoundsToPixels(bbox, viewBox, box);
+    }
+  } catch {
+    // Fallback to the whole viewBox when the SVG content is not yet laid out.
   }
-  const attrW = Number(svg.getAttribute("width"));
-  const attrH = Number(svg.getAttribute("height"));
-  if (Number.isFinite(attrW) && Number.isFinite(attrH) && attrW > 0 && attrH > 0) {
-    return { x: 0, y: 0, width: attrW, height: attrH };
-  }
-  return null;
+  return mapViewBoxBoundsToPixels(viewBox, viewBox, box);
+}
+
+/** Changes whenever the diagram inside the canvas gets different dimensions. */
+function readSvgContentKey(canvasEl: HTMLDivElement | null): string | null {
+  const svg = canvasEl?.querySelector("svg") ?? null;
+  return svg === null
+    ? null
+    : ["viewBox", "width", "height"].map((name) => svg.getAttribute(name)).join("|");
 }
 
 /**
  * Accessible SVG zoom/pan viewport with keyboard controls (`+`, `-`, `0`, `F`, Arrow keys),
- * pointer panning, wheel zooming, auto-fit on mount/resize, and one-tap "Einpassen" + reset buttons (#105).
+ * pointer panning, pinch and wheel zooming around the pointer, trackpad panning,
+ * auto-fit on mount/resize/content change, and one-tap "Einpassen" + reset buttons (#105).
  */
 export function DiagramViewport({
   ariaLabel = "Interaktives Diagramm",
@@ -165,36 +345,67 @@ export function DiagramViewport({
   fitPaddingPx = 24,
   children,
 }: DiagramViewportProps) {
-  const [scale, setScale] = useState(initialScale);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [view, setView] = useState<DiagramViewportTransform>({
+    scale: initialScale,
+    offsetX: 0,
+    offsetY: 0,
+  });
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const userInteractedRef = useRef(false);
-  const dragOrigin = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const fittedContentKeyRef = useRef<string | null>(null);
+  const pointersRef = useRef(new Map<number, PointerPosition>());
+  /** True while pointer movement moves the view, false while a diagram element handles it. */
+  const isMovingViewRef = useRef(false);
+  /** Pointer that went down on the diagram and has hardly moved since. */
+  const pressedPointerRef = useRef<number | null>(null);
+  const lastSwipeTimeRef = useRef(Number.NEGATIVE_INFINITY);
 
-  const fitToBounds = useCallback(
-    (bounds?: DiagramFitBounds): boolean => {
-      const viewportEl = viewportRef.current;
-      if (viewportEl === null) {
-        return false;
-      }
-      const viewportW = viewportEl.clientWidth;
-      const viewportH = viewportEl.clientHeight;
-      const contentBounds = bounds ?? measureSvgContentBounds(canvasRef.current);
-      if (viewportW <= 0 || viewportH <= 0 || contentBounds === null) {
-        return false;
-      }
-      const next = computeFitTransform(viewportW, viewportH, contentBounds, {
+  const fitToBounds = useCallback((): boolean => {
+    const viewportEl = viewportRef.current;
+    if (viewportEl === null) {
+      return false;
+    }
+    const viewportW = viewportEl.clientWidth;
+    const viewportH = viewportEl.clientHeight;
+    const contentBounds = measureSvgContentBounds(canvasRef.current);
+    if (viewportW <= 0 || viewportH <= 0 || contentBounds === null) {
+      return false;
+    }
+    const controlsEl = controlsRef.current;
+    const controls =
+      controlsEl === null
+        ? null
+        : {
+            x: controlsEl.offsetLeft,
+            y: controlsEl.offsetTop,
+            width: controlsEl.offsetWidth,
+            height: controlsEl.offsetHeight,
+          };
+    setView(
+      computeFitAvoidingControls(viewportW, viewportH, contentBounds, controls, {
         minScale,
         maxScale,
         paddingPx: fitPaddingPx,
-      });
-      setScale(next.scale);
-      setOffset({ x: next.offsetX, y: next.offsetY });
-      return true;
-    },
-    [fitPaddingPx, maxScale, minScale],
-  );
+      }),
+    );
+    return true;
+  }, [fitPaddingPx, maxScale, minScale]);
+
+  const refitChangedContent = useCallback(() => {
+    // Not while dragging: the diagram would move away below the pointer.
+    if (!autoFit || userInteractedRef.current || pointersRef.current.size > 0) {
+      return;
+    }
+    const key = readSvgContentKey(canvasRef.current);
+    if (key !== fittedContentKeyRef.current && fitToBounds()) {
+      fittedContentKeyRef.current = key;
+    }
+  }, [autoFit, fitToBounds]);
+
+  // Runs after every render because `children` carry no information about their size.
+  useLayoutEffect(refitChangedContent);
 
   useEffect(() => {
     if (!autoFit) {
@@ -226,25 +437,90 @@ export function DiagramViewport({
     };
   }, [autoFit, fitToBounds]);
 
+  /** Zooms around a point in client coordinates, by default around the center of the viewport. */
   const zoomBy = useCallback(
-    (factor: number) => {
+    (factor: number, clientPoint?: PointerPosition) => {
+      const viewportEl = viewportRef.current;
+      if (viewportEl === null) {
+        return;
+      }
       userInteractedRef.current = true;
-      setScale((prev) => Number(clamp(prev * factor, minScale, maxScale).toFixed(2)));
+      const rect = viewportEl.getBoundingClientRect();
+      const anchor =
+        clientPoint === undefined
+          ? { x: rect.width / 2, y: rect.height / 2 }
+          : { x: clientPoint.x - rect.left, y: clientPoint.y - rect.top };
+      setView((prev) => zoomAroundPoint(prev, factor, anchor, minScale, maxScale));
     },
     [maxScale, minScale],
   );
 
+  const panBy = useCallback((dx: number, dy: number) => {
+    if (dx === 0 && dy === 0) {
+      return;
+    }
+    userInteractedRef.current = true;
+    setView((prev) => ({ ...prev, offsetX: prev.offsetX + dx, offsetY: prev.offsetY + dy }));
+  }, []);
+
+  // Browsers scroll even hidden overflow to show a focused element. Left like that, "Einpassen"
+  // and the button bar would be off by this distance, so it becomes part of the view.
+  const handleScroll = useCallback(() => {
+    const viewportEl = viewportRef.current;
+    if (viewportEl === null) {
+      return;
+    }
+    const { scrollLeft, scrollTop } = viewportEl;
+    viewportEl.scrollLeft = 0;
+    viewportEl.scrollTop = 0;
+    panBy(-scrollLeft, -scrollTop);
+  }, [panBy]);
+
+  /** Elements beyond the left and top edge are out of reach for scrolling. */
+  const handleCanvasFocus = useCallback(
+    (event: FocusEvent) => {
+      const target = event.target as Element;
+      // Not for a mouse or finger: the element would move away below it.
+      if (!target.matches(":focus-visible")) {
+        return;
+      }
+      // By then the browser has scrolled as far as it can.
+      requestAnimationFrame(() => {
+        const viewportEl = viewportRef.current;
+        // The element can be deleted by now, or the focus is already on the next one.
+        if (viewportEl === null || !target.matches(":focus")) {
+          return;
+        }
+        const area = viewportEl.getBoundingClientRect();
+        const rect = target.getBoundingClientRect();
+        panBy(
+          computeRevealShift(
+            rect.left - area.left,
+            rect.right - area.left,
+            area.width,
+            REVEAL_MARGIN_PX,
+          ),
+          computeRevealShift(
+            rect.top - area.top,
+            rect.bottom - area.top,
+            area.height,
+            REVEAL_MARGIN_PX,
+          ),
+        );
+      });
+    },
+    [panBy],
+  );
+
   const resetView = useCallback(() => {
     userInteractedRef.current = true;
-    setScale(initialScale);
-    setOffset({ x: 0, y: 0 });
+    setView({ scale: initialScale, offsetX: 0, offsetY: 0 });
   }, [initialScale]);
 
   const handleFitClick = useCallback(() => {
     userInteractedRef.current = false;
     if (!fitToBounds()) {
-      setScale(initialScale);
-      setOffset({ x: 0, y: 0 });
+      setView({ scale: initialScale, offsetX: 0, offsetY: 0 });
     }
   }, [fitToBounds, initialScale]);
 
@@ -268,60 +544,151 @@ export function DiagramViewport({
         handleFitClick();
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
-        userInteractedRef.current = true;
-        setOffset((prev) => ({ x: prev.x, y: prev.y + panStep }));
+        panBy(0, panStep);
       } else if (event.key === "ArrowDown") {
         event.preventDefault();
-        userInteractedRef.current = true;
-        setOffset((prev) => ({ x: prev.x, y: prev.y - panStep }));
+        panBy(0, -panStep);
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
-        userInteractedRef.current = true;
-        setOffset((prev) => ({ x: prev.x + panStep, y: prev.y }));
+        panBy(panStep, 0);
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
-        userInteractedRef.current = true;
-        setOffset((prev) => ({ x: prev.x - panStep, y: prev.y }));
+        panBy(-panStep, 0);
       }
     },
-    [handleFitClick, resetView, zoomBy],
+    [handleFitClick, panBy, resetView, zoomBy],
   );
 
   const handleWheel = useCallback(
     (event: WheelEvent) => {
       event.preventDefault();
-      zoomBy(event.deltaY < 0 ? 1.1 : 1 / 1.1);
+      const isSwiping = event.timeStamp - lastSwipeTimeRef.current < SWIPE_EVENT_GAP_MS;
+      const action = resolveDiagramWheelAction(event, isSwiping);
+      if (action.kind === "zoom") {
+        zoomBy(action.factor, { x: event.clientX, y: event.clientY });
+      } else {
+        lastSwipeTimeRef.current = event.timeStamp;
+        panBy(action.dx, action.dy);
+      }
     },
-    [zoomBy],
+    [panBy, zoomBy],
   );
 
-  const handlePointerDown = useCallback((event: PointerEvent) => {
-    const target = event.currentTarget as HTMLDivElement | null;
-    dragOrigin.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-    if (target !== null && typeof target.setPointerCapture === "function") {
-      target.setPointerCapture(event.pointerId);
-    }
-  }, []);
-
-  const handlePointerMove = useCallback((event: PointerEvent) => {
-    const origin = dragOrigin.current;
-    if (origin === null || origin.pointerId !== event.pointerId) {
+  // Safari on macOS reports trackpad pinches as its own gesture events instead of wheel events
+  // and zooms the page unless they are cancelled. JSX has no props for them.
+  useEffect(() => {
+    const viewportEl = viewportRef.current;
+    if (viewportEl === null) {
       return;
     }
-    const dx = event.clientX - origin.x;
-    const dy = event.clientY - origin.y;
-    if (dx !== 0 || dy !== 0) {
-      userInteractedRef.current = true;
+    let previousScale = 1;
+    const handleGesture = (event: Event) => {
+      event.preventDefault();
+      const { scale, clientX, clientY } = event as SafariGestureEvent;
+      // On touch screens the same gesture also arrives as pointer events, which already zoom.
+      if (event.type === "gesturechange" && pointersRef.current.size === 0) {
+        zoomBy(scale / previousScale, { x: clientX, y: clientY });
+      }
+      previousScale = scale;
+    };
+    viewportEl.addEventListener("gesturestart", handleGesture);
+    viewportEl.addEventListener("gesturechange", handleGesture);
+    return () => {
+      viewportEl.removeEventListener("gesturestart", handleGesture);
+      viewportEl.removeEventListener("gesturechange", handleGesture);
+    };
+  }, [zoomBy]);
+
+  // Pointers are tracked in the capture phase so that a pinch also works when a finger
+  // lands on a diagram element that handles (and stops) pointer events itself.
+  const handlePointerDownCapture = useCallback((event: PointerEvent) => {
+    if (
+      event.button !== 0 || // always 0 for fingers
+      controlsRef.current?.contains(event.target as Node | null) === true
+    ) {
+      return;
     }
-    dragOrigin.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-    setOffset((prev) => ({ x: prev.x + dx, y: prev.y + dy }));
+    const pointers = pointersRef.current;
+    if (event.isPrimary) {
+      // A primary pointer starts a new gesture; drop pointers whose release was never seen.
+      pointers.clear();
+      isMovingViewRef.current = false;
+      pressedPointerRef.current = null;
+    }
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size > 1) {
+      pressedPointerRef.current = null;
+      isMovingViewRef.current = true;
+      event.stopPropagation();
+      // An element that is being dragged loses its finger and can break off the drag.
+      for (const pointerId of pointers.keys()) {
+        viewportRef.current?.setPointerCapture(pointerId);
+      }
+    }
   }, []);
 
-  const endPan = useCallback((event: PointerEvent) => {
-    if (dragOrigin.current?.pointerId === event.pointerId) {
-      dragOrigin.current = null;
+  const handlePointerDown = useCallback((event: PointerEvent) => {
+    if (!pointersRef.current.has(event.pointerId)) {
+      return;
     }
+    isMovingViewRef.current = true;
+    pressedPointerRef.current = event.pointerId;
   }, []);
+
+  /** Several events lead here, because the release itself can stay unseen. */
+  const handlePointerEndCapture = useCallback(
+    (event: PointerEvent) => {
+      if (event.type === "lostpointercapture" && event.target !== event.currentTarget) {
+        return; // the viewport has taken the pointer over from a diagram element
+      }
+      const pointers = pointersRef.current;
+      if (pointers.delete(event.pointerId) && pointers.size === 0) {
+        isMovingViewRef.current = false;
+        refitChangedContent();
+      }
+    },
+    [refitChangedContent],
+  );
+
+  const handlePointerMoveCapture = useCallback(
+    (event: PointerEvent) => {
+      if (event.buttons === 0) {
+        handlePointerEndCapture(event);
+        return;
+      }
+      const pointers = pointersRef.current;
+      const position = pointers.get(event.pointerId);
+      if (position === undefined) {
+        return;
+      }
+      if (pressedPointerRef.current === event.pointerId) {
+        if (
+          Math.hypot(event.clientX - position.x, event.clientY - position.y) < PAN_THRESHOLD_PX
+        ) {
+          return;
+        }
+        pressedPointerRef.current = null;
+        // Not before: a captured pointer clicks on the viewport instead of the element below it.
+        // Touch pointers are already captured by the element they went down on.
+        const target = event.target as Element;
+        if (!target.hasPointerCapture(event.pointerId)) {
+          viewportRef.current?.setPointerCapture(event.pointerId);
+        }
+      }
+      const before = measurePointers(pointers);
+      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (!isMovingViewRef.current) {
+        return;
+      }
+      event.stopPropagation();
+      const after = measurePointers(pointers);
+      if (before.spread > 0 && after.spread > 0) {
+        zoomBy(after.spread / before.spread, before);
+      }
+      panBy(after.x - before.x, after.y - before.y);
+    },
+    [handlePointerEndCapture, panBy, zoomBy],
+  );
 
   return (
     <div
@@ -332,13 +699,18 @@ export function DiagramViewport({
       tabIndex={0}
       onKeyDown={handleKeyDown}
       onWheel={handleWheel}
+      onScroll={handleScroll}
+      onPointerDownCapture={handlePointerDownCapture}
       onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={endPan}
-      onPointerCancel={endPan}
-      onLostPointerCapture={endPan}
+      onPointerMoveCapture={handlePointerMoveCapture}
+      onPointerUpCapture={handlePointerEndCapture}
+      onPointerCancelCapture={handlePointerEndCapture}
+      onLostPointerCaptureCapture={handlePointerEndCapture}
+      // Without capture the release outside of the viewport would never be seen
+      onPointerLeave={handlePointerEndCapture}
     >
       <div
+        ref={controlsRef}
         class="oide-diagram-controls"
         role="toolbar"
         aria-label="Diagramm-Steuerung"
@@ -375,14 +747,15 @@ export function DiagramViewport({
           aria-label="Ansicht zurücksetzen"
           onClick={resetView}
         >
-          {Math.round(scale * 100)}% ↺
+          {Math.round(view.scale * 100)}% ↺
         </button>
       </div>
       <div
         ref={canvasRef}
         class="oide-diagram-canvas"
+        onFocusCapture={handleCanvasFocus}
         style={{
-          transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
+          transform: `translate(${view.offsetX}px, ${view.offsetY}px) scale(${view.scale})`,
         }}
       >
         {children}

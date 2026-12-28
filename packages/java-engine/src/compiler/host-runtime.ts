@@ -38,7 +38,8 @@ import {
   type WrappedValue,
 } from "./host-wrappers.js";
 import { copyText } from "./java-chars.js";
-import { displayThrowableName } from "../semantics/java-throwables.js";
+import type { CompiledJavaArtifact } from "./compiler.js";
+import { runtimeClassNameOf } from "./qualified-names.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -202,37 +203,38 @@ export const HostId = {
   EXCEPTION_CAPTURE_TRACE: 155,
   EXCEPTION_CLASS_NAME: 156,
   EXCEPTION_PRINT_TRACE: 157,
-  BOX_LONG: 158,
-  BOX_DOUBLE: 159,
-  BOX_CHAR: 160,
-  BOX_BOOLEAN: 161,
-  UNBOX_LONG: 162,
-  UNBOX_DOUBLE: 163,
-  UNBOX_CHAR: 164,
-  UNBOX_BOOLEAN: 165,
-  NUMBER_INT_VALUE: 166,
-  NUMBER_LONG_VALUE: 167,
-  NUMBER_DOUBLE_VALUE: 168,
-  COMPARE_OBJECTS: 169,
-  COMPARE_INTS: 170,
-  COMPARE_LONGS: 171,
-  COMPARE_CHARS: 172,
-  COMPARE_DOUBLES: 173,
-  LONG_PARSE_LONG: 174,
-  BOOLEAN_PARSE_BOOLEAN: 175,
-  TRAP_CONCURRENT_MODIFICATION: 176,
-  TRAP_UNSUPPORTED_OPERATION: 177,
-  TRAP_MISSING_ELEMENT: 178,
-  TRAP_WRONG_STATE: 179,
-  BOX_BYTE: 180,
-  BOX_SHORT: 181,
-  UNBOX_BYTE: 182,
-  UNBOX_SHORT: 183,
-  BYTE_PARSE_BYTE: 184,
-  SHORT_PARSE_SHORT: 185,
-  REQUIRE_NON_NULL: 186,
-  MATH_ROUND_WHOLE: 187,
-  HOST_COUNT: 188,
+  TRAP_ARRAY_STORE: 158,
+  BOX_LONG: 159,
+  BOX_DOUBLE: 160,
+  BOX_CHAR: 161,
+  BOX_BOOLEAN: 162,
+  UNBOX_LONG: 163,
+  UNBOX_DOUBLE: 164,
+  UNBOX_CHAR: 165,
+  UNBOX_BOOLEAN: 166,
+  NUMBER_INT_VALUE: 167,
+  NUMBER_LONG_VALUE: 168,
+  NUMBER_DOUBLE_VALUE: 169,
+  COMPARE_OBJECTS: 170,
+  COMPARE_INTS: 171,
+  COMPARE_LONGS: 172,
+  COMPARE_CHARS: 173,
+  COMPARE_DOUBLES: 174,
+  LONG_PARSE_LONG: 175,
+  BOOLEAN_PARSE_BOOLEAN: 176,
+  TRAP_CONCURRENT_MODIFICATION: 177,
+  TRAP_UNSUPPORTED_OPERATION: 178,
+  TRAP_MISSING_ELEMENT: 179,
+  TRAP_WRONG_STATE: 180,
+  BOX_BYTE: 181,
+  BOX_SHORT: 182,
+  UNBOX_BYTE: 183,
+  UNBOX_SHORT: 184,
+  BYTE_PARSE_BYTE: 185,
+  SHORT_PARSE_SHORT: 186,
+  REQUIRE_NON_NULL: 187,
+  MATH_ROUND_WHOLE: 188,
+  HOST_COUNT: 189,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -432,7 +434,7 @@ const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
-  classNamesById: readonly string[],
+  { classNamesById, runtimeNames }: Pick<CompiledJavaArtifact, "classNamesById" | "runtimeNames">,
   options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
   let stringTable: string[] = [...initialStringLiterals];
@@ -699,16 +701,15 @@ export function createJavaHostRuntime(
       }
       const wrapped = readWrapped(rec);
       if (wrapped !== null) return wrappedText(wrapped);
-      const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
-      return `${displayThrowableName(clsName)}@${objId.toString(16)}`;
     }
-    return `[Array@${objId.toString(16)}]`;
+    return `${runtimeClassNameOf(rec, runtimeNames)}@${objId.toString(16)}`;
   }
 
   const hostFunctions: HostFunction[] = new Array<HostFunction>(HostId.HOST_COUNT);
 
   const textFunctions = createTextHostFunctions({
     classNamesById,
+    runtimeNames,
     randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
     allocString: allocStringObj,
     readString: readStringOrNull,
@@ -1155,6 +1156,15 @@ export function createJavaHostRuntime(
     };
   };
 
+  hostFunctions[HostId.TRAP_ARRAY_STORE] = (ctx) => {
+    return {
+      kind: "trap",
+      trapKind: VmTrapKind.ArrayStoreException,
+      message: "ArrayStoreException",
+      ...(exceptionHost !== null ? { javaMessage: exceptionHost.classNameOf(ctx.readRefArg(0), ctx.heap) } : {}),
+    };
+  };
+
   hostFunctions[HostId.TRAP_ASSERTION_FAILED] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Assertion failed";
     return { kind: "trap", trapKind: VmTrapKind.AssertionFailedError, message: msg };
@@ -1467,6 +1477,8 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024`,
+        // Too large is a limit of the workshop, 0 and less a mistake as in any other method.
+        isFinal: width >= 1 && height >= 1,
       };
     }
     return guardPortCall(() => {
@@ -1764,6 +1776,7 @@ export function createJavaHostRuntime(
       ? createExceptionHost({
           ...options.exceptions,
           classNamesById,
+          runtimeNames,
           allocString: allocStringObj,
           readString: readStringOrNull,
           writeError: (ctx, text) => writeOutput(ctx, text, stderrChunks),

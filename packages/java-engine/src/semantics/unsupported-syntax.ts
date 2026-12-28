@@ -25,7 +25,81 @@ const LOCAL_TYPE: Finding = {
 };
 
 /** The library of the workshop needs these classes of Java. An own class would take their place there, too. */
-export const RESERVED_CLASS_NAMES: readonly string[] = ["String", "Object", "Integer", "Double", "Math", "System"];
+export const RESERVED_CLASS_NAMES: readonly string[] = [
+  "String", "Object", "Integer", "Double", "Math", "System",
+  // Connect the library with the workshop.
+  "OideInternal", "OideInput", "OideDb", "OideTurtle", "OideGrid", "OidePixel", "OidePlot",
+];
+
+/** Of no use here: there are no threads, files or programs in other languages. */
+export const UNSUPPORTED_MODIFIERS: readonly string[] = ["native", "strictfp", "transient", "volatile"];
+
+const DECLARATIONS: readonly SyntaxKind[] = [
+  SyntaxKind.ClassDecl, SyntaxKind.InterfaceDecl, SyntaxKind.EnumDecl, SyntaxKind.RecordDecl, SyntaxKind.FieldDecl,
+  SyntaxKind.MethodDecl, SyntaxKind.ConstructorDecl, SyntaxKind.LocalVarDeclStmt, SyntaxKind.Parameter,
+];
+
+/** What each annotation can stand in front of. */
+const ANNOTATIONS: ReadonlyMap<string, readonly SyntaxKind[]> = new Map([
+  ["Override", [SyntaxKind.MethodDecl]],
+  ["Deprecated", DECLARATIONS],
+  ["SuppressWarnings", DECLARATIONS],
+  ["SafeVarargs", [SyntaxKind.MethodDecl, SyntaxKind.ConstructorDecl]],
+  ["FunctionalInterface", [SyntaxKind.InterfaceDecl]],
+  ["Test", [SyntaxKind.MethodDecl]],
+  ["BeforeEach", [SyntaxKind.MethodDecl]],
+  ["AfterEach", [SyntaxKind.MethodDecl]],
+]);
+
+/** Nobody may replace the method, and it takes any number of values (JLS §9.6.4.7). */
+function canBeSafe(method: SyntaxNode): boolean {
+  const words = method.children().find((c) => c.kind === SyntaxKind.ModifierList)?.tokens().map((t) => t.text) ?? [];
+  const isFixed = method.kind === SyntaxKind.ConstructorDecl || ["static", "final", "private"].some((word) => words.includes(word));
+  const params = method.children().find((c) => c.kind === SyntaxKind.ParameterList)?.children() ?? [];
+  return isFixed && params.some((param) => hasToken(param, TokenKind.Ellipsis));
+}
+
+/** Only the usual forms: `@Override`, `@SuppressWarnings("unused")` and `@SuppressWarnings({"a", "b"})`. */
+function checkAnnotation(annotation: SyntaxNode): Finding | null {
+  const nameOf = (node: SyntaxNode): string => {
+    const path = node.children().find((c) => c.kind === SyntaxKind.QualifiedName)?.tokens().map((t) => t.text) ?? [];
+    const name = path.at(-1) ?? "";
+    // The package may stand in front: `@org.junit.jupiter.api.Test`.
+    const packageName = /^(?:Test|BeforeEach|AfterEach)$/.test(name) ? "org.junit.jupiter.api" : "java.lang";
+    return path.slice(0, -2).join("") === packageName && ANNOTATIONS.has(name) ? name : path.join("");
+  };
+  const name = nameOf(annotation);
+  const places = ANNOTATIONS.get(name);
+  // The parser reports an `@` without a name.
+  if (name === "") return null;
+  if (places === undefined) {
+    return {
+      feature: `'@${name}'`,
+      advice: "Prüfe die Schreibweise, oder lass die Annotation weg. Hier gibt es '@Override', '@Deprecated', '@FunctionalInterface', '@SafeVarargs', '@SuppressWarnings' und in Tests '@Test', '@BeforeEach' und '@AfterEach'.",
+    };
+  }
+  const list = annotation.parent;
+  const owner = list?.kind === SyntaxKind.ModifierList ? list.parent : null;
+  if (!owner || !places.includes(owner.kind)) return { feature: `'@${name}' an dieser Stelle`, advice: "Lass die Annotation hier weg." };
+  if (list!.children().find((c) => c.kind === SyntaxKind.Annotation && nameOf(c) === name) !== annotation) {
+    return { feature: `'@${name}' mehrfach vor derselben Stelle`, advice: "Schreibe die Annotation nur einmal." };
+  }
+  if (/^(?:Before|After)Each$/.test(name) && owner.children().some((c) => c.kind === SyntaxKind.ParameterList && c.children().length > 0)) {
+    return { feature: `Parameter bei einer Methode mit '@${name}'`, advice: "Lass die Klammern hinter dem Namen der Methode leer." };
+  }
+  if (name === "SafeVarargs" && !canBeSafe(owner)) {
+    return { feature: "'@SafeVarargs' an dieser Stelle", advice: "Die Annotation geht nur bei Konstruktoren und bei 'static', 'final' oder 'private' Methoden mit beliebig vielen Werten (...)." };
+  }
+  const values = annotation.children().find((c) => c.kind === SyntaxKind.AnnotationArgumentList);
+  if (name !== "SuppressWarnings") {
+    return values === undefined ? null : { feature: `Angaben in Klammern hinter '@${name}'`, advice: `Schreibe nur '@${name}'.` };
+  }
+  const isText = (node: SyntaxNode): boolean => node.kind === SyntaxKind.LiteralExpr && hasToken(node, TokenKind.StringLiteral);
+  const [value, ...others] = values?.children() ?? [];
+  const isUsual = value !== undefined && others.length === 0 && !hasToken(values!, TokenKind.Assign) &&
+    (isText(value) || (value.kind === SyntaxKind.ArrayInitializer && value.children().every(isText)));
+  return isUsual ? null : { feature: `'@${name}' in dieser Form`, advice: `Schreibe einen Text in die Klammern, zum Beispiel '@${name}("unused")'.` };
+}
 
 function checkTypeName(declaration: SyntaxNode, reservedNames: readonly string[]): Finding | null {
   const name = declaration
@@ -34,7 +108,7 @@ function checkTypeName(declaration: SyntaxNode, reservedNames: readonly string[]
   if (name === undefined) return null;
   return {
     feature: `eine eigene Klasse mit dem Namen '${name}'`,
-    advice: "So heißt schon eine Klasse von Java. Gib deiner Klasse einen anderen Namen.",
+    advice: `So heißt schon eine Klasse ${name.startsWith("Oide") ? "der Werkstatt" : "von Java"}. Gib deiner Klasse einen anderen Namen.`,
   };
 }
 
@@ -107,19 +181,39 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       if (parent?.kind === SyntaxKind.Block || parent?.kind === SyntaxKind.SwitchRule) return LOCAL_TYPE;
       return checkTypeName(node, reservedNames);
 
+    case SyntaxKind.Annotation:
+      return checkAnnotation(node);
+
+    case SyntaxKind.ModifierList: {
+      const word = node.tokens().find((t) => UNSUPPORTED_MODIFIERS.includes(t.text))?.text;
+      return word === undefined ? null : { feature: `'${word}'`, advice: "Lass das Wort weg." };
+    }
+
+    case SyntaxKind.MethodDecl:
+      if (hasToken(node, TokenKind.LBracket)) {
+        return { feature: "eckige Klammern hinter den Parametern einer Methode", advice: "Schreibe sie hinter den Typ, zum Beispiel 'int[] werte()'." };
+      }
+      return null;
+
     case SyntaxKind.ConstructorDecl:
       if (!hasChild(node, SyntaxKind.TypeParameterList)) return null;
-      return {
-        feature: "Konstruktoren mit eigenem Typparameter (<T>)",
-        advice: "Schreibe den Typparameter hinter den Namen der Klasse.",
-      };
+      return { feature: "Konstruktoren mit eigenem Typparameter (<T>)", advice: "Schreibe den Typparameter hinter den Namen der Klasse." };
 
-    case SyntaxKind.TypeParameter:
+    case SyntaxKind.TypeParameter: {
+      const name = node.tokens().find((t) => t.kind === TokenKind.Identifier)?.text;
+      if (name === "String" || name === "Object") {
+        return { feature: `einen Typparameter mit dem Namen '${name}'`, advice: `Er würde die Klasse '${name}' verdecken. Nimm einen anderen Namen, zum Beispiel 'T'.` };
+      }
       if (!hasToken(node, TokenKind.Amp)) return null;
       return {
         feature: "mehrere Schranken für einen Typparameter (&)",
         advice: "Nenne hinter 'extends' nur einen Typ.",
       };
+    }
+
+    case SyntaxKind.Parameter:
+      if (!hasToken(node, TokenKind.ThisKeyword)) return null;
+      return { feature: "'this' als Parameter", advice: "Lass ihn weg. Das Objekt heißt in der Methode immer 'this'." };
 
     case SyntaxKind.PrimitiveType:
       return hasToken(node, TokenKind.FloatKeyword)

@@ -6,13 +6,53 @@ import type {
 } from "@oide/contracts";
 import {
   applyUpdatedWebProjectFiles,
+  beamerOptOutAfterEdit,
+  buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
+  replaceBlockedReasonDe,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+
+describe("beamerOptOutAfterEdit", () => {
+  it("keeps the setting for separate web files and reads it from a stored project", () => {
+    expect(beamerOptOutAfterEdit("web", "<h1></h1>", true)).toBe(true);
+    expect(beamerOptOutAfterEdit("web", "<h1></h1>", false)).toBe(false);
+    const stored = (showcaseOptOut: boolean) =>
+      JSON.stringify({ schema: "oide.web.v1", meta: { showcaseOptOut } });
+    expect(beamerOptOutAfterEdit("web", stored(true), false)).toBe(true);
+    expect(beamerOptOutAfterEdit("web", stored(false), true)).toBe(false);
+  });
+});
+
+describe("buildPythonDataFiles", () => {
+  it("passes the JSON files that the grader would pass, without hidden ones", () => {
+    const file = (path: string, hiddenFromStudents?: boolean): WorkspaceFile => ({
+      id: path,
+      path,
+      content: `Inhalt von ${path}`,
+      version: 1,
+      contentSha256: "a".repeat(64),
+      updatedAt: "2026-12-12T10:00:00.000Z",
+      ...(hiddenFromStudents !== undefined ? { hiddenFromStudents } : {}),
+    });
+    expect(
+      buildPythonDataFiles([
+        file("main.py"),
+        file("level.grid.json"),
+        file("offen.json", false),
+        file("geheim.grid.json", true),
+        file("hidden_tests/welt.json"),
+      ]),
+    ).toEqual({
+      "level.grid.json": "Inhalt von level.grid.json",
+      "offen.json": "Inhalt von offen.json",
+    });
+  });
+});
 
 const SAMPLE_WEB_DOC = JSON.stringify(
   {
@@ -30,6 +70,15 @@ const SAMPLE_WEB_DOC = JSON.stringify(
 );
 
 describe("ide-integration-helpers", () => {
+  it("offers replacing only where the search sees the text that learners edit", () => {
+    for (const kind of ["blocks", "automata", "struktogramm"] as const) {
+      expect(replaceBlockedReasonDe(kind)).toContain("Ersetzen ausgeschaltet");
+    }
+    for (const kind of ["java", "python", "sql", "web"] as const) {
+      expect(replaceBlockedReasonDe(kind)).toBeNull();
+    }
+  });
+
   describe("buildSearchableProjectFiles", () => {
     it("extracts individual files from a serialized oide.web.v1 document", () => {
       const files = buildSearchableProjectFiles({
@@ -59,6 +108,54 @@ describe("ide-integration-helpers", () => {
       });
 
       expect(files.every((f) => f.readOnly === true)).toBe(true);
+    });
+
+    it("locks a damaged web project, so that replacing leaves it alone", () => {
+      const file = (id: string, path: string, content: string): WorkspaceFile => ({
+        id,
+        path,
+        content,
+        version: 1,
+        contentSha256: "a".repeat(64),
+        updatedAt: "2026-12-12T10:00:00.000Z",
+      });
+      const damagedDocs = [
+        SAMPLE_WEB_DOC.slice(0, -5),
+        SAMPLE_WEB_DOC.replace('"entryHtml": "index.html"', '"entryHtml": "fehlt.html"'),
+        SAMPLE_WEB_DOC.replaceAll('"index.html"', '"../index.html"'),
+        SAMPLE_WEB_DOC.replace('"title": "Demo"', '"title": 42'),
+        JSON.stringify({ ...JSON.parse(SAMPLE_WEB_DOC), files: [] }),
+      ];
+      for (const damaged of damagedDocs) {
+        const files = buildSearchableProjectFiles({
+          moduleKind: "web",
+          source: damaged,
+          activeFilePath: "project.web.json",
+          activeFileId: "f1",
+          workspaceFiles: [
+            file("f1", "project.web.json", damaged),
+            file("f2", "style.css", "h1 {}"),
+          ],
+          guestJavaFiles: [],
+          isWorkspaceFrozen: false,
+        });
+        expect(files.map((f) => [f.path, f.isLocked === true])).toEqual([
+          ["project.web.json", true],
+          ["style.css", false],
+        ]);
+        expect(applyUpdatedWebProjectFiles(damaged, files)).toBeNull();
+
+        const [draft] = buildSearchableProjectFiles({
+          moduleKind: "web",
+          source: damaged,
+          activeFilePath: "project.web.json",
+          activeFileId: null,
+          workspaceFiles: [],
+          guestJavaFiles: [],
+          isWorkspaceFrozen: false,
+        });
+        expect(draft?.isLocked).toBe(true);
+      }
     });
 
     it("merges unsaved RAM edits for the active workspace file and excludes hidden tests", () => {

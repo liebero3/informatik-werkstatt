@@ -6,26 +6,14 @@
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
  */
 
-import {
-  functionInterfaceNames,
-  getFunctionsSource,
-  qualifiedFunctionInterfaceName,
-  usesFunctions,
-} from "./java-functions.js";
-import { qualifiedThrowableName, withLibraryNames } from "./java-throwables.js";
+import { functionInterfaceNames, getFunctionsSource, qualifiedFunctionInterfaceName, usesFunctions } from "./java-functions.js";
+import { withLibraryNames } from "./java-throwables.js";
 
 export const INTERFACES_URI = "stdlib:///lang/Interfaces.java";
 
-const PACKAGES = {
-  Comparable: "java.lang",
-  Iterable: "java.lang",
-  Iterator: "java.util",
-  Collection: "java.util",
-  Set: "java.util",
-  Map: "java.util",
-  Entry: "java.util.Map",
-} as const;
-export type JavaInterfaceName = keyof typeof PACKAGES;
+/** Their packages are in `LIBRARY_PACKAGES`. */
+export const JAVA_INTERFACES = ["Comparable", "Iterable", "Iterator", "Collection", "Set", "Map", "Entry"] as const;
+export type JavaInterfaceName = (typeof JAVA_INTERFACES)[number];
 
 /** Methods that take functions. Programs without functions do not get them. */
 const FUNCTION_PARTS = {
@@ -122,7 +110,7 @@ public interface Map<K, V> {
 `;
 
 export function isJavaInterface(name: string): name is JavaInterfaceName {
-  return Object.hasOwn(PACKAGES, name);
+  return (JAVA_INTERFACES as readonly string[]).includes(name);
 }
 
 /** Also `Runnable`, `Comparator` and the interfaces of `java.util.function`. */
@@ -135,19 +123,6 @@ export function isImplementableInterface(name: string): boolean {
   return !["Collection", "Set", "Map"].includes(name);
 }
 
-/** `Iterator` -> `java.util.Iterator`; `null` for classes that are not in this file. */
-export function qualifiedInterfaceName(name: string): string | null {
-  if (!isJavaInterface(name)) return qualifiedFunctionInterfaceName(name);
-  return name === "Entry" ? "java.util.Map$Entry" : `${PACKAGES[name]}.${name}`;
-}
-
-/** `text` with library classes that own classes hide under their full name: `java.lang.Exception`. */
-export function withQualifiedNames(text: string): string {
-  return text.replace(/\$Java\$(\w+)/g, (_, name: string) => {
-    return qualifiedThrowableName(name) ?? qualifiedInterfaceName(name)?.replace("$", ".") ?? name;
-  });
-}
-
 /** Whether a program with this file needs the interfaces of the collections; every enum is a `Comparable`. */
 function usesCollections(source: string): boolean {
   return /\b(?:Comparable|Iterable|Iterator|Collection|Set|Map|enum)\b/.test(source);
@@ -157,6 +132,11 @@ interface LibraryInterfaces {
   readonly source: string;
   /** `Comparable`, `Iterable` and the other interfaces of the collections are there. */
   readonly hasCollections: boolean;
+}
+
+/** The names of all interfaces the library can add to a program. */
+export function libraryInterfaceNames(): readonly string[] {
+  return [...JAVA_INTERFACES, ...functionInterfaceNames()];
 }
 
 /**
@@ -171,14 +151,10 @@ export function getLibraryInterfaces(
   const sources = files.map(({ source }) => source);
   let functions = getFunctionsSource(sources);
   const hasCollections = [...sources, functions].some(usesCollections);
-  if (!hasCollections) return { source: withLibraryInterfaces(functions, ownClassNames), hasCollections };
+  const withOwnNames = (source: string): string => withLibraryNames(source, libraryInterfaceNames(), ownClassNames);
+  if (!hasCollections) return { source: withOwnNames(functions), hasCollections };
   let collections = COLLECTIONS_SOURCE;
   if (hasFunctions) functions = getFunctionsSource([...sources, collections]);
   else for (const part of Object.values(FUNCTION_PARTS)) collections = collections.replace(part, "");
-  return { source: withLibraryInterfaces(collections + functions, ownClassNames), hasCollections };
-}
-
-/** Library `source` in which an interface keeps its meaning although an own class has the same name. */
-export function withLibraryInterfaces(source: string, ownClassNames: ReadonlySet<string>): string {
-  return withLibraryNames(source, [...Object.keys(PACKAGES), ...functionInterfaceNames()], ownClassNames);
+  return { source: withOwnNames(collections + functions), hasCollections };
 }

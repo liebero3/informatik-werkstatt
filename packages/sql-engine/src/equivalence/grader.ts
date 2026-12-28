@@ -1,8 +1,9 @@
 import type { DiagnosticItem, GraderResult, GraderTestCaseResult } from "@oide/contracts";
-import { openSealedMemoryDb } from "../lockdown/sealed-memory-db.js";
+import { toSqlRow } from "../lockdown/result-table.js";
+import { openSealedMemoryDb, readQueryTable } from "../lockdown/sealed-memory-db.js";
 import { checkSqlProfile, type SqlProfile } from "../profile/abitur-nrw.js";
 import { splitSqlStatements, tokenizeSql } from "../profile/sql-splitter.js";
-import type { SqlRow } from "../schema/introspect.js";
+import type { SqlQueryTable, SqlRow } from "../schema/introspect.js";
 
 const FLOAT_TOLERANCE = 1e-9;
 const MAX_DIFF_SAMPLES = 3;
@@ -42,6 +43,8 @@ export interface SqlDatasetGradeResult {
   readonly passed: boolean;
   readonly durationMs: number;
   readonly messageDe: string;
+  /** The reference itself failed on this dataset, so this says nothing about the learner's query. */
+  readonly referenceFailed?: true;
   readonly diff?: SqlDatasetDiffSummary;
 }
 
@@ -49,11 +52,11 @@ export interface SqlEquivalenceGradeReport extends GraderResult {
   readonly datasets: readonly SqlDatasetGradeResult[];
 }
 
-interface QueryExecutionOutput {
-  readonly columns: readonly string[];
-  readonly rows: readonly SqlRow[];
+interface QueryExecutionOutput extends SqlQueryTable {
   readonly truncated: boolean;
 }
+
+const EMPTY_OUTPUT: QueryExecutionOutput = { columns: [], sqlNames: [], rows: [], truncated: false };
 
 function executeScriptAndCaptureLast(seedSql: string, querySql: string, maxRows: number): QueryExecutionOutput {
   const db = openSealedMemoryDb();
@@ -64,7 +67,7 @@ function executeScriptAndCaptureLast(seedSql: string, querySql: string, maxRows:
 
     const statements = splitSqlStatements(querySql);
     if (statements.length === 0) {
-      return { columns: [], rows: [], truncated: false };
+      return EMPTY_OUTPUT;
     }
 
     for (let i = 0; i < statements.length - 1; i += 1) {
@@ -73,17 +76,14 @@ function executeScriptAndCaptureLast(seedSql: string, querySql: string, maxRows:
 
     const lastSql = statements[statements.length - 1]!.sql;
     const stmt = db.prepare(lastSql);
-    const meta = stmt.columns();
-    if (meta.length === 0) {
+    if (stmt.columns().length === 0) {
       stmt.run();
-      return { columns: [], rows: [], truncated: false };
+      return EMPTY_OUTPUT;
     }
 
-    const allRows = stmt.all();
-    const truncated = allRows.length > maxRows;
-    const rows = truncated ? allRows.slice(0, maxRows) : allRows;
-    const columns = meta.map((c) => c.name);
-    return { columns, rows, truncated };
+    const table = readQueryTable(stmt);
+    const truncated = table.rows.length > maxRows;
+    return { ...table, rows: truncated ? table.rows.slice(0, maxRows) : table.rows, truncated };
   } finally {
     db.close();
   }
@@ -180,11 +180,8 @@ function rowSortKey(row: readonly CanonicalCell[]): string {
   return row.map(cellSortKey).join("\u001f");
 }
 
-function extractCanonicalRows(
-  rows: readonly SqlRow[],
-  columns: readonly string[],
-): CanonicalCell[][] {
-  return rows.map((row) => columns.map((col) => normalizeCell(row[col])));
+function extractCanonicalRows(rows: SqlQueryTable["rows"]): CanonicalCell[][] {
+  return rows.map((cells) => cells.map(normalizeCell));
 }
 
 interface CompareOutcome {
@@ -222,7 +219,7 @@ function compareResults(
   const colNameMismatch =
     !columnAliasInsensitive &&
     !colCountMismatch &&
-    expected.columns.some((col, idx) => col.toLowerCase() !== actual.columns[idx]!.toLowerCase());
+    expected.sqlNames.some((col, idx) => col.toLowerCase() !== actual.sqlNames[idx]!.toLowerCase());
 
   if (colCountMismatch || colNameMismatch) {
     const diff: SqlDatasetDiffSummary = {
@@ -236,13 +233,13 @@ function compareResults(
     const msg = hidden
       ? "Die Spaltenstruktur deiner Abfrage stimmt im verdeckten Testdatensatz nicht mit der Lösung überein."
       : colCountMismatch
-        ? `Falsche Spaltenanzahl: erwartet ${expected.columns.length} Spalte(n) (${expected.columns.join(", ")}), erhalten ${actual.columns.length} Spalte(n).`
-        : `Spaltennamen weichen ab: erwartet (${expected.columns.join(", ")}), erhalten (${actual.columns.join(", ")}).`;
+        ? `Falsche Spaltenanzahl: erwartet ${expected.columns.length} Spalte(n) (${expected.sqlNames.join(", ")}), erhalten ${actual.columns.length} Spalte(n).`
+        : `Spaltennamen weichen ab: erwartet (${expected.sqlNames.join(", ")}), erhalten (${actual.sqlNames.join(", ")}).`;
     return { passed: false, diff, messageDe: msg };
   }
 
-  const expCanon = extractCanonicalRows(expected.rows, expected.columns);
-  const actCanon = extractCanonicalRows(actual.rows, actual.columns);
+  const expCanon = extractCanonicalRows(expected.rows);
+  const actCanon = extractCanonicalRows(actual.rows);
 
   if (orderSensitive) {
     let exactMatch = expCanon.length === actCanon.length;
@@ -271,7 +268,7 @@ function compareResults(
     }
 
     // Check if multiset matches (then it is purely an ORDER BY mismatch)
-    const multiset = diffMultiset(expCanon, actCanon, expected.rows, actual.rows, hidden);
+    const multiset = diffMultiset(expCanon, actCanon, expected, actual, hidden);
     const isOrderOnly = multiset.missingRowCount === 0 && multiset.extraRowCount === 0;
     const diff: SqlDatasetDiffSummary = {
       ...multiset,
@@ -286,7 +283,7 @@ function compareResults(
   }
 
   // Order-insensitive multiset comparison
-  const multiset = diffMultiset(expCanon, actCanon, expected.rows, actual.rows, hidden);
+  const multiset = diffMultiset(expCanon, actCanon, expected, actual, hidden);
   const passed = multiset.missingRowCount === 0 && multiset.extraRowCount === 0;
   return {
     passed,
@@ -300,13 +297,13 @@ function compareResults(
 function diffMultiset(
   expCanon: readonly (readonly CanonicalCell[])[],
   actCanon: readonly (readonly CanonicalCell[])[],
-  expRows: readonly SqlRow[],
-  actRows: readonly SqlRow[],
+  expected: SqlQueryTable,
+  actual: SqlQueryTable,
   hidden: boolean,
 ): SqlDatasetDiffSummary {
   interface BucketEntry {
     readonly cells: readonly CanonicalCell[];
-    readonly row: SqlRow;
+    readonly row: readonly unknown[];
     matched: boolean;
   }
 
@@ -317,7 +314,7 @@ function diffMultiset(
   for (let j = 0; j < actCanon.length; j += 1) {
     const cells = actCanon[j]!;
     const key = rowSortKey(cells);
-    const entry: BucketEntry = { cells, row: actRows[j]!, matched: false };
+    const entry: BucketEntry = { cells, row: actual.rows[j]!, matched: false };
     let bucket = actBuckets.get(key);
     if (bucket === undefined) {
       bucket = [];
@@ -329,7 +326,7 @@ function diffMultiset(
     }
   }
 
-  const missingRows: SqlRow[] = [];
+  const missingRows: (readonly unknown[])[] = [];
 
   for (let i = 0; i < expCanon.length; i += 1) {
     const cells = expCanon[i]!;
@@ -359,11 +356,11 @@ function diffMultiset(
     }
 
     if (!found) {
-      missingRows.push(expRows[i]!);
+      missingRows.push(expected.rows[i]!);
     }
   }
 
-  const extraRows: SqlRow[] = [];
+  const extraRows: (readonly unknown[])[] = [];
   for (const bucket of actBuckets.values()) {
     for (const entry of bucket) {
       if (!entry.matched) {
@@ -372,18 +369,21 @@ function diffMultiset(
     }
   }
 
+  const sample = (table: SqlQueryTable, rows: SqlQueryTable["rows"]): readonly SqlRow[] =>
+    rows.slice(0, MAX_DIFF_SAMPLES).map((cells) => toSqlRow(table.columns, cells));
+
   return {
-    expectedRowCount: expRows.length,
-    actualRowCount: actRows.length,
+    expectedRowCount: expected.rows.length,
+    actualRowCount: actual.rows.length,
     missingRowCount: missingRows.length,
     extraRowCount: extraRows.length,
     columnMismatch: false,
     orderMismatch: false,
     ...(!hidden && missingRows.length > 0
-      ? { sampleMissingRows: missingRows.slice(0, MAX_DIFF_SAMPLES) }
+      ? { sampleMissingRows: sample(expected, missingRows) }
       : {}),
     ...(!hidden && extraRows.length > 0
-      ? { sampleExtraRows: extraRows.slice(0, MAX_DIFF_SAMPLES) }
+      ? { sampleExtraRows: sample(actual, extraRows) }
       : {}),
   };
 }
@@ -475,12 +475,16 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
     let expected: QueryExecutionOutput;
     try {
       expected = executeScriptAndCaptureLast(ds.seedSql, request.referenceSql, maxRows);
+      if (isHidden && expected.columns.length === 0) {
+        throw new Error("Die Referenzlösung liefert kein Ergebnis.");
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       datasetResults.push({
         name: ds.name,
         hidden: isHidden,
         passed: false,
+        referenceFailed: true,
         durationMs: Math.max(0, performance.now() - dsStart),
         messageDe: isHidden
           ? "Fehler bei der Ausführung auf einem verdeckten Prüfdatensatz."

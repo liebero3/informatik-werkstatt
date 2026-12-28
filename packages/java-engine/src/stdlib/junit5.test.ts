@@ -431,6 +431,36 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(runJUnitTests(source).cases.map((c) => c.status)).toEqual(["error", "error"]);
   });
 
+  it("runs only the test classes of the given files, compiled together with the others", () => {
+    const files = [
+      { uri: "ws:///Queue.java", source: "public class Queue { int size() { return 0; } }" },
+      {
+        uri: "ws:///OpenTest.java",
+        source: "class OpenTest { @Test void open() { Assertions.assertEquals(0, new Queue().size()); } }",
+      },
+      {
+        uri: "ws:///OtherTest.java",
+        source: "class OtherTest { @Test void other() { Assertions.assertEquals(1, new Queue().size()); } }",
+      },
+    ];
+    const names = (testFileUris?: ReadonlySet<string>) =>
+      runJUnitTests(files, testFileUris === undefined ? {} : { testFileUris }).cases.map(
+        (c) => `${c.methodName}:${c.status}`,
+      );
+    expect(names()).toEqual(["open:passed", "other:failed"]);
+    expect(names(new Set(["ws:///OpenTest.java"]))).toEqual(["open:passed"]);
+    expect(names(new Set())).toEqual([]);
+  });
+
+  it("runs tests whose annotations name their package", () => {
+    const report = runJUnitTests(`class ATest {
+  int n;
+  @org.junit.jupiter.api.BeforeEach void init() { n = 1; }
+  @org.junit.jupiter.api.Test void one() { Assertions.assertEquals(1, n); }
+}`);
+    expect(report.cases.map((c) => `${c.methodName}:${c.status}`)).toEqual(["one:passed"]);
+  });
+
   it("does not offer a time limit, which tests do not have", () => {
     const source = `import org.junit.jupiter.api.*;
 class T { @Test void ok() { Assertions.assertTrue(true); } }`;
@@ -527,6 +557,19 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     expect(messageOf('() -> { }, () -> "Text"')).toBe(
       "Die Werkstatt unterstützt 'assertThrows' nicht mit diesen Angaben (Class, Lambda-Ausdruck, Lambda-Ausdruck).",
     );
+  });
+
+  it("shows only the error of the test for each name that needs the exception classes", () => {
+    for (const statement of ["assertThrows(A.class, null);", "assertThrowsExactly(A.class, null);", "Executable e = null;"]) {
+      const source = `import org.junit.jupiter.api.Test;
+        import org.junit.jupiter.api.function.Executable;
+        import static org.junit.jupiter.api.Assertions.*;
+        class A { }
+        class ATest { @Test void t() { ${statement} } }`.replace(statement.startsWith("Executable") ? "" : /.*function\.Executable;/, "");
+      const { diagnostics } = runJUnitTests([{ uri: "ws:///ATest.java", source }]);
+      const errors = diagnostics.filter((d) => d.severity === "error").map((d) => `${d.uri} ${d.code}`);
+      expect(errors, statement).toEqual(statement.startsWith("Executable") ? [] : ["ws:///ATest.java J505"]);
+    }
   });
 
   it("finds assertThrows by the rules of Java for names", () => {
@@ -686,6 +729,112 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
         `'${type}' ist keine Ausnahme und kann nicht gefangen werden.`,
       ]);
     }
+  });
+
+  it("names the classes in the messages of assertThrows as JUnit does", () => {
+    expect(
+      outcomes(`
+      static class Leer extends RuntimeException { }
+      static class Wirft implements Executable { public void execute() { throw new Leer(); } }
+      @Test void andere() { assertThrows(IllegalStateException.class, new Wirft()); }
+      @Test void nichts() { assertThrows(Leer.class, new Abheben(5)); }`),
+    ).toEqual({
+      andere: "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <KontoTest.Leer>",
+      nichts: "failed: Expected KontoTest.Leer to be thrown, but nothing was thrown.",
+    });
+  });
+
+  it("assertThrows refuses a type parameter, also next to an own class of the same name", () => {
+    for (const [ownClass, name] of [["", "T"], ["class T extends Exception { }", "T"], ["", "Exception"]] as const) {
+      const { diagnostics } = runJUnitTests([
+        {
+          uri: "ws:///BoxTest.java",
+          source: `import static org.junit.jupiter.api.Assertions.*;
+            ${ownClass}
+            class E implements Executable { public void execute() { } }
+            class Box<${name} extends RuntimeException> { void pruefe() { assertThrows(${name}.class, new E()); } }`,
+        },
+      ]);
+      expect(diagnostics.map((d) => `${d.code} ${d.headline}`)).toEqual([`J505 '${name}' kann nicht gefangen werden.`]);
+    }
+  });
+
+  it("assertThrows refuses a class inside a type parameter", () => {
+    const { diagnostics } = runJUnitTests([
+      {
+        uri: "ws:///BoxTest.java",
+        source: `import static org.junit.jupiter.api.Assertions.*;
+          class T { static class Sub extends RuntimeException { } }
+          class E implements Executable { public void execute() { } }
+          class Bag<S> { void pruefe() { assertThrows(T.Sub.class, new E()); } }
+          class Box<T> { void pruefe() { assertThrows(T.Sub.class, new E()); } }`,
+      },
+    ]);
+    expect(diagnostics.map((d) => `${d.lineCol.start.line} ${d.headline}`)).toEqual([
+      "5 Hier muss eine Klasse stehen, 'T' ist aber ein Typparameter.",
+    ]);
+  });
+
+  it("a type parameter or own class in front hides the Assertions of JUnit, for assertThrows as for all others", () => {
+    const messages = (box: string, call: string): readonly string[] =>
+      runJUnitTests([
+        {
+          uri: "ws:///BoxTest.java",
+          source: `import org.junit.jupiter.api.Assertions;
+            import org.junit.jupiter.api.function.Executable;
+            class E implements Executable { public void execute() { } }
+            class ${box} { void pruefe() { ${call}; } }`,
+        },
+      ]).diagnostics.map((d) => d.headline);
+    for (const call of ["assertThrows(RuntimeException.class, new E())", "assertEquals(1, 1)"]) {
+      expect(messages("Box<Assertions>", `Assertions.${call}`)).toEqual([
+        "Hier muss eine Klasse stehen, 'Assertions' ist aber ein Typparameter.",
+      ]);
+      expect(messages("Box<org>", `org.junit.jupiter.api.Assertions.${call}`)).toEqual([
+        "Hier muss eine Klasse stehen, 'org' ist aber ein Typparameter.",
+      ]);
+      expect(messages("org { } class Box", `org.junit.jupiter.api.Assertions.${call}`)).toEqual([
+        "Unbekanntes Symbol: Feld 'org.junit' wurde nicht gefunden.",
+      ]);
+      expect(messages("Bag<Assertions, org> { } class Box", `Assertions.${call}`)).toEqual([]);
+    }
+  });
+
+  it("a test fails with an AssertionError of Java and its subclasses; all other exceptions are errors", () => {
+    expect(
+      outcomes(`
+      static class Mein extends AssertionError { Mein() { } Mein(String text) { super(text); } }
+      static class Zwei extends Mein { }
+      @Test void java() { throw new AssertionError("a"); }
+      @Test void eigene() { throw new Mein("b"); }
+      @Test void eigeneOhneText() { throw new Zwei(); }
+      @Test void ausnahme() { throw new IllegalStateException("c"); }
+      @Test void fehler() { throw new Error("d"); }
+      @Test void ursache() { throw new RuntimeException("e", new AssertionError("f")); }
+      @Test void junit() { assertEquals(1, 2); }`),
+    ).toEqual({
+      java: "failed: a",
+      eigene: "failed: b",
+      eigeneOhneText: "failed: Zwei",
+      ausnahme: "error: IllegalStateException: c",
+      fehler: "error: Error: d",
+      ursache: "error: RuntimeException: e",
+      junit: "failed: expected: <1> but was: <2>",
+    });
+    expect(
+      outcomes(`
+      static class AssertionError extends RuntimeException { AssertionError(String text) { super(text); } }
+      static class AssertionFailedError extends RuntimeException { AssertionFailedError(String text) { super(text); } }
+      @Test void eigene() { throw new AssertionError("a"); }
+      @Test void eigene2() { throw new AssertionFailedError("b"); }
+      @Test void java() { throw new java.lang.AssertionError("c"); }
+      @Test void junit() { assertTrue(false); }`),
+    ).toEqual({
+      eigene: "error: AssertionError: a",
+      eigene2: "error: AssertionFailedError: b",
+      java: "failed: c",
+      junit: "failed: expected: <true> but was: <false>",
+    });
   });
 
   it("getMessage() of the exception that ends a test counts to its steps and fails only once", () => {

@@ -31,6 +31,7 @@ class NoteMap<K, V> extends Map<K, V> {
   }
 
   override set(key: K, value: V): this {
+    if (!this.attempts.isRunning) return super.set(key, value);
     this.change(key, { value });
     return this;
   }

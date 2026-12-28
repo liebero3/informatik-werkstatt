@@ -128,6 +128,8 @@ export interface PythonExecRunRequest extends WorkerMessageBase {
   readonly maxSteps?: number;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
+  /** Project files by path for `GridWorld.load(...)`. */
+  readonly files?: Readonly<Record<string, string>>;
 }
 
 export type PythonExecRequest = PythonExecRunRequest;

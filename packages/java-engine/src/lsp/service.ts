@@ -20,6 +20,7 @@ import type {
   TextSpan,
 } from "../contracts/index.js";
 import {
+  allTypesOf,
   analyzeProgram,
   describeType,
   displayThrowableName,
@@ -28,11 +29,12 @@ import {
   isNumberClass,
   libraryConstantsOf,
   numberClassNamed,
-  SHADOWED_PREFIX,
+  isClassItself,
   substituteTypeParams,
   typeToString,
   upperBound,
   withoutCaptures,
+  withQualifiedNames,
   WRAPPER_TYPES,
   type ClassSymbol,
   type ClassType,
@@ -633,7 +635,7 @@ const JAVA_KEYWORDS: readonly string[] = [
 
 /** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
 export function formatJavaType(t: JavaType): string {
-  return describeType(withoutCaptures(t)).replaceAll(SHADOWED_PREFIX, "");
+  return withQualifiedNames(describeType(withoutCaptures(t)));
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
@@ -709,7 +711,7 @@ function typeArgsFor(
 ): ReadonlyMap<string, JavaType> | undefined {
   const typeArgs = receiver === undefined ? undefined : model.relations.asSuper(receiver, cls.name)?.typeArgs;
   if (typeArgs === undefined) return undefined;
-  return new Map(cls.typeParams.flatMap((tp, i) => (typeArgs[i] === undefined ? [] : [[tp.key, typeArgs[i]] as const])));
+  return new Map(cls.allTypeParams.flatMap((tp, i) => (typeArgs[i] === undefined ? [] : [[tp.key, typeArgs[i]] as const])));
 }
 
 function parameterOf(method: MethodSymbol, index: number, subst?: ReadonlyMap<string, JavaType>): SignatureParameter {
@@ -730,6 +732,14 @@ function docKeyOf(model: SemanticModel, className: string, member?: string): str
   const isOwn = model.classes.get(className)?.uri.startsWith("stdlib:") === false;
   const name = isOwn ? "" : displayThrowableName(className);
   return member === undefined ? name : `${name}.${member}`;
+}
+
+/** The class and the interfaces with the members of a value of this type. */
+function classesOf(model: SemanticModel, type: JavaType): readonly { readonly cls: ClassSymbol; readonly type: ClassType }[] {
+  return allTypesOf(type).flatMap((t) => {
+    const cls = t.kind === "class" ? model.classes.get(t.name) : undefined;
+    return t.kind === "class" && cls ? [{ cls, type: t }] : [];
+  });
 }
 
 function formatClassHeader(cls: ClassSymbol): string {
@@ -929,7 +939,7 @@ export class JavaLanguageService {
       return { model: this.lastCache.model, root: this.lastCache.root };
     }
 
-    const files = this.buildWorkspaceFiles(uri, source, options);
+    const files = this.buildWorkspaceFiles(uri, source, { ...options, compilationMode });
     const model = analyzeProgram(files, { compilationMode });
     const unit = model.files.find((f) => f.uri === uri);
     const root = unit ? unit.parseResult.root : model.files[model.files.length - 1]!.parseResult.root;
@@ -1153,9 +1163,10 @@ export class JavaLanguageService {
 
     // Instance member access on a class type
     if (recvType?.kind === "class") {
-      const cls = model.classes.get(recvType.name);
-      if (cls) {
-        this.collectClassMembers(model, cls, enclosingClass, recvType, false, addItem);
+      const seenMethodKeys = new Set<string>();
+      const from = isClassItself(recvType) ? enclosingClass : undefined;
+      for (const { cls, type } of classesOf(model, recvType)) {
+        this.collectClassMembers(model, cls, from, type, false, addItem, seenMethodKeys);
       }
       addBuiltinSpecs(objectMembers(recvType));
     }
@@ -1178,10 +1189,10 @@ export class JavaLanguageService {
       docKey?: string,
       boost?: number,
     ) => void,
+    seenMethodKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenMethodKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
@@ -1422,7 +1433,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span: token.span,
-          signature: `${displayThrowableName(sym.symbol.className)}.${sig}`,
+          signature: `${withQualifiedNames(sym.symbol.className)}.${sig}`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1457,7 +1468,7 @@ export class JavaLanguageService {
     // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
     const sym = this.symbolAt(model, uri, token);
     if (sym !== undefined) {
-      const hover = this.hoverFromResolvedSymbol(model, sym, token.span);
+      const hover = this.hoverFromResolvedSymbol(model, sym, token.span, model.exprTypes.get(model.nodeKey(uri, parent.id)));
       if (hover !== null) {
         return hover;
       }
@@ -1631,10 +1642,12 @@ export class JavaLanguageService {
     return param === undefined ? undefined : { kind: "local", symbol: param };
   }
 
+  /** `type`: what a field is in this place, `String` for the `T value` of a `Box<String>`. */
   private hoverFromResolvedSymbol(
     model: SemanticModel,
     sym: ResolvedSymbol,
     span: TextSpan,
+    type: JavaType | undefined,
   ): HoverResult | null {
     switch (sym.kind) {
       case "local": {
@@ -1647,11 +1660,11 @@ export class JavaLanguageService {
         };
       }
       case "field": {
-        const tn = formatJavaType(sym.symbol.type);
+        const tn = formatJavaType(type === undefined || type.kind === "error" ? sym.symbol.type : type);
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${displayThrowableName(sym.symbol.className)}.${sym.symbol.name}`,
+          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${withQualifiedNames(sym.symbol.className)}.${sym.symbol.name}`,
           typeName: tn,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1660,7 +1673,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${displayThrowableName(sym.symbol.className)}.${formatMethodSignature(sym.symbol)}`,
+          signature: `${withQualifiedNames(sym.symbol.className)}.${formatMethodSignature(sym.symbol)}`,
           typeName: formatJavaType(sym.symbol.returnType),
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1773,7 +1786,7 @@ export class JavaLanguageService {
         return {
           uri: sym.symbol.uri,
           span: sym.symbol.span,
-          name: sym.symbol.className,
+          name: withQualifiedNames(sym.symbol.className),
           kind: "constructor",
         };
       }
@@ -1811,7 +1824,7 @@ export class JavaLanguageService {
           return {
             uri: sym.symbol.uri,
             span: sym.symbol.span,
-            name: sym.symbol.className,
+            name: withQualifiedNames(sym.symbol.className),
             kind: "constructor",
           };
         case "class_ref": {
@@ -1993,7 +2006,7 @@ export class JavaLanguageService {
             return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
           });
           signatures.push({
-            label: `${cls.name}(${params.map((p) => p.label).join(", ")})`,
+            label: `${withQualifiedNames(cls.name)}(${params.map((p) => p.label).join(", ")})`,
             parameters: params,
           });
         }
@@ -2026,9 +2039,9 @@ export class JavaLanguageService {
               this.pushClassMethodSignatures(model, cls, methodName, undefined, true, signatures);
             }
           } else if (recvType?.kind === "class") {
-            const cls = model.classes.get(recvType.name);
-            if (cls) {
-              this.pushClassMethodSignatures(model, cls, methodName, recvType, false, signatures);
+            const seenKeys = new Set<string>();
+            for (const { cls, type } of classesOf(model, recvType)) {
+              this.pushClassMethodSignatures(model, cls, methodName, type, false, signatures, seenKeys);
             }
             if (signatures.length === 0) {
               this.pushBuiltinSignatures(objectMembers(recvType), methodName, signatures);
@@ -2110,10 +2123,10 @@ export class JavaLanguageService {
     receiver: ClassType | undefined,
     staticFilter: boolean | null,
     out: SignatureInformation[],
+    seenKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
@@ -2124,6 +2137,8 @@ export class JavaLanguageService {
       for (const m of cur.methods) {
         if (m.name !== methodName) continue;
         if (staticFilter !== null && m.isStatic !== staticFilter) continue;
+        // Only the interface itself has its `static` methods.
+        if (m.isStatic && cur.isInterface && cur !== cls) continue;
         const key = `${m.name}(${m.params.map((p) => typeToString(p.type)).join(",")})`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);

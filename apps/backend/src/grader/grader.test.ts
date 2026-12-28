@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAutomataPreset } from "@oide/edu-modules/automata";
-import { getBlocksPreset } from "@oide/edu-modules/blocks";
+import { getBlocksPreset } from "@oide/edu-modules/blocks/core";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 import {
@@ -16,6 +16,7 @@ import {
   UnifiedGraderService,
   WorkerSlotQueue,
 } from "./index.js";
+import type { PythonGradeRequest } from "./types.js";
 
 function createTestBackend(
   overrides?: CreateAppOverrides,
@@ -347,6 +348,100 @@ print("HEXAGON_OK")
     expect(res.totalTests).toBeGreaterThanOrEqual(4);
   });
 
+  it("Python: has the limits of the workbench and names the reason when one is reached", async () => {
+    const patientGrader = new UnifiedGraderService({
+      maxConcurrent: 2,
+      defaultTimeoutMs: 20_000,
+      maxTimeoutMs: 20_000,
+    });
+    const run = (source: string, checks: Partial<PythonGradeRequest> = {}) =>
+      patientGrader.grade({ engine: "python", source, ...checks });
+    const ordinaryProgram = `
+def summe(n):
+    if n == 0:
+        return 0
+    else:
+        return n + summe(n - 1)
+n = int(input())
+s = 0
+for i in range(1000000):
+    s += i
+print(summe(n), s)
+`;
+
+    const [ordinary, drawing, untested] = await Promise.all([
+      run(ordinaryProgram, {
+        hiddenAssertions: [
+          { stdinLines: ["150"], expectedStdout: "11325 499999500000" },
+          { stdinLines: ["3"], expectedStdout: "6 499999500000" },
+        ],
+      }),
+      run(`
+from werkstatt import Turtle
+t = Turtle()
+while True:
+    t.forward(1)
+`, { stdoutContains: ["fertig"] }),
+      run(`
+def f(n):
+    return f(n + 1)
+f(0)
+`),
+    ]);
+    expect(ordinary).toMatchObject({ passed: true, totalTests: 3 });
+    expect(drawing.passed).toBe(false);
+    expect(drawing.tests[0]?.message).toContain("mehr als 250.000 Befehle für die Bühne");
+    // Without tests a stopped program is still an error and not merely unchecked.
+    expect(untested).toMatchObject({
+      passed: false,
+      totalTests: 0,
+      diagnostics: [{ message: expect.stringContaining("Zu viele Funktionsaufrufe") as string }],
+    });
+    expect(untested.unchecked).toBeUndefined();
+  }, 30_000);
+
+  it("Python: several hidden inputs share the limits, and a stopped program reveals none", async () => {
+    const patientGrader = new UnifiedGraderService({
+      maxConcurrent: 2,
+      defaultTimeoutMs: 20_000,
+      maxTimeoutMs: 20_000,
+      // Enough for this test to be steady, but not for all drawings of the first program together.
+      maxRssBytes: 400 * 1024 * 1024,
+    });
+    const run = (source: string, inputs: number) =>
+      patientGrader.grade({
+        engine: "python",
+        source,
+        hiddenAssertions: Array.from({ length: inputs }, (_, index) => ({
+          stdinLines: [`Uhu${index}`],
+          stdoutContains: `Uhu${index}`,
+        })),
+      });
+
+    const [drawing, endless] = await Promise.all([
+      run(`
+from werkstatt import Turtle
+t = Turtle()
+name = input()
+for i in range(10000):
+    t.forward(1)
+print(name)
+`, 40),
+      run(`
+name = input()
+print(name)
+while name != "Uhu0":
+    name = name + ""
+`, 2),
+    ]);
+    expect(drawing).toMatchObject({ passed: true, totalTests: 41 });
+    expect(endless.tests.map((test) => test.passed)).toEqual([false, true, false]);
+    expect(endless.diagnostics).toEqual([
+      { severity: "error", message: expect.stringContaining("Endlosschleife?") as string },
+    ]);
+    expect(JSON.stringify(endless)).not.toMatch(/Uhu/);
+  }, 30_000);
+
   it("Blocks AST-VM: verifies buntes-sechseck JSON draws 6 segments & closed polygon via HeadlessStage", async () => {
     const hexagonPreset = getBlocksPreset("hexagon");
     const res = await grader.grade({
@@ -363,6 +458,57 @@ print("HEXAGON_OK")
     expect(res.engine).toBe("blocks");
     expect(res.passed).toBe(true);
     expect(res.failedTests).toBe(0);
+  });
+
+  it("Blocks AST-VM: skips paused blocks, so a paused solution does not count", async () => {
+    const { document } = getBlocksPreset("hexagon");
+    const paused = {
+      ...document,
+      fibers: document.fibers.map((fiber) => ({
+        ...fiber,
+        blocks: fiber.blocks.map((block) =>
+          block.kind === "repeat" ? { ...block, disabled: true } : block,
+        ),
+      })),
+    };
+    const res = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(paused),
+      turtleAssertions: { exactSegments: 6 },
+      expectedStdout: "Sechseck fertig!",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.passed).toBe(false);
+    expect(res.failedTests).toBe(1);
+  });
+
+  it.each([
+    ["sets, checks and removes marks", false, "true\nfalse"],
+    ["keeps its mark because removing it is paused", true, "true\ntrue"],
+  ])("Blocks AST-VM: grades a robot program that %s", async (_name, disabled, expectedStdout) => {
+    const isMarked = { kind: "sensor", sensor: "grid_is_marked" };
+    const res = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "mark", kind: "grid_mark" },
+              { id: "yes", kind: "say", text: isMarked },
+              { id: "unmark", kind: "grid_unmark", disabled },
+              { id: "no", kind: "say", text: isMarked },
+            ],
+          },
+        ],
+      }),
+      expectedStdout,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.passed).toBe(true);
   });
 
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
@@ -946,6 +1092,83 @@ describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {
     expect(serialized).not.toContain("TOP_SECRET_ROW_VALUE");
     expect(serialized).not.toContain("ATTACKER_PROBE_DATASET");
   });
+
+  it("lets a Python solution load its visible level file, but never a hidden one", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const student = await devLogin(backend, "grid-student", "student");
+    const headers = { host: "ide.school.test", authorization: `Bearer ${student.accessToken}` };
+    const level = JSON.stringify({
+      schema: "oide.gridworld.v1",
+      cols: 2,
+      rows: 1,
+      cells: ["SG"],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+    });
+
+    const gradeProgram = async (levelName: string, dataFiles: Readonly<Record<string, string>> = {}) => {
+      const created = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: {
+          title: "Roboter",
+          moduleKind: "python",
+          files: [
+            {
+              path: "main.py",
+              content: `from werkstatt import GridWorld\nbot = GridWorld.load("${levelName}").robot()\nbot.move()\nprint(bot.is_on_goal())`,
+            },
+            { path: "level.grid.json", content: level },
+          ],
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const wsId = (created.json() as { id: string }).id;
+      const insertFile = backend.dbManager.getWriteDb().prepare(
+        `INSERT INTO workspace_files (
+           workspace_id, path, name, content_text, content_sha256,
+           size_bytes, is_locked, is_hidden_test, version, sorting_order
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1, 99)`,
+      );
+      // The first one is a real hidden test. The second one lies in a folder for hidden tests, but
+      // nobody marked it as hidden.
+      const hiddenTest = JSON.stringify({ expectedStdout: "True\n" });
+      const files = { "geheim.grid.json": hiddenTest, "hidden_tests/welt.json": level, ...dataFiles };
+      for (const [path, content] of Object.entries(files)) {
+        const isHidden = path === "geheim.grid.json" ? 1 : 0;
+        insertFile.run(Number(wsId), path, path, content, "2".repeat(64), Buffer.byteLength(content, "utf8"), isHidden);
+      }
+      const res = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${wsId}/grade`,
+        headers,
+        payload: {},
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json() as { passed: boolean; stdout?: string; diagnostics?: { message: string }[] };
+    };
+
+    expect(await gradeProgram("level.grid.json")).toMatchObject({ passed: true, stdout: "True\n" });
+    for (const path of ["geheim.grid.json", "hidden_tests/welt.json"]) {
+      const hidden = await gradeProgram(path);
+      expect(hidden.passed).toBe(false);
+      expect(hidden.diagnostics?.[0]?.message).toBe(
+        `Die Datei „${path}“ wurde nicht gefunden. Vorhanden: level.grid.json.`,
+      );
+    }
+
+    // Data files that are no level do not count towards the size limit of a check.
+    const bigFiles = Object.fromEntries(
+      Array.from({ length: 5 }, (_, i) => [`messwerte${i}.json`, JSON.stringify("x".repeat(250_000))]),
+    );
+    expect(await gradeProgram("level.grid.json", bigFiles)).toMatchObject({ passed: true, stdout: "True\n" });
+    expect((await gradeProgram("messwerte0.json", bigFiles)).diagnostics?.[0]?.message).toBe(
+      "Die Datei „messwerte0.json“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.",
+    );
+  }, 30_000);
 
   it("[CRITICAL #2] blocks Java Assertions-shadowing bypass against failing hidden tests", async () => {
     const grader = new UnifiedGraderService({ maxConcurrent: 4, defaultTimeoutMs: 4000 });

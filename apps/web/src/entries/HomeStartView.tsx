@@ -1,7 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  OIDE_API_PREFIX,
   type AssignmentSummary,
   type CourseSummary,
   type ModuleKind,
@@ -19,6 +18,7 @@ import {
   StageIcon,
   TerminalIcon,
   TrashIcon,
+  markdownToText,
 } from "@oide/ui";
 import {
   MODULE_LABELS_DE,
@@ -40,8 +40,10 @@ export interface HomeStartViewProps {
   readonly devSharedDeviceChecked: boolean;
   readonly devAuthEnabled?: boolean;
   readonly authError: string | null;
-  readonly oidcRedirectTo: string;
+  readonly schoolLoginHref: string;
   readonly pendingRouteNotice: string | null;
+  /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
+  readonly pendingRoutePanel?: ComponentChildren;
   readonly hasPendingDrafts?: boolean;
   readonly courses: readonly CourseSummary[];
   readonly coursesLoading?: boolean;
@@ -75,6 +77,9 @@ export interface HomeStartViewProps {
   readonly onThemeChange: (theme: ThemeId) => void;
   readonly onProfileChange: (profile: UiProfileId) => void;
 }
+
+/** Lets the shell scroll to the course list. */
+export const HOME_COURSES_SECTION_ID = "oide-home-courses";
 
 interface WorkshopCardSpec {
   readonly kind: ModuleKind;
@@ -146,7 +151,7 @@ const WORKSHOP_CARDS: readonly WorkshopCardSpec[] = [
     shortLabel: "Struktogramm",
     badge: "Algorithmen",
     description:
-      "Nassi-Shneiderman-Diagramme entwerfen, schrittweise nachvollziehen und exportieren.",
+      "Nassi-Shneiderman-Diagramme entwerfen, als Pseudocode lesen und exportieren.",
     icon: <HistoryIcon size={18} />,
   },
 ];
@@ -171,15 +176,7 @@ function extractInstructionsSnippet(markdown: string | undefined): string {
   if (markdown === undefined) {
     return "";
   }
-  const plain = markdown
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/^[-*+]\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const plain = markdownToText(markdown);
   if (plain.length <= 140) {
     return plain;
   }
@@ -235,14 +232,15 @@ export function HomeStartView({
   devSharedDeviceChecked,
   devAuthEnabled = true,
   authError,
-  oidcRedirectTo,
+  schoolLoginHref,
   pendingRouteNotice,
+  pendingRoutePanel = null,
   hasPendingDrafts = false,
   courses,
   coursesLoading = false,
   coursesError = null,
   selectedCourseId,
-  assignments,
+  assignments: allAssignments,
   assignmentsLoading = false,
   assignmentsError = null,
   homeSummary = null,
@@ -329,6 +327,16 @@ export function HomeStartView({
   const filteredCourses = useMemo(
     () => filterCoursesByQuery(courses, filterQuery),
     [courses, filterQuery],
+  );
+
+  const assignments = useMemo(
+    () => allAssignments.filter((a) => a.visibility !== "archived"),
+    [allAssignments],
+  );
+  const archivedAssignments = useMemo(
+    () =>
+      allAssignments.filter((a) => a.visibility === "archived" && a.startable !== false),
+    [allAssignments],
   );
 
   const filteredAssignments = useMemo(
@@ -699,7 +707,9 @@ export function HomeStartView({
           </div>
         ) : null}
 
-        {pendingRouteNotice !== null ? (
+        {pendingRoutePanel !== null ? (
+          pendingRoutePanel
+        ) : pendingRouteNotice !== null ? (
           <div
             role="status"
             style={{
@@ -799,7 +809,7 @@ export function HomeStartView({
               }}
             >
               <a
-                href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(oidcRedirectTo)}`}
+                href={schoolLoginHref}
                 class="oide-btn oide-btn--primary"
               >
                 Schul-Login (OIDC)
@@ -835,7 +845,7 @@ export function HomeStartView({
                     onDevSharedDeviceChange(event.currentTarget.checked)
                   }
                 />
-                <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+                <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
               </label>
             </div>
           </section>
@@ -1169,6 +1179,7 @@ export function HomeStartView({
             ) : null}
 
             <section
+              id={HOME_COURSES_SECTION_ID}
               aria-label="Meine Kurse und Aufgaben"
               style={{
                 display: "flex",
@@ -1651,6 +1662,61 @@ export function HomeStartView({
                       })}
                     </div>
                   )}
+
+                  {!assignmentsLoading &&
+                  selectedCourse !== null &&
+                  archivedAssignments.length > 0 ? (
+                    <details style={{ fontSize: "13.5px", minWidth: 0 }}>
+                      <summary
+                        style={{
+                          cursor: "pointer",
+                          padding: "8px 0",
+                          color: "var(--oide-fg-muted)",
+                        }}
+                      >
+                        Archivierte Aufgaben ({archivedAssignments.length})
+                      </summary>
+                      <ul
+                        style={{
+                          listStyle: "none",
+                          margin: 0,
+                          padding: 0,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "8px",
+                        }}
+                      >
+                        {archivedAssignments.map((assignment) => (
+                          <li
+                            key={assignment.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: "10px",
+                              padding: "8px 14px",
+                              borderRadius: "var(--oide-radius-md)",
+                              border: "1px solid var(--oide-border)",
+                              background: "var(--oide-surface)",
+                            }}
+                          >
+                            <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                              {assignment.title}
+                            </span>
+                            <button
+                              type="button"
+                              class="oide-btn oide-btn--compact"
+                              style={{ flexShrink: 0 }}
+                              aria-label={`${assignment.title} öffnen`}
+                              onClick={() => onOpenAssignment(selectedCourse, assignment)}
+                            >
+                              Öffnen
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  ) : null}
                 </>
               )}
             </section>

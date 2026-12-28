@@ -38,6 +38,10 @@ export {
   makeArrayType,
   makeClassType,
   sameType,
+  allTypesOf,
+  isClassItself,
+  typeWithMembersOf,
+  withoutInterfaces,
   substituteTypeParams,
   typeToString,
   typesEqual,
@@ -79,16 +83,20 @@ export {
 } from "./diagnostics.js";
 
 export { catchTypeNodes } from "./checked-exceptions.js";
+export { findDeclaredTypes } from "./declared-types.js";
 
 export { libraryConstantsOf } from "./constants.js";
-export { displayThrowableName, SHADOWED_PREFIX, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames } from "./java-throwables.js";
-
 export {
-  INTERFACES_URI,
-  qualifiedInterfaceName,
-  withLibraryInterfaces,
-  type JavaInterfaceName,
-} from "./java-interfaces.js";
+  displayThrowableName,
+  qualifiedLibraryName,
+  throwableClassName,
+  usesAssertThrows,
+  usesExceptions,
+  withLibraryNames,
+  withQualifiedNames,
+} from "./java-throwables.js";
+
+export { INTERFACES_URI, isJavaInterface, JAVA_INTERFACES, libraryInterfaceNames, type JavaInterfaceName } from "./java-interfaces.js";
 
 export { capturesOf } from "./captured-variables.js";
 

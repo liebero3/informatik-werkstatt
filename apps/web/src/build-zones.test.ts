@@ -282,6 +282,16 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       expect(ref.startsWith("assets/codemirror-")).toBe(false);
     }
 
+    // Puzzle styles (#148) travel with the lazy blocks chunk, never with an entry page
+    const blocksCss = readdirSync(ASSETS_DIR).filter(
+      (f) =>
+        f.endsWith(".css") && readFileSync(join(ASSETS_DIR, f), "utf8").includes(".oide-blk-tree"),
+    );
+    expect(blocksCss).toHaveLength(1);
+    for (const ref of [...ideRefs, ...controlRefs]) {
+      expect(ref, "blocks styles must stay lazy").not.toBe(`assets/${blocksCss[0]}`);
+    }
+
     // Name-independent check for #166: the engine code itself must stay out of eager chunks
     const allJs = readdirSync(ASSETS_DIR)
       .filter((f) => f.endsWith(".js"))

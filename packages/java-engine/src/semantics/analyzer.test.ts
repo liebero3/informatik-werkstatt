@@ -2,6 +2,67 @@ import { describe, expect, it } from "vitest";
 import { analyzeProgram } from "./analyzer.js";
 
 describe("@oide/java-engine/semantics", () => {
+  // javac also takes `c.RED` and `h.c.RED`, against JLS §14.11.1: they look like values but Java never reads them.
+  it("only allows the name of the enum in front of a constant behind case", () => {
+    const codesFor = (label: string): readonly string[] =>
+      analyzeProgram([
+        {
+          uri: "ws:///Main.java",
+          source: `
+            enum Color { RED, BLUE }
+            class Holder { Color c; }
+            class Main { void f(Color c, Holder h) { switch (c) { case ${label}: break; case BLUE: } } }
+          `,
+        },
+      ]).diagnostics.map((d) => d.code);
+    for (const label of ["RED", "Color.RED", "(Color.RED)"]) expect(codesFor(label), label).toEqual([]);
+    for (const label of ["c.RED", "h.c.RED", "Color.BLUE.RED"]) expect(codesFor(label), label).toEqual(["J223"]);
+  });
+
+  it("copes with unfinished code", () => {
+    const programs = [
+      `class Pair<A, B> { A a; B b; }
+      class Same<T> extends Pair<T, T> { }
+      class Main {
+        void main(String[] args) {
+          Pair<String, Integer> p = new Pair<>();
+          Pair<String, Integer> q = new Pair<String, Integer>();
+          var x = args.length > 0 ? p : q;
+          var y = switch (args.length) { case 1 -> p; case 2 -> new Same<String>(); default -> new Pair<Object, String>(); };
+        }
+      }`,
+      `sealed interface Shape permits Circle, Square { double area(); }
+      record Circle(double r) implements Shape { Circle { if (r < 0) r = 0; } public double area() { return Math.PI * r * r; } }
+      non-sealed class Square implements Shape { final int a[] = {1, 2}; public double area() { return a[0] * a[1]; } }
+      enum Color { RED(1), BLUE(2); private final int n; Color(int n) { this.n = n; } }
+      @Deprecated(since = "1") class Main {
+        static <T> void main(final String... args) throws Exception {
+          Object o = new int[2][];
+          outer: for (int i = 0, j = 3; i < j; i++) { if (o instanceof final Shape s && s.area() > 1) continue outer; }
+          switch (Color.RED) { case RED, BLUE: System.out.println(o); break; default: assert false : "x"; }
+          int number = switch (Color.RED) { case RED -> 1; case Color.BLUE -> 2; };
+          try { synchronized (o) { o.<String>hashCode(); } } catch (Exception | Error e) { } finally { o = null; }
+        }
+      }`,
+    ];
+    const analyze = (source: string): unknown => analyzeProgram([{ uri: "ws:///Main.java", source }]);
+    for (const program of programs) {
+      for (const { 0: token, index } of program.matchAll(/\w+|"\w*"|[^\s\w]/g)) {
+        const before = program.slice(0, index);
+        const behind = program.slice(index + token.length);
+        for (const source of [before + token, before + behind]) {
+          expect(() => analyze(source), source).not.toThrow();
+        }
+      }
+      for (const { 0: list, index } of program.matchAll(/<[^<>;()]*>/g)) {
+        for (const shorter of ["", "<>", list.replace(/,.*/, ">")]) {
+          const source = program.slice(0, index) + shorter + program.slice(index + list.length);
+          expect(() => analyze(source), source).not.toThrow();
+        }
+      }
+    }
+  }, 30_000);
+
   it("indexes multi-file classes, inheritance, and method overloads", () => {
     const model = analyzeProgram([
       {
@@ -256,6 +317,14 @@ describe("@oide/java-engine/semantics", () => {
     expect(model.diagnostics).toEqual([]);
   });
 
+  it("tells a class with the name of a type parameter from it by the class around it", () => {
+    const uses = "Mid.T t = new Mid.T(); Object o = t; if (o instanceof Mid.T) { } Mid.T[] many = { t }; return t.n;";
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: `class Box<T> { static class Mid { static class T { int n; } } static int f() { ${uses} } int g() { ${uses} } }` },
+    ]);
+    expect(model.diagnostics).toEqual([]);
+  });
+
   it("names a library class like in Java next to an own class of that name", () => {
     const model = analyzeProgram([
       { uri: "ws:///Main.java", source: "class Comparable { } class Main { String f(boolean b) { return b ? 1 : 'c' + \"\"; } int g(boolean b) { Main m = b ? 1 : \"a\"; return 1; } }" },
@@ -269,5 +338,36 @@ describe("@oide/java-engine/semantics", () => {
       { uri: "ws:///Main.java", source: "class Main<T extends U, U extends T> { void f(U u) { u.g(); int i = u + 1; } }" },
     ]);
     expect(model.diagnostics.filter((d) => d.code === "J210")).not.toHaveLength(0);
+  });
+
+  it.each([
+    ["class Box<T> { static T value; }", "J202 Der Typparameter 'T' lässt sich hier nicht verwenden."],
+    ["class Box<T> { record Part(T value) { } }", "J202 Der Typparameter 'T' lässt sich hier nicht verwenden."],
+    ["class Box<T> { class Node { } static void f() { Node n = null; } }", "J202 Die Klasse 'Node' lässt sich in statischem Code nicht verwenden."],
+    ["class Box<T> { class Node { } Node[] n = new Node[3]; }", "(Node[]) new Box.Node[...]"],
+    ["class Box<T> { class Node { boolean f(Object o) { return o instanceof Node; } } }", "Prüfe nur auf 'Box.Node'."],
+    ["class Box<T> { class Node { } Node n; } class Use { void f(Box<String> a, Box<Integer> b) { a.n = b.n; } }", "'Box<Integer>.Node' passt nicht zu erwartetem Typ 'Box<String>.Node'."],
+    ["class Box<T> { class Node { } void f(Box<String> b, Node n) { n = b.n; } Node n; }", "'Box<String>.Node' passt nicht zu erwartetem Typ 'Node'."],
+    ["class Box<T> { class Node { } Node n; } class Use { void f(Box<?> a, Box<?> b) { a.n = b.n; } }", "Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt."],
+    ["class Box<T> { void put(T t) { } } class Use { void f(Box<?> b) { b.put(1); } }", "Sicher passt dazu nur 'null'."],
+    ["class Box<T> { static class Node { } Box<String>.Node n; }", "J201 Vor '.Node' passen keine spitzen Klammern."],
+    ["class Box<T> { static class Node { } Box<String>.Node n; }", "Schreibe 'Box.Node'."],
+    ["class Box<T> { class Node<S> { } } class Use { Box.Node<String> n; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { class Node<S> { } } class Use { Box<String>.Node n; }", "J201 'Node' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { } class Use { Box<> b; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { class Node { } } class Use { Object o = new Box<>.Node(); }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { } class Use { Box<Box<>> b; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+  ])("explains what belongs to the objects of a generic class: %s", (source, hint) => {
+    const [first, ...others] = analyzeProgram([{ uri: "ws:///Box.java", source }]).diagnostics;
+    expect(others).toEqual([]);
+    expect(`${first!.code} ${first!.headline} ${first!.message}`).toContain(hint);
+  });
+
+  it("rejects a package in a file with methods outside of all classes", () => {
+    const model = analyzeProgram(
+      [{ uri: "ws:///Main.java", source: "package a;\nvoid main() { IO.println(1); }" }],
+      { compilationMode: "compact_source" },
+    );
+    expect(model.diagnostics.map((d) => d.headline)).toEqual(["'package' geht nur, wenn alles in einer Klasse steht."]);
   });
 });

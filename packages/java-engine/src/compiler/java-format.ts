@@ -41,7 +41,13 @@ export type JavaFormatArg =
   | { readonly type: "boolean"; readonly value: boolean }
   | { readonly type: "null" }
   /** Strings and all other objects, already converted with `toString()`. */
-  | { readonly type: "object"; readonly className: string; readonly text: string };
+  | {
+      readonly type: "object";
+      readonly className: string;
+      /** What `getClass().getName()` gives in Java. */
+      readonly javaClassName: string;
+      readonly text: string;
+    };
 
 interface FormatSpecifier {
   /** The placeholder as written, e.g. `%-8.2f`. */
@@ -291,10 +297,10 @@ const JAVA_CLASS_NAMES: Readonly<Record<string, string>> = {
   double: "java.lang.Double",
   char: "java.lang.Character",
   boolean: "java.lang.Boolean",
-  String: "java.lang.String",
 };
 
-function conversionMismatch(spec: FormatSpecifier, typeName: string): JavaFormatError {
+function conversionMismatch(spec: FormatSpecifier, arg: JavaFormatArg): JavaFormatError {
+  const typeName = arg.type === "object" ? arg.className : arg.type;
   const placeholders: Readonly<Record<string, string>> = {
     byte: "%d",
     short: "%d",
@@ -307,7 +313,7 @@ function conversionMismatch(spec: FormatSpecifier, typeName: string): JavaFormat
   return new JavaFormatError(
     "IllegalFormatConversionException",
     `Der Platzhalter ${quote(spec.source)} passt nicht zu einem Wert vom Typ ${typeName}. Verwende dafür ${placeholders[typeName] ?? "%s"}.`,
-    `${spec.conversion} != ${JAVA_CLASS_NAMES[typeName] ?? typeName}`,
+    `${spec.conversion} != ${arg.type === "object" ? arg.javaClassName : JAVA_CLASS_NAMES[arg.type]}`,
   );
 }
 
@@ -390,10 +396,6 @@ function toGeneralNotation(decimal: Decimal, precision: number): string {
 // Formatting
 // ---------------------------------------------------------------------------
 
-function typeNameOf(arg: JavaFormatArg): string {
-  return arg.type === "object" ? arg.className : arg.type;
-}
-
 function argToString(arg: JavaFormatArg): string {
   switch (arg.type) {
     case "null":
@@ -445,7 +447,7 @@ const INTEGER_BITS: Partial<Record<JavaFormatArg["type"], number>> = { byte: 8, 
 
 function formatIntegral(spec: FormatSpecifier, arg: JavaFormatArg): string {
   const bits = INTEGER_BITS[arg.type];
-  if (bits === undefined || !("value" in arg)) throw conversionMismatch(spec, typeNameOf(arg));
+  if (bits === undefined || !("value" in arg)) throw conversionMismatch(spec, arg);
   const value = BigInt(arg.value);
   if (spec.conversion === "d") {
     return decorateNumber(spec, value < 0n, String(value < 0n ? -value : value));
@@ -460,7 +462,7 @@ function formatIntegral(spec: FormatSpecifier, arg: JavaFormatArg): string {
 }
 
 function formatFloat(spec: FormatSpecifier, arg: JavaFormatArg): string {
-  if (arg.type !== "double") throw conversionMismatch(spec, typeNameOf(arg));
+  if (arg.type !== "double") throw conversionMismatch(spec, arg);
   const { value } = arg;
   if (Number.isNaN(value)) return "NaN";
   const isNegative = value < 0 || Object.is(value, -0);
@@ -485,7 +487,7 @@ function formatFloat(spec: FormatSpecifier, arg: JavaFormatArg): string {
 
 function formatChar(spec: FormatSpecifier, arg: JavaFormatArg): string {
   if (arg.type === "char") return String.fromCharCode(arg.value);
-  if (arg.type !== "int" && arg.type !== "byte" && arg.type !== "short") throw conversionMismatch(spec, typeNameOf(arg));
+  if (arg.type !== "int" && arg.type !== "byte" && arg.type !== "short") throw conversionMismatch(spec, arg);
   if (arg.value < 0 || arg.value > 0x10ffff) {
     throw new JavaFormatError(
       "IllegalFormatCodePointException",

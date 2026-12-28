@@ -2,10 +2,12 @@ import { randomInt, timingSafeEqual } from "node:crypto";
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  hasEditableProgram,
   CanonicalSlugSchema,
   ExamLifecycleStateSchema,
   ModuleKindSchema,
   OIDE_API_PREFIX,
+  type AssignmentStarterFile,
   type ExamLifecycleState,
   type ModuleKind,
   type Principal,
@@ -18,7 +20,11 @@ import {
 } from "../storage/git-object-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
-import { sha256Hex } from "../auth/session-service.js";
+import {
+  initialWorkspaceFiles,
+  insertWorkspaceFiles,
+  NO_EDITABLE_FILE_ERROR,
+} from "../courses/assignment-files.js";
 import {
   buildExamArchive,
   ensureExamSigningKeypair,
@@ -1007,7 +1013,7 @@ export function registerExamRoutes(
       // Determine workspace starter files: standard template OR 10-min modification task cloning student's prior workspace.
       const settings = parseExamSettings(exam.settings_json);
       let sourceWorkspaceId: number | null = null;
-      let starterFiles: Array<{ readonly path: string; readonly content: string }>;
+      let starterFiles: readonly AssignmentStarterFile[];
       let originSource: "exam" | "predecessor" = "exam";
       let sourceSpec: Record<string, unknown> = { kind: "template" };
 
@@ -1102,7 +1108,7 @@ export function registerExamRoutes(
           const clonedFiles = dbManager.read((db) => {
             return db
               .prepare(
-                `SELECT path, content_text
+                `SELECT path, content_text, is_locked
                    FROM workspace_files
                   WHERE workspace_id = ? AND is_hidden_test = 0
                   ORDER BY sorting_order ASC, id ASC`,
@@ -1110,11 +1116,16 @@ export function registerExamRoutes(
               .all(resolvedSourceWsId) as Array<{
               path: string;
               content_text: string;
+              is_locked: number;
             }>;
           });
           starterFiles =
             clonedFiles.length > 0
-              ? clonedFiles.map((f) => ({ path: f.path, content: f.content_text }))
+              ? clonedFiles.map((f) => ({
+                  path: f.path,
+                  content: f.content_text,
+                  mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
+                }))
               : defaultExamStarterFiles(exam.kind);
           originSource = "predecessor";
           sourceSpec = {
@@ -1133,14 +1144,10 @@ export function registerExamRoutes(
             ? settings.starterFiles
             : defaultExamStarterFiles(exam.kind);
       }
-
-      const preparedFiles = starterFiles.map((f) => ({
-        path: f.path,
-        name: f.path.split("/").pop() || f.path,
-        content: f.content,
-        sha256: sha256Hex(f.content),
-        sizeBytes: Buffer.byteLength(f.content, "utf8"),
-      }));
+      const initialFiles = initialWorkspaceFiles(exam.kind, starterFiles);
+      if (!hasEditableProgram(exam.kind, initialFiles)) {
+        return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
+      }
 
       const created = dbManager.writeTx((db) => {
         let attemptId: number;
@@ -1218,23 +1225,7 @@ export function registerExamRoutes(
           );
         const workspaceId = Number(wsRes.lastInsertRowid);
 
-        const insertFile = db.prepare(
-          `INSERT INTO workspace_files (
-             workspace_id, path, name, sorting_order, content_text, content_sha256, size_bytes
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        );
-        let order = 0;
-        for (const f of preparedFiles) {
-          insertFile.run(
-            workspaceId,
-            f.path,
-            f.name,
-            order++,
-            f.content,
-            f.sha256,
-            f.sizeBytes,
-          );
-        }
+        insertWorkspaceFiles(db, workspaceId, initialFiles);
 
         db.prepare(
           "UPDATE exam_attempts SET workspace_id = ?, updated_at = ? WHERE id = ?",
@@ -1257,10 +1248,7 @@ export function registerExamRoutes(
       await collabAuthority?.evictUserFromAllSessions(userId);
 
       // Commit immutable refs/oide/baseline OUTSIDE writeTx!
-      const fileMap = new Map<string, string>();
-      for (const f of preparedFiles) {
-        fileMap.set(f.path, f.content);
-      }
+      const fileMap = new Map(initialFiles.map((f) => [f.path, f.content]));
       const baselineCommit = await gitStore.commitSnapshot({
         workspaceId: created.workspaceId,
         ref: "refs/oide/baseline",
@@ -1283,7 +1271,7 @@ export function registerExamRoutes(
           baselineCommit.oid,
           baselineCommit.treeOid,
           `Exam baseline for exam ${examId}`,
-          preparedFiles.length,
+          initialFiles.length,
           nowIso,
         );
       }, "exams:record-baseline");
@@ -1381,7 +1369,7 @@ export function registerExamRoutes(
           .prepare(
             `SELECT path, content_text
                FROM workspace_files
-              WHERE workspace_id = ?
+              WHERE workspace_id = ? AND is_hidden_test = 0
               ORDER BY path ASC`,
           )
           .all(attempt.workspace_id) as Array<{
@@ -1619,21 +1607,19 @@ export function registerExamRoutes(
         });
       }
 
-      // Read frozen files from GitObjectStore (refs/oide/exam-frozen) outside writeTx.
+      // Read frozen files from GitObjectStore outside writeTx. Without a recorded commit the saved
+      // files count: a frozen ref alone may be left over from another workspace after a restore.
       const archiveAttempts: ExamArchiveAttemptInput[] = [];
       for (const a of examData.attempts) {
         let files = new Map<string, Buffer>();
         if (a.workspace_id !== null) {
-          const frozenOid =
-            a.frozen_commit_oid ??
-            (await gitStore.readRef(a.workspace_id, "refs/oide/exam-frozen"));
-          if (frozenOid !== null) {
-            files = await gitStore.readCommitFiles(a.workspace_id, frozenOid);
+          if (a.frozen_commit_oid !== null) {
+            files = await gitStore.readCommitFiles(a.workspace_id, a.frozen_commit_oid);
           } else {
             const dbFiles = dbManager.read((db) => {
               return db
                 .prepare(
-                  "SELECT path, content_text FROM workspace_files WHERE workspace_id = ? ORDER BY path ASC",
+                  "SELECT path, content_text FROM workspace_files WHERE workspace_id = ? AND is_hidden_test = 0 ORDER BY path ASC",
                 )
                 .all(a.workspace_id) as Array<{
                 path: string;

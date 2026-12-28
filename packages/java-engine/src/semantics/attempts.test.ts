@@ -54,7 +54,11 @@ describe("Attempts", () => {
     expect(plain.sort()).toEqual([
       // Has to outlive an attempt: the same code gets the same numbers again.
       "captureIds",
+      "classHeaders",
       "classes",
+      // Depends on the classes alone, not on the expressions that ask for it.
+      "collectedMethods",
+      "declarations",
       "enclosingClassNames",
       "libraryClassNames",
       "lineIndices",

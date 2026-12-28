@@ -28,13 +28,15 @@ export interface OidcAdapterOptions {
 }
 
 export interface OidcCallbackResult {
-  readonly exchangeCode: string;
   readonly redirectTo: string;
+  readonly sharedDevice: boolean;
+  /** Whether the page asked for a token of its own instead of the session cookie. */
+  readonly bearerOnly: boolean;
   readonly userId: number;
   readonly schoolRole: SchoolRole;
 }
 
-const PKCE_TTL_SECONDS = 300;
+export const PKCE_TTL_SECONDS = 300;
 
 function computeCodeChallengeS256(verifier: string): string {
   return createHash("sha256").update(verifier, "ascii").digest("base64url");
@@ -165,7 +167,10 @@ export class OidcAdapter {
     this.tokenExchanger = options.tokenExchanger ?? defaultTokenExchanger;
   }
 
-  startLogin(redirectTo = "/"): {
+  startLogin(
+    redirectTo = "/",
+    { sharedDevice, bearerOnly } = { sharedDevice: false, bearerOnly: false },
+  ): {
     readonly authorizationUrl: string;
     readonly state: string;
   } {
@@ -190,6 +195,8 @@ export class OidcAdapter {
           codeVerifier,
           nonce,
           redirectTo: safeRedirect,
+          sharedDevice,
+          bearerOnly,
         }),
         expiresAt,
       );
@@ -204,11 +211,28 @@ export class OidcAdapter {
     url.searchParams.set("nonce", nonce);
     url.searchParams.set("code_challenge", codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
+    if (sharedDevice) {
+      // The sign-on server may still know whoever used the device before.
+      url.searchParams.set("prompt", "login");
+    }
 
     return {
       authorizationUrl: url.toString(),
       state,
     };
+  }
+
+  /** Where a login wanted to return to, also after it failed or took too long. */
+  findRedirectPath(state: string): string {
+    const row = this.dbManager.read((db) =>
+      db
+        .prepare("SELECT payload_json FROM ephemeral_tokens WHERE token_key = ?")
+        .get(buildPkceTokenKey(state)),
+    ) as { payload_json: string } | undefined;
+    if (row === undefined) {
+      return "/";
+    }
+    return (JSON.parse(row.payload_json) as { redirectTo?: string }).redirectTo ?? "/";
   }
 
   async handleCallback(
@@ -255,6 +279,8 @@ export class OidcAdapter {
         codeVerifier?: string;
         nonce?: string;
         redirectTo?: string;
+        sharedDevice?: boolean;
+        bearerOnly?: boolean;
       };
       if (
         parsed.kind !== "oidc_pkce" ||
@@ -267,6 +293,8 @@ export class OidcAdapter {
         codeVerifier: parsed.codeVerifier,
         nonce: parsed.nonce,
         redirectTo: parsed.redirectTo ?? "/",
+        sharedDevice: parsed.sharedDevice === true,
+        bearerOnly: parsed.bearerOnly === true,
       };
     }, "oidc:consume-state");
 
@@ -376,11 +404,27 @@ export class OidcAdapter {
           sub,
         );
       } else {
-        const existingUser = db
+        // Accounts created in advance (e.g. by the legacy import) are taken over by username.
+        // An account that only an LMS launch has created is not: its name was chosen there.
+        const sameName = db
           .prepare(
-            "SELECT id FROM users WHERE school_id = ? AND username = ?",
+            `SELECT u.id,
+                    COALESCE(MIN(ei.provider <> 'oidc'), 0) AS is_foreign
+               FROM users u
+               LEFT JOIN external_identities ei ON ei.user_id = u.id
+              WHERE u.school_id = ? AND u.username = ?
+              GROUP BY u.id`,
           )
-          .get(schoolId, preferredUsername) as { id: number } | undefined;
+          .get(schoolId, preferredUsername) as { id: number; is_foreign: number } | undefined;
+        if (sameName?.is_foreign === 1) {
+          // The school's directory decides who holds a name; launches find their account by
+          // identity, so the other account only looks different from now on.
+          db.prepare("UPDATE users SET username = username || ? WHERE id = ?").run(
+            `_${randomBytes(4).toString("hex")}`,
+            sameName.id,
+          );
+        }
+        const existingUser = sameName?.is_foreign === 1 ? undefined : sameName;
 
         if (existingUser !== undefined) {
           resolvedUserId = existingUser.id;
@@ -471,17 +515,10 @@ export class OidcAdapter {
       return resolvedUserId;
     }, "oidc:upsert-user");
 
-    const { code: exchangeCode } = this.sessionService.createExchangeCode({
-      userId,
-      purpose: "tab_handoff",
-      authMethod: "oidc",
-      sharedDevice: false,
-      deviceKind: "web",
-    });
-
     return {
-      exchangeCode,
       redirectTo: pkceState.redirectTo,
+      sharedDevice: pkceState.sharedDevice,
+      bearerOnly: pkceState.bearerOnly,
       userId,
       schoolRole,
     };

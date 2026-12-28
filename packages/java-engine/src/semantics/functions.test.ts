@@ -151,7 +151,7 @@ it("messages about unknown types say what is unknown", () => {
 public class Main { void f(Box<? extends Shape> box, Shape shape) {
 box.copy(box);
 box.value = shape; } }`;
-  const unknown = "Welcher Typ genau für das '?' steht, ist hier nicht bekannt.";
+  const unknown = "Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt. Sicher passt dazu nur 'null'.";
   expect(errorsIn(code)).toEqual([
     `3: Typfehler: '(Box<? extends Shape>)' passt nicht zu erwartetem Typ '(Box<? extends Shape>)'. Hier wird ein Wert vom Typ '(Box<? extends Shape>)' erwartet, aber der Ausdruck hat den Typ '(Box<? extends Shape>)'. ${unknown}`,
     `4: Typfehler: 'Shape' passt nicht zu erwartetem Typ '? extends Shape'. Hier wird ein Wert vom Typ '? extends Shape' erwartet, aber der Ausdruck hat den Typ 'Shape'. ${unknown}`,
@@ -164,7 +164,7 @@ describe("arrays of generic types", () => {
     (statement) => {
       const errors = inMain(statement);
       expect(errors).toHaveLength(1);
-      expect(errors[0]).toMatch(/^1: Java kann kein Array mit Elementen vom Typ 'ArrayList<String>' erzeugen\./);
+      expect(errors[0]).toMatch(/^1: Java kann kein Array mit Elementen vom Typ 'ArrayList<String>(?:\[\])?' erzeugen\./);
     },
   );
 });

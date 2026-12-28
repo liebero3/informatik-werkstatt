@@ -8,7 +8,10 @@ import {
 } from "@oide/sql-engine/grader-node";
 import {
   MAX_GRADE_PAYLOAD_BYTES,
+  NO_TESTS_DE,
   redactHiddenTestResults,
+  resultWithoutTests,
+  usesHiddenTests,
   type NonSqliteGradeRequest,
   type SqlGradeRequest,
   type UnifiedGradeRequest,
@@ -268,7 +271,7 @@ export class UnifiedGraderService {
         tests: [],
         durationMs: 0,
         errorCode: "payload_too_large",
-        errorMessage: `Grade payload (${payloadBytes} bytes) exceeds limit of ${MAX_GRADE_PAYLOAD_BYTES} bytes.`,
+        errorMessage: `Grade payload exceeds limit of ${MAX_GRADE_PAYLOAD_BYTES} bytes.`,
       };
     }
 
@@ -299,6 +302,9 @@ export class UnifiedGraderService {
       return {
         ...response,
         tests,
+        ...(response.errorMessage !== undefined && usesHiddenTests(request)
+          ? { errorMessage: response.summary }
+          : {}),
       };
     } finally {
       this.slots.release();
@@ -352,6 +358,21 @@ export class UnifiedGraderService {
         };
       }
 
+      if (iso.report.datasets.some((ds) => ds.hidden && ds.referenceFailed === true)) {
+        return {
+          ok: false,
+          engine: "sql",
+          passed: false,
+          summary: "Ungültiger versteckter Test.",
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          tests: [],
+          durationMs: Math.round(iso.durationMs),
+          errorCode: "hidden_tests_invalid",
+        };
+      }
+
       const rawTests: UnifiedGraderTestResult[] = iso.report.datasets.map((ds) => {
         if (ds.hidden) {
           return {
@@ -397,7 +418,7 @@ export class UnifiedGraderService {
       };
     }
 
-    // Fallback: isolated SQL execution check when no referenceSql/datasets are supplied
+    // Without a reference solution, only find out whether the query runs.
     const exec = await executeSqlInLockdown(
       {
         sql: request.studentSql,
@@ -431,30 +452,15 @@ export class UnifiedGraderService {
       };
     }
 
-    const queryPassed = exec.payload.result.error === undefined;
-    return {
-      ok: true,
-      engine: "sql",
-      passed: queryPassed,
-      summary: queryPassed
-        ? `SQL-Abfrage erfolgreich ausgeführt (${exec.payload.result.rowCount} Zeilen).`
-        : "SQL-Abfrage fehlgeschlagen.",
-      totalTests: 1,
-      passedTests: queryPassed ? 1 : 0,
-      failedTests: queryPassed ? 0 : 1,
-      tests: [
-        {
-          name: "SQL-Ausführung",
-          hidden: false,
-          passed: queryPassed,
-          status: queryPassed ? "passed" : "error",
-          ...(exec.payload.result.error !== undefined
-            ? { message: exec.payload.result.error }
-            : {}),
-        },
-      ],
+    const { error, rowCount } = exec.payload.result;
+    return resultWithoutTests("sql", {
+      summary:
+        error === undefined
+          ? `Deine Abfrage läuft ohne Fehler (${rowCount} ${rowCount === 1 ? "Zeile" : "Zeilen"}). ${NO_TESTS_DE}`
+          : "Deine Abfrage enthält einen Fehler.",
+      ...(error !== undefined ? { diagnostics: [{ severity: "error", message: error }] } : {}),
       durationMs: Math.round(exec.durationMs),
-    };
+    });
   }
 
   private gradeNonSqlite(request: NonSqliteGradeRequest): Promise<UnifiedGradeResponse> {

@@ -82,8 +82,44 @@ describe("catch clauses", () => {
     expect(errorsIn(tryBank("    catch (LeerException e) { }\n    catch (KontoException e) { }"))).toEqual([]);
   });
 
+  it("cannot name a type parameter", () => {
+    const box = "class Box<T extends KontoException> {\n  void f() {\n    try { Bank.hole(); }\n    catch (T e) { }\n  }\n}\n";
+    expect(errorsIn(box + inMain(""))).toEqual([
+      "4: J505 'T' kann nicht gefangen werden. " +
+        "'T' steht für eine Klasse, die Java beim Ausführen nicht mehr kennt. Fange eine bestimmte Klasse, zum Beispiel 'KontoException'.",
+    ]);
+  });
+
   it("are missing behind try", () => {
     expect(errorsIn(inMain("    try { args = null; }"))[0]).toMatch(/^3: J506 Zu diesem 'try' fehlt ein 'catch' oder 'finally'\./);
+  });
+});
+
+describe("type parameters behind throws", () => {
+  const box = "class Box<T extends Exception> { T problem; void open() throws T { if (problem != null) throw problem; } }\n";
+
+  it("stand for the class between the angle brackets", () => {
+    expect(errorsIn(box + inMain("    new Box<RuntimeException>().open();"))).toEqual([]);
+    expect(errorsIn(box + inMain("    try { new Box<KontoException>().open(); } catch (KontoException e) { }"))).toEqual([]);
+    expect(errorsIn(box + inMain("    new Box<KontoException>().open();"))[0]).toMatch(
+      /^4: J501 Die Ausnahme 'KontoException' kann hier auftreten und muss behandelt werden\..* 'throws KontoException'/,
+    );
+  });
+
+  it("are named in the message where they are not known yet", () => {
+    expect(errorsIn("class Box<T extends Exception> { T problem; void open() { throw problem; } }\n" + inMain(""))[0]).toMatch(
+      /^1: J501 Die Ausnahme 'T' kann hier auftreten und muss behandelt werden\..* 'throws T' in den Kopf der Methode 'open'\./,
+    );
+  });
+});
+
+describe("exception classes in generic classes", () => {
+  it("have to be static", () => {
+    expect(errorsIn("class Box<T> {\n  class Voll extends Exception { }\n}\n" + inMain(""))).toEqual([
+      "2: J508 Die Ausnahmeklasse 'Voll' darf nicht zu einer Klasse mit Typparameter gehören. " +
+        "Schreibe 'static' vor 'class Voll' oder verschiebe sie nach außen.",
+    ]);
+    expect(errorsIn("class Box<T> {\n  static class Voll extends Exception { }\n}\n" + inMain(""))).toEqual([]);
   });
 });
 
@@ -115,6 +151,18 @@ describe("what the workshop does not know", () => {
     expect(errorsIn(inMain('    try (java.util.Scanner s = new java.util.Scanner("")) { }')).join()).toContain(
       "Die Werkstatt unterstützt 'try' mit runden Klammern nicht.",
     );
+  });
+});
+
+describe("type parameters", () => {
+  it("cannot be caught, and the message names a class that can", () => {
+    const inBox = (parameter: string): string[] =>
+      errorsIn(`class Box<${parameter}> {\n  void f() {\n    try { Bank.hole(); } catch (T e) { }\n  }\n}\n${inMain("")}`);
+    expect(inBox("T extends KontoException")).toEqual([
+      "3: J505 'T' kann nicht gefangen werden. 'T' steht für eine Klasse, die Java beim Ausführen nicht mehr kennt. " +
+        "Fange eine bestimmte Klasse, zum Beispiel 'KontoException'.",
+    ]);
+    expect(inBox("T")[0]).toContain("zum Beispiel 'Exception'");
   });
 });
 

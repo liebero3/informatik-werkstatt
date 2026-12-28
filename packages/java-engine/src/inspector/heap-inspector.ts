@@ -14,7 +14,7 @@ import {
 import type { CompiledJavaArtifact, LocalSlotDebugInfo } from "../compiler/compiler.js";
 import { functionLineOf } from "../compiler/function-classes.js";
 import { readWrapped, type WrappedValue } from "../compiler/host-wrappers.js";
-import { displayThrowableName, typeToString, WRAPPER_TYPES } from "../semantics/index.js";
+import { typeToString, withQualifiedNames, WRAPPER_TYPES } from "../semantics/index.js";
 import {
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -250,7 +250,7 @@ export function formatPrimitiveValue(value: HeapPrimitive): string {
 const COMPACT_CLASS = "$CompactMain";
 
 function displayClassName(className: string): string {
-  return className === COMPACT_CLASS ? "Hauptprogramm" : displayThrowableName(className);
+  return className === COMPACT_CLASS ? "Hauptprogramm" : withQualifiedNames(className);
 }
 
 /** Without the `$` that keeps classes of the library apart from own ones: `$KeySet` -> `KeySet`. */
@@ -265,7 +265,7 @@ export function formatJavaMethodNameDe(functionName: string): string {
   if (functionName === "$entry") {
     return "Startwerte";
   }
-  const withoutSignature = displayThrowableName(functionName).replace(/\(.*$/, "");
+  const withoutSignature = functionName.replace(/\(.*$/, "");
   if (withoutSignature.endsWith(".<lambda>")) {
     const place = formatJavaMethodNameDe(withoutSignature.slice(0, -".<lambda>".length)).replace(/ \(.*$/, "");
     return `${place} (Lambda)`;
@@ -274,11 +274,11 @@ export function formatJavaMethodNameDe(functionName: string): string {
   const className = withoutSignature.slice(0, dot);
   const methodName = withoutSignature.slice(dot + 1);
   if (methodName === "<init>") {
-    return className === COMPACT_CLASS ? "Startwerte" : `${className} (Konstruktor)`;
+    return className === COMPACT_CLASS ? "Startwerte" : `${displayClassName(className)} (Konstruktor)`;
   }
   if (methodName === "<clinit>") return `${displayClassName(className)} (Startwerte)`;
   if (methodName === "<static>") return `${displayClassName(className)} (static-Block)`;
-  return className === COMPACT_CLASS ? methodName : withoutSignature;
+  return className === COMPACT_CLASS ? methodName : withQualifiedNames(withoutSignature);
 }
 
 function primitiveOf({ type, value }: WrappedValue): HeapPrimitive {

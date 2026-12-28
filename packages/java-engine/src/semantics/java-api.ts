@@ -419,6 +419,98 @@ const JAVA_CLASSES = names(`
   UnknownHostException URISyntaxException UTFDataFormatException
 `);
 
+/** All packages of Java that start with `java.`. */
+const JAVA_PACKAGES = names(`
+  applet awt awt.color awt.datatransfer awt.desktop awt.dnd awt.event awt.font awt.geom awt.im
+  awt.image awt.image.renderable awt.im.spi awt.print beans beans.beancontext io lang
+  lang.annotation lang.classfile lang.classfile.attribute lang.classfile.constantpool
+  lang.classfile.instruction lang.constant lang.foreign lang.instrument lang.invoke
+  lang.management lang.module lang.ref lang.reflect lang.runtime math net net.http net.spi nio
+  nio.channels nio.channels.spi nio.charset nio.charset.spi nio.file nio.file.attribute
+  nio.file.spi rmi rmi.dgc rmi.registry rmi.server security security.cert security.interfaces
+  security.spec sql text text.spi time time.chrono time.format time.temporal time.zone util
+  util.concurrent util.concurrent.atomic util.concurrent.locks util.function util.jar util.logging
+  util.prefs util.random util.regex util.spi util.stream util.zip
+`);
+
+/** All public classes of the packages learners name most; for the others it is not known whether a class exists. */
+const CLASSES_BY_PACKAGE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  [
+    "java.lang",
+    names(`
+      AbstractMethodError Appendable ArithmeticException ArrayIndexOutOfBoundsException
+      ArrayStoreException AssertionError AutoCloseable Boolean BootstrapMethodError Byte
+      CharSequence Character Class ClassCastException ClassCircularityError ClassFormatError
+      ClassLoader ClassNotFoundException ClassValue CloneNotSupportedException Cloneable
+      Comparable Deprecated Double Enum EnumConstantNotPresentException Error Exception
+      ExceptionInInitializerError Float FunctionalInterface IO IllegalAccessError
+      IllegalAccessException IllegalArgumentException IllegalCallerException
+      IllegalMonitorStateException IllegalStateException IllegalThreadStateException
+      IncompatibleClassChangeError IndexOutOfBoundsException InheritableThreadLocal
+      InstantiationError InstantiationException Integer InternalError InterruptedException
+      Iterable LayerInstantiationException LinkageError Long MatchException Math Module
+      ModuleLayer NegativeArraySizeException NoClassDefFoundError NoSuchFieldError
+      NoSuchFieldException NoSuchMethodError NoSuchMethodException NullPointerException Number
+      NumberFormatException Object OutOfMemoryError Override Package Process ProcessBuilder
+      ProcessHandle Readable Record ReflectiveOperationException Runnable Runtime
+      RuntimeException RuntimePermission SafeVarargs ScopedValue SecurityException
+      SecurityManager Short  StackOverflowError StackTraceElement StackWalker
+      StrictMath String StringBuffer StringBuilder StringIndexOutOfBoundsException
+      SuppressWarnings System Thread ThreadDeath ThreadGroup ThreadLocal Throwable
+      TypeNotPresentException UnknownError UnsatisfiedLinkError UnsupportedClassVersionError
+      UnsupportedOperationException VerifyError VirtualMachineError Void WrongThreadException
+    `),
+  ],
+  [
+    "java.util",
+    names(`
+      AbstractCollection AbstractList AbstractMap AbstractQueue AbstractSequentialList
+      AbstractSet ArrayDeque ArrayList Arrays Base64 BitSet Calendar Collection Collections
+      Comparator ConcurrentModificationException Currency Date Deque Dictionary
+      DoubleSummaryStatistics DuplicateFormatFlagsException EmptyStackException EnumMap EnumSet
+      Enumeration EventListener EventListenerProxy EventObject
+      FormatFlagsConversionMismatchException Formattable FormattableFlags Formatter
+      FormatterClosedException GregorianCalendar HashMap HashSet Hashtable HexFormat
+      IdentityHashMap IllegalFormatCodePointException IllegalFormatConversionException
+      IllegalFormatException IllegalFormatFlagsException IllegalFormatPrecisionException
+      IllegalFormatWidthException IllformedLocaleException InputMismatchException
+      IntSummaryStatistics InvalidPropertiesFormatException Iterator LinkedHashMap LinkedHashSet
+      LinkedList List ListIterator ListResourceBundle Locale LongSummaryStatistics Map
+      MissingFormatArgumentException MissingFormatWidthException MissingResourceException
+      NavigableMap NavigableSet NoSuchElementException Objects Observable Observer Optional
+      OptionalDouble OptionalInt OptionalLong PrimitiveIterator PriorityQueue Properties
+      PropertyPermission PropertyResourceBundle Queue Random RandomAccess ResourceBundle Scanner
+      SequencedCollection SequencedMap SequencedSet ServiceConfigurationError ServiceLoader Set
+      SimpleTimeZone SortedMap SortedSet Spliterator Spliterators SplittableRandom Stack
+      StringJoiner StringTokenizer TimeZone Timer TimerTask TooManyListenersException TreeMap
+      TreeSet UUID UnknownFormatConversionException UnknownFormatFlagsException Vector
+      WeakHashMap
+    `),
+  ],
+  [
+    "java.io",
+    names(`
+      BufferedInputStream BufferedOutputStream BufferedReader BufferedWriter
+      ByteArrayInputStream ByteArrayOutputStream CharArrayReader CharArrayWriter
+      CharConversionException Closeable Console DataInput DataInputStream DataOutput
+      DataOutputStream EOFException Externalizable File FileDescriptor FileFilter
+      FileInputStream FileNotFoundException FileOutputStream FilePermission FileReader
+      FileWriter FilenameFilter FilterInputStream FilterOutputStream FilterReader FilterWriter
+      Flushable IOError IOException InputStream InputStreamReader InterruptedIOException
+      InvalidClassException InvalidObjectException LineNumberInputStream LineNumberReader
+      NotActiveException NotSerializableException ObjectInput ObjectInputFilter
+      ObjectInputStream ObjectInputValidation ObjectOutput ObjectOutputStream ObjectStreamClass
+      ObjectStreamConstants ObjectStreamException ObjectStreamField OptionalDataException
+      OutputStream OutputStreamWriter PipedInputStream PipedOutputStream PipedReader PipedWriter
+      PrintStream PrintWriter PushbackInputStream PushbackReader RandomAccessFile Reader
+      SequenceInputStream Serial Serializable SerializablePermission StreamCorruptedException
+      StreamTokenizer StringBufferInputStream StringReader StringWriter SyncFailedException
+      UTFDataFormatException UncheckedIOException UnsupportedEncodingException
+      WriteAbortedException Writer
+    `),
+  ],
+]);
+
 /** Primitive types to use instead of wrapper classes that cannot be used as a type here. */
 const PRIMITIVE_BY_WRAPPER: ReadonlyMap<string, string> = new Map([
   ["Float", "double"],
@@ -438,9 +530,16 @@ export function nrwNameForJavaMethod(className: string, methodName: string): str
   return NRW_METHOD_NAMES.get(className)?.get(methodName) ?? null;
 }
 
+/** Whether Java has the package, and the class in it if `className` is not `null`. */
+export function isJavaName(packageName: string, className: string | null): boolean {
+  if (!JAVA_PACKAGES.has(packageName.replace(/^java\./, ""))) return false;
+  return className === null || (CLASSES_BY_PACKAGE.get(packageName)?.has(className) ?? true);
+}
+
 /** `java.util.Random` becomes `Random`; other names stay as they are. */
 export function simpleNameOfJavaClass(name: string): string {
-  return /^java(?:\.[a-z]\w*)+\.([A-Z]\w*)$/.exec(name)?.[1] ?? name;
+  const [, packageName, className] = /^(java(?:\.[a-z]\w*)+)\.([A-Z]\w*)$/.exec(name) ?? [];
+  return packageName !== undefined && className !== undefined && isJavaName(packageName, className) ? className : name;
 }
 
 /** `className` may be the simple or the full name. */

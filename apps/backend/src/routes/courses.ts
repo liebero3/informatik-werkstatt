@@ -1,28 +1,69 @@
 import { Type, type Static } from "typebox";
-import type { FastifyInstance } from "fastify";
+import type { DatabaseSync } from "node:sqlite";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import {
+  hasEditableProgram,
+  isProgramFile,
   ApiErrorSchema,
+  AssignmentDetailSchema,
+  AssignmentStarterFilesSchema,
   AssignmentSummarySchema,
   CanonicalSlugSchema,
   CourseSummarySchema,
   CreateCourseRequestSchema,
   IsoUtcTimestampSchema,
+  MAX_INSTRUCTIONS_LENGTH,
   ModuleKindSchema,
   OIDE_API_PREFIX,
   PedagogicalPresetSchema,
+  TaskHintsSchema,
+  UpdateAssignmentRequestSchema,
   WorkspaceDetailSchema,
+  type AssignmentDetail,
   type AssignmentSummary,
   type CourseRole,
   type CourseSummary,
   type CreateCourseRequest,
   type ModuleKind,
-  type PedagogicalPreset,
   type Principal,
+  type UpdateAssignmentRequest,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
+import type { RealtimeBroker } from "../realtime/broker.js";
+import type { CollabAuthority } from "../realtime/collab-authority.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
 import { sha256Hex } from "../auth/session-service.js";
-import { loadWorkspaceDetail } from "./workspaces.js";
+import {
+  assignmentNotAvailableError,
+  canManageCourse,
+  isLearnerInCourse,
+  isSchoolAdminInSchool,
+  isSystemAdmin,
+  readCourseRole,
+} from "../courses/assignment-access.js";
+import {
+  announceWorkspaceFileChanges,
+  initialWorkspaceFiles,
+  insertWorkspaceFiles,
+  NO_EDITABLE_FILE_ERROR,
+  readStarterFiles,
+  restoreEditableFiles,
+} from "../courses/assignment-files.js";
+import { readAssignmentHints } from "../courses/assignment-hints.js";
+import {
+  ASSIGNMENT_COLUMNS,
+  AssignmentWriteError,
+  countAssignmentBriefings,
+  countAssignmentWorkspaces,
+  createAssignment,
+  deleteAssignment,
+  getAssignment,
+  isExamLocked,
+  updateAssignment,
+  type AssignmentRow,
+} from "../courses/assignment-store.js";
+import { COURSE_CREATOR_ROLES, createCourse } from "../courses/course-store.js";
+import { canAccessHiddenFiles, loadWorkspaceDetail } from "./workspaces.js";
 
 const CreateCourseAssignmentBodySchema = Type.Object(
   {
@@ -35,25 +76,20 @@ const CreateCourseAssignmentBodySchema = Type.Object(
     templateSlug: Type.Optional(CanonicalSlugSchema),
     continueFromSlug: Type.Optional(CanonicalSlugSchema),
     dueAt: Type.Optional(IsoUtcTimestampSchema),
-    instructionsMarkdown: Type.Optional(Type.String({ maxLength: 100_000 })),
-    starterFiles: Type.Optional(
-      Type.Array(
-        Type.Object(
-          {
-            path: Type.String({ minLength: 1, maxLength: 256 }),
-            content: Type.String(),
-          },
-          { additionalProperties: false },
-        ),
-        { maxItems: 30 },
-      ),
-    ),
+    instructionsMarkdown: Type.Optional(Type.String({ maxLength: MAX_INSTRUCTIONS_LENGTH })),
+    starterFiles: Type.Optional(AssignmentStarterFilesSchema),
+    hints: Type.Optional(TaskHintsSchema),
   },
   { additionalProperties: false },
 );
 type CreateCourseAssignmentBody = Static<
   typeof CreateCourseAssignmentBodySchema
 >;
+
+const DeleteAssignmentQuerySchema = Type.Object({
+  expectedUpdatedAt: Type.String({ minLength: 1, maxLength: 64 }),
+});
+type DeleteAssignmentQuery = Static<typeof DeleteAssignmentQuerySchema>;
 
 const SubmissionFeedbackBodySchema = Type.Object(
   {
@@ -97,71 +133,12 @@ interface CourseJoinRow {
   role: CourseRole;
 }
 
-interface AssignmentRow {
-  id: number;
-  school_id: number;
-  course_id: number;
-  block_slug: string;
-  slug: string;
-  title: string;
-  kind: ModuleKind;
-  preset: PedagogicalPreset;
-  template_slug_ref: string | null;
-  continue_from_slug: string | null;
-  due_at: string | null;
-  instructions_md: string;
-  config_json: string;
-}
-
 function parsePositiveIntId(raw: string): number | null {
   if (!/^\d+$/.test(raw)) {
     return null;
   }
   const n = Number.parseInt(raw, 10);
   return Number.isSafeInteger(n) && n > 0 ? n : null;
-}
-
-function isSystemAdmin(principal: Principal): boolean {
-  return principal.schoolRole === "system_admin";
-}
-
-function isSchoolAdminInSchool(principal: Principal, schoolId: number): boolean {
-  return (
-    principal.schoolRole === "school_admin" &&
-    Number.parseInt(principal.schoolId, 10) === schoolId
-  );
-}
-
-function canManageCourse(
-  dbManager: DatabaseManager,
-  principal: Principal,
-  courseId: number,
-  courseSchoolId: number,
-): boolean {
-  if (isSystemAdmin(principal)) {
-    return true;
-  }
-  const principalSchoolId = Number.parseInt(principal.schoolId, 10);
-  if (courseSchoolId !== principalSchoolId) {
-    return false;
-  }
-  if (principal.schoolRole === "school_admin") {
-    return true;
-  }
-  const userId = Number.parseInt(principal.userId, 10);
-  return dbManager.read((db) => {
-    const mem = db
-      .prepare(
-        "SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?",
-      )
-      .get(courseId, userId) as { role: string } | undefined;
-    return (
-      mem !== undefined &&
-      (mem.role === "teacher" ||
-        mem.role === "co_teacher" ||
-        mem.role === "substitute")
-    );
-  });
 }
 
 function mapCourseSummary(row: CourseJoinRow): CourseSummary {
@@ -195,51 +172,46 @@ function mapAssignmentSummary(row: AssignmentRow): AssignmentSummary {
     ...(row.instructions_md.trim().length > 0
       ? { instructionsMarkdown: row.instructions_md }
       : {}),
+    visibility: row.visibility,
   };
 }
 
-function defaultStarterFiles(
-  kind: ModuleKind,
-): Array<{ readonly path: string; readonly content: string }> {
-  switch (kind) {
-    case "java":
-      return [
-        {
-          path: "Main.java",
-          content:
-            "public class Main {\n    public static void main(String[] args) {\n        \n    }\n}\n",
-        },
-      ];
-    case "python":
-      return [{ path: "main.py", content: "# Python starter\n" }];
-    case "sql":
-      return [{ path: "query.sql", content: "-- SQL starter\nSELECT 1;\n" }];
-    case "web":
-      return [
-        {
-          path: "index.html",
-          content: "<!DOCTYPE html>\n<html>\n<body>\n</body>\n</html>\n",
-        },
-      ];
-    case "struktogramm":
-      return [{ path: "diagram.json", content: "{}\n" }];
-    case "automata":
-      return [{ path: "automaton.json", content: "{}\n" }];
-    case "blocks":
-      return [{ path: "blocks.json", content: "{}\n" }];
-  }
+function readAssignmentDetail(db: DatabaseSync, row: AssignmentRow): AssignmentDetail {
+  return {
+    ...mapAssignmentSummary(row),
+    visibility: row.visibility,
+    starterFiles: [...readStarterFiles(row)],
+    hints: [...readAssignmentHints(row)],
+    workspaceCount: countAssignmentWorkspaces(db, row.id),
+    briefingCount: countAssignmentBriefings(db, row.id),
+    examLocked: isExamLocked(db, row),
+    updatedAt: row.updated_at,
+  };
 }
+
+/** Answers a rejected assignment change; anything unexpected is rethrown. */
+function sendAssignmentWriteError(reply: FastifyReply, err: unknown): FastifyReply {
+  if (err instanceof AssignmentWriteError) {
+    return reply.code(err.statusCode).send({ code: err.code, message: err.message });
+  }
+  throw err;
+}
+
+const NOT_ALLOWED_TO_EDIT_DE =
+  "Du darfst die Aufgaben dieses Kurses nicht bearbeiten.";
 
 export interface RegisterCourseRoutesOptions {
   readonly dbManager: DatabaseManager;
   readonly gitStore: GitObjectStore;
+  readonly broker: RealtimeBroker;
+  readonly collabAuthority: CollabAuthority;
 }
 
 export function registerCourseRoutes(
   app: FastifyInstance,
   options: RegisterCourseRoutesOptions,
 ): void {
-  const { dbManager, gitStore } = options;
+  const { dbManager, gitStore, broker, collabAuthority } = options;
 
   // GET /api/v2/courses
   app.get(
@@ -581,6 +553,7 @@ export function registerCourseRoutes(
                ${visibilityJoin}
               WHERE c.id IN (${placeholders})
                 AND a.due_at IS NOT NULL
+                AND a.visibility != 'archived'
                 ${visibilityFilter}
               ORDER BY a.due_at ASC, a.id ASC
               LIMIT 8`,
@@ -633,7 +606,7 @@ export function registerCourseRoutes(
         policy: {
           zones: ["ide", "control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          roles: COURSE_CREATOR_ROLES,
         },
       },
       schema: {
@@ -652,18 +625,7 @@ export function registerCourseRoutes(
 
       try {
         const created = dbManager.writeTx((db) => {
-          const res = db
-            .prepare(
-              `INSERT INTO courses (school_id, slug, title, school_year)
-               VALUES (?, ?, ?, ?)`,
-            )
-            .run(schoolId, body.slug, body.title, body.schoolYear);
-          const courseId = Number(res.lastInsertRowid);
-
-          db.prepare(
-            `INSERT INTO course_memberships (course_id, user_id, role, source)
-             VALUES (?, ?, 'teacher', 'manual')`,
-          ).run(courseId, userId);
+          const courseId = createCourse(db, { schoolId, teacherId: userId }, body);
 
           return db
             .prepare(
@@ -732,18 +694,11 @@ export function registerCourseRoutes(
       const userId = Number.parseInt(principal.userId, 10);
       const principalSchoolId = Number.parseInt(principal.schoolId, 10);
 
+      const courseRole = readCourseRole(dbManager, courseId, userId);
       const allowed =
         isSystemAdmin(principal) ||
         isSchoolAdminInSchool(principal, course.school_id) ||
-        (course.school_id === principalSchoolId &&
-          dbManager.read((db) => {
-            const mem = db
-              .prepare(
-                "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
-              )
-              .get(courseId, userId) as { ok: number } | undefined;
-            return mem !== undefined;
-          }));
+        (course.school_id === principalSchoolId && courseRole !== undefined);
 
       if (!allowed) {
         return reply.code(403).send({
@@ -752,23 +707,42 @@ export function registerCourseRoutes(
         });
       }
 
+      const learner = isLearnerInCourse(principal, courseRole);
       const rows = dbManager.read((db) => {
         return db
           .prepare(
-            `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
-                    template_slug_ref, continue_from_slug, due_at, instructions_md, config_json
-               FROM assignments
-              WHERE course_id = ?
-              ORDER BY position ASC, id ASC`,
+            `SELECT ${ASSIGNMENT_COLUMNS},
+                    EXISTS (SELECT 1 FROM workspaces w
+                             WHERE w.assignment_id = a.id AND w.owner_id = ?) AS has_own_work
+               FROM assignments a
+              WHERE a.course_id = ?
+              ORDER BY a.position ASC, a.id ASC`,
           )
-          .all(courseId) as unknown as AssignmentRow[];
+          .all(userId, courseId) as unknown as Array<
+          AssignmentRow & { has_own_work: number }
+        >;
       });
 
-      return reply.code(200).send(rows.map(mapAssignmentSummary));
+      const visible = rows.flatMap((row): AssignmentSummary[] => {
+        if (!learner || row.visibility === "visible" || row.has_own_work === 1) {
+          return [mapAssignmentSummary(row)];
+        }
+        if (row.visibility !== "archived") {
+          return [];
+        }
+        // Without its content, so that an old link can say "archived" instead of "missing".
+        return [
+          {
+            ...mapAssignmentSummary({ ...row, instructions_md: "", due_at: null }),
+            startable: false,
+          },
+        ];
+      });
+      return reply.code(200).send(visible);
     },
   );
 
-  // POST /api/v2/courses/:courseId/assignments (teacher / admin)
+  // POST /api/v2/courses/:courseId/assignments (course teacher / admin)
   app.post(
     `${OIDE_API_PREFIX}/courses/:courseId/assignments`,
     {
@@ -776,7 +750,8 @@ export function registerCourseRoutes(
         policy: {
           zones: ["ide", "control"],
           auth: "user",
-          roles: ["teacher", "school_admin", "system_admin"],
+          // No school role required: teachers from an LTI launch only hold the course role, which
+          // `canManageCourse` checks below.
         },
       },
       schema: {
@@ -819,60 +794,213 @@ export function registerCourseRoutes(
       if (!canManageCourse(dbManager, principal, course.id, course.school_id)) {
         return reply.code(403).send({
           code: "forbidden",
-          message: "Not authorized to create assignments in this course",
+          message: NOT_ALLOWED_TO_EDIT_DE,
         });
       }
 
-      const configJson =
-        body.starterFiles !== undefined
-          ? JSON.stringify({ starterFiles: body.starterFiles })
-          : "{}";
-
       try {
-        const created = dbManager.writeTx((db) => {
-          const res = db
-            .prepare(
-              `INSERT INTO assignments (
-                 school_id, course_id, block_slug, slug, title, kind,
-                 preset, template_slug_ref, continue_from_slug, due_at,
-                 instructions_md, config_json, created_by
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            )
-            .run(
-              course.school_id,
-              courseId,
-              body.blockId ?? "",
-              body.slug,
-              body.title,
-              body.moduleKind,
-              body.preset ?? "practice",
-              body.templateSlug ?? null,
-              body.continueFromSlug ?? null,
-              body.dueAt ?? null,
-              body.instructionsMarkdown ?? "",
-              configJson,
-              userId,
-            );
-          const assignmentId = Number(res.lastInsertRowid);
-          return db
-            .prepare(
-              `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
-                      template_slug_ref, continue_from_slug, due_at, instructions_md, config_json
-                 FROM assignments WHERE id = ?`,
-            )
-            .get(assignmentId) as unknown as AssignmentRow;
-        }, "assignments:create");
-
+        const created = dbManager.writeTx(
+          (db) =>
+            createAssignment(
+              db,
+              { courseId, schoolId: course.school_id, actorUserId: userId },
+              body,
+            ),
+          "assignments:create",
+        );
         return reply.code(201).send(mapAssignmentSummary(created));
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes("UNIQUE constraint failed")) {
-          return reply.code(409).send({
-            code: "assignment_slug_exists",
-            message: `Assignment with slug '${body.slug}' already exists in this course`,
+        return sendAssignmentWriteError(reply, err);
+      }
+    },
+  );
+
+  type ManagedAssignment =
+    | { readonly ok: true; readonly assignment: AssignmentRow }
+    | {
+        readonly ok: false;
+        readonly status: 400 | 403 | 404;
+        readonly code: string;
+        readonly message: string;
+      };
+
+  /** Loads an assignment for someone who may edit it (school role or course role, e.g. from LTI). */
+  const loadManagedAssignment = (
+    principal: Principal,
+    rawAssignmentId: string,
+  ): ManagedAssignment => {
+    const assignmentId = parsePositiveIntId(rawAssignmentId);
+    if (assignmentId === null) {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_assignment_id",
+        message: "Invalid assignmentId",
+      };
+    }
+    const assignment = dbManager.read((db) => getAssignment(db, assignmentId));
+    if (assignment === undefined) {
+      return {
+        ok: false,
+        status: 404,
+        code: "assignment_not_found",
+        message: "Diese Aufgabe gibt es nicht mehr.",
+      };
+    }
+    if (
+      !canManageCourse(
+        dbManager,
+        principal,
+        assignment.course_id,
+        assignment.school_id,
+      )
+    ) {
+      return {
+        ok: false,
+        status: 403,
+        code: "forbidden",
+        message: NOT_ALLOWED_TO_EDIT_DE,
+      };
+    }
+    return { ok: true, assignment };
+  };
+
+  // GET /api/v2/assignments/:assignmentId — Editable view including starter files (course staff)
+  app.get(
+    `${OIDE_API_PREFIX}/assignments/:assignmentId`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        response: {
+          200: AssignmentDetailSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const managed = loadManagedAssignment(
+        request.authContext!.principal,
+        (request.params as { assignmentId: string }).assignmentId,
+      );
+      if (!managed.ok) {
+        return reply
+          .code(managed.status)
+          .send({ code: managed.code, message: managed.message });
+      }
+      const { assignment } = managed;
+      const detail = dbManager.read((db) => readAssignmentDetail(db, assignment));
+      return reply.code(200).send(detail);
+    },
+  );
+
+  // PATCH /api/v2/assignments/:assignmentId — Change, archive or restore (course staff)
+  app.patch(
+    `${OIDE_API_PREFIX}/assignments/:assignmentId`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: UpdateAssignmentRequestSchema,
+        response: {
+          200: AssignmentDetailSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const managed = loadManagedAssignment(
+        request.authContext!.principal,
+        (request.params as { assignmentId: string }).assignmentId,
+      );
+      if (!managed.ok) {
+        return reply
+          .code(managed.status)
+          .send({ code: managed.code, message: managed.message });
+      }
+      const { expectedUpdatedAt, slug, ...patch } =
+        request.body as UpdateAssignmentRequest;
+      try {
+        const { detail, fileChanges } = dbManager.writeTx((db) => {
+          const { assignment } = managed;
+          if (slug !== undefined && slug !== assignment.slug) {
+            throw new AssignmentWriteError(
+              "assignment_slug_immutable",
+              "Die Kennung einer Aufgabe lässt sich nicht ändern, weil Links aus dem Lernsystem darüber laufen.",
+            );
+          }
+          const updated = updateAssignment(db, assignment, patch, {
+            expectedUpdatedAt,
+            readLiveContent: (workspaceId, fileId) =>
+              collabAuthority.readUnsavedContent(workspaceId, fileId),
           });
-        }
-        throw err;
+          return {
+            detail: readAssignmentDetail(db, updated.assignment),
+            fileChanges: updated.fileChanges,
+          };
+        }, "assignments:update");
+        announceWorkspaceFileChanges(fileChanges, { collabAuthority, broker });
+        return reply.code(200).send(detail);
+      } catch (err: unknown) {
+        return sendAssignmentWriteError(reply, err);
+      }
+    },
+  );
+
+  // DELETE /api/v2/assignments/:assignmentId?expectedUpdatedAt=... — Only without any work (course staff)
+  app.delete(
+    `${OIDE_API_PREFIX}/assignments/:assignmentId`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        querystring: DeleteAssignmentQuerySchema,
+        response: {
+          204: Type.Null(),
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const managed = loadManagedAssignment(
+        request.authContext!.principal,
+        (request.params as { assignmentId: string }).assignmentId,
+      );
+      if (!managed.ok) {
+        return reply
+          .code(managed.status)
+          .send({ code: managed.code, message: managed.message });
+      }
+      const { expectedUpdatedAt } = request.query as DeleteAssignmentQuery;
+      try {
+        dbManager.writeTx(
+          (db) =>
+            deleteAssignment(db, managed.assignment, { expectedUpdatedAt }),
+          "assignments:delete",
+        );
+        return reply.code(204).send(null);
+      } catch (err: unknown) {
+        return sendAssignmentWriteError(reply, err);
       }
     },
   );
@@ -894,6 +1022,7 @@ export function registerCourseRoutes(
           400: ApiErrorSchema,
           403: ApiErrorSchema,
           404: ApiErrorSchema,
+          409: ApiErrorSchema,
         },
       },
     },
@@ -910,15 +1039,7 @@ export function registerCourseRoutes(
       const principal = request.authContext!.principal;
       const userId = Number.parseInt(principal.userId, 10);
 
-      const assignment = dbManager.read((db) => {
-        return db
-          .prepare(
-            `SELECT id, school_id, course_id, block_slug, slug, title, kind, preset,
-                    template_slug_ref, continue_from_slug, due_at, instructions_md, config_json
-               FROM assignments WHERE id = ?`,
-          )
-          .get(assignmentId) as unknown as AssignmentRow | undefined;
-      });
+      const assignment = dbManager.read((db) => getAssignment(db, assignmentId));
 
       if (assignment === undefined) {
         return reply.code(404).send({
@@ -928,18 +1049,11 @@ export function registerCourseRoutes(
       }
 
       const principalSchoolId = Number.parseInt(principal.schoolId, 10);
+      const courseRole = readCourseRole(dbManager, assignment.course_id, userId);
       const isEnrolled =
         isSystemAdmin(principal) ||
         isSchoolAdminInSchool(principal, assignment.school_id) ||
-        (assignment.school_id === principalSchoolId &&
-          dbManager.read((db) => {
-            const mem = db
-              .prepare(
-                "SELECT 1 AS ok FROM course_memberships WHERE course_id = ? AND user_id = ?",
-              )
-              .get(assignment.course_id, userId) as { ok: number } | undefined;
-            return mem !== undefined;
-          }));
+        (assignment.school_id === principalSchoolId && courseRole !== undefined);
 
       if (!isEnrolled) {
         return reply.code(403).send({
@@ -947,6 +1061,16 @@ export function registerCourseRoutes(
           message: "Not enrolled in the assignment's course",
         });
       }
+
+      const includeHidden = canAccessHiddenFiles(
+        dbManager,
+        {
+          owner_id: userId,
+          owner_school_id: principalSchoolId,
+          course_id: assignment.course_id,
+        },
+        principal,
+      );
 
       // Return existing workspace if already opened by this user.
       const existingWs = dbManager.read((db) => {
@@ -963,36 +1087,38 @@ export function registerCourseRoutes(
         const detail = loadWorkspaceDetail(
           dbManager,
           existingWs.id,
-          principal.schoolRole !== "student",
+          includeHidden,
+          principal,
         )!;
-        return reply.code(200).send(detail);
-      }
-
-      // Extract starter files from assignment config_json or fallback defaults.
-      let starterFiles = defaultStarterFiles(assignment.kind);
-      try {
-        const parsedConfig = JSON.parse(assignment.config_json) as {
-          starterFiles?: Array<{ path: string; content: string }>;
-        };
-        if (
-          Array.isArray(parsedConfig.starterFiles) &&
-          parsedConfig.starterFiles.length > 0
-        ) {
-          starterFiles = parsedConfig.starterFiles;
+        const own = detail.files.filter((file) => file.readOnly !== true);
+        if (own.some((file) => isProgramFile(assignment.kind, file.path))) {
+          return reply.code(200).send(detail);
         }
-      } catch {
-        // Use default starter files.
+        dbManager.writeTx(
+          (db) => restoreEditableFiles(db, existingWs.id),
+          "assignments:restore-editable-files",
+        );
+        return reply
+          .code(200)
+          .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden, principal)!);
       }
 
-      const preparedFiles = starterFiles.map((f) => ({
-        path: f.path,
-        name: f.path.split("/").pop() || f.path,
-        content: f.content,
-        sha256: sha256Hex(f.content),
-        sizeBytes: Buffer.byteLength(f.content, "utf8"),
-      }));
+      if (
+        assignment.visibility !== "visible" &&
+        isLearnerInCourse(principal, courseRole)
+      ) {
+        return reply.code(403).send(assignmentNotAvailableError(assignment.visibility));
+      }
 
-      const newWsId = dbManager.writeTx((db) => {
+      const initialFiles = initialWorkspaceFiles(
+        assignment.kind,
+        readStarterFiles(assignment),
+      );
+      if (!hasEditableProgram(assignment.kind, initialFiles)) {
+        return reply.code(409).send(NO_EDITABLE_FILE_ERROR);
+      }
+
+      const { wsId: newWsId, visibleFiles } = dbManager.writeTx((db) => {
         const res = db
           .prepare(
             `INSERT INTO workspaces (
@@ -1008,33 +1134,14 @@ export function registerCourseRoutes(
           );
         const wsId = Number(res.lastInsertRowid);
 
-        const insertFile = db.prepare(
-          `INSERT INTO workspace_files (
-             workspace_id, path, name, sorting_order, content_text, content_sha256, size_bytes
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        );
-
-        let order = 0;
-        for (const f of preparedFiles) {
-          insertFile.run(
-            wsId,
-            f.path,
-            f.name,
-            order++,
-            f.content,
-            f.sha256,
-            f.sizeBytes,
-          );
-        }
-
-        return wsId;
+        return {
+          wsId,
+          visibleFiles: insertWorkspaceFiles(db, wsId, initialFiles),
+        };
       }, "assignments:open-workspace");
 
       // Initialize immutable refs/oide/baseline in bare Git store OUTSIDE writeTx!
-      const fileMap = new Map<string, string>();
-      for (const f of preparedFiles) {
-        fileMap.set(f.path, f.content);
-      }
+      const fileMap = new Map(visibleFiles.map((f) => [f.path, f.content]));
       const baselineCommit = await gitStore.commitSnapshot({
         workspaceId: newWsId,
         ref: "refs/oide/baseline",
@@ -1055,16 +1162,12 @@ export function registerCourseRoutes(
           baselineCommit.oid,
           baselineCommit.treeOid,
           `Baseline for assignment ${assignment.slug}`,
-          preparedFiles.length,
+          visibleFiles.length,
           nowIso,
         );
       }, "assignments:record-baseline");
 
-      const detail = loadWorkspaceDetail(
-        dbManager,
-        newWsId,
-        principal.schoolRole !== "student",
-      )!;
+      const detail = loadWorkspaceDetail(dbManager, newWsId, includeHidden, principal)!;
       return reply.code(201).send(detail);
     },
   );
@@ -1215,21 +1318,27 @@ export function registerCourseRoutes(
 
           const latestAssessment = db
             .prepare(
-              `SELECT status, score_points, score_max, summary_comment, rubric_json, updated_at
+              `SELECT status, rubric_json
                  FROM workspace_assessments
                 WHERE workspace_id = ?
                 ORDER BY id DESC
                 LIMIT 1`,
             )
             .get(row.workspace_id) as
-            | {
-                status: string;
-                score_points: number | null;
-                score_max: number | null;
-                summary_comment: string;
-                rubric_json: string;
-                updated_at: string;
-              }
+            | { status: string; rubric_json: string }
+            | undefined;
+
+          // Every feedback adds a row, most of them without points: those keep the points given before.
+          const latestScore = db
+            .prepare(
+              `SELECT score_points, score_max
+                 FROM workspace_assessments
+                WHERE workspace_id = ? AND score_points IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1`,
+            )
+            .get(row.workspace_id) as
+            | { score_points: number; score_max: number | null }
             | undefined;
 
           let submissionStatus: "pending" | "reviewed" | "needs_revision" =
@@ -1288,8 +1397,8 @@ export function registerCourseRoutes(
             submissionStatus,
             ...(latestAssessment !== undefined
               ? {
-                  score: latestAssessment.score_points,
-                  scoreMax: latestAssessment.score_max,
+                  score: latestScore?.score_points ?? null,
+                  scoreMax: latestScore?.score_max ?? null,
                 }
               : {}),
             files: files.map((f) => ({

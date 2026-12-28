@@ -145,6 +145,7 @@ export const VmTrapKind = {
   StringIndexOutOfBoundsException: "StringIndexOutOfBoundsException",
   NegativeArraySizeException: "NegativeArraySizeException",
   ArithmeticException: "ArithmeticException",
+  ArrayStoreException: "ArrayStoreException",
   ClassCastException: "ClassCastException",
   ConcurrentModificationException: "ConcurrentModificationException",
   IllegalArgumentException: "IllegalArgumentException",
@@ -196,6 +197,8 @@ export interface VmTrap {
   readonly isFinal?: boolean;
   /** Calls active when the exception was created, innermost last; missing if they are still active. */
   readonly origin?: readonly VmCodePosition[];
+  /** Whether nobody caught an `AssertionError` of Java; missing in programs without exception classes. */
+  readonly isFailedAssertion?: boolean;
 }
 
 /** `pc` of a waiting call is the one after its `CALL`, as in `VmCallFrameSnapshot`. */
@@ -211,7 +214,7 @@ export interface VmExceptionSupport {
   /** Creates that object; `null` if there is no memory left. */
   create(trap: VmTrap, vm: RegisterVm): ObjId | null;
   /** What to report when nobody catches `objId`. `message`: result of `getMessage()`, if known. */
-  describeUncaught(objId: ObjId, message: ObjId | null, vm: RegisterVm): Pick<VmTrap, "kind" | "message" | "origin">;
+  describeUncaught(objId: ObjId, message: ObjId | null, vm: RegisterVm): Pick<VmTrap, "kind" | "message" | "origin" | "isFailedAssertion">;
   /** Function that ends with `HALT` and gives `getMessage()` of its argument, which stays in its first register. */
   readonly messageFunctionId: number;
 }

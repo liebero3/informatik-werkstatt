@@ -180,6 +180,7 @@ function createClass(
     interfaceNames: [interfaceType.name],
     superTypeArgs: new Map(interfaceType.typeArgs === undefined ? [] : [[interfaceType.name, interfaceType.typeArgs]]),
     typeParams: [],
+    allTypeParams: [],
     isCompactImplicit: false,
     fields,
     initializers: [],
