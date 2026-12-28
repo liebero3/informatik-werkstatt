@@ -11,6 +11,7 @@ import {
   buildClassLayouts,
   HeapArena,
   HeapRecordKind,
+  heapTagOf,
   NULL_OBJ_ID,
   type ClassLayout,
   type HeapArenaOptions,
@@ -142,6 +143,7 @@ export const VmTrapKind = {
   StringIndexOutOfBoundsException: "StringIndexOutOfBoundsException",
   NegativeArraySizeException: "NegativeArraySizeException",
   ArithmeticException: "ArithmeticException",
+  ArrayStoreException: "ArrayStoreException",
   ClassCastException: "ClassCastException",
   IllegalArgumentException: "IllegalArgumentException",
   IllegalStateException: "IllegalStateException",
@@ -1592,14 +1594,14 @@ export class RegisterVm {
             this.callDepth = callDepth;
             this.collectGarbage();
           }
-          let arr = heap.allocIntArray(len);
+          let arr = heap.allocIntArray(len, instr >>> 24);
           if (arr === null) {
             this.funcId = funcId;
             this.pc = pc;
             this.regBase = regBase;
             this.callDepth = callDepth;
             this.collectGarbage();
-            arr = heap.allocIntArray(len);
+            arr = heap.allocIntArray(len, instr >>> 24);
             if (arr === null) {
               return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
@@ -1662,14 +1664,14 @@ export class RegisterVm {
             this.callDepth = callDepth;
             this.collectGarbage();
           }
-          let arr = heap.allocRefArray(len);
+          let arr = heap.allocRefArray(len, instr >>> 24);
           if (arr === null) {
             this.funcId = funcId;
             this.pc = pc;
             this.regBase = regBase;
             this.callDepth = callDepth;
             this.collectGarbage();
-            arr = heap.allocRefArray(len);
+            arr = heap.allocRefArray(len, instr >>> 24);
             if (arr === null) {
               return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
@@ -1905,15 +1907,7 @@ export class RegisterVm {
         case OP_GET_HEAP_TAG: {
           const dst = regBase + ((instr >>> 8) & 0xff);
           const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
-          const rec = heap.get(objId);
-          let tag = 0;
-          if (rec !== null) {
-            if (rec.kind === REC_OBJECT) tag = 1000 + rec.classId;
-            else if (rec.kind === REC_INT_ARRAY) tag = 1;
-            else if (rec.kind === REC_LONG_ARRAY) tag = 2;
-            else if (rec.kind === REC_DOUBLE_ARRAY) tag = 3;
-            else tag = 4;
-          }
+          const tag = heapTagOf(heap.get(objId));
           regsNum[dst] = tag;
           regsTag[dst] = TAG_INT;
           pc += 1;
@@ -2804,10 +2798,10 @@ export class RegisterVm {
           if (heap.shouldCollect()) {
             this.collectGarbage();
           }
-          let arr = heap.allocIntArray(len);
+          let arr = heap.allocIntArray(len, instr >>> 24);
           if (arr === null) {
             this.collectGarbage();
-            arr = heap.allocIntArray(len);
+            arr = heap.allocIntArray(len, instr >>> 24);
             if (arr === null) {
               return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
@@ -2858,10 +2852,10 @@ export class RegisterVm {
           if (heap.shouldCollect()) {
             this.collectGarbage();
           }
-          let arr = heap.allocRefArray(len);
+          let arr = heap.allocRefArray(len, instr >>> 24);
           if (arr === null) {
             this.collectGarbage();
-            arr = heap.allocRefArray(len);
+            arr = heap.allocRefArray(len, instr >>> 24);
             if (arr === null) {
               return failTrap(VmTrapKind.OutOfMemoryError, OUT_OF_MEMORY_MESSAGE);
             }
@@ -3099,15 +3093,7 @@ export class RegisterVm {
         case OP_GET_HEAP_TAG: {
           const dst = regBase + ((instr >>> 8) & 0xff);
           const objId = regsNum[regBase + ((instr >>> 16) & 0xff)]! | 0;
-          const rec = heap.get(objId);
-          let tag = 0;
-          if (rec !== null) {
-            if (rec.kind === REC_OBJECT) tag = 1000 + rec.classId;
-            else if (rec.kind === REC_INT_ARRAY) tag = 1;
-            else if (rec.kind === REC_LONG_ARRAY) tag = 2;
-            else if (rec.kind === REC_DOUBLE_ARRAY) tag = 3;
-            else tag = 4;
-          }
+          const tag = heapTagOf(heap.get(objId));
           recordRegBeforeWrite(stepSeq, dst);
           regsNum[dst] = tag;
           regsTag[dst] = TAG_INT;

@@ -6,6 +6,7 @@ import {
   previewProjectReplace,
   searchProjectFiles,
   undoProjectReplace,
+  type ProjectSearchOptions,
   type SearchableProjectFile,
 } from "./project-search.js";
 
@@ -188,5 +189,107 @@ describe("project-search engine (#120)", () => {
     });
     expect(capped.totalMatches).toBe(2);
     expect(capped.truncated).toBe(true);
+  });
+
+  describe("locked regions inside an editable file", () => {
+    const start = "// @oide:locked-start";
+    const end = "// @oide:locked-end";
+    const content = ["zahl();", start, "int zahl = 1;", end, "zahl++;"].join("\n");
+    const files: readonly SearchableProjectFile[] = [{ path: "Main.java", content }];
+
+    it("replaces only outside the region and marks the matches inside", () => {
+      expect(searchProjectFiles(files, "zahl").matches.map((m) => m.isLocked)).toEqual([
+        false,
+        true,
+        false,
+      ]);
+
+      const skippedFiles = [
+        { path: "Main.java", matchCount: 1, reasonDe: "Gesperrter Bereich" },
+      ];
+      expect(previewProjectReplace(files, "zahl")).toMatchObject({
+        totalMatches: 3,
+        replaceableMatches: 2,
+        skippedMatches: 1,
+        affectedFiles: [{ path: "Main.java", matchCount: 2 }],
+        skippedFiles,
+      });
+
+      const applied = applyProjectReplace(files, "zahl", "wert", { canReplace: true });
+      expect(applied.updatedFiles[0]?.content).toBe(
+        ["wert();", start, "int zahl = 1;", end, "wert++;"].join("\n"),
+      );
+      expect(applied.replacedCount).toBe(2);
+      expect(applied.skippedFiles).toEqual(skippedFiles);
+    });
+
+    it.each(["oide:locked", "//", "int", "1;"])(
+      "leaves the markers and the edges of the region alone when replacing %s",
+      (query) => {
+        const applied = applyProjectReplace(files, query, "frei", { canReplace: true });
+        expect(applied.updatedFiles[0]?.content).toBe(content);
+        expect(applied.replacedCount).toBe(0);
+        expect(applied.changedFiles).toEqual([]);
+      },
+    );
+  });
+
+  it("undo keeps what someone else wrote after the replacement", () => {
+    const applied = applyProjectReplace(SAMPLE_PROJECT, "summe", "gesamt", { canReplace: true });
+    const edited = applied.updatedFiles.map((f) =>
+      f.path === "Main.java" ? { ...f, content: `// Tipp der Lehrkraft\n${f.content}` } : f,
+    );
+
+    const undone = applyProjectReplaceUndo(edited, applied.undoSnapshot);
+    expect(undone.updatedFiles[0]).toEqual(edited[0]);
+    expect(undone.updatedFiles[1]).toEqual(SAMPLE_PROJECT[1]);
+    expect(undone.restoredCount).toBe(1);
+    expect(undone.skippedFiles).toEqual([
+      { path: "Main.java", matchCount: 2, reasonDe: "Inzwischen geändert" },
+    ]);
+  });
+
+  const replaceIn = (
+    content: string,
+    query: string,
+    replacement: string,
+    options: ProjectSearchOptions = {},
+  ) =>
+    applyProjectReplace([{ path: "a.txt", content }], query, replacement, {
+      ...options,
+      canReplace: true,
+    }).updatedFiles[0]?.content;
+
+  it("keeps match positions right next to letters that get longer in lower case", () => {
+    expect(replaceIn("// İbrahim İ\nint zahl = 5;", "ZAHL", "wert")).toBe(
+      "// İbrahim İ\nint wert = 5;",
+    );
+    expect(replaceIn("Hallo İBRAHIM!", "İbrahim", "Ada")).toBe("Hallo Ada!");
+    expect(replaceIn("STRAẞE, ÄRGER", "straße", "Weg")).toBe("Weg, ÄRGER");
+    expect(replaceIn("STRAẞE, ÄRGER", "ärger", "Ruhe")).toBe("STRAẞE, Ruhe");
+  });
+
+  it("knows no other letter than İ whose lower case has a different length", () => {
+    const changing: string[] = [];
+    for (let code = 0; code <= 0x10ffff; code += 1) {
+      const ch = String.fromCodePoint(code);
+      if (ch.toLowerCase().length !== ch.length) {
+        changing.push(ch);
+      }
+    }
+    expect(changing).toEqual(["İ"]);
+  });
+
+  it.each([
+    ["café caf", "caf", "café X"],
+    ["çzahl zahlé zahl", "zahl", "çzahl zahlé X"],
+    ["başka ba", "ba", "başka X"],
+    // Decomposed umlaut: "a" followed by a combining diaeresis.
+    ["za\u0308hl za", "za", "za\u0308hl X"],
+    // Letter outside the basic plane, on both sides.
+    ["𝒳a a𝒳 a", "a", "𝒳a a𝒳 X"],
+    ["überzahl zahl_1 zahl2 (zahl) 😀zahl😀", "zahl", "überzahl zahl_1 zahl2 (X) 😀X😀"],
+  ])("replaces only whole words in %s", (content, query, expected) => {
+    expect(replaceIn(content, query, "X", { wholeWord: true })).toBe(expected);
   });
 });

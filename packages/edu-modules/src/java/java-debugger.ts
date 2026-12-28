@@ -541,7 +541,6 @@ function advanceToNextStep(
     enteredLines.push(...entered);
     session.steps[session.steps.length - 1] = { ...from, enteredLines };
   };
-  const entryFunctionId = artifact.program.entryFunctionId;
   let minCallDepth = from.frameDepth;
   let depth = session.vm.currentCallDepth;
   let callLine: number | null = null;
@@ -561,7 +560,7 @@ function advanceToNextStep(
     depth = vm.currentCallDepth;
     const functionId = vm.currentFunctionId;
     minCallDepth = Math.min(minCallDepth, depth);
-    if (functionId === entryFunctionId) {
+    if (artifact.startValueFunctionIds.includes(functionId)) {
       continue;
     }
 

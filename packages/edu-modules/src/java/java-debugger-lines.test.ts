@@ -445,6 +445,14 @@ describe("Java debugger follows the executed source lines (#183)", () => {
     ]);
   });
 
+  it("stops once at an attribute with a constant value", () => {
+    const session = start(
+      "public class Main {\n  public static void main(String[] args) {\n    new Hund();\n  }\n}\n",
+      { "Hund.java": "public class Hund extends Tier {\n  final int pfoten = 4;\n}\n", "Tier.java": "public class Tier {\n  int alter = 3;\n}\n" },
+    );
+    expect(runToEnd(session)).toEqual(["Main:3", "Tier:2", "Hund:2", "Main:4"]);
+  });
+
   it("virtual calls enter the overriding method", () => {
     const session = start(
       "public class Main {\n  public static void main(String[] args) {\n    Tier t = new Hund();\n    String s = t.laut();\n  }\n}\n",
@@ -677,7 +685,7 @@ describe("breakpoints on lines without a statement", () => {
       wert = w;
     }
   }
-  static int start = berechne(4);
+  static int start = berechne(Farbe.ROT.wert + 3);
   static int berechne(int n) {
     return n * 2;
   }
@@ -808,7 +816,7 @@ describe("breakpoints on lines without a statement", () => {
   /** A breakpoint on a line marked `// <hits>` stays there and is hit that often. */
   function expectMarkedLines(body: string): void {
     const code = body.includes("return") ? body : `${body}\nreturn 0;`;
-    const source = `public class Main {
+    expectMarkedSource(`public class Main {
   static String text() { return ""; }
   static void nimm(boolean x, int y) { } static int one() { return 1; } static int g(boolean x) { return 1; }
   static int f(int a, int b) {
@@ -819,7 +827,10 @@ ${code}
     f(1, 1);
   }
 }
-`;
+`);
+  }
+
+  function expectMarkedSource(source: string): void {
     const wanted: number[][] = [];
     const found: number[][] = [];
     source.split("\n").forEach((text, i) => {
@@ -862,6 +873,73 @@ ${code}
     ["the condition in a loop head", "for (int i = 0;\ni\n+ (one() > a ? 1 : 2) < 4; i++) // 12\nb++;"],
   ])("behind %s are hit whenever the statement gets there", (_name, body) => {
     expectMarkedLines(body);
+  });
+
+  it.each([
+    ["the end of the try block", "try {\nb++; // 2\n} finally {\nb--; // 2\n}"],
+    ["return with a value", "try {\nreturn one(); // 2\n} finally {\nb--; // 2\n}"],
+    ["return in one branch", "try {\nif (a > 0) // 2\nreturn 1; // 1\nb++; // 1\n} finally {\nb--; // 2\n}\nreturn b; // 1"],
+    ["break", "while (true) { // 2\ntry {\nbreak; // 2\n} finally {\nb--; // 2\n}\n}"],
+    ["continue", "for (int i = 0; i < 3; i++) { // 8\ntry {\nif (i > a)\ncontinue; // 3\nb++; // 3\n} finally {\nb--; // 6\n}\n}"],
+    ["jumps with a label", "outer:\nfor (int i = 0; i < 3; i++) { // 4\nwhile (true) {\ntry {\nif (i == 0)\ncontinue outer; // 2\nbreak outer; // 2\n} finally {\nb--; // 4\n}\n}\n}"],
+    ["return through two of them", "try {\ntry {\nreturn b; // 2\n} finally {\nb++; // 2\n}\n} finally {\nb--; // 2\n}"],
+    ["yield", "b = switch (a) {\ncase 0 -> {\ntry {\nyield one(); // 1\n} finally {\nb++; // 1\n}\n}\ndefault -> 1; // 1\n};"],
+    ["break that the block replaces", "while (true) {\ntry {\nbreak; // 2\n} finally {\nreturn b; // 2\n}\n}"],
+    ["continue that the block replaces", "for (int i = 0; i < 3; i++) {\ntry {\ncontinue; // 3\n} finally {\nif (i >= a) // 3\nbreak; // 2\n}\n}"],
+    ["a jump on the line of the block", "for (int i = 0; i < 3; i++) {\ntry { continue; } finally { b++; } // 6\n}"],
+  ])("in and before a finally block are hit once per pass, left by %s", (_name, body) => {
+    expectMarkedLines(body);
+  });
+
+  it("in finally blocks of methods without a value, constructors and initializer blocks are hit once per pass", () => {
+    expectMarkedSource(`public class Main {
+  static class Box {
+    static int n;
+    static {
+      for (int i = 0; i < 3; i++) {
+        try {
+          if (i == 1) // 3
+            continue; // 1
+          n++; // 2
+        } finally {
+          n += 2; // 3
+        }
+      }
+    }
+    int v;
+    {
+      do {
+        try {
+          break; // 2
+        } finally {
+          v++; // 2
+        }
+      } while (true);
+    }
+    Box(int a) {
+      try {
+        if (a > 0)
+          return; // 1
+        v = a; // 1
+      } finally {
+        v++; // 2
+      }
+    }
+  }
+  static void leave() {
+    try {
+      return; // 1
+    } finally {
+      System.out.println(Box.n); // 1
+    }
+  }
+  public static void main(String[] args) {
+    new Box(0);
+    new Box(1);
+    leave();
+  }
+}
+`);
   });
 
   it.each([
@@ -1215,6 +1293,71 @@ describe("variable values", () => {
     ]);
   });
 
+  it("shows the pattern variable of a loop behind the loop", () => {
+    const values = valuesOf(`public class Main {
+  static int f(Object o) {
+    while (!(o instanceof String s)) {
+      o = "ab";
+    }
+    int a = s.length();
+    for (int i = 0; !(o instanceof String t); i++) {
+      o = "abc";
+    }
+    do {
+      o = "abcd";
+    } while (!(o instanceof String u));
+    return a + t.length() + u.length();
+  }
+  public static void main(String[] args) {
+    f("x");
+    f(1);
+  }
+}
+`).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+    expect(values).toEqual([
+      "16:",
+      "3:",
+      '6: s="x"',
+      '7: s="x" a=1',
+      '11: s="x" a=1 t="x"',
+      '12: s="x" a=1 t="x"',
+      '13: s="x" a=1 t="x" u="abcd"',
+      "17:",
+      "3:",
+      "4:",
+      "3:",
+      '6: s="ab"',
+      '7: s="ab" a=2',
+      '11: s="ab" a=2 t="ab"',
+      '12: s="ab" a=2 t="ab"',
+      '13: s="ab" a=2 t="ab" u="abcd"',
+      "18:",
+    ]);
+  });
+
+  it("goes from a switch over the enum itself to the case of the constant that is being created", () => {
+    const values = valuesOf(`enum Ampel {
+  ROT, GRUEN;
+  final int dauer;
+  Ampel() {
+    switch (this) {
+      case ROT -> dauer = 30;
+      case GRUEN -> dauer = 20;
+    }
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    int d = Ampel.GRUEN.dauer;
+    System.out.println(d);
+  }
+}
+`);
+    expect(values.map((v) => v.replace(/ this=Objekt \S+/, ""))).toEqual([
+      "13:", "5:", "6:", "9:", "5:", "7:", "9:", "13:", "14: d=20", "15: d=20",
+    ]);
+  });
+
   it("ends every pattern variable of a condition that uses the name twice", () => {
     const values = valuesOf(`public class Main {
   static void f(Object o) {
@@ -1255,10 +1398,96 @@ describe("variable values", () => {
       "15: c=42 after=43",
       "20:",
       "10:",
-      "13:",
-      "14: c=42",
-      "15: c=42 after=43",
+      "11: c=Objekt",
       "21:",
+    ]);
+  });
+
+  /** The expected lines are those of the Java 25 debugger. */
+  it("ends a pattern variable whose name is used again in a block, operand, case or loop", () => {
+    const session = start(`public class Main {
+  static int behindBlock(Object a, Object b) {
+    if (a instanceof Integer s || !(b instanceof String t)) return 0;
+    {
+      if (!(a instanceof String s)) return 1;
+      int m = s.length();
+    }
+    int n = t.length();
+    return n;
+  }
+  static int behindOperators(Object a, Object b) {
+    if (a instanceof Integer s || !(b instanceof String t)) return 0;
+    boolean and = a instanceof String s && s.length() > 1;
+    boolean or = !(a instanceof String s) || s.length() > 1;
+    int which = a instanceof String s ? s.length() : 0;
+    return which;
+  }
+  static void behindCase(Object o, int k) {
+    switch (k) {
+      case 1:
+        if (!(o instanceof String s)) return;
+        break;
+      case 2: {
+        if (!(o instanceof Integer s)) return;
+        int v = s;
+      }
+      int after = 1;
+    }
+  }
+  static int behindDo(Object a, Object b) {
+    do {
+    } while (!(b instanceof String t) || (a instanceof Integer s && false));
+    int n = t.length();
+    return n;
+  }
+  static int behindLoops(Object a, Object b) {
+    for (int i = 0; !(b instanceof String t) || (a instanceof String s && s.length() + i < 3); i++) {
+      int m = i;
+    }
+    while (!(b instanceof String u) || (a instanceof String s && s.isEmpty())) {
+    }
+    int n = t.length() + u.length();
+    return n;
+  }
+  public static void main(String[] args) {
+    behindBlock("hi", "ok");
+    behindOperators("hi", "ok");
+    behindCase(7, 2);
+    behindDo(42, "ok");
+    behindLoops("hi", "ok");
+  }
+}
+`);
+    const shown: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      const patterns = Object.keys(variables(rec)).filter((name) => ["s", "t", "u"].includes(name));
+      if (rec.frameDepth > session.steps[0]!.frameDepth) shown.push([`${rec.line}:`, ...patterns.sort()].join(" "));
+    }
+    expect(shown).toEqual([
+      "3:",
+      "5: t",
+      "6: s t",
+      "8: t",
+      "9: t",
+      "12:",
+      "13: t",
+      "14: t",
+      "15: t",
+      "16: t",
+      "19:",
+      "24:",
+      "25: s",
+      "27:",
+      "29:",
+      "32:",
+      "33: t",
+      "34: t",
+      "37:",
+      "38:",
+      "37:",
+      "40: t",
+      "42: t u",
+      "43: t u",
     ]);
   });
 
@@ -1677,5 +1906,269 @@ describe("around the debugger", () => {
     );
     expect(moveJavaBreakpoints(all, "ws:///A.java", null)).toEqual(new Map([[MAIN, new Set([3])]]));
     expect(moveJavaBreakpoints(all, "ws:///C.java", null)).toBe(all);
+  });
+});
+
+/** Lines and variables were compared with the debugger of Java 25. */
+describe("Java debugger follows jumps, finally and initializers (#221)", () => {
+  /** `Main.f 3: a=1` per step; steps in the middle of a line after a call are left out. */
+  function trace(session: JavaDebugSession): string[] {
+    const out: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      if (rec.returnedFrom !== null) continue;
+      const vars = Object.entries(variables(rec)).map(([name, v]) => `${name}=${v.replace(/ #\d+/, "")}`);
+      out.push(`${rec.displayMethodName} ${rec.line}: ${vars.join(" ")}`.trimEnd());
+    }
+    return out;
+  }
+
+  it.each([
+    ["while across lines, left by continue", "int i = 0;\nwhile (i++\n< 2) {\ntry {\ncontinue;\n} finally {\ni = i + 0;\n}\n}", "3 4 7 9 4 7 9 4 12"],
+    ["while across lines, left by break", "int i = 0;\nwhile (\ni++ < 5\n) {\ntry {\nif (i == 2) break;\n} finally {\ni = i + 0;\n}\n}\ni = 9;", "3 4 8 10 4 8 10 13 14"],
+    ["for across lines", "int s = 0;\nfor (int i = 0; i\n< 2; i++) {\ntry {\ncontinue;\n} finally {\ns = i;\n}\n}", "3 4 7 9 5 4 7 9 5 4 12"],
+    ["for each across lines", "int[] a = {1, 2};\nfor (int x :\na) {\ntry {\nif (x == 2) return;\n} finally {\na[0] = x;\n}\n}", "3 4 7 9 4 7 9 7"],
+    ["loop without a body in a finally block", "int i = 0;\ntry {\nreturn;\n} finally {\nwhile (i++\n< 2);\n}", "3 5 7 7 7 5"],
+  ])("stops at every pass and every jump in front of a finally block: %s", (_name, body, lines) => {
+    expect(linesOf(body)).toBe(lines);
+  });
+
+  it("creates the constants of an enum when it is used for the first time", () => {
+    const members = "enum Farbe {\nROT(1), BLAU(2);\nint wert;\nFarbe(int w) {\nwert = w;\n}\n}\n";
+    expect(linesOf("int x = 1;\nFarbe f = Farbe.ROT;\nx = f.wert;\nf = Farbe.BLAU;", members)).toBe("3 4 12 13 12 13 4< 5 6 7");
+  });
+
+  it("stops at a jump and then in the finally block it leaves, without the variables of the try block", () => {
+    const session = start(`public class Main {
+  static int s = 1;
+  static int jumps(int x) {
+    for (int i = 0; i < 2; i++) {
+      try {
+        int a = x;
+        if (i == 0)
+          continue;
+        s += a;
+        break;
+      } finally {
+        s += 1;
+      }
+    }
+    int y = switch (x) {
+      case 1: {
+        try {
+          int b = 5;
+          yield b;
+        } finally {
+          s += 2;
+        }
+      }
+      default:
+        yield 0;
+    };
+    outer:
+    for (int k = 0; k < 3; k++) {
+      for (int m : new int[] {7, 8}) {
+        if (k == 0) continue outer;
+        break outer;
+      }
+    }
+    try {
+      int c = y;
+      return c + s;
+    } finally {
+      s = 0;
+    }
+  }
+  public static void main(String[] args) {
+    System.out.println(jumps(1));
+  }
+}
+`);
+    expect(trace(session).filter((l) => l.startsWith("Main.jumps"))).toEqual([
+      "Main.jumps 4: x=1",
+      "Main.jumps 6: x=1 i=0",
+      "Main.jumps 7: x=1 i=0 a=1",
+      "Main.jumps 8: x=1 i=0 a=1",
+      "Main.jumps 12: x=1 i=0",
+      "Main.jumps 4: x=1 i=0",
+      "Main.jumps 6: x=1 i=1",
+      "Main.jumps 7: x=1 i=1 a=1",
+      "Main.jumps 9: x=1 i=1 a=1",
+      "Main.jumps 10: x=1 i=1 a=1",
+      "Main.jumps 12: x=1 i=1",
+      "Main.jumps 15: x=1",
+      "Main.jumps 18: x=1",
+      "Main.jumps 19: x=1 b=5",
+      "Main.jumps 21: x=1",
+      "Main.jumps 28: x=1 y=5",
+      "Main.jumps 29: x=1 y=5 k=0",
+      "Main.jumps 30: x=1 y=5 k=0 m=7",
+      "Main.jumps 28: x=1 y=5 k=0",
+      "Main.jumps 29: x=1 y=5 k=1",
+      "Main.jumps 30: x=1 y=5 k=1 m=7",
+      "Main.jumps 31: x=1 y=5 k=1 m=7",
+      "Main.jumps 35: x=1 y=5",
+      "Main.jumps 36: x=1 y=5 c=5",
+      "Main.jumps 38: x=1 y=5",
+      "Main.jumps 36: x=1 y=5 c=5",
+    ]);
+  });
+
+  it("stops in initializer blocks, field values, default methods and synchronized blocks", () => {
+    const session = start(`interface Shape {
+  int sides();
+  default int twice() {
+    int n = sides();
+    return n * 2;
+  }
+}
+class Figure {
+  int a = 1;
+  {
+    int h = a + 1;
+    a = h * 2;
+  }
+  Figure(int p) {
+    a += p;
+  }
+}
+class Square extends Figure implements Shape {
+  int b = a * 10;
+  Square() {
+    super(3);
+    b++;
+  }
+  public int sides() {
+    synchronized (this) {
+      return 4;
+    }
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    Square q = new Square();
+    System.out.println(q.b + q.twice());
+    assert q.b > 0;
+    System.out.println("Ende");
+  }
+}
+`);
+    expect(trace(session)).toEqual([
+      "Main.main 32:",
+      "Square (Konstruktor) 21: this=Objekt",
+      "Figure (Konstruktor) 9: this=Objekt p=3",
+      "Figure (Konstruktor) 11: this=Objekt p=3",
+      "Figure (Konstruktor) 12: this=Objekt p=3 h=2",
+      "Figure (Konstruktor) 15: this=Objekt p=3",
+      "Figure (Konstruktor) 16: this=Objekt p=3",
+      "Square (Konstruktor) 19: this=Objekt",
+      "Square (Konstruktor) 22: this=Objekt",
+      "Square (Konstruktor) 23: this=Objekt",
+      "Main.main 33: q=Objekt",
+      "Shape.twice 4: this=Objekt",
+      "Square.sides 25: this=Objekt",
+      "Square.sides 26: this=Objekt",
+      "Shape.twice 5: this=Objekt n=4",
+      "Main.main 34: q=Objekt",
+      "Main.main 35: q=Objekt",
+      "Main.main 36: q=Objekt",
+    ]);
+  });
+
+  it("keeps the variables of a try block apart from pattern variables with the same name in finally", () => {
+    const session = start(`public class Main {
+  static int text(Object b) {
+    try {
+      int s = 1;
+      return s;
+    } finally {
+      if (b instanceof String s)
+        System.out.println(s);
+    }
+  }
+  static void loop(Object b) {
+    for (int i = 0; i < 2; i++) {
+      try {
+        int s = 4;
+        if (i == 0) continue;
+        System.out.println(s);
+      } finally {
+        System.out.println(b instanceof String s && s.length() > 2 ? s : "-");
+      }
+    }
+  }
+  public static void main(String[] args) {
+    System.out.println(text("world"));
+    loop("abc");
+  }
+}
+`);
+    const steps = trace(session);
+    expect(steps.filter((l) => l.startsWith("Main.text"))).toEqual([
+      'Main.text 4: b="world"',
+      'Main.text 5: b="world" s=1',
+      'Main.text 7: b="world"',
+      'Main.text 8: b="world" s="world"',
+      'Main.text 5: b="world" s=1',
+    ]);
+    expect(steps.filter((l) => l.startsWith("Main.loop 15"))).toEqual([
+      'Main.loop 15: b="abc" i=0 s=4',
+      'Main.loop 15: b="abc" i=1 s=4',
+    ]);
+    expect(session.steps.at(-1)!.halted).toBe(true);
+  });
+
+  it("stops in static blocks with their variables, but not on start values", () => {
+    const session = start(`class Counter {
+  static int first = 5;
+  static {
+    int half = first / 2;
+    first = half;
+  }
+  static int next() {
+    return ++first;
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    int a = Counter.next();
+    System.out.println(a);
+  }
+}
+`);
+    expect(trace(session)).toEqual([
+      "Main.main 13:",
+      "Counter (static-Block) 4:",
+      "Counter (static-Block) 5: half=2",
+      "Counter (static-Block) 6: half=2",
+      "Counter.next 8:",
+      "Main.main 14: a=3",
+      "Main.main 15: a=3",
+    ]);
+    const { breakpoints } = resolveJavaBreakpoints(session, new Map([[MAIN, new Set([5])]]));
+    expect([...breakpoints.get(MAIN)!]).toEqual([5]);
+
+    let back = session.steps[session.currentIndex]!;
+    while (back.line !== 5) back = stepJavaDebugBack(session)!;
+    expect(variables(back)).toEqual({ half: "2" });
+    expect(variables(stepJavaDebugBack(session)!)).toEqual({});
+  });
+
+  it("starts in main(String[]) and not in another method called main, also in a superclass", () => {
+    const session = start(`class Base {
+  static void main(int x) {
+    System.out.println(x);
+  }
+  public static void main(String[] args) {
+    int a = args.length;
+    main(a);
+  }
+}
+public class Main extends Base {
+  static void main() {
+    System.out.println("no");
+  }
+}
+`);
+    expect(trace(session)).toEqual(["Base.main 6:", "Base.main 7: a=0", "Base.main 3: x=0", "Base.main 4: x=0", "Base.main 8: a=0"]);
   });
 });
