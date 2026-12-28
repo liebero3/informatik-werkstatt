@@ -143,7 +143,7 @@ const EVERYDAY_WORDS = setOf(
 const LETTERS_RE = /\p{L}[\p{L}\p{M}]*/gu;
 /** Splits `LoesungAnna` and `ANNALoesung`. */
 const CAMEL_RE =
-  /(?:\p{Lu}\p{M}*)+(?![\p{M}\p{Ll}])|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|[\p{L}\p{M}]+/gu;
+  /(?:\p{Lu}\p{M}*)+(?![\p{M}\p{Ll}])|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|(?:[\p{Lt}\p{Lm}\p{Lo}]\p{M}*)+/gu;
 /** Identifiers, and the parts of a path between dots, slashes and hyphens. */
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** The parts of an account name such as `max.bauer`. */
@@ -176,7 +176,11 @@ const FILE_PATH_RE = new RegExp(
  */
 const WINDOWS_PATH_RE =
   /(?<![\p{L}\p{N}\\])(?:[A-Z]:|\\\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63})\\(?!\\)[^\n"'`<>|]{0,260}/gu;
-const CERTAIN_PATH_RE = /^(?:\\|[A-Z]:\\[^abfnrtv])/u;
+/** Up to a folder in such a path; behind a space or a file, the path may have ended. */
+const CERTAIN_PATH_RE = new RegExp(
+  String.raw`^(?:\\\\|[A-Z]:\\[^abfnrtv])(?:(?!(?i:${FILE_EXTENSION})\\)\S)*$`,
+  "u",
+);
 const ADDRESS_START_RE = /^[\p{L}\p{M}\p{N}._%+-]{0,63}@/u;
 /** In the form `readable` gives JSON. */
 const WEB_PROJECT_PATH_RE = /\n(?:path|entryHtml)\n\s{0,9}:\s{0,9}\n([^\n]{1,200})\n/g;
@@ -672,31 +676,35 @@ export class SubmissionPseudonymizer {
       return text;
     }
     const paths = matchesOf(WINDOWS_PATH_RE, text);
+    for (const { start, end } of paths) {
+      // Not the text behind the path: "C:\Daten\a.txt ist klein".
+      for (const part of text.slice(start, end).split(/\s+/)) {
+        if (part.includes("\\")) {
+          addRuns(this.pathRuns, part);
+        }
+      }
+    }
     let next = 0;
     return text.replace(/\\[\\abfnrtv]/g, (sequence, position: number) => {
       while (next < paths.length && paths[next]!.end <= position) {
         next += 1;
       }
-      const path = paths[next];
+      const start = paths[next]?.start ?? position + 1;
       const isKept =
         // A backslash itself: the t of `daten\\tim` belongs to the name.
         sequence === "\\\\" ||
-        (path !== undefined &&
-          path.start <= position &&
-          this.isFolder(text, position + 1, CERTAIN_PATH_RE.test(text.slice(path.start, path.start + 4))));
+        (start <= position &&
+          (CERTAIN_PATH_RE.test(text.slice(start, position + 2)) || this.isFolder(text, position + 1)));
       return isKept ? sequence : "\0\0";
     });
   }
 
-  /** "Team A:\nBen" looks like a path, too, so a name is found in either reading. */
-  private isFolder(text: string, position: number, isCertain: boolean): boolean {
-    if (this.index.hasNameAt(text, position)) {
-      return true;
-    }
-    if (ADDRESS_START_RE.test(text.slice(position + 1, position + 65))) {
-      return isCertain;
-    }
-    return !this.index.hasNameAt(text, position + 1) && (isCertain || !isCapitalized(text.charAt(position + 1)));
+  /** In "Team A:\nBen" the n is no folder, in `C:\tim` the t belongs to one. */
+  private isFolder(text: string, position: number): boolean {
+    return (
+      !ADDRESS_START_RE.test(text.slice(position + 1, position + 65)) &&
+      this.index.hasNameAt(text, position)
+    );
   }
 
   private addMentionedPaths(text: string): void {

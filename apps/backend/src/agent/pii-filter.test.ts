@@ -919,7 +919,7 @@ describe("pseudonymising submissions", () => {
       ["\\\\schule-fs01\\home\\nina.kern\\abgabe.txt", "\\\\schule-fs01\\home\\person2\\abgabe.txt"],
       ['r"\\\\server\\share\\nina.kern\\a.py"', 'r"\\\\server\\share\\person2\\a.py"'],
       ['r"\\\\server\\Klasse 8\\tim\\a.py"', 'r"\\\\server\\Klasse 8\\person1\\a.py"'],
-          ] as const) {
+    ] as const) {
       expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
     }
   });
@@ -1231,6 +1231,43 @@ describe("pseudonymising submissions", () => {
     ] as const) {
       expect(redact("a.py", content)).toBe(shown);
     }
+  });
+
+  it("finds every name in a Windows path and leaves the text behind it alone", () => {
+    const people = [
+      person(1, "Tim", "Müller"),
+      person(2, "Anna", "Klein"),
+      person(3, "Max", "Nina"),
+      person(4, "Ina", "Kern", { email: "ina@web.example" }),
+    ];
+    for (const [content, shown] of [
+      ["C:\\Users\\mueller\\t_tim\\a.py", "C:\\Users\\nachname1\\t_person1\\a.py"],
+      ["C:\\Users\\mueller\\n_anna\\a.py", "C:\\Users\\nachname1\\n_person2\\a.py"],
+      ["C:\\Users\\mueller\\tAnna\\a.py", "C:\\Users\\nachname1\\tPerson2\\a.py"],
+      ["C:\\Users\\mueller\\n_max\\a.py", "C:\\Users\\nachname1\\n_max\\a.py"],
+      ["\\\\server\\mueller\\t_tim\\a.py", "\\\\server\\nachname1\\t_person1\\a.py"],
+      ["C:\\Users\\mueller\\Meine Dateien\\tim\\a.py", "C:\\Users\\nachname1\\Meine Dateien\\person1\\a.py"],
+      ["C:\\Meine Dateien\\mueller\\a.py", "C:\\Meine Dateien\\nachname1\\a.py"],
+      ["C:\\Meine Dateien\\mueller", "C:\\Meine Dateien\\nachname1"],
+      ["C:\\Daten\\a.txt ist klein", "C:\\Daten\\a.txt ist klein"],
+      ["C:\\Daten\\a.txt \\n@app.route", "C:\\Daten\\a.txt \\n@app.route"],
+      ["C:\\Ordner\\demo.py und \\t@media.print", "C:\\Ordner\\demo.py und \\t@media.print"],
+      ["\\\\server\\share\\a.txt und \\n@app.route", "\\\\server\\share\\a.txt und \\n@app.route"],
+      ["C:\\Daten\\a.txt\\r\\n@app.route", "C:\\Daten\\a.txt\\r\\n@app.route"],
+      ["C:\\Daten\\A.TXT\\n@app.route", "C:\\Daten\\A.TXT\\n@app.route"],
+      ["Option A:\\nina@web.example", "Option A:\\nperson2@example.invalid"],
+      ["Option A:\\tim@web.example", "Option A:\\tperson2@example.invalid"],
+    ] as const) {
+      expect(redactAll([{ path: "a.py", content: `s = "${content}"` }], 1, people)[0]!.content).toBe(`s = "${shown}"`);
+    }
+  });
+
+  it("finds a name without capitals in front of a Latin word", () => {
+    expect(
+      redactAll([{ path: "يوسفLoesung.java", content: "class يوسفLoesung { Loesungيوسف x; }" }], 1, [
+        person(1, "يوسف", "حداد"),
+      ])[0],
+    ).toMatchObject({ path: "person1Loesung.java", content: "class person1Loesung { Loesungperson1 x; }" });
   });
 
   it("treats an account like a name next to other names and initials", () => {

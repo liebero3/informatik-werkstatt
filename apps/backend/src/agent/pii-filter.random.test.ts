@@ -38,7 +38,8 @@ const CODE: Readonly<Record<string, readonly string[]>> = {
     "const o = { autor: buch.autor, name: titel };", "log(`Autor: ${buch.autor}`);", "/\\d+\\s*\\.a/.test(x);",
   ],
   "html": ['<meta name="author" content="Zoe Quast">', "<p lang=\"de\">Hallo &auml; &#252; %20</p>"],
-  "txt": ["Partner: Kim Fremd, siehe Aufgabe 3 b.", "C:\\neu\\alt\\text.txt \\\\server\\frei\\readme.md"],
+  "txt": ["Partner: Kim Fremd, siehe Aufgabe 3 b.", "C:\\neu\\alt\\text.txt \\\\server\\frei\\readme.md",
+    "C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print", "\\\\server\\frei\\a.py \\n@app.route"],
 };
 
 let state = 0;
@@ -132,6 +133,7 @@ function surrounded(text: string): string {
     `/* Autor: ${text} */`, `<p>${text}</p>`, `(${text})`, `C:\\Users\\${text}\\Desktop`,
     `\\\\server\\${text}\\a.txt`, `bilder/${text}.png`, `[REDACTED_USER] ${text}`, `"Team A:\\n${text}"`, `"\u0308${text}"`,
     `"C:\\\\Users\\\\a.txt\\n${text}"`, `C:\\Users\\Desktop\\${text}`, `"\\\\${text}"`,
+    `C:\\Users\\${text}\\t_neu\\a.py`, `C:\\Users\\${text}\\Meine Dateien\\n_alt\\a.py`,
   ]);
 }
 
