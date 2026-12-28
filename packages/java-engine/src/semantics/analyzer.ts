@@ -1497,6 +1497,10 @@ interface InstantiatedCall {
   readonly isVague: boolean;
 }
 
+function isSyntaxError({ phase, severity }: Diagnostic): boolean {
+  return (phase === "lex" || phase === "parse") && severity === "error";
+}
+
 /** The `T` that `same(least())` gives is as little known as the one `least()` gives, see `OpenCallType.onlyKnown`. */
 function withOnlyKnown(type: JavaType, onlyKnown: BoundedParam | undefined): JavaType {
   if (onlyKnown === undefined || type.kind !== "class" || type.openness !== "unknown" || type.call?.declared.typeParam === undefined) return type;
@@ -1949,7 +1953,7 @@ class SemanticAnalyzer {
       classes: this.classes,
       exprTypes: this.exprTypes,
       resolvedSymbols: this.resolvedSymbols,
-      diagnostics: this.diagnostics,
+      diagnostics: this.withoutConsequences(),
       hasErrors,
       compilationMode: this.compilationMode,
       hasExceptions: this.hasExceptions,
@@ -2100,6 +2104,13 @@ class SemanticAnalyzer {
   private canAccessPrivate(className: string, from = this.currentClass?.name): boolean {
     const outermost = (name: string): string => this.outermostClassNames.get(name) ?? name;
     return from !== undefined && outermost(from) === outermost(className);
+  }
+
+  /** The messages without what only follows from a syntax error in the same line. What the workshop does not know stays true. */
+  private withoutConsequences(): readonly Diagnostic[] {
+    const lineOf = ({ uri, lineCol }: Diagnostic): string => `${uri}:${lineCol.start.line}`;
+    const damaged = new Set(this.diagnostics.filter(isSyntaxError).map(lineOf));
+    return this.diagnostics.filter((d) => isSyntaxError(d) || d.severity !== "error" || d.code === "J205" || !damaged.has(lineOf(d)));
   }
 
   private reportUnsupportedSyntax({ uri, parseResult }: ParsedFileUnit, reservedNames: readonly string[]): void {
@@ -4736,6 +4747,8 @@ class SemanticAnalyzer {
       const constant = this.constants.valueOf(this.currentUri, caseExpr);
       return constant === null ? null : String(constant.value);
     };
+    // Without its `}`, the block also contains what stands behind the `switch`.
+    if (this.diagnostics.some((d) => d.uri === this.currentUri && isSyntaxError(d))) return;
     for (const problem of findSwitchProblems(switchBlock, keyOf)) {
       this.diagnostics.push(diagNotAllowed(this.currentUri, this.currentLineIndex, problem));
     }
@@ -7498,7 +7511,7 @@ class SemanticAnalyzer {
 
     const returns = returnStatements(body);
     const isBlock = body.kind === SyntaxKind.Block;
-    const canGiveNothing = isBlock ? returns.every((r) => r.children().length === 0) : isStatementExpression(body);
+    const canGiveNothing = isBlock ? returns.every((r) => r.children().length === 0) : isStatementExpression(body) || body.hasError;
     const neverEnds = isBlock && this.neverEnds(node, body, scope);
     const canGiveValue = !isBlock || (returns.every((r) => r.children().length > 0) && neverEnds);
 

@@ -193,6 +193,8 @@ const NON_EXPRESSION_KEYWORDS: ReadonlySet<TokenKind> = new Set([
   TokenKind.EnumKeyword,
 ]);
 
+const CLOSING_ANGLES: ReadonlySet<TokenKind> = new Set([TokenKind.Gt, TokenKind.GtGt, TokenKind.GtGtGt]);
+
 /** Whether whitespace or a comment contains a line break. */
 function breaksLine(trivia: { readonly text: string }): boolean {
   return /[\r\n]/.test(trivia.text);
@@ -257,7 +259,7 @@ class JavaParser {
   private readonly uri: FileUri;
   private readonly lineIndex: LineIndex;
   private readonly compilationMode: CompilationUnitMode;
-  private readonly diagnostics: Diagnostic[];
+  private diagnostics: Diagnostic[];
   private readonly memo: Int32Array;
   private readonly maxSteps: number;
 
@@ -270,6 +272,8 @@ class JavaParser {
   private pendingGtCount = 0;
   /** Current nesting depth of active `TypeArgumentList` / `TypeParameterList` parses. */
   private genericDepth = 0;
+  /** Token index of the `<` that starts the outermost of them. */
+  private genericStart = 0;
   /** Number of `{` minus number of `}` in the file, corrected by every brace reported as missing. */
   private braceBalance = 0;
   /** Token index of the latest parse error. Further errors at the same token are only consequences. */
@@ -283,6 +287,8 @@ class JavaParser {
   /** Name of the innermost type declaration that is being parsed. */
   private enclosingTypeName: string | undefined;
   private isInInterface = false;
+  /** Number of argument lists around the cursor: the `)` of one also ends a lambda block without its `}`. */
+  private openArgumentLists = 0;
   /** Once this is set, more messages about unexpected text outside of a class do not help. */
   private isClassStructureLost = false;
 
@@ -371,6 +377,11 @@ class JavaParser {
     // The missing quote may belong to any literal like this. Behind the first one, text and code may be swapped.
     const firstUnsure =
       open !== undefined && isTextLiteral(open) ? line.findIndex((t) => t.kind === open.kind) : line.length;
+    if (firstUnsure < line.length) {
+      const [unsureFrom, unsureTo] = [this.tokenTextStarts[from + firstUnsure]!, this.tokenTextStarts[to - 1]!];
+      const isUnsure = ({ code, span }: Diagnostic): boolean => code === "J105" && span.from >= unsureFrom && span.from <= unsureTo;
+      this.diagnostics = this.diagnostics.filter((d) => !isUnsure(d));
+    }
     let openSmartQuote: "double" | "single" | null = null;
     let balanceInSmartQuotes = 0;
     const addDoubtful = (balance: number) => {
@@ -601,6 +612,15 @@ class JavaParser {
         isCloser ? { offset, text: delimiter } : undefined,
       ),
     );
+  }
+
+  /** `)` behind values. In `f(x - > g(x))`, what stands between the error and this `)` is part of the error. */
+  private expectClosingParen(children: GreenChild[]): void {
+    if (this.lastErrorCursor === this.cursor && this.lastMissingTextCursor !== this.cursor) {
+      const close = this.findBracketEnd(this.cursor, TokenKind.RParen);
+      while (this.cursor < close) children.push(this.makeErrorToken());
+    }
+    this.expect(TokenKind.RParen, ")", children);
   }
 
   /** `;` at the end of a statement or declaration. A stray `)` in front of it is the actual error. */
@@ -1354,12 +1374,21 @@ class JavaParser {
           found,
         ),
       );
-      this.isClassStructureLost = this.diagnostics.length > count;
+      // `pubic class A {`: only this word is wrong
+      this.isClassStructureLost = this.diagnostics.length > count && !this.isTypeDeclAt(this.cursor + 1);
     }
     if (!this.isAtEof()) {
       children.push(this.bumpErroneous());
     }
     return createGreenNode(SyntaxKind.ErrorNode, children, GreenFlags.HasError);
+  }
+
+  private isTypeDeclAt(index: number): boolean {
+    let i = index;
+    while (i < this.eofIndex && isStandardModifierKeyword(this.tokens[i]!.kind)) i++;
+    if (i >= this.eofIndex) return false;
+    const k = this.tokens[i]!.kind;
+    return k === TokenKind.ClassKeyword || k === TokenKind.InterfaceKeyword || k === TokenKind.EnumKeyword || this.isRecordDeclAt(i);
   }
 
   private parseClassOrInterfaceDecl(
@@ -1797,6 +1826,7 @@ class JavaParser {
     if (!this.enterNesting()) {
       return createGreenNode(SyntaxKind.TypeParameterList, children, GreenFlags.HasError);
     }
+    if (this.genericDepth === 0) this.genericStart = this.cursor;
     this.genericDepth++;
     try {
       while (!this.isAtEof() && !this.isAtClosingGt() && this.step()) {
@@ -1869,6 +1899,8 @@ class JavaParser {
   private reportSpareGt(): void {
     if (this.pendingGtCount === 0) return;
     this.pendingGtCount = 0;
+    // An error inside of the brackets is the better message.
+    if (this.lastErrorCursor >= this.genericStart) return;
     const end = this.previousTokenEndOffset();
     this.pushDiag(diagExpectedSyntax(this.uri, { from: end - 1, to: end }, this.lineIndex, "weniger `>`"));
   }
@@ -1879,6 +1911,7 @@ class JavaParser {
     if (!this.enterNesting()) {
       return createGreenNode(SyntaxKind.TypeArgumentList, children, GreenFlags.HasError);
     }
+    if (this.genericDepth === 0) this.genericStart = this.cursor;
     this.genericDepth++;
     try {
       while (!this.isAtEof() && !this.isAtClosingGt() && this.step()) {
@@ -1997,14 +2030,16 @@ class JavaParser {
 
   /**
    * If a `}` is missing in the file, a block also ends in front of a class member,
-   * and the block of an `if` in front of its `else`.
+   * the block of an `if` in front of its `else`, and that of a lambda expression in front of the `)` behind it.
    */
   private isAtBlockEnd(isThenBranch = false): boolean {
     return (
       this.isAtEof() ||
       this.peekKind() === TokenKind.RBrace ||
       (this.braceBalance > 0 &&
-        ((isThenBranch && this.peekKind() === TokenKind.ElseKeyword) || this.isMemberDeclStart()))
+        ((isThenBranch && this.peekKind() === TokenKind.ElseKeyword) ||
+          (this.openArgumentLists > 0 && this.peekKind() === TokenKind.RParen) ||
+          this.isMemberDeclStart()))
     );
   }
 
@@ -2075,6 +2110,47 @@ class JavaParser {
       next === TokenKind.RParen ||
       (next === TokenKind.Comma && this.tryScanLocalVarDecl(end + 1) !== MEMO_FAIL);
     return !isParameter;
+  }
+
+  /** `ArrayList<ArrayList<Integer> list =`: a declaration, but the number of `>` does not match. */
+  private isVarDeclWithWrongGt(): boolean {
+    if (this.peekKind() !== TokenKind.Identifier || this.lastErrorCursor === this.cursor) return false;
+    let depth = 0;
+    let isInside = false;
+    for (let i = this.cursor + 1; i < this.eofIndex; i++) {
+      const token = this.tokens[i]!;
+      const previous = this.tokens[i - 1]!.kind;
+      switch (token.kind) {
+        case TokenKind.Lt:
+          isInside = true;
+          depth++;
+          break;
+        case TokenKind.Gt:
+        case TokenKind.GtGt:
+        case TokenKind.GtGtGt:
+          if (!isInside) return false;
+          depth -= token.text.length;
+          break;
+        case TokenKind.Identifier: {
+          const next = this.tokens[i + 1]!.kind;
+          if (next !== TokenKind.Assign && next !== TokenKind.Semicolon) break;
+          // In `a < b;` or `a < b, c = 1;`, the last name belongs to a value.
+          const isName = previous === TokenKind.Identifier || previous === TokenKind.RBracket || CLOSING_ANGLES.has(previous);
+          return depth !== 0 && isName;
+        }
+        case TokenKind.Dot:
+        case TokenKind.Comma:
+        case TokenKind.Question:
+        case TokenKind.ExtendsKeyword:
+        case TokenKind.SuperKeyword:
+        case TokenKind.LBracket:
+        case TokenKind.RBracket:
+          break;
+        default:
+          return false;
+      }
+    }
+    return false;
   }
 
   /** Index behind the `>` that closes the type parameters starting at token `index`. */
@@ -2286,7 +2362,7 @@ class JavaParser {
       }
 
       // Local variable declaration in snippet / statement position
-      if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL) {
+      if (this.tryScanLocalVarDecl(this.cursor) !== MEMO_FAIL || this.isVarDeclWithWrongGt()) {
         return this.parseLocalVarDeclStmt();
       }
 
@@ -2769,7 +2845,7 @@ class JavaParser {
   private parseCatchClause(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `catch`
-    this.expect(TokenKind.LParen, "(", children);
+    const isOpened = this.expect(TokenKind.LParen, "(", children);
     const mods = this.parseModifiers();
     if (mods !== null) children.push(mods);
     children.push(this.parseType());
@@ -2785,7 +2861,8 @@ class JavaParser {
     } else {
       this.pushDiag(diagExpectedSyntax(this.uri, this.currentSpan(), this.lineIndex, "einen Exception-Namen"));
     }
-    this.expect(TokenKind.RParen, ")", children);
+    // `catch Exception e {`: one message for both brackets
+    if (isOpened || this.peekKind() === TokenKind.RParen) this.expect(TokenKind.RParen, ")", children);
     children.push(this.parseBlock());
     return createGreenNode(SyntaxKind.CatchClause, children);
   }
@@ -3147,6 +3224,15 @@ class JavaParser {
     return this.tokens[end]?.kind === TokenKind.DoubleColon;
   }
 
+  /** In `(a, b) - > a`, the only error is the gap in the arrow: skips what is left in front of the `)`. */
+  private skipParametersOfBrokenArrow(children: GreenChild[]): boolean {
+    const close = this.findBracketEnd(this.cursor, TokenKind.RParen);
+    if (close === MEMO_FAIL || close + 2 >= this.eofIndex) return false;
+    if (this.tokens[close + 1]!.kind !== TokenKind.Minus || this.tokens[close + 2]!.kind !== TokenKind.Gt) return false;
+    while (this.cursor < close) children.push(this.makeErrorToken());
+    return true;
+  }
+
   private parsePrimaryExpression(): GreenNode {
     const k = this.peekKind();
 
@@ -3174,8 +3260,10 @@ class JavaParser {
       const children: GreenChild[] = [this.bump()];
       if (this.enterNesting()) {
         try {
-          children.push(this.parseExpression());
-          this.expect(TokenKind.RParen, ")", children);
+          const isParameter = this.peekKind() === TokenKind.RParen || this.peekKind() === TokenKind.FinalKeyword;
+          if (!isParameter || !this.skipParametersOfBrokenArrow(children)) children.push(this.parseExpression());
+          if (this.peekKind() !== TokenKind.RParen) this.skipParametersOfBrokenArrow(children);
+          this.expectClosingParen(children);
         } finally {
           this.exitNesting();
         }
@@ -3280,6 +3368,7 @@ class JavaParser {
     if (!this.enterNesting()) {
       return createGreenNode(SyntaxKind.ArgumentList, children, GreenFlags.HasError);
     }
+    this.openArgumentLists++;
     try {
       // `f(;`: only the `)` is missing
       const isEmpty = this.peekKind() === TokenKind.Semicolon;
@@ -3298,8 +3387,9 @@ class JavaParser {
         }
         if (this.cursor === prev) break;
       }
-      this.expect(TokenKind.RParen, ")", children);
+      this.expectClosingParen(children);
     } finally {
+      this.openArgumentLists--;
       this.exitNesting();
     }
     return createGreenNode(SyntaxKind.ArgumentList, children);

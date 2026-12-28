@@ -797,6 +797,15 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     ).toEqual(["J002:3"]);
   });
 
+  it("still reports a surplus } behind a class with a misspelled word in front of it", () => {
+    const rest = "A {\n  void a() { }\n}\n}\nvoid b() { }\n";
+    for (const start of ["pubic class", "pubic final class", "pubic interface", "pubic record", "pubic enum"]) {
+      const body = start.endsWith("record") ? rest.replace("A", "A(int x)") : start.endsWith("enum") ? rest.replace("{", "{ X;") : rest;
+      const src = `${start} ${start.endsWith("interface") ? body.replace("() { }", "();") : body}`;
+      expect(codesAndLines(src), start).toEqual(["J110:1", "J110:4"]);
+    }
+  });
+
   it("still reports a surplus } if the first line lacks its ;", () => {
     const src = "import java.util.List\nvoid a() {}\nclass A {\n  void f() {}\n  }\n  void g() {}\n}\n";
     expect(codesAndLines(src)).toEqual(["J001:1", "J110:6"]);
@@ -918,6 +927,16 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     const src = `interface A {
       static int g(boolean p, boolean q) { return 1; }
       <U, V extends Comparable<V>> void gen(Map<U, V> m) throws E;
+      static <T extends Comparable<? super T>> T largest(ArrayList<? extends T> list) {
+        T max = list.get(0);
+        for (T t : list) if (t.compareTo(max) > 0) max = t;
+        for (Map.Entry<String, List<Integer>> e : m.entrySet()) { for (int i : e.getValue()) sum += i; }
+        list.sort((a, b) -> b.compareTo(a)); list.forEach(x -> { if (x == null) return; f.accept(x); });
+        Function<Integer, Function<Integer, Integer>> add = a -> b -> a + b; int c = add.apply(1).apply(2);
+        list.sort(Comparator.comparing((T t) -> t.id()).thenComparing(Map.Entry<String, Integer>::getKey).reversed());
+        Supplier<Runnable> s = () -> () -> { }; run((Runnable & Tag) () -> x++, String[]::new, a < b, (final int i) -> i);
+        return A.<T>pick(max, list.isEmpty() ? null : max);
+      }
       String s(int a);
       default int f(int x, int a, int b, int c, int[] d) {
         g(a < b, c > d[0]); g(a < b, c > x + 1); g(a < b, c > x, a); g(a < b, c > x && a > b);
@@ -1027,7 +1046,8 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
   });
 
   it("rejects expressions that are no statements (JLS 14.8)", () => {
-    for (const stmt of ["x + 1;", "x;", "(x < 2);", "3;", "a[0 = 1];", "System.out.println;", 'System.out.println "a");']) {
+    for (const stmt of ["x + 1;", "x;", "(x < 2);", "3;", "a[0 = 1];", "System.out.println;", 'System.out.println "a");',
+      "() -> x++;", "y -> { x = y; };", "A::g;", "x > 0 ? 1 : 2;", "x > 0 ? f(1, a) : f(2, a);", "(Runnable) () -> x++;"]) {
       const { diagnostics } = parse(inMethod(stmt, "x = 2;"));
       expect(diagnostics.map((d) => d.headline), stmt).toEqual(["Das ist keine Anweisung."]);
       expect(diagnostics[0]!.quickFixes, stmt).toEqual([]);
@@ -1071,5 +1091,57 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(parse(inMethod("x = ;")).diagnostics.map((d) => d.message)).toEqual([
       "An dieser Stelle erwartet Java einen Ausdruck, gefunden wurde jedoch `;`.",
     ]);
+  });
+
+  it("reports one mistake in a lambda expression or a method reference once", () => {
+    for (const [line, code, fixed] of [
+      ["l.forEach(y -> g(y);", "J002", "l.forEach(y -> g(y));"],
+      ["l.forEach((y -> g(y));", "J002", "l.forEach((y -> g(y)));"],
+      ["l.forEach(y -> g(y))", "J001", "l.forEach(y -> g(y));"],
+      ["l.forEach(y -> { g(y) });", "J001", "l.forEach(y -> { g(y); });"],
+      ["l.forEach(y -> { g(y); );", "J002", "l.forEach(y -> { g(y); } );"],
+      ["l.forEach(y -> { if (y > 1) { g(y); });", "J002", "l.forEach(y -> { if (y > 1) { g(y); } });"],
+      ["l.forEach(y -> { g(y); };", "J002", "l.forEach(y -> { g(y); });"],
+      ["Runnable r = () -> { g(x); }", "J001", "Runnable r = () -> { g(x); };"],
+      ["l.forEach(y -> );", "J110", null],
+      ["l.forEach(y -> ;", "J110", null],
+      ["l.forEach(y -);", "J110", null],
+      ["l.forEach(y - > g(y));", "J110", null],
+      ["l.sort((a, b) - > g(a));", "J110", null],
+      ["l.sort((int a, int b) - > { g(a); });", "J110", null],
+      ["l.sort((String a, String b) - > g(a));", "J110", null],
+      ["l.forEach((final String a) - > g(a));", "J110", null],
+      ["Runnable r = () - > g(x);", "J110", null],
+      ["l.sort(h(A::), 1);", "J110", null],
+      ["F f = A::;", "J110", null],
+    ] as const) {
+      expect(codesAndLines(inMethod(line, "x = 2;")), line).toEqual([`${code}:3`]);
+      if (fixed !== null) expect(applyFixes(inMethod(line, "x = 2;")), line).toBe(inMethod(fixed, "x = 2;"));
+    }
+    const open = inMethod("l.forEach(y -> {", "    g(y);", ");", "x = 2;");
+    expect(applyFixes(open)).toBe(open.replace("g(y);\n", "g(y);\n        }\n"));
+  });
+
+  it("reports a wrong number of > in a declaration once", () => {
+    for (const [line, headline] of [
+      ["List<Integer l = b;", "Erwartetes Zeichen `>` fehlt."],
+      ["List<List<Integer> l = b;", "Erwartetes Zeichen `>` fehlt."],
+      ["Map<String, List<Integer> l;", "Erwartetes Zeichen `>` fehlt."],
+      ["Map.Entry<String, Integer[] l = b;", "Erwartetes Zeichen `>` fehlt."],
+      ["List<List<Integer>>> l = b;", "Syntaxfehler: Java erwartet hier weniger `>`."],
+      ["List<List<? extends>>> l = b;", "Syntaxfehler: Java erwartet hier einen Typ."],
+    ] as const) {
+      expect(parse(inMethod(line, "x = 2;")).diagnostics.map((d) => d.headline), line).toEqual([headline]);
+    }
+    // These are only values
+    for (const line of ["a < b;", "a < b >> c;", "a < b, c > d;", "x > y = 1;"]) {
+      expect(parse(inMethod(line)).diagnostics.map((d) => d.headline), line).not.toContain("Erwartetes Zeichen `>` fehlt.");
+    }
+  });
+
+  it("reports a catch without brackets once", () => {
+    for (const line of ["try { g(x); } catch E e { x = 1; }", "try { g(x); } catch { x = 1; }", "try { g(x); } catch (E e { x = 1; }"]) {
+      expect(codesAndLines(inMethod(line, "x = 2;")), line).toEqual(["J002:3"]);
+    }
   });
 });
