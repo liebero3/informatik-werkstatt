@@ -16,6 +16,8 @@ export {
 } from "./token-kind.js";
 
 export {
+  isIdentifierPart,
+  isIdentifierStart,
   lexJava,
   reconstructSource,
   type GreenToken,
@@ -37,6 +39,7 @@ export {
   isGreenToken,
   reconstructText,
   syntaxKindName,
+  withoutParentheses,
   type GreenChild,
   type GreenNode,
 } from "./cst.js";
@@ -52,6 +55,7 @@ export {
   createSyntaxDiagnostic,
   diagElseCondition,
   diagExpectedSyntax,
+  diagInvalidLiteral,
   diagMaxNestingExceeded,
   diagMisplacedMember,
   diagMissingSemicolon,
@@ -67,5 +71,16 @@ export {
   type DelimiterInsertion,
   type SyntaxDiagnosticInput,
 } from "./diagnostics.js";
+
+export {
+  findNumberProblem,
+  formatJavaDouble,
+  parseDoubleLiteral,
+  parseIntLiteral,
+  parseLongLiteral,
+  readTextLiteral,
+  type LiteralProblem,
+  type TextLiteralKind,
+} from "./literals.js";
 
 export { anonymizeCstSource } from "./anonymize.js";

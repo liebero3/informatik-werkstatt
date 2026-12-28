@@ -21,10 +21,16 @@ public final class RootViewController: UIViewController {
     private let webContainer = UIView()
     private let accessoryBar = CodeAccessoryBar()
     private let privacyShieldView = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+    private let idleWipeLabel = UILabel()
 
     private var webView: OideWebView?
     private var activeExamController: DualExamContainerVC?
     private var inMemoryBearerToken: String?
+    /// Hosts the privacy shield, so that it also covers presented screens. Set by `SceneDelegate`.
+    public weak var shieldWindow: UIWindow?
+    /// `ContinuousClock` keeps running while the iPad sleeps and ignores clock changes.
+    private var backgroundedAt: ContinuousClock.Instant?
+    private var isIdleWipeRunning = false
     private var pendingDirtySnapshotContinuations: [String: CheckedContinuation<[NativeDirtyFileSnapshot], Never>] = [:]
     private nonisolated(unsafe) var keyboardObservers: [NSObjectProtocol] = []
 
@@ -68,24 +74,40 @@ public final class RootViewController: UIViewController {
     }
 
     /// Shows or hides the App Switcher privacy shield (enforced on `sharedDevice == true`).
+    /// Stays visible until a running idle wipe has removed the previous person's session.
     public func setPrivacyShieldVisible(_ visible: Bool) {
         guard configStore.current.sharedDevice else {
             privacyShieldView.isHidden = true
             return
         }
-        privacyShieldView.isHidden = !visible
+        if visible {
+            let host: UIView = shieldWindow ?? view
+            privacyShieldView.frame = host.bounds
+            host.addSubview(privacyShieldView)
+            privacyShieldView.isHidden = false
+        } else if !isIdleWipeRunning {
+            privacyShieldView.isHidden = true
+        }
     }
 
     /// Invoked by `SceneDelegate.sceneDidEnterBackground` to shield shared devices and
     /// flush all unsaved editor changes via `BackgroundSaveManager`.
     public func handleSceneDidEnterBackground() {
         setPrivacyShieldVisible(true)
+        backgroundedAt = ContinuousClock.now
         backgroundSaveManager.triggerBackgroundFlush()
     }
 
     /// Invoked by `SceneDelegate.sceneWillEnterForeground` to deliver any save
     /// acknowledgements received in the background and retry remaining offline saves.
+    /// Shared devices are wiped instead once `wipeOnBackgroundSeconds` have passed.
     public func handleSceneWillEnterForeground() {
+        let since = backgroundedAt
+        backgroundedAt = nil
+        if let since, isIdleWipeDue(since: since) {
+            runIdleWipe()
+            return
+        }
         backgroundSaveManager.drainPendingAcksForWeb()
         if backgroundSaveManager.pendingOfflineSaveCount > 0 {
             Task { @MainActor [weak self] in
@@ -102,16 +124,61 @@ public final class RootViewController: UIViewController {
         backgroundSaveManager.drainPendingAcksForWeb()
     }
 
+    /// A running exam is never wiped: the student continues after the iPad has slept.
+    private func isIdleWipeDue(since: ContinuousClock.Instant) -> Bool {
+        let cfg = configStore.current
+        return cfg.sharedDevice
+            && activeExamController == nil
+            && since.duration(to: ContinuousClock.now) >= .seconds(cfg.wipeOnBackgroundSeconds)
+    }
+
+    /// Saves what the background flush could not upload (retrying for a limited time), wipes in
+    /// any case, and only then lifts the shield.
+    private func runIdleWipe() {
+        guard !isIdleWipeRunning else { return }
+        isIdleWipeRunning = true
+        idleWipeLabel.isHidden = false
+        setPrivacyShieldVisible(true)
+        // The shield only stops touches. Without this, a hardware keyboard would type into the
+        // previous person's editor, and that text would be saved to their account.
+        OideWebView.isInputLocked = true
+        let host: UIView = shieldWindow ?? view
+        host.endEditing(true)
+        Task { @MainActor in
+            await backgroundSaveManager.flushBeforeWipe()
+            _ = await wipeCoordinator.executeWipe(aacAvailable: lockProvider.isAacAvailable)
+            isIdleWipeRunning = false
+            OideWebView.isInputLocked = false
+            idleWipeLabel.isHidden = true
+            // Otherwise `sceneDidBecomeActive` lifts the shield later.
+            if shieldWindow?.windowScene?.activationState == .foregroundActive {
+                setPrivacyShieldVisible(false)
+            }
+        }
+    }
+
     private func configureLayout() {
         webContainer.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webContainer)
         view.addSubview(accessoryBar)
 
-        privacyShieldView.translatesAutoresizingMaskIntoConstraints = false
+        privacyShieldView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         privacyShieldView.isHidden = true
-        view.addSubview(privacyShieldView)
+
+        idleWipeLabel.text = "Änderungen werden gespeichert, danach wird das iPad geleert …"
+        idleWipeLabel.font = .preferredFont(forTextStyle: .headline)
+        idleWipeLabel.textAlignment = .center
+        idleWipeLabel.numberOfLines = 0
+        idleWipeLabel.isHidden = true
+        idleWipeLabel.translatesAutoresizingMaskIntoConstraints = false
+        let shieldContent = privacyShieldView.contentView
+        shieldContent.addSubview(idleWipeLabel)
 
         NSLayoutConstraint.activate([
+            idleWipeLabel.centerYAnchor.constraint(equalTo: shieldContent.centerYAnchor),
+            idleWipeLabel.leadingAnchor.constraint(equalTo: shieldContent.leadingAnchor, constant: 24),
+            idleWipeLabel.trailingAnchor.constraint(equalTo: shieldContent.trailingAnchor, constant: -24),
+
             webContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             webContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -120,11 +187,6 @@ public final class RootViewController: UIViewController {
             accessoryBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             accessoryBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             accessoryBar.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-
-            privacyShieldView.topAnchor.constraint(equalTo: view.topAnchor),
-            privacyShieldView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            privacyShieldView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            privacyShieldView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
     }
 
@@ -194,6 +256,7 @@ public final class RootViewController: UIViewController {
     /// and clears any exam-specific hidden/allowlist state (used on exam-lock failure recovery).
     private func attachWebViewToContainer(_ targetWebView: OideWebView) {
         targetWebView.setExamNavigationAllowlist([])
+        targetWebView.isExamActive = false
         targetWebView.isHidden = false
         targetWebView.removeFromSuperview()
         targetWebView.translatesAutoresizingMaskIntoConstraints = false
@@ -282,6 +345,10 @@ extension RootViewController: SharedWipeDelegate {
     }
 
     public func rebuildCleanWebView(using dataStore: WKWebsiteDataStore) {
+        // Link sheets, dialogs, and share sheets may still show the previous person's data.
+        if activeExamController == nil, presentedViewController != nil {
+            dismiss(animated: false)
+        }
         mountWebView(using: dataStore)
     }
 }
@@ -338,7 +405,13 @@ extension RootViewController: OideWebViewBridgeDelegate {
 
         case .setAuthToken(let token):
             let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
-            inMemoryBearerToken = (trimmed?.isEmpty == false) ? trimmed : nil
+            let nextToken = (trimmed?.isEmpty == false) ? trimmed : nil
+            // A page that reloads behind the shield starts signed out. The previous person's
+            // changes are still being saved then, and the wipe clears the token anyway.
+            if nextToken == nil && isIdleWipeRunning {
+                return
+            }
+            inMemoryBearerToken = nextToken
             if inMemoryBearerToken == nil {
                 backgroundSaveManager.cancelAllAndPurgeQueue()
             }

@@ -1,56 +1,52 @@
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  constants as fsConstants,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { realpathSync } from "node:fs";
 import path from "node:path";
-import { CanonicalSlugSchema, Value } from "@oide/contracts";
 import {
-  OideCourseYamlV1Schema,
-  OideTaskYamlV1Schema,
-  validateOideCourseInvariants,
-  validateOideTaskInvariants,
-  type OideCourseYamlV1,
-  type OideTaskYamlV1,
-} from "@oide/contracts/oide-yaml";
-import { parseYamlSubset } from "../verify/yaml-parser.js";
-import {
-  resolveContainedPath,
-  type VerifyDiagnostic,
-} from "../verify/task-verifier.js";
+  CourseSyncErrorDetailsSchema,
+  CourseSyncResponseSchema,
+  MAX_COURSE_SYNC_BODY_BYTES,
+  MAX_COURSE_SYNC_FILE_BYTES,
+  Value,
+  type AssignmentFileMode,
+  type CourseSyncManifest,
+  type CourseSyncProblem,
+  type CourseSyncRequest,
+  type CourseSyncResponse,
+  type CourseSyncTask,
+  type TaskFileConflict,
+  type WithheldTaskFile,
+} from "@oide/contracts";
+import type { OideCourseYamlV1, OideTaskYamlV1 } from "@oide/contracts/oide-yaml";
+import { MAX_TASK_DIR_FILES, toPosixRelative } from "../verify/task-loader.js";
+import { verifyCourseDir, type VerifyDiagnostic } from "../verify/task-verifier.js";
 import type { FetchLike } from "../mcp/stdio-server.js";
 
-export const MAX_SYNC_FILES = 500;
-export const MAX_SYNC_FILE_BYTES = 1 * 1024 * 1024; // 1 MiB
-export const MAX_SYNC_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
-const MAX_BASE64_CHARS_PER_FILE = Math.ceil((MAX_SYNC_FILE_BYTES * 4) / 3) + 4;
+/** Files below one task directory, including those that are never sent. */
+export const MAX_SYNC_FILES = MAX_TASK_DIR_FILES;
+export const MAX_SYNC_FILE_BYTES = MAX_COURSE_SYNC_FILE_BYTES;
+export const MAX_SYNC_TOTAL_BYTES = MAX_COURSE_SYNC_BODY_BYTES;
 
 export interface CourseSyncFileEntry {
   readonly relativePath: string;
-  readonly sha256: string;
+  readonly mode: AssignmentFileMode;
   readonly sizeBytes: number;
-  readonly contentBase64: string;
 }
 
 export interface CourseSyncTaskPlan {
   readonly blockSlug: string;
-  readonly blockTitle: string;
   readonly taskSlug: string;
   readonly taskTitle: string;
   readonly module: OideTaskYamlV1["module"];
   readonly relativeDir: string;
   readonly continueFromSlug?: string;
-  readonly taskSha256: string;
+  /** What is sent to the server, without the content. */
   readonly files: readonly CourseSyncFileEntry[];
+  /** Files that stay on this computer. */
+  readonly withheld: readonly WithheldTaskFile[];
+  /** Files that would have the same name in a workspace; the stricter one is sent. */
+  readonly conflicts: readonly TaskFileConflict[];
+  /** Settings of `oide.yaml` the server cannot store yet, in German. */
+  readonly notTransferred: readonly string[];
 }
 
 export interface CourseSyncPlan {
@@ -61,218 +57,50 @@ export interface CourseSyncPlan {
   readonly courseDir: string;
   readonly planSha256: string;
   readonly tasks: readonly CourseSyncTaskPlan[];
+  /** Like `notTransferred` of a task, for `oide-course.yaml`. */
+  readonly notTransferred: readonly string[];
 }
 
 export interface CourseSyncPlanResult {
   readonly ok: boolean;
   readonly plan?: CourseSyncPlan;
+  /** Everything that is sent; contains hidden tests, so it must not end up in any output. */
+  readonly tasks?: readonly CourseSyncTask[];
   readonly diagnostics: readonly VerifyDiagnostic[];
 }
 
 export interface ExecuteCourseSyncOptions {
   readonly courseDir: string;
+  /** Fills this existing course instead of the one named in `oide-course.yaml`. */
+  readonly courseSlug?: string;
   readonly apiUrl?: string;
   readonly agentToken?: string;
   readonly dryRun?: boolean;
+  /** Slugs of tasks that are left out. */
+  readonly skip?: readonly string[];
+  readonly overwrite?: boolean;
+  readonly archiveMissing?: boolean;
 }
 
 export interface ExecuteCourseSyncResult {
   readonly ok: boolean;
   readonly dryRun: boolean;
+  /** Without the tasks that were left out. */
   readonly plan?: CourseSyncPlan;
+  readonly skipped?: readonly string[];
   readonly remoteStatus?: number;
   readonly syncedTaskCount: number;
   readonly diagnostics: readonly VerifyDiagnostic[];
+  /** Answer of the server; missing if the directory was only checked locally. */
+  readonly remote?: CourseSyncResponse;
+  /** Why the server refused the sync. */
+  readonly problems?: readonly CourseSyncProblem[];
   readonly errorCode?: string;
   readonly errorMessage?: string;
 }
 
-export interface ExecuteCoursePullOptions {
-  readonly courseSlug: string;
-  readonly outDir: string;
-  readonly apiUrl: string;
-  readonly agentToken: string;
-}
-
-export interface ExecuteCoursePullResult {
-  readonly ok: boolean;
-  readonly courseSlug: string;
-  readonly outDir: string;
-  readonly writtenFiles: readonly string[];
-  readonly errorCode?: string;
-  readonly errorMessage?: string;
-}
-
-interface PullBundleFileWire {
-  readonly path: string;
-  readonly content?: string;
-  readonly contentBase64?: string;
-}
-
-interface PullBundleWire {
-  readonly courseSlug?: string;
-  readonly files?: readonly PullBundleFileWire[];
-}
-
-type ManifestLookupResult =
-  | { readonly status: "found"; readonly absPath: string }
-  | { readonly status: "not_found" }
-  | { readonly status: "forbidden"; readonly fileName: string; readonly reason: string };
-
-function sha256Hex(data: Buffer | string): string {
+function sha256Hex(data: string): string {
   return createHash("sha256").update(data).digest("hex");
-}
-
-function toPosixRelative(baseDir: string, absPath: string): string {
-  return path.relative(baseDir, absPath).split(path.sep).join("/");
-}
-
-function isWithinRealBase(realBase: string, realTarget: string): boolean {
-  const rel = path.relative(realBase, realTarget);
-  return (
-    rel !== ".." &&
-    !rel.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(rel)
-  );
-}
-
-/**
- * Finds a manifest file inside `dirPath` while strictly verifying that any symlinked
- * manifest resolves inside `realBase` (rejecting escaping or broken symlinks).
- */
-function findContainedManifest(
-  dirPath: string,
-  realBase: string,
-  candidates: readonly string[],
-): ManifestLookupResult {
-  for (const name of candidates) {
-    const full = path.join(dirPath, name);
-    let lst;
-    try {
-      lst = lstatSync(full);
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        continue;
-      }
-      return {
-        status: "forbidden",
-        fileName: name,
-        reason: `Unable to inspect manifest '${name}'.`,
-      };
-    }
-
-    if (lst.isSymbolicLink()) {
-      let realTarget: string;
-      try {
-        realTarget = realpathSync(full);
-      } catch {
-        return {
-          status: "forbidden",
-          fileName: name,
-          reason: `Manifest '${name}' is a broken symlink.`,
-        };
-      }
-      if (!isWithinRealBase(realBase, realTarget)) {
-        return {
-          status: "forbidden",
-          fileName: name,
-          reason: `Manifest '${name}' symlink escapes directory boundary.`,
-        };
-      }
-      if (statSync(realTarget).isFile()) {
-        return { status: "found", absPath: realTarget };
-      }
-      continue;
-    }
-
-    if (lst.isFile()) {
-      return { status: "found", absPath: full };
-    }
-  }
-  return { status: "not_found" };
-}
-
-function collectContainedFiles(
-  startDir: string,
-  realBase: string,
-  diagnostics: VerifyDiagnostic[],
-  visitedRealDirs: Set<string>,
-  out: string[] = [],
-): string[] {
-  if (!existsSync(startDir)) {
-    return out;
-  }
-  const entries = readdirSync(startDir, { withFileTypes: true });
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-
-  for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules") {
-      continue;
-    }
-    if (out.length > MAX_SYNC_FILES) {
-      return out;
-    }
-
-    const full = path.join(startDir, entry.name);
-    if (entry.isSymbolicLink()) {
-      let realTarget: string;
-      try {
-        realTarget = realpathSync(full);
-      } catch {
-        diagnostics.push({
-          severity: "error",
-          code: "BROKEN_SYMLINK",
-          message: `Broken symlink '${toPosixRelative(realBase, full)}'.`,
-          filePath: toPosixRelative(realBase, full),
-        });
-        continue;
-      }
-      if (!isWithinRealBase(realBase, realTarget)) {
-        diagnostics.push({
-          severity: "error",
-          code: "PATH_TRAVERSAL_FORBIDDEN",
-          message: `Symlink '${toPosixRelative(realBase, full)}' escapes directory boundary.`,
-          filePath: toPosixRelative(realBase, full),
-        });
-        continue;
-      }
-      const st = statSync(realTarget);
-      if (st.isDirectory()) {
-        if (visitedRealDirs.has(realTarget)) {
-          diagnostics.push({
-            severity: "error",
-            code: "SYMLINK_CYCLE_DETECTED",
-            message: `Directory symlink cycle detected at '${toPosixRelative(realBase, full)}'.`,
-            filePath: toPosixRelative(realBase, full),
-          });
-          continue;
-        }
-        visitedRealDirs.add(realTarget);
-        collectContainedFiles(realTarget, realBase, diagnostics, visitedRealDirs, out);
-      } else if (st.isFile()) {
-        out.push(realTarget);
-      }
-      continue;
-    }
-
-    if (entry.isDirectory()) {
-      const realSubDir = realpathSync(full);
-      if (visitedRealDirs.has(realSubDir)) {
-        diagnostics.push({
-          severity: "error",
-          code: "SYMLINK_CYCLE_DETECTED",
-          message: `Directory cycle detected at '${toPosixRelative(realBase, full)}'.`,
-          filePath: toPosixRelative(realBase, full),
-        });
-        continue;
-      }
-      visitedRealDirs.add(realSubDir);
-      collectContainedFiles(full, realBase, diagnostics, visitedRealDirs, out);
-    } else if (entry.isFile()) {
-      out.push(full);
-    }
-  }
-  return out;
 }
 
 /**
@@ -287,31 +115,20 @@ export function validateApiUrl(
   try {
     parsed = new URL(rawUrl);
   } catch {
-    return {
-      ok: false,
-      reason: `Invalid --api URL '${rawUrl}'.`,
-    };
+    // The value may contain a password, so it is not repeated.
+    return { ok: false, reason: "Die Adresse in --api ist ungültig." };
   }
 
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    return {
-      ok: false,
-      reason: `Unsupported --api URL scheme '${parsed.protocol}' (only http: and https: are allowed).`,
-    };
+    return { ok: false, reason: "Die Adresse in --api muss mit https:// oder http:// beginnen." };
   }
 
   if (parsed.username.length > 0 || parsed.password.length > 0) {
-    return {
-      ok: false,
-      reason: "Embedded credentials in --api URL are forbidden.",
-    };
+    return { ok: false, reason: "Die Adresse in --api darf keine Zugangsdaten enthalten." };
   }
 
   if (parsed.search.length > 0 || parsed.hash.length > 0) {
-    return {
-      ok: false,
-      reason: "Query strings and fragments in --api URL are forbidden.",
-    };
+    return { ok: false, reason: "Die Adresse in --api darf weder „?“ noch „#“ enthalten." };
   }
 
   return {
@@ -320,12 +137,12 @@ export function validateApiUrl(
   };
 }
 
-function redactToken(text: string, token?: string): string {
+export function redactToken(text: string, token?: string): string {
   let out = text;
   if (token !== undefined && token.length >= 6) {
     out = out.split(token).join("[REDACTED]");
   }
-  return out.replace(/\b(?:oidea2|oides|oideb)_[A-Za-z0-9_-]{6,}\b/g, "[REDACTED]");
+  return out.replace(/\b(?:oidea2|oides|oideb)_[A-Za-z0-9_-]{6,}/g, "[REDACTED]");
 }
 
 function defaultFetch(
@@ -336,423 +153,77 @@ function defaultFetch(
     readonly body?: string;
   },
 ) {
-  return fetch(input, init);
+  // A redirect could send hidden tests to another address or turn the POST into a GET.
+  return fetch(input, { ...init, redirect: "manual" });
 }
 
-/**
- * Validates that a relative path from an untrusted remote pull response cannot
- * escape `outAbsDir`:
- * - Rejects `..`, `.`, leading `/` or `\`, NUL bytes, Windows drive prefixes
- * - Walks EVERY path component below `outAbsDir` with `lstatSync` (catching `ENOENT` only)
- *   so pre-existing symlinks — including DANGLING symlinks — along the prefix or at the
- *   target file are unconditionally rejected!
- */
-export function validatePullRelativePath(
-  outAbsDir: string,
-  rawRelPath: string,
-): { readonly ok: true; readonly absPath: string; readonly normalizedRel: string } | { readonly ok: false; readonly reason: string } {
-  if (
-    typeof rawRelPath !== "string" ||
-    rawRelPath.length === 0 ||
-    rawRelPath.includes("\0") ||
-    rawRelPath.startsWith("/") ||
-    rawRelPath.startsWith("\\") ||
-    /^[A-Za-z]:/.test(rawRelPath)
-  ) {
-    return {
-      ok: false,
-      reason: `Unsafe remote path '${String(rawRelPath)}' rejected.`,
-    };
-  }
+/** Settings without a place in an assignment. They must not get lost without a word. */
+function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
+  return [
+    ...(task.runtime !== undefined ? ["Laufzeit-Einstellungen (runtime)"] : []),
+    ...(task.exam !== undefined ? ["Prüfungs-Einstellungen (exam)"] : []),
+  ];
+}
 
-  const segments = rawRelPath.split(/[\\/]+/);
-  for (const seg of segments) {
-    if (seg === "" || seg === "." || seg === "..") {
-      return {
-        ok: false,
-        reason: `Path traversal segment in remote path '${rawRelPath}' rejected.`,
-      };
-    }
-  }
-
-  const normalizedRel = segments.join("/");
-  const contained = resolveContainedPath(outAbsDir, normalizedRel);
-  if (!contained.ok) {
-    return { ok: false, reason: contained.reason };
-  }
-
-  // Walk every component below outAbsDir with lstatSync so dangling symlinks are caught.
-  let current = outAbsDir;
-  for (let i = 0; i < segments.length; i += 1) {
-    current = path.join(current, segments[i]!);
-    try {
-      const st = lstatSync(current);
-      if (st.isSymbolicLink()) {
-        return {
-          ok: false,
-          reason: `Symlink detected at '${segments.slice(0, i + 1).join("/")}' inside output directory.`,
-        };
-      }
-      if (i < segments.length - 1 && !st.isDirectory()) {
-        return {
-          ok: false,
-          reason: `Non-directory component '${segments.slice(0, i + 1).join("/")}' in output path.`,
-        };
-      }
-      if (i === segments.length - 1 && st.isDirectory()) {
-        return {
-          ok: false,
-          reason: `Destination path '${normalizedRel}' is an existing directory.`,
-        };
-      }
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        // Remaining deeper components do not exist yet; safe to stop walking.
-        break;
-      }
-      return {
-        ok: false,
-        reason: `Unable to inspect output path '${normalizedRel}'.`,
-      };
-    }
-  }
-
+/** Only what the server needs to know; see `CourseSyncManifestSchema`. */
+function toSyncManifest(task: OideTaskYamlV1): CourseSyncManifest {
+  const { slug, title, module, visibility, pedagogy, files, testing, hints, exam } = task;
   return {
-    ok: true,
-    absPath: contained.absPath,
-    normalizedRel,
+    slug,
+    title,
+    module,
+    visibility,
+    pedagogy: { layer: pedagogy.layer, preset: pedagogy.preset },
+    files,
+    ...(testing !== undefined ? { testing } : {}),
+    ...(hints !== undefined ? { hints } : {}),
+    ...(exam !== undefined ? { exam } : {}),
   };
 }
 
 /**
- * Plans a deterministic Course-as-Code sync from `courseDir`:
- * - Parses `oide-course.yaml` + every referenced `oide.yaml` with the prototype-safe YAML parser
- * - Enforces strict `realpathSync` containment (rejects `..`, escaping manifest/file symlinks & dir cycles)
- * - Enforces hard file-count (500), single-file-size (1 MiB), and total-size (16 MiB) limits
- * - Validates canonical slugs (`CanonicalSlugSchema`) & schema invariants
- * - Computes deterministic SHA-256 content hashes for every file, task, and the overall plan
+ * Plans a deterministic Course-as-Code sync from `courseDir`. The course has to pass `oide verify`,
+ * which also decides what is sent: solutions, misconception checks and files the manifest does not
+ * mention stay on this computer.
  */
 export function planCourseSync(courseDir: string): CourseSyncPlanResult {
-  const absCourseDir = path.resolve(courseDir);
-  const diagnostics: VerifyDiagnostic[] = [];
-
-  if (!existsSync(absCourseDir) || !statSync(absCourseDir).isDirectory()) {
-    diagnostics.push({
-      severity: "error",
-      code: "COURSE_DIR_NOT_FOUND",
-      message: `Course directory '${absCourseDir}' does not exist.`,
-    });
+  const { ok, manifest: course, taskResults, diagnostics } = verifyCourseDir(courseDir);
+  if (!ok || course === undefined) {
     return { ok: false, diagnostics };
   }
 
-  const realCourseDir = realpathSync(absCourseDir);
-  const courseManifestLookup = findContainedManifest(
-    realCourseDir,
-    realCourseDir,
-    ["oide-course.yaml", "oide-course.yml", "oide-course.json"],
-  );
-  if (courseManifestLookup.status === "forbidden") {
-    diagnostics.push({
-      severity: "error",
-      code: "PATH_TRAVERSAL_FORBIDDEN",
-      message: courseManifestLookup.reason,
-      filePath: courseManifestLookup.fileName,
-    });
-    return { ok: false, diagnostics };
-  }
-  if (courseManifestLookup.status === "not_found") {
-    diagnostics.push({
-      severity: "error",
-      code: "MANIFEST_NOT_FOUND",
-      message: `No oide-course.yaml manifest found in '${realCourseDir}'.`,
-    });
-    return { ok: false, diagnostics };
-  }
-
-  const courseManifestPath = courseManifestLookup.absPath;
-
-  let parsedCourse: unknown;
-  try {
-    parsedCourse = parseYamlSubset(readFileSync(courseManifestPath, "utf8"));
-  } catch (err: unknown) {
-    diagnostics.push({
-      severity: "error",
-      code: "YAML_PARSE_ERROR",
-      message: err instanceof Error ? err.message : String(err),
-      filePath: path.basename(courseManifestPath),
-    });
-    return { ok: false, diagnostics };
-  }
-
-  if (!Value.Check(OideCourseYamlV1Schema, parsedCourse)) {
-    for (const err of Value.Errors(OideCourseYamlV1Schema, parsedCourse)) {
-      diagnostics.push({
-        severity: "error",
-        code: "SCHEMA_VALIDATION_ERROR",
-        message: `${err.instancePath || "/"}: ${err.message}`,
-        filePath: path.basename(courseManifestPath),
-      });
-    }
-    return { ok: false, diagnostics };
-  }
-
-  const course = parsedCourse;
-  if (!Value.Check(CanonicalSlugSchema, course.slug)) {
-    diagnostics.push({
-      severity: "error",
-      code: "INVALID_CANONICAL_SLUG",
-      message: `Course slug '${course.slug}' is not a valid canonical slug.`,
-      filePath: path.basename(courseManifestPath),
-    });
-  }
-
-  const taskSlugByPath = new Map<string, string>();
+  const realCourseDir = realpathSync(path.resolve(courseDir));
   const taskPlans: CourseSyncTaskPlan[] = [];
-  let totalFiles = 0;
-  let totalBytes = 0;
-
-  for (const block of course.blocks) {
-    for (const entry of block.tasks) {
-      const taskCheck = resolveContainedPath(realCourseDir, entry.path);
-      if (!taskCheck.ok) {
-        diagnostics.push({
-          severity: "error",
-          code: "PATH_TRAVERSAL_FORBIDDEN",
-          message: taskCheck.reason,
-          filePath: entry.path,
-        });
-        continue;
-      }
-
-      if (!existsSync(taskCheck.absPath) || !statSync(taskCheck.absPath).isDirectory()) {
-        diagnostics.push({
-          severity: "error",
-          code: "TASK_DIR_NOT_FOUND",
-          message: `Task directory '${entry.path}' does not exist.`,
-          filePath: entry.path,
-        });
-        continue;
-      }
-
-      const realTaskDir = realpathSync(taskCheck.absPath);
-      if (!isWithinRealBase(realCourseDir, realTaskDir)) {
-        diagnostics.push({
-          severity: "error",
-          code: "PATH_TRAVERSAL_FORBIDDEN",
-          message: `Task directory '${entry.path}' resolves outside course directory via symlink.`,
-          filePath: entry.path,
-        });
-        continue;
-      }
-
-      const taskManifestLookup = findContainedManifest(
-        realTaskDir,
-        realTaskDir,
-        ["oide.yaml", "oide.yml", "oide.json"],
-      );
-      if (taskManifestLookup.status === "forbidden") {
-        diagnostics.push({
-          severity: "error",
-          code: "PATH_TRAVERSAL_FORBIDDEN",
-          message: taskManifestLookup.reason,
-          filePath: path.posix.join(entry.path, taskManifestLookup.fileName),
-        });
-        continue;
-      }
-      if (taskManifestLookup.status === "not_found") {
-        diagnostics.push({
-          severity: "error",
-          code: "MANIFEST_NOT_FOUND",
-          message: `No oide.yaml manifest found in '${entry.path}'.`,
-          filePath: entry.path,
-        });
-        continue;
-      }
-      const taskManifestPath = taskManifestLookup.absPath;
-
-      let parsedTask: unknown;
-      try {
-        parsedTask = parseYamlSubset(readFileSync(taskManifestPath, "utf8"));
-      } catch (err: unknown) {
-        diagnostics.push({
-          severity: "error",
-          code: "YAML_PARSE_ERROR",
-          message: err instanceof Error ? err.message : String(err),
-          filePath: path.posix.join(entry.path, path.basename(taskManifestPath)),
-        });
-        continue;
-      }
-
-      if (!Value.Check(OideTaskYamlV1Schema, parsedTask)) {
-        for (const err of Value.Errors(OideTaskYamlV1Schema, parsedTask)) {
-          diagnostics.push({
-            severity: "error",
-            code: "SCHEMA_VALIDATION_ERROR",
-            message: `${err.instancePath || "/"}: ${err.message}`,
-            filePath: path.posix.join(entry.path, path.basename(taskManifestPath)),
-          });
-        }
-        continue;
-      }
-
-      const task = parsedTask;
-      if (!Value.Check(CanonicalSlugSchema, task.slug)) {
-        diagnostics.push({
-          severity: "error",
-          code: "INVALID_CANONICAL_SLUG",
-          message: `Task slug '${task.slug}' is not a valid canonical slug.`,
-          filePath: path.posix.join(entry.path, path.basename(taskManifestPath)),
-        });
-      }
-
-      for (const violation of validateOideTaskInvariants(task)) {
-        diagnostics.push({
-          severity: "error",
-          code: violation.code,
-          message: violation.message,
-          filePath: path.posix.join(entry.path, path.basename(taskManifestPath)),
-        });
-      }
-
-      taskSlugByPath.set(entry.path, task.slug);
-
-      // Verify declared starter/statement/test paths stay inside taskDir
-      const declaredRelPaths: Array<string | undefined> = [
-        task.files.starterDir,
-        task.files.solutionDir,
-        task.files.statement,
-        ...(task.testing?.tiers.map((t) => t.dir) ?? []),
-      ];
-      for (const rel of declaredRelPaths) {
-        if (rel === undefined) continue;
-        const check = resolveContainedPath(realTaskDir, rel);
-        if (!check.ok) {
-          diagnostics.push({
-            severity: "error",
-            code: "PATH_TRAVERSAL_FORBIDDEN",
-            message: check.reason,
-            filePath: path.posix.join(entry.path, rel),
-          });
-        }
-      }
-
-      // Collect all contained files in taskDir (rejects escaping symlinks & dir cycles)
-      const taskDiags: VerifyDiagnostic[] = [];
-      const visitedRealDirs = new Set<string>([realTaskDir]);
-      const absFiles = collectContainedFiles(
-        realTaskDir,
-        realTaskDir,
-        taskDiags,
-        visitedRealDirs,
-      );
-      for (const d of taskDiags) {
-        diagnostics.push({
-          ...d,
-          filePath:
-            d.filePath !== undefined
-              ? path.posix.join(entry.path, d.filePath)
-              : entry.path,
-        });
-      }
-
-      const fileEntries: CourseSyncFileEntry[] = [];
-      for (const absFile of absFiles) {
-        const relPosix = toPosixRelative(realTaskDir, absFile);
-        totalFiles += 1;
-        if (totalFiles > MAX_SYNC_FILES) {
-          diagnostics.push({
-            severity: "error",
-            code: "FILE_COUNT_LIMIT_EXCEEDED",
-            message: `Course exceeds maximum allowed file count (${MAX_SYNC_FILES}).`,
-            filePath: path.posix.join(entry.path, relPosix),
-          });
-          break;
-        }
-
-        const sizeBytes = statSync(absFile).size;
-        if (sizeBytes > MAX_SYNC_FILE_BYTES) {
-          diagnostics.push({
-            severity: "error",
-            code: "FILE_SIZE_LIMIT_EXCEEDED",
-            message: `File '${relPosix}' (${sizeBytes} bytes) exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
-            filePath: path.posix.join(entry.path, relPosix),
-          });
-          continue;
-        }
-
-        totalBytes += sizeBytes;
-        if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
-          diagnostics.push({
-            severity: "error",
-            code: "TOTAL_SIZE_LIMIT_EXCEEDED",
-            message: `Course bundle exceeds maximum total size (${MAX_SYNC_TOTAL_BYTES} bytes).`,
-            filePath: path.posix.join(entry.path, relPosix),
-          });
-          break;
-        }
-
-        const buf = readFileSync(absFile);
-        fileEntries.push({
-          relativePath: relPosix,
-          sha256: sha256Hex(buf),
-          sizeBytes: buf.byteLength,
-          contentBase64: buf.toString("base64"),
-        });
-      }
-
-      fileEntries.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
-
-      const taskHashInput = JSON.stringify({
-        slug: task.slug,
-        title: task.title,
-        module: task.module,
-        files: fileEntries.map((f) => ({
-          path: f.relativePath,
-          sha256: f.sha256,
-        })),
-      });
-
-      taskPlans.push({
-        blockSlug: block.slug,
-        blockTitle: block.title,
-        taskSlug: task.slug,
-        taskTitle: task.title,
-        module: task.module,
-        relativeDir: toPosixRelative(realCourseDir, realTaskDir),
-        ...(entry.continueFromSlug !== undefined
-          ? { continueFromSlug: entry.continueFromSlug }
-          : {}),
-        taskSha256: sha256Hex(taskHashInput),
-        files: fileEntries,
-      });
-    }
-  }
-
-  for (const violation of validateOideCourseInvariants(course, taskSlugByPath)) {
-    diagnostics.push({
-      severity: "error",
-      code: violation.code,
-      message: violation.message,
-      filePath: path.basename(courseManifestPath),
+  const tasks: CourseSyncTask[] = [];
+  const entries = course.blocks.flatMap((block) =>
+    block.tasks.map(({ continueFromSlug }) => ({ blockSlug: block.slug, continueFromSlug })),
+  );
+  for (const [index, { blockSlug, continueFromSlug }] of entries.entries()) {
+    // Complete, because the course passed.
+    const { manifest, transfer, dirPath } = taskResults[index]!;
+    const { files, withheld, conflicts, instructionsMarkdown } = transfer!;
+    const continueFrom = continueFromSlug !== undefined ? { continueFromSlug } : {};
+    taskPlans.push({
+      blockSlug,
+      taskSlug: manifest!.slug,
+      taskTitle: manifest!.title,
+      module: manifest!.module,
+      relativeDir: toPosixRelative(realCourseDir, realpathSync(dirPath)),
+      ...continueFrom,
+      files: files.map(({ source, mode, sizeBytes }) => ({ relativePath: source, mode, sizeBytes })),
+      withheld,
+      conflicts,
+      notTransferred: listNotTransferred(manifest!),
+    });
+    tasks.push({
+      position: index + 1,
+      manifest: toSyncManifest(manifest!),
+      blockId: blockSlug,
+      ...continueFrom,
+      ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
+      files: files.map(({ source, content }) => ({ path: source, content })),
     });
   }
-
-  const hasError = diagnostics.some((d) => d.severity === "error");
-  if (hasError) {
-    return { ok: false, diagnostics };
-  }
-
-  const planHashInput = JSON.stringify({
-    courseSlug: course.slug,
-    courseTitle: course.title,
-    schoolYear: course.schoolYear,
-    gradeBand: course.gradeBand,
-    tasks: taskPlans.map((t) => ({
-      blockSlug: t.blockSlug,
-      taskSlug: t.taskSlug,
-      taskSha256: t.taskSha256,
-    })),
-  });
 
   return {
     ok: true,
@@ -762,389 +233,213 @@ export function planCourseSync(courseDir: string): CourseSyncPlanResult {
       schoolYear: course.schoolYear,
       gradeBand: course.gradeBand,
       courseDir: realCourseDir,
-      planSha256: sha256Hex(planHashInput),
+      planSha256: sha256Hex(
+        JSON.stringify([course.slug, course.title, course.schoolYear, course.gradeBand, tasks]),
+      ),
       tasks: taskPlans,
+      notTransferred: [
+        ...((course.databases ?? []).length > 0 ? ["Datenbanken (databases)"] : []),
+        ...(course.docks !== undefined ? ["Einstellungen zur Einbindung (docks)"] : []),
+      ],
     },
+    tasks,
     diagnostics,
   };
 }
 
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads the answer to a refused sync; anything may come from a proxy instead of the server. */
+function describeRefusal(
+  status: number,
+  body: string,
+): Pick<ExecuteCourseSyncResult, "errorMessage" | "problems"> {
+  const parsed = parseJson(body) as { message?: unknown; details?: unknown } | null | undefined;
+  const details = parsed?.details;
+  const fallback =
+    status === 404
+      ? "Unter dieser Adresse antwortet keine Informatik-Werkstatt, die Abgleiche annimmt."
+      : status === 413
+        ? "Der Kurs ist zu groß für den Server oder einen vorgeschalteten Proxy."
+        : status >= 300 && status < 400
+          ? "Der Server leitet auf eine andere Adresse um. Gib in --api die endgültige Adresse an."
+          : body.slice(0, 200);
+  const message =
+    typeof parsed?.message === "string" &&
+    // The general 404 of the server says nothing about courses.
+    !(status === 404 && parsed.message === "Not found")
+      ? parsed.message
+      : fallback;
+  return {
+    errorMessage: `${message} (HTTP ${status})`.trim(),
+    ...(Value.Check(CourseSyncErrorDetailsSchema, details) ? { problems: details.problems } : {}),
+  };
+}
+
 /**
- * Executes a Course-as-Code sync against the Agent-API 2.0 endpoint.
- * In `--dry-run` mode, computes the deterministic sync plan without any HTTP writes.
- * Strictly validates `--api` URL and redacts credentials before any error truncation.
+ * Executes a Course-as-Code sync against the Agent-API 2.0 endpoint. With `dryRun` the server
+ * reports what would happen without writing anything; without an address or a token the directory is
+ * only checked locally. Strictly validates `--api` and redacts credentials before any truncation.
  */
 export async function executeCourseSync(
   options: ExecuteCourseSyncOptions,
   fetchImpl: FetchLike = defaultFetch,
 ): Promise<ExecuteCourseSyncResult> {
   const dryRun = options.dryRun === true;
-  const planResult = planCourseSync(options.courseDir);
+  const { plan: fullPlan, tasks: allTasks, diagnostics } = planCourseSync(options.courseDir);
 
-  if (!planResult.ok || planResult.plan === undefined) {
+  if (fullPlan === undefined || allTasks === undefined) {
     return {
       ok: false,
       dryRun,
       syncedTaskCount: 0,
-      diagnostics: planResult.diagnostics,
+      diagnostics,
       errorCode: "SYNC_PLAN_FAILED",
       errorMessage:
-        planResult.diagnostics[0]?.message ?? "Course sync planning failed.",
+        diagnostics.find((d) => d.severity === "error")?.message ??
+        "Der Kurs lässt sich nicht lesen.",
     };
   }
 
-  if (dryRun) {
-    return {
-      ok: true,
-      dryRun: true,
-      plan: planResult.plan,
-      syncedTaskCount: planResult.plan.tasks.length,
-      diagnostics: planResult.diagnostics,
-    };
+  const skipped = [...new Set(options.skip ?? [])];
+  const plan: CourseSyncPlan = {
+    ...fullPlan,
+    tasks: fullPlan.tasks.filter(({ taskSlug }) => !skipped.includes(taskSlug)),
+  };
+  const tasks = allTasks.filter(({ manifest }) => !skipped.includes(manifest.slug));
+
+  const fail = (
+    errorCode: string,
+    errorMessage: string | undefined,
+    extra: Partial<ExecuteCourseSyncResult> = {},
+  ): ExecuteCourseSyncResult => ({
+    ok: false,
+    dryRun,
+    plan,
+    syncedTaskCount: 0,
+    diagnostics,
+    errorCode,
+    errorMessage: errorMessage ?? "Unbekannter Fehler",
+    ...extra,
+  });
+
+  // A misspelled slug would sync the very task that was meant to be left out.
+  const unknown = skipped.filter((slug) => !fullPlan.tasks.some((task) => task.taskSlug === slug));
+  if (unknown.length > 0) {
+    return fail(
+      "UNKNOWN_SKIPPED_TASK",
+      `Im Verzeichnis gibt es keine Aufgabe „${unknown.join("“, „")}“. Prüfe die Angabe bei --skip.`,
+    );
+  }
+
+  const courseSlug = options.courseSlug?.trim();
+  const request: CourseSyncRequest = {
+    courseSlug: courseSlug ?? plan.courseSlug,
+    ...(courseSlug === undefined
+      ? {
+          course: {
+            title: plan.courseTitle,
+            schoolYear: plan.schoolYear,
+            gradeBand: plan.gradeBand,
+          },
+        }
+      : {}),
+    tasks,
+    ...(skipped.length > 0 ? { skip: skipped } : {}),
+    dryRun,
+    ...(options.overwrite === true ? { overwrite: true } : {}),
+    ...(options.archiveMissing === true ? { archiveMissing: true } : {}),
+  };
+  const body = JSON.stringify(request);
+  const bodyBytes = Buffer.byteLength(body, "utf8");
+  if (bodyBytes > MAX_SYNC_TOTAL_BYTES) {
+    // Both lists hold the same tasks in the same order. Hints lie in the manifest, not in a file.
+    const [largest] = tasks
+      .flatMap(({ manifest, instructionsMarkdown = "", files }, index) =>
+        [{ path: manifest.files.statement ?? "", content: instructionsMarkdown }, ...files].map(
+          (file) => ({
+            filePath: `${plan.tasks[index]!.relativeDir}/${file.path}`,
+            sizeBytes: Buffer.byteLength(file.content, "utf8"),
+          }),
+        ),
+      )
+      .filter(({ sizeBytes }) => sizeBytes > 0)
+      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+    const megabytes = (bytes: number) => (bytes / 1024 / 1024).toFixed(1).replace(".", ",");
+    return fail(
+      "TOTAL_SIZE_LIMIT_EXCEEDED",
+      `Der Kurs ist mit ${megabytes(bodyBytes)} MB zu groß, möglich sind ${megabytes(MAX_SYNC_TOTAL_BYTES)} MB.${largest !== undefined ? ` Die größte Datei ist „${largest.filePath}“.` : ""}`,
+    );
   }
 
   const rawApiUrl = options.apiUrl?.trim();
   const agentToken = options.agentToken?.trim();
   if (!rawApiUrl || !agentToken) {
-    return {
-      ok: false,
-      dryRun: false,
-      plan: planResult.plan,
-      syncedTaskCount: 0,
-      diagnostics: planResult.diagnostics,
-      errorCode: "MISSING_CREDENTIALS",
-      errorMessage:
-        "Missing required --api <url> and --token <oidea2_...> for live sync.",
-    };
+    return dryRun
+      ? { ok: true, dryRun, plan, skipped, syncedTaskCount: plan.tasks.length, diagnostics }
+      : fail(
+          "MISSING_CREDENTIALS",
+          "Es fehlt die Adresse der Werkstatt (--api) oder der Zugangsschlüssel (--token oder OIDE_AGENT_TOKEN).",
+        );
   }
 
   const urlCheck = validateApiUrl(rawApiUrl);
   if (!urlCheck.ok) {
-    return {
-      ok: false,
-      dryRun: false,
-      plan: planResult.plan,
-      syncedTaskCount: 0,
-      diagnostics: planResult.diagnostics,
-      errorCode: "INVALID_API_URL",
-      errorMessage: urlCheck.reason,
-    };
+    return fail("INVALID_API_URL", urlCheck.reason);
   }
 
-  const endpoint = `${urlCheck.normalizedBaseUrl}/api/v2/agent/courses/sync`;
-
   try {
-    const res = await fetchImpl(endpoint, {
+    const res = await fetchImpl(`${urlCheck.normalizedBaseUrl}/api/v2/agent/courses/sync`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${agentToken}`,
         Accept: "application/json",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        courseSlug: planResult.plan.courseSlug,
-        courseTitle: planResult.plan.courseTitle,
-        schoolYear: planResult.plan.schoolYear,
-        gradeBand: planResult.plan.gradeBand,
-        planSha256: planResult.plan.planSha256,
-        tasks: planResult.plan.tasks,
-      }),
+      body,
     });
 
     if (!res.ok) {
-      const rawErr = await res.text().catch(() => "");
-      const safeErr = redactToken(rawErr, agentToken).slice(0, 200);
-      return {
-        ok: false,
-        dryRun: false,
-        plan: planResult.plan,
+      const { errorMessage, problems } = describeRefusal(
+        res.status,
+        redactToken(await res.text().catch(() => ""), agentToken),
+      );
+      return fail("REMOTE_SYNC_FAILED", errorMessage, {
         remoteStatus: res.status,
-        syncedTaskCount: 0,
-        diagnostics: planResult.diagnostics,
-        errorCode: "REMOTE_SYNC_FAILED",
-        errorMessage: `Remote sync failed (HTTP ${res.status})${safeErr.length > 0 ? `: ${safeErr}` : ""}`,
-      };
+        ...(problems !== undefined ? { problems } : {}),
+      });
     }
 
+    const remote = await res.json().catch(() => undefined);
+    // E.g. the login page of a proxy, which also answers with 200.
+    if (!Value.Check(CourseSyncResponseSchema, remote) || remote.dryRun !== dryRun) {
+      return fail(
+        "INVALID_RESPONSE",
+        "Die Antwort des Servers ist unverständlich. Prüfe die Adresse in --api. Ob etwas geändert wurde, ist nicht sicher.",
+        { remoteStatus: res.status },
+      );
+    }
     return {
       ok: true,
-      dryRun: false,
-      plan: planResult.plan,
+      dryRun,
+      plan,
+      skipped,
       remoteStatus: res.status,
-      syncedTaskCount: planResult.plan.tasks.length,
-      diagnostics: planResult.diagnostics,
+      syncedTaskCount: remote.tasks.length,
+      diagnostics,
+      remote,
     };
   } catch (err: unknown) {
-    return {
-      ok: false,
-      dryRun: false,
-      plan: planResult.plan,
-      syncedTaskCount: 0,
-      diagnostics: planResult.diagnostics,
-      errorCode: "NETWORK_ERROR",
-      errorMessage: redactToken(
-        err instanceof Error ? err.message : String(err),
-        agentToken,
-      ),
-    };
+    const detail = redactToken(err instanceof Error ? err.message : String(err), agentToken);
+    return fail(
+      "NETWORK_ERROR",
+      `Der Server ist nicht erreichbar oder die Verbindung brach ab (${detail}). Starte den Abgleich einfach noch einmal, er ist wiederholbar.`,
+    );
   }
-}
-
-/**
- * Fetches a course & assignment bundle from the Agent-API 2.0 endpoint and writes
- * all files under `outDir`:
- * - Strictly validates `--api` URL and `courseSlug`
- * - Enforces file-count (500), single-file-size (1 MiB), and total-size (16 MiB) limits
- * - Rejects duplicate destination paths and ANY symlink (including dangling symlinks)
- *   along the prefix or at the target BEFORE writing any file
- * - Writes via `openSync(..., O_NOFOLLOW)` to close TOCTOU symlink races
- */
-export async function executeCoursePull(
-  options: ExecuteCoursePullOptions,
-  fetchImpl: FetchLike = defaultFetch,
-): Promise<ExecuteCoursePullResult> {
-  const courseSlug = options.courseSlug.trim();
-  const absOutDir = path.resolve(options.outDir);
-  const rawApiUrl = options.apiUrl.trim();
-  const agentToken = options.agentToken.trim();
-
-  if (!Value.Check(CanonicalSlugSchema, courseSlug)) {
-    return {
-      ok: false,
-      courseSlug,
-      outDir: absOutDir,
-      writtenFiles: [],
-      errorCode: "INVALID_COURSE_SLUG",
-      errorMessage: `Invalid canonical course slug '${courseSlug}'.`,
-    };
-  }
-
-  if (!rawApiUrl || !agentToken) {
-    return {
-      ok: false,
-      courseSlug,
-      outDir: absOutDir,
-      writtenFiles: [],
-      errorCode: "MISSING_CREDENTIALS",
-      errorMessage:
-        "Missing required --api <url> and --token <oidea2_...> for pull.",
-    };
-  }
-
-  const urlCheck = validateApiUrl(rawApiUrl);
-  if (!urlCheck.ok) {
-    return {
-      ok: false,
-      courseSlug,
-      outDir: absOutDir,
-      writtenFiles: [],
-      errorCode: "INVALID_API_URL",
-      errorMessage: urlCheck.reason,
-    };
-  }
-
-  const endpoint = `${urlCheck.normalizedBaseUrl}/api/v2/agent/courses/${encodeURIComponent(courseSlug)}/bundle`;
-
-  let payload: PullBundleWire;
-  try {
-    const res = await fetchImpl(endpoint, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${agentToken}`,
-        Accept: "application/json",
-      },
-    });
-    if (!res.ok) {
-      const rawErr = await res.text().catch(() => "");
-      const safeErr = redactToken(rawErr, agentToken).slice(0, 200);
-      return {
-        ok: false,
-        courseSlug,
-        outDir: absOutDir,
-        writtenFiles: [],
-        errorCode: "REMOTE_PULL_FAILED",
-        errorMessage: `Remote pull failed (HTTP ${res.status})${safeErr.length > 0 ? `: ${safeErr}` : ""}`,
-      };
-    }
-    payload = (await res.json()) as PullBundleWire;
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      courseSlug,
-      outDir: absOutDir,
-      writtenFiles: [],
-      errorCode: "NETWORK_ERROR",
-      errorMessage: redactToken(
-        err instanceof Error ? err.message : String(err),
-        agentToken,
-      ),
-    };
-  }
-
-  if (payload === null || typeof payload !== "object" || !Array.isArray(payload.files)) {
-    return {
-      ok: false,
-      courseSlug,
-      outDir: absOutDir,
-      writtenFiles: [],
-      errorCode: "INVALID_BUNDLE_PAYLOAD",
-      errorMessage: "Remote bundle response must include a 'files' array.",
-    };
-  }
-
-  if (payload.files.length > MAX_SYNC_FILES) {
-    return {
-      ok: false,
-      courseSlug,
-      outDir: absOutDir,
-      writtenFiles: [],
-      errorCode: "FILE_COUNT_LIMIT_EXCEEDED",
-      errorMessage: `Remote bundle contains ${payload.files.length} files, exceeding limit (${MAX_SYNC_FILES}).`,
-    };
-  }
-
-  // Validate ALL returned paths, duplicates, and byte limits BEFORE writing a single byte
-  const seenNormalizedPaths = new Set<string>();
-  let totalBytes = 0;
-  const validatedWrites: Array<{
-    readonly absPath: string;
-    readonly normalizedRel: string;
-    readonly data: Buffer;
-  }> = [];
-
-  for (const item of payload.files) {
-    if (item === null || typeof item !== "object" || typeof item.path !== "string") {
-      return {
-        ok: false,
-        courseSlug,
-        outDir: absOutDir,
-        writtenFiles: [],
-        errorCode: "INVALID_BUNDLE_ENTRY",
-        errorMessage: "Every bundle file entry must have a string 'path'.",
-      };
-    }
-
-    const check = validatePullRelativePath(absOutDir, item.path);
-    if (!check.ok) {
-      return {
-        ok: false,
-        courseSlug,
-        outDir: absOutDir,
-        writtenFiles: [],
-        errorCode: "PATH_TRAVERSAL_FORBIDDEN",
-        errorMessage: check.reason,
-      };
-    }
-
-    if (seenNormalizedPaths.has(check.normalizedRel)) {
-      return {
-        ok: false,
-        courseSlug,
-        outDir: absOutDir,
-        writtenFiles: [],
-        errorCode: "DUPLICATE_PULL_PATH",
-        errorMessage: `Duplicate destination path '${check.normalizedRel}' in pull bundle.`,
-      };
-    }
-    seenNormalizedPaths.add(check.normalizedRel);
-
-    // Enforce single-file size limit BEFORE base64 decoding / buffer allocation
-    let data: Buffer;
-    if (typeof item.contentBase64 === "string") {
-      if (item.contentBase64.length > MAX_BASE64_CHARS_PER_FILE) {
-        return {
-          ok: false,
-          courseSlug,
-          outDir: absOutDir,
-          writtenFiles: [],
-          errorCode: "FILE_SIZE_LIMIT_EXCEEDED",
-          errorMessage: `Remote file '${check.normalizedRel}' exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
-        };
-      }
-      data = Buffer.from(item.contentBase64, "base64");
-    } else {
-      const rawContent = typeof item.content === "string" ? item.content : "";
-      if (Buffer.byteLength(rawContent, "utf8") > MAX_SYNC_FILE_BYTES) {
-        return {
-          ok: false,
-          courseSlug,
-          outDir: absOutDir,
-          writtenFiles: [],
-          errorCode: "FILE_SIZE_LIMIT_EXCEEDED",
-          errorMessage: `Remote file '${check.normalizedRel}' exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
-        };
-      }
-      data = Buffer.from(rawContent, "utf8");
-    }
-
-    if (data.byteLength > MAX_SYNC_FILE_BYTES) {
-      return {
-        ok: false,
-        courseSlug,
-        outDir: absOutDir,
-        writtenFiles: [],
-        errorCode: "FILE_SIZE_LIMIT_EXCEEDED",
-        errorMessage: `Remote file '${check.normalizedRel}' (${data.byteLength} bytes) exceeds max file size (${MAX_SYNC_FILE_BYTES} bytes).`,
-      };
-    }
-
-    totalBytes += data.byteLength;
-    if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
-      return {
-        ok: false,
-        courseSlug,
-        outDir: absOutDir,
-        writtenFiles: [],
-        errorCode: "TOTAL_SIZE_LIMIT_EXCEEDED",
-        errorMessage: `Remote bundle exceeds max total size (${MAX_SYNC_TOTAL_BYTES} bytes).`,
-      };
-    }
-
-    validatedWrites.push({
-      absPath: check.absPath,
-      normalizedRel: check.normalizedRel,
-      data,
-    });
-  }
-
-  mkdirSync(absOutDir, { recursive: true });
-  const realOutDir = realpathSync(absOutDir);
-  const writtenFiles: string[] = [];
-
-  for (const entry of validatedWrites) {
-    const parentDir = path.dirname(entry.absPath);
-    mkdirSync(parentDir, { recursive: true });
-    const realParent = realpathSync(parentDir);
-    if (!isWithinRealBase(realOutDir, realParent)) {
-      return {
-        ok: false,
-        courseSlug,
-        outDir: realOutDir,
-        writtenFiles,
-        errorCode: "PATH_TRAVERSAL_FORBIDDEN",
-        errorMessage: `Target parent for '${entry.normalizedRel}' escaped output directory.`,
-      };
-    }
-
-    // Open with O_NOFOLLOW to prevent TOCTOU symlink escapes on write
-    const flags =
-      fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      fsConstants.O_TRUNC |
-      (fsConstants.O_NOFOLLOW ?? 0);
-    const fd = openSync(entry.absPath, flags, 0o644);
-    try {
-      writeFileSync(fd, entry.data);
-    } finally {
-      closeSync(fd);
-    }
-    writtenFiles.push(entry.normalizedRel);
-  }
-
-  return {
-    ok: true,
-    courseSlug,
-    outDir: realOutDir,
-    writtenFiles,
-  };
 }

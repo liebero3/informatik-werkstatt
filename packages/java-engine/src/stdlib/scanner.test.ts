@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
 } from "../../../../tools/java-oracle/oracle-client.js";
@@ -167,7 +168,7 @@ const ORACLE_CASES: readonly ScannerOracleCase[] = [
 ];
 
 describe("java.util.Scanner Clean-Room stdlib", () => {
-  describe.runIf(isJavaOracleAvailable())("OpenJDK bit-exact differential oracle", () => {
+  describe.runIf(isJavaOracleAvailable())("OpenJDK bit-exact differential oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
     for (const tc of ORACLE_CASES) {
       it(tc.name, () => {
         const expected = runOnOpenJdk(tc.source, tc.stdin);

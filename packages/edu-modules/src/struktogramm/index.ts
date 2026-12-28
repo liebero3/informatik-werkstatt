@@ -33,8 +33,11 @@ export function createStruktogrammModule(
   options: CreateStruktogrammModuleOptions,
 ): WorkbenchModule {
   const parsed = parseStruktogrammDocument(options.value);
-  const doc = parsed.ok ? parsed.doc : parsed.fallback;
-  const pseudocode = extractStruktogrammPseudocode(doc);
+  // Read-only there is no code editor. What was typed, perhaps with a mistake in it, shows here.
+  const typedCode = options.readOnly === true && parsed.ok ? parsed.doc.code?.text : undefined;
+  const pseudocode = parsed.ok
+    ? typedCode || extractStruktogrammPseudocode(parsed.doc) || "(Leeres Struktogramm)"
+    : "(Kein lesbares Struktogramm)";
 
   return {
     id: "struktogramm",
@@ -64,7 +67,7 @@ export function createStruktogrammModule(
               class: "oide-code",
               style: { margin: 0, padding: "12px", whiteSpace: "pre-wrap" },
             },
-            pseudocode.length > 0 ? pseudocode : "(Leeres Struktogramm)",
+            pseudocode,
           ),
       },
       ...(options.extraInspectorTabs ?? []),

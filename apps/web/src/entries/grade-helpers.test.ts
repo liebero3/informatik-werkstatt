@@ -139,6 +139,33 @@ describe("grade-helpers: hidden-test formatting & response parsing", () => {
     expect(hiddenTest?.message).toBeUndefined();
   });
 
+  it("gives no verdict without tests, but still reports errors (summary instead of numbers)", () => {
+    const base = { ok: true, engine: "java", passed: false, totalTests: 0, tests: [] };
+    const summary = "Dein Programm lässt sich übersetzen. Hier sind keine Tests hinterlegt.";
+    expect(parseGradeHttpResponse(200, { ...base, unchecked: true, summary }, "java")).toMatchObject({
+      unchecked: true,
+      badgeDe: "Nicht bewertet",
+      statusBannerDe: summary,
+      nextStepDe: "Vergleiche dein Ergebnis selbst mit der Aufgabenstellung.",
+    });
+    expect(
+      parseGradeHttpResponse(
+        200,
+        { ...base, unchecked: true, summary: "Läuft.", checkedFile: "main.py" },
+        "python",
+      ),
+    ).toMatchObject({ statusBannerDe: "Läuft. · Datei: main.py" });
+    const diagnostics = [{ severity: "error", file: "Main.java", line: 3, message: "; fehlt" }];
+    expect(
+      parseGradeHttpResponse(200, { ...base, summary: "Fehlgeschlagen.", diagnostics }, "java"),
+    ).toMatchObject({
+      unchecked: false,
+      badgeDe: "Fehler",
+      statusBannerDe: "Fehlgeschlagen.",
+      nextStepDe: expect.stringContaining("Main.java (Zeile 3)") as string,
+    });
+  });
+
   it("formats success banners cleanly for passing and empty runs", () => {
     expect(formatGradeSuccessBannerDe(true, 4, 4, 85.4)).toBe(
       "Alle Tests bestanden (4/4 · 85 ms)",
@@ -196,6 +223,36 @@ describe("grade-helpers: 423 / 403 / 503 / 413 German error formatting", () => {
     if (res.ok) return;
     expect(res.errorCode).toBe("grade_payload_too_large");
     expect(res.statusBannerDe).toContain("zu groß");
+  });
+
+  it("explains a missing own program (400) and an invalid hidden test (422)", () => {
+    const missing = parseGradeHttpResponse(400, { code: "no_own_program", message: "x" }, "java");
+    expect(missing).toMatchObject({ ok: false, errorCode: "no_own_program", retryable: false });
+    expect(missing.statusBannerDe).toContain("kein eigenes Programm");
+
+    const invalid = parseGradeHttpResponse(
+      422,
+      { code: "hidden_tests_invalid", message: "x" },
+      "java",
+    );
+    expect(invalid).toMatchObject({
+      ok: false,
+      errorCode: "hidden_tests_invalid",
+      retryable: false,
+    });
+    expect(invalid.statusBannerDe).toContain("nicht an deinem Programm");
+
+    const incomplete = parseGradeHttpResponse(
+      409,
+      { code: "hidden_tests_missing", message: "x" },
+      "java",
+    );
+    expect(incomplete).toMatchObject({
+      ok: false,
+      errorCode: "hidden_tests_missing",
+      retryable: false,
+    });
+    expect(incomplete.statusBannerDe).toContain("fehlen");
   });
 
   it("handles network error (status 0), rate limit (429), and 400 validation_error detail", () => {

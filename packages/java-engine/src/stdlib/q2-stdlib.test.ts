@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
   WarmJavaOracle,
@@ -255,7 +256,7 @@ const Q2_ORACLE_CASES: readonly Q2OracleCase[] = [
   },
 ];
 
-describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle", () => {
+describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   let oracle: WarmJavaOracle | null = null;
 
@@ -266,7 +267,7 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
       oracle = new WarmJavaOracle();
       await oracle.start();
     }
-  }, 30_000);
+  }, ORACLE_TIMEOUT_MS);
 
   afterAll(async () => {
     if (oracle) {
@@ -292,6 +293,57 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
     });
   }
 
+  /** A map whose keys run code of the learner. */
+  const ownKeys = (hashCode: string, equals: string, statements = ""): string => `
+    import java.util.HashMap;
+    class Key {
+      static int asked = 0;
+      int id;
+      Key(int id) { this.id = id; }
+      public int hashCode() { ${hashCode} }
+      public boolean equals(Object o) { asked++; ${equals} }
+    }
+    public class Main {
+      public static void main(String[] args) {
+        HashMap<Key, Integer> m = new HashMap<>();
+        for (int i = 0; i < 20; i++) m.put(new Key(i), i);
+        ${statements}
+        System.out.println(m.get(new Key(7)) + " " + m.size());
+      }
+    }
+  `;
+  const SAME_ID = "return o instanceof Key && ((Key) o).id == id;";
+
+  it("ends at the step limit when hashCode or equals of a key never ends", () => {
+    for (const source of [
+      ownKeys("while (true) { }", SAME_ID),
+      ownKeys("return 1;", "while (asked > 0) { } return false;"),
+    ]) {
+      expect(compileAndRunJavaWithStdlib(source, { stepBudget: 50_000 }).exitStatus).toBe("step_limit");
+    }
+  });
+
+  it("reports a runtime error in hashCode or equals of a key at its line", () => {
+    const divide = compileAndRunJavaWithStdlib(ownKeys("return 10 / (id - 3);", SAME_ID));
+    expect(divide.exitStatus).toBe("trap");
+    expect(divide.trap?.kind).toBe(VmTrapKind.ArithmeticException);
+    const endless = compileAndRunJavaWithStdlib(ownKeys("return hashCode();", SAME_ID));
+    expect(endless.trap?.kind).toBe(VmTrapKind.StackOverflowError);
+  });
+
+  it("steps back through hashCode and equals of a key", () => {
+    const res = compileAndRunJavaWithStdlib(ownKeys("return id % 4;", SAME_ID), {
+      debug: true,
+      deltaRingCapacity: 100_000,
+    });
+    expect(res.stdout).toBe("7 20\n");
+    const vm = res.vm!;
+    while (vm.stepBack());
+    expect(vm.executedSteps).toBe(0);
+    expect(vm.runDebug().trap ?? null).toBeNull();
+    expect(res.runtime!.getStdout()).toBe("7 20\n7 20\n");
+  });
+
   it("HashMap.keys() returns all keys as ArrayList<K>", () => {
     const res = compileAndRunJavaWithStdlib(`
       public class Main {
@@ -313,19 +365,35 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
     expect(res.stdout).toBe("count=3 hasA=true hasB=true hasC=true\n");
   });
 
-  it("ArrayList and StringBuilder trap IndexOutOfBoundsException on invalid indices", () => {
-    const badCalls = [
-      `ArrayList<String> l = new ArrayList<>(); l.get(0);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.get(-1);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.set(1, "b");`,
-      `ArrayList<String> l = new ArrayList<>(); l.remove(0);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add(1, "x");`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.charAt(2);`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.delete(2, 1);`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.insert(5, "x");`,
-    ];
+  it("knows that nothing can extend StringBuilder and Scanner, like in Java", () => {
+    const headlines = (type: string): readonly string[] =>
+      compileAndRunJavaWithStdlib(`
+        import java.util.*;
+        interface I { }
+        public class Main { public static void main(String[] args) { ${type} value = null; System.out.println(value instanceof I); } }
+      `).diagnostics.map((d) => d.headline);
+    expect(headlines("StringBuilder")).toEqual(["Typfehler: 'StringBuilder' passt nicht zu erwartetem Typ 'I'."]);
+    expect(headlines("Scanner")).toEqual(["Typfehler: 'Scanner' passt nicht zu erwartetem Typ 'I'."]);
+    expect(headlines("ArrayList<String>")).toEqual([]);
+  });
 
-    for (const stmt of badCalls) {
+  it("ArrayList and StringBuilder trap IndexOutOfBoundsException on invalid indices", () => {
+    const badCalls: Record<string, readonly string[]> = {
+      IndexOutOfBoundsException: [
+        `ArrayList<String> l = new ArrayList<>(); l.get(0);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.get(-1);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.set(1, "b");`,
+        `ArrayList<String> l = new ArrayList<>(); l.remove(0);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add(1, "x");`,
+      ],
+      StringIndexOutOfBoundsException: [
+        `StringBuilder sb = new StringBuilder("hi"); sb.charAt(2);`,
+        `StringBuilder sb = new StringBuilder("hi"); sb.delete(2, 1);`,
+        `StringBuilder sb = new StringBuilder("hi"); sb.insert(5, "x");`,
+      ],
+    };
+
+    for (const [kind, stmt] of Object.entries(badCalls).flatMap(([k, calls]) => calls.map((call) => [k, call]))) {
       const res = compileAndRunJavaWithStdlib(`
         public class Main {
           public static void main(String[] args) {
@@ -335,7 +403,7 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
       `);
       expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
       expect(res.exitStatus).toBe("trap");
-      expect(res.trap?.kind).toBe(VmTrapKind.IndexOutOfBoundsException);
+      expect(res.trap?.kind).toBe(kind);
     }
   });
 
@@ -723,6 +791,30 @@ describe("NRW Q2 Client & Server Deterministic In-Memory Network Simulation", ()
     expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
     expect(res.exitStatus, res.trap?.message).toBe("ok");
     expect(res.stdout).toBe("srvCount=200 cliReplies=199\n");
+  });
+
+  it("goes on after an exception in processMessage() that the program catches", () => {
+    const res = compileAndRunJavaWithStdlib(`
+      class S extends Server {
+        S() { super(80); }
+        public void processNewConnection(String ip, int port) { }
+        public void processMessage(String ip, int port, String m) { send(ip, port, "doppelt: " + 2 * Integer.parseInt(m)); }
+        public void processClosingConnection(String ip, int port) { }
+      }
+      class C extends Client {
+        C() { super("127.0.0.1", 80); }
+        public void processMessage(String m) { System.out.println(m); }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          new S();
+          C c = new C();
+          try { c.send("x"); } catch (NumberFormatException e) { System.out.println("keine Zahl"); }
+          c.send("4");
+        }
+      }
+    `);
+    expect(res.stdout).toBe("keine Zahl\ndoppelt: 8\n");
   });
 
   it("clears leftover ping-pong events after maxEvents cap and skips delivery after closeConnection", () => {

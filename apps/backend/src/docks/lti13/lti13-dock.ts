@@ -12,10 +12,15 @@ import type { BackendConfig } from "../../config.js";
 import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import {
+  isTrueParameter,
   resolveLtiLaunchIdentityAndBindings,
   UserLockedError,
   type LtiPlatformRow,
 } from "../lti-shared.js";
+
+export const LTI13_JWKS_PATH = "/.well-known/jwks.json";
+export const LTI13_LOGIN_PATH = "/dock/lti13/login";
+export const LTI13_LAUNCH_PATH = "/dock/lti13/launch";
 
 const SECRET_NAME_LTI13_JWKS = "lti13_rs256_jwks";
 const LTI_LOGIN_STATE_TTL_MS = 120 * 1000; // 120s TTL per CR2-03
@@ -135,7 +140,23 @@ function isLocalhostHostname(hostname: string): boolean {
   return lower === "localhost" || lower === "127.0.0.1" || lower === "[::1]";
 }
 
-function isAllowedPlatformUrl(
+/**
+ * One spelling for LMS base addresses: host names are case-insensitive, and a default port or a
+ * trailing slash does not make a different LMS.
+ */
+export function normalizeIssuer(raw: string): string {
+  if (!URL.canParse(raw)) {
+    return raw;
+  }
+  const url = new URL(raw);
+  // Anything else, such as `moodle.example.org:443`, has no origin that tells hosts apart.
+  if (!/^https?:$/.test(url.protocol)) {
+    return raw;
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}${url.search}`;
+}
+
+export function isAllowedPlatformUrl(
   rawUrl: string | undefined,
   allowInsecureLocalhost: boolean,
 ): boolean {
@@ -205,7 +226,7 @@ export function registerLti13Dock(
 
   // GET /.well-known/jwks.json — Tool's public RS256 JWK Set (with rotation support).
   app.get(
-    "/.well-known/jwks.json",
+    LTI13_JWKS_PATH,
     {
       config: {
         policy: {
@@ -263,31 +284,20 @@ export function registerLti13Dock(
       };
     }
 
-    const platformLookup = dbManager.read((db) => {
-      if (clientId !== undefined) {
-        const row = db
-          .prepare(
-            `SELECT * FROM dock_platforms
-              WHERE dock_kind = 'lti13' AND enabled = 1 AND issuer = ? AND client_id = ?
-              LIMIT 1`,
-          )
-          .get(iss, clientId) as unknown as LtiPlatformRow | undefined;
-        return { kind: "single" as const, platform: row };
-      }
-      const rows = db
-        .prepare(
-          `SELECT * FROM dock_platforms
-            WHERE dock_kind = 'lti13' AND enabled = 1 AND issuer = ?
-            LIMIT 2`,
-        )
-        .all(iss) as unknown as LtiPlatformRow[];
-      if (rows.length > 1) {
-        return { kind: "ambiguous" as const };
-      }
-      return { kind: "single" as const, platform: rows[0] };
-    });
-
-    if (platformLookup.kind === "ambiguous") {
+    const wantedIssuer = normalizeIssuer(iss);
+    const candidates = dbManager
+      .read(
+        (db) =>
+          db
+            .prepare(
+              `SELECT * FROM dock_platforms
+                WHERE dock_kind = 'lti13' AND enabled = 1 AND (? IS NULL OR client_id = ?)
+                ORDER BY id`,
+            )
+            .all(clientId ?? null, clientId ?? null) as unknown as LtiPlatformRow[],
+      )
+      .filter((row) => normalizeIssuer(row.issuer) === wantedIssuer);
+    if (clientId === undefined && candidates.length > 1) {
       return {
         ok: false,
         status: 400,
@@ -297,7 +307,7 @@ export function registerLti13Dock(
       };
     }
 
-    const platform = platformLookup.platform;
+    const platform = candidates[0];
     if (platform === undefined) {
       return {
         ok: false,
@@ -334,11 +344,12 @@ export function registerLti13Dock(
         tokenKey,
         JSON.stringify({
           platformId: platform.id,
-          issuer: platform.issuer,
+          // As sent, because the id_token has to repeat exactly this spelling.
+          issuer: iss,
           clientId: platform.client_id,
           deploymentId: deploymentId ?? platform.deployment_id,
           nonce,
-          targetLinkUri: targetLinkUri ?? `${config.ideOrigin}/dock/lti13/launch`,
+          targetLinkUri: targetLinkUri ?? `${config.ideOrigin}${LTI13_LAUNCH_PATH}`,
         }),
         expiresAt,
       );
@@ -352,7 +363,7 @@ export function registerLti13Dock(
     authUrl.searchParams.set("client_id", platform.client_id);
     authUrl.searchParams.set(
       "redirect_uri",
-      `${config.ideOrigin}/dock/lti13/launch`,
+      `${config.ideOrigin}${LTI13_LAUNCH_PATH}`,
     );
     authUrl.searchParams.set("login_hint", loginHint);
     authUrl.searchParams.set("state", state);
@@ -365,7 +376,7 @@ export function registerLti13Dock(
   };
 
   app.get(
-    "/dock/lti13/login",
+    LTI13_LOGIN_PATH,
     {
       config: {
         policy: {
@@ -388,7 +399,7 @@ export function registerLti13Dock(
   );
 
   app.post(
-    "/dock/lti13/login",
+    LTI13_LOGIN_PATH,
     {
       config: {
         policy: {
@@ -414,7 +425,7 @@ export function registerLti13Dock(
 
   // POST /dock/lti13/launch — Verifies RS256 id_token, consumes single-use state/nonce, 303 to /app/dock-handoff#code=...
   app.post(
-    "/dock/lti13/launch",
+    LTI13_LAUNCH_PATH,
     {
       config: {
         policy: {
@@ -502,7 +513,7 @@ export function registerLti13Dock(
       try {
         const jwks = resolveJwks(platform, platformConfig);
         const verified = await jwtVerify(idToken, jwks, {
-          issuer: platform.issuer,
+          issuer: consumed.issuer,
           audience: platform.client_id,
           algorithms: ["RS256"],
           requiredClaims: ["exp", "iat", "sub", "nonce"],
@@ -605,6 +616,7 @@ export function registerLti13Dock(
       const moduleKind =
         getStringField(customClaim, "module_kind") ??
         getStringField(customClaim, "typ");
+      const sharedDevice = isTrueParameter(getStringField(customClaim, "shared_device"));
 
       const externalUsername = getStringField(payload, "preferred_username");
       const displayName = getStringField(payload, "name");
@@ -641,6 +653,7 @@ export function registerLti13Dock(
             ...(templateSlug !== undefined ? { templateSlug } : {}),
             ...(continueFromSlug !== undefined ? { continueFromSlug } : {}),
             ...(moduleKind !== undefined ? { moduleKind } : {}),
+            sharedDevice,
             claimsJson: {
               roles: rawRoles,
               deploymentId,

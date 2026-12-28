@@ -1,138 +1,74 @@
 #!/usr/bin/env node
 import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { formatDiagnostics } from "./verify/report.js";
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
-import { importLegacyDatabase } from "./importer/legacy-importer.js";
-import { executeCoursePull, executeCourseSync } from "./sync/course-sync.js";
+import { describeImportWarnings, importLegacyDatabase } from "./importer/legacy-importer.js";
+import { executeCourseSync, redactToken } from "./sync/course-sync.js";
+import { formatSyncReport } from "./sync/report.js";
 
 function printUsage(): void {
   process.stderr.write(
     [
       "Usage:",
       "  oide verify <path>   Validate an oide.yaml task or oide-course.yaml course directory",
-      "  oide sync --dir <courseDir> --api <url> --token <oidea2_...> [--dry-run] [--json]",
-      "  oide pull --course <slug> --out <dir> --api <url> --token <oidea2_...> [--json]",
+      "  oide sync --dir <courseDir> --api <url> [--token <oidea2_...>] [--course <slug>] [--dry-run]",
+      "            [--skip <task-slug>]... [--overwrite] [--archive-missing] [--json]",
+      "                       Create or update a course from an oide-course.yaml directory",
+      "                       --token            Agent key with scope templates:sync; better pass it as OIDE_AGENT_TOKEN",
+      "                       --course           Fill this existing course instead of the one in oide-course.yaml",
+      "                       --dry-run          Only report what would change",
+      "                       --skip             Leave out this task of the directory, e.g. one that belongs to an exam",
+      "                       --overwrite        Replace changes made in the cockpit since the last sync",
+      "                       --archive-missing  Archive synced assignments that are no longer in the directory",
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
-      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--dry-run] [--json]",
+      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--same-source] [--fallback-school <school>] [--dry-run] [--json]",
+      "                       --same-source      Repeat an import although no commit-pseudonym proves that the target came from this legacy database",
+      "                       --fallback-school  Name or slug of the school for rows that name none, if there are several schools",
+      "                       --dry-run          Only report what would change",
       "",
     ].join("\n"),
   );
 }
 
-function parseSyncArgs(args: readonly string[]): {
-  dir?: string;
-  api?: string;
-  token?: string;
-  dryRun: boolean;
-  json: boolean;
-} {
-  let dir: string | undefined;
-  let api: string | undefined;
-  let token: string | undefined;
-  let dryRun = false;
-  let json = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--dir" && i + 1 < args.length) {
-      dir = args[++i];
-    } else if (arg === "--api" && i + 1 < args.length) {
-      api = args[++i];
-    } else if (arg === "--token" && i + 1 < args.length) {
-      token = args[++i];
-    } else if (arg === "--dry-run") {
-      dryRun = true;
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(dir !== undefined ? { dir } : {}),
-    ...(api !== undefined ? { api } : {}),
-    ...(token !== undefined ? { token } : {}),
-    dryRun,
-    json,
-  };
+/** Unknown options are an error: `--dryrun` must never start a real sync. */
+function parseSyncArgs(args: readonly string[]) {
+  return parseArgs({
+    args: [...args],
+    strict: true,
+    allowPositionals: false,
+    options: {
+      dir: { type: "string", default: "." },
+      api: { type: "string" },
+      token: { type: "string" },
+      course: { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      skip: { type: "string", multiple: true, default: [] },
+      overwrite: { type: "boolean", default: false },
+      "archive-missing": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+  }).values;
 }
 
-function parsePullArgs(args: readonly string[]): {
-  course?: string;
-  out?: string;
-  api?: string;
-  token?: string;
-  json: boolean;
-} {
-  let course: string | undefined;
-  let out: string | undefined;
-  let api: string | undefined;
-  let token: string | undefined;
-  let json = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--course" && i + 1 < args.length) {
-      course = args[++i];
-    } else if (arg === "--out" && i + 1 < args.length) {
-      out = args[++i];
-    } else if (arg === "--api" && i + 1 < args.length) {
-      api = args[++i];
-    } else if (arg === "--token" && i + 1 < args.length) {
-      token = args[++i];
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(course !== undefined ? { course } : {}),
-    ...(out !== undefined ? { out } : {}),
-    ...(api !== undefined ? { api } : {}),
-    ...(token !== undefined ? { token } : {}),
-    json,
-  };
-}
-
-function parseImportArgs(args: readonly string[]): {
-  source?: string;
-  target?: string;
-  dataDir?: string;
-  targetDataDir?: string;
-  dryRun: boolean;
-  json: boolean;
-} {
-  let source: string | undefined;
-  let target: string | undefined;
-  let dataDir: string | undefined;
-  let targetDataDir: string | undefined;
-  let dryRun = false;
-  let json = false;
-
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (arg === "--source" && i + 1 < args.length) {
-      source = args[++i];
-    } else if (arg === "--target" && i + 1 < args.length) {
-      target = args[++i];
-    } else if (arg === "--data-dir" && i + 1 < args.length) {
-      dataDir = args[++i];
-    } else if (arg === "--target-data-dir" && i + 1 < args.length) {
-      targetDataDir = args[++i];
-    } else if (arg === "--dry-run") {
-      dryRun = true;
-    } else if (arg === "--json") {
-      json = true;
-    }
-  }
-
-  return {
-    ...(source !== undefined ? { source } : {}),
-    ...(target !== undefined ? { target } : {}),
-    ...(dataDir !== undefined ? { dataDir } : {}),
-    ...(targetDataDir !== undefined ? { targetDataDir } : {}),
-    dryRun,
-    json,
-  };
+/** Unknown options are an error: `--dryrun` must never start a real import. */
+function parseImportArgs(args: readonly string[]) {
+  return parseArgs({
+    args: [...args],
+    strict: true,
+    allowPositionals: false,
+    options: {
+      source: { type: "string" },
+      target: { type: "string" },
+      "data-dir": { type: "string" },
+      "target-data-dir": { type: "string" },
+      "same-source": { type: "boolean", default: false },
+      "fallback-school": { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+  }).values;
 }
 
 export async function runCli(
@@ -144,76 +80,44 @@ export async function runCli(
   if (command === "verify") {
     const target = rest[0] ?? ".";
     const result = verifyPath(target);
-    if (result.ok) {
-      process.stdout.write(
-        `[oide verify] PASSED (${result.kind}): ${result.dirPath}\n`,
-      );
-      return 0;
-    }
-    process.stderr.write(
-      `[oide verify] FAILED (${result.kind}): ${result.dirPath}\n`,
+    const out = result.ok ? process.stdout : process.stderr;
+    out.write(
+      `[oide verify] ${result.ok ? "PASSED" : "FAILED"} (${result.kind}): ${result.dirPath}\n`,
     );
-    for (const d of result.diagnostics) {
-      const loc = d.filePath !== undefined ? ` (${d.filePath})` : "";
-      process.stderr.write(`  - [${d.code}]${loc}: ${d.message}\n`);
-    }
-    return 1;
+    out.write(formatDiagnostics(result.diagnostics).map((line) => `${line}\n`).join(""));
+    return result.ok ? 0 : 1;
   }
 
   if (command === "sync") {
-    const parsed = parseSyncArgs(rest);
-    const courseDir = parsed.dir ?? ".";
+    let parsed: ReturnType<typeof parseSyncArgs>;
+    try {
+      parsed = parseSyncArgs(rest);
+    } catch (err: unknown) {
+      process.stderr.write(
+        `[oide sync] ${redactToken(err instanceof Error ? err.message : String(err))}\n`,
+      );
+      printUsage();
+      return 1;
+    }
     const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
     const agentToken = parsed.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
 
     const result = await executeCourseSync({
-      courseDir,
+      courseDir: parsed.dir,
+      ...(parsed.course !== undefined ? { courseSlug: parsed.course } : {}),
       ...(apiUrl !== undefined ? { apiUrl } : {}),
       ...(agentToken !== undefined ? { agentToken } : {}),
-      dryRun: parsed.dryRun,
+      dryRun: parsed["dry-run"],
+      skip: parsed.skip,
+      overwrite: parsed.overwrite,
+      archiveMissing: parsed["archive-missing"],
     });
 
     if (parsed.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else if (result.ok) {
-      process.stdout.write(
-        `[oide sync] ${result.dryRun ? "DRY-RUN OK" : "SYNC OK"}: ${result.plan?.courseSlug ?? courseDir} (${result.syncedTaskCount} task(s), sha256=${result.plan?.planSha256.slice(0, 12) ?? "n/a"})\n`,
-      );
     } else {
-      process.stderr.write(
-        `[oide sync] FAILED (${result.errorCode ?? "error"}): ${result.errorMessage ?? "Unknown error"}\n`,
-      );
-    }
-    return result.ok ? 0 : 1;
-  }
-
-  if (command === "pull") {
-    const parsed = parsePullArgs(rest);
-    const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
-    const agentToken = parsed.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
-    if (!parsed.course || !parsed.out || !apiUrl || !agentToken) {
-      process.stderr.write(
-        "[oide pull] Missing required --course <slug>, --out <dir>, --api <url>, and --token <oidea2_...> arguments.\n",
-      );
-      return 1;
-    }
-
-    const result = await executeCoursePull({
-      courseSlug: parsed.course,
-      outDir: parsed.out,
-      apiUrl,
-      agentToken,
-    });
-
-    if (parsed.json) {
-      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else if (result.ok) {
-      process.stdout.write(
-        `[oide pull] OK: ${result.courseSlug} -> ${result.outDir} (${result.writtenFiles.length} file(s))\n`,
-      );
-    } else {
-      process.stderr.write(
-        `[oide pull] FAILED (${result.errorCode ?? "error"}): ${result.errorMessage ?? "Unknown error"}\n`,
+      (result.ok ? process.stdout : process.stderr).write(
+        `${formatSyncReport(result).join("\n")}\n`,
       );
     }
     return result.ok ? 0 : 1;
@@ -234,7 +138,19 @@ export async function runCli(
   }
 
   if (command === "import-legacy-db") {
-    const parsed = parseImportArgs(rest);
+    let parsed: ReturnType<typeof parseImportArgs>;
+    try {
+      parsed = parseImportArgs(rest);
+    } catch (err: unknown) {
+      process.stderr.write(
+        `[oide import-legacy-db] ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      printUsage();
+      return 1;
+    }
+    const dataDir = parsed["data-dir"];
+    const targetDataDir = parsed["target-data-dir"];
+    const fallbackSchool = parsed["fallback-school"];
     if (!parsed.source || !parsed.target) {
       process.stderr.write(
         "[oide import-legacy-db] Missing required --source <legacy.db> and --target <target.db> arguments.\n",
@@ -244,11 +160,11 @@ export async function runCli(
     const report = importLegacyDatabase({
       sourcePath: parsed.source,
       targetPath: parsed.target,
-      ...(parsed.dataDir !== undefined ? { dataDir: parsed.dataDir } : {}),
-      ...(parsed.targetDataDir !== undefined
-        ? { targetDataDir: parsed.targetDataDir }
-        : {}),
-      dryRun: parsed.dryRun,
+      ...(dataDir !== undefined ? { dataDir } : {}),
+      ...(targetDataDir !== undefined ? { targetDataDir } : {}),
+      ...(fallbackSchool !== undefined ? { fallbackSchool } : {}),
+      sameSource: parsed["same-source"],
+      dryRun: parsed["dry-run"],
     });
 
     if (parsed.json) {
@@ -257,6 +173,9 @@ export async function runCli(
       process.stdout.write(
         `[oide import-legacy-db] ${report.dryRun ? "DRY-RUN OK" : "IMPORT OK"}: ${report.detectedLegacyTables.length} legacy table(s) inspected.\n`,
       );
+      for (const warning of describeImportWarnings(report)) {
+        process.stderr.write(`  - ${warning}\n`);
+      }
     } else {
       process.stderr.write(
         `[oide import-legacy-db] FAILED (${report.errorCode ?? "error"}): ${report.errorMessage ?? "Unknown error"}\n`,

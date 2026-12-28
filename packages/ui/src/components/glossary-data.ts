@@ -496,7 +496,7 @@ export const INFORMATIK_GLOSSARY_DE: readonly GlossaryEntry[] = [
     category: "automaten",
     level: "sek2",
     shortDe:
-      "Erzeugt genau die Sprachen, die auch ein endlicher Automat erkennt. Jede Regel hat rechts höchstens ein Terminal und ein Nichtterminal.",
+      "Erzeugt genau die Sprachen, die auch ein endlicher Automat erkennt. Jede Regel hat die Form A → aB, A → a oder A → ε: Ein Nichtterminal steht also immer ganz rechts.",
     exampleDe: "S → aA | ε, A → bS",
   },
 

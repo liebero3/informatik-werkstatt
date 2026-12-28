@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
+import {
+  StageMode,
+  StageOpCode,
+  type CommandBatchPacket,
+} from "@oide/contracts/stage-protocol";
 import { HeadlessStage } from "../headless/headless-stage.js";
+import { CommandBatchEncoder, decodeCommandBatch } from "./command-encoder.js";
 import {
   TurtleEngine,
   exportTurtleSvg,
@@ -91,6 +97,43 @@ describe("TurtleEngine & SVG export", () => {
     expect(compassTurtle.x).toBeCloseTo(30, 5);
     expect(compassTurtle.y).toBeCloseTo(40, 5);
     expect(compassTurtle.heading).toBe(90);
+  });
+
+  it("keeps the source line of each turtle when two share an encoder", () => {
+    const packets: CommandBatchPacket[] = [];
+    // Small batches, so that anchors also have to survive a flush in between
+    const encoder = new CommandBatchEncoder({
+      mode: StageMode.Turtle,
+      maxBatchCommands: 3,
+      onFlush: (packet) => packets.push(packet),
+    });
+    const a = new TurtleEngine({ turtleId: 0, encoder });
+    const b = new TurtleEngine({ turtleId: 1, encoder });
+    a.setSourceAnchor({ file: "main.py", line: 10 });
+    b.setSourceAnchor({ file: "main.py", line: 20 });
+    // Created while another turtle's anchor is active
+    const c = new TurtleEngine({ turtleId: 2, encoder });
+    for (let i = 0; i < 3; i++) {
+      a.forward(50).dot(5);
+      b.forward(50).write("b");
+      c.forward(50);
+    }
+    a.beginFill().forward(10).left(90).forward(10);
+    b.setSourceAnchor(null).forward(50);
+    a.endFill();
+    const rest = encoder.flush();
+    if (rest !== null) packets.push(rest);
+
+    const lines = [new Set<unknown>(), new Set<unknown>(), new Set<unknown>()];
+    for (const cmd of packets.flatMap((packet) => [...decodeCommandBatch(packet)])) {
+      if (cmd.op === StageOpCode.InitStage || cmd.op === StageOpCode.TurtleSpawn) {
+        expect(cmd.anchor).toBeUndefined();
+      } else if ("turtleId" in cmd) {
+        lines[cmd.turtleId]!.add(cmd.anchor?.line);
+      }
+    }
+    expect(lines).toEqual([new Set([10]), new Set([20, undefined]), new Set([undefined])]);
+    expect(a.drawnSegments.every((s) => s.anchor?.line === 10)).toBe(true);
   });
 
   it("maps clicked segments back to exact SourceAnchor (Reverse Source-Mapping)", () => {

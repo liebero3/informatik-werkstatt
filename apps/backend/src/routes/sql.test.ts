@@ -1,9 +1,10 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_SQL_SOURCE } from "@oide/edu-modules/meta";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 import { WorkerSlotQueue } from "../grader/worker-slot-queue.js";
@@ -50,6 +51,21 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     });
     expect(res.statusCode).toBe(200);
     return (res.json() as { accessToken: string }).accessToken;
+  }
+
+  async function runInstahubQuery(
+    backend: BackendApp,
+    token: string,
+    sql: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    const res = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/sql/execute",
+      headers: { host: "ide.school.test", authorization: `Bearer ${token}` },
+      payload: { sql, dataset: "instahub" },
+    });
+    expect(res.statusCode).toBe(200);
+    return (res.json() as { result: { rows: Array<Record<string, unknown>> } }).result.rows;
   }
 
   it("executes a Q1 instahub JOIN query in the isolated lockdown worker and returns schema, steps, and result", async () => {
@@ -100,7 +116,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     expect(body.profileDiagnostics).toHaveLength(0);
     expect(body.result.error).toBeUndefined();
     expect(body.result.columns).toEqual(["username", "like_count"]);
-    expect(body.result.rowCount).toBe(3);
+    expect(body.result.rowCount).toBe(4);
     expect(body.result.rows[0]?.["username"]).toBe("ada_l");
     expect(body.result.rows[0]?.["like_count"]).toBe(4);
 
@@ -113,6 +129,57 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
     // QueryStepper captured intermediate stages
     const stages = body.steps.map((s) => s.stage);
     expect(stages).toEqual(["from_join", "where", "group_by", "select", "order_limit"]);
+  });
+
+  it("shows the LEFT JOIN practice effect on the starter query: one Q1 person has no likes", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const token = await loginStudent(backend);
+
+    const run = (sql: string) => runInstahubQuery(backend, token, sql);
+
+    const leftJoin = await run(DEFAULT_SQL_SOURCE);
+    const innerJoin = await run(DEFAULT_SQL_SOURCE.replace("LEFT JOIN likes", "JOIN likes"));
+    const countStar = await run(DEFAULT_SQL_SOURCE.replace("COUNT(l.post_id)", "COUNT(*)"));
+
+    expect(leftJoin).toHaveLength(4);
+    expect(leftJoin.at(-1)).toEqual({ username: "katherine_j", likes: 0 });
+    expect(innerJoin).toEqual(leftJoin.slice(0, -1));
+    expect(countStar.find((row) => row["username"] === "katherine_j")?.["likes"]).toBe(1);
+
+    // The Klasse 6 task switches to another grade level, which must not come back empty.
+    for (const grade of ["EF", "Q2"]) {
+      const rows = await run(DEFAULT_SQL_SOURCE.replace("'Q1'", `'${grade}'`));
+      expect(rows.length, grade).toBeGreaterThan(0);
+    }
+  });
+
+  it("keeps an account without posts, so the curriculum task shows LEFT JOIN against JOIN", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const token = await loginStudent(backend);
+    const solution = readFileSync(
+      new URL(
+        "../../../../curriculum/q1-sql/instahub-top-user/solution/query.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const innerJoinSql = solution.replace("LEFT JOIN posts", "JOIN posts");
+    expect(innerJoinSql).not.toBe(solution);
+
+    const run = (sql: string) => runInstahubQuery(backend, token, sql);
+
+    const leftJoin = await run(solution);
+    const innerJoin = await run(innerJoinSql);
+
+    expect(leftJoin).toHaveLength(7);
+    expect(leftJoin.at(-1)).toEqual({ username: "konrad_z", post_count: 0 });
+    expect(innerJoin).toEqual(leftJoin.slice(0, -1));
   });
 
   it("blocks hostile SQL (ATTACH DATABASE, VACUUM INTO) and kills infinite recursive CTE without crashing Fastify", async () => {
@@ -197,7 +264,7 @@ describe("Isolated SQL Execution Routes (/api/v2/sql/execute & /api/v2/embed/sql
       payload: { sql: "SELECT COUNT(*) AS n FROM users;" },
     });
     expect(followUp.statusCode).toBe(200);
-    expect((followUp.json() as { result: { rows: Array<{ n: number }> } }).result.rows[0]?.n).toBe(5);
+    expect((followUp.json() as { result: { rows: Array<{ n: number }> } }).result.rows[0]?.n).toBe(7);
   }, 15_000);
 
   it("enforces Zone 1 auth (401 unauthenticated, 404 on embedHost) and Zone 3 cookieless execution (0 Set-Cookie)", async () => {

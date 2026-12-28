@@ -4,12 +4,15 @@ import {
   MAX_ALPHABET_SIZE,
   MAX_GRAMMAR_RULES,
   MAX_INPUT_STATES,
+  MAX_TRANSITIONS,
   MAX_WORD_LENGTH,
   checkEquivalence,
   evaluateWordTests,
+  findSizeLimitError,
   hasAutomatonOptOut,
   minimizeDfa,
   nfaToDfa,
+  openAutomatonDocument,
   parseAutomatonDocument,
   serializeAutomatonDocument,
   setAutomatonOptOut,
@@ -24,6 +27,7 @@ import {
   parseRegularGrammar,
 } from "./grammar.js";
 import { AUTOMATA_PRESETS, getAutomataPreset } from "./examples.js";
+import { EMPTY_AUTOMATON, completeBlankDocument, setModuleOptOut } from "../meta/index.js";
 
 /**
  * Helper: constructs the classic n-th-from-last '1' NFA over {0, 1}.
@@ -81,6 +85,52 @@ describe("Automata Document Parsing, Opt-Out & Validation", () => {
     const optedOut = setAutomatonOptOut(raw, true);
     expect(hasAutomatonOptOut(optedOut)).toBe(true);
     expect(hasAutomatonOptOut(setAutomatonOptOut(optedOut, false))).toBe(false);
+  });
+
+  it.each(["", "  \n", "{}\n", " { } ", completeBlankDocument("automata", "")])(
+    "opens a new task (%j) as an empty automaton",
+    (source) => {
+      expect(openAutomatonDocument(source)).toEqual({ ok: true, doc: EMPTY_AUTOMATON });
+    },
+  );
+
+  it("keeps the beamer opt-out of a blank file", () => {
+    for (const source of [setModuleOptOut("automata", "{}\n", true), setAutomatonOptOut("{}", true)]) {
+      expect(openAutomatonDocument(source)).toEqual({
+        ok: true,
+        doc: { ...EMPTY_AUTOMATON, meta: { showcaseOptOut: true } },
+      });
+      expect(hasAutomatonOptOut(source)).toBe(true);
+    }
+  });
+
+  it("neither opens unreadable files as an example nor overwrites them", () => {
+    const wrongKind = JSON.stringify({ ...getAutomataPreset("ends-with-ab-nfa").document, kind: "nea" });
+    for (const source of [wrongKind, wrongKind.slice(0, 80), "Notizen", '{"states":[]}', "[]"]) {
+      const opened = openAutomatonDocument(source);
+      expect(opened, source).toMatchObject({ ok: false, fallback: { states: [] } });
+      expect(setAutomatonOptOut(source, true)).toBe(source);
+    }
+  });
+
+  it("names every size limit that keeps a saved automaton from being opened again", () => {
+    const base = getAutomataPreset("even-ones-dfa").document;
+    const fill = <T,>(length: number, item: (i: number) => T) => Array.from({ length }, (_, i) => item(i));
+    const sized = (states: number, transitions: number, alphabet: number): AutomatonDocument => ({
+      ...base,
+      states: fill(states, (i) => ({ ...base.states[0]!, id: `q${i}`, isStart: i === 0 })),
+      transitions: fill(transitions, (i) => ({ ...base.transitions[0]!, id: `t${i}` })),
+      alphabet: fill(alphabet, (i) => String.fromCodePoint(0x4e00 + i)),
+    });
+    for (const [doc, message] of [
+      [sized(MAX_INPUT_STATES, MAX_TRANSITIONS, MAX_ALPHABET_SIZE), null],
+      [sized(MAX_INPUT_STATES + 1, 1, 1), "Zu viele Zustände (65 > 64)."],
+      [sized(1, MAX_TRANSITIONS + 1, 1), "Zu viele Übergänge (1025 > 1024)."],
+      [sized(1, 1, MAX_ALPHABET_SIZE + 1), "Zu viele Alphabetsymbole (65 > 64)."],
+    ] as const) {
+      expect(findSizeLimitError(doc)).toBe(message);
+      expect(openAutomatonDocument(serializeAutomatonDocument(doc)).ok).toBe(message === null);
+    }
   });
 
   it("reports TargetRefV1-anchored diagnostics for invalid DFA constructs", () => {
@@ -510,7 +560,13 @@ describe("Security, Correctness & Review Regression Tests", () => {
     expect(parsed.isValid).toBe(true);
 
     expect(() => grammarToNfa(parsed)).toThrowError(GrammarStateLimitError);
-    expect(() => grammarToNfa(parsed)).toThrowError(/state_limit_exceeded/);
+    expect(() => grammarToNfa(parsed)).toThrowError(
+      expect.objectContaining({
+        code: "state_limit_exceeded",
+        // Shown to learners as it is
+        message: "Die Grammatik braucht zu viele Zustände (66 > 64).",
+      }),
+    );
   });
 
   it("emits exactly one grammar_rule_limit_exceeded diagnostic when exceeding MAX_GRAMMAR_RULES", () => {

@@ -1,27 +1,32 @@
 import { Type, type Static } from "typebox";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
+  AiFeedbackSettingSchema,
   ApiErrorSchema,
   AuthMeResponseSchema,
   AuthPreferencesResponseSchema,
   OIDE_API_PREFIX,
   OIDE_PROTOCOL_VERSION,
+  SESSION_COOKIE_NAME,
   SchoolRoleSchema,
   TokenExchangeRequestSchema,
   TokenExchangeResponseSchema,
+  TokenHandoffRequestSchema,
   UserUiPreferencesSchema,
+  type AiFeedbackSetting,
   type ThemeId,
   type UiProfileId,
   type UserUiPreferences,
 } from "@oide/contracts";
 import type { BackendConfig } from "../config.js";
 import type { DatabaseManager } from "../db/database-manager.js";
-import type { OidcAdapter } from "../auth/oidc-adapter.js";
+import { PKCE_TTL_SECONDS, type OidcAdapter } from "../auth/oidc-adapter.js";
 import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   type SessionService,
 } from "../auth/session-service.js";
+import { parseCookieHeader } from "../http/security.js";
 
 const MAX_APP_STATE_JSON_BYTES = 4096;
 const VALID_THEMES = new Set<ThemeId>(["light", "dark", "hc-light", "hc-dark"]);
@@ -138,14 +143,33 @@ type DevLoginRequest = Static<typeof DevLoginRequestSchema>;
 
 const OidcLoginQuerySchema = Type.Object({
   redirectTo: Type.Optional(Type.String({ maxLength: 512 })),
+  /** The session is marked as shared and never kept in a cookie. */
+  sharedDevice: Type.Optional(Type.Literal("true")),
+  /** For the iPad app, which needs a token of its own to save while the page sleeps. */
+  mode: Type.Optional(Type.Literal("bearer")),
 });
 type OidcLoginQuery = Static<typeof OidcLoginQuerySchema>;
 
 const OidcCallbackQuerySchema = Type.Object({
-  code: Type.String({ minLength: 1 }),
-  state: Type.String({ minLength: 1 }),
+  code: Type.Optional(Type.String()),
+  state: Type.Optional(Type.String()),
+  error: Type.Optional(Type.String()),
 });
 type OidcCallbackQuery = Static<typeof OidcCallbackQuerySchema>;
+
+/**
+ * Holds the `state` of the login this browser started. Only the browser that brings it back gets a
+ * session cookie. Otherwise somebody could finish their own login in another browser and leave it
+ * signed in to their account. Without the cookie (e.g. in a frame) the one-time code remains.
+ */
+const LOGIN_STATE_COOKIE_NAME = "__Host-oide_login";
+const LOGIN_STATE_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
+
+/** Logins return to the IDE or the cockpit; a fragment is dropped, because it can carry a code. */
+function toLoginReturnPath(redirectTo: string): string {
+  const { pathname = "", search = "" } = URL.parse(redirectTo, "https://oide.invalid") ?? {};
+  return pathname === "/cockpit" || pathname.startsWith("/app/") ? `${pathname}${search}` : "/app";
+}
 
 export interface RegisterAuthRoutesOptions {
   readonly config: BackendConfig;
@@ -160,6 +184,15 @@ export function registerAuthRoutes(
 ): void {
   const { config, sessionService, oidcAdapter } = options;
   const dbManager = resolveDbManager(options);
+
+  /** Ends the session this browser still keeps in its cookie, if any. */
+  const endCookieSession = (request: FastifyRequest): void => {
+    const rawToken = parseCookieHeader(request.headers.cookie, SESSION_COOKIE_NAME);
+    const current = rawToken !== null ? sessionService.authenticateCookie(rawToken) : null;
+    if (current !== null) {
+      sessionService.revokeSession(current.sessionIdHash);
+    }
+  };
 
   // POST /api/v2/auth/exchange — Safari-iframe safe one-time code -> Bearer token.
   app.post(
@@ -192,6 +225,49 @@ export function registerAuthRoutes(
         });
       }
       return reply.code(200).send(exchanged);
+    },
+  );
+
+  // POST /api/v2/auth/handoff — one-time code for a page that shares this Bearer session.
+  app.post(
+    `${OIDE_API_PREFIX}/auth/handoff`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+          csrfRequired: true,
+        },
+      },
+      schema: {
+        body: TokenHandoffRequestSchema,
+        response: {
+          204: Type.Null(),
+          400: ApiErrorSchema,
+          409: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { authKind, principal } = request.authContext!;
+      const { exchangeToken } = request.body as Static<typeof TokenHandoffRequestSchema>;
+      const rawToken = /^bearer\s+(\S+)$/i.exec(request.headers.authorization?.trim() ?? "")?.[1];
+      if (authKind !== "bearer" || rawToken === undefined) {
+        // Pages share the cookie anyway, and scripts must not get at what it holds.
+        return reply.code(400).send({
+          code: "bearer_session_required",
+          message: "Only a Bearer session can be handed over",
+        });
+      }
+      if (
+        !sessionService.registerHandoffCode(exchangeToken, rawToken, Number(principal.userId))
+      ) {
+        return reply.code(409).send({
+          code: "exchange_token_taken",
+          message: "Exchange token is already in use",
+        });
+      }
+      return reply.code(204).send();
     },
   );
 
@@ -350,6 +426,61 @@ export function registerAuthRoutes(
     },
   );
 
+  // GET + PUT /api/v2/auth/ai-feedback — Objection to AI feedback. Unlike UI preferences it is also
+  // available on shared devices, because class tablets are the only device many learners have.
+  app.get(
+    `${OIDE_API_PREFIX}/auth/ai-feedback`,
+    {
+      config: { policy: { zones: ["ide", "control"], auth: "user" } },
+      schema: { response: { 200: AiFeedbackSettingSchema, 404: ApiErrorSchema } },
+    },
+    async (request, reply) => {
+      const row = dbManager?.read((db) =>
+        db
+          .prepare("SELECT ai_feedback_opt_out FROM users WHERE id = ?")
+          .get(Number(request.authContext!.principal.userId)),
+      ) as { ai_feedback_opt_out: number } | undefined;
+      if (row === undefined) {
+        return reply.code(404).send({ code: "user_not_found", message: "User record not found" });
+      }
+      return reply.code(200).send({ optOut: row.ai_feedback_opt_out === 1 });
+    },
+  );
+
+  app.put(
+    `${OIDE_API_PREFIX}/auth/ai-feedback`,
+    {
+      config: { policy: { zones: ["ide", "control"], auth: "user", csrfRequired: true } },
+      schema: {
+        body: AiFeedbackSettingSchema,
+        response: { 200: AiFeedbackSettingSchema, 403: ApiErrorSchema, 404: ApiErrorSchema },
+      },
+    },
+    async (request, reply) => {
+      const { principal } = request.authContext!;
+      if (principal.sessionScope.kind === "exam_only" || principal.examLockAttemptId !== undefined) {
+        return reply.code(403).send({
+          code: "exam_mode_persistence_forbidden",
+          message: "The objection to AI feedback cannot be changed during an exam session",
+        });
+      }
+      const { optOut } = request.body as AiFeedbackSetting;
+      const changes = dbManager?.writeTx(
+        (db) =>
+          db
+            .prepare(
+              "UPDATE users SET ai_feedback_opt_out = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+            )
+            .run(optOut ? 1 : 0, Number(request.authContext!.principal.userId)).changes,
+        "auth:update-ai-feedback",
+      );
+      if (Number(changes ?? 0) !== 1) {
+        return reply.code(404).send({ code: "user_not_found", message: "User record not found" });
+      }
+      return reply.code(200).send({ optOut });
+    },
+  );
+
   // POST /api/v2/auth/logout
   app.post(
     `${OIDE_API_PREFIX}/auth/logout`,
@@ -365,7 +496,9 @@ export function registerAuthRoutes(
     async (request, reply) => {
       const authCtx = request.authContext!;
       sessionService.revokeSession(authCtx.sessionIdHash);
-      if (authCtx.authKind === "cookie") {
+      // A page with a Bearer token may share the browser with one that signed in with the cookie.
+      endCookieSession(request);
+      if (parseCookieHeader(request.headers.cookie, SESSION_COOKIE_NAME) !== null) {
         reply.header("Set-Cookie", buildClearSessionCookieHeader());
       }
       return reply.code(204).send();
@@ -394,7 +527,18 @@ export function registerAuthRoutes(
         });
       }
       const query = request.query as OidcLoginQuery;
-      const { authorizationUrl } = oidcAdapter.startLogin(query.redirectTo);
+      const sharedDevice = query.sharedDevice === "true";
+      const bearerOnly = sharedDevice || query.mode === "bearer";
+      const { authorizationUrl, state } = oidcAdapter.startLogin(query.redirectTo, {
+        sharedDevice,
+        bearerOnly,
+      });
+      if (!bearerOnly) {
+        reply.header(
+          "Set-Cookie",
+          `${LOGIN_STATE_COOKIE_NAME}=${state}; ${LOGIN_STATE_COOKIE_ATTRIBUTES}; Max-Age=${PKCE_TTL_SECONDS}`,
+        );
+      }
       return reply.redirect(authorizationUrl, 302);
     },
   );
@@ -420,21 +564,60 @@ export function registerAuthRoutes(
           message: "OIDC authentication is not configured on this server",
         });
       }
-      const query = request.query as OidcCallbackQuery;
-      try {
-        const result = await oidcAdapter.handleCallback(
-          query.code,
-          query.state,
+      const { code, state = "", error } = request.query as OidcCallbackQuery;
+      const loginState = parseCookieHeader(request.headers.cookie, LOGIN_STATE_COOKIE_NAME);
+      if (loginState !== null) {
+        reply.header(
+          "Set-Cookie",
+          `${LOGIN_STATE_COOKIE_NAME}=; ${LOGIN_STATE_COOKIE_ATTRIBUTES}; Max-Age=0`,
         );
-        const handoffUrl = `/app/dock-handoff#code=${encodeURIComponent(result.exchangeCode)}&next=${encodeURIComponent(result.redirectTo)}`;
-        return reply.redirect(handoffUrl, 303);
+      }
+      // The browser shows the answer as a page, so every outcome leads back into the app.
+      const redirectFailed = (reason: "cancelled" | "failed") =>
+        reply.redirect(
+          `${toLoginReturnPath(oidcAdapter.findRedirectPath(state))}#login_error=${reason}`,
+          303,
+        );
+      if (error !== undefined || code === undefined) {
+        request.log.warn({ error }, "OIDC login ended without a code");
+        return redirectFailed(error === "access_denied" ? "cancelled" : "failed");
+      }
+
+      try {
+        const { userId, sharedDevice, bearerOnly, redirectTo } = await oidcAdapter.handleCallback(
+          code,
+          state,
+        );
+        const returnPath = toLoginReturnPath(redirectTo);
+
+        if (loginState === state) {
+          const session = sessionService.createSession({ userId, authMethod: "oidc" });
+          endCookieSession(request);
+          reply.header("Set-Cookie", buildSessionCookieHeader(session.accessToken));
+          return reply.redirect(returnPath, 303);
+        }
+
+        if (bearerOnly) {
+          // Otherwise a reload or a new window would bring back whoever signed in before.
+          endCookieSession(request);
+          reply.header("Set-Cookie", buildClearSessionCookieHeader());
+        }
+        const exchange = sessionService.createExchangeCode({
+          userId,
+          purpose: "tab_handoff",
+          authMethod: "oidc",
+          sharedDevice,
+        });
+        const codeParam = `code=${encodeURIComponent(exchange.code)}`;
+        return reply.redirect(
+          returnPath.startsWith("/cockpit")
+            ? `${returnPath}#${codeParam}`
+            : `/app/dock-handoff#${codeParam}&next=${encodeURIComponent(returnPath)}`,
+          303,
+        );
       } catch (err: unknown) {
         request.log.warn({ err }, "OIDC callback verification failed");
-        return reply.code(401).send({
-          code: "oidc_callback_failed",
-          message:
-            err instanceof Error ? err.message : "OIDC authentication failed",
-        });
+        return redirectFailed("failed");
       }
     },
   );
@@ -480,7 +663,7 @@ export function registerAuthRoutes(
         if (body.mode === "cookie") {
           reply.header(
             "Set-Cookie",
-            buildSessionCookieHeader(session.accessToken, session.expiresAt),
+            buildSessionCookieHeader(session.accessToken),
           );
           return reply.code(200).send({
             accessToken: session.accessToken,

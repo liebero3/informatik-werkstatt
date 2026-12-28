@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  ORACLE_TIMEOUT_MS,
   isJavaOracleAvailable,
   resolveLocalJdk,
   WarmJavaOracle,
@@ -375,7 +376,7 @@ const NRW_CASES: readonly NrwOracleCase[] = [
   },
 ];
 
-describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", () => {
+describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential Oracle", { timeout: ORACLE_TIMEOUT_MS }, () => {
   const oracleAvailable = isJavaOracleAvailable();
   let oracle: WarmJavaOracle | null = null;
 
@@ -386,7 +387,7 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
       oracle = new WarmJavaOracle();
       await oracle.start();
     }
-  }, 30_000);
+  }, ORACLE_TIMEOUT_MS);
 
   afterAll(async () => {
     if (oracle) {
@@ -412,7 +413,7 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
   for (const tc of NRW_CASES) {
     it(tc.name, async () => {
       const userFiles = [{ uri: "ws:///Main.java", source: tc.mainSource }];
-      const allFiles = [...getNrwStdlibSources(userFiles), ...userFiles];
+      const allFiles = [...getNrwStdlibSources(), ...userFiles];
 
       const vmRes = compileAndRunJava(allFiles);
       expect(vmRes.compiled, JSON.stringify(vmRes.diagnostics)).toBe(true);
@@ -430,6 +431,59 @@ describe("NRW Abitur Stdlib (All 9 Pure-Java Classes) + OpenJDK 25 Differential 
       }
     });
   }
+
+  describe("own classes with the names of exam classes", () => {
+    const ownVersion = (name: string): string =>
+      NRW_STDLIB_MODULES.find((m) => m.className === name)!.source.replace(/^public /, "");
+    const run = (ownClasses: string, body: string) =>
+      compileAndRunJavaWithStdlib(`${ownClasses}\npublic class Main { public static void main(String[] args) { ${body} } }`);
+    const errorsOf = (res: ReturnType<typeof run>) =>
+      res.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.uri} ${d.message}`);
+    const GRAPH = `Graph g = new Graph(); Vertex a = new Vertex("A"); Vertex b = new Vertex("B");
+      g.addVertex(a); g.addVertex(b); g.addEdge(new Edge(a, b, 2.5));`;
+    const LIST_OF_VERTICES = `List<Vertex> l = g.getVertices(); l.toFirst(); while (l.hasAccess()) { System.out.print(l.getContent().getID()); l.next(); }`;
+    const OTHER_LIST = "class List { int n; List(int n) { this.n = n; } int size() { return n; } }";
+
+    it.each([
+      ["another List", OTHER_LIST, `System.out.print(new List(3).size() + " " + g.getEdge(a, b).getWeight() + g.getVertices().isEmpty());`, "3 2.5false"],
+      ["another List beside a complete Vertex", OTHER_LIST + ownVersion("Vertex"), `System.out.print(g.getVertex("B") == b);`, "true"],
+      ["another List, whose objects are no lists of the graph", OTHER_LIST,
+        `Object o = g.getVertices(); System.out.print((o instanceof List) + " " + o.toString().startsWith("List@"));`, "false true"],
+      ["a complete List", ownVersion("List"), LIST_OF_VERTICES, "AB"],
+      ["a complete Vertex", ownVersion("Vertex"), LIST_OF_VERTICES, "AB"],
+      ["a complete Edge", ownVersion("Edge"), LIST_OF_VERTICES, "AB"],
+      ["complete versions of all three", ownVersion("List") + ownVersion("Vertex") + ownVersion("Edge"), LIST_OF_VERTICES, "AB"],
+    ])("Graph works next to %s", (_, ownClasses, body, output) => {
+      const res = run(ownClasses, `${GRAPH} ${body}`);
+      expect(errorsOf(res)).toEqual([]);
+      expect(res.stdout).toBe(output);
+    });
+
+    it.each([
+      ["List", OTHER_LIST, "System.out.print(new List(3).size());", "3"],
+      ["Vertex", "class Vertex { int x = 4; }", "System.out.print(new Vertex().x + \"\" + new Graph().isEmpty());", "4true"],
+      ["Edge", "class Edge { int x = 4; }", "System.out.print(new Edge().x + \"\" + new Graph().isEmpty());", "4true"],
+      ["ComparableContent", "class ComparableContent { int x = 4; }", "System.out.print(new ComparableContent().x + \"\" + new BinarySearchTree().isEmpty());", "4true"],
+    ])("the own %s runs, whatever it looks like", (_, ownClasses, body, output) => {
+      const res = run(ownClasses, body);
+      expect(errorsOf(res)).toEqual([]);
+      expect(res.stdout).toBe(output);
+    });
+
+    it("tells the two classes apart in messages about the program", () => {
+      expect(errorsOf(run("class Vertex { int x; }", "new Graph().addVertex(new Vertex());"))).toEqual([
+        "ws:///Main.java Hier wird ein Wert vom Typ '(Vertex)' erwartet, aber der Ausdruck hat den Typ '(Vertex)'. Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek.",
+      ]);
+      expect(errorsOf(run(OTHER_LIST, `${GRAPH} List l = g.getVertices();`))).toEqual([
+        "ws:///Main.java Hier wird ein Wert vom Typ 'List' erwartet, aber der Ausdruck hat den Typ 'List<Vertex>'.",
+      ]);
+    });
+
+    it("reports a mistake in the own List only there", () => {
+      const broken = ownVersion("List").replace("return this.", "return this.fehlt + this.");
+      expect(errorsOf(run(broken, GRAPH)).every((e) => e.startsWith("ws:///Main.java"))).toBe(true);
+    });
+  });
 
   it("rejects mismatched generic method argument (List<String>.append(new Vertex('V'))) at compile time", () => {
     const res = compileAndRunJavaWithStdlib(`

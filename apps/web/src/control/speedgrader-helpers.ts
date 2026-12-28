@@ -140,7 +140,3 @@ export function buildSubmissionsUrl(
   params.set("blind", blindMode ? "1" : "0");
   return `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/submissions?${params.toString()}`;
 }
-
-export function formatBlindSubmissionLabel(zeroBasedIndex: number): string {
-  return `Abgabe #${Math.max(1, zeroBasedIndex + 1)}`;
-}

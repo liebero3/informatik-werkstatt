@@ -95,6 +95,16 @@ export type AuthPreferencesResponse = Static<
 >;
 
 /**
+ * Payload of `GET` and `PUT /api/v2/auth/ai-feedback`: whether learners object to having their
+ * submissions read by an AI agent. Belongs to the account, not to the device.
+ */
+export const AiFeedbackSettingSchema = Type.Object(
+  { optOut: Type.Boolean() },
+  { additionalProperties: false },
+);
+export type AiFeedbackSetting = Static<typeof AiFeedbackSettingSchema>;
+
+/**
  * Response payload for `GET /api/v2/auth/me`.
  */
 export const AuthMeResponseSchema = Type.Object({
@@ -118,6 +128,16 @@ export const TokenExchangeRequestSchema = Type.Object(
   { additionalProperties: false },
 );
 export type TokenExchangeRequest = Static<typeof TokenExchangeRequestSchema>;
+
+/**
+ * Request payload for `POST /api/v2/auth/handoff`: a page signed in with a Bearer token registers
+ * a one-time code (24 random bytes, base64url) that the page it opens exchanges for the same session.
+ */
+export const TokenHandoffRequestSchema = Type.Object(
+  { exchangeToken: Type.String({ pattern: "^[A-Za-z0-9_-]{32}$" }) },
+  { additionalProperties: false },
+);
+export type TokenHandoffRequest = Static<typeof TokenHandoffRequestSchema>;
 
 /**
  * Response payload for one-time token exchange returning an `oides_` Bearer session token.

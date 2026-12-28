@@ -15,6 +15,7 @@ import {
   type QuickFix,
   type TextSpan,
 } from "../contracts/index.js";
+import type { LiteralProblem } from "./literals.js";
 
 export interface SyntaxDiagnosticInput {
   readonly code: DiagnosticCode;
@@ -227,6 +228,72 @@ export function diagUnterminatedChar(
     headline: "Zeichenliteral `'` wurde nicht geschlossen.",
     message: "Ein `char`-Literal muss genau ein Zeichen enthalten und mit `'` enden.",
     jlsRef: "JLS §3.10.4",
+  });
+}
+
+/** `J105`: Number, character, string literal or text block that cannot be used like this. */
+export function diagInvalidLiteral(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  { kind, text }: LiteralProblem,
+): Diagnostic {
+  const [headline, message] = {
+    escape: [
+      `\`${text}\` hat in Java keine Bedeutung.`,
+      "Hinter `\\` darf nur ein bestimmtes Zeichen stehen, zum Beispiel `\\n` für eine neue Zeile. Für das Zeichen `\\` selbst schreibe `\\\\`.",
+    ],
+    unicodeEscape: [
+      "Hinter `\\u` fehlen Ziffern.",
+      "Schreibe genau vier Ziffern von 0 bis F, zum Beispiel `\\u00e4`. Für das Zeichen `\\` selbst schreibe `\\\\`.",
+    ],
+    endsEarly: [
+      "Der Text endet schon vor dem letzten Anführungszeichen.",
+      "Java ersetzt `\\u…` vor allem anderen. Schreibe `\\n` für eine neue Zeile und `\\\"` oder `\\'` für ein Anführungszeichen.",
+    ],
+    noCharacter: [
+      "Zwischen den einfachen Anführungszeichen steht kein Zeichen.",
+      "Schreibe genau ein Zeichen hinein, zum Beispiel `'a'` oder `' '`. Ein leerer Text ist `\"\"`.",
+    ],
+    manyCharacters: [
+      "Zwischen einfachen Anführungszeichen darf nur ein Zeichen stehen.",
+      "Für einen Text brauchst du doppelte Anführungszeichen, zum Beispiel `\"Hallo\"`.",
+    ],
+    largeCharacter: [
+      `Das Zeichen \`${text}\` passt nicht in einen \`char\`.`,
+      `Schreibe es als Text in doppelte Anführungszeichen: \`"${text}"\`.`,
+    ],
+    largeInt: [
+      `Die Zahl \`${text}\` ist zu groß für \`int\`.`,
+      `\`int\` geht bis 2147483647. Mit einem \`L\` am Ende ist es eine Zahl vom Typ \`long\`: \`${text}L\`.`,
+    ],
+    largeLong: [`Die Zahl \`${text}\` ist zu groß für \`long\`.`, "`long` geht bis 9223372036854775807."],
+    doubleRange: [
+      `Die Zahl \`${text}\` passt nicht in \`double\`.`,
+      "Der Betrag muss zwischen etwa 4.9e-324 und 1.8e308 liegen.",
+    ],
+    octalDigit: [
+      `\`${text}\` ist keine gültige Zahl.`,
+      "Eine 0 am Anfang bedeutet in Java Achtersystem, dort gibt es nur die Ziffern 0 bis 7. Lass die 0 weg.",
+    ],
+    digits: [
+      `\`${text}\` ist keine gültige Zahl.`,
+      "Es fehlen Ziffern, oder ein `_` steht am Rand. Erlaubt ist es nur zwischen zwei Ziffern.",
+    ],
+    hexDouble: [
+      `Die Werkstatt unterstützt die Schreibweise \`${text}\` nicht.`,
+      "Schreibe die Kommazahl im Zehnersystem, zum Beispiel `8.0`.",
+    ],
+  }[kind] as [string, string];
+  return createSyntaxDiagnostic({
+    code: "J105",
+    phase: "lex",
+    uri,
+    span,
+    lineIndex,
+    headline,
+    message,
+    jlsRef: "JLS §3.10",
   });
 }
 

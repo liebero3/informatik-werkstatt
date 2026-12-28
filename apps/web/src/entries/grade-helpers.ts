@@ -112,6 +112,9 @@ export type GradeErrorCode =
   | "unauthorized"
   | "unsupported_engine"
   | "validation_error"
+  | "no_own_program"
+  | "hidden_tests_invalid"
+  | "hidden_tests_missing"
   | "timeout"
   | "oom"
   | "output_limit"
@@ -130,6 +133,9 @@ export interface ParsedGradeSuccess {
   readonly ok: true;
   readonly engine: GradableEngine;
   readonly passed: boolean;
+  /** Without tests there is no verdict, neither „Bestanden“ nor „Nicht bestanden“. */
+  readonly unchecked: boolean;
+  readonly badgeDe: string;
   readonly summary: string;
   readonly totalTests: number;
   readonly passedTests: number;
@@ -292,6 +298,29 @@ export function classifyGradeErrorDe(errorCode: GradeErrorCode): {
         nextStepDe:
           "Nutze die direkte Vorschau bzw. Ausführung in dieser Werkstatt.",
       };
+    case "no_own_program":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Nichts zu prüfen",
+        nextStepDe:
+          "Lege eine eigene Datei an und schreibe dein Programm dort hinein. Schreibgeschützte Dateien zählen nicht.",
+      };
+    case "hidden_tests_invalid":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Test ungültig",
+        nextStepDe: "Sag deiner Lehrkraft Bescheid, damit sie den Test korrigiert.",
+      };
+    case "hidden_tests_missing":
+      return {
+        category: "policy",
+        retryable: false,
+        badgeDe: "Kein Ergebnis",
+        nextStepDe:
+          "Der Arbeitsstand bleibt unverändert. Die Lehrkraft kann ihn selbst ansehen und bewerten.",
+      };
     case "validation_error":
     case "invalid_request":
       return {
@@ -356,10 +385,13 @@ export function buildGradeNextStepDe(
   result: Pick<
     ParsedGradeSuccess,
     "passed" | "tests" | "diagnostics" | "counterexample"
-  >,
+  > & { readonly unchecked?: boolean },
   options: { readonly examMode?: boolean } = {},
 ): string {
   const examMode = options.examMode === true;
+  if (result.unchecked === true) {
+    return "Vergleiche dein Ergebnis selbst mit der Aufgabenstellung.";
+  }
   if (result.passed) {
     return examMode
       ? "Alle freigegebenen Prüfungen sind erfüllt. Prüfe deine Lösung abschließend anhand der Aufgabenstellung."
@@ -508,6 +540,29 @@ export function formatGradeErrorBannerDe(
       errorCode: "unsupported_engine",
       statusBannerDe:
         "Dieses Modul unterstützt derzeit keine automatische Server-Prüfung.",
+    };
+  }
+
+  if (normalizedCode === "no_own_program") {
+    return {
+      errorCode: "no_own_program",
+      statusBannerDe: "In diesem Arbeitsbereich gibt es noch kein eigenes Programm.",
+    };
+  }
+
+  if (normalizedCode === "hidden_tests_invalid") {
+    return {
+      errorCode: "hidden_tests_invalid",
+      statusBannerDe:
+        "Der versteckte Test dieser Aufgabe ist ungültig. Das liegt nicht an deinem Programm.",
+    };
+  }
+
+  if (normalizedCode === "hidden_tests_missing") {
+    return {
+      errorCode: "hidden_tests_missing",
+      statusBannerDe:
+        "In diesem Arbeitsstand fehlen die versteckten Tests der Aufgabe, zum Beispiel weil sie erst später dazukamen. Deshalb gibt es kein automatisches Ergebnis.",
     };
   }
 
@@ -807,8 +862,14 @@ export function parseGradeHttpResponse(
       ? obj["counterexample"]
       : undefined;
 
+  // Another file may be open in the editor.
+  const checkedFileDe =
+    typeof obj["checkedFile"] === "string" ? ` · Datei: ${obj["checkedFile"]}` : "";
+
+  const unchecked = obj["unchecked"] === true && !passed;
   const nextStepDe = buildGradeNextStepDe({
     passed,
+    unchecked,
     tests,
     diagnostics,
     ...(counterexample !== undefined ? { counterexample } : {}),
@@ -818,6 +879,14 @@ export function parseGradeHttpResponse(
     ok: true,
     engine,
     passed,
+    unchecked,
+    badgeDe: unchecked
+      ? "Nicht bewertet"
+      : passed
+        ? "Bestanden"
+        : totalTests > 0
+          ? "Nicht bestanden"
+          : "Fehler",
     summary,
     totalTests,
     passedTests,
@@ -827,12 +896,11 @@ export function parseGradeHttpResponse(
     ...(stdout !== undefined ? { stdout } : {}),
     ...(counterexample !== undefined ? { counterexample } : {}),
     durationMs,
-    statusBannerDe: formatGradeSuccessBannerDe(
-      passed,
-      passedTests,
-      totalTests,
-      durationMs,
-    ),
+    // Without test results, only the summary says what happened.
+    statusBannerDe:
+      (totalTests > 0
+        ? formatGradeSuccessBannerDe(passed, passedTests, totalTests, durationMs)
+        : summary) + checkedFileDe,
     nextStepDe,
   };
 }

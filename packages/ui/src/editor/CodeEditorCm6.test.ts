@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorState, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, indentLess, indentMore, redo, undo } from "@codemirror/commands";
-import { bracketMatching, matchBrackets } from "@codemirror/language";
+import { bracketMatching, ensureSyntaxTree, matchBrackets } from "@codemirror/language";
 import {
   buildFontSizeExtension,
   buildTabSizeExtension,
@@ -20,6 +20,7 @@ import {
   readOnlyCompartment,
   setTabEscapeArmed,
   smartQuotesFilter,
+  createTabEscapeKeymap,
   tabEscapeArmedField,
   tabSizeCompartment,
   wordWrapCompartment,
@@ -113,6 +114,10 @@ describe("CodeEditorCm6 theme & dark-mode gutter (Issue #43)", () => {
 });
 
 describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it("supports undo and redo while excluding externalSyncAnnotation transactions from history", () => {
     let state = EditorState.create({
       doc: "int a = 1;",
@@ -217,14 +222,27 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
   });
 
   it("matches bracket pairs in Java code", () => {
-    const state = EditorState.create({
-      doc: "void run() { int a = (1 + 2); }",
-      extensions: [getLanguageExtension("java"), bracketMatching()],
-    });
-    const match = matchBrackets(state, 11, 1);
-    expect(match?.matched).toBe(true);
-    expect(match?.start.from).toBe(11);
-    expect(match?.end?.from).toBe(30);
+    // CodeMirror stops its initial parse after 20 ms of wall-clock time. A tree that ends inside the
+    // block has no closing brace yet, so interrupt the parse after every possible number of steps.
+    let clockReads = 0;
+    let readsUntilTimeout = 0;
+    vi.spyOn(Date, "now").mockImplementation(() =>
+      clockReads++ < readsUntilTimeout ? 0 : clockReads * 1000,
+    );
+
+    for (readsUntilTimeout = 0; readsUntilTimeout <= 30; readsUntilTimeout++) {
+      clockReads = 0;
+      const initial = EditorState.create({
+        doc: "void run() { int a = (1 + 2); }",
+        extensions: [getLanguageExtension("java"), bracketMatching()],
+      });
+      ensureSyntaxTree(initial, initial.doc.length, Number.POSITIVE_INFINITY);
+      // matchBrackets reads the tree stored in the state; an empty transaction adopts the full parse.
+      const match = matchBrackets(initial.update({}).state, 11, 1);
+      expect(match?.matched).toBe(true);
+      expect(match?.start.from).toBe(11);
+      expect(match?.end?.from).toBe(30);
+    }
   });
 
   it("tracks WCAG 2.1.2 tab-escape arming and resets on edit or selection change", () => {
@@ -237,9 +255,26 @@ describe("CodeEditorCm6 editing ergonomics & compartments (Issues #45, #46)", ()
     state = state.update({ effects: setTabEscapeArmed.of(true) }).state;
     expect(state.field(tabEscapeArmedField)).toBe(true);
 
+    // Background updates (diagnostics, settings) say nothing about the keyboard user
+    state = state.update({ effects: setActiveDebugLine.of(null) }).state;
+    expect(state.field(tabEscapeArmedField)).toBe(true);
+
     // Selection change disarms tab-escape
     state = state.update({ selection: { anchor: 2 } }).state;
     expect(state.field(tabEscapeArmedField)).toBe(false);
+  });
+
+  it("marks the content element while Tab leaves the editor (read by the iPad app)", () => {
+    const marked = (state: EditorState) =>
+      state
+        .facet(EditorView.contentAttributes)
+        .some((attrs) => typeof attrs !== "function" && "data-tab-leaves-editor" in attrs);
+    let state = EditorState.create({ doc: "hello", extensions: [createTabEscapeKeymap()] });
+    expect(marked(state)).toBe(false);
+    state = state.update({ effects: setTabEscapeArmed.of(true) }).state;
+    expect(marked(state)).toBe(true);
+    state = state.update({ changes: { from: 0, insert: "a" } }).state;
+    expect(marked(state)).toBe(false);
   });
 
   it("reconfigures language, readOnly, fontSize, wordWrap, and tabSize via Compartments", () => {
