@@ -1318,21 +1318,27 @@ export function registerCourseRoutes(
 
           const latestAssessment = db
             .prepare(
-              `SELECT status, score_points, score_max, summary_comment, rubric_json, updated_at
+              `SELECT status, rubric_json
                  FROM workspace_assessments
                 WHERE workspace_id = ?
                 ORDER BY id DESC
                 LIMIT 1`,
             )
             .get(row.workspace_id) as
-            | {
-                status: string;
-                score_points: number | null;
-                score_max: number | null;
-                summary_comment: string;
-                rubric_json: string;
-                updated_at: string;
-              }
+            | { status: string; rubric_json: string }
+            | undefined;
+
+          // Every feedback adds a row, most of them without points: those keep the points given before.
+          const latestScore = db
+            .prepare(
+              `SELECT score_points, score_max
+                 FROM workspace_assessments
+                WHERE workspace_id = ? AND score_points IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1`,
+            )
+            .get(row.workspace_id) as
+            | { score_points: number; score_max: number | null }
             | undefined;
 
           let submissionStatus: "pending" | "reviewed" | "needs_revision" =
@@ -1391,8 +1397,8 @@ export function registerCourseRoutes(
             submissionStatus,
             ...(latestAssessment !== undefined
               ? {
-                  score: latestAssessment.score_points,
-                  scoreMax: latestAssessment.score_max,
+                  score: latestScore?.score_points ?? null,
+                  scoreMax: latestScore?.score_max ?? null,
                 }
               : {}),
             files: files.map((f) => ({

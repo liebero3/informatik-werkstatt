@@ -32,6 +32,7 @@ export * from "./components/ShortcutHelpModal.js";
 export * from "./components/WorkshopSkeleton.js";
 export * from "./components/EmptyState.js";
 export * from "./components/SnapshotHistoryModal.js";
+export * from "./components/SaveConflictDialog.js";
 export * from "./components/task-steps.js";
 export * from "./components/TaskStepPinBar.js";
 export * from "./components/project-search.js";

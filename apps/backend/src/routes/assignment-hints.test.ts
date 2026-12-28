@@ -302,6 +302,7 @@ describe("Tiered hints of assignments (#188)", () => {
       expect(isFailedCheck({ passed: false })).toBe(true);
       expect(isFailedCheck({ passed: false, errorCode: "timeout" })).toBe(true);
       expect(isFailedCheck({ passed: true })).toBe(false);
+      expect(isFailedCheck({ passed: false, unchecked: true })).toBe(false);
       for (const errorCode of ["crashed", "grader_busy", "hidden_tests_invalid"] as const) {
         expect(isFailedCheck({ passed: false, errorCode })).toBe(false);
       }

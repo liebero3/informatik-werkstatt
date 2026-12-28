@@ -21,8 +21,12 @@ const TASKS = [
 const TASK_PATH = "/app/kurs/2026-27%2Fif-q1/q1-java%2Flisten";
 
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const nonces = new Map<string, string>();
+const TEACHER = { sub: "muster", name: "Frau Muster" };
+const OTHER_TEACHER = { sub: "beispiel", name: "Herr Beispiel" };
+const logins = new Map<string, { nonce: string; person: typeof TEACHER }>();
 let isCancelling = false;
+/** Who signs in next. */
+let person = TEACHER;
 let issuer = "";
 /** The same server under the host name of the IDE, so that a frame there gets the cookie. */
 let sameSiteLms = "";
@@ -31,17 +35,18 @@ function base64url(value: object): string {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
 
-function signIdToken(nonce: string): string {
+function signIdToken(code: string): string {
+  const { nonce, person: { sub, name } } = logins.get(code)!;
   const now = Math.floor(Date.now() / 1000);
   const input = `${base64url({ alg: "RS256", kid: "k" })}.${base64url({
     iss: issuer,
     aud: "werkstatt",
     iat: now,
     exp: now + 300,
-    sub: "muster",
+    sub,
     nonce,
-    preferred_username: "muster",
-    name: "Frau Muster",
+    preferred_username: sub,
+    name,
     groups: ["/Teachers"],
   })}`;
   return `${input}.${sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url")}`;
@@ -55,8 +60,8 @@ const signOnServer = http.createServer((req, res) => {
     if (isCancelling) {
       target.searchParams.set("error", "access_denied");
     } else {
-      const code = `c${nonces.size}`;
-      nonces.set(code, url.searchParams.get("nonce")!);
+      const code = `c${logins.size}`;
+      logins.set(code, { nonce: url.searchParams.get("nonce")!, person });
       target.searchParams.set("code", code);
     }
     res.writeHead(302, { Location: target.href }).end();
@@ -78,7 +83,7 @@ const signOnServer = http.createServer((req, res) => {
   req.on("data", (chunk: Buffer) => (body += chunk.toString()));
   req.on("end", () => {
     const code = new URLSearchParams(body).get("code") ?? "";
-    res.end(JSON.stringify({ id_token: signIdToken(nonces.get(code) ?? "") }));
+    res.end(JSON.stringify({ id_token: signIdToken(code) }));
   });
 });
 
@@ -121,7 +126,11 @@ async function createCourse(): Promise<void> {
   });
   const course = await post<{ id: string }>("/courses", COURSE, accessToken);
   for (const task of TASKS) {
-    await post(`/courses/${course.id}/assignments`, task, accessToken);
+    const { id } = await post<{ id: string }>(`/courses/${course.id}/assignments`, task, accessToken);
+    if (TASK_PATH.endsWith(encodeURIComponent(task.slug))) {
+      // Something to grade.
+      await post(`/assignments/${id}/open`, {}, accessToken);
+    }
   }
 }
 
@@ -169,6 +178,34 @@ async function logInToCockpit(page: Page): Promise<void> {
   await expect(cockpitUser(page)).toHaveText("Frau Muster");
   // Neither the address nor the history keeps the one-time code.
   expect(page.url()).toBe(`${base}/cockpit`);
+}
+
+const comment = (page: Page) => page.getByLabel("Feedback-Kommentar");
+
+async function openSpeedGrader(page: Page): Promise<void> {
+  await page.getByRole("combobox", { name: "Aktuelle Aufgabe" }).selectOption({
+    label: "Verkettete Listen",
+  });
+  await page.getByRole("tab", { name: "SpeedGrader" }).click();
+}
+
+async function writeComment(page: Page, text: string): Promise<void> {
+  await openSpeedGrader(page);
+  await comment(page).fill(text);
+}
+
+async function expectNoDraft(page: Page): Promise<void> {
+  await openSpeedGrader(page);
+  await expect(comment(page)).toHaveValue("");
+  await expect(page.getByRole("group", { name: "Nicht gespeicherte Entwürfe" })).toHaveCount(0);
+}
+
+/** Saves although this page is not signed in any more; returns the banner that says so. */
+async function saveSignedOut(page: Page) {
+  await page.getByRole("button", { name: "Feedback speichern" }).click();
+  const expired = page.getByRole("alert");
+  await expect(expired).toContainText("Deine Anmeldung ist abgelaufen");
+  return expired;
 }
 
 // One server for all tests of this file.
@@ -230,6 +267,7 @@ test.describe("School login", () => {
 
   test.beforeEach(() => {
     isCancelling = false;
+    person = TEACHER;
   });
 
   test("teachers reach the cockpit and stay signed in there and in the IDE", async ({ page }) => {
@@ -298,6 +336,90 @@ test.describe("School login", () => {
     await openTask.click();
     await opened;
     await expect(ide.locator(".cm-content").first()).toBeVisible();
+  });
+
+  test("unsaved feedback waits for its account while signing in again in another tab", async ({
+    page,
+    context,
+  }) => {
+    await logInToCockpit(page);
+    test.skip(!(await hasSessionCookie(page)), "This browser keeps no secure cookie from http.");
+    await writeComment(page, "Leerfall fehlt");
+
+    await context.clearCookies();
+    const expired = await saveSignedOut(page);
+    const [other] = await Promise.all([
+      page.waitForEvent("popup"),
+      expired.getByRole("link", { name: "Schul-Login" }).click(),
+    ]);
+    await expect(cockpitUser(other)).toHaveText("Frau Muster");
+    expect(other.url()).toBe(`${base}/cockpit`);
+    await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
+    await expect(expired).toHaveCount(0);
+    await expect(comment(page)).toHaveValue("Leerfall fehlt");
+    await page.getByRole("button", { name: "Feedback speichern" }).click();
+    await expect(page.getByText("Feedback gespeichert.")).toBeVisible();
+    await page.reload();
+    await expect(cockpitUser(page)).toHaveText("Frau Muster");
+
+    // Somebody else signs in in the other tab, before this one notices anything.
+    await writeComment(page, "Nur für Frau Muster");
+    person = OTHER_TEACHER;
+    await other.goto(`${base}/api/v2/auth/oidc/login?redirectTo=/cockpit`);
+    await expect(cockpitUser(other)).toHaveText("Herr Beispiel");
+    await saveSignedOut(page);
+    page.once("dialog", (dialog) => void dialog.dismiss());
+    await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
+    await expect(cockpitUser(page)).toHaveText("Frau Muster");
+    await expect(comment(page)).toHaveValue("Nur für Frau Muster");
+    await assertZeroBrowserStorage(page);
+
+    page.once("dialog", (dialog) => void dialog.accept());
+    await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
+    await expect(cockpitUser(page)).toHaveText("Herr Beispiel");
+    await expect(expired).toHaveCount(0);
+    await page.getByRole("tab", { name: "SpeedGrader" }).click();
+    await expect(page.getByRole("group", { name: "Nicht gespeicherte Entwürfe" })).toHaveCount(0);
+
+    // Not even after coming back.
+    await page.getByRole("button", { name: "Abmelden" }).click();
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    person = TEACHER;
+    await schoolLogin(page).click();
+    await expectNoDraft(page);
+  });
+
+  test("on a shared device, an expired login leaves the text to copy and nothing behind", async ({
+    page,
+  }) => {
+    await page.goto(`${base}/cockpit`);
+    await page.getByRole("checkbox", { name: /Gemeinsames Gerät/ }).check();
+    const asked = page.waitForRequest("**/api/v2/courses");
+    await schoolLogin(page).click();
+    const authorization = (await (await asked).allHeaders())["authorization"]!;
+    await writeComment(page, "Leerfall fehlt");
+    const ended = await fetch(`${base}/api/v2/auth/logout`, {
+      method: "POST",
+      headers: { authorization },
+    });
+    expect(ended.ok).toBe(true);
+
+    // No cookie could bring a login from another tab here, so the page does not send anyone there.
+    const expired = await saveSignedOut(page);
+    await expect(expired).toContainText("Kopiere sie, melde dich dann ab und wieder an.");
+    await expect(expired.getByRole("link")).toHaveCount(0);
+    await expect(expired.getByRole("button", { name: "Weiterarbeiten" })).toHaveCount(0);
+    await expect(comment(page)).toHaveValue("Leerfall fehlt");
+
+    page.once("dialog", (dialog) => void dialog.accept());
+    await page.getByRole("button", { name: "Abmelden" }).click();
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    // The next login is one for a shared device again.
+    await expect(page.getByRole("checkbox", { name: /Gemeinsames Gerät/ })).toBeChecked();
+    await schoolLogin(page).click();
+    await expectNoDraft(page);
+    expect(await page.context().cookies()).toEqual([]);
+    await assertZeroBrowserStorage(page);
   });
 
   test("the iPad app ignores cookies and hands its own login to the windows it opens", async ({

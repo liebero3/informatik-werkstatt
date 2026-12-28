@@ -72,6 +72,37 @@ async function pointBesideEdge(viewport: Locator, label: string, distance: numbe
     }, distance);
 }
 
+/** Opens a workspace with two files of the same content, `erster.json` and `zweiter.json`. */
+async function openTwoFiles(page: Page, moduleKind: string, document: object): Promise<void> {
+  await page.setViewportSize({ width: 1366, height: 768 });
+  await page.goto("/app", { waitUntil: "domcontentloaded" });
+  const loginResponse = page.waitForResponse(/\/api\/v2\/auth\/dev-login$/);
+  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+  const { accessToken } = (await (await loginResponse).json()) as { accessToken: string };
+  const content = JSON.stringify(document);
+  const created = await page.request.post("/api/v2/workspaces", {
+    headers: { authorization: `Bearer ${accessToken}` },
+    data: {
+      title: "Zwei Dateien",
+      moduleKind,
+      files: ["erster.json", "zweiter.json"].map((path) => ({ path, content })),
+    },
+  });
+  expect(created.ok()).toBe(true);
+  await page.evaluate(
+    (route) => {
+      history.pushState(null, "", route);
+      dispatchEvent(new PopStateEvent("popstate"));
+    },
+    `/app/workspace/${((await created.json()) as { id: string }).id}`,
+  );
+}
+
+async function openFile(page: Page, path: string): Promise<void> {
+  await page.getByRole("tab", { name: "Projektdateien" }).click();
+  await page.getByRole("button", { name: path }).click();
+}
+
 test.describe("Automata editor — drawing and editing", () => {
   test("a dragged state stays below the mouse while everything else stands still", async ({
     page,
@@ -352,34 +383,13 @@ test.describe("Automata editor — drawing and editing", () => {
   test("undo steps, selection and results stay with their file, even if another one has the same content", async ({
     page,
   }) => {
-    await page.setViewportSize({ width: 1366, height: 768 });
-    await page.goto("/app", { waitUntil: "domcontentloaded" });
-    const loginResponse = page.waitForResponse(/\/api\/v2\/auth\/dev-login$/);
-    await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
-    const { accessToken } = (await (await loginResponse).json()) as { accessToken: string };
-    const content = JSON.stringify({
+    await openTwoFiles(page, "automata", {
       schema: "oide.automata.v1",
       kind: "dfa",
       alphabet: ["a"],
       states: [{ id: "q0", label: "q0", x: 100, y: 100, isStart: true, isAccepting: true }],
       transitions: [],
     });
-    const created = await page.request.post("/api/v2/workspaces", {
-      headers: { authorization: `Bearer ${accessToken}` },
-      data: {
-        title: "Zwei Automaten",
-        moduleKind: "automata",
-        files: ["automaton.json", "zweiter.json"].map((path) => ({ path, content })),
-      },
-    });
-    expect(created.ok()).toBe(true);
-    await page.evaluate(
-      (route) => {
-        history.pushState(null, "", route);
-        dispatchEvent(new PopStateEvent("popstate"));
-      },
-      `/app/workspace/${((await created.json()) as { id: string }).id}`,
-    );
 
     const states = page.locator('g[role="button"][aria-label^="Zustand "]');
     await expect(states).toHaveCount(1);
@@ -389,11 +399,7 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(states).toHaveCount(1);
     await expect(redoButton(page)).toHaveAttribute("aria-disabled", "false");
 
-    const openFile = async (path: string) => {
-      await page.getByRole("tab", { name: "Projektdateien" }).click();
-      await page.getByRole("button", { name: path }).click();
-    };
-    await openFile("zweiter.json");
+    await openFile(page, "zweiter.json");
     await expect(redoButton(page)).toHaveAttribute("aria-disabled", "true");
     await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
     await expect(states).toHaveCount(1);
@@ -407,13 +413,59 @@ test.describe("Automata editor — drawing and editing", () => {
     await page.getByRole("tab", { name: "Grammatik" }).click();
     const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
     await grammar.fill("S -> b S | ε\n");
-    await openFile("automaton.json");
+    await openFile(page, "erster.json");
     await expect(states.first()).toHaveAttribute("aria-pressed", "false");
     await page.getByRole("tab", { name: "Grammatik" }).click();
     await expect(grammar).not.toHaveValue("S -> b S | ε\n");
     await page.getByRole("tab", { name: "Simulation" }).click();
     await expect(page.getByText(/^Testsuite: /)).toHaveCount(0);
   });
+
+  for (const { moduleKind, document, away, button, target } of [
+    {
+      moduleKind: "automata",
+      document: {
+        schema: "oide.automata.v1",
+        kind: "dfa",
+        alphabet: ["a"],
+        states: [{ id: "q0", label: "q0", x: 100, y: 100, isStart: true, isAccepting: true }],
+        transitions: [],
+      },
+      away: "Umwandlung",
+      button: /^Automat → Reguläre Grammatik/,
+      target: "Grammatik",
+    },
+    {
+      moduleKind: "blocks",
+      document: {
+        schema: "oide.blocks.v1",
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      },
+      away: "Variablen",
+      button: /^Ausführen/,
+      target: "Bühne",
+    },
+  ]) {
+    test(`${moduleKind}: the first click opens the tab „${target}“ in every file`, async ({ page }) => {
+      await openTwoFiles(page, moduleKind, document);
+      const showResult = async () => {
+        await page.getByRole("tab", { name: away }).click();
+        await page.getByRole("button", { name: button }).first().click();
+        await expect(page.getByRole("tab", { name: target })).toHaveAttribute("aria-selected", "true");
+      };
+      await showResult();
+      await showResult();
+      for (const path of ["zweiter.json", "erster.json"]) {
+        await page.getByRole("tab", { name: away }).click();
+        await openFile(page, path);
+        await expect(page.locator('[aria-current="page"]', { hasText: path })).toBeVisible();
+        // A request from the other file must not take effect here
+        await expect(page.getByRole("tab", { name: away })).toHaveAttribute("aria-selected", "true");
+        await showResult();
+      }
+    });
+  }
 
   test("an own drawing comes back after loading an example or converting it", async ({ page }) => {
     const viewport = await openAutomata(page, VIEWPORTS.laptop);

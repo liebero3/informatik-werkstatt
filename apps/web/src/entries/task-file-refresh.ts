@@ -1,5 +1,12 @@
 import type { SaveEngine } from "@oide/client-core";
-import { findWebStartPage, isProgramFile, isStoredWebProject, type ModuleKind, type WorkspaceFile } from "@oide/contracts";
+import {
+  OIDE_API_PREFIX,
+  isStoredWebProject,
+  pickMainProgram,
+  type ModuleKind,
+  type WorkspaceFile,
+  type WorkspaceFileMutationResponse,
+} from "@oide/contracts";
 
 /**
  * Brings the open files in line with the server after the teacher changed read-only files of the
@@ -134,6 +141,28 @@ function finishRescue(
   };
 }
 
+export type StoreCopy = (
+  path: string,
+  content: string,
+) => Promise<WorkspaceFile | "taken" | "failed">;
+
+export type ApiFetch = (path: string, init?: RequestInit) => Promise<Response>;
+
+/** Adds files to a workspace on the server. */
+export function createCopyStore(apiFetch: ApiFetch, workspaceId: string): StoreCopy {
+  const url = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(workspaceId)}/files`;
+  return async (path, content) => {
+    const response = await apiFetch(url, {
+      method: "POST",
+      body: JSON.stringify({ path, content }),
+    }).catch(() => null);
+    if (response?.ok !== true) {
+      return response?.status === 409 ? "taken" : "failed";
+    }
+    return ((await response.json()) as WorkspaceFileMutationResponse).file ?? "failed";
+  };
+}
+
 export interface TaskFileRefreshOptions {
   readonly workspaceId: string;
   readonly server: readonly WorkspaceFile[];
@@ -143,7 +172,7 @@ export interface TaskFileRefreshOptions {
   readonly readFiles: () => readonly WorkspaceFile[];
   readonly show: (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => void;
   /** Stores a new own file on the server. */
-  readonly storeCopy: (path: string, content: string) => Promise<WorkspaceFile | "taken" | "failed">;
+  readonly storeCopy: StoreCopy;
   readonly isStillOpen: () => boolean;
 }
 
@@ -205,9 +234,9 @@ export async function refreshTaskFiles(options: TaskFileRefreshOptions): Promise
   return describeTaskFileChanges({ changedPaths: [...changedPaths], movedAside, unrescuedPaths });
 }
 
-async function storeOwnCopy(
-  item: TaskFileRescue,
-  storeCopy: TaskFileRefreshOptions["storeCopy"],
+export async function storeOwnCopy(
+  item: Pick<TaskFileRescue, "path" | "content">,
+  storeCopy: StoreCopy,
 ): Promise<WorkspaceFile | null> {
   for (let attempt = 1; attempt <= 20; attempt += 1) {
     const copy = await storeCopy(ownCopyPath(item.path, attempt), item.content);
@@ -226,15 +255,10 @@ export function findOwnFile(
   const own = files.filter(
     (file) => file.readOnly !== true && file.hiddenFromStudents !== true,
   );
-  return (
-    // Learners who worked on a stored web project have all their files in there. Otherwise a page is
-    // a better start than its style sheet.
-    (moduleKind === "web"
-      ? (own.find((file) => isStoredWebProject(file.content)) ?? findWebStartPage(own))
-      : undefined) ??
-    own.find((file) => isProgramFile(moduleKind, file.path)) ??
-    own[0]
-  );
+  // Learners who worked on a stored web project have all their files in there.
+  const storedWebProject =
+    moduleKind === "web" ? own.find((file) => isStoredWebProject(file.content)) : undefined;
+  return storedWebProject ?? pickMainProgram(moduleKind, own) ?? own[0];
 }
 
 /** The file learners start in: read-only files are for reference. */

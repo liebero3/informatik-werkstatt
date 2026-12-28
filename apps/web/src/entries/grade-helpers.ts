@@ -133,6 +133,9 @@ export interface ParsedGradeSuccess {
   readonly ok: true;
   readonly engine: GradableEngine;
   readonly passed: boolean;
+  /** Without tests there is no verdict, neither „Bestanden“ nor „Nicht bestanden“. */
+  readonly unchecked: boolean;
+  readonly badgeDe: string;
   readonly summary: string;
   readonly totalTests: number;
   readonly passedTests: number;
@@ -382,10 +385,13 @@ export function buildGradeNextStepDe(
   result: Pick<
     ParsedGradeSuccess,
     "passed" | "tests" | "diagnostics" | "counterexample"
-  >,
+  > & { readonly unchecked?: boolean },
   options: { readonly examMode?: boolean } = {},
 ): string {
   const examMode = options.examMode === true;
+  if (result.unchecked === true) {
+    return "Vergleiche dein Ergebnis selbst mit der Aufgabenstellung.";
+  }
   if (result.passed) {
     return examMode
       ? "Alle freigegebenen Prüfungen sind erfüllt. Prüfe deine Lösung abschließend anhand der Aufgabenstellung."
@@ -856,8 +862,14 @@ export function parseGradeHttpResponse(
       ? obj["counterexample"]
       : undefined;
 
+  // Another file may be open in the editor.
+  const checkedFileDe =
+    typeof obj["checkedFile"] === "string" ? ` · Datei: ${obj["checkedFile"]}` : "";
+
+  const unchecked = obj["unchecked"] === true && !passed;
   const nextStepDe = buildGradeNextStepDe({
     passed,
+    unchecked,
     tests,
     diagnostics,
     ...(counterexample !== undefined ? { counterexample } : {}),
@@ -867,6 +879,14 @@ export function parseGradeHttpResponse(
     ok: true,
     engine,
     passed,
+    unchecked,
+    badgeDe: unchecked
+      ? "Nicht bewertet"
+      : passed
+        ? "Bestanden"
+        : totalTests > 0
+          ? "Nicht bestanden"
+          : "Fehler",
     summary,
     totalTests,
     passedTests,
@@ -876,12 +896,11 @@ export function parseGradeHttpResponse(
     ...(stdout !== undefined ? { stdout } : {}),
     ...(counterexample !== undefined ? { counterexample } : {}),
     durationMs,
-    statusBannerDe: formatGradeSuccessBannerDe(
-      passed,
-      passedTests,
-      totalTests,
-      durationMs,
-    ),
+    // Without test results, only the summary says what happened.
+    statusBannerDe:
+      (totalTests > 0
+        ? formatGradeSuccessBannerDe(passed, passedTests, totalTests, durationMs)
+        : summary) + checkedFileDe,
     nextStepDe,
   };
 }

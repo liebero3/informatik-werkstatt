@@ -578,6 +578,7 @@ export interface WorkbenchShellProps {
   readonly isKeyboardOpen: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
+  /** While the status bar is hidden, the menu shows it as well, and the banner in case of an error. */
   readonly bottomRight?: ComponentChildren;
   readonly topBanner?: ComponentChildren;
   readonly onBugReportClick?: () => void;
@@ -877,6 +878,10 @@ export function WorkbenchShell({
 
   const registerSecondarySlot = useCallback(
     (payload: WorkbenchSecondarySlotPayload | null) => {
+      if (payload === null) {
+        // The view is gone. The next one, e.g. for another file, numbers its focus requests from 1 again.
+        lastHandledFocusSeqRef.current = 0;
+      }
       setSecondarySlotState((prev) => {
         if (payload === null) {
           return prev === null ? prev : null;
@@ -928,6 +933,11 @@ export function WorkbenchShell({
   // Select the module's default secondary tab when its split-slot first registers.
   useEffect(() => {
     if (effectiveSecondarySlot === null) {
+      return;
+    }
+    // The shown file has no output, so there is nothing to see but the editor.
+    if (effectiveSecondarySlot.tabs.length === 0) {
+      setCompactTab("primary");
       return;
     }
     if (slotInitializedModuleRef.current !== module.id) {
@@ -1427,7 +1437,17 @@ export function WorkbenchShell({
                         {overflowActions.length > 0 && (
                           <div class="oide-menu-divider" role="separator" />
                         )}
-                        <div class="oide-menu-status" aria-label="Speicher- und Sitzungsstatus">
+                        <div
+                          class="oide-menu-status"
+                          aria-label="Speicher- und Sitzungsstatus"
+                          onClick={(event) => {
+                            // Its buttons can open a dialog, which must not share Escape with the menu.
+                            if ((event.target as Element).closest("button") !== null) {
+                              setOverflowOpen(false);
+                              overflowTriggerRef.current?.focus();
+                            }
+                          }}
+                        >
                           {menuStatusRows.map((row, index) => (
                             <div key={index} class="oide-menu-status-row">
                               {row}
