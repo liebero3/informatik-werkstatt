@@ -66,6 +66,15 @@ function editor(page: Page, path: string) {
   return page.getByRole("textbox", { name: `Quelltext von ${path}` });
 }
 
+/**
+ * Replaces the text of the open file by keyboard. `fill()` selects without a key press, and an
+ * editor that has just been opened can drop that selection and keep the old text.
+ */
+async function replaceText(page: Page, path: string, text: string): Promise<void> {
+  await editor(page, path).press("ControlOrMeta+a");
+  await page.keyboard.insertText(text);
+}
+
 function heading(page: Page) {
   return page
     .frameLocator('iframe[title^="Web-Vorschau"]')
@@ -90,14 +99,14 @@ test("Web assignment: learners get the files of the teacher and save each one", 
 
   await tabs(page).filter({ hasText: "style.css" }).click();
   const saved = page.waitForResponse((res) => res.request().method() === "PUT");
-  await editor(page, "style.css").fill("h1 { color: rgb(4, 5, 6); }");
+  await replaceText(page, "style.css", "h1 { color: rgb(4, 5, 6); }");
   await expect(heading(page)).toHaveCSS("color", "rgb(4, 5, 6)");
   expect((await saved).status()).toBe(200);
 
   // Adding, deleting and restoring a file.
   await page.getByLabel("Neuer Dateiname").fill("app.js");
   await page.getByRole("button", { name: "+ Datei" }).click();
-  await editor(page, "app.js").fill('document.querySelector("h1").textContent = "Skript läuft";');
+  await replaceText(page, "app.js", 'document.querySelector("h1").textContent = "Skript läuft";');
   await page.getByRole("button", { name: "app.js löschen" }).click();
   // The question names the file, so opening another one does not change the answer.
   await tabs(page).filter({ hasText: "style.css" }).click();
@@ -106,7 +115,7 @@ test("Web assignment: learners get the files of the teacher and save each one", 
   await page.getByRole("button", { name: "Rückgängig", exact: true }).click();
   await expect(editor(page, "app.js")).toContainText("Skript läuft");
   await tabs(page).filter({ hasText: "index.html" }).click();
-  await editor(page, "index.html").fill(PAGE.replace("</body>", '<script src="app.js"></script></body>'));
+  await replaceText(page, "index.html", PAGE.replace("</body>", '<script src="app.js"></script></body>'));
   await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
   await expect(heading(page)).toHaveText("Skript läuft");
 
@@ -152,7 +161,7 @@ test("Web assignment: the preview shows the learner's page, not the read-only ex
   ]);
   await expect(editor(page, "seite.html")).toBeVisible();
   await expect(heading(page)).toHaveText("Meine Seite");
-  await editor(page, "seite.html").fill(pageWith("Neu"));
+  await replaceText(page, "seite.html", pageWith("Neu"));
   await expect(heading(page)).toHaveText("Neu");
   await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
   await expect(heading(page)).toHaveText("Neu");
@@ -173,12 +182,12 @@ test("Web assignment: the preview follows the opened page", async ({ page }) => 
   await tabs(page).filter({ hasText: "aufgabe2.html" }).click();
   await expect(heading(page)).toHaveText("Zwei");
   await expect(page.getByRole("button", { name: "aufgabe2.html löschen" })).toBeVisible();
-  await editor(page, "aufgabe2.html").fill(pageWith("Zweite Seite"));
+  await replaceText(page, "aufgabe2.html", pageWith("Zweite Seite"));
   await expect(heading(page)).toHaveText("Zweite Seite");
 
   // The style sheet belongs to the page that was open before.
   await tabs(page).filter({ hasText: "style.css" }).click();
-  await editor(page, "style.css").fill("h1 { color: rgb(4, 5, 6); }");
+  await replaceText(page, "style.css", "h1 { color: rgb(4, 5, 6); }");
   await expect(heading(page)).toHaveCSS("color", "rgb(4, 5, 6)");
   await expect(heading(page)).toHaveText("Zweite Seite");
   await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
@@ -256,7 +265,7 @@ test("Web: a project stored in index.html stays readable next to the starter fil
 
   await tabs(page).nth(1).click();
   const saved = page.waitForResponse((res) => res.request().method() === "PUT");
-  await editor(page, "style.css").fill("h1 { color: rgb(9, 9, 9); }");
+  await replaceText(page, "style.css", "h1 { color: rgb(9, 9, 9); }");
   expect((await saved).status()).toBe(200);
   const stored = await readStored();
   expect(stored["style.css"]).toBe(STYLE);
