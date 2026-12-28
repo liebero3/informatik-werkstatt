@@ -553,7 +553,11 @@ export class SaveEngine {
     state.clientSeq += 1;
     state.dirty = true;
     state.staleSeqRetries = 0;
-    state.lastFailureKind = null;
+    // A conflict only ends with a decision: until then the server would refuse every save.
+    const isConflict = state.lastFailureKind === "conflict";
+    if (!isConflict) {
+      state.lastFailureKind = null;
+    }
 
     void this.dirtyJournal
       .put({
@@ -569,8 +573,8 @@ export class SaveEngine {
         this.onError?.({ workspaceId, fileId, error });
       });
 
-    if (state.inFlight) {
-      // The running save goes on until nothing is dirty any more.
+    // A running save goes on until nothing is dirty any more.
+    if (state.inFlight || isConflict) {
       return;
     }
 
@@ -593,6 +597,7 @@ export class SaveEngine {
     const state = this.files.get(key);
     if (state !== undefined) {
       state.expectedVersion = newExpectedVersion;
+      state.lastFailureKind = null;
     } else {
       this.registerFile({
         workspaceId,

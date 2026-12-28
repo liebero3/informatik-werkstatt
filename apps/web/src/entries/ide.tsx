@@ -4568,6 +4568,11 @@ function IdeApp() {
     activeWorkspace?.frozen === true ||
     activeFile?.readOnly === true ||
     editorCollabConfig?.role === "navigator";
+  // Neither typing nor the save of another file may hide a conflict that is still open.
+  const shownSaveState =
+    activeWorkspace !== null && saveEngine.getFailureKind(activeWorkspace.id) === "conflict"
+      ? "conflict"
+      : saveState;
   const hasOtherModal =
     bugModalOpen ||
     historyModalOpen ||
@@ -4619,7 +4624,11 @@ function IdeApp() {
   }, []);
 
   const handleManualSave = useCallback(async () => {
-    if (activeWorkspace === null || activeWorkspace.frozen) {
+    if (activeWorkspace === null) {
+      return;
+    }
+    // Late text of a finished exam can still be handed in.
+    if (activeWorkspace.frozen && !saveEngine.hasRetryableDirtyChanges(activeWorkspace.id)) {
       return;
     }
     setSaveState("saving");
@@ -8228,7 +8237,7 @@ function IdeApp() {
                 Nur in dieser Sitzung
               </span>
             ) : (
-              <span>{saveIndicatorLabel(saveState)}</span>
+              <span>{saveIndicatorLabel(shownSaveState)}</span>
             )}
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
@@ -8238,10 +8247,10 @@ function IdeApp() {
             ) : null}
           </>
         }
-        {...(activeWorkspace !== null && (saveState === "error" || saveState === "conflict")
+        {...(activeWorkspace !== null && (shownSaveState === "error" || shownSaveState === "conflict")
           ? {
               statusAction: {
-                labelDe: saveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern",
+                labelDe: shownSaveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern",
                 onSelect: () => void handleManualSave(),
               },
             }
@@ -8371,7 +8380,7 @@ function IdeApp() {
               ? saveEngine.hasPendingOrFailedChanges(activeWorkspace.id)
               : false
           }
-          hasConflict={saveState === "conflict"}
+          hasConflict={shownSaveState === "conflict"}
           listState={historyListState}
           listError={historyListError}
           hasMore={historyHasMore}

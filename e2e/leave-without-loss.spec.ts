@@ -115,6 +115,40 @@ test.describe("No way out of a task loses text", () => {
     await expect(third.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toHaveCount(0);
   });
 
+  test("text of a finished exam can be handed in again after a failed attempt", async ({ page }) => {
+    const cutConnection = await cutConnectionForSaves(page);
+    const title = await openNewAssignment(page, "start = 1\n");
+    await cutConnection();
+    await typeAtStart(page, "KLAUSUR");
+    await expect(saveState(page, "Speicherfehler")).toBeVisible();
+
+    const { id } = await otherDevice(page, title);
+    await page.context().route(/\/api\/v2\/workspaces\/\d+$/, async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), frozen: true } });
+    });
+    let isOnline = false;
+    await page.context().route(SAVE_URL, (route) =>
+      isOnline
+        ? route.fulfill({
+            status: 423,
+            json: {
+              outcome: "exam_late_save",
+              version: 1,
+              contentSha256: "0".repeat(64),
+              showcaseOptOut: false,
+            },
+          })
+        : route.fulfill({ status: 403 }),
+    );
+    const next = await reopenInNewTab(page, `/app/workspace/${id}`);
+    const again = statusBar(next).getByRole("button", { name: "Erneut speichern" });
+    await expect(again).toBeVisible();
+    isOnline = true;
+    await again.click();
+    await expect(saveState(next, "Klausur eingefroren")).toBeVisible();
+  });
+
   test("a conflict shows both versions, survives the tab and keeps the own one", async ({
     page,
   }) => {
@@ -156,12 +190,15 @@ test.describe("No way out of a task loses text", () => {
     await page.keyboard.press("Escape");
     await expect(history).toHaveCount(0);
 
-    // On a phone there is no status bar. The comparison opens without a connection as well.
+    // Typing on does not end the conflict, and the comparison opens without a connection as well.
     await page.route(SAVE_URL, (route) => route.abort("internetdisconnected"));
+    await typeAtStart(page, "MEHR");
+    await expect(saveState(page, "Konflikt")).toBeVisible();
+    // On a phone there is no status bar.
     await page.setViewportSize(VIEWPORTS.smallPhone);
     await assertNoHorizontalOverflow(page, "conflict banner");
     await page.getByRole("button", { name: "Fassungen vergleichen" }).click();
-    await expect(conflictDialog(page)).toBeVisible();
+    await expect(conflictDialog(page)).toContainText("MEHRHIERstart");
     await assertNoHorizontalOverflow(page, "conflict dialog");
     await page.keyboard.press("Escape");
     await page.setViewportSize(VIEWPORTS.desktop);
@@ -173,7 +210,7 @@ test.describe("No way out of a task loses text", () => {
     await typeAtStart(page, "WEITER");
     await expect(saveState(page, "Gespeichert")).toBeVisible();
     const contents = (await other.readFiles()).map((file) => file.content);
-    expect(contents.sort()).toEqual(["HIERstart = 1\n", "WEITERANDERS\n"]);
+    expect(contents.sort()).toEqual(["MEHRHIERstart = 1\n", "WEITERANDERS\n"]);
   });
 
   test("a snapshot is refused while the text on the screen is not saved", async ({ page }) => {

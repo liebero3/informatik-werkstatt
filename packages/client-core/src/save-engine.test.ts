@@ -1333,10 +1333,10 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
-  it("keeps a conflict when sending the text once more fails", async () => {
+  it("keeps a conflict until it is decided, also while typing and without a connection", async () => {
     let isOnline = true;
     const onError = vi.fn();
-    const { engine, requests } = setupEngine(
+    const { engine, requests, pageEvents } = setupEngine(
       async () => {
         if (!isOnline) {
           throw new TypeError("Failed to fetch");
@@ -1350,9 +1350,19 @@ describe("SaveEngine recovery", () => {
     );
     engine.markDirty("ws", "f", "v1");
     await engine.flushAll("ws");
+    engine.markDirty("ws", "f", "v2");
+    const event = new Event("beforeunload", { cancelable: true });
+    pageEvents.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests).toHaveLength(1);
+
     isOnline = false;
     expect((await engine.flushAll("ws")).conflictFileIds).toEqual(["f"]);
-    expect(engine.getFailureKind("ws")).toBe("conflict");
+    expect(engine.getFileState("ws", "f")).toMatchObject({
+      content: "v2",
+      lastFailureKind: "conflict",
+    });
     expect(onError).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(requests).toHaveLength(2);
