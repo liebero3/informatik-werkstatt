@@ -2,6 +2,7 @@ import { StageMode, type CommandBatchPacket } from "@oide/contracts/stage-protoc
 import {
   CommandBatchEncoder,
   GridWorldEngine,
+  MAX_PLOT_SERIES,
   OKABE_ITO_PALETTE,
   PixelCanvasEngine,
   PlotEngine,
@@ -183,10 +184,8 @@ type PyValue =
     }
   | PyNativeVal;
 
-/** Rough cost of one cell that a grid world keeps. */
+/** Rough cost of one cell or item that a grid world keeps. */
 const GRID_CELL_BYTES = 128;
-/** `show()` writes some characters of a label with up to six, for example `\u0001` or `&quot;`. */
-const PLOT_ESCAPE_FACTOR = 6;
 
 const PY_NONE: PyValue = { kind: "none" };
 const PY_TRUE: PyValue = { kind: "bool", value: true };
@@ -2678,8 +2677,7 @@ class PythonVm {
         const title = titleVal?.kind === "str" ? titleVal.value : undefined;
         const xLabel = xLabelVal?.kind === "str" ? xLabelVal.value : undefined;
         const yLabel = yLabelVal?.kind === "str" ? yLabelVal.value : undefined;
-        const bytes = STAGE_OBJECT_BYTES + textBytes(title, xLabel, yLabel) * PLOT_ESCAPE_FACTOR;
-        vm.reserveStageMemory(bytes, line);
+        vm.reserveStageMemory(STAGE_OBJECT_BYTES + textBytes(title, xLabel, yLabel), line);
         const engine = new PlotEngine({
           ...(title !== undefined ? { title } : {}),
           ...(xLabel !== undefined ? { xLabel } : {}),
@@ -2688,7 +2686,7 @@ class PythonVm {
           ...(kwargs.has("height") ? { height: toNumber(kwargs.get("height")!, line) } : {}),
           onBatch: (pkt) => vm.recordStagePacket(pkt),
         });
-        return vm.wrapPlot(engine, bytes);
+        return vm.wrapPlot(engine);
       },
     };
     members.set("Plot", plotCtor);
@@ -2720,8 +2718,9 @@ class PythonVm {
   }
 
   private createGridWorld(doc: GridWorldDocument): PyNativeVal {
+    const cellsAndItems = doc.cells.reduce((sum, cell) => sum + 1 + (cell.items ?? 0), 0);
     this.reserveStageMemory(
-      STAGE_OBJECT_BYTES + doc.cols * doc.rows * GRID_CELL_BYTES,
+      STAGE_OBJECT_BYTES + cellsAndItems * GRID_CELL_BYTES + textBytes(JSON.stringify(doc)),
       this.currentLine,
     );
     const engine = new GridWorldEngine(doc, {
@@ -3097,16 +3096,25 @@ class PythonVm {
     };
   }
 
-  /** `plotBytes` is the memory the plot keeps; every picture of it contains all of that. */
-  private wrapPlot(engine: PlotEngine, plotBytes: number): PyNativeVal {
+  private wrapPlot(engine: PlotEngine): PyNativeVal {
+    let seriesCount = 0;
+    /** The stage shows only so many series; this also limits the size of a picture. */
     const reserveSeries = (points: number, label: PyValue | undefined, line: number): void => {
+      if (++seriesCount > MAX_PLOT_SERIES) {
+        throw new PyRuntimeLimitError(
+          "stage_limit",
+          `Ein Diagramm kann höchstens ${MAX_PLOT_SERIES} Datenreihen zeigen. Vielleicht enthält das Programm eine Endlosschleife.`,
+          line,
+        );
+      }
       const text = label?.kind === "str" ? label.value : undefined;
-      const bytes = RECORD_BYTES + points * PLOT_POINT_BYTES + textBytes(text) * PLOT_ESCAPE_FACTOR;
-      this.reserveStageMemory(bytes, line);
-      plotBytes += bytes;
+      this.reserveStageMemory(RECORD_BYTES + points * PLOT_POINT_BYTES + textBytes(text), line);
     };
-    /** Room for the scene and the SVG; it also keeps both shorter than the longest possible text. */
-    const requirePicture = (line: number): void => this.requireStageMemory(2 * plotBytes, line);
+    const drawSvg = (line: number): string => {
+      const svg = engine.toSvg();
+      this.reserveStageMemory(textBytes(svg), line);
+      return svg;
+    };
     const toNumberArray = (val: PyValue, line: number): number[] =>
       materializeIterable(val, line).map((item) => toNumber(item, line, "Datenwert"));
 
@@ -3205,17 +3213,13 @@ class PythonVm {
             });
           case "show":
             return m("show", (_a, _k, vm, line) => {
-              requirePicture(line);
               engine.commit();
-              const svg = engine.toSvg();
+              const svg = drawSvg(line);
               vm.plotSvg = svg;
               return { kind: "str", value: svg };
             });
           case "to_svg":
-            return m("to_svg", (_a, _k, _vm, line) => {
-              requirePicture(line);
-              return { kind: "str", value: engine.toSvg() };
-            });
+            return m("to_svg", (_a, _k, _vm, line) => ({ kind: "str", value: drawSvg(line) }));
           default:
             return undefined;
         }
@@ -3260,6 +3264,7 @@ class PythonVm {
               const x = toInt(args[0] ?? PY_NONE, line, "x");
               const y = toInt(args[1] ?? PY_NONE, line, "y");
               const tile = (args[2]?.kind === "str" ? args[2].value : "floor") as GridTileName;
+              this.reserveStageMemory(textBytes(tile), line);
               engine.setTile(x, y, tile);
               return PY_NONE;
             });

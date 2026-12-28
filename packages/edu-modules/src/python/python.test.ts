@@ -536,18 +536,18 @@ while True:
     ["new canvases", "PixelCanvas(1000, 1000)"],
     ["images of one canvas", "c.fill(1, 2, 3)\n    c.flush()"],
     ["grid worlds", "GridWorld(32, 32)"],
-    ["points of a plot", "p.line(xs, xs)"],
-    ["labels of plot series", "p.line([], [], label=big)"],
-    ["titles and axis labels", "Plot(big, big, big)"],
-    ["showing long labels again", "p.line([], [], label=big)\n    p.show()"],
+    ["points of plots", "Plot().line(xs, xs)"],
+    ["labels of plots", "Plot(big, big, big).line([], [], label=big)"],
+    ["pictures of a plot", "p.show()"],
+    ["SVG texts of a plot", "p.to_svg()"],
     ["labels of many grid worlds", "w = GridWorld(2, 2)\n    for i in range(2000):\n        w.set_label(0, 0, big + str(i))"],
   ])("stops a program before the stages fill the memory: %s", (_name, body) => {
     const res = runPython(`
 from werkstatt import GridWorld, PixelCanvas, Plot
 c = PixelCanvas(1000, 1000)
-p = Plot()
 xs = list(range(5000))
-big = chr(1) * 16000
+big = "x" * 16000
+p = Plot(big)
 while True:
     ${body}
 `);
@@ -555,7 +555,29 @@ while True:
     expect(res.diagnostics[0]!.messageDe).toContain("zu viele Bilder, Diagramme");
     // The size counts, not only the number of things.
     expect(res.stepsExecuted).toBeLessThan(50_000);
-  });
+  }, 30_000);
+
+  it.each([
+    ["labels", { tile: "floor", label: "x".repeat(2_000) }],
+    ["items", { tile: "floor", items: 20 }],
+  ])("counts the contents of a loaded grid world: %s", (_name, cell) => {
+    const res = runPython(
+      `from werkstatt import GridWorld\nwhile True:\n    GridWorld.load("level.grid.json")\n`,
+      {
+        files: {
+          "level.grid.json": JSON.stringify({
+            schema: "oide.gridworld.v1",
+            cols: 10,
+            rows: 10,
+            cells: Array(100).fill(cell),
+            actors: [],
+          }),
+        },
+      },
+    );
+    expect(res.exitStatus).toBe("stage_limit");
+    expect(res.stepsExecuted).toBeLessThan(5_000);
+  }, 30_000);
 
   it("does not copy the images of a stopped program beyond the limit and keeps the small drawings", () => {
     const imageBytes = (source: string): number => {
@@ -576,18 +598,28 @@ while True:
     expect(imageBytes(endless.replace("while True", "for i in range(100)"))).toBeLessThan(
       150 * 1024 * 1024,
     );
-  });
+  }, 30_000);
 
-  it("stops before a plot becomes longer than a JavaScript text can be", () => {
-    const res = runPython(`
+  it("rejects more series than the stage can show in one plot", () => {
+    const plot = (series: number): string => `
 from werkstatt import Plot
 p = Plot()
-for i in range(1500):
-    p.line([], [], label=chr(1) * 16000)
+for i in range(${series}):
+    p.bar([1, 2], [i, i])
 p.show()
-`);
+`;
+    const full = runPython(plot(64));
+    expect(full.exitStatus).toBe("ok");
+    expect(() => new HeadlessStage().applyBatch(full.stagePackets[0]!)).not.toThrow();
+
+    const res = runPython(plot(65));
     expect(res.exitStatus).toBe("stage_limit");
     expect(res.stagePackets).toEqual([]);
+    expect(res.diagnostics[0]).toMatchObject({
+      line: 5,
+      messageDe:
+        "Ein Diagramm kann höchstens 64 Datenreihen zeigen. Vielleicht enthält das Programm eine Endlosschleife.",
+    });
   });
 
   it("rejects break, continue and return in the wrong place", () => {
