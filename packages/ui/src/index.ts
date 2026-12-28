@@ -28,7 +28,6 @@ export * from "./components/glossary-data.js";
 export * from "./components/GlossaryDrawer.js";
 export * from "./components/EditorSettingsControls.js";
 export * from "./components/CommandPalette.js";
-export { DialogBox } from "./components/DialogBox.js";
 export * from "./components/ShortcutHelpModal.js";
 export * from "./components/WorkshopSkeleton.js";
 export * from "./components/EmptyState.js";
