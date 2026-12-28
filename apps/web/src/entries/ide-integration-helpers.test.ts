@@ -6,6 +6,7 @@ import type {
 } from "@oide/contracts";
 import {
   applyUpdatedWebProjectFiles,
+  beamerOptOutAfterEdit,
   buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
@@ -14,6 +15,17 @@ import {
   offsetToLineColumn,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+
+describe("beamerOptOutAfterEdit", () => {
+  it("keeps the setting for separate web files and reads it from a stored project", () => {
+    expect(beamerOptOutAfterEdit("web", "<h1></h1>", true)).toBe(true);
+    expect(beamerOptOutAfterEdit("web", "<h1></h1>", false)).toBe(false);
+    const stored = (showcaseOptOut: boolean) =>
+      JSON.stringify({ schema: "oide.web.v1", meta: { showcaseOptOut } });
+    expect(beamerOptOutAfterEdit("web", stored(true), false)).toBe(true);
+    expect(beamerOptOutAfterEdit("web", stored(false), true)).toBe(false);
+  });
+});
 
 describe("buildPythonDataFiles", () => {
   it("passes the JSON files that the grader would pass, without hidden ones", () => {
@@ -86,6 +98,40 @@ describe("ide-integration-helpers", () => {
       });
 
       expect(files.every((f) => f.readOnly === true)).toBe(true);
+    });
+
+    it("locks a damaged web project, so that replacing leaves it alone", () => {
+      const file = (id: string, path: string, content: string): WorkspaceFile => ({
+        id,
+        path,
+        content,
+        version: 1,
+        contentSha256: "a".repeat(64),
+        updatedAt: "2026-12-12T10:00:00.000Z",
+      });
+      const damagedDocs = [
+        SAMPLE_WEB_DOC.slice(0, -5),
+        SAMPLE_WEB_DOC.replace('"entryHtml": "index.html"', '"entryHtml": "fehlt.html"'),
+      ];
+      for (const damaged of damagedDocs) {
+        const files = buildSearchableProjectFiles({
+          moduleKind: "web",
+          source: damaged,
+          activeFilePath: "project.web.json",
+          activeFileId: "f1",
+          workspaceFiles: [
+            file("f1", "project.web.json", damaged),
+            file("f2", "style.css", "h1 {}"),
+          ],
+          guestJavaFiles: [],
+          isWorkspaceFrozen: false,
+        });
+        expect(files.map((f) => [f.path, f.isLocked === true])).toEqual([
+          ["project.web.json", true],
+          ["style.css", false],
+        ]);
+        expect(applyUpdatedWebProjectFiles(damaged, files)).toBeNull();
+      }
     });
 
     it("merges unsaved RAM edits for the active workspace file and excludes hidden tests", () => {

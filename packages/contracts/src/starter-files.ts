@@ -42,6 +42,14 @@ export function hasEditableProgram(
   );
 }
 
+/**
+ * Whether a file holds a whole web project (`oide.web.v1`) instead of a single page, style sheet or
+ * script. Also true for a damaged project, which must not be mistaken for a normal text file.
+ */
+export function isStoredWebProject(content: string): boolean {
+  return /^\s*\{[^]*"schema"\s*:\s*"oide\.web\.v1"/.test(content);
+}
+
 /** The closing sign is optional: searching for a missing one again and again takes minutes. */
 const JAVA_TEXT_AND_COMMENTS =
   /"""(?:\\[\s\S]|[^\\])*?(?:"""|\\?$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g;

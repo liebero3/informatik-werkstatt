@@ -1,5 +1,7 @@
+import { hasModuleOptOut } from "@oide/edu-modules/meta";
 import {
   isPythonDataFile,
+  isStoredWebProject,
   type CollabParticipant,
   type ModuleKind,
   type WorkspaceFile,
@@ -26,6 +28,14 @@ export function buildPythonDataFiles(
       .filter((f) => f.hiddenFromStudents !== true && isPythonDataFile(f.path))
       .map((f) => [f.path, f.content]),
   );
+}
+
+/**
+ * Whether the Beamer opt-out is on after an edit led to `source`. HTML, CSS and JavaScript
+ * files carry no mark for it, so the setting of the workspace stays.
+ */
+export function beamerOptOutAfterEdit(kind: ModuleKind, source: string, current: boolean): boolean {
+  return kind === "web" && !isStoredWebProject(source) ? current : hasModuleOptOut(kind, source);
 }
 
 interface RawWebProjectFile {
@@ -76,6 +86,11 @@ function tryParseWebProjectDoc(source: string): RawWebProjectDoc | null {
             : "text/plain",
         content: (entry as { content: string }).content,
       });
+    }
+    // The web view shows such a project as damaged and leaves it alone.
+    const paths = new Set(files.map((f) => f.path));
+    if (paths.size !== files.length || !paths.has((parsed as { entryHtml: string }).entryHtml)) {
+      return null;
     }
     const meta = (parsed as { meta?: unknown }).meta;
     return {
@@ -142,7 +157,10 @@ export function buildSearchableProjectFiles(
       .map((f) => ({
         path: f.path,
         content: f.id === activeFileId ? source : f.content,
-        ...(f.readOnly === true ? { isLocked: true, readOnly: true } : {}),
+        // The web view shows a damaged project, or one next to separate files, read-only.
+        ...(f.readOnly === true || (moduleKind === "web" && isStoredWebProject(f.content))
+          ? { isLocked: true, readOnly: true }
+          : {}),
         ...(isWorkspaceFrozen ? { readOnly: true } : {}),
       }));
   }

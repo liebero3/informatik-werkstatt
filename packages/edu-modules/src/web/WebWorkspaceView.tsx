@@ -3,9 +3,11 @@ import type { ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
   CodeEditorCm6,
+  createSizeLimit,
   EyeIcon,
   formatRunTooltipDe,
   isRunShortcutEvent,
+  LockIcon,
   PlayIcon,
   resolveEditorLanguage,
   RUN_SHORTCUT_ARIA,
@@ -18,22 +20,38 @@ import {
 } from "@oide/ui";
 import {
   MAX_WEB_FILES,
+  MAX_WEB_FILE_BYTES,
   createSandboxHandshakeConfig,
   inferMimeTypeFromPath,
+  isHtmlPath,
   normalizeWebFilePath,
-  parseWebProjectDocument,
+  openWebProject,
   resolveSandboxUrl,
   serializeWebProjectDocument,
   type WebProjectDocument,
   type WebProjectFile,
+  type WebWorkspaceFile,
 } from "./web-doc.js";
 import { WEB_PRESETS, getWebPreset, type WebPresetId } from "./examples.js";
 
 export interface WebWorkspaceViewProps {
+  /** Text of the open file: a whole project (`oide.web.v1`) or one file of `files`. */
   readonly source: string;
+  /** All files of the workspace. Without them, `source` is the only one. */
+  readonly files?: readonly WebWorkspaceFile[];
+  /** Path of the open file within `files`. */
+  readonly activeFilePath?: string;
+  readonly onSelectFile?: (path: string) => void;
+  /**
+   * Missing if files cannot be added or deleted. Both reject with a German message or, without a
+   * connection, with a `TypeError`.
+   */
+  readonly onCreateFile?: (path: string, content: string) => Promise<void>;
+  readonly onDeleteFile?: (path: string) => Promise<void>;
   readonly theme?: ThemeId;
   /** Workspace identity; a change ends the running page even if both projects have equal files. */
   readonly sessionKey?: string;
+  /** The open file must not be changed. */
   readonly readOnly?: boolean;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
@@ -421,6 +439,11 @@ type PendingConfirmAction =
  */
 export function WebWorkspaceView({
   source,
+  files,
+  activeFilePath,
+  onSelectFile,
+  onCreateFile,
+  onDeleteFile,
   theme = "light",
   sessionKey,
   readOnly = false,
@@ -435,24 +458,35 @@ export function WebWorkspaceView({
   const focusSeqRef = useRef<number>(0);
   const [focusTabRequest, setFocusTabRequest] =
     useState<WorkbenchSecondaryTabFocusRequest | null>(null);
-  const parsed = useMemo(() => {
-    try {
-      return { doc: parseWebProjectDocument(source), error: null as string | null };
-    } catch (err) {
-      return {
-        doc: getWebPreset("business-card").document,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }, [source]);
-
-  const doc = parsed.doc;
+  /** The preview stays with this page while a style sheet or script is open. */
+  const openedPageRef = useRef<string | undefined>(undefined);
+  if (activeFilePath !== undefined && isHtmlPath(activeFilePath)) {
+    openedPageRef.current = activeFilePath;
+  }
+  const openedPage = openedPageRef.current;
+  const { doc, startPage, stored, readOnlyPaths, isDamaged } = useMemo(
+    () => openWebProject(source, activeFilePath, files, openedPage),
+    [activeFilePath, files, openedPage, source],
+  );
   const docRef = useRef<WebProjectDocument>(doc);
   docRef.current = doc;
 
-  const [activePath, setActivePath] = useState<string>(doc.entryHtml);
-  const [newFileName, setNewFileName] = useState<string>("");
+  // Separate files are selected by the parent, files inside a stored project only here.
+  const [storedActivePath, setStoredActivePath] = useState<string>(doc.entryHtml);
+  const activePath = stored === null ? activeFilePath : storedActivePath;
   const [fileError, setFileError] = useState<string | null>(null);
+  const selectFile = useCallback(
+    (path: string) => {
+      setFileError(null);
+      if (stored === null) {
+        onSelectFile?.(path);
+      } else {
+        setStoredActivePath(path);
+      }
+    },
+    [onSelectFile, stored],
+  );
+  const [newFileName, setNewFileName] = useState<string>("");
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("desktop");
   const [viewportRotated, setViewportRotated] = useState<boolean>(false);
   const [viewportScaleMode, setViewportScaleMode] = useState<ViewportScaleMode>("fit");
@@ -500,6 +534,17 @@ export function WebWorkspaceView({
   const effectiveActiveFile = useMemo(() => {
     return doc.files.find((f) => f.path === activePath) ?? doc.files[0]!;
   }, [activePath, doc.files]);
+
+  const isActiveReadOnly = readOnly || readOnlyPaths.has(effectiveActiveFile.path);
+  const canAddFiles = stored === null ? onCreateFile !== undefined : !readOnly;
+  const canDeleteFile = (file: WebProjectFile): boolean =>
+    file.path !== startPage &&
+    !readOnlyPaths.has(file.path) &&
+    (stored !== null
+      ? !readOnly
+      : // One file to work in has to remain.
+        onDeleteFile !== undefined &&
+        doc.files.some((f) => f !== file && !readOnlyPaths.has(f.path)));
 
   // Forward active CodeEditorApi to parent (<CodeSymbolBar> #103) and apply pending console jumps (#123)
   const handleEditorReady = useCallback(
@@ -789,25 +834,36 @@ export function WebWorkspaceView({
     [clearConsole, restartSandbox, sendRenderToSandbox],
   );
 
-  // A source that was not edited here is another project or version. The layout effect runs
-  // before the next keystroke can replace `ownSourceRef`.
-  const ownSourceRef = useRef<string | null>(null);
+  // Files that were not edited here are another project or version. Another page also starts anew.
+  // The layout effect runs before the next keystroke can replace `ownDocRef`.
+  const ownDocRef = useRef<WebProjectDocument | null>(null);
   const previousRef = useRef({ doc, sessionKey });
   useLayoutEffect(() => {
     const previous = previousRef.current;
     previousRef.current = { doc, sessionKey };
-    const sessionChanged = previous.sessionKey !== sessionKey;
-    if (!sessionChanged && source === ownSourceRef.current) {
+    const own = ownDocRef.current;
+    // Equal files in one workspace mean that only another file was opened or metadata such as the
+    // Beamer opt-out was changed.
+    if (
+      previous.sessionKey === sessionKey &&
+      (hasSameFiles(previous.doc, doc) || (own !== null && hasSameFiles(own, doc)))
+    ) {
       return;
     }
-    ownSourceRef.current = null;
-    // Equal files in one workspace mean that only metadata such as the Beamer opt-out was changed.
-    if (sessionChanged || !hasSameFiles(previous.doc, doc)) {
-      resetPreview(doc);
-    }
-  }, [doc, resetPreview, sessionKey, source]);
+    ownDocRef.current = null;
+    resetPreview(doc);
+  }, [doc, resetPreview, sessionKey]);
 
-  const commitDoc = useCallback(
+  /** Shows the open file with a new text. */
+  const commitSource = useCallback(
+    (nextSource: string) => {
+      ownDocRef.current = openWebProject(nextSource, activeFilePath, files, openedPage).doc;
+      onChange?.(nextSource);
+    },
+    [activeFilePath, files, onChange, openedPage],
+  );
+
+  const commitStored = useCallback(
     (nextDoc: WebProjectDocument) => {
       // Preserve Beamer-Opt-Out flag across edits & preset switches
       const preserved: WebProjectDocument =
@@ -820,28 +876,86 @@ export function WebWorkspaceView({
               },
             }
           : nextDoc;
-      const nextSource = serializeWebProjectDocument(preserved);
-      ownSourceRef.current = nextSource;
-      onChange?.(nextSource);
+      commitSource(serializeWebProjectDocument(preserved));
     },
-    [doc.meta?.showcaseOptOut, onChange],
+    [commitSource, doc.meta?.showcaseOptOut],
   );
 
   const handleEditContent = useCallback(
     (nextContent: string) => {
-      if (readOnly) {
+      if (isActiveReadOnly) {
         return;
       }
-      const nextFiles = doc.files.map((f) =>
+      setFileError(null);
+      if (stored === null) {
+        commitSource(nextContent);
+        return;
+      }
+      const nextFiles = stored.files.map((f) =>
         f.path === effectiveActiveFile.path ? { ...f, content: nextContent } : f,
       );
-      commitDoc({ ...doc, files: nextFiles });
+      commitStored({ ...stored, files: nextFiles });
     },
-    [commitDoc, doc, effectiveActiveFile.path, readOnly],
+    [commitSource, commitStored, effectiveActiveFile.path, isActiveReadOnly, stored],
   );
 
-  const handleAddFile = useCallback(() => {
-    if (readOnly) {
+  const sizeLimit = useMemo(
+    () => [
+      createSizeLimit(MAX_WEB_FILE_BYTES, () =>
+        setFileError(
+          `Nicht übernommen: Eine Datei darf höchstens ${MAX_WEB_FILE_BYTES / 1024} KB groß sein. Verkleinere zum Beispiel das Bild.`,
+        ),
+      ),
+    ],
+    [],
+  );
+
+  /** Adds or deletes a file that is stored on its own; only one such request runs at a time. */
+  const fileRequestRunningRef = useRef<boolean>(false);
+  const requestFileChange = useCallback(
+    async (request: () => Promise<void>, nextFiles: readonly WebProjectFile[]) => {
+      if (fileRequestRunningRef.current) {
+        return false;
+      }
+      fileRequestRunningRef.current = true;
+      ownDocRef.current = openWebProject(source, activeFilePath, nextFiles, openedPage).doc;
+      try {
+        await request();
+        return true;
+      } catch (err) {
+        setFileError(
+          err instanceof TypeError || !(err instanceof Error)
+            ? "Der Server ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal."
+            : err.message,
+        );
+        return false;
+      } finally {
+        fileRequestRunningRef.current = false;
+      }
+    },
+    [activeFilePath, openedPage, source],
+  );
+
+  const addFile = useCallback(
+    async (file: WebProjectFile): Promise<boolean> => {
+      if (stored === null) {
+        return (
+          onCreateFile !== undefined &&
+          (await requestFileChange(
+            () => onCreateFile(file.path, file.content),
+            [...doc.files, file],
+          ))
+        );
+      }
+      setStoredActivePath(file.path);
+      commitStored({ ...stored, files: [...stored.files, file] });
+      return true;
+    },
+    [commitStored, doc.files, onCreateFile, requestFileChange, stored],
+  );
+
+  const handleAddFile = useCallback(async () => {
+    if (!canAddFiles) {
       return;
     }
     setFileError(null);
@@ -859,66 +973,59 @@ export function WebWorkspaceView({
       setFileError(`Datei „${normalized}“ existiert bereits.`);
       return;
     }
-    const nextDoc: WebProjectDocument = {
-      ...doc,
-      files: [
-        ...doc.files,
-        {
-          path: normalized,
-          mimeType: inferMimeTypeFromPath(normalized),
-          content: "",
-        },
-      ],
-    };
-    setNewFileName("");
-    setActivePath(normalized);
-    commitDoc(nextDoc);
-  }, [commitDoc, doc, newFileName, readOnly]);
+    const added = await addFile({
+      path: normalized,
+      mimeType: inferMimeTypeFromPath(normalized),
+      content: "",
+    });
+    if (added) {
+      setNewFileName("");
+    }
+  }, [addFile, canAddFiles, doc.files, newFileName]);
 
-  const executeDeleteFile = useCallback(
-    (pathToDelete: string) => {
-      if (readOnly || pathToDelete === doc.entryHtml || doc.files.length <= 1) {
-        return;
-      }
-      const target = doc.files.find((f) => f.path === pathToDelete) ?? null;
-      const remaining = doc.files.filter((f) => f.path !== pathToDelete);
-      if (activePath === pathToDelete) {
-        setActivePath(doc.entryHtml);
-      }
-      setPendingConfirm(null);
-      setLastDeletedFile(target);
-      commitDoc({ ...doc, files: remaining });
-    },
-    [activePath, commitDoc, doc, readOnly],
-  );
-
-  const handleRequestDeleteFile = useCallback(
-    (pathToDelete: string) => {
-      if (readOnly || pathToDelete === doc.entryHtml || doc.files.length <= 1) {
-        return;
-      }
-      setFileError(null);
-      setPendingConfirm({ kind: "delete-file", path: pathToDelete });
-    },
-    [doc.entryHtml, doc.files.length, readOnly],
-  );
-
-  const handleUndoDeleteFile = useCallback(() => {
-    if (readOnly || lastDeletedFile === null) {
+  const executeDeleteFile = async (pathToDelete: string) => {
+    setPendingConfirm(null);
+    const target = doc.files.find((f) => f.path === pathToDelete);
+    if (target === undefined || !canDeleteFile(target)) {
       return;
     }
+    if (stored === null) {
+      const deleted =
+        onDeleteFile !== undefined &&
+        (await requestFileChange(
+          () => onDeleteFile(pathToDelete),
+          doc.files.filter((f) => f !== target),
+        ));
+      if (deleted) {
+        setLastDeletedFile(target);
+      }
+      return;
+    }
+    if (storedActivePath === pathToDelete) {
+      setStoredActivePath(stored.entryHtml);
+    }
+    setLastDeletedFile(target);
+    commitStored({ ...stored, files: stored.files.filter((f) => f.path !== pathToDelete) });
+  };
+
+  const handleRequestDeleteFile = useCallback((pathToDelete: string) => {
+    setFileError(null);
+    setPendingConfirm({ kind: "delete-file", path: pathToDelete });
+  }, []);
+
+  const handleUndoDeleteFile = useCallback(async () => {
+    if (!canAddFiles || lastDeletedFile === null) {
+      return;
+    }
+    setFileError(null);
     if (doc.files.some((f) => f.path === lastDeletedFile.path)) {
       setLastDeletedFile(null);
       return;
     }
-    const restored = lastDeletedFile;
-    setLastDeletedFile(null);
-    setActivePath(restored.path);
-    commitDoc({
-      ...doc,
-      files: [...doc.files, restored],
-    });
-  }, [commitDoc, doc, lastDeletedFile, readOnly]);
+    if (await addFile(lastDeletedFile)) {
+      setLastDeletedFile(null);
+    }
+  }, [addFile, canAddFiles, doc.files, lastDeletedFile]);
 
   const executeLoadPreset = useCallback(
     (presetId: WebPresetId) => {
@@ -926,11 +1033,11 @@ export function WebWorkspaceView({
       setFileError(null);
       setPendingConfirm(null);
       setLastDeletedFile(null);
-      setActivePath(preset.document.entryHtml);
+      setStoredActivePath(preset.document.entryHtml);
       resetPreview(preset.document);
-      commitDoc(preset.document);
+      commitStored(preset.document);
     },
-    [commitDoc, resetPreview],
+    [commitStored, resetPreview],
   );
 
   const handleRequestLoadPreset = useCallback(
@@ -938,7 +1045,7 @@ export function WebWorkspaceView({
       if (readOnly) {
         return;
       }
-      if (isUnmodifiedWebPreset(doc)) {
+      if (isUnmodifiedWebPreset(stored ?? doc)) {
         executeLoadPreset(presetId);
         return;
       }
@@ -950,7 +1057,7 @@ export function WebWorkspaceView({
         labelDe: preset.labelDe,
       });
     },
-    [doc, executeLoadPreset, readOnly],
+    [doc, executeLoadPreset, readOnly, stored],
   );
 
   const handleJumpToConsoleLocation = useCallback(
@@ -965,10 +1072,10 @@ export function WebWorkspaceView({
         editorApiRef.current.jumpToPosition(targetLine, targetCol, { focus: true });
       } else {
         pendingJumpRef.current = { path: filePath, line: targetLine, col: targetCol };
-        setActivePath(filePath);
+        selectFile(filePath);
       }
     },
-    [effectiveActiveFile.path],
+    [effectiveActiveFile.path, selectFile],
   );
 
   const handleFocusConsoleTab = useCallback(() => {
@@ -1000,11 +1107,14 @@ export function WebWorkspaceView({
   }, [restartSandbox, sandboxStatus, sendRenderToSandbox]);
 
   const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
-  const javaScriptHint = stoppedByLoop
-    ? "Angehalten: vermutlich Endlosschleife"
-    : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, doc))
-      ? "JavaScript startet erst mit „Ausführen“"
-      : null;
+  const previewHint =
+    doc.entryHtml === ""
+      ? "Für die Vorschau fehlt eine HTML-Datei, zum Beispiel index.html"
+      : stoppedByLoop
+        ? "Angehalten: vermutlich Endlosschleife"
+        : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, doc))
+          ? "JavaScript startet erst mit „Ausführen“"
+          : null;
 
   const activeLanguage = useMemo(
     () => resolveEditorLanguage({ filePath: effectiveActiveFile.path }),
@@ -1133,13 +1243,13 @@ export function WebWorkspaceView({
             </button>
           ) : null}
 
-          {javaScriptHint !== null ? (
+          {previewHint !== null ? (
             <span
               role="status"
               class="oide-toolbar-meta"
               style={{ color: stoppedByLoop ? "var(--oide-danger)" : "var(--oide-fg-muted)" }}
             >
-              {javaScriptHint}
+              {previewHint}
             </span>
           ) : null}
 
@@ -1252,7 +1362,7 @@ export function WebWorkspaceView({
       handshake.iframeUrl,
       handshake.nonce,
       isSplitSlot,
-      javaScriptHint,
+      previewHint,
       restartSandbox,
       runTooltip,
       sandboxStatus,
@@ -1300,7 +1410,7 @@ export function WebWorkspaceView({
                     : "Verbinde…"}
             </span>
             <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
-              Startdatei: <code>{doc.entryHtml}</code> · {doc.files.length} Datei(en)
+              Startdatei: <code>{doc.entryHtml || "fehlt"}</code> · {doc.files.length} Datei(en)
             </span>
           </div>
 
@@ -1546,27 +1656,30 @@ export function WebWorkspaceView({
           </button>
         ) : null}
 
-        <select
-          aria-label="Web-Vorlage auswählen"
-          class="oide-select oide-toolbar-select"
-          disabled={readOnly}
-          value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
-          onChange={(e) => {
-            const nextVal = e.currentTarget.value;
-            if (nextVal.length > 0) {
-              handleRequestLoadPreset(nextVal as WebPresetId);
-            }
-          }}
-        >
-          <option value="">Vorlage laden…</option>
-          {WEB_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.labelDe}
-            </option>
-          ))}
-        </select>
+        {/* A template replaces all files at once, which only a stored project can take. */}
+        {stored !== null ? (
+          <select
+            aria-label="Web-Vorlage auswählen"
+            class="oide-select oide-toolbar-select"
+            disabled={readOnly}
+            value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
+            onChange={(e) => {
+              const nextVal = e.currentTarget.value;
+              if (nextVal.length > 0) {
+                handleRequestLoadPreset(nextVal as WebPresetId);
+              }
+            }}
+          >
+            <option value="">Vorlage laden…</option>
+            {WEB_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.labelDe}
+              </option>
+            ))}
+          </select>
+        ) : null}
 
-        {!readOnly ? (
+        {canAddFiles ? (
           <div style={{ display: "inline-flex", gap: "4px", marginLeft: "auto", flexShrink: 0 }}>
             <input
               type="text"
@@ -1578,7 +1691,7 @@ export function WebWorkspaceView({
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  handleAddFile();
+                  void handleAddFile();
                 }
               }}
               style={{ width: "110px" }}
@@ -1586,7 +1699,7 @@ export function WebWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact"
-              onClick={handleAddFile}
+              onClick={() => void handleAddFile()}
             >
               + Datei
             </button>
@@ -1633,7 +1746,7 @@ export function WebWorkspaceView({
                 if (pendingConfirm.kind === "preset") {
                   executeLoadPreset(pendingConfirm.presetId);
                 } else {
-                  executeDeleteFile(pendingConfirm.path);
+                  void executeDeleteFile(pendingConfirm.path);
                 }
               }}
             >
@@ -1662,7 +1775,7 @@ export function WebWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact"
-              onClick={handleUndoDeleteFile}
+              onClick={() => void handleUndoDeleteFile()}
             >
               Rückgängig
             </button>
@@ -1678,7 +1791,7 @@ export function WebWorkspaceView({
         </div>
       ) : null}
 
-      {parsed.error !== null || fileError !== null ? (
+      {isDamaged || fileError !== null ? (
         <div
           role="alert"
           class="oide-card--error"
@@ -1688,7 +1801,8 @@ export function WebWorkspaceView({
             borderBottom: "1px solid var(--oide-border)",
           }}
         >
-          {fileError ?? `Ungültiges Web-Projekt (${parsed.error}) — Standard-Vorlage geladen.`}
+          {fileError ??
+            "Dieses Web-Projekt ist beschädigt und lässt sich nicht öffnen. Du siehst den gespeicherten Text, er bleibt unverändert."}
         </div>
       ) : null}
 
@@ -1704,9 +1818,19 @@ export function WebWorkspaceView({
                 role="tab"
                 aria-selected={isActive}
                 class="oide-tab"
-                onClick={() => setActivePath(file.path)}
+                onClick={() => selectFile(file.path)}
               >
                 {file.path}
+                {readOnlyPaths.has(file.path) ? (
+                  <span
+                    role="img"
+                    aria-label="schreibgeschützt"
+                    title="schreibgeschützt"
+                    style={{ marginLeft: "6px" }}
+                  >
+                    <LockIcon size={12} />
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -1721,7 +1845,7 @@ export function WebWorkspaceView({
               onChange={(e) => {
                 const nextPath = e.currentTarget.value;
                 if (nextPath.length > 0) {
-                  setActivePath(nextPath);
+                  selectFile(nextPath);
                 }
               }}
             >
@@ -1733,7 +1857,7 @@ export function WebWorkspaceView({
             </select>
           ) : null}
 
-          {!readOnly && effectiveActiveFile.path !== doc.entryHtml ? (
+          {canDeleteFile(effectiveActiveFile) ? (
             <button
               type="button"
               class="oide-btn oide-btn--compact"
@@ -1756,7 +1880,8 @@ export function WebWorkspaceView({
           theme={theme}
           language={activeLanguage}
           filePath={effectiveActiveFile.path}
-          readOnly={readOnly}
+          readOnly={isActiveReadOnly}
+          extraExtensions={sizeLimit}
           ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
           {...(fontSizePx !== undefined ? { fontSizePx } : {})}
           {...(wordWrap !== undefined ? { wordWrap } : {})}
