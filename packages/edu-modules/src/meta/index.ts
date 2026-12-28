@@ -1,4 +1,6 @@
 import type { ModuleKind } from "@oide/contracts";
+import type { AutomatonDocument } from "../automata/engine.js";
+import type { BlockProgramDocument } from "../blocks/ast.js";
 import { hasWebOptOut, setWebOptOut } from "../web/web-doc.js";
 
 export { createDefaultJavaClassContent, JAVA_FILE_NAME_RE } from "./java-file-name.js";
@@ -243,20 +245,40 @@ function setStruktogrammTopLevelOptOut(source: string, optOut: boolean): string 
   }
 }
 
+/** Nothing drawn yet. The first state a learner adds becomes the start state. */
+export const EMPTY_AUTOMATON: AutomatonDocument = {
+  schema: "oide.automata.v1",
+  kind: "dfa",
+  alphabet: [],
+  states: [],
+  transitions: [],
+};
+
+export const EMPTY_BLOCK_PROGRAM: BlockProgramDocument = {
+  schema: "oide.blocks.v1",
+  mode: "turtle",
+  fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+};
+
 /**
- * New tasks start with an empty file or `{}`, and the beamer opt-out adds `meta` to that. Learners
- * have not saved anything of their own in any of these.
+ * Turns a blank file into an empty document that keeps its `meta`; anything else stays as it is.
+ * Older tasks started with an empty file or `{}`, and the beamer opt-out adds `meta` to that.
+ * New tasks, the editors and the grader all use this, so they agree on what "empty" means.
  */
-export function isBlankDocument(source: string): boolean {
-  if (source.trim() === "") {
-    return true;
+export function completeBlankDocument(kind: "automata" | "blocks", source: string): string {
+  let own: unknown = {};
+  if (source.trim() !== "") {
+    try {
+      own = JSON.parse(source);
+    } catch {
+      return source;
+    }
   }
-  try {
-    const parsed = JSON.parse(source) as unknown;
-    return isPlainRecord(parsed) && Object.keys(parsed).every((key) => key === "meta");
-  } catch {
-    return false;
+  if (!isPlainRecord(own) || Object.keys(own).some((key) => key !== "meta")) {
+    return source;
   }
+  const empty = kind === "automata" ? EMPTY_AUTOMATON : EMPTY_BLOCK_PROGRAM;
+  return `${JSON.stringify({ ...empty, ...own }, null, 2)}\n`;
 }
 
 /**

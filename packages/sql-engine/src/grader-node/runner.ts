@@ -4,10 +4,13 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SqlEquivalenceGradeReport, SqlEquivalenceRequest } from "../equivalence/grader.js";
 import type { SqlExecutePayload, SqlExecuteRequest } from "./execute-worker-entry.js";
+import { DEFAULT_START_TIMEOUT_MS, watchTimeLimits, withCpuLimit } from "./worker-limits.js";
 
 export interface IsolatedSqlGraderOptions {
-  /** Hard SIGKILL timeout in milliseconds. @default 2000 */
+  /** Time for the SQL itself in ms before SIGKILL, without starting the worker. @default 2000 */
   readonly timeoutMs?: number;
+  /** Time for starting the worker in ms before SIGKILL; the result is then `crashed`. @default 10000 */
+  readonly startTimeoutMs?: number;
   /** Maximum resident set size (VmRSS) in bytes before SIGKILL. @default 268435456 (256 MiB) */
   readonly maxRssBytes?: number;
   /** Polling interval for Linux `/proc/<pid>/status` VmRSS check. @default 50 */
@@ -18,6 +21,8 @@ export interface IsolatedSqlGraderOptions {
   readonly maxStderrBytes?: number;
   /** Override path to `@oide/sql-engine` `dist/` directory. */
   readonly distDir?: string;
+  /** Kills the worker when aborted; the result is then `crashed`. */
+  readonly signal?: AbortSignal;
 }
 
 export type IsolatedSqlGraderErrorCode = "timeout" | "oom" | "output_limit" | "crashed";
@@ -123,6 +128,7 @@ function spawnLockedDownWorker<TRequest, TParsed>(
 ): Promise<RawWorkerResult<TParsed>> {
   const start = performance.now();
   const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const startTimeoutMs = options?.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
   const maxRssBytes = options?.maxRssBytes ?? DEFAULT_MAX_RSS_BYTES;
   const rssPollIntervalMs = options?.rssPollIntervalMs ?? DEFAULT_RSS_POLL_MS;
   const maxStdoutBytes = clampBytes(options?.maxStdoutBytes, DEFAULT_MAX_STDOUT_BYTES, 1024, 32 * 1024 * 1024);
@@ -131,13 +137,13 @@ function spawnLockedDownWorker<TRequest, TParsed>(
 
   return new Promise<RawWorkerResult<TParsed>>((resolve) => {
     let settled = false;
-    let killedReason: "timeout" | "oom" | "output_limit" | null = null;
+    let killedReason: "start_timeout" | "timeout" | "oom" | "output_limit" | null = null;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
 
-    const child = spawn(
+    const worker = withCpuLimit(
       process.execPath,
       [
         "--permission",
@@ -147,25 +153,28 @@ function spawnLockedDownWorker<TRequest, TParsed>(
         pathToFileURL(lockdownPath).href,
         workerEntryPath,
       ],
-      {
-        stdio: ["pipe", "pipe", "pipe"],
-      },
+      { startTimeoutMs, timeoutMs },
     );
+    const child = spawn(worker.command, worker.args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      killSignal: "SIGKILL",
+    });
 
     const finish = (result: RawWorkerResult<TParsed>): void => {
       if (settled) {
         return;
       }
       settled = true;
-      clearTimeout(timeoutTimer);
+      stopTimeWatch();
       clearInterval(rssTimer);
       resolve(result);
     };
 
-    const timeoutTimer = setTimeout(() => {
-      killedReason = "timeout";
+    const stopTimeWatch = watchTimeLimits(child, { startTimeoutMs, timeoutMs }, (phase) => {
+      killedReason ??= phase === "start" ? "start_timeout" : "timeout";
       child.kill("SIGKILL");
-    }, timeoutMs);
+    });
 
     const rssTimer = setInterval(() => {
       if (child.pid === undefined) {
@@ -205,7 +214,7 @@ function spawnLockedDownWorker<TRequest, TParsed>(
       finish({
         ok: false,
         errorCode: "crashed",
-        message: `Failed to spawn isolated SQL worker: ${err.message}`,
+        message: `Isolated SQL worker failed: ${err.message}`,
         durationMs: Math.max(0, performance.now() - start),
       });
     });
@@ -213,6 +222,17 @@ function spawnLockedDownWorker<TRequest, TParsed>(
     child.on("close", (code, signal) => {
       const durationMs = Math.max(0, performance.now() - start);
       const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+
+      if (killedReason === "start_timeout") {
+        finish({
+          ok: false,
+          errorCode: "crashed",
+          message: `SQL worker did not start within ${startTimeoutMs} ms and was terminated with SIGKILL.`,
+          durationMs,
+          ...(stderrText.length > 0 ? { stderr: stderrText } : {}),
+        });
+        return;
+      }
 
       if (killedReason === "timeout") {
         finish({
@@ -290,7 +310,7 @@ function spawnLockedDownWorker<TRequest, TParsed>(
  * - `--permission` + `--allow-fs-read=<distDir>`
  * - `--disallow-code-generation-from-strings`
  * - `--import <dist/lockdown/grader-lockdown.mjs>`
- * - Parent `SIGKILL` timeout watchdog + Linux `/proc/<pid>/status` `VmRSS` OOM watchdog.
+ * - Parent `SIGKILL` watchdog for start and run time + Linux `/proc/<pid>/status` `VmRSS` OOM watchdog.
  */
 export async function runIsolatedSqlGrader(
   request: SqlEquivalenceRequest,

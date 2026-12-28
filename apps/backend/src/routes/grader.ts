@@ -658,8 +658,8 @@ export function registerGraderRoutes(
         });
       }
 
-      const rateKey = `${principal.schoolId}:${principal.userId}`;
-      if (!userLimiter.allow(rateKey)) {
+      const account = `${principal.schoolId}:${principal.userId}`;
+      if (!userLimiter.allow(account)) {
         return reply.code(429).send({
           code: "rate_limited",
           message: "Too many grading requests. Please wait a moment.",
@@ -673,7 +673,9 @@ export function registerGraderRoutes(
         return reply.code(409).send(HIDDEN_TESTS_MISSING_ERROR);
       }
 
-      const body = request.body ?? {};
+      // Learners must not hold a worker slot longer than the server allows by default.
+      const { timeoutMs: _timeoutMs, maxSteps: _maxSteps, ...learnerBody } = request.body ?? {};
+      const body = access.isStaff ? (request.body ?? {}) : learnerBody;
       const built = buildGradeRequest(ws.kind, files, body);
       if (!built.ok) {
         return built.problem === "hidden_tests_invalid"
@@ -698,6 +700,7 @@ export function registerGraderRoutes(
       const result = await graderService.grade(
         built.request,
         abortOnDisconnect(reply.raw),
+        account,
       );
 
       if (result.errorCode === "grader_busy") {

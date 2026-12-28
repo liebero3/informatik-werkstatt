@@ -56,6 +56,9 @@ export function isOideNativeBridgeV1(candidate: unknown): candidate is OideNativ
   );
 }
 
+/** The app answers from memory, so this is only for one that does not answer at all. */
+const ENVIRONMENT_TIMEOUT_MS = 3000;
+
 /**
  * Safe typed wrapper around `window.oideNative` (v1) with graceful no-op fallback
  * on standard web browsers and Node 26 test environments.
@@ -89,6 +92,28 @@ export class NativeHostAdapter implements KeepaliveNativeBypassAdapter {
       return null;
     }
     return this.bridge.getEnvironment();
+  }
+
+  /**
+   * Whether this is the iPadOS app on a device that several people use. Without a readable answer
+   * in time the app counts as shared, so that nothing is left behind there.
+   */
+  async isSharedDevice(): Promise<boolean> {
+    if (this.bridge === null) {
+      return false;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), ENVIRONMENT_TIMEOUT_MS);
+    });
+    try {
+      const environment = await Promise.race([this.bridge.getEnvironment(), timeout]);
+      return environment?.sharedDevice !== false;
+    } catch {
+      return true;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async getDiagnostics(): Promise<NativeDiagnostics | null> {
