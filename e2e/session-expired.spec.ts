@@ -169,12 +169,15 @@ test.describe("Signing out in one tab", () => {
     const { request } = await openAndSave(page, { sharedDevice: true });
     const { authorization = "" } = await request.allHeaders();
     const cockpit = await openSharedCockpit(context);
+    // As after a one-time code; from now on a reload may take the cookie again.
+    await cockpit.evaluate(() => history.replaceState({ oideCodeLogin: true }, ""));
     await wipeDevice(await context.newPage());
 
     await expect(loginBox(page)).toBeVisible();
     await expect(page.getByText(CLEARED_DE)).toBeVisible();
     await expect(page.getByText("Schüler:in (Dev)")).toHaveCount(0);
     await expect(cockpit.getByRole("region", { name: "Anmeldung Lehrkraft" })).toBeVisible();
+    expect(await cockpit.evaluate(() => history.state as unknown)).toBeNull();
     await expect(page).toHaveURL(/\/app$/);
     await expect
       .poll(async () =>

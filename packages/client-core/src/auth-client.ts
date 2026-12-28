@@ -318,7 +318,11 @@ export class AuthClient {
     } else if (sentWith.csrfToken !== null && isStillOpen()) {
       // All tabs share the session cookie, so a new login in another tab outdates the CSRF token.
       await Promise.race([
-        this.signIn(null).catch(() => {}),
+        this.signIn(null).catch((error: unknown) => {
+          if (error instanceof AuthClientError && error.status === 401 && isStillOpen()) {
+            this.end("expired");
+          }
+        }),
         new Promise((resolve) => setTimeout(resolve, ANSWER_TIMEOUT_MS)),
       ]);
     }
@@ -341,6 +345,7 @@ export class AuthClient {
             Accept: "application/json",
           },
           credentials: "omit",
+          signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
           body: JSON.stringify(payload),
         }),
       );
@@ -497,11 +502,11 @@ export class AuthClient {
 
   /**
    * Returns a one-time code that signs the next page in to this session, or `null` if none is needed,
-   * because all pages share the session cookie. The code is there at once, so that a click can open
-   * the page right away; browsers block windows that open later.
+   * because all pages share the session cookie, or the session has ended. The code is there at once,
+   * so that a click can open the page right away; browsers block windows that open later.
    */
   handOffSession(): string | null {
-    if (this.current.accessToken === null) {
+    if (this.current.accessToken === null || this.current.sessionEnd !== null) {
       return null;
     }
     const bytes = globalThis.crypto.getRandomValues(new Uint8Array(HANDOFF_CODE_BYTES));

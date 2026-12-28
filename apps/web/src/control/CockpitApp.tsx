@@ -246,9 +246,9 @@ export function CockpitApp({ isSharedApp }: CockpitAppProps) {
 
   /** `isFollowing`: another tab has signed this browser out, only this page is left. */
   const handleLogout = (isFollowing: boolean) => {
+    // A reload may find a session in the cookie: one that is still to be ended, or a new one.
+    window.history.replaceState(null, "");
     if (!isFollowing) {
-      // A reload may find a session in the cookie that is still to be ended.
-      window.history.replaceState(null, "");
       tellOtherTabs({ kind: "signed-out", isWipe: isSharedApp });
     }
     // The iPad app still keeps the token of the IDE for saving in the background.

@@ -1038,15 +1038,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     [],
   );
 
+  const hasPendingFreeDraft = useCallback(
+    () => [...freeDraftsRef.current.values()].some((draft) => draft.dirty),
+    [],
+  );
   const hasAnyPendingFreeDraft = useMemo(() => {
     void freeDraftRevision;
-    for (const draft of freeDraftsRef.current.values()) {
-      if (draft.dirty) {
-        return true;
-      }
-    }
-    return false;
-  }, [freeDraftRevision]);
+    return hasPendingFreeDraft();
+  }, [freeDraftRevision, hasPendingFreeDraft]);
 
   const clearAllFreeDrafts = useCallback(() => {
     freeDraftsRef.current.clear();
@@ -4692,20 +4691,20 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       return;
     }
-    const workspaceId = activeWorkspace?.id;
     await Promise.race([
       saveEngine.flushAll().catch(() => {}),
       new Promise((resolve) => setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS)),
     ]);
-    if (authClient.getPrincipal()?.userId !== principal.userId) {
+    if (loggingOutRef.current || authClient.getPrincipal()?.userId !== principal.userId) {
       // Signed out here in the meantime, and perhaps somebody else is signed in already.
       return;
     }
+    const workspaceId = activeWorkspaceIdRef.current;
     if (isWipe || sharedDevice) {
       handleSharedWipe(true);
     } else if (
-      hasAnyPendingFreeDraft ||
-      (workspaceId !== undefined && hasTextToDecide(workspaceId))
+      hasPendingFreeDraft() ||
+      (workspaceId !== null && hasTextToDecide(workspaceId))
     ) {
       void authClient.endOwnSession();
     } else {

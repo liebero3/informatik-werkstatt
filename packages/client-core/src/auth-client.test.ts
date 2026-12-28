@@ -197,6 +197,15 @@ describe("AuthClient", () => {
       });
     });
 
+    it("notices that nobody is signed in any more when it asks for the newer token", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      session.isOpen = false;
+      const response = await client.send(async () => new Response(null, { status: 403 }));
+      expect(response.status).toBe(403);
+      expect(client.getState().sessionEnd).toBe("expired");
+    });
+
     it("does not repeat a refused request under another account that signed in meanwhile", async () => {
       const { session, client } = makeBrowser();
       await client.fetchMe();
@@ -403,6 +412,17 @@ describe("AuthClient", () => {
     expect(init).toMatchObject({ method: "POST", keepalive: true });
     expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer oides_token_1234567890");
     expect(JSON.parse(String(init?.body))).toEqual({ exchangeToken: code });
+
+    // A code that the server never hears of would only end in an error on the next page.
+    const own = new AuthClient({
+      fetch: fetchMock,
+      initialAccessToken: "oides_token_1234567890",
+      initialPrincipal: SAMPLE_PRINCIPAL,
+    });
+    await own.endOwnSession();
+    fetchMock.mockClear();
+    expect(own.handOffSession()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("takes a refused beamer token for what it is", async () => {
@@ -576,6 +596,7 @@ describe("AuthClient", () => {
 
   describe("during an outage", () => {
     afterEach(() => {
+      vi.restoreAllMocks();
       vi.useRealTimers();
     });
 
@@ -609,6 +630,30 @@ describe("AuthClient", () => {
       expect(isConnectionError(await cookie)).toBe(true);
       // Nothing is known about the account, so it stays.
       expect(client.getState().status).toBe("authenticated");
+    });
+
+    it("gives up a code exchange that is never answered", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms);
+        return controller.signal;
+      });
+      const fetchMock = vi.fn<FetchLike>(
+        (_url, init) =>
+          new Promise((_resolve, reject) =>
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
+          ),
+      );
+      const client = new AuthClient({ fetch: fetchMock });
+      let failure: unknown = null;
+      void client
+        .signIn(client.redeemOneTimeCode("code_1234567890123456"))
+        .catch((err: unknown) => (failure = err));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(failure).not.toBeNull();
+      expect(isConnectionError(failure)).toBe(true);
     });
 
     it("tells a refused code from a lost connection", async () => {
