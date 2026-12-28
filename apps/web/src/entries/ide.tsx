@@ -129,6 +129,14 @@ import {
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
 import { canManageCourse } from "../course-permissions.js";
+import {
+  buildSchoolLoginHref,
+  describeLoginError,
+  LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
+} from "../school-login.js";
+import { keepLinksSignedIn } from "../signed-in-links.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -193,7 +201,7 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
 const MISSING_ASSIGNMENT_NOTICE_DE = "Diese Aufgabe steht noch nicht bereit.";
 
 /** Marks the history entry of an LMS launch; survives a reload without any browser storage. */
-interface LaunchHistoryState {
+interface LaunchHistoryState extends SignInHistoryState {
   readonly oideLmsLaunch?: boolean;
 }
 
@@ -1345,10 +1353,11 @@ function IdeApp() {
     if (handoff !== null) {
       const { params } = handoff;
       const { pathname, search } = handoff.target;
-      // Only LTI launches carry the course; the OIDC callback uses the same handoff.
-      const launchState: LaunchHistoryState | null = params.has("course")
-        ? { oideLmsLaunch: true }
-        : null;
+      // Only LTI launches carry the course; school logins and links use the same handoff.
+      const launchState: LaunchHistoryState = {
+        oideCodeLogin: true,
+        ...(params.has("course") ? { oideLmsLaunch: true } : {}),
+      };
       window.history.replaceState(launchState, "", `${pathname}${search}`);
       const nextRoute = parseIdeRoute(pathname, search);
       routeRef.current = nextRoute;
@@ -1370,16 +1379,30 @@ function IdeApp() {
       return unsubscribe;
     }
 
+    const loginError = describeLoginError(window.location.hash);
+    if (loginError !== null) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+    if (wasSignedInByCode() || nativeHost.isAvailable()) {
+      // The iPad app needs a token; a window it opened may have left a cookie.
+      setAuthError(loginError);
+      setAuthPending(false);
+      return unsubscribe;
+    }
+
     void authClient
       .fetchMe()
       .then((me) => {
-        if (me !== null && !me.principal.sharedDevice) {
+        if (me === null) {
+          setAuthError(loginError);
+        } else if (!me.principal.sharedDevice) {
           hydratedUserIdRef.current = me.principal.userId;
           applyHydratedPreferences(me.preferences);
         }
       })
       .catch(() => {
         // Offline / unauthenticated standalone mode remains usable.
+        setAuthError(loginError);
       })
       .finally(() => setAuthPending(false));
     return unsubscribe;
@@ -1387,13 +1410,16 @@ function IdeApp() {
     applyHydratedPreferences,
     authClient,
     clearAllFreeDrafts,
+    nativeHost,
     resetGradeState,
     resetMissingAssignment,
     resetUiPreferences,
   ]);
 
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+
   const apiFetch = useCallback(
-    async (path: string, init: RequestInit = {}): Promise<Response> => {
+    (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -1406,7 +1432,7 @@ function IdeApp() {
         headers,
         credentials: authClient.getCredentialsMode(),
       });
-    },
+    }),
     [authClient],
   );
 
@@ -1970,13 +1996,13 @@ function IdeApp() {
       if (mode === "push") {
         // After Back and Forward the address is already the new one.
         if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
-          window.history.pushState({ oideRoute: nextRoute }, "", nextUrl);
+          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
         }
       } else if (
         window.location.pathname !== targetPath ||
         window.location.search !== ""
       ) {
-        window.history.replaceState({ oideRoute: nextRoute }, "", nextUrl);
+        window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
       }
       routeRef.current = nextRoute;
       setRoute(nextRoute);
@@ -1987,7 +2013,11 @@ function IdeApp() {
   /** The browser's own buttons change the address before anyone can object. */
   const restoreAddress = useCallback(() => {
     if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
-      window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+      window.history.pushState(
+        { ...window.history.state, oideRoute: routeRef.current },
+        "",
+        formatIdeRoute(routeRef.current),
+      );
     }
   }, []);
 
@@ -4286,11 +4316,19 @@ function IdeApp() {
       new Promise<void>((resolve) => {
         setTimeout(resolve, 800);
       }),
-    ]).finally(() => {
-      void authClient.logout();
-    });
+    ])
+      .catch(() => {})
+      .then(() => authClient.logout())
+      .then(
+        () =>
+          setWipeHandoverNotice(
+            "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+          ),
+        () => setAuthError(LOGOUT_FAILED_DE),
+      )
+      // The app throws this page away, and with it a logout that is still on its way.
+      .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
-    void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
     setActiveFileId(null);
@@ -4314,9 +4352,6 @@ function IdeApp() {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
-    setWipeHandoverNotice(
-      "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
-    );
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
@@ -4379,7 +4414,7 @@ function IdeApp() {
         setTimeout(resolve, 800);
       }),
     ]).finally(() => {
-      void authClient.logout();
+      void authClient.logout().catch(() => setAuthError(LOGOUT_FAILED_DE));
     });
     nativeHost.setAuthToken(null);
     window.history.replaceState(null, "", "/app");
@@ -4812,8 +4847,9 @@ function IdeApp() {
               id: "run",
               labelDe:
                 moduleKind === "struktogramm"
-                  ? "Struktur aktualisieren"
+                  ? "Aktualisieren"
                   : "Ausführen",
+              ...(moduleKind === "struktogramm" ? { ariaLabel: "Struktur aktualisieren" } : {}),
               icon: <PlayIcon size={14} />,
               variant: "primary" as const,
               priority: "primary" as const,
@@ -5484,6 +5520,10 @@ function IdeApp() {
   );
 
   const isGuestUser = principal === null;
+  const schoolLoginHref = buildSchoolLoginHref({
+    returnTo: formatIdeRoute(route),
+    sharedDevice: devSharedDeviceChecked,
+  });
   const handleRequestLogin = useCallback(() => {
     navigateToRoute({ kind: "home" }, "push");
   }, [navigateToRoute]);
@@ -5732,6 +5772,7 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <AutomataView
+            key={programKey}
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
@@ -6113,15 +6154,6 @@ function IdeApp() {
 
       <section aria-label="Anmeldung">
         <h3 class="oide-section-heading">Konto</h3>
-        {authError !== null ? (
-          <p
-            role="alert"
-            style={{ color: "var(--oide-danger)", margin: "0 0 8px 0", fontSize: "0.85rem" }}
-          >
-            {authError}
-          </p>
-        ) : null}
-
         {principal !== null ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <div style={{ fontSize: "13px" }}>
@@ -6149,7 +6181,7 @@ function IdeApp() {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <a
-              href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(formatIdeRoute(route))}`}
+              href={schoolLoginHref}
               class="oide-btn oide-btn--primary"
             >
               Schul-Login (OIDC)
@@ -6160,7 +6192,7 @@ function IdeApp() {
                 checked={devSharedDeviceChecked}
                 onChange={(e) => setDevSharedDeviceChecked(e.currentTarget.checked)}
               />
-              <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+              <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
             </label>
             <div style={{ display: "flex", gap: "6px" }}>
               <button
@@ -6802,6 +6834,7 @@ function IdeApp() {
     collabNotice !== null ||
     taskFileNotice !== null ||
     isTaskFileReadOnly ||
+    authError !== null ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
     helpPanelOpen ||
@@ -6934,7 +6967,7 @@ function IdeApp() {
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}
           authError={authError}
-          oidcRedirectTo={formatIdeRoute(route)}
+          schoolLoginHref={schoolLoginHref}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
           pendingRoutePanel={missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}
@@ -7649,6 +7682,39 @@ function IdeApp() {
                     Zu meiner Datei
                   </button>
                 ) : null}
+              </div>
+            ) : null}
+            {authError !== null ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  borderLeft: "3px solid var(--oide-danger)",
+                  background: "var(--oide-danger-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "13px",
+                }}
+              >
+                <span role="alert">{authError}</span>
+                <div style={{ display: "inline-flex", gap: "6px" }}>
+                  {principal === null ? (
+                    <a href={schoolLoginHref} class="oide-btn oide-btn--primary oide-btn--compact">
+                      Erneut anmelden
+                    </a>
+                  ) : null}
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={() => setAuthError(null)}
+                  >
+                    Schließen
+                  </button>
+                </div>
               </div>
             ) : null}
             {routeStatusNotice !== null ? (

@@ -261,7 +261,7 @@ export function describeTaskFileChanges(changes: {
   readonly unrescuedPaths: readonly string[];
 }): string | null {
   if (changes.unrescuedPaths.length > 0) {
-    return `${quoteList(changes.unrescuedPaths)} ist jetzt schreibgeschützt. Dein letzter Text ist noch nicht gespeichert. Lass diese Seite offen und wähle unten „Erneut speichern“.`;
+    return `${quoteList(changes.unrescuedPaths)} ist jetzt schreibgeschützt. Dein letzter Text ist noch nicht gespeichert. Lass diese Seite offen und wähle „Erneut speichern“.`;
   }
   const kept = changes.movedAside.map(
     ({ from, to }) => `Dein Text aus „${from}“ liegt jetzt in „${to}“.`,

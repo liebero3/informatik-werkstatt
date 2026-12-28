@@ -373,6 +373,10 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await finger.move(start, { x: start.x, y: area.y + area.height - 6 });
       const last = blockButton(page, "Gehe 30 vor");
       await expect(last).toBeInViewport({ ratio: 1 });
+      // The place below the last block comes into reach a little later than the block itself.
+      await expect
+        .poll(() => program(page).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop))
+        .toBeLessThan(1);
       await expect(program(page).locator(".oide-blk-seam[data-active=true]")).toHaveCount(1);
       await finger.up();
       await expectStructure(page).toMatch(/^Gehe 2 vor, .*Gehe 30 vor, Gehe 1 vor$/);
