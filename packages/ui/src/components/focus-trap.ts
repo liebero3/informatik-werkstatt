@@ -168,9 +168,6 @@ export function useDialogFocusTrap(
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const focusInitial = () => {
-      if (!isOnTop()) {
-        return;
-      }
       const preferred = optionsRef.current.initialFocusRef?.current;
       if (preferred !== null && preferred !== undefined && isElementVisibleFocusable(preferred)) {
         preferred.focus();
@@ -185,13 +182,8 @@ export function useDialogFocusTrap(
       }
     };
 
-    const frame =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(focusInitial)
-        : null;
-    if (frame === null) {
-      focusInitial();
-    }
+    // At once: until then, keys would still go to the element below the dialog.
+    focusInitial();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const dialogEl = dialogRef.current;
@@ -238,9 +230,6 @@ export function useDialogFocusTrap(
 
     return () => {
       openDialogs.splice(openDialogs.lastIndexOf(dialogRef), 1);
-      if (frame !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(frame);
-      }
       document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("focusin", handleFocusIn);
 

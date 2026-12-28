@@ -27,6 +27,18 @@ async function pressEscapeOnceOpen(page: Page, name: string): Promise<() => Prom
   return () => page.evaluate(() => Reflect.get(window, "wasEscapePressed") === true);
 }
 
+/** Types in the very moment in which the command palette gets into the page, like a quick typist. */
+async function typeOncePaletteOpen(page: Page, text: string): Promise<void> {
+  await page.evaluate((typed) => {
+    new MutationObserver((_changes, observer) => {
+      if (document.querySelector(".oide-palette") !== null) {
+        observer.disconnect();
+        document.execCommand("insertText", false, typed);
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  }, text);
+}
+
 const anyDialog = (page: Page) => page.locator('[aria-modal="true"]');
 
 async function chooseCommand(page: Page, name: string): Promise<void> {
@@ -200,4 +212,19 @@ test.describe("Escape right after a dialog has opened", () => {
     await expect(question).toHaveCount(0);
     await expect(trigger).toBeFocused();
   });
+});
+
+test("the command palette keeps what is typed the moment it opens", async ({ page }) => {
+  await page.setViewportSize(VIEWPORTS.laptop);
+  await openNewAssignment(page, "start = 1\n");
+  await page.getByRole("button", { name: "Suchen öffnen" }).focus();
+  // The second time, the search of the first time must be gone as well.
+  for (const command of ["Üben (PRIMM & Parsons) öffnen", "Glossar (DaZ) öffnen"]) {
+    await typeOncePaletteOpen(page, command);
+    await page.keyboard.press("ControlOrMeta+k");
+    await expect(page.getByRole("option", { name: command })).toHaveCount(1);
+    await expect(page.getByRole("combobox", { name: "Befehl suchen" })).toHaveValue(command);
+    await page.keyboard.press("Enter");
+  }
+  await expect(page.getByRole("dialog", { name: /Glossar/ })).toBeVisible();
 });
