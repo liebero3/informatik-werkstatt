@@ -43,7 +43,7 @@ import {
   SplitHandle,
   clampSplitPercent,
 } from "./SplitHandle.js";
-import { useDialogFocusTrap } from "./focus-trap.js";
+import { hasOpenDialog, useDialogFocusTrap } from "./focus-trap.js";
 
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
@@ -1091,6 +1091,7 @@ export function WorkbenchShell({
       if (
         event.key === "Escape" &&
         !event.defaultPrevented &&
+        !hasOpenDialog() &&
         fullscreen !== "none" &&
         !paletteOpen &&
         !shortcutsOpen &&
@@ -1128,7 +1129,7 @@ export function WorkbenchShell({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !hasOpenDialog()) {
         setDrawerState((prev) => reduceDrawerState(prev, { type: "close" }, canPinDrawer));
         drawerTriggerRef.current?.focus();
       }
@@ -1145,7 +1146,7 @@ export function WorkbenchShell({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !hasOpenDialog()) {
         setOverflowOpen(false);
         overflowTriggerRef.current?.focus();
       }
