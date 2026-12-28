@@ -49,6 +49,7 @@ export interface BuildAuthHeadersOptions {
 const HANDOFF_CODE_BYTES = 24;
 const EXCHANGE_RETRY_DELAY_MS = 1000;
 const LOGOUT_TIMEOUT_MS = 5000;
+const CSRF_RENEWAL_TIMEOUT_MS = 10_000;
 
 /**
  * Typed error raised when an authentication HTTP call fails.
@@ -273,7 +274,7 @@ export class AuthClient {
     if (this.csrfToken !== refusedToken) {
       return true;
     }
-    const response = await this.requestMe();
+    const response = await this.requestMe(AbortSignal.timeout(CSRF_RENEWAL_TIMEOUT_MS));
     if (!response.ok) {
       return false;
     }

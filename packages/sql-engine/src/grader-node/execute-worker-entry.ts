@@ -20,6 +20,7 @@ import {
   type SqlRow,
 } from "../schema/introspect.js";
 import { stepSelectQuery, type QueryStepSnapshot } from "../stepper/query-stepper.js";
+import { signalStart } from "./signal-start.js";
 
 export interface SqlExecuteRequest {
   readonly sql: string;
@@ -339,6 +340,7 @@ async function main(): Promise<void> {
   try {
     const rawInput = await readAllStdin();
     const request = JSON.parse(rawInput) as SqlExecuteRequest;
+    await signalStart();
     const payload = executeRequest(request);
     process.stdout.write(`${safeJsonStringify({ ok: true, payload })}\n`);
   } catch (err: unknown) {

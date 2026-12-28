@@ -171,7 +171,7 @@ export interface AgentLatestCheck {
   /** False if the submission or the tests have changed since. */
   readonly isCurrent: boolean;
   readonly passed: boolean;
-  /** 0 if the assignment has no tests or the program does not compile; `details` tells which. */
+  /** 0 if nothing was tested: no tests, no solution yet or not compiled. `details` tells which. */
   readonly totalTests: number;
   readonly passedTests: number;
   readonly failedTests: number;
