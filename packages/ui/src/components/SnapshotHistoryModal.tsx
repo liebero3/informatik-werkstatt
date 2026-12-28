@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import { CloseIcon, HistoryIcon } from "./Icons.js";
 import { useDialogFocusTrap } from "./focus-trap.js";
@@ -276,8 +276,9 @@ export function SnapshotHistoryModal({
     selectedFiles === undefined &&
     detailLoadingKey === selectedSnapshot.key;
 
-  // Reset modal-internal state on open or fast workspace switch to prevent stale data.
-  useEffect(() => {
+  // Reset modal-internal state on open or fast workspace switch to prevent stale data. Before the
+  // dialog is painted, or a name typed at once would be cleared again.
+  useLayoutEffect(() => {
     requestSeqRef.current += 1;
     setSelectedIndex(0);
     setConfirmAction(null);
