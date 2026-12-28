@@ -351,7 +351,7 @@ test.describe("No way out of a task loses text", () => {
     test.skip(browserName === "webkit", "WebKit keeps no Secure cookie from plain http");
     page.on("dialog", (dialog) => void dialog.accept());
     const cutConnection = await cutConnectionForSaves(page);
-    const title = await openNewAssignment(page, "start = 1\n", { keepSignedIn: true });
+    const title = await openNewAssignment(page, "start = 1\n", { keepSignedIn: "student" });
     const url = page.url();
     const other = await otherDevice(page, title);
     await cutConnection();
@@ -369,6 +369,31 @@ test.describe("No way out of a task loses text", () => {
     await expect(editorText(page)).toContainText("OFFLINEstart");
     await expect(saveState(page, "Gespeichert")).toBeVisible();
     expect((await other.readFiles())[0]!.content).toBe("OFFLINEstart = 1\n");
+  });
+
+  test("text stays with its account while another one is signed in in this browser", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName === "webkit", "WebKit keeps no Secure cookie from plain http");
+    const title = await openNewAssignment(page, "start = 1\n", { keepSignedIn: "teacher" });
+    const other = await otherDevice(page, title, "teacher");
+    // Someone else signs in in another tab; both tabs share the cookie.
+    await signInWithCookie(page, "student");
+    await typeAtStart(page, "MEIN");
+    await expect(saveState(page, "Speicherfehler")).toBeVisible();
+    await page.getByRole("link", { name: "Lehrer-Cockpit" }).click();
+    const question = page.getByRole("alert", { name: "Noch nicht gespeichert" });
+    await expect(question).toBeVisible();
+    await expect(editorText(page)).toContainText("MEINstart");
+    expect((await other.readFiles())[0]!.content).toBe("start = 1\n");
+
+    // The first account signs in again, as the cockpit asks for; the open text is saved to it.
+    await signInWithCookie(page, "teacher");
+    await question.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(page).toHaveURL(/\/cockpit$/);
+    await expect(page.locator(".oide-ctrl-user-name")).toBeVisible();
+    expect((await other.readFiles())[0]!.content).toBe("MEINstart = 1\n");
   });
 
   test("the link to the cockpit waits until the text is saved", async ({ page }) => {

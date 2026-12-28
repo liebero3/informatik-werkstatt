@@ -9,8 +9,8 @@ export interface NewAssignmentOptions {
   readonly sharedDevice?: boolean;
   /** Button of the account that opens the assignment; a learner by default. */
   readonly account?: string;
-  /** Stays signed in with a cookie, as after a school login. */
-  readonly keepSignedIn?: boolean;
+  /** Stays signed in to this account with a cookie, as after a school login. */
+  readonly keepSignedIn?: "student" | "teacher";
   /** A web project of these files instead of a Python program. */
   readonly webFiles?: readonly { readonly path: string; readonly content: string }[];
 }
@@ -65,8 +65,8 @@ export async function openNewAssignment(
   if (options.sharedDevice === true) {
     await page.getByLabel(/Gemeinsames Gerät/).check();
   }
-  if (options.keepSignedIn === true) {
-    await signInWithCookie(page, "student");
+  if (options.keepSignedIn !== undefined) {
+    await signInWithCookie(page, options.keepSignedIn);
     await page.reload();
   } else {
     await page
