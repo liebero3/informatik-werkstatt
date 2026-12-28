@@ -1222,8 +1222,8 @@ const JAVA_ONLY_OVERLOADS: ReadonlyMap<string, readonly (readonly JavaType[])[]>
       [TYPE_INT, TYPE_CHAR_SEQUENCE, TYPE_INT, TYPE_INT],
     ],
   ],
-  ["new ArrayList", [[makeClassType("ArrayList")]]],
-  ["new HashMap", [[TYPE_INT], [TYPE_INT, TYPE_DOUBLE], [makeClassType("HashMap")]]],
+  ["new ArrayList", [[makeClassType("Collection")]]],
+  ["new HashMap", [[TYPE_INT], [TYPE_INT, TYPE_DOUBLE], [makeClassType("Map")]]],
   ["HashMap.remove", [[TYPE_OBJECT, TYPE_OBJECT]]],
   ["Map.remove", [[TYPE_OBJECT, TYPE_OBJECT]]],
   ["new Scanner", [[makeClassType("InputStream"), TYPE_STRING]]],
@@ -5551,12 +5551,13 @@ class SemanticAnalyzer {
       }
       const cls = this.classes.get(targetClassName);
       if (!cls) return TYPE_VOID;
-      if (this.reportJavaOnlyOverload(node, `new ${targetClassName}`, cls.constructors, argNodes, argTypes, callee.span)) {
+      const calledType = isSuper ? this.superType(this.currentClass!, cls.name) : this.ownType(cls);
+      const typeArgs = calledType.kind === "class" ? calledType.typeArgs : undefined;
+      if (this.reportJavaOnlyOverload(node, `new ${targetClassName}`, cls.constructors, argNodes, argTypes, callee.span, typeArgs)) {
         return TYPE_VOID;
       }
       const constructors = this.usableConstructors(node, cls, callee.span);
       if (constructors === null) return TYPE_VOID;
-      const calledType = isSuper ? this.superType(this.currentClass!, cls.name) : this.ownType(cls);
       const call = this.resolveCall(
         constructors,
         (c) => this.constructorSignature(calledType, c),
@@ -6163,19 +6164,30 @@ class SemanticAnalyzer {
     return TYPE_ERROR;
   }
 
-  /** Parameter lists of `name` that the workshop lacks; next to own classes of the same names, too. */
-  private javaOnlyOverloads(name: string): readonly (readonly JavaType[])[] {
+  /**
+   * Parameter lists of `name` that the workshop lacks; next to own classes of the same names, too.
+   * `typeArgs`: `String` for `new ArrayList<String>(...)`, which only takes a `Collection<? extends String>`.
+   */
+  private javaOnlyOverloads(name: string, typeArgs?: readonly JavaType[]): readonly (readonly JavaType[])[] {
+    const elements = typeArgs?.map((bound): JavaType => ({ kind: "wildcard", bound, isLower: false }));
     const names = new Map([
+      ["Collection", this.interfaceName("Collection")],
+      ["Map", this.interfaceName("Map")],
       ["Executable", throwableClassName("Executable", this.ownClassNames)],
       ["InputStream", this.inputStreamName()],
     ]);
     return (JAVA_ONLY_OVERLOADS.get(name) ?? []).map((params) =>
-      params.map((param) => (param.kind === "class" && names.has(param.name) ? makeClassType(names.get(param.name)!) : param)),
+      params.map((param) => (param.kind === "class" && names.has(param.name) ? makeClassType(names.get(param.name)!, elements) : param)),
     );
   }
 
-  private isJavaOnlyOverload(name: string, argNodes: readonly SyntaxNode[], argTypes: readonly JavaType[]): boolean {
-    return this.javaOnlyOverloads(name).some((params) => this.canGiveAll(argNodes, argTypes, params, isAssignable));
+  private isJavaOnlyOverload(
+    name: string,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
+    typeArgs?: readonly JavaType[],
+  ): boolean {
+    return this.javaOnlyOverloads(name, typeArgs).some((params) => this.canGiveAll(argNodes, argTypes, params, isAssignable));
   }
 
   /**
@@ -6206,7 +6218,7 @@ class SemanticAnalyzer {
 
   /**
    * Reports a call to a library class written in Java that only the JDK has a variant for.
-   * `candidates` are the workshop's variants.
+   * `candidates` are the workshop's variants. `typeArgs`: see `javaOnlyOverloads`.
    */
   private reportJavaOnlyOverload(
     node: SyntaxNode,
@@ -6215,16 +6227,18 @@ class SemanticAnalyzer {
     argNodes: readonly SyntaxNode[],
     argTypes: readonly JavaType[],
     span: TextSpan,
+    typeArgs?: readonly JavaType[],
   ): boolean {
     if (!JAVA_ONLY_OVERLOADS.has(name) || candidates.some(({ uri }) => !uri.startsWith("stdlib:"))) return false;
     const implemented = candidates.map(({ params }) => params.map((p) => erasedType(p.type)));
     if (this.reportHiddenOverload(node, name, implemented, argNodes, argTypes, span)) return true;
+    if (!this.isJavaOnlyOverload(name, argNodes, argTypes, typeArgs)) return false;
     // `append(Object)` would take a `char[]`, too, but print it differently.
     const isExact = this.javaOnlyOverloads(name).some(
       (params) => params.length === argTypes.length && params.every((param, i) => typesEqual(param, argTypes[i]!)),
     );
     const isImplemented = implemented.some((params) => this.canGiveAll(argNodes, argTypes, params, isAssignable));
-    if (!isExact && (isImplemented || !this.isJavaOnlyOverload(name, argNodes, argTypes))) return false;
+    if (!isExact && isImplemented) return false;
     this.reportUnsupportedOverload(node, name, argTypes, span);
     return true;
   }
@@ -6366,9 +6380,14 @@ class SemanticAnalyzer {
     const listTypes = [makeArrayType(TYPE_STRING), ...(this.isLibraryClass("ArrayList") ? [makeClassType("ArrayList", [TYPE_STRING])] : [])];
     const listType = only === null ? undefined : listTypes.find((type) => this.canGive(argNodes[1]!, only, type, isAssignableStrict));
     const isList = listType !== undefined && !areStrings;
+    const lacking = [
+      makeArrayType(TYPE_CHAR_SEQUENCE),
+      makeClassType(this.interfaceName("Iterable"), [{ kind: "wildcard", bound: TYPE_CHAR_SEQUENCE, isLower: false }]),
+    ];
+    const isOnlyInJava = only !== null && lacking.some((type) => this.canGive(argNodes[1]!, only, type, isAssignableStrict));
     if (delimiter === undefined || isDelimiter !== true || !(areStrings || isList)) {
       const areTexts = argTypes.map((type, i) => areText[i] === true || this.isStringBuilder(type));
-      if (delimiter !== undefined && areTexts[0] === true && (areTexts.every(Boolean) || isList)) {
+      if (delimiter !== undefined && areTexts[0] === true && (areTexts.every(Boolean) || isList || isOnlyInJava)) {
         this.reportUnsupportedOverload(node, "String.join", argTypes, span);
         return TYPE_ERROR;
       }
@@ -7967,10 +7986,13 @@ class SemanticAnalyzer {
       return TYPE_STRING;
     }
 
+    const lastPart = typeNode.allElements().at(-1);
+    const isDiamond = lastPart instanceof SyntaxNode && lastPart.kind === SyntaxKind.TypeArgumentList && lastPart.children().length === 0;
     const cls = this.classes.get(className);
+    const elements = isDiamond ? undefined : typeArgs;
     if (
       (cls !== undefined || className === "Object") &&
-      this.reportJavaOnlyOverload(node, `new ${className}`, cls?.constructors ?? [], argNodes, argTypes, typeNode.span)
+      this.reportJavaOnlyOverload(node, `new ${className}`, cls?.constructors ?? [], argNodes, argTypes, typeNode.span, elements)
     ) {
       return TYPE_ERROR;
     }
@@ -7996,8 +8018,6 @@ class SemanticAnalyzer {
     }
 
     // `new Box<>(5)`: the types follow from the arguments and the place the object goes to (JLS §15.9.3).
-    const lastPart = typeNode.allElements().at(-1);
-    const isDiamond = lastPart instanceof SyntaxNode && lastPart.kind === SyntaxKind.TypeArgumentList && lastPart.children().length === 0;
     const calledType = makeClassType(className, typeArgs, undefined, cls.outer);
     const type = isDiamond ? makeClassType(className) : calledType;
     const constructors = this.usableConstructors(node, cls, typeNode.span);

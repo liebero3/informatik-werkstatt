@@ -122,6 +122,10 @@ const VARIABLES = `
     Map<Object, Object> zuordnung = tabelle;
     Collection<Object> sammlung = liste;
     Set<Object> menge = zuordnung.keySet();
+    HashMap<String, String> woerter = new HashMap<String, String>();
+    Collection<String> textsammlung = woerter.values();
+    Set<String> textmenge = woerter.keySet();
+    Iterable<String> textfolge = texte;
     Iterator<Object> durchlauf = liste.iterator();
     Map.Entry<Object, Object> eintrag = null;
     Scanner eingabe = new Scanner("Baum");
@@ -204,9 +208,9 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
   "Object[]": ["new Object[2]"],
   "Object...": ["", "text", "1, text"],
   "CharSequence...": ["", "text", "text, text", "puffer"],
-  "Collection": ["texte"],
-  "Iterable": ["texte"],
-  "Map": ["tabelle"],
+  "Collection": ["texte", "textsammlung", "textmenge"],
+  "Iterable": ["texte", "textsammlung", "textmenge", "textfolge"],
+  "Map": ["tabelle", "zuordnung"],
   "InputStream": ["System.in"],
   "PrintStream": ["System.out"],
   "Map.Entry": ["eintrag"],
@@ -240,7 +244,11 @@ const ACCEPTED_FOR: Readonly<Record<string, readonly string[]>> = {
   "new byte[2]": ["byte[]"],
   "new Object[2]": ["Object[]"],
   "texte": ["Collection", "Iterable"],
+  "textsammlung": ["Collection", "Iterable"],
+  "textmenge": ["Collection", "Iterable"],
+  "textfolge": ["Iterable"],
   "tabelle": ["Map"],
+  "zuordnung": ["Map"],
   "eintrag": ["Map.Entry"],
   "Farbe.BLAU": ["Enum"],
   "System.in": ["InputStream"],
@@ -442,6 +450,66 @@ describe("messages for calls of Java methods follow from their signatures", () =
     },
     60_000,
   );
+});
+
+describe("collections as arguments: missing here or wrong in Java, too", () => {
+  const VALUES = `ArrayList<String> texts = new ArrayList<>(); ArrayList<? extends String> someTexts = texts; ArrayList<Integer> numbers = new ArrayList<>();
+    ArrayList<StringBuilder> builders = new ArrayList<>(); HashMap<String, Integer> ages = new HashMap<>(); Map<String, Integer> map = ages;
+    Map<Integer, String> names = new HashMap<Integer, String>(); Collection raw = texts; Collection<String> words = names.values(); Iterable<String> all = words;`;
+  const codesOf = (statement: string, classes: string, values: string): readonly string[] =>
+    compileAndRunJavaWithStdlib(
+      `import java.util.*; ${classes} public class Main { public static void main(String[] args) { ${values} ${statement} } }`,
+    ).diagnostics.map(({ code }) => code);
+
+  // What Java accepts is missing here, what `javac` rejects is a wrong type.
+  it.each([
+    ["J205", `String.join(",", ages.keySet());`],
+    ["J205", `String.join(",", names.values());`],
+    ["J205", `String.join(",", words);`],
+    ["J205", `String.join(",", all);`],
+    ["J205", `String.join(",", someTexts);`],
+    ["J205", `String.join(",", builders);`],
+    ["J205", `String.join(",", raw);`],
+    ["J205", `String.join(",", new StringBuilder[1]);`],
+    ["J205", `String.join(new StringBuilder("-"), words);`],
+    ["J201", `String.join(",", numbers);`],
+    ["J201", `String.join(",", ages.values());`],
+    ["J201", `String.join(",", ages);`],
+    ["J201", `String.join(",", words, "a");`],
+    ["J201", `String.join(3, words);`],
+    ["J205", `new ArrayList<>(ages.keySet());`],
+    ["J205", `new ArrayList<>(words);`],
+    ["J205", `new ArrayList<>(texts);`],
+    ["J205", `new ArrayList<String>(words);`],
+    ["J205", `new ArrayList<Object>(words);`],
+    ["J205", `new ArrayList<String>(raw);`],
+    ["J201", `new ArrayList<String>(numbers);`],
+    ["J201", `new ArrayList<String>(ages.values());`],
+    ["J201", `new ArrayList<>(all);`],
+    ["J201", `new ArrayList<>(map);`],
+    ["J205", `new HashMap<>(map);`],
+    ["J205", `new HashMap<>(ages);`],
+    ["J205", `new HashMap<Object, Number>(map);`],
+    ["J201", `new HashMap<String, Integer>(names);`],
+    ["J201", `new HashMap<>(words);`],
+  ])("%s for %s", (code, statement) => {
+    expect(codesOf(statement, "", VALUES)).toEqual([code]);
+  });
+
+  const LIBRARY = "HashMap<String, String> map = new HashMap<>(); ArrayList<String> list = new ArrayList<>();";
+  it.each([
+    ["J201", "class Collection<T> { }", `new ArrayList<>(new Collection<String>());`],
+    ["J205", "class Collection<T> { }", `new ArrayList<>(map.keySet());`],
+    ["J205", "class Collection<T> { }", `new ArrayList<>(list);`],
+    ["J201", "class Map<K, V> { }", `new HashMap<>(new Map<String, String>());`],
+    ["J205", "class Map<K, V> { }", `new HashMap<>(map);`],
+    ["J201", "class Iterable<T> { }", `String.join(",", new Iterable<String>());`],
+    ["J205", "class Iterable<T> { }", `String.join(",", map.keySet());`],
+    ["J205", "class Words extends ArrayList<String> { Words(Collection<String> words) { super(words); } }", ""],
+    ["J201", "class Words extends ArrayList<String> { Words(Collection<Integer> words) { super(words); } }", ""],
+  ])("%s next to %s: %s", (code, classes, statement) => {
+    expect(codesOf(statement, classes, LIBRARY)).toEqual([code]);
+  });
 });
 
 describe("names in java-api.ts", () => {
