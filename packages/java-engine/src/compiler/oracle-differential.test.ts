@@ -3645,6 +3645,67 @@ const LANGUAGE_CASES: readonly (Pick<DifferentialCase, "name" | "expectException
     `,
   },
   {
+    name: "class names in the text of objects and arrays without toString()",
+    source: `
+      class Top { }
+      class Outer { static class Deep { } }
+      public class Main {
+        static class Inner { }
+        enum Color { RED }
+        static void show(Object o) {
+          String text = "" + o;
+          String same = o.toString() + String.valueOf(o);
+          System.out.println(text.substring(0, text.indexOf("@")) + " " + same.startsWith(text));
+        }
+        public static void main(String[] args) {
+          show(new Top()); show(new Inner()); show(new Outer.Deep());
+          show(new int[1]); show(new long[1]); show(new double[1]); show(new boolean[1]); show(new char[1]);
+          show(new String[1]); show(new int[1][1]); show(new Inner[1]); show(new Top[1][1]); show(new Color[1]); show(new Integer[1]);
+          java.util.ArrayList<Inner> list = new java.util.ArrayList<>();
+          list.add(new Inner());
+          String text = list.toString();
+          System.out.println(text.substring(0, text.indexOf("@")));
+        }
+      }
+    `,
+  },
+  {
+    name: "a class inside a generic class hides the type parameter of the same name",
+    source: `
+      class T { static int number = 1; static class Sub { int w = 5; } }
+      class Outer { static class E { int q = 7; } }
+      class Bin<E> {
+        Outer.E x = new Outer.E();
+        int f() { return x.q; }
+        boolean isOuterT(Object o) { return o instanceof Outer.E; }
+      }
+      class Shelf<K> {
+        static class K { static class Part { int v = 4; } }
+        K.Part sub = new K.Part();
+      }
+      class Box<M> {
+        static class M { static int number = 2; int x = 3; }
+        M content = new M();
+        int sum() { M m = new M(); return m.x + content.x + M.number; }
+      }
+      class Bag<S> {
+        S content;
+        Bag(S content) { this.content = content; }
+        T.Sub sub = new T.Sub();
+        int read() { int S = T.number; return S + sub.w; }
+        boolean isT(Object o) { return o instanceof T; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          Bag<T> bag = new Bag<>(new T());
+          Bin<String> bin = new Bin<>();
+          System.out.println(bin.f() + " " + bin.isOuterT(bin.x) + " " + new Shelf<String>().sub.v);
+          System.out.println(new Box<String>().sum() + " " + bag.read() + " " + bag.isT(bag.content) + " " + bag.isT(bag));
+        }
+      }
+    `,
+  },
+  {
     name: "c ? a : b and switch keep the types behind the names of their classes",
     source: `
       import java.util.ArrayList;
@@ -4086,6 +4147,29 @@ const LANGUAGE_COMPILE_ERROR_CASES: readonly (readonly [name: string, declaratio
   ["a cast from an interface to an enum without it", "interface I { } enum E { A }", "I i = null; E e = (E) i;"],
   ["a cast from a String to an own interface", "interface I { }", 'I i = (I) "a";'],
   ["a cast from an own interface to Integer", "interface I { }", "I i = null; Integer n = (Integer) i;"],
+  ...[
+    "Object f() { return new T(); }",
+    "int f() { return T.number; }",
+    "int f() { return T.count(); }",
+    "int x = T.count();",
+    "static int f() { return T.count(); }",
+    "class Inner extends T { }",
+  ].map((member) => [`a type parameter as a class: ${member}`, `class T { static int number; static int count() { return 1; } } class Box<T> { ${member} }`, ""] as const),
+  ...[
+    "T.Sub x;",
+    "Object f() { return new T.Sub(); }",
+    "boolean f(Object o) { return o instanceof T.Sub; }",
+    "Object f(Object o) { return (T.Sub) o; }",
+    "int f() { return T.Sub.k; }",
+    "class Inner extends T.Sub { }",
+    "class Inner implements T.I { }",
+  ].map((member) => [`a class inside a type parameter: ${member}`, `class T { static class Sub { static int k; } interface I { } } class Box<T> { ${member} }`, ""] as const),
+  ["a class inside a type parameter as a superclass", "class T { static class Sub { } } class Box<T> extends T.Sub { }", ""],
+  ["a type parameter as a superclass", "class T { } class Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a class", "interface T { } class Box<T> implements T { }", ""],
+  ["a type parameter as an interface of an interface", "interface T { } interface Box<T> extends T { }", ""],
+  ["a type parameter as an interface of a record", "interface T { } record Box<T>(int x) implements T { }", ""],
+  ["a type parameter as an enum", "enum T { A } class Box<T> { Object f() { return T.A; } }", ""],
   ["a constant of an enum class and the same text behind case", 'enum E { A; static final String S = "hello"; }', 'switch ("") { case E.S: case "hello": }'],
   ["a constant of an enum class and the same number behind case", "enum E { A; static final int X = 1; }", "switch (1) { case E.X -> { } case 1 -> { } }"],
   ["R.super.toString() in a record", "record R(int x) { public String toString() { return R.super.toString(); } }", ""],
@@ -4209,6 +4293,17 @@ const STRUCTURE_ERROR_CASES: readonly (readonly [declarations: string, statement
   ["record R(final int x) { }", ""],
   ["record R(int x) { R(String s) { } }", ""],
   ["record R(int x) { final int z = 1; }", ""],
+  // JLS §8.3.1.2
+  ["class X { final int v; X(int k) { if (k > 0) v = 1; } }", ""],
+  ["class X { final int v; X(int k) { if (k > 0) return; v = 1; } }", ""],
+  ["class X { final int v; X(int k) { switch (k) { case 1: v = 1; break; case 2: v = 2; } } }", ""],
+  ["class X { final int v; X(int k) { for (int i = 0; i < k; v = 1) { } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int i = 0; i < k; v = 1) { if (i > 2) continue a; } } }", ""],
+  ["class X { final int v; X(int k) { a: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: b: do { if (k++ == 0) continue a; v = 1; return; } while (k < 1); } }", ""],
+  ["class X { final int v; X(int k) { a: do { try { if (k++ == 0) continue a; } finally { k++; } v = 1; return; } while (k < 9); } }", ""],
+  ["class X { final int v; X(int k) { a: while (true) { do { if (k++ > 3) break a; } while (true); } } }", ""],
+  ["class X { final int v; X(int k) { a: for (int e : new int[k]) { v = e; break a; } } }", ""],
   // JLS §8.8
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(x); } }", ""],
   ["class B { B(int i) { System.out.println(i); } } class S extends B { int x = 5; S() { super(this.x); } }", ""],
@@ -4260,10 +4355,964 @@ const STRUCTURE_ERROR_CASES: readonly (readonly [declarations: string, statement
   ["", "switch (1) { case default: }"],
 ];
 
+/** Exceptions; for the texts of the messages see also `exceptions.test.ts`. */
+const EXCEPTION_CASES: typeof LANGUAGE_CASES = [
+  {
+    name: "exceptions: static methods that hide others and declare less or are not inherited",
+    source: `
+      public class Main {
+        interface I { static void i() { System.out.println("I.i"); } }
+        static class A implements I {
+          static void f() throws java.io.IOException { throw new java.io.FileNotFoundException("A.f"); }
+          private static void p() { System.out.println("A.p"); }
+        }
+        static class B extends A {
+          static void f() throws java.io.FileNotFoundException { throw new java.io.FileNotFoundException("B.f"); }
+          static void p() throws Exception { System.out.println("B.p"); }
+          static void i() throws Exception { System.out.println("B.i"); }
+        }
+        public static void main(String[] args) throws Exception {
+          try { B.f(); } catch (java.io.FileNotFoundException e) { System.out.println(e); }
+          try { A.f(); } catch (java.io.IOException e) { System.out.println(e); }
+          B.p(); B.i(); I.i(); A.p();
+        }
+      }`,
+  },
+  {
+    name: "exceptions: chains of causes with a cycle, and which classes let initCause() set the cause",
+    source: `
+      public class Main {
+        static void set(Throwable t, Throwable cause) {
+          try { t.initCause(cause); System.out.println("ok " + t.getCause()); }
+          catch (IllegalStateException e) { System.out.println(e.getMessage() + " " + (e.getCause() == t)); }
+        }
+        public static void main(String[] args) {
+          set(new ExceptionInInitializerError(), new Error("a"));
+          set(new ExceptionInInitializerError("text"), null);
+          set(new ExceptionInInitializerError(new Error("b")), new Error("a"));
+          set(new NoClassDefFoundError("text"), new Error("a"));
+          set(new LinkageError("text"), new Error("a"));
+          Throwable a = new Exception("a"), b = new Exception("b"), c = new Exception("c");
+          set(a, b); set(b, c); set(c, b);
+          Throwable t = a;
+          for (int i = 0; i < 6; i++) { System.out.println(t); t = t.getCause(); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: UncheckedIOException needs a cause",
+    source: `
+      import java.io.*;
+      public class Main {
+        public static void main(String[] args) {
+          try { throw new UncheckedIOException(null); } catch (RuntimeException e) { System.out.println(e); }
+          try { throw new UncheckedIOException("m", null); } catch (RuntimeException e) { System.out.println(e); }
+          try { throw new UncheckedIOException("m", new IOException("c")); }
+          catch (UncheckedIOException e) { System.out.println(e + " " + e.getCause()); }
+          System.out.println(new UncheckedIOException(new EOFException()));
+          IOException cause = new UncheckedIOException(new EOFException("end")).getCause();
+          Throwable same = ((RuntimeException) new UncheckedIOException(cause)).getCause();
+          System.out.println(cause.getMessage() + (same == cause));
+        }
+      }`,
+  },
+  {
+    name: "exceptions: classes with short names in the text of a ClassCastException",
+    source: `
+      class A { }
+      class B { }
+      public class Main {
+        static void show(String text) {
+          System.out.println(text.substring(0, text.indexOf("(")) + text.contains("java.base") + text.contains("unnamed"));
+        }
+        static void cast(Object o) {
+          try { B b = (B) o; } catch (ClassCastException e) { show(e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          cast(new A()); cast(new A[1]); cast(new A[1][1]); cast(new int[1]); cast(new int[1][1]); cast("text"); cast(new String[1]);
+          try { int[] a = (int[]) (Object) new A(); } catch (ClassCastException e) { show(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: class names in the messages of String.format",
+    source: `
+      class Exception extends RuntimeException { Exception(String text) { super(text); } }
+      public class Main {
+        static class Inner { }
+        static class MyError extends RuntimeException { }
+        enum Color { RED }
+        static void show(String format, Object o) {
+          try { System.out.println(String.format(format, o)); } catch (java.util.IllegalFormatException e) { System.out.println(e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          show("%d", new java.io.IOException("x")); show("%d", new java.lang.Exception("x")); show("%d", new Exception("x"));
+          show("%d", new RuntimeException()); show("%d", new java.util.ArrayList<String>()); show("%d", new java.util.HashMap<String, Integer>());
+          show("%d", new StringBuilder("x")); show("%d", new Inner()); show("%c", new MyError()); show("%.2f", Color.RED); show("%d", "x");
+          show("%d", new int[1]); show("%d", new char[1]); show("%d", new int[1][1]);
+          try { String.format("%d", (Object) new Inner[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", (Object) new String[1]); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+          try { String.format("%d", 1.5); } catch (java.util.IllegalFormatException e) { System.out.println(e); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: messages of casts to int and to the classes of numbers",
+    source: `
+      public class Main {
+        interface Cast { void run(Object o); }
+        static class ToInt implements Cast { public void run(Object o) { int x = (int) o; System.out.println(x); } }
+        static class ToInteger implements Cast { public void run(Object o) { Integer x = (Integer) o; System.out.println(x); } }
+        static class ToDouble implements Cast { public void run(Object o) { Double x = (Double) o; System.out.println(x == null); } }
+        static class ToLong implements Cast { public void run(Object o) { Long x = (Long) o; System.out.println(x == null); } }
+        public static void main(String[] args) {
+          Cast[] casts = { new ToInt(), new ToInteger(), new ToDouble(), new ToLong() };
+          Object[] all = { 5, "hi", new int[1], new String[1], new java.util.ArrayList<String>(), null };
+          for (Cast cast : casts) {
+            for (Object o : all) {
+              try { cast.run(o); }
+              catch (ClassCastException e) { System.out.println(e.getMessage()); }
+              catch (NullPointerException e) { System.out.println("null"); }
+            }
+          }
+        }
+      }`,
+  },
+  {
+    name: "own classes with the names of library classes and of classes inside them",
+    source: `
+      class List<T> {
+        private static class ListNode<T> { T content; ListNode<T> next; ListNode(T content) { this.content = content; } }
+        private ListNode<T> first;
+        void prepend(T content) { ListNode<T> node = new ListNode<>(content); node.next = first; first = node; }
+        T front() { return first.content; }
+      }
+      class ArrayList { int size = 7; }
+      class MapEntry { String key = "own"; }
+      class QueueNode { int number = 3; }
+      class Client { String name = "Ada"; }
+      public class Main {
+        public static void main(String[] args) {
+          List<String> list = new List<>();
+          list.prepend("b"); list.prepend("a");
+          java.util.HashMap<String, Integer> map = new java.util.HashMap<>();
+          map.put("x", 1); map.put("x", map.get("x") + 1);
+          System.out.println(list.front() + " " + map.get("x") + " " + map + " " + new ArrayList().size);
+          System.out.println(new MapEntry().key + new QueueNode().number + new Client().name);
+        }
+      }`,
+  },
+  {
+    name: "exceptions: own classes with the names of java.lang classes",
+    source: `
+      class Exception { public String toString() { return "own"; } }
+      class Error extends java.lang.Error { Error(String text) { super(text); } }
+      class Throwable { }
+      class Boom { static int x = 1 / Main.zero; }
+      public class Main {
+        static int zero = 0;
+        static void run(int k) throws java.lang.Exception {
+          if (k == 0) throw new java.lang.Exception("library");
+          if (k == 1) throw new Error("mine");
+          if (k == 2) throw new java.lang.Error("not mine");
+          System.out.println(Boom.x);
+        }
+        public static void main(String[] args) {
+          System.out.println(new Exception());
+          for (int k = 0; k < 5; k++) {
+            try { run(k); }
+            catch (Error e) { System.out.println("own " + e); }
+            catch (java.lang.Exception | java.lang.Error e) {
+              java.lang.Throwable cause = e.getCause();
+              String text = cause == null ? "-" : cause.getMessage().replace("oracle-exec", "main");
+              System.out.println(e + " " + (e instanceof java.lang.Error) + " " + text);
+            }
+          }
+          java.lang.Throwable[] all = { new Error("a"), new java.lang.Exception("b") };
+          System.out.println((java.lang.Exception) all[1]);
+        }
+      }`,
+  },
+  {
+    name: "exceptions: clone in an interface may announce any exception",
+    source: `
+      interface Copy { Object clone() throws java.io.IOException; }
+      interface Late { default Object clone() throws java.io.IOException { throw new java.io.EOFException("late"); } }
+      class Sheep implements Copy { public Object clone() { return this; } }
+      public class Main {
+        static String copy(Copy c) {
+          try { return "" + (c.clone() == c); } catch (java.io.IOException e) { return "no"; }
+        }
+        public static void main(String[] args) {
+          Sheep dolly = new Sheep();
+          System.out.println(copy(dolly) + (dolly.clone() == dolly));
+        }
+      }`,
+  },
+  {
+    name: "exceptions: a method inherited from several places throws only what all of them announce",
+    source: `
+      class A extends Exception { }
+      class B extends A { }
+      class C extends Exception { }
+      interface None { void f(); }
+      interface OnlyA { void f() throws A; }
+      interface OnlyC { void f() throws C; }
+      interface Both { void f() throws A, C; }
+      interface SubAndC { void f() throws B, C; }
+      interface Quiet extends OnlyA, None { }
+      interface Quiet2 extends None, OnlyA { }
+      interface Quieter extends Quiet { }
+      interface Disjoint extends OnlyA, OnlyC { }
+      interface Narrow extends Both, SubAndC { }
+      abstract class Base { public abstract void f() throws A; }
+      abstract class FromBase extends Base implements OnlyC { void call() { f(); this.f(); } }
+      abstract class FromInterfaces implements OnlyA, None { }
+      interface Take<T> { void take(T t) throws A; }
+      interface TakeAll<T> { void take(T t); }
+      interface Taker extends Take<String>, TakeAll<String> { }
+      class Impl extends FromBase implements Quiet, Quiet2, Quieter, Disjoint, Narrow {
+        public void f() { System.out.print("f "); }
+      }
+      class Holder<X extends Quiet> { void run(X x) { x.f(); } }
+      class Impl2 extends FromInterfaces { public void f() { System.out.print("g "); } }
+      class Impl3 implements Taker { public void take(String s) { System.out.println(s); } }
+      public class Main {
+        static void run(Quiet a, Quiet2 b, Quieter c, Disjoint d, FromBase e, FromInterfaces g, Taker t) {
+          a.f(); b.f(); c.f(); d.f(); e.f(); g.f(); e.call(); t.take("t");
+        }
+        static void narrow(Narrow n) {
+          try { n.f(); } catch (B | C e) { System.out.println("never"); }
+        }
+        public static void main(String[] args) {
+          Impl i = new Impl();
+          run(i, i, i, i, i, new Impl2(), new Impl3());
+          new Holder<Impl>().run(i);
+          narrow(i);
+        }
+      }`,
+  },
+  {
+    name: "exceptions: a constructor that ends with throw needs no value for final fields",
+    source: `
+      class Age {
+        final int value;
+        Age(int k) {
+          if (k < 0) throw new IllegalArgumentException("a" + k);
+          else if (k == 0) { value = 100; return; }
+          value = k;
+        }
+        Age(String s) { throw new IllegalStateException(s); }
+        Age(boolean b) { if (true) throw new IllegalStateException("b"); }
+        Age(int a, int b) { switch (a) { case 1: value = b; break; case 2: value = -b; break; default: throw new ArithmeticException(); } }
+        Age(int a, int b, int c) { switch (a) { case 1 -> value = b; case 2 -> { value = c; } default -> throw new ArithmeticException("s"); } }
+        Age(char c) { for (;;) { if (c == 'x') { value = 1; break; } if (c == 'y') throw new IllegalStateException("y"); c = 'x'; } }
+        Age(int[] a) { b: do { if (a.length > 9) continue b; value = a.length; return; } while (true); }
+        Age(long n) { outer: for (;;) { for (;;) { if (n++ > 3) continue outer; if (n > 2) break outer; } } value = (int) n; }
+        Age(int[] a, int n) { a: do { try { if (n++ < 2) continue a; } finally { n++; } } while (n < 5); value = n; }
+        Age(double d) { try { if (d < 0) throw new IllegalStateException("d"); } finally { value = 7; } }
+      }
+      record Name(String text) {
+        Name(String text) { if (text == null) throw new NullPointerException("text"); this.text = text; }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          for (int k = 0; k < 11; k++) {
+            try {
+              Age age = switch (k) {
+                case 0 -> new Age(-1); case 1 -> new Age(0); case 2 -> new Age(3); case 3 -> new Age("s");
+                case 4 -> new Age(true); case 5 -> new Age(2, 5); case 6 -> new Age(3, 5); case 7 -> new Age(2, 5, 6);
+                case 8 -> new Age('y'); case 9 -> new Age('z'); default -> new Age(1.5);
+              };
+              System.out.println(age.value);
+            } catch (RuntimeException e) { System.out.println(e); }
+          }
+          System.out.println(new Age(new int[3]).value + " " + new Age(0L).value + " " + new Age(new int[0], 1).value);
+          System.out.println(new Name("n"));
+          try { new Name(null); } catch (NullPointerException e) { System.out.println(e.getMessage()); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: throw, throws and instanceof with a type parameter",
+    source: `
+      class Box<T extends Exception> {
+        T content;
+        Box(T content) { this.content = content; }
+        void open() throws T { T t = content; if (t != null) throw t; }
+        void twice() throws T { open(); throw content; }
+        boolean isSame(T other) { return other instanceof T && content instanceof RuntimeException; }
+        String check() { try { open(); return "empty"; } catch (RuntimeException e) { return "run " + e; } catch (Exception e) { return "ex " + e; } }
+      }
+      public class Main {
+        public static void main(String[] args) throws Exception {
+          Box<Exception> a = new Box<>(new Exception("a"));
+          Box<RuntimeException> b = new Box<>(new IllegalStateException("b"));
+          System.out.println(a.check() + " " + b.check() + " " + new Box<Exception>(null).check());
+          System.out.println(a.isSame(new Exception()) + " " + b.isSame(new IllegalStateException()));
+          try { a.twice(); } catch (Exception e) { System.out.println(e); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: throw and new with ?: and switch",
+    source: `
+      class A extends Exception { A(String text) { super(text); } }
+      class B extends A { B() { super("b"); } }
+      class C extends Exception { }
+      public class Main {
+        static void one(int k) throws A { throw k > 0 ? new A("a") : new B(); }
+        static void two(int k) throws Exception { throw switch (k) { case 0 -> new A("a"); case 1 -> throw new B(); default -> new C(); }; }
+        static void three(int k) { throw k > 0 ? new IllegalStateException("i") : new ArithmeticException(); }
+        static void four(int k) { throw new RuntimeException("m" + k, k > 0 ? new A("z") : null); }
+        static void five(int k) { throw new IllegalStateException(switch (k) { case 0 -> new C(); case 1 -> new Error("u"); default -> null; }); }
+        static void six(int k) { throw new AssertionError(k > 0 ? 5 : 'x'); }
+        public static void main(String[] args) {
+          for (int k = 0; k < 18; k++) {
+            try {
+              switch (k / 3) {
+                case 0 -> one(k % 3); case 1 -> two(k % 3); case 2 -> three(k % 3);
+                case 3 -> four(k % 3); case 4 -> five(k % 3); default -> six(k % 3);
+              }
+            } catch (Throwable e) { System.out.println(e + " / " + e.getCause()); }
+          }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: names of nested exception classes",
+    source: `
+      class Outer {
+        static class Lost extends RuntimeException { Lost(String text) { super(text); } }
+        static class Deep { static class Low extends Exception { } }
+      }
+      public class Main {
+        static class Own extends Outer.Lost { Own() { super("own"); } }
+        static void run(int k) throws Outer.Deep.Low {
+          if (k == 0) throw new Outer.Lost("a");
+          if (k == 1) throw new Outer.Deep.Low();
+          throw new Main.Own();
+        }
+        public static void main(String[] args) {
+          for (int k = 0; k < 3; k++) {
+            try { run(k); }
+            catch (Main.Own e) { System.out.println("own " + e.getMessage()); }
+            catch (Outer.Lost | Outer.Deep.Low e) { System.out.println(e.getMessage() + (e instanceof Outer.Lost)); }
+          }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: enums, arrays and constants of classes that cannot be initialized",
+    source: `
+      public class Main {
+        static int check(int v) {
+          System.out.println("check " + v);
+          if (v < 0) throw new IllegalArgumentException("negative " + v);
+          return v;
+        }
+        enum Color {
+          RED(1), BLUE(-1), GREEN(2);
+          Color(int w) { Main.check(w); System.out.println(name()); }
+          static int three() { return 3; }
+        }
+        enum Broken { ONE; Broken() { throw new Error("one"); } }
+        enum Uses { ONE(Color.RED.ordinal()); Uses(int i) { } }
+        enum Safe { ONE, TWO; static final int K = 5; static int n = Main.check(7); }
+        static class Field { static final int K = 3; static int[] a = new int[-1]; static int b = 2; int c = 1; }
+        static class Child extends Field { static int d = 1; static void f() { } }
+        static class Catches { static int v; static { try { v = Main.check(-3); } catch (IllegalArgumentException e) { v = 9; } finally { v++; } } }
+        static void use(int k) {
+          switch (k) {
+            case 0: System.out.println(Color.RED); break;
+            case 1: System.out.println(Color.three() + Color.values().length); break;
+            case 2: System.out.println(Color.valueOf("RED")); break;
+            case 3: System.out.println(Broken.ONE); break;
+            case 4: System.out.println(Uses.ONE); break;
+            case 5: System.out.println(Safe.K); break;
+            case 6: System.out.println(Safe.n + " " + Safe.TWO); break;
+            case 7: System.out.println(Field.K + new Field[2].length); break;
+            case 8: Child.f(); break;
+            case 9: Field.b = 5; break;
+            case 10: System.out.println(new Field().c); break;
+            case 11: System.out.println(Catches.v); break;
+          }
+        }
+        public static void main(String[] args) {
+          for (int k = 0; k < 12; k++) {
+            for (int time = 0; time < 2; time++) {
+              System.out.println(k + "." + time);
+              try { use(k); }
+              catch (Throwable e) {
+                // The text names the thread; the one of the oracle has another name than in a normal run.
+                for (Throwable t = e; t != null; t = t.getCause()) System.out.println(t.toString().replace("oracle-exec", "main"));
+              }
+            }
+          }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: parentheses around variables and conditions",
+    source: `
+      public class Main {
+        static int f(int k) {
+          while ((true)) { if (k > 2) throw new IllegalStateException("f" + k); k++; }
+        }
+        static int g(int k) { for (; ((true)); ) { if (k > 2) return k; k++; } }
+        static void h() throws CloneNotSupportedException {
+          try { throw new CloneNotSupportedException("h"); } catch (Exception e) { throw (e); }
+        }
+        public static void main(String[] args) {
+          try { f(0); } catch (RuntimeException e) { (e) = new RuntimeException((e).getMessage() + g(0)); System.out.println(e); }
+          try { h(); } catch (CloneNotSupportedException e) { System.out.println(e); }
+        }
+      }`,
+  },
+  {
+    name: "collections that contain themselves",
+    source: `
+      import java.util.*;
+      public class Main {
+        public static void main(String[] args) {
+          ArrayList<Object> list = new ArrayList<>();
+          list.add(1); list.add(list); list.add(null);
+          System.out.println(list);
+          HashMap<String, Object> map = new HashMap<>();
+          map.put("a", map); map.put("b", null); map.put("c", "x");
+          System.out.println(map);
+          ArrayList<Object> outer = new ArrayList<>();
+          outer.add(map); outer.add(list); outer.add(outer);
+          System.out.println(outer);
+          ArrayList<Object> first = new ArrayList<>(), second = new ArrayList<>();
+          first.add(second); second.add(first);
+          try { System.out.println(first); } catch (StackOverflowError e) { System.out.println("toString"); }
+          try { System.out.println(first.hashCode()); } catch (StackOverflowError e) { System.out.println("hashCode"); }
+          try { System.out.println(first.equals(second)); } catch (StackOverflowError e) { System.out.println("equals"); }
+        }
+      }`,
+  },
+  {
+    name: "exceptions: every way out of try, catch and finally",
+    source: `
+      public class Main {
+        static class Eigene extends Exception {
+          final int code;
+          Eigene(String text, int code) { super(text); this.code = code; }
+        }
+        static class Spezielle extends Eigene {
+          Spezielle() { super("speziell", 7); }
+          @Override public String getMessage() { return "S:" + super.getMessage(); }
+        }
+        static StringBuilder log;
+        static void leave(int how) throws Eigene {
+          if (how == 1) throw new Eigene("eigen", how);
+          if (how == 2) throw new Spezielle();
+          if (how == 3) throw new IllegalStateException("zustand");
+          if (how == 4) { int[] a = new int[how]; a[how] = 1; }
+          if (how == 5) throw new Error("fehler");
+        }
+        /** Leaves the body, the catch and the finally block in every way there is. */
+        static int run(int body, int inCatch, int inFinally) throws Eigene {
+          int rounds = 0;
+          outer:
+          while (rounds++ < 2) {
+            for (int i = 0; i < 2; i++) {
+              try {
+                log.append("t");
+                leave(body);
+                if (body == 6) return 10 + i;
+                if (body == 7) break;
+                if (body == 8) continue outer;
+              } catch (Spezielle | IllegalStateException e) {
+                log.append("[" + e.getMessage() + "]");
+                leave(inCatch);
+                if (inCatch == 6) return 20 + i;
+                if (inCatch == 7) break outer;
+                if (inCatch == 8) continue;
+                if (inCatch == 9) throw e;
+              } catch (Eigene e) {
+                log.append(e.code);
+                leave(inCatch);
+              } finally {
+                log.append("f");
+                leave(inFinally);
+                if (inFinally == 6) return 30 + i;
+                if (inFinally == 7) break;
+                if (inFinally == 8) continue outer;
+              }
+              log.append("n");
+            }
+            log.append("w");
+          }
+          return rounds;
+        }
+        public static void main(String[] args) {
+          for (int i = 0; i < 9; i++) {
+            for (int k = 0; k < 10; k++) {
+              for (int m = 0; m < 9; m++) {
+                log = new StringBuilder();
+                String result;
+                try { result = "" + run(i, k, m); } catch (Throwable e) { result = e.toString(); }
+                System.out.println(i + " " + k + " " + m + " " + log + " " + result);
+              }
+            }
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: getMessage(), toString() and getCause() of runtime errors",
+    source: `
+      import java.util.*;
+      public class Main {
+        static class Knoten {
+          int wert;
+          Knoten next;
+          int[] zahlen;
+          static Knoten wurzel;
+          Knoten weiter() { return next; }
+        }
+        static Knoten suche(int tiefe, String name) { return null; }
+        static void zeige(int fall, Throwable e) {
+          System.out.println(fall + " " + e + " | " + e.getMessage() + " | " + e.getCause());
+        }
+        static void fall(int k) {
+          Knoten knoten = null;
+          Knoten[] feld = new Knoten[3];
+          String text = null;
+          Integer zahl = null;
+          Object objekt = "text";
+          ArrayList<String> liste = null;
+          switch (k) {
+            case 0: System.out.println(knoten.wert); break;
+            case 1: knoten.wert = 1; break;
+            case 2: knoten.weiter(); break;
+            case 3: feld[1].weiter(); break;
+            case 4: new Knoten().next.next = null; break;
+            case 5: suche(1, "").weiter(); break;
+            case 6: Knoten.wurzel.weiter(); break;
+            case 7: new Knoten().zahlen[0]++; break;
+            case 8: System.out.println(new Knoten().zahlen.length); break;
+            case 9: text.length(); break;
+            case 10: liste.add("a"); break;
+            case 11: int summe = zahl + 1; break;
+            case 12: "abc".compareTo(null); break;
+            case 13: Integer.parseInt(""); break;
+            case 14: Integer.parseInt(null); break;
+            case 15: Integer.parseInt("12a"); break;
+            case 16: Double.parseDouble("x"); break;
+            case 17: feld[3] = null; break;
+            case 18: feld[-1].wert = 2; break;
+            case 19: int[] neu = new int[-5]; break;
+            case 20: "abc".charAt(3); break;
+            case 21: "abc".substring(2, 1); break;
+            case 22: new ArrayList<Integer>().get(0); break;
+            case 23: new ArrayList<String>().remove("x".length()); break;
+            case 24: new Scanner("a").nextInt(); break;
+            case 25: new Scanner("").next(); break;
+            case 26: System.out.println(5 % (k - 26)); break;
+            case 27: Integer falsch = (Integer) objekt; break;
+            case 28: "abc".contains(text); break;
+            case 29: throw null;
+            case 30: throw new RuntimeException(new Exception("innen"));
+            case 31: throw new RuntimeException("aussen", new Exception());
+            case 32: throw new IllegalArgumentException();
+            default: System.out.println("Fall " + k);
+          }
+        }
+        public static void main(String[] args) {
+          for (int k = 0; k < 34; k++) {
+            try { fall(k); } catch (Exception e) { zeige(k, e); }
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: static fields and blocks, constructors",
+    source: `
+      public class Main {
+        static void log(String text) { System.out.println(text); }
+        static int bad(String name) { log("Startwert " + name); return Integer.parseInt(name); }
+        static class Feld { static int[] f = {1}; static int x = f[1]; static void go() { Main.log("nie"); } }
+        static class Block { static int y = 1; static { if (y == 1) throw new Error("Block"); } }
+        static class Erbt extends Block { static int z = Main.bad("5"); }
+        static class Geht { static int n; static { try { n = Main.bad("x"); } catch (NumberFormatException e) { n = 7; } finally { Main.log("fertig"); } } }
+        static class Objekt {
+          int a = Main.bad("3");
+          int b;
+          Objekt(int teiler) {
+            try { b = a / teiler; } catch (ArithmeticException e) { throw new IllegalArgumentException("Teiler " + teiler, e); }
+            Main.log("Objekt " + b);
+          }
+        }
+        public static void main(String[] args) {
+          for (int i = 0; i < 2; i++) {
+            try { Feld.go(); } catch (ExceptionInInitializerError e) { log(e + " " + e.getMessage() + " " + e.getCause()); } catch (NoClassDefFoundError e) { log(e.toString()); }
+            try { log("" + Erbt.z); } catch (Error e) { log(e.toString()); }
+          }
+          log("" + Geht.n);
+          for (int i = 0; i < 2; i++) {
+            Objekt o = null;
+            try { o = new Objekt(i); } catch (RuntimeException e) { log(e.getMessage() + " " + e.getCause().getMessage()); }
+            log(o == null ? "kein Objekt" : "Objekt da");
+          }
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: calls, interfaces, switch, rethrow, stack overflow",
+    source: `
+      import java.io.IOException;
+      public class Main {
+        static int tiefe = 0;
+        static void endlos() { tiefe++; endlos(); }
+        static void datei(boolean kaputt) throws IOException { if (kaputt) throw new IOException("Datei"); }
+        interface Aktion { int tu(int n) throws Exception; }
+        static class Teilt implements Aktion { public int tu(int n) { return 12 / n; } }
+        static class Wirft implements Aktion { public int tu(int n) throws IOException { Main.datei(n > 1); return n; } }
+        static class IllegalMoveException extends RuntimeException {
+          private static int anzahl = 0;
+          IllegalMoveException(int feld) { super("Feld " + feld); anzahl++; }
+        }
+        static class Stumm extends RuntimeException { @Override public String toString() { return "Stumm!"; } }
+        static int wert(int n) {
+          return switch (n) {
+            case 0 -> 1;
+            case 1 -> { try { yield 10 / (n - 1); } catch (ArithmeticException e) { yield -1; } finally { System.out.println("yield"); } }
+            default -> throw new IllegalMoveException(n);
+          };
+        }
+        static void nochmal(int n) throws IOException {
+          try { datei(n == 1); if (n == 2) throw new IllegalStateException("zwei"); } catch (final Exception e) { System.out.println("weiter " + e.getMessage()); throw e; }
+        }
+        public static void main(String[] args) throws Exception {
+          try { endlos(); } catch (StackOverflowError e) { System.out.println((tiefe > 100) + " " + e + " " + e.getMessage()); }
+          Aktion[] aktionen = {new Teilt(), new Wirft()};
+          for (int n = 0; n < 3; n++) {
+            for (Aktion a : aktionen) {
+              try { System.out.println(a.tu(n)); } catch (IOException | ArithmeticException e) { System.out.println(e); }
+            }
+            try { System.out.println(wert(n)); } catch (IllegalMoveException e) { System.out.println(e.getMessage() + IllegalMoveException.anzahl); }
+            try { nochmal(n); } catch (IOException e) { System.out.println("IO"); } catch (RuntimeException e) { System.out.println("Laufzeit"); }
+          }
+          try { throw new Stumm(); } catch (Stumm e) { System.out.println(e + " " + e.getMessage()); }
+          Throwable t = new Exception("a", null);
+          System.out.println(t.getCause() + " " + (t instanceof RuntimeException) + " " + (t instanceof Exception));
+          Exception mitUrsache = new Exception("b");
+          mitUrsache.initCause(t);
+          System.out.println(mitUrsache.getCause().getMessage() + " " + mitUrsache.getCause().equals(t));
+          try { throw new Error("eigener Error"); } catch (Throwable e) { System.out.println(e); }
+          StringBuilder sb = new StringBuilder();
+          for (int i = 0; ; i++) { try { if (i == 3) break; if (i == 1) continue; sb.append(i); } finally { sb.append("f"); } }
+          System.out.println(sb);
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: when operands, operators and stores fail",
+    source: `
+      public class Main {
+        static Integer nul = null;
+        static int[] a = {1, 2, 3};
+        static Integer[] b = {1, null};
+        static int g(int k) { System.out.println("g" + k); return k; }
+        static Integer n(int k) { System.out.println("n" + k); return null; }
+        static String sn(int k) { System.out.println("sn" + k); return "s"; }
+        static int two(int x, int y) { return x + y; }
+        static class T { public String toString() { System.out.println("ts"); return "T"; } }
+        static T t(int k) { System.out.println("t" + k); return new T(); }
+        static void c(String s, Exception e) { System.out.println(s + " " + e.getMessage()); }
+        static Integer f = null;
+        Integer h;
+        static double d = 1.5;
+        public static void main(String[] args) {
+          try { int x = n(1) + g(1); } catch (RuntimeException e) { c("a", e); }
+          try { int x = g(2) + n(2); } catch (RuntimeException e) { c("b", e); }
+          try { boolean x = n(3) < g(3); } catch (RuntimeException e) { c("c", e); }
+          try { boolean x = n(4) == g(4); } catch (RuntimeException e) { c("d", e); }
+          System.out.println(n(5) == n(6));
+          try { System.out.println(n(8) + sn(8)); } catch (RuntimeException e) { c("f", e); }
+          try { two(n(9), g(9)); } catch (RuntimeException e) { c("g", e); }
+          try { a[n(10)] = g(10); } catch (RuntimeException e) { c("h", e); }
+          try { a[g(11)] = n(11); } catch (RuntimeException e) { c("i", e); }
+          try { a[g(12)] += n(12); } catch (RuntimeException e) { c("j", e); }
+          try { f += g(14); } catch (RuntimeException e) { c("l", e); }
+          try { d = d * n(17) + g(17); } catch (RuntimeException e) { c("p", e); }
+          try { d = n(18) / d + g(18); } catch (RuntimeException e) { c("q", e); }
+          System.out.println(t(1) + ("x" + g(19)));
+          System.out.println(t(2) + "x" + t(3));
+          System.out.println("x" + t(4) + g(20));
+          try { System.out.println(t(5) + (g(0) / 0 + "x")); } catch (RuntimeException e) { c("r", e); }
+          try { a[g(5)] = g(21); } catch (RuntimeException e) { c("s", e); }
+          try { a[g(5)] += g(22); } catch (RuntimeException e) { c("t", e); }
+          int[] z = null;
+          try { z[g(5)] = g(23); } catch (RuntimeException e) { c("u", e); }
+          try { z[g(5)] += g(24); } catch (RuntimeException e) { c("v", e); }
+          Main m = null;
+          try { m.h = g(25); } catch (RuntimeException e) { c("w", e); }
+          try { m.k(g(27)); } catch (RuntimeException e) { c("y", e); }
+          String s = null;
+          try { s.charAt(g(28)); } catch (RuntimeException e) { c("z", e); }
+          try { "abc".substring(n(29), g(29)); } catch (RuntimeException e) { c("A", e); }
+          try { Math.max(n(30), g(30)); } catch (RuntimeException e) { c("B", e); }
+          int i = 1;
+          try { i = i++ + n(31); } catch (RuntimeException e) { c("C" + i, e); }
+          try { i += n(32); } catch (RuntimeException e) { c("D" + i, e); }
+          try { a[i++] = i / 0; } catch (RuntimeException e) { c("E" + i, e); }
+          try { i = g(3) / 0; } catch (RuntimeException e) { c("F" + i, e); }
+          try { a[1] = a[0] = n(33); } catch (RuntimeException e) { c("G" + a[1] + a[0], e); }
+          int[] q = {1, 2};
+          try { int[] r = new int[]{g(34), n(34), g(35)}; } catch (RuntimeException e) { c("H", e); }
+          try { int[][] r = new int[g(36)][g(-1)]; } catch (RuntimeException e) { c("I", e); }
+          try { int[][] r = new int[g(-2)][g(-1)]; } catch (RuntimeException e) { c("J", e); }
+          try { q[g(0)]++; q[g(7)]++; } catch (RuntimeException e) { c("K" + q[0], e); }
+          Object o = "s";
+          try { i = (Integer) o + g(37); } catch (RuntimeException e) { c("L", e); }
+          try { switch (n(38)) { case 1: g(38); break; default: g(39); } } catch (RuntimeException e) { c("M", e); }
+        }
+        void k(int i) { }
+      }
+    `,
+  },
+  {
+    name: "exceptions: String methods without a String or with null as argument",
+    source: `
+      public class Main {
+        enum Farbe { ROT }
+        static void fall(int k, String text) {
+          String nichts = null;
+          Integer zahl = null;
+          Farbe farbe = null;
+          try {
+            switch (k) {
+              case 0: System.out.println(text.indexOf("a")); break;
+              case 1: System.out.println(text.indexOf("a", 0)); break;
+              case 2: System.out.println(text.indexOf('a')); break;
+              case 3: System.out.println(text.indexOf('a', 1)); break;
+              case 4: System.out.println(text.contains("a")); break;
+              case 5: System.out.println(text.startsWith("a")); break;
+              case 6: System.out.println(text.endsWith("a")); break;
+              case 7: System.out.println(text.compareTo("a")); break;
+              case 8: System.out.println(text.compareToIgnoreCase("a")); break;
+              case 9: System.out.println(text.replace("a", "b")); break;
+              case 10: System.out.println(text.replace('a', 'b')); break;
+              case 11: System.out.println(text.lastIndexOf("a")); break;
+              case 12: System.out.println(text.lastIndexOf('a')); break;
+              case 13: System.out.println(text.split("a").length); break;
+              case 14: System.out.println(text.split("a", 2).length); break;
+              case 15: System.out.println(text.length()); break;
+              case 16: System.out.println(text.charAt(0)); break;
+              case 17: System.out.println(text.substring(1)); break;
+              case 18: System.out.println(text.substring(1, 2)); break;
+              case 19: System.out.println(text.equals("a")); break;
+              case 20: System.out.println(text.equalsIgnoreCase("a")); break;
+              case 21: System.out.println(text.isEmpty()); break;
+              case 22: System.out.println(text.isBlank()); break;
+              case 23: System.out.println(text.trim()); break;
+              case 24: System.out.println(text.toUpperCase()); break;
+              case 25: System.out.println(text.toLowerCase()); break;
+              case 26: System.out.println(text.toCharArray().length); break;
+              case 27: System.out.println(text.repeat(2)); break;
+              case 28: System.out.println(text.concat("a")); break;
+              case 29: System.out.println(text.hashCode()); break;
+              case 30: System.out.println(text.toString()); break;
+              case 31: System.out.println(text.indexOf(nichts)); break;
+              case 32: System.out.println(text.indexOf(nichts, 0)); break;
+              case 33: System.out.println(text.contains(nichts)); break;
+              case 34: System.out.println(text.startsWith(nichts)); break;
+              case 35: System.out.println(text.endsWith(nichts)); break;
+              case 36: System.out.println(text.compareTo(nichts)); break;
+              case 37: System.out.println(text.compareToIgnoreCase(nichts)); break;
+              case 38: System.out.println(text.replace(nichts, "b")); break;
+              case 39: System.out.println(text.replace("a", nichts)); break;
+              case 40: System.out.println(text.lastIndexOf(nichts)); break;
+              case 41: System.out.println(text.concat(nichts)); break;
+              case 42: System.out.println(text.equals(nichts)); break;
+              case 43: System.out.println(text.equalsIgnoreCase(nichts)); break;
+              case 44: System.out.println(zahl.equals(1)); break;
+              case 45: System.out.println(zahl.hashCode()); break;
+              case 46: System.out.println(zahl.toString()); break;
+              case 47: System.out.println(farbe.equals(Farbe.ROT)); break;
+            }
+          } catch (NullPointerException e) { System.out.println(k + " " + e.getMessage()); }
+        }
+        public static void main(String[] args) {
+          for (int k = 0; k <= 47; k++) { fall(k, null); fall(k, "abc"); }
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: checked exceptions of constructors and of a finally that never ends",
+    source: `
+      import java.io.*;
+      public class Main {
+        static class Feld {
+          int n = Main.lies(1);
+          Feld() throws Exception { }
+          Feld(int i) throws IOException { this.n += i; }
+        }
+        static int lies(int k) throws IOException { if (k == 0) throw new IOException("leer"); return k; }
+        static class Basis { public void laufe() { System.out.println("Basis"); } }
+        interface Laeufer { void laufe() throws IOException; }
+        static class Kind extends Basis implements Laeufer { }
+        static void ende(int art) {
+          aussen:
+          for (int i = 0; i < 3; i++) {
+            try {
+              System.out.print(art + ":" + i + " ");
+              lies(0);
+            } finally {
+              if (art == 0) { if (i == 0) continue; else break; }
+              else if (art == 1) { { continue aussen; } }
+              else { switch (i) { case 1: break aussen; default: continue; } }
+            }
+          }
+          System.out.println("weiter");
+        }
+        public static void main(String[] args) throws Exception {
+          System.out.println(new Feld().n + new Feld(2).n);
+          new Kind().laufe();
+          for (int art = 0; art < 3; art++) ende(art);
+          while (true) { if (args.length > 0) throw new IOException(); else break; }
+          System.out.println("ende");
+        }
+      }
+    `,
+  },
+  {
+    name: "exceptions: an own exception that nobody catches",
+    source: `
+      public class Main {
+        static class Kaputt extends Exception {
+          Kaputt(String m) { super(m); }
+          public String getMessage() { return "[" + super.getMessage() + "]"; }
+        }
+        static void f(int n) throws Kaputt { if (n == 0) throw new Kaputt("tief"); f(n - 1); }
+        public static void main(String[] args) throws Exception {
+          System.out.println("los");
+          f(3);
+        }
+      }
+    `,
+    expectException: "Kaputt",
+  },
+  {
+    name: "exceptions: finally runs before a runtime error ends the program",
+    source: `
+      public class Main {
+        public static void main(String[] args) {
+          String s = null;
+          try { System.out.println(s.length()); } finally { System.out.println("f"); }
+        }
+      }
+    `,
+    expectException: "NullPointerException",
+  },
+  {
+    name: "exceptions: a new exception in a catch block ends the program",
+    source: `
+      public class Main {
+        static class Verpackt extends RuntimeException { Verpackt(Throwable t) { super(t); } }
+        public static void main(String[] args) {
+          try { Integer.parseInt("x"); } catch (NumberFormatException e) { throw new Verpackt(e); } finally { System.out.println("f"); }
+        }
+      }
+    `,
+    expectException: "Verpackt",
+  },
+];
+
+/** `[name, declarations, statements]`: `javac` rejects them, too. */
+const EXCEPTION_COMPILE_ERROR_CASES: readonly (readonly [string, string, string])[] = [
+  ["a checked exception nobody handles", "", "T.a();"],
+  ["a checked exception thrown in finally", "", "try { args = null; } finally { throw new A(); }"],
+  ["a checked exception in an initial value", "class X { int i = T.a(); }", ""],
+  ["a checked exception of an inherited constructor", "class X { X() throws A { } } class Y extends X { }", ""],
+  ["a rethrown exception after an assignment", "", "try { T.a(); } catch (A e) { } try { T.a(); } catch (Exception e) { e = new Exception(); throw e; }"],
+  ["a rethrown exception that only an assignment in parentheses sets", "", "try { args = null; } catch (Exception e) { (e) = new Exception(); throw (e); }"],
+  ["catch of a checked exception that cannot occur", "", "try { args = null; } catch (A e) { }"],
+  ["catch of an exception that only one of two interfaces announces", "interface X { void f() throws A; } interface Y { void f(); } interface Z extends X, Y { }", "Z z = null; try { z.f(); } catch (A e) { }"],
+  ["an exception that both interfaces announce", "interface X { void f() throws A; } interface Y { void f() throws A, B; } interface Z extends X, Y { }", "Z z = null; z.f();"],
+  ["a subclass exception that both interfaces allow", "interface X { void f() throws A; } interface Y { void f() throws B; } interface Z extends X, Y { }", "Z z = null; z.f();"],
+  ["an implementation that announces more than one of its interfaces", "interface X { void f() throws A; } interface Y { void f(); } class Z implements X, Y { public void f() throws A { } }", ""],
+  ["clone that announces an exception as its interface but not Object does", "interface X { Object clone() throws A; } class Y implements X { public Object clone() throws A { return this; } }", ""],
+  ["the exception of clone in an interface", "interface X { Object clone() throws A; }", "X x = null; x.clone();"],
+  ["a final field without a value although another way ends with throw", "class X { final int v; X(int k) { if (k < 0) throw new R(); } }", ""],
+  ["a component without a value although another way ends with throw", "record X(int v) { X(int v) { if (v < 0) throw new R(); } }", ""],
+  ["a final field without a value behind catch", "class X { final int v; X(int k) { try { if (k < 0) throw new R(); v = k; } catch (R e) { } } }", ""],
+  ["throw of ?: with two checked exceptions", "class C extends Exception { }", "throw args == null ? new A() : new C();"],
+  ["a cause that is not always an exception", "", 'throw new RuntimeException(args == null ? "a" : new A());'],
+  ["catch of a type parameter", "class X<S extends Exception> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["catch of a type parameter together with a class", "class X<S extends Exception> { void f() { try { T.a(); } catch (S | RuntimeException e) { } } }", ""],
+  ["catch of a type parameter without a bound", "class X<S> { void f() { try { T.a(); } catch (S e) { } } }", ""],
+  ["instanceof with a type parameter", "class X<S extends Exception> { boolean f(Exception e) { return e instanceof S; } }", ""],
+  ["a pattern with a type parameter", "class X<S extends Exception> { boolean f(Object o) { return o instanceof S s; } }", ""],
+  ["instanceof with an array of a type parameter", "class X<S> { boolean f(Object o) { return o instanceof S[]; } }", ""],
+  ["new with a type parameter", "class X<S extends Exception> { void f() throws S { throw new S(); } }", ""],
+  ["an exception class with a type parameter", "class X<S> extends A { }", ""],
+  ["a thrown type parameter nobody handles", "class X<S extends Exception> { S s; void f() { throw s; } }", ""],
+  ["catch behind a catch of its superclass", "", "try { T.a(); } catch (A e) { } catch (B e) { }"],
+  ["catch of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() { try { } catch (U.Sub e) { } } }", ""],
+  ["throws of a class inside a type parameter", "class U { static class Sub extends RuntimeException { } } class X<U> { void f() throws U.Sub { } }", ""],
+  ["multi-catch of related classes", "", "try { T.a(); } catch (A | B e) { }"],
+  ["assignment to a multi-catch parameter", "", "try { T.a(); } catch (A | R e) { e = null; }"],
+  ["throw of a String", "", 'throw "x";'],
+  ["catch of a class that is no exception", "", "try { args = null; } catch (T e) { }"],
+  ["throws of a class that is no exception", "class X { void f() throws String { } }", ""],
+  ["try alone", "", "try { args = null; }"],
+  ["a statement behind throw", "", "throw new R(); args = null;"],
+  ["a statement behind a try that always throws", "", "try { throw new R(); } finally { args = null; } args = null;"],
+  ["break behind throw", "", "switch (args.length) { case 0: throw new R(); break; default: }"],
+  ["missing return behind catch", "class X { int f() { try { return 1; } catch (R e) { } } }", ""],
+  ["throws the overridden method does not have", "class X { void f() { } } class Y extends X { void f() throws A { } }", ""],
+  ["throws the interface does not have", "interface X { void f(); } class Y implements X { public void f() throws A { } }", ""],
+  ["throws the hidden static method does not have", "class X { static void f() { } } class Y extends X { static void f() throws A { } }", ""],
+  ["throws at toString()", 'class X { public String toString() throws A { return ""; } }', ""],
+  ["throws at equals()", "class X { public boolean equals(Object o) throws A { return true; } }", ""],
+  ["throws at hashCode()", "class X { public int hashCode() throws A { return 1; } }", ""],
+  ["throws at toString() of an interface", "interface X { String toString() throws A; }", ""],
+  ["throws an inherited method has and the interface does not", "interface I { void m(); } class S { public void m() throws A { } } class Y extends S implements I { }", ""],
+  ["throws only some constructors have", "class X { int i = T.a(); X() throws A { } X(int j) { } }", ""],
+  ["throws too narrow in one constructor", "class X { int i = T.a(); X() throws B { } X(int j) throws A { } }", ""],
+  ["a checked exception and a finally that may end", "", "for (;;) { try { T.a(); } finally { if (args == null) break; } }"],
+  ["a statement behind throw and continue", "", "for (;;) { if (args == null) throw new R(); else continue; args = null; }"],
+  ["throws at the constructor of a record with all components", "record P(int x) { P(int x) throws A { this.x = x; } }", ""],
+  ["throws of an unchecked exception at that constructor", "record P(int x, String s) { P(int y, String t) throws R { x = y; s = t; } }", ""],
+  ["throws at the method of a record that returns a component", "record P(int x) { public int x() throws R { return x; } }", ""],
+  ["throws at the short constructor of a record", "record P(int x) { P throws A { } }", ""],
+  ["catch of a class that is not in the named one", "", "try { args = null; } catch (T.R e) { }"],
+  ["catch of a library class in the wrong package", "", "try { args = null; } catch (java.util.IllegalStateException e) { }"],
+  ["a generic exception class", "class G<E> extends Exception { }", ""],
+  ["a static block that always throws", "class X { static { throw new R(); } }", ""],
+  ["a catch parameter with a name in use", "", "int e = 1; try { args = null; } catch (R e) { }"],
+  ["a catch parameter behind its block", "", "try { args = null; } catch (R e) { } System.out.println(e);"],
+];
+
+const EXCEPTION_DECLARATIONS =
+  "class A extends Exception { } class B extends A { } class R extends RuntimeException { } " +
+  "class T { static int a() throws A { return 1; } }";
+
 const LANGUAGE_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
-  ...LANGUAGE_CASES.map(({ source, ...rest }) => ({
+  ...[...LANGUAGE_CASES, ...EXCEPTION_CASES].map(({ source, ...rest }) => ({
     ...rest,
     files: [{ name: "Main.java", source }],
+    withLibrary: true,
+  })),
+  ...EXCEPTION_COMPILE_ERROR_CASES.map(([name, declarations, statements]) => ({
+    name: `exceptions: ${name} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `${EXCEPTION_DECLARATIONS} ${declarations} public class Main { public static void main(String[] args) { ${statements} } }`,
+      },
+    ],
+    expectCompileError: true,
     withLibrary: true,
   })),
   ...[

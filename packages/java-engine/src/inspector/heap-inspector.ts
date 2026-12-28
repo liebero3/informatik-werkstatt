@@ -20,6 +20,7 @@ import {
   type ObjId,
   type RegisterVm,
 } from "../vm/index.js";
+import { withQualifiedThrowables } from "../semantics/java-throwables.js";
 import type { LocalVariableTracker } from "./local-variable-tracker.js";
 
 // ---------------------------------------------------------------------------
@@ -151,6 +152,8 @@ export interface PointerIncidentContext {
 
 const STRING_CLASS_ID = 0;
 const STATICS_CLASS_ID = 1;
+/** Fields the exceptions library needs for itself, see `java-throwables.ts`. */
+const THROWABLE_BOOKKEEPING: ReadonlySet<string> = new Set(["$trace", "$hasCause", "$lastPrint"]);
 
 const FORWARD_POINTER_FIELDS = new Set<string>([
   "next",
@@ -221,7 +224,7 @@ export function formatPrimitiveValue(value: HeapPrimitive): string {
 const COMPACT_CLASS = "$CompactMain";
 
 function displayClassName(className: string): string {
-  return className === COMPACT_CLASS ? "Hauptprogramm" : className;
+  return className === COMPACT_CLASS ? "Hauptprogramm" : withQualifiedThrowables(className);
 }
 
 /** Readable name of a compiled function, e.g. `Zaehler.doppelt(int)` -> `Zaehler.doppelt`. */
@@ -234,11 +237,11 @@ export function formatJavaMethodNameDe(functionName: string): string {
   const className = withoutSignature.slice(0, dot);
   const methodName = withoutSignature.slice(dot + 1);
   if (methodName === "<init>") {
-    return className === COMPACT_CLASS ? "Startwerte" : `${className} (Konstruktor)`;
+    return className === COMPACT_CLASS ? "Startwerte" : `${displayClassName(className)} (Konstruktor)`;
   }
   if (methodName === "<clinit>") return `${displayClassName(className)} (Startwerte)`;
   if (methodName === "<static>") return `${displayClassName(className)} (static-Block)`;
-  return className === COMPACT_CLASS ? methodName : withoutSignature;
+  return className === COMPACT_CLASS ? methodName : withQualifiedThrowables(withoutSignature);
 }
 
 function decodeVmValue(
@@ -895,8 +898,10 @@ function serializeHeapRecord(
     const fieldNames = classFieldNames[rec.classId] ?? [];
     const fields: HeapFieldEntry[] = [];
     for (let i = 0; i < rec.fieldsTag.length; i++) {
-      // Enum constants hold their name and position in `$name` and `$ordinal`.
-      const fName = fieldNames[i]?.replace(/^\$(name|ordinal)$/, "$1") ?? `field${i}`;
+      if (THROWABLE_BOOKKEEPING.has(fieldNames[i] ?? "")) continue;
+      // Enum constants hold their name and position in `$name` and `$ordinal`, exceptions their
+      // text and cause in `$message` and `$cause`.
+      const fName = fieldNames[i]?.replace(/^\$(name|ordinal|message|cause)$/, "$1") ?? `field${i}`;
       const type = classFieldTypes[rec.classId]?.[i];
       const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, type);
       fields.push({ name: fName, value: val });

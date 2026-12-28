@@ -1,7 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  OIDE_API_PREFIX,
   type AssignmentSummary,
   type CourseSummary,
   type ModuleKind,
@@ -43,7 +42,7 @@ export interface HomeStartViewProps {
   readonly devSharedDeviceChecked: boolean;
   readonly devAuthEnabled?: boolean;
   readonly authError: string | null;
-  readonly oidcRedirectTo: string;
+  readonly schoolLoginHref: string;
   readonly pendingRouteNotice: string | null;
   /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
   readonly pendingRoutePanel?: ComponentChildren;
@@ -236,7 +235,7 @@ export function HomeStartView({
   devSharedDeviceChecked,
   devAuthEnabled = true,
   authError,
-  oidcRedirectTo,
+  schoolLoginHref,
   pendingRouteNotice,
   pendingRoutePanel = null,
   hasPendingDrafts = false,
@@ -813,7 +812,7 @@ export function HomeStartView({
               }}
             >
               <a
-                href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(oidcRedirectTo)}`}
+                href={schoolLoginHref}
                 class="oide-btn oide-btn--primary"
               >
                 Schul-Login (OIDC)
@@ -849,7 +848,7 @@ export function HomeStartView({
                     onDevSharedDeviceChange(event.currentTarget.checked)
                   }
                 />
-                <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+                <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
               </label>
             </div>
           </section>

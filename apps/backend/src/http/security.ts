@@ -147,7 +147,7 @@ function isValidPolicy(policy: RoutePolicy | undefined): policy is RoutePolicy {
   return true;
 }
 
-function parseCookieHeader(
+export function parseCookieHeader(
   cookieHeader: string | undefined,
   cookieName: string,
 ): string | null {

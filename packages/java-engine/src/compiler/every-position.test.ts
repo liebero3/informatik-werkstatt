@@ -19,6 +19,7 @@ const EXPRESSIONS: readonly string[] = [
   "s.charAt(0)", "new int[2]", "new int[] {1}", "new Item()", "(int) d", "(char) 65", "(Object) s", "(int) five", "-x", "-5", "!b", "~x",
   "x++", "++x", "x + 1", "60 + 5", "b && x > 0", "x < 2", "s + 1", "x = 3", "x += 2", "a[0] = 4", "s = null",
   "b ? 1 : 2", "b ? 'z' : 65", "b ? s : null", "ob instanceof String", "color.ordinal()", "box.v", "Color",
+  'new RuntimeException("no")',
   "switch (x) { case 1 -> 7; default -> 8; }", "switch (x) { case 1 -> 'a'; default -> 65; }",
   'switch (x) { case 1 -> "one"; default -> s; }', "switch (x) { case 1 -> w; default -> 3; }",
 ];
@@ -59,6 +60,13 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
     "boolean q = @; return show(q);", "String q = @; return show(q);", "Object q = @; return show(q);", "var q = @; return show(q);",
     "Integer q = @; return show(q);", 'int[] q = {@}; return "" + q[0];', "Object[] q = {@}; return show(q[0]);",
     'for (var q : @) return show(q); return "";', "o.any = @; return show(o.any);", "return @;",
+  ],
+  "a throw or try statement": [
+    "throw @;", "try { throw @; } catch (IllegalStateException | Error q) { return STATE; } catch (Throwable q) { return show(q); }",
+    'try { return show(@); } finally { x += 3; System.out.print("finally " + x); }',
+    'try { s = "in" + @ + " "; } catch (Exception q) { return "caught"; } finally { d++; } return STATE;',
+    "try { return show(1 / a[2]); } catch (ArithmeticException q) { return show(@); }",
+    "try { x /= 0; } catch (ArithmeticException q) { throw @; } finally { return STATE; }",
   ],
   "a switch": [
     'switch (@) { default: return "d"; }', 'switch (@) { case 1: return "one"; default: return "d"; }',
@@ -203,7 +211,7 @@ const runInWorkshop = async (source: string) => {
   const res = compileAndRunJava(source, { stepBudget: 50_000_000 });
   expect(res.diagnostics.filter((d) => d.severity === "error").map((d) => [d.headline, source.slice(d.span.from, d.span.to)])).toEqual([]);
   expect(res.compiled, res.stderr).toBe(true);
-  // The workshop ends the program where Java goes on behind `catch`.
+  // `new int[Integer.MAX_VALUE]` needs too much memory; that ends the program and cannot be caught.
   return { errorLines, outputs: [...outputsIn(res.stdout), ...(res.exitStatus === "trap" ? ["exception"] : [])] };
 };
 

@@ -7,8 +7,9 @@
  */
 
 import type { TextSpan } from "../contracts/index.js";
-import { SyntaxKind, TokenKind, withoutParentheses, type SyntaxNode, type SyntaxToken } from "../syntax/index.js";
+import { SyntaxKind, SyntaxNode, TokenKind, withoutParentheses, type SyntaxToken } from "../syntax/index.js";
 import type { ClassSymbol, ConstructorSymbol, FieldSymbol, ParameterSymbol } from "./analyzer.js";
+import type { ConstantValue } from "./constant-expressions.js";
 import { isErrorType, typesEqual, typeToString } from "./types.js";
 
 export interface StructureProblem {
@@ -263,36 +264,139 @@ export function isOwnName(target: SyntaxNode): boolean {
   return target.kind === SyntaxKind.MemberAccessExpr && withoutParentheses(target.children()[0]!).kind === SyntaxKind.ThisExpr;
 }
 
-type FieldLookup = (name: SyntaxNode) => FieldSymbol | null;
-
-/** Whether `code` contains `x = ...` or `this.x = ...` for the field `x`. */
-function assignsField(code: SyntaxNode, field: FieldSymbol, fieldOf: FieldLookup): boolean {
-  if (code.kind === SyntaxKind.AssignmentExpr && code.tokens()[0]?.kind === TokenKind.Assign) {
-    const target = withoutParentheses(code.children()[0]!);
-    if (isOwnName(target) && fieldOf(target) === field) return true;
-  }
-  return code.children().some((c) => assignsField(c, field, fieldOf));
+/** What the analyzer knows about the code of a class. */
+export interface CodeLookup {
+  /** The field that a name stands for. */
+  fieldOf(name: SyntaxNode): FieldSymbol | null;
+  /** The value of a condition if it is constant, otherwise `null`. */
+  constantOf(condition: SyntaxNode): ConstantValue | null;
+  /** Whether only a jump leaves the loop. */
+  isEndlessLoop(loop: SyntaxNode): boolean;
 }
 
-function contains(code: SyntaxNode, kind: SyntaxKind): boolean {
-  return code.kind === kind || code.children().some((c) => contains(c, kind));
+/** Whether `code` contains `x = ...` or `this.x = ...` for the field `x`. */
+function assignsField(code: SyntaxNode, field: FieldSymbol, lookup: CodeLookup): boolean {
+  if (code.kind === SyntaxKind.AssignmentExpr && code.tokens()[0]?.kind === TokenKind.Assign) {
+    const target = withoutParentheses(code.children()[0]!);
+    if (isOwnName(target) && lookup.fieldOf(target) === field) return true;
+  }
+  return code.children().some((c) => assignsField(c, field, lookup));
+}
+
+/** What runs even if the body never does: without the update of `for (init; condition; update)`. */
+function partsBeforeFirstPass(loop: SyntaxNode): readonly SyntaxNode[] {
+  if (loop.kind !== SyntaxKind.ForStmt) return loop.children().slice(0, -1);
+  const elements = loop.allElements();
+  const semicolons = elements.flatMap((e, i) => (e.kind === TokenKind.Semicolon ? [i] : []));
+  return elements.slice(0, semicolons[1]).filter((e) => e instanceof SyntaxNode);
 }
 
 /**
- * `final` fields that nothing gives a value, together with the constructor that forgets it. Whether
- * a value comes on every path through the code is not checked (JLS §8.3.1.2). `fieldOf` gives the
- * field a name in the code stands for.
+ * How execution can leave `code` without having set `field`: "next" for the code behind it,
+ * otherwise the jump, e.g. "return" or "break outer". `throw` needs no value (JLS §16).
+ * An assignment anywhere in an expression counts, even behind `&&`. `labels`: those of `code` itself.
  */
+function waysWithoutValue(
+  code: SyntaxNode | undefined,
+  field: FieldSymbol,
+  lookup: CodeLookup,
+  labels: readonly string[] = [],
+): ReadonlySet<string> {
+  if (code === undefined) return new Set(["next"]);
+  const parts = code.children();
+  const waysOf = (...nodes: readonly (SyntaxNode | undefined)[]): Set<string> =>
+    new Set(nodes.flatMap((node) => [...waysWithoutValue(node, field, lookup)]));
+  const inOrder = (nodes: readonly SyntaxNode[]): Set<string> => {
+    const ways = new Set<string>(["next"]);
+    for (const node of nodes) {
+      ways.delete("next");
+      for (const way of waysWithoutValue(node, field, lookup)) ways.add(way);
+      if (!ways.has("next")) break;
+    }
+    return ways;
+  };
+  /** The jump `way` ends here; the code behind goes on. */
+  const end = (ways: Set<string>, way: string): Set<string> => (ways.delete(way) ? ways.add("next") : ways);
+
+  switch (code.kind) {
+    case SyntaxKind.ThrowStmt:
+      return new Set();
+    case SyntaxKind.ReturnStmt:
+      return new Set(["return"]);
+    case SyntaxKind.BreakStmt:
+    case SyntaxKind.ContinueStmt:
+      return new Set([code.tokens().filter((t) => t.kind !== TokenKind.Semicolon).map((t) => t.text).join(" ")]);
+    case SyntaxKind.Block:
+    case SyntaxKind.SynchronizedStmt:
+      return inOrder(parts);
+    case SyntaxKind.LabeledStmt: {
+      const label = code.tokens()[0]!.text;
+      return end(new Set(waysWithoutValue(parts[0], field, lookup, [...labels, label])), `break ${label}`);
+    }
+    case SyntaxKind.IfStmt: {
+      if (assignsField(parts[0]!, field, lookup)) return new Set();
+      const constant = lookup.constantOf(parts[0]!)?.value;
+      if (constant === true) return waysOf(parts[1]);
+      return constant === false ? waysOf(parts[2]) : waysOf(parts[1], parts[2]);
+    }
+    case SyntaxKind.WhileStmt:
+    case SyntaxKind.DoWhileStmt:
+    case SyntaxKind.ForStmt:
+    case SyntaxKind.EnhancedForStmt: {
+      const isDo = code.kind === SyntaxKind.DoWhileStmt;
+      const body = isDo ? parts[0] : parts.at(-1);
+      if (!isDo && partsBeforeFirstPass(code).some((part) => assignsField(part, field, lookup))) return new Set();
+      const ways = waysOf(body);
+      for (const jump of ["continue", ...labels.map((label) => `continue ${label}`)]) end(ways, jump);
+      // Behind the loop, after the condition was false.
+      const isLeftAtCondition =
+        (code.kind === SyntaxKind.EnhancedForStmt || !lookup.isEndlessLoop(code)) &&
+        (!isDo || (ways.has("next") && !assignsField(parts[1]!, field, lookup)));
+      ways.delete("next");
+      if (isLeftAtCondition) ways.add("next");
+      return end(ways, "break");
+    }
+    case SyntaxKind.SwitchStmt: {
+      if (assignsField(parts[0]!, field, lookup)) return new Set();
+      const rules = parts[1]?.children() ?? [];
+      const ways = new Set<string>();
+      let hasDefault = false;
+      rules.forEach((rule, i) => {
+        const label = rule.children().find((c) => c.kind === SyntaxKind.SwitchLabel);
+        hasDefault ||= label?.tokens().some((t) => t.kind === TokenKind.DefaultKeyword) === true;
+        const waysOfRule = inOrder(rule.children().filter((c) => c !== label));
+        // Behind `case 1:` the next case follows.
+        const goesOn = i < rules.length - 1 && !rule.tokens().some((t) => t.kind === TokenKind.Arrow);
+        if (goesOn) waysOfRule.delete("next");
+        for (const way of waysOfRule) ways.add(way);
+      });
+      if (!hasDefault) ways.add("next");
+      return end(ways, "break");
+    }
+    case SyntaxKind.TryStmt: {
+      const last = parts.find((c) => c.kind === SyntaxKind.FinallyClause);
+      const ways = last === undefined ? new Set(["next"]) : waysOf(last.children()[0]);
+      // All ways out of `try` lead through `finally`.
+      if (!ways.delete("next")) return ways;
+      const blocks = parts.filter((c) => c !== last).map((c) => (c.kind === SyntaxKind.CatchClause ? c.children().at(-1) : c));
+      return new Set([...ways, ...waysOf(...blocks)]);
+    }
+    default:
+      return new Set(assignsField(code, field, lookup) ? [] : ["next"]);
+  }
+}
+
+/** `final` fields without a value, together with a constructor that can end without setting it (JLS §8.3.1.2). */
 export function findFieldsWithoutValue(
   cls: ClassSymbol,
-  fieldOf: FieldLookup,
+  lookup: CodeLookup,
 ): readonly { readonly field: FieldSymbol; readonly ctor: ConstructorSymbol | null }[] {
   const constants = new Set(cls.enumConstants?.map((c) => c.name));
   const components = new Set(cls.recordComponents?.map((c) => c.name));
   return [...cls.fields.values()].flatMap((field) => {
     if (!field.isFinal || field.initializerNode !== null || constants.has(field.name) || (cls.isEnum === true && field.name.startsWith("$"))) return [];
     const isSet = cls.initializers.some(
-      ({ isStatic, code }) => isStatic === field.isStatic && code.kind === "block" && assignsField(code.blockNode, field, fieldOf),
+      ({ isStatic, code }) => isStatic === field.isStatic && code.kind === "block" && assignsField(code.blockNode, field, lookup),
     );
     if (isSet) return [];
     if (field.isStatic) return [{ field, ctor: null }];
@@ -300,7 +404,8 @@ export function findFieldsWithoutValue(
       .filter(({ bodyNode, isCompactRecordCtor }) => {
         // Java stores the components itself.
         if (components.has(field.name) && (bodyNode === null || isCompactRecordCtor === true)) return false;
-        return bodyNode === null || !(assignsField(bodyNode, field, fieldOf) || contains(bodyNode, SyntaxKind.ThrowStmt));
+        const ways = waysWithoutValue(bodyNode ?? undefined, field, lookup);
+        return ways.has("next") || ways.has("return");
       })
       .filter((ctor) => calledConstructor(ctor)?.keyword !== "this")
       .slice(0, 1)

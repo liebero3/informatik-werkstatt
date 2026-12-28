@@ -7,6 +7,7 @@
  */
 
 import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
+import { isClassLiteralOfAssertThrows } from "./checked-exceptions.js";
 
 export interface UnsupportedSyntax {
   readonly node: SyntaxNode;
@@ -34,7 +35,11 @@ const VARIABLE_ARGUMENTS: Finding = {
 };
 
 /** The library of the workshop needs these classes of Java. An own class would take their place there, too. */
-export const RESERVED_CLASS_NAMES: readonly string[] = ["String", "Object", "Integer", "Double", "Math", "System"];
+export const RESERVED_CLASS_NAMES: readonly string[] = [
+  "String", "Object", "Integer", "Double", "Math", "System",
+  // Connect the library with the workshop.
+  "OideInternal", "OideInput", "OideDb", "OideTurtle", "OideGrid", "OidePixel", "OidePlot",
+];
 
 /** Of no use here: there are no threads, files or programs in other languages. */
 export const UNSUPPORTED_MODIFIERS: readonly string[] = ["native", "strictfp", "transient", "volatile"];
@@ -101,7 +106,7 @@ function checkTypeName(declaration: SyntaxNode, reservedNames: readonly string[]
   if (name === undefined) return null;
   return {
     feature: `eine eigene Klasse mit dem Namen '${name}'`,
-    advice: "So heißt schon eine Klasse von Java. Gib deiner Klasse einen anderen Namen.",
+    advice: `So heißt schon eine Klasse ${name.startsWith("Oide") ? "der Werkstatt" : "von Java"}. Gib deiner Klasse einen anderen Namen.`,
   };
 }
 
@@ -119,13 +124,6 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
     return { feature: "Variablen ohne Namen (_)", advice: "Gib der Variablen einen Namen, auch wenn du sie nicht brauchst." };
   }
   switch (node.kind) {
-    case SyntaxKind.ThrowStmt:
-      return {
-        feature: "'throw'",
-        advice:
-          "Gib stattdessen eine Meldung aus oder liefere einen besonderen Wert zurück, zum Beispiel null oder -1.",
-      };
-
     case SyntaxKind.ResourceList:
       return {
         feature: "'try' mit runden Klammern",
@@ -145,6 +143,7 @@ function checkNode(node: SyntaxNode, parent: SyntaxNode | null, reservedNames: r
       };
 
     case SyntaxKind.ClassLiteralExpr:
+      if (isClassLiteralOfAssertThrows(node)) return null;
       return { feature: "'.class'", advice: "Prüfe die Klasse eines Objekts mit 'instanceof'." };
 
     case SyntaxKind.CallExpr: {

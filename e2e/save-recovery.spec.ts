@@ -70,6 +70,31 @@ test.describe("Saving recovers on its own", () => {
     await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
   });
 
+  test("without a status bar the banner offers the retry", async ({ page }) => {
+    await openNewAssignment(page, "start = 1\n");
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503 }));
+    await typeAtStart(page, "a");
+    await expect(statusBar(page).getByText("Speicherfehler")).toBeVisible();
+
+    const banner = page.getByRole("alert").filter({ hasText: "Speicherfehler" });
+    const retry = banner.getByRole("button", { name: "Erneut speichern" });
+    const reportProblem = banner.getByRole("button", { name: "Problem melden" });
+    for (const [width, height] of [
+      [320, 568],
+      [844, 390],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(statusBar(page)).toBeHidden();
+      await expect(banner.getByText("Speicherfehler")).toBeInViewport({ ratio: 1 });
+      await expect(retry).toBeInViewport({ ratio: 1 });
+      await expect(reportProblem).toBeInViewport({ ratio: 1 });
+    }
+
+    await page.unroute(SAVE_URL);
+    await retry.click();
+    await expect(banner).toHaveCount(0);
+  });
+
   test("pair programming does not start while solo text is unsaved", async ({ page }) => {
     await openNewAssignment(page, "start = 1\n");
     await typeAtStart(page, "a");

@@ -25,6 +25,7 @@ import {
   toJavaLowerCase,
   toJavaUpperCase,
 } from "./java-chars.js";
+import { withQualifiedThrowables } from "../semantics/java-throwables.js";
 import { formatJavaString, JavaFormatError, type JavaFormatArg } from "./java-format.js";
 import {
   compileJavaRegex,
@@ -32,6 +33,7 @@ import {
   splitJavaString,
   type JavaRegex,
 } from "./java-regex.js";
+import { runtimeClassNameOf, type RuntimeClassNames } from "./qualified-names.js";
 
 /** Longest text a single call may build; the heap quota does not count characters. */
 export const MAX_TEXT_LENGTH = 1 << 24;
@@ -59,6 +61,7 @@ export const JOIN_ARRAY_COUNT = -1;
 
 export interface TextHostDependencies {
   readonly classNamesById: readonly string[];
+  readonly runtimeNames: RuntimeClassNames;
   readonly integerClassId: number;
   readonly randomSeed: number;
   allocString(ctx: HostCallContext, text: string): HostCallReturn;
@@ -93,14 +96,50 @@ export type TextHostFunctionName =
   | "charGetNumericValue"
   | "mathRandom";
 
+/** Text functions of Java never fail like this: the workshop cannot or does not want to do it. */
+function isWorkshopLimit(trapKind: string): boolean {
+  return trapKind === VmTrapKind.UnsupportedOperationException;
+}
+
 /** Signals a Java exception from inside a host function. */
 class HostTrap extends Error {
   readonly result: HostCallReturn;
 
-  constructor(trapKind: (typeof VmTrapKind)[keyof typeof VmTrapKind], message: string) {
+  /** `java`: what `getMessage()` gives in Java, if that is not `message`. */
+  constructor(trapKind: (typeof VmTrapKind)[keyof typeof VmTrapKind], message: string, java?: string) {
     super(message);
-    this.result = { kind: "trap", trapKind, message };
+    this.result = {
+      kind: "trap",
+      trapKind,
+      message,
+      ...(java !== undefined ? { javaMessage: java } : {}),
+      isFinal: isWorkshopLimit(trapKind),
+    };
   }
+}
+
+/** What `getMessage()` gives if `null` is passed to one of these methods. */
+const NULL_ARGUMENT_MESSAGES: Readonly<Record<string, string>> = {
+  "Double.parseDouble": 'Cannot invoke "String.length()" because "in" is null',
+  "String.compareTo": 'Cannot read field "value" because "anotherString" is null',
+  "String.compareToIgnoreCase": 'Cannot read field "value" because "s2" is null',
+  "String.concat": 'Cannot invoke "String.isEmpty()" because "str" is null',
+  "String.contains": 'Cannot invoke "java.lang.CharSequence.toString()" because "s" is null',
+  "String.endsWith": 'Cannot invoke "String.length()" because "suffix" is null',
+  "String.format": 'Cannot invoke "String.length()" because "s" is null',
+  "String.indexOf": 'Cannot invoke "String.coder()" because "str" is null',
+  "String.lastIndexOf": 'Cannot read field "value" because "tgtStr" is null',
+  "String.split": 'Cannot invoke "String.length()" because "regex" is null',
+  "String.startsWith": 'Cannot invoke "String.length()" because "prefix" is null',
+};
+
+function nullTrap(method: string, javaMessage = NULL_ARGUMENT_MESSAGES[method]): HostTrap {
+  return new HostTrap(VmTrapKind.NullPointerException, `NullPointerException in ${method}`, javaMessage);
+}
+
+/** Result of a method that got `null` where it needs an object. */
+export function nullArgument(method: string, javaMessage?: string): HostCallReturn {
+  return nullTrap(method, javaMessage).result;
 }
 
 function outOfMemory(what: string): HostTrap {
@@ -128,7 +167,7 @@ export function createTextHostFunctions(
   function readText(ctx: HostCallContext, index: number, method: string): string {
     const text = deps.readString(ctx.readRefArg(index), ctx.heap);
     if (text === null) {
-      throw new HostTrap(VmTrapKind.NullPointerException, `NullPointerException in ${method}`);
+      throw nullTrap(method);
     }
     return text;
   }
@@ -141,7 +180,7 @@ export function createTextHostFunctions(
       } catch (err: unknown) {
         if (err instanceof HostTrap) return err.result;
         if (err instanceof JavaRegexError || err instanceof JavaFormatError) {
-          return { kind: "trap", trapKind: VmTrapKind[err.kind], message: err.message };
+          return new HostTrap(VmTrapKind[err.kind], err.message, "javaMessage" in err ? err.javaMessage : undefined).result;
         }
         throw err;
       }
@@ -160,7 +199,7 @@ export function createTextHostFunctions(
   function readRefArray(ctx: HostCallContext, objId: ObjId, method: string): Int32Array {
     const rec = objId === NULL_OBJ_ID ? null : ctx.heap.get(objId);
     if (rec === null || rec.kind !== HeapRecordKind.REF_ARRAY) {
-      throw new HostTrap(VmTrapKind.NullPointerException, `NullPointerException in ${method}`);
+      throw nullTrap(method);
     }
     return rec.data;
   }
@@ -205,12 +244,13 @@ export function createTextHostFunctions(
   function describeRef(ctx: HostCallContext, objId: ObjId, text: string): JavaFormatArg {
     const rec = objId === NULL_OBJ_ID ? null : ctx.heap.get(objId);
     if (rec === null) return { type: "null" };
-    if (rec.kind !== HeapRecordKind.OBJECT) return { type: "object", className: "Array", text };
+    const javaClassName = runtimeClassNameOf(rec, deps.runtimeNames);
+    if (rec.kind !== HeapRecordKind.OBJECT) return { type: "object", className: "Array", javaClassName, text };
     if (rec.classId === deps.integerClassId) {
       return { type: "int", value: rec.fieldsNum[0]! | 0 };
     }
-    const className = deps.classNamesById[rec.classId] ?? "Object";
-    return { type: "object", className, text };
+    const className = withQualifiedThrowables(deps.classNamesById[rec.classId] ?? "Object");
+    return { type: "object", className, javaClassName, text };
   }
 
   /** `null` when the program passes `null` instead of an array with the values. */
@@ -311,6 +351,7 @@ export function createTextHostFunctions(
         throw new HostTrap(
           VmTrapKind.IllegalArgumentException,
           `Die Anzahl bei repeat darf nicht negativ sein: ${count}`,
+          `count is negative: ${count}`,
         );
       }
       if (text.length * count > MAX_TEXT_LENGTH) throw outOfMemory("Der wiederholte Text");
@@ -358,6 +399,7 @@ export function createTextHostFunctions(
         throw new HostTrap(
           VmTrapKind.IllegalArgumentException,
           `Zu der Zahl ${codePoint} gibt es kein Unicode-Zeichen.`,
+          `Not a valid Unicode code point: 0x${(codePoint >>> 0).toString(16).toUpperCase()}`,
         );
       }
       return deps.allocString(ctx, String.fromCodePoint(codePoint));

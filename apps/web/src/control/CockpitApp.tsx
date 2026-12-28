@@ -13,7 +13,7 @@ import {
   type RealtimeEvent,
   type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient, FetchSSEClient } from "@oide/client-core";
+import { AuthClient, FetchSSEClient, NativeHostAdapter } from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -59,6 +59,16 @@ import {
 } from "./assignment-editor-helpers.js";
 import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
+import { formatIdeRoute } from "../entries/ide-router.js";
+import {
+  buildSchoolLoginHref,
+  describeLoginError,
+  isInNativeApp,
+  LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
+} from "../school-login.js";
+import { keepLinksSignedIn } from "../signed-in-links.js";
 import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
@@ -128,6 +138,9 @@ function parseOptionalPositiveInt(raw: string): number | undefined {
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
+  /** Until the first answer about the session, the page does not ask to sign in. */
+  const [authPending, setAuthPending] = useState<boolean>(true);
+  const [sharedDeviceChecked, setSharedDeviceChecked] = useState<boolean>(false);
   const [tab, setTab] = useState<CockpitTab>("lesson");
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -284,12 +297,36 @@ export function CockpitApp() {
     const unsubscribe = authClient.onAuthChange((state) => {
       setPrincipal(state.principal);
     });
-    void authClient.fetchMe().catch(() => {});
+    const { hash, pathname, search } = window.location;
+    const code = new URLSearchParams(hash.slice(1)).get("code");
+    if (hash.length > 0) {
+      const state: SignInHistoryState | null = code !== null ? { oideCodeLogin: true } : null;
+      window.history.replaceState(state, "", `${pathname}${search}`);
+    }
+    const loginError = describeLoginError(hash);
+    const findSession = async () => {
+      if (code !== null) {
+        return authClient.exchangeOneTimeCode(code);
+      }
+      return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
+    };
+    void findSession()
+      .then((session) => {
+        if (session === null) {
+          setErrorMsg(loginError);
+        }
+      })
+      .catch(() => {
+        setErrorMsg(code !== null ? describeLoginError("#login_error=failed") : loginError);
+      })
+      .finally(() => setAuthPending(false));
     return unsubscribe;
   }, [authClient]);
 
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+
   const apiFetch = useCallback(
-    async (path: string, init: RequestInit = {}): Promise<Response> => {
+    (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -305,7 +342,7 @@ export function CockpitApp() {
         headers,
         credentials: authClient.getCredentialsMode(),
       });
-    },
+    }),
     [authClient],
   );
 
@@ -670,6 +707,7 @@ export function CockpitApp() {
         username: "demo-teacher",
         displayName: "Lehrkraft (Dev)",
         role: "teacher",
+        sharedDevice: sharedDeviceChecked,
         mode: "bearer",
       }),
     });
@@ -809,6 +847,18 @@ export function CockpitApp() {
     setSelectedAssignmentId((prev) => (prev === assignmentId ? "" : prev));
   };
 
+  /** The task in the IDE; it opens in a new tab, so the cockpit stays as it is. */
+  const getIdeHref = (assign: AssignmentSummary | undefined): string => {
+    const course = courses.find((c) => c.id === assign?.courseId);
+    return assign === undefined || course === undefined
+      ? formatIdeRoute({ kind: "home" })
+      : formatIdeRoute({
+          kind: "assignment",
+          courseSlug: course.slug,
+          assignmentSlug: assign.slug,
+        });
+  };
+
   const renderAssignmentRow = (assign: AssignmentSummary) => {
     const isSelected = assign.id === activeAssignmentId;
     return (
@@ -856,7 +906,10 @@ export function CockpitApp() {
             </button>
           ) : null}
           <a
-            href="/app"
+            href={getIdeHref(assign)}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`${assign.title} in der IDE öffnen`}
             class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
           >
             <ExpandIcon size={14} />
@@ -1090,7 +1143,10 @@ export function CockpitApp() {
         )
       : null;
 
-  const oidcLoginHref = `${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/cockpit")}`;
+  const schoolLoginHref = buildSchoolLoginHref({
+    returnTo: "/cockpit",
+    sharedDevice: sharedDeviceChecked,
+  });
 
   const { primary: primaryNavItems, overflow: overflowNavItems } = useMemo(
     () => partitionCockpitNavItems(viewportWidth),
@@ -1150,17 +1206,25 @@ export function CockpitApp() {
                       return;
                     }
                     resetBeamerState();
-                    void authClient.logout();
-                    setNotice("Abgemeldet.");
+                    setErrorMsg(null);
+                    setNotice(null);
+                    // A reload may find a session in the cookie that is still to be ended.
+                    window.history.replaceState(null, "");
+                    // The iPad app still keeps the token of the IDE for saving in the background.
+                    new NativeHostAdapter().setAuthToken(null);
+                    void authClient.logout().then(
+                      () => setNotice("Abgemeldet."),
+                      () => setErrorMsg(LOGOUT_FAILED_DE),
+                    );
                   }}
                 >
                   Abmelden
                 </button>
               </>
-            ) : (
+            ) : authPending ? null : (
               <>
                 <a
-                  href={oidcLoginHref}
+                  href={schoolLoginHref}
                   class="oide-btn oide-btn--primary oide-btn--compact oide-ctrl-link-btn"
                 >
                   Schul-Login
@@ -1195,7 +1259,13 @@ export function CockpitApp() {
             </div>
           ) : null}
 
-          {principal === null ? (
+          {principal === null && authPending ? (
+            <div class="oide-ctrl-signin-wrap">
+              <p role="status" class="oide-ctrl-signin-desc">
+                Anmeldung wird geprüft…
+              </p>
+            </div>
+          ) : principal === null ? (
             <div class="oide-ctrl-signin-wrap">
               <section
                 class="oide-ctrl-signin-card"
@@ -1212,7 +1282,7 @@ export function CockpitApp() {
                 </div>
                 <div class="oide-ctrl-signin-actions">
                   <a
-                    href={oidcLoginHref}
+                    href={schoolLoginHref}
                     class="oide-btn oide-btn--primary oide-ctrl-link-btn"
                   >
                     Schul-Login (OIDC)
@@ -1224,6 +1294,14 @@ export function CockpitApp() {
                   >
                     Dev-Login (Lehrkraft)
                   </button>
+                  <label class="oide-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={sharedDeviceChecked}
+                      onChange={(e) => setSharedDeviceChecked(e.currentTarget.checked)}
+                    />
+                    <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
+                  </label>
                 </div>
               </section>
             </div>
@@ -1485,7 +1563,9 @@ export function CockpitApp() {
                     {/* Direct classroom actions for IDE, Hilfe, Beamer */}
                     <div class="oide-ctrl-action-row">
                       <a
-                        href="/app"
+                        href={getIdeHref(assignments.find((a) => a.id === activeAssignmentId))}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
                       >
                         <ExpandIcon size={15} />

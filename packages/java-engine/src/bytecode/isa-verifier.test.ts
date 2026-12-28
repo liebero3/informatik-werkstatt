@@ -219,3 +219,20 @@ describe("Static Bytecode Verifier (fail-closed)", () => {
     }
   });
 });
+
+describe("exception handlers", () => {
+  function verify(handler: { toPc?: number; handlerPc?: number; reg?: number }): boolean {
+    const pb = new ProgramBuilder();
+    const main = pb.addFunction("main", 0, 2);
+    main.emitAsBx(OpCode.LOAD_INT_IMM, 0, 1).emitABC(OpCode.THROW, 1, 0, 0);
+    main.addHandler({ fromPc: 0, toPc: 1, handlerPc: 1, reg: 1, classIds: null, ...handler });
+    return verifyProgram(pb.build()).ok;
+  }
+
+  it("must stay inside the function and its registers", () => {
+    expect(verify({})).toBe(true);
+    expect(verify({ toPc: 3 })).toBe(false);
+    expect(verify({ handlerPc: 2 })).toBe(false);
+    expect(verify({ reg: 9 })).toBe(false);
+  });
+});
