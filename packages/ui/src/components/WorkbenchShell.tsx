@@ -1209,9 +1209,10 @@ export function WorkbenchShell({
   );
   const hasOverflowFooter = overflowMenuFooter !== undefined && overflowMenuFooter !== null;
   const hasCompactBugAction = (isCompact || isStatusBarHidden) && config.showBugButton && onBugReportClick !== undefined;
-  const hasCompactStatusInMenu =
-    isStatusBarHidden &&
-    (compactStatus.label.length > 0 || compactStatus.beamerProtected || bottomLeft !== undefined);
+  const menuStatusRows = isStatusBarHidden
+    ? [bottomLeft, bottomRight].filter((row) => row !== undefined && row !== null)
+    : [];
+  const hasCompactStatusInMenu = menuStatusRows.length > 0;
   const showOverflowTrigger =
     overflowActions.length > 0 || hasOverflowFooter || hasCompactBugAction || hasCompactStatusInMenu;
 
@@ -1427,12 +1428,11 @@ export function WorkbenchShell({
                           <div class="oide-menu-divider" role="separator" />
                         )}
                         <div class="oide-menu-status" aria-label="Speicher- und Sitzungsstatus">
-                          {bottomLeft !== undefined && bottomLeft !== null && (
-                            <div class="oide-menu-status-row">{bottomLeft}</div>
-                          )}
-                          {bottomRight !== undefined && bottomRight !== null && (
-                            <div class="oide-menu-status-row">{bottomRight}</div>
-                          )}
+                          {menuStatusRows.map((row, index) => (
+                            <div key={index} class="oide-menu-status-row">
+                              {row}
+                            </div>
+                          ))}
                         </div>
                       </>
                     )}
