@@ -644,6 +644,28 @@ export function diagOverloadAmbiguous(
   });
 }
 
+/** The workshop cannot tell which method Java takes, so it takes none. */
+export function diagOverloadUnsure(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  argTypes: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J204",
+    category: "OVERLOAD_AMBIGUOUS",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Nicht eindeutig: '${name}(${argTypes})'.`,
+    message: `Die Werkstatt kann nicht sicher sagen, welche Variante von '${name}' Java hier aufruft. Speichere die Argumente vorher in Variablen mit ihrem Typ, dann ist es eindeutig.`,
+    jlsRef: "JLS §15.12.2",
+  });
+}
+
 export function diagCyclicInheritance(
   uri: FileUri,
   span: TextSpan,

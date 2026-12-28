@@ -62,6 +62,94 @@ describe("errors inside functions", () => {
   });
 });
 
+describe("calls where the workshop cannot tell which method Java takes", () => {
+  // Java 25 takes the generic method for some of them and the one with `Object` for the others.
+  const run = (call: string) =>
+    compileAndRunJavaWithStdlib(`import java.util.*; import java.util.function.*;
+      public class Main {
+        static class Animal { }
+        static class Dog extends Animal { }
+        static class Cat extends Animal { }
+        static <T> ArrayList<? extends T> view(ArrayList<T> l) { return l; }
+        static <T> ArrayList<? extends T> wrap(T t) { return listOf(t); }
+        static <T> ArrayList<T> listOf(T t) { ArrayList<T> l = new ArrayList<>(); l.add(t); return l; }
+        static <T> T same(T t) { return t; }
+        static <T> T pick(T a, T b) { return a; }
+        static <T> T first(ArrayList<T> l) { return l.get(0); }
+        static <T> T call(Supplier<T> s) { return s.get(); }
+        static <T extends Comparable<T>> T least() { return null; }
+        static <T extends Comparable<String>> T next() { return null; }
+        static <T extends Dog> T noDog() { return null; }
+        static <A, B> B apply(A a, Function<A, B> f) { return f.apply(a); }
+        static <T> String pair(ArrayList<T> a, ArrayList<T> b) { return "generic"; }
+        static String pair(Object a, Object b) { return "object"; }
+        static <T> String put(ArrayList<T> l, T t) { return "generic"; }
+        static String put(Object l, Object t) { return "object"; }
+        static <T extends Animal> String animal(T t) { return "generic"; }
+        static String animal(Object t) { return "object"; }
+        static <T> String fill(ArrayList<? super T> l) { return "generic"; }
+        static String fill(Object l) { return "object"; }
+        static <T> String order(Comparable<T> c) { return "generic"; }
+        static String order(Object c) { return "object"; }
+        static String words(Comparable<String> c) { return "generic"; }
+        static String words(Object c) { return "object"; }
+        static <T extends Comparable<T>> String sorted(T t) { return "generic"; }
+        static String sorted(Object t) { return "object"; }
+        static String list(ArrayList<Integer> l) { return "generic"; }
+        static String list(Object l) { return "object"; }
+        public static void main(String[] args) {
+          Dog dog = new Dog();
+          ArrayList<Dog> dogs = listOf(dog);
+          ArrayList<?>[] lists = { dogs };
+          System.out.println(${call});
+        }
+      }`);
+
+  it.each([
+    "pair(view(dogs), dogs)",
+    "pair(dogs, view(dogs))",
+    "put(same(view(dogs)), dog)",
+    "put(same(wrap(dog)), dog)",
+    "put(call(() -> view(dogs)), dog)",
+    "put(pick(view(dogs), dogs), dog)",
+    "put(args.length == 0 ? view(dogs) : dogs, dog)",
+    "put(view(apply(1, n -> dogs)), dog)",
+    "animal(first(view(apply(1, n -> dogs))))",
+    "animal(first(view(apply(dog, Main::listOf))))",
+    "fill(pick(listOf(args.length == 0 ? dog : new Cat()), dogs))",
+    "order(least())",
+    "order(same(least()))",
+    "words(call(() -> least()))",
+    "words(args.length == 0 ? least() : null)",
+    "sorted(noDog())",
+    "animal(same(next()))",
+  ])("%s", (call) => {
+    const res = run(call);
+    expect(res.diagnostics.map((d) => d.headline)).toEqual([expect.stringMatching(/^Nicht eindeutig: /)]);
+    expect(res.stdout).toBe("");
+  });
+
+  // Checked against OpenJDK 25.
+  it.each([
+    ["pair(view(dogs), view(dogs))", "object"],
+    ["pair(dogs, dogs)", "generic"],
+    ["put(view(view(dogs)), dog)", "object"],
+    ["put(Main.<Dog>view(dogs), dog)", "object"],
+    ["put((ArrayList<? extends Dog>) same(view(dogs)), dog)", "object"],
+    ["put(listOf(dog), dog)", "generic"],
+    ["animal(first(view(dogs)))", "generic"],
+    ["animal(first(same(view(dogs))))", "generic"],
+    ["fill(view(dogs))", "generic"],
+    ["fill(call(() -> lists[0]))", "object"],
+    ["order(same(5))", "generic"],
+    ["list(least())", "generic"],
+    ["list(same(next()))", "generic"],
+    ["animal(noDog())", "generic"],
+  ])("%s takes the %s one", (call, method) => {
+    expect(run(call)).toMatchObject({ diagnostics: [], stdout: `${method}\n` });
+  });
+});
+
 it("steps back through callbacks to the start", () => {
   const res = runBody(`${LIST}list.sort((a, b) -> b - a);\nlist.removeIf(x -> x > 3);\nlist.forEach(x -> calls += x);\nSystem.out.println(list + " " + calls);`, {
     debug: true,

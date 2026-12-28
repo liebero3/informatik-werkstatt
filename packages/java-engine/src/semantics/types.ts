@@ -76,6 +76,22 @@ export interface ClassType {
   readonly captured?: Capture;
   /** Only while an expression is checked: see `CallResult`. */
   readonly result?: CallResult;
+  /** Only while an expression is checked: see `OtherView`. */
+  readonly otherViews?: readonly OtherView[];
+  /** Only while an expression is checked: a value in a lambda expression where Java leaves the `?` in the type. */
+  readonly keepsQuestion?: boolean;
+  /** Only while an expression is checked: nothing but a lambda expression without types says what the call gives. */
+  readonly isVague?: boolean;
+}
+
+/**
+ * Another type Java may take for the result of a call than the workshop does. Where that would mean
+ * another method, the workshop does not choose one (see `SemanticAnalyzer.resolveCall`).
+ */
+export interface OtherView {
+  readonly type: JavaType;
+  /** Only while another call looks for its types: `ArrayList<Dog>` for an `ArrayList<? extends T>` with a `Dog` as `T`. */
+  readonly isForInference: boolean;
 }
 
 /** Where the type of a call comes from that finds its types by its arguments (see `seenBy`). */
@@ -86,6 +102,11 @@ export interface CallResult {
   readonly isInferred: boolean;
 }
 
+export interface BoundedParam {
+  readonly key: string;
+  readonly bound: JavaType;
+}
+
 export interface OpenCallType {
   /** The type as the method declares it, `Function<T, T>` for `Function.identity()`. */
   readonly declared: ClassType;
@@ -94,6 +115,10 @@ export interface OpenCallType {
    * `Comparator<? extends Comparable>` for `Comparator.naturalOrder()` (JLS §18.4).
    */
   readonly alone: ClassType | null;
+  /** The result is a `T` found from several values, as in `pick(listOf(1), listOf("a"))`. */
+  readonly hasSeveral?: boolean;
+  /** Nothing is known about the result `T` but this type parameter itself: `<T extends Comparable<T>> T least()`. */
+  readonly onlyKnown?: BoundedParam | undefined;
   /** The `?` in `alone` stands for a type without a name, not for what several values have in common. */
   readonly isUnnamed?: boolean;
   /** How far the place can still change the type parameters in `declared`, by their `key`. */
@@ -162,6 +187,9 @@ export type JavaType =
       readonly call?: Pick<OpenCallType, "fits">;
       readonly choices?: readonly JavaType[];
       readonly captured?: Capture;
+      readonly result?: CallResult;
+      readonly otherViews?: readonly OtherView[];
+      readonly isVague?: boolean;
     }
   | FunctionType
   | { readonly kind: "error" };
@@ -340,7 +368,7 @@ export function withoutCaptures(type: JavaType, open: readonly number[] = []): J
 export function usableType(type: JavaType): JavaType {
   if (type.kind !== "class" && type.kind !== "array") return type;
   if (type.choices !== undefined) return { ...type, choices: type.choices.map(usableType) };
-  if (type.captured === undefined || (type.kind === "class" && type.result !== undefined)) return type;
+  if (type.captured === undefined || type.result !== undefined) return type;
   const { captured: _captured, ...usable } = type;
   return usable;
 }
@@ -367,19 +395,19 @@ export function opennessAt(type: ClassType, name: string, i: number, rel: Pick<T
  * was not known yet (JLS §18.5.2.1).
  */
 export function seenBy(place: JavaType, type: JavaType): JavaType {
-  if (type.kind !== "class" || type.result === undefined || type.choices !== undefined || type.result.values.length === 0) return type;
+  if ((type.kind !== "class" && type.kind !== "array") || type.result === undefined || type.choices !== undefined || type.result.values.length === 0) return type;
   const { result, ...settled } = type;
   // `long n = pick(1, 2L)`: the common type is what Java would have to unbox.
   if (place.kind === "primitive") return settled;
   const isFirst =
     !result.isInferred && place.kind === "class" &&
-    (place.typeParam !== undefined ? type.typeArgs !== undefined : place.typeArgs?.every((arg) => arg.kind !== "wildcard") === true);
+    (place.typeParam !== undefined ? type.kind === "class" && type.typeArgs !== undefined : place.typeArgs?.every((arg) => arg.kind !== "wildcard") === true);
   return isFirst ? settled : { ...settled, choices: result.values };
 }
 
 /** The type without what is only known about it as the result of a call. */
 export function withoutResult(type: JavaType): JavaType {
-  if (type.kind !== "class" || type.result === undefined) return type;
+  if ((type.kind !== "class" && type.kind !== "array") || type.result === undefined) return type;
   const { result: _result, ...known } = type;
   return known;
 }
@@ -388,9 +416,13 @@ export function withoutResult(type: JavaType): JavaType {
 export function settledType(type: JavaType): JavaType {
   if (type.kind === "primitive") return type.choices === undefined ? type : PRIMITIVE_TYPES[type.name];
   if (type.kind !== "class" && type.kind !== "array") return type;
-  if (type.kind === "class" && type.result !== undefined) return settledType(withoutResult(type));
-  if (type.openness === undefined && type.choices === undefined) return type;
-  const { openness: _openness, choices: _choices, call: _call, ...settled } = type;
+  if (type.result !== undefined) return settledType(withoutResult(type));
+  const { openness, choices, call: _call, otherViews, isVague, ...settled } = type;
+  if (type.kind === "class" && type.keepsQuestion !== undefined) {
+    const { keepsQuestion: _keepsQuestion, ...known } = type;
+    return settledType(known);
+  }
+  if (openness === undefined && choices === undefined && otherViews === undefined && isVague === undefined) return type;
   return settled;
 }
 
@@ -421,7 +453,9 @@ export function substituteTypeParams(
   }
   if (type.kind === "class") {
     if (type.alsoIs !== undefined) {
+      const parts = allTypesOf(type).slice(1);
       const [first, ...alsoIs] = allTypesOf(type).map((t) => substituteTypeParams(t, subst));
+      if (first?.kind === "class" && first.typeArgs === type.typeArgs && alsoIs.every((t, i) => t === parts[i])) return type;
       return withInterfaces(first as ClassType, alsoIs as ClassType[]);
     }
     if (type.typeParam !== undefined) {
@@ -764,6 +798,11 @@ function isOpen(type: ClassType): boolean {
   return type.openness !== undefined || type.choices !== undefined;
 }
 
+/** The `T` of a call that says nothing about it: `<T extends Comparable<String>> T own()`. */
+function isAnyWithinBound(type: ClassType): boolean {
+  return type.openness === "unknown" && (type.typeArgs === undefined || type.call?.declared.typeParam !== undefined);
+}
+
 /**
  * Check whether a value of type `source` can be assigned to a slot of type `target`
  * via strict conversion (identity, primitive widening, null conversion, or reference subtyping;
@@ -783,7 +822,7 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
   }
   if (source.kind === "null") return isReferenceType(target);
   // `take(nothing(null))`: the call can still give an object of any class its bound allows.
-  if (source.kind === "class" && source.openness === "unknown" && source.typeArgs === undefined) {
+  if (source.kind === "class" && isAnyWithinBound(source)) {
     return isReferenceType(target) && source.call?.fits?.(target) !== false;
   }
   const captured = captureOf(target);
@@ -839,7 +878,7 @@ export function isAssignable(target: JavaType, source: JavaType, rel: TypeRelati
   if (choices !== undefined) return choices.every((choice) => isAssignable(target, choice, rel));
   if (source.kind === "primitive") return isReferenceType(target) && isAssignableStrict(target, boxedType(source), rel);
   if (target.kind !== "primitive" || source.kind !== "class") return false;
-  if (source.openness === "unknown" && source.typeArgs === undefined) return source.call?.fits?.(target) !== false;
+  if (isAnyWithinBound(source)) return source.call?.fits?.(target) !== false;
   return isWrapperType(source) && isAssignableStrict(target, unboxedType(source), rel);
 }
 

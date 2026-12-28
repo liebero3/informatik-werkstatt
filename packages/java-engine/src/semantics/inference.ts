@@ -126,7 +126,7 @@ export function commonSuperType(types: readonly JavaType[], hierarchy: TypeHiera
   const isMixture =
     hierarchy.isInterface(name.name) &&
     !isEnum.every(Boolean) &&
-    boxed.every((t, i) => isEnum[i] || isStringType(t) || isWrapperType(t));
+    boxed.every((t, i) => isEnum[i] || t.isMixture === true || isStringType(t) || isWrapperType(t));
   return isMixture ? { ...name, isMixture } : name;
 }
 
@@ -217,10 +217,15 @@ interface OpenFunction {
   resultsFor(types: ReadonlyMap<string, JavaType>): readonly JavaType[];
 }
 
-/** `result` of a lambda expression without types: Java finds the other types of a call before it knows this one. */
-function lateResult(result: JavaType): JavaType {
-  if (result.kind !== "class" || result.openness !== undefined) return result;
-  if (result.choices !== undefined) return { ...result, choices: result.choices.map(lateResult) };
+/**
+ * `result` of a lambda expression: every value the result of a call in it was found from goes to the
+ * place on its own. `isLate`: the code does not name its parameters' types, so Java finds the other
+ * types of a call before it knows this one.
+ */
+function lateResult(result: JavaType, isLate: boolean): JavaType {
+  if ((result.kind !== "class" && result.kind !== "array") || result.openness !== undefined) return result;
+  if (result.choices !== undefined) return { ...result, choices: result.choices.map((choice) => lateResult(choice, isLate)) };
+  if (!isLate && result.result === undefined) return result;
   return { ...result, result: { values: result.result?.values ?? [], isInferred: true } };
 }
 
@@ -551,7 +556,7 @@ class Inference {
           if (isGuess) this.unsure.add(key);
         }
       }
-      for (const result of next.resultsFor(types)) this.below(next.needsTypes ? lateResult(result) : result, next.shape.returnType);
+      for (const result of next.resultsFor(types)) this.below(lateResult(result, next.needsTypes), next.shape.returnType);
     }
   }
 
@@ -598,10 +603,12 @@ class Inference {
   /** `ArrayList<Object> all = first(listOf(1), 2)`: the inner call still finds its types by the place. */
   private placeFor(lower: readonly JavaType[], upper: readonly JavaType[], keys: ReadonlySet<string>): JavaType | null {
     if (!lower.some(isOpenType)) return null;
+    // `Object[] x = same(both("a", "b"))`: a `String[]` already fits, so to Java it stays one.
+    const isNeeded = (t: JavaType): boolean => !lower.every((l) => l.kind === "array" && isAssignableStrict(t, settledType(l), this.hierarchy));
     return (
       upper.find(
         (t) =>
-          (t.kind === "array" || (t.kind === "class" && t.typeArgs !== undefined)) &&
+          ((t.kind === "array" && isNeeded(t)) || (t.kind === "class" && t.typeArgs !== undefined)) &&
           !mentionsTypeParam(t, keys) &&
           lower.every((l) => isAssignableStrict(t, l, this.hierarchy)),
       ) ?? null
@@ -647,7 +654,7 @@ class Inference {
       return types.length < waiting.length ? null : commonSuperType(types, this.hierarchy);
     };
     const isUnnamed = lower.every((t) => t.kind === "class" && t.call?.isUnnamed === true);
-    return { declared, alone, isUnnamed, openness: new Map(), vague: new Set(), ...(waiting.length === lower.length ? { typeFor } : {}) };
+    return { declared, alone, hasSeveral: true, isUnnamed, openness: new Map(), vague: new Set(), ...(waiting.length === lower.length ? { typeFor } : {}) };
   }
 
   /**
@@ -711,7 +718,8 @@ class Inference {
     const intersections = new Set<string>();
     const unsolved = new Set([...this.notUnboxed, ...this.sameAsQuestion]);
     const unnamed = new Set<string>();
-    for (const { key, bound } of this.params) {
+    const isAlone = ({ key, bound }: InferableParam): boolean => this.keysIn([bound]).every((other) => other === key);
+    for (const { key, bound } of [...this.params.filter(isAlone), ...this.params.filter((p) => !isAlone(p))]) {
       const { equal, lower: given, open } = this.bounds.get(key)!;
       // `A` for `B`, where only the type of `A` says what it has in common with the others.
       const named = given.map((t) => substituteTypeParams(t, types)).filter((t) => this.boundsOf(t) === undefined);
@@ -742,7 +750,8 @@ class Inference {
         const isResult = result.kind === "class" && result.typeParam === key;
         const alone = commonSuperType(lower, this.hierarchy, 2, "typeParam");
         const fitting = isResult ? this.fittingAll(lower) : undefined;
-        const wanted = this.placeFor(lower, upper, keys);
+        // `<U, T extends ArrayList<U>>`: with `U`, the bound also says what `pick(listOf(1), listOf("a"))` has to give.
+        const wanted = this.placeFor(lower, [...upper, substituteTypeParams(bound, types)], keys);
         const isQuestion = wanted?.kind === "class" && wanted.typeArgs?.some((arg) => arg.kind === "wildcard" && arg.isQuestion === true) === true;
         const isBetter = isQuestion && fitting !== undefined && isAssignableStrict(wanted, fitting.type, this.hierarchy);
         const common = (isBetter ? fitting.type : wanted) ?? fitting?.type ?? alone;
@@ -771,7 +780,8 @@ class Inference {
         const places = upper.filter((t) => t.kind !== "primitive" && !mentionsTypeParam(t, keys));
         // `<A, B extends A>`: with nothing known about `B`, it is what `A` turns out to be.
         const isOtherParam = this.boundsOf(bound) !== undefined && places.length === 0;
-        const least = mentionsTypeParam(bound, keys) && !isOtherParam ? erasedType(bound) : bound;
+        const known = isOtherParam ? bound : substituteTypeParams(bound, types);
+        const least = mentionsTypeParam(known, keys) && !isOtherParam ? erasedType(bound) : known;
         const others = takers.map((k) => this.params.find((p) => p.key === k)!).filter((p) => p.key !== key);
         const isSelfBounded = (p: InferableParam): boolean => mentionsTypeParam(p.bound, new Set([p.key]));
         const classes = [

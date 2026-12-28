@@ -6069,6 +6069,9 @@ const UNKNOWN_TYPE_COMPILE_ERRORS: readonly string[] = [
   "Box<ArrayList<Object>> box = of(pick(strings, ints));",
   "Comparator<String> c = back(pick(byText, byNumber));",
   "long n = pick(1, 2L);",
+  "lists(() -> pick(dogs, cats));",
+  "lists(() -> { return pick(dogs, cats); });",
+  "Box<? extends String[]> texts = null; of(open(texts)).set(new String[1]);",
 ];
 
 const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
@@ -6171,6 +6174,7 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
             static <T> ArrayList<? extends T> view(ArrayList<T> l) { return l; }
             static <T> Comparator<T> back(Comparator<T> c) { return c.reversed(); }
             static <T> void size(ArrayList<T> l) { }
+            static <T> void lists(Supplier<ArrayList<T>> s) { }
             static <T extends Animal> void animals(ArrayList<T> l) { }
             static <T> void pair(ArrayList<T> a, ArrayList<T> b) { }
             static <T> void put(ArrayList<T> l, T x) { }
