@@ -7,7 +7,7 @@
  */
 
 import type { ClassSymbol, MethodSymbol, TypeParamSymbol } from "./analyzer.js";
-import { erasedType, makeClassType, sameType, substituteTypeParams, typeToString, type ClassType, type JavaType } from "./types.js";
+import { erasedType, makeClassType, sameType, substituteTypeParams, typesEqual, typeToString, type ClassType, type JavaType } from "./types.js";
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
@@ -60,6 +60,13 @@ function isErasureOf(own: SeenSignature, other: SeenSignature): boolean {
     own.params.length === other.params.length &&
     own.params.every((type, i) => sameType(type, erasedType(other.params[i]!)))
   );
+}
+
+/** Whether the two types differ whatever type parameters stand for: `String` and `int[]`, but not `String` and `T`. */
+function areAlwaysDifferent(a: JavaType, b: JavaType): boolean {
+  if (a.kind === "array" && b.kind === "array") return areAlwaysDifferent(a.element, b.element);
+  const isOpen = (type: JavaType): boolean => type.kind === "class" && (type.typeParam !== undefined || type.isMixture === true);
+  return !isOpen(a) && !isOpen(b) && !typesEqual(a, b);
 }
 
 export function hasBody(method: MethodSymbol): boolean {
@@ -163,6 +170,8 @@ export class MethodResolver {
   canReplace(className: string, own: MethodSymbol, other: MethodSymbol): "same" | "erased" | null {
     if (own === other) return "same";
     if (own.name !== other.name || own.params.length !== other.params.length) return null;
+    // Most overloads differ in a way that needs no look at the classes, like `f(int)` and `f(String)`.
+    if (own.params.some((p, i) => areAlwaysDifferent(p.type, other.params[i]!.type))) return null;
     const [ownSeen, otherSeen] = [this.seenFrom(className, own), this.seenFrom(className, other)];
     if (isSameSignature(ownSeen, otherSeen)) return "same";
     return isErasureOf(ownSeen, otherSeen) ? "erased" : null;

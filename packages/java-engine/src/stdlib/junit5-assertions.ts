@@ -55,31 +55,31 @@ function withMethods(methods: string): string {
 
 /**
  * `assertEquals(5, list.get(0))`: without these variants Java could not choose between comparing
- * numbers and comparing objects.
+ * numbers and comparing objects. There are many of them, and every test program is checked with all:
+ * so each one is short and calls a method whose name has no other variants.
  */
 function wrapperVariants(simple: string, wrapper: string): string {
   const pairs = [[simple, wrapper], [wrapper, simple], [wrapper, wrapper]];
-  return ["assertEquals", "assertNotEquals"]
-    .flatMap((method) =>
-      pairs.map(
-        ([first, second]) => `
-  public static void ${method}(${first} expected, ${second} actual) {
-    ${method}((Object) expected, (Object) actual, null);
-  }
-
-  public static void ${method}(${first} expected, ${second} actual, String message) {
-    ${method}((Object) expected, (Object) actual, message);
-  }
-`,
-      ),
-    )
-    .join("");
+  return COMPARING_METHODS.flatMap((method) =>
+    pairs.map(
+      ([first, second]) => `
+  public static void ${method}(${first} expected, ${second} actual) { $${method}(expected, actual, null); }
+  public static void ${method}(${first} expected, ${second} actual, String message) { $${method}(expected, actual, message); }`,
+    ),
+  ).join("");
 }
+
+const COMPARING_METHODS = ["assertEquals", "assertNotEquals"];
+const COMPARE_AS_OBJECTS = COMPARING_METHODS.map(
+  (method) => `
+  private static void $${method}(Object expected, Object actual, String message) { ${method}(expected, actual, message); }`,
+).join("");
 
 /** JUnit compares `boolean` values only as objects. With their full names the types are never classes of the program. */
 const WRAPPER_VARIANTS = Object.entries(WRAPPER_TYPES)
   .filter(([simple]) => simple !== "boolean")
   .map(([simple, wrapper]) => wrapperVariants(simple, wrapper.name))
+  .concat(COMPARE_AS_OBJECTS, "\n")
   .join("");
 
 export const JUNIT_ASSERTIONS_SOURCE = `public class Assertions {
