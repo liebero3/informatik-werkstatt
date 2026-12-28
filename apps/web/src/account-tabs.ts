@@ -1,4 +1,5 @@
 import { generateClientSessionUuid, type AuthClient } from "@oide/client-core";
+import { describeLoginError } from "./school-login.js";
 
 /**
  * What the tabs of this browser tell each other about the account. Only sent, never stored. Pages
@@ -77,7 +78,11 @@ export function followCookieLogin(authClient: AuthClient, message: TabMessage): 
     } else if (sessionEnd === null) {
       return;
     }
-  } else if (message.kind !== "login-finished" || message.code !== null) {
+  } else if (
+    message.kind !== "login-finished" ||
+    message.code !== null ||
+    describeLoginError(message.fragment) !== null
+  ) {
     return;
   }
   // If the server cannot be reached, everything stays as it is.

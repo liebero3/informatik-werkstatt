@@ -126,6 +126,11 @@ export class AuthClient {
   private principal: Principal | null = null;
   private csrfToken: string | null = null;
   private sessionEnd: SessionEnd | null = null;
+  /**
+   * Rises with every change of the sign-in state. An answer about the session only counts if this
+   * is still the same as when it was asked for.
+   */
+  private revision = 0;
 
   constructor(options: AuthClientOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
@@ -287,7 +292,9 @@ export class AuthClient {
       return true;
     }
 
-    const shownUserId = this.principal?.userId;
+    // Of several checks at once, only the last one counts: the cookie may change in between.
+    this.revision += 1;
+    const { revision } = this;
     const response = await retryOutage(() =>
       this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
         method: "GET",
@@ -295,19 +302,19 @@ export class AuthClient {
         credentials: "include",
       }),
     );
-    if (!response.ok) {
+    const me = response.ok ? ((await response.json()) as AuthMeResponse) : null;
+    if (this.revision !== revision) {
+      return this.principal !== null && this.sessionEnd === null;
+    }
+    if (me === null) {
       throw new AuthClientError(
         `No session to sign in with (HTTP ${response.status})`,
         response.status,
         "sign_in_failed",
       );
     }
-    const { principal, csrfToken } = (await response.json()) as AuthMeResponse;
-    if (this.principal?.userId !== shownUserId) {
-      // Signed in or out here in the meantime.
-      return false;
-    }
-    if (shownUserId !== undefined && shownUserId !== principal.userId) {
+    const { principal, csrfToken } = me;
+    if (this.principal !== null && this.principal.userId !== principal.userId) {
       this.setSessionEnd("other_account");
       return false;
     }
@@ -400,10 +407,13 @@ export class AuthClient {
    * Returns `null` and clears RAM state on `401` / `403`.
    */
   async fetchMe(): Promise<AuthMeResponse | null> {
+    const { revision } = this;
     const response = await retryOutage(() => this.requestMe());
 
     if (response.status === 401 || response.status === 403) {
-      this.clearSession();
+      if (this.revision === revision) {
+        this.clearSession();
+      }
       return null;
     }
 
@@ -416,6 +426,9 @@ export class AuthClient {
     }
 
     const data = (await response.json()) as AuthMeResponse;
+    if (this.revision !== revision) {
+      return data;
+    }
     this.principal = data.principal;
     this.csrfToken = data.csrfToken ?? null;
     this.sessionEnd = null;
@@ -447,12 +460,22 @@ export class AuthClient {
     if (this.csrfToken !== refusedToken) {
       return true;
     }
+    const { revision } = this;
+    const askedFor = this.principal?.userId;
     const response = await this.requestMe();
-    if (!response.ok) {
+    const me = response.ok ? ((await response.json()) as AuthMeResponse) : null;
+    if (this.revision !== revision) {
+      return (
+        this.sessionEnd === null &&
+        this.principal?.userId === askedFor &&
+        this.csrfToken !== refusedToken
+      );
+    }
+    if (me === null) {
       return false;
     }
-    const { principal, csrfToken } = (await response.json()) as AuthMeResponse;
-    if (principal.userId !== this.principal?.userId) {
+    const { principal, csrfToken } = me;
+    if (principal.userId !== askedFor) {
       if (this.principal !== null) {
         this.setSessionEnd("other_account");
       }
@@ -588,6 +611,7 @@ export class AuthClient {
   }
 
   private notify(): void {
+    this.revision += 1;
     const snapshot = this.getState();
     for (const listener of this.listeners) {
       listener(snapshot);

@@ -4327,10 +4327,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
 
       if (!flushResult.ok || saveEngine.hasPendingOrFailedChanges(targetWsId)) {
-        const saveBlockedOutcome = createSavePendingGradeError({
-          conflict: flushResult.conflictFileIds.length > 0,
-          frozen: flushResult.frozenFileIds.length > 0,
-        });
+        const saveBlockedOutcome =
+          authClient.getState().sessionEnd !== null
+            ? parseGradeHttpResponse(401, null, gradeReq.engine)
+            : createSavePendingGradeError({
+                conflict: flushResult.conflictFileIds.length > 0,
+                frozen: flushResult.frozenFileIds.length > 0,
+              });
         setGradeOutcome(saveBlockedOutcome);
         setGradeSnapshotHash(null);
         setConsoleOutput(`[Prüfung] ${saveBlockedOutcome.statusBannerDe}`);
@@ -4463,6 +4466,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeWorkspaceIdRef.current = null;
     const teardownPromise = teardownCollabSession(null);
     setCollabNotice(null);
+    setAuthError(null);
     resetHistoryState();
     setProjectSearchOpen(false);
     setPinnedTaskStepId(null);
@@ -4558,6 +4562,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeWorkspaceIdRef.current = null;
     const teardownPromise = teardownCollabSession(null);
     setCollabNotice(null);
+    setAuthError(null);
     resetHistoryState();
     setProjectSearchOpen(false);
     setPinnedTaskStepId(null);
@@ -4773,6 +4778,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       saveEngine.flushAll().catch(() => {}),
       new Promise((resolve) => setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS)),
     ]);
+    if (authClient.getPrincipal()?.userId !== principal.userId) {
+      // Signed out here in the meantime, and perhaps somebody else is signed in already.
+      return;
+    }
     if (isWipe || sharedDevice) {
       handleSharedWipe(true);
     } else if (

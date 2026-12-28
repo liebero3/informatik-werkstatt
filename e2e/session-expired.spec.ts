@@ -70,6 +70,9 @@ test.describe("When the login ends while the page is open", () => {
     await expect(statusBar(page).getByText("Speicherfehler")).toBeVisible();
     // Typing goes on meanwhile.
     await typeAtStart(page, "NOCH");
+    await page.getByRole("button", { name: "Prüfen" }).first().click();
+    await expect(page.getByText("Bitte melde dich an, um deine Lösung zu prüfen.")).toBeVisible();
+    await expect(page.getByText(/sobald die Verbindung steht/)).toHaveCount(0);
 
     await expired(page).getByRole("button", { name: "Dev-Login" }).click();
     await expect(expired(page)).toHaveCount(0);
@@ -184,6 +187,10 @@ test.describe("Signing out in one tab", () => {
   test("clears a guest's program only when the device is wiped", async ({ page, context }) => {
     await page.goto("/app/werkstatt/python");
     await editorText(page).fill("# GAST");
+    await page.route("**/auth/dev-login", (route) => route.fulfill({ status: 500 }));
+    await devStudent(page).click();
+    const failed = page.getByRole("alert").filter({ hasText: "Dev-Login fehlgeschlagen" });
+    await expect(failed).toBeVisible();
     const other = await context.newPage();
     await other.goto("/app");
     await devStudent(other).click();
@@ -195,6 +202,7 @@ test.describe("Signing out in one tab", () => {
     await expect(editorText(page)).toContainText("# GAST");
     await wipeDevice(other);
     await expect(page.getByText(CLEARED_DE)).toBeVisible();
+    await expect(failed).toHaveCount(0);
     await page.getByRole("button", { name: "Python", exact: true }).first().click();
     await expect(editorText(page)).toBeVisible();
     await expect(editorText(page)).not.toContainText("# GAST");

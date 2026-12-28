@@ -140,7 +140,7 @@ describe("AuthClient", () => {
         session.isOpen = false;
         return new Response(null, { status: 204 });
       };
-      return { session, client: new AuthClient({ fetch: fetchSession }) };
+      return { session, fetchSession, client: new AuthClient({ fetch: fetchSession }) };
     };
 
     it("renews the CSRF token only for the same account", async () => {
@@ -226,6 +226,58 @@ describe("AuthClient", () => {
       // The cookie still belongs to this account after all.
       expect(await client.signInAgain(null)).toBe(true);
       expect(client.getState().sessionEnd).toBeNull();
+    });
+
+    it("only the last question about the cookie counts", async () => {
+      const { session, fetchSession } = makeBrowser();
+      const answers: (() => void)[] = [];
+      let isSlow = false;
+      const client = new AuthClient({
+        fetch: async (url, init) => {
+          const response = await fetchSession(url, init);
+          if (isSlow) {
+            await new Promise<void>((resolve) => answers.push(resolve));
+          }
+          return response;
+        },
+      });
+      const asked = (count: number) => vi.waitFor(() => expect(answers).toHaveLength(count));
+      await client.fetchMe();
+      isSlow = true;
+
+      // Three questions meet the own account, but before the answers another one has signed in.
+      const questions = [
+        client.signInAgain(null),
+        client.fetchMe(),
+        client.renewCsrfToken(session.csrfToken),
+      ];
+      await asked(3);
+      session.userId = "usr_43";
+      client.reportOtherAccount();
+      const other = client.signInAgain(null);
+      await asked(4);
+      for (const answer of answers.slice(0, 3)) {
+        answer();
+      }
+      await Promise.all(questions);
+      expect(client.getState().sessionEnd).toBe("other_account");
+
+      // The other way round: the own account is back before the answer about the other one.
+      session.userId = "usr_42";
+      const own = client.signInAgain(null);
+      await asked(5);
+      answers[4]!();
+      expect(await own).toBe(true);
+      answers[3]!();
+      expect(await other).toBe(true);
+      expect(client.getState().sessionEnd).toBeNull();
+
+      const late = client.signInAgain(null);
+      await asked(6);
+      await client.endOwnSession();
+      answers[5]!();
+      expect(await late).toBe(false);
+      expect(client.getState().sessionEnd).toBe("expired");
     });
 
     it("does not come back when somebody signed out here in the meantime", async () => {
