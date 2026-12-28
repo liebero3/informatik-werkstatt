@@ -43,6 +43,8 @@ export interface SqlDatasetGradeResult {
   readonly passed: boolean;
   readonly durationMs: number;
   readonly messageDe: string;
+  /** The reference itself failed on this dataset, so this says nothing about the learner's query. */
+  readonly referenceFailed?: true;
   readonly diff?: SqlDatasetDiffSummary;
 }
 
@@ -482,6 +484,7 @@ export function gradeSqlEquivalence(request: SqlEquivalenceRequest): SqlEquivale
         name: ds.name,
         hidden: isHidden,
         passed: false,
+        referenceFailed: true,
         durationMs: Math.max(0, performance.now() - dsStart),
         messageDe: isHidden
           ? "Fehler bei der Ausführung auf einem verdeckten Prüfdatensatz."

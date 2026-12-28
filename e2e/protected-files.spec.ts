@@ -423,4 +423,72 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await tabs.getByRole("tab", { name: "Zahl.java" }).click();
     await expect(editorText(page)).toContainText("int benutzt");
   });
+
+  test("„Prüfen“ checks the program next to an open level and gives no verdict without tests", async ({
+    page,
+  }) => {
+    const { slug } = await createAssignment(
+      page.request,
+      [
+        { path: "level.grid.json", content: "{}" },
+        { path: "main.py", content: "print(1 / 0)\n" },
+      ],
+      "python",
+    );
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await openAsStudent(page, slug);
+    // The level comes first, but learners start in the program.
+    await expect(editorText(page)).toContainText("print(1 / 0)");
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    await page.getByRole("button", { name: "level.grid.json" }).click();
+    await expect(editorText(page)).toHaveText("{}");
+
+    const check = page.getByRole("button", { name: /^Prüfen/ }).first();
+    const result = page.getByRole("region", { name: "Prüfergebnis" });
+    await check.click();
+    await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
+    await result.getByRole("button", { name: "main.py:1" }).click();
+    await expect(editorText(page)).toContainText("print(1 / 0)");
+
+    await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
+    await check.click();
+    await expect(result).toContainText("Zu viele Funktionsaufrufe stecken ineinander.");
+
+    await typeAndSave(page, "print(1)");
+    await check.click();
+    await expect(result).toContainText("Nicht bewertet");
+    await expect(result).toContainText("Hier sind keine Tests hinterlegt.");
+    await expect(result).not.toContainText(/bestanden/i);
+  });
+
+  test("a text next to the blocks replaces the stage on a phone", async ({ page }) => {
+    const { slug } = await createAssignment(
+      page.request,
+      [
+        { path: "HINWEISE.md", content: "Bitte lesen." },
+        { path: "program.blocks.json", content: "{}" },
+      ],
+      "blocks",
+    );
+    await page.setViewportSize(VIEWPORTS.phonePortrait);
+    await openAsStudent(page, slug);
+    const openFile = async (name: string) => {
+      await page.getByRole("button", { name: "Seitenleiste öffnen" }).first().click();
+      await page.getByRole("tab", { name: "Projektdateien" }).click();
+      await page.getByRole("button", { name }).last().click();
+      await page.getByRole("button", { name: "Seitenleiste schließen" }).last().click();
+    };
+    const stage = page.getByRole("tab", { name: "Bühne" }).first();
+    await stage.click();
+    await expect(stage).toHaveAttribute("aria-selected", "true");
+
+    await openFile("HINWEISE.md");
+    const text = page.getByRole("region", { name: "Textdatei HINWEISE.md" });
+    await expect(text.getByText("Bitte lesen.")).toBeVisible();
+
+    await openFile("program.blocks.json");
+    await expect(text).toHaveCount(0);
+    await stage.click();
+    await expect(stage).toHaveAttribute("aria-selected", "true");
+  });
 });

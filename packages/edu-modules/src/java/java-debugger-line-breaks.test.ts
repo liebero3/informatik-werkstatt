@@ -8,15 +8,16 @@ import { startJavaDebugSession, stepJavaDebugForward } from "./java-debugger.js"
  */
 
 const LOOPS = ["while", "do", "for", "for-init", "for-update", "for-all", "for-ever", "each"];
-const KINDS = [...LOOPS, "if", "if-else", "switch", "arrow", "finally", "block"];
-const JUMPS = ["return", "break", "continue"];
-const LEAVES = ["assign", "empty", "call", ...JUMPS];
+const KINDS = [...LOOPS, "if", "if-else", "switch", "arrow", "finally", "catch", "block"];
+const LEAVES = ["assign", "empty", "call", "return", "break", "continue", "throw"];
 
+/** In a trace: the `return` ends the method now, after a `finally` block. */
+const RESUMED = -1;
 /** Place where a line may break. */
 const BREAK = null;
 /** Text and, if it does something at run time, the number of the part it belongs to. */
 type Piece = readonly [text: string, part?: number] | typeof BREAK;
-type Completion = "return" | "break" | "continue" | undefined;
+type Completion = "return" | "break" | "continue" | "throw" | undefined;
 type Run = () => Completion;
 
 class Program {
@@ -27,6 +28,9 @@ class Program {
   readonly updates = new Map<number, number | undefined>();
   /** Parts that start another pass of a for each, on the line of its head. */
   readonly heads = new Map<number, number>();
+  /** The `return` that goes on after a `finally` block, and its part. */
+  returnPart = 0;
+  isReturnResumed = false;
   private readonly counts: number[] = [];
   private parts = 0;
 
@@ -70,7 +74,13 @@ class Program {
     if (kind === "empty") return () => undefined;
     if (kind === "assign" || kind === "return") {
       const n = this.part(kind === "assign" ? "s = " : "return ", "+ 1; ");
-      return () => (this.value(n), kind === "return" ? kind : undefined);
+      return () => {
+        this.value(n);
+        if (kind === "assign") return undefined;
+        this.returnPart = n;
+        this.isReturnResumed = false;
+        return "return";
+      };
     }
     if (kind === "call") {
       const n = this.plain("e(); ");
@@ -78,7 +88,7 @@ class Program {
     }
     const condition = this.part("if (", "< 2) ");
     this.text(BREAK);
-    const n = this.plain(`${kind}; `);
+    const n = this.plain(kind === "throw" ? "throw r; " : `${kind}; `);
     return () => (this.value(condition) < 2 ? (this.trace.push(n), kind as Completion) : undefined);
   }
 
@@ -86,7 +96,7 @@ class Program {
     for (;;) {
       if (condition !== undefined && this.value(condition) >= 2) return undefined;
       const end = body();
-      if (end === "return") return end;
+      if (end === "return" || end === "throw") return end;
       if (end === "break") return undefined;
       if (update !== undefined) this.value(update);
     }
@@ -126,7 +136,7 @@ class Program {
       return () => {
         do {
           const end = body();
-          if (end === "return") return end;
+          if (end === "return" || end === "throw") return end;
           if (end === "break") break;
         } while (this.value(condition) < 2);
         return undefined;
@@ -142,7 +152,7 @@ class Program {
         this.trace.push(array);
         for (let element = 0; element < 2; element += 1) {
           const end = body();
-          if (end === "return") return end;
+          if (end === "return" || end === "throw") return end;
           if (end === "break") return undefined;
           this.trace.push(head);
         }
@@ -165,12 +175,28 @@ class Program {
         return end === "break" ? undefined : end;
       };
     }
-    if (kind === "finally") {
+    if (kind === "finally" || kind === "catch") {
       this.text(["try "]);
-      const runFirst = this.block(first);
-      this.text(["finally "]);
-      const runSecond = this.block(second);
-      return () => (runFirst(), runSecond());
+      const runTry = this.block(first);
+      const catchPart = kind === "catch" ? this.plain("catch (RuntimeException e) ") : null;
+      const runCatch = catchPart !== null ? this.block(second) : null;
+      this.text(["finally { "], BREAK);
+      const runFinally = second();
+      this.text(BREAK);
+      const brace = this.plain("} ");
+      this.text(BREAK);
+      return () => {
+        let end = runTry();
+        if (end === "throw" && catchPart !== null) {
+          this.trace.push(catchPart);
+          end = runCatch!();
+        }
+        runFinally();
+        // A jump goes on without a stop on the brace.
+        if (end === undefined || end === "throw") this.trace.push(brace);
+        if (end === "return") this.isReturnResumed = true;
+        return end;
+      };
     }
     if (kind === "block") return this.block(first);
     const condition = this.part(kind === "while" ? "while (" : "if (", "< 2) ");
@@ -185,24 +211,23 @@ class Program {
 
 /** All kinds inside `outer`, some with every single line break and all with typical patterns. */
 function programs(outer: string, operand = "", guard = ""): { readonly program: Program; readonly breaks: boolean[][] }[] {
-  // Leaving `try` with a jump skips `finally`, which is an error of the engine and not looked at here.
-  const leaves = LEAVES.filter((l) =>
-    l === "break" || l === "continue" ? LOOPS.includes(outer) : l !== "return" || outer !== "finally",
-  );
+  const leaves = LEAVES.filter((l) => (l !== "break" && l !== "continue") || LOOPS.includes(outer));
   return [...leaves, ...KINDS].map((inner, i) => {
     const program = new Program((part) => operand || ((part + i) % 2 === 0 ? `k${part}()` : `new K${part}().v`), guard);
     const last = (): Run => program.leaf("assign");
-    const innerLeaves = inner === "finally" ? leaves.filter((l) => !JUMPS.includes(l)) : leaves;
+    const innermost = inner === "catch" ? "throw" : leaves[i % leaves.length]!;
     const run = program.compound(
       outer,
       leaves.includes(inner)
         ? () => program.leaf(inner)
-        : () => program.compound(inner, () => program.leaf(innerLeaves[i % innerLeaves.length]!), last),
+        : () => program.compound(inner, () => program.leaf(innermost), last),
       last,
     );
     program.text(BREAK);
     const runLast = program.leaf("assign");
-    if (run() === undefined) runLast();
+    const end = run();
+    if (end === undefined) runLast();
+    if (end === "return" && program.isReturnResumed) program.trace.push(RESUMED);
     const n = program.pieces.filter((p) => p === BREAK).length;
     const layout = (f: (i: number) => boolean): boolean[] => Array.from({ length: n }, (_, k) => f(k));
     const patterns = [layout(() => false), layout(() => true), layout((k) => k % 2 === 0), layout((k) => k % 3 === 0)];
@@ -233,6 +258,12 @@ function follow(program: Program, partPieces: readonly (readonly PartPiece[])[])
   let ran = new Set<PartPiece>();
   let before = -1;
   for (const part of trace) {
+    if (part === RESUMED) {
+      // Stepping gets back to the line, but it has been reached before.
+      const returnLine = partPieces[program.returnPart]![0]!.line;
+      if (returnLine !== stopLine || finishedCallLine !== null) stops.push(`${returnLine}${returnLine === finishedCallLine ? "<" : ""}`);
+      break;
+    }
     const head = heads.get(part);
     const pieces = head === undefined ? partPieces[part]! : [{ line: partPieces[head]![0]!.line, call: null }];
     const isPass = head !== undefined || updates.has(part);
@@ -276,7 +307,7 @@ describe("stops and breakpoint hits follow the order in which Java runs the part
       "public class Main { static int s = 0, i = 0; static int[] counts = new int[20];",
       "static int c(int part) { counts[part]++; return counts[part] % 3; }",
       `static void reset() { ${Array.from({ length: 20 }, (_, n) => `counts[${n}] = 0;`).join(" ")} }`,
-      "static void e() { }",
+      "static void e() { } static RuntimeException r = new RuntimeException();",
       "static int[] a() { return new int[]{1, 2}; }",
       ...Array.from({ length: 20 }, (_, n) => `static int k${n}() { return c(${n}); } static class K${n} { int v = Main.c(${n}); }`),
     ];
@@ -309,7 +340,7 @@ describe("stops and breakpoint hits follow the order in which Java runs the part
     }
     for (let m = 0; m < methods.length; m += 1) {
       if (m % 100 === 0) lines.push(`${m > 0 ? "} " : ""}static void b${m / 100}() {`);
-      lines.push(`m${m}();`);
+      lines.push(`try { m${m}(); } catch (RuntimeException e) { }`);
     }
     lines.push("}", "public static void main(String[] args) {", ...methods.flatMap((_, m) => (m % 100 === 0 ? [`b${m / 100}();`] : [])), "} }");
 
@@ -346,7 +377,7 @@ describe("stops and breakpoint hits follow the order in which Java runs the part
 
 it("stepping stops equally often, whether an operand on its own line takes one instruction or several", () => {
   const stops = (operand: string): string[] => {
-    const lines = ["public class Main { static void e() { } static int[] a() { return new int[]{1, 2}; }"];
+    const lines = ["public class Main { static void e() { } static RuntimeException r = new RuntimeException(); static int[] a() { return new int[]{1, 2}; }"];
     let methods = 0;
     // The guard ends loops that would run forever.
     for (const { program, breaks } of KINDS.flatMap((outer) => programs(outer, operand, "if (n++ > 3) return 0; "))) {
@@ -354,7 +385,7 @@ it("stepping stops equally often, whether an operand on its own line takes one i
       const text = program.pieces.map((p) => (p === BREAK ? (breaks[1]![place++] ? "\n" : "") : p[0])).join("");
       lines.push(`static int m${methods++}() { int s = 0, i = 0, n = 0;`, ...text.split("\n"), "return s; }");
     }
-    lines.push("public static void main(String[] args) {", ...Array.from({ length: methods }, (_, m) => `m${m}();`), "} }");
+    lines.push("public static void main(String[] args) {", ...Array.from({ length: methods }, (_, m) => `try { m${m}(); } catch (RuntimeException e) { }`), "} }");
     const { session, diagnostics } = startJavaDebugSession({ source: lines.join("\n"), uri: "ws:///Main.java" });
     expect(diagnostics.filter((d) => d.severity === "error")).toEqual([]);
     const found: string[] = [];

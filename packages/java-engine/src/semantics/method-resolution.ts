@@ -53,6 +53,19 @@ export class MethodResolver {
       .sort((a, b) => Number(hasBody(b)) - Number(hasBody(a)));
   }
 
+  /**
+   * The declarations a call of `method` on an object of type `className` stands for. That is more
+   * than one if the type inherits the abstract method from several places (JLS §8.4.8, §9.4.1.3),
+   * and none if `method` is a method of an interface the type does not have.
+   */
+  declarationsOf(className: string, method: MethodSymbol): readonly MethodSymbol[] {
+    const isFromInterface = this.classes.get(method.className)?.isInterface === true;
+    if (method.isStatic || (hasBody(method) && !isFromInterface)) return [method];
+    const inClass = this.resolveInClasses(className, method);
+    if (inClass !== null && hasBody(inClass)) return [inClass];
+    return [...(inClass !== null ? [inClass] : []), ...this.interfaceMethods(className, method)];
+  }
+
   /** Like `resolve`, but without default methods. */
   resolveInClasses(className: string, method: MethodSymbol): MethodSymbol | null {
     for (const cls of this.classChain(className)) {

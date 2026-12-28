@@ -443,3 +443,331 @@ class T { @Test void ok() { Assertions.assertTrue(true); } }`;
     expect(runJUnitTests(source, { timeLimitMs: 1000 }).passed).toBe(1);
   });
 });
+
+// Each test compiles several programs; leave room for a busy machine.
+describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
+  const CLASSES = `
+    import org.junit.jupiter.api.Test;
+    import org.junit.jupiter.api.function.Executable;
+    import static org.junit.jupiter.api.Assertions.*;
+
+    class Konto {
+      private int stand = 10;
+      void abheben(int betrag) {
+        if (betrag > stand) throw new IllegalArgumentException("Zu wenig Geld");
+        stand = stand - betrag;
+      }
+    }
+    class Abheben implements Executable {
+      private int betrag;
+      Abheben(int betrag) { this.betrag = betrag; }
+      public void execute() { new Konto().abheben(betrag); }
+    }`;
+
+  function outcomes(tests: string): Record<string, string> {
+    const report = runJUnitTests([{ uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest {\n${tests}\n}\n` }]);
+    expect(report.compiled, JSON.stringify(report.diagnostics)).toBe(true);
+    return Object.fromEntries(report.cases.map((c) => [c.methodName, `${c.status}: ${c.message ?? ""}`]));
+  }
+
+  it("assertThrows checks the class and returns the exception", () => {
+    expect(
+      outcomes(`
+      @Test void gefangen() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, new Abheben(11));
+        assertEquals("Zu wenig Geld", e.getMessage());
+      }
+      @Test void oberklasse() { assertThrows(RuntimeException.class, new Abheben(11)); }
+      @Test void nichts() { assertThrows(IllegalArgumentException.class, new Abheben(5)); }
+      @Test void nichtsMitText() { assertThrows(IllegalArgumentException.class, new Abheben(5), "Konto prüfen"); }
+      @Test void andere() { assertThrows(IllegalStateException.class, new Abheben(11)); }
+      @Test void genau() { assertThrowsExactly(RuntimeException.class, new Abheben(11)); }`),
+    ).toEqual({
+      gefangen: "passed: ",
+      oberklasse: "passed: ",
+      nichts: "failed: Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.",
+      nichtsMitText: "failed: Konto prüfen ==> Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.",
+      andere:
+        "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.lang.IllegalArgumentException>",
+      genau:
+        "failed: Unexpected exception type thrown, expected: <java.lang.RuntimeException> but was: <java.lang.IllegalArgumentException>",
+    });
+  });
+
+  it("shows only the error of the test for each name that needs the exception classes", () => {
+    for (const statement of ["assertThrows(A.class, null);", "assertThrowsExactly(A.class, null);", "Executable e = null;"]) {
+      const source = `import org.junit.jupiter.api.Test;
+        import org.junit.jupiter.api.function.Executable;
+        import static org.junit.jupiter.api.Assertions.*;
+        class A { }
+        class ATest { @Test void t() { ${statement} } }`.replace(statement.startsWith("Executable") ? "" : /.*function\.Executable;/, "");
+      const { diagnostics } = runJUnitTests([{ uri: "ws:///ATest.java", source }]);
+      const errors = diagnostics.filter((d) => d.severity === "error").map((d) => `${d.uri} ${d.code}`);
+      expect(errors, statement).toEqual(statement.startsWith("Executable") ? [] : ["ws:///ATest.java J505"]);
+    }
+  });
+
+  it("finds assertThrows by the rules of Java for names", () => {
+    const errorsOf = (imports: string, members: string, statement: string): string[] => {
+      const source = `${imports}
+        import org.junit.jupiter.api.Test;
+        import org.junit.jupiter.api.function.Executable;
+        class E implements Executable { public void execute() { throw new IllegalStateException(); } }
+        class ATest { ${members} @Test void t() { ${statement} } }`;
+      const report = runJUnitTests([{ uri: "ws:///ATest.java", source }]);
+      if (report.compiled) expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
+      return report.diagnostics.filter((d) => d.severity === "error").map((d) => d.code);
+    };
+    const args = "(IllegalStateException.class, new E());";
+    const all = "import static org.junit.jupiter.api.Assertions.*;";
+    const one = "import static org.junit.jupiter.api.Assertions.assertThrows;";
+    const cls = "import org.junit.jupiter.api.Assertions;";
+    const own = "void assertThrows(int x) { }";
+    const nested = "static class Own extends RuntimeException implements Executable { public void execute() { throw this; } }";
+
+    for (const [imports, members, statement] of [
+      [all, "", `assertThrows${args}`],
+      [one, "", `assertThrows${args}`],
+      [cls, "", `Assertions.assertThrows${args}`],
+      ["", "", `org.junit.jupiter.api.Assertions.assertThrows${args}`],
+      ["", "", `org.junit.jupiter.api.Assertions.assertThrows(java.lang.IllegalStateException.class, new E());`],
+      [all, nested, "assertThrows(ATest.Own.class, new Own());"],
+      [all, nested, "assertThrows(Own.class, new Own());"],
+      [all, "static class RuntimeException { }", "assertThrows(java.lang.RuntimeException.class, new E());"],
+      // An own method hides only the short name.
+      [cls, own, `Assertions.assertThrows${args}`],
+      [all, own, `org.junit.jupiter.api.Assertions.assertThrows${args}`],
+    ] as const) {
+      expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).toEqual([]);
+    }
+    for (const [imports, members, statement] of [
+      ["", "", `assertThrows${args}`],
+      [cls, "", `assertThrows${args}`],
+      [one, "", `assertThrowsExactly${args}`],
+      [all, own, `assertThrows${args}`],
+      [cls, "", `String Assertions = "a"; Assertions.assertThrows${args}`],
+      [cls, 'String Assertions = "a";', `Assertions.assertThrows${args}`],
+      [all, "", "assertThrows(fehlt().IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(this.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(foo.bar.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(new E().IllegalStateException.class, new E());"],
+      [all, nested, "assertThrows(foo.ATest.Own.class, new E());"],
+      [all, nested, "assertThrows(E.Own.class, new E());"],
+      [all, nested, "assertThrows(ATest.E.class, new E());"],
+      [all, nested, "assertThrows(ATest.IllegalStateException.class, new E());"],
+      [all, "", "assertThrows(java.util.IllegalStateException.class, new E());"],
+      [all, "static class RuntimeException { }", "assertThrows(RuntimeException.class, new E());"],
+    ] as const) {
+      expect(errorsOf(imports, members, statement), `${imports} ${members} ${statement}`).not.toEqual([]);
+    }
+  });
+
+  it("a test class that extends Assertions inherits assertThrows, also beside an own one", () => {
+    const report = runJUnitTests([
+      {
+        uri: "ws:///ATest.java",
+        source: `import org.junit.jupiter.api.*;
+          import org.junit.jupiter.api.function.Executable;
+          class E implements Executable { public void execute() { throw new IllegalStateException(); } }
+          class ATest extends Assertions {
+            void assertThrows(int x) { }
+            @Test void t() { assertEquals(1, 1); assertThrows(1); assertThrows(IllegalStateException.class, new E()); }
+          }`,
+      },
+    ]);
+    expect(report.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
+  });
+
+  it("assertThrows treats null as code that fails, like JUnit", () => {
+    // Checked against JUnit 5.5.2.
+    expect(
+      outcomes(`
+      @Test void passt() { assertThrows(NullPointerException.class, null); }
+      @Test void passtNicht() { assertThrows(IllegalStateException.class, null); }`),
+    ).toEqual({
+      passt: "passed: ",
+      passtNicht:
+        "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.lang.NullPointerException>",
+    });
+  });
+
+  it("assertThrows works next to an own class Throwable", () => {
+    expect(
+      outcomes(`
+      class Throwable { int wert = 9; }
+      @Test void eigene() { assertThrows(IllegalArgumentException.class, new Abheben(11)); assertEquals(9, new Throwable().wert); }`),
+    ).toEqual({ eigene: "passed: " });
+  });
+
+  it("assertThrows belongs to Assertions and needs an exception class", () => {
+    const errorsOf = (statement: string): string[] =>
+      runJUnitTests([
+        {
+          uri: "ws:///KontoTest.java",
+          source: `import static org.junit.jupiter.api.Assertions.*;
+            class E implements Executable { public void execute() { throw new IllegalStateException(); } }
+            class KontoTest { @Test void t() { String s = ""; ${statement} } }`,
+        },
+      ]).diagnostics.map((d) => d.headline);
+    for (const receiver of ["", "Assertions.", "org.junit.jupiter.api.Assertions."]) {
+      expect(errorsOf(`${receiver}assertThrows(IllegalStateException.class, new E());`)).toEqual([]);
+    }
+    expect(errorsOf("s.assertThrows(IllegalStateException.class, new E());")).toContain(
+      "Unbekanntes Symbol: Methode 'String.assertThrows' wurde nicht gefunden.",
+    );
+    for (const type of ["int", "void", "String", "Exception[]"]) {
+      expect(errorsOf(`assertThrows(${type}.class, new E());`)).toEqual([
+        `'${type}' ist keine Ausnahme und kann nicht gefangen werden.`,
+      ]);
+    }
+  });
+
+  it("names the classes in the messages of assertThrows as JUnit does", () => {
+    expect(
+      outcomes(`
+      static class Leer extends RuntimeException { }
+      static class Wirft implements Executable { public void execute() { throw new Leer(); } }
+      @Test void andere() { assertThrows(IllegalStateException.class, new Wirft()); }
+      @Test void nichts() { assertThrows(Leer.class, new Abheben(5)); }`),
+    ).toEqual({
+      andere: "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <KontoTest.Leer>",
+      nichts: "failed: Expected KontoTest.Leer to be thrown, but nothing was thrown.",
+    });
+  });
+
+  it("assertThrows refuses a type parameter, also next to an own class of the same name", () => {
+    for (const [ownClass, name] of [["", "T"], ["class T extends Exception { }", "T"], ["", "Exception"]] as const) {
+      const { diagnostics } = runJUnitTests([
+        {
+          uri: "ws:///BoxTest.java",
+          source: `import static org.junit.jupiter.api.Assertions.*;
+            ${ownClass}
+            class E implements Executable { public void execute() { } }
+            class Box<${name} extends RuntimeException> { void pruefe() { assertThrows(${name}.class, new E()); } }`,
+        },
+      ]);
+      expect(diagnostics.map((d) => `${d.code} ${d.headline}`)).toEqual([`J505 '${name}' kann nicht gefangen werden.`]);
+    }
+  });
+
+  it("assertThrows refuses a class inside a type parameter", () => {
+    const { diagnostics } = runJUnitTests([
+      {
+        uri: "ws:///BoxTest.java",
+        source: `import static org.junit.jupiter.api.Assertions.*;
+          class T { static class Sub extends RuntimeException { } }
+          class E implements Executable { public void execute() { } }
+          class Bag<S> { void pruefe() { assertThrows(T.Sub.class, new E()); } }
+          class Box<T> { void pruefe() { assertThrows(T.Sub.class, new E()); } }`,
+      },
+    ]);
+    expect(diagnostics.map((d) => `${d.lineCol.start.line} ${d.headline}`)).toEqual([
+      "5 Hier muss eine Klasse stehen, 'T' ist aber ein Typparameter.",
+    ]);
+  });
+
+  it("a type parameter or own class in front hides the Assertions of JUnit, for assertThrows as for all others", () => {
+    const messages = (box: string, call: string): readonly string[] =>
+      runJUnitTests([
+        {
+          uri: "ws:///BoxTest.java",
+          source: `import org.junit.jupiter.api.Assertions;
+            import org.junit.jupiter.api.function.Executable;
+            class E implements Executable { public void execute() { } }
+            class ${box} { void pruefe() { ${call}; } }`,
+        },
+      ]).diagnostics.map((d) => d.headline);
+    for (const call of ["assertThrows(RuntimeException.class, new E())", "assertEquals(1, 1)"]) {
+      expect(messages("Box<Assertions>", `Assertions.${call}`)).toEqual([
+        "Hier muss eine Klasse stehen, 'Assertions' ist aber ein Typparameter.",
+      ]);
+      expect(messages("Box<org>", `org.junit.jupiter.api.Assertions.${call}`)).toEqual([
+        "Hier muss eine Klasse stehen, 'org' ist aber ein Typparameter.",
+      ]);
+      expect(messages("org { } class Box", `org.junit.jupiter.api.Assertions.${call}`)).toEqual([
+        "Unbekanntes Symbol: Feld 'org.junit' wurde nicht gefunden.",
+      ]);
+      expect(messages("Bag<Assertions, org> { } class Box", `Assertions.${call}`)).toEqual([]);
+    }
+  });
+
+  it("a test fails with an AssertionError of Java and its subclasses; all other exceptions are errors", () => {
+    expect(
+      outcomes(`
+      static class Mein extends AssertionError { Mein() { } Mein(String text) { super(text); } }
+      static class Zwei extends Mein { }
+      @Test void java() { throw new AssertionError("a"); }
+      @Test void eigene() { throw new Mein("b"); }
+      @Test void eigeneOhneText() { throw new Zwei(); }
+      @Test void ausnahme() { throw new IllegalStateException("c"); }
+      @Test void fehler() { throw new Error("d"); }
+      @Test void ursache() { throw new RuntimeException("e", new AssertionError("f")); }
+      @Test void junit() { assertEquals(1, 2); }`),
+    ).toEqual({
+      java: "failed: a",
+      eigene: "failed: b",
+      eigeneOhneText: "failed: Zwei",
+      ausnahme: "error: IllegalStateException: c",
+      fehler: "error: Error: d",
+      ursache: "error: RuntimeException: e",
+      junit: "failed: expected: <1> but was: <2>",
+    });
+    expect(
+      outcomes(`
+      static class AssertionError extends RuntimeException { AssertionError(String text) { super(text); } }
+      static class AssertionFailedError extends RuntimeException { AssertionFailedError(String text) { super(text); } }
+      @Test void eigene() { throw new AssertionError("a"); }
+      @Test void eigene2() { throw new AssertionFailedError("b"); }
+      @Test void java() { throw new java.lang.AssertionError("c"); }
+      @Test void junit() { assertTrue(false); }`),
+    ).toEqual({
+      eigene: "error: AssertionError: a",
+      eigene2: "error: AssertionFailedError: b",
+      java: "failed: c",
+      junit: "failed: expected: <true> but was: <false>",
+    });
+  });
+
+  it("getMessage() of the exception that ends a test counts to its steps and fails only once", () => {
+    const messageOf = (body: string) => {
+      const report = runJUnitTests(
+        [
+          {
+            uri: "ws:///KontoTest.java",
+            source: `class E extends RuntimeException { public String getMessage() { ${body} } }
+              class KontoTest { @Test void t() { throw new E(); } }`,
+          },
+        ],
+        { stepBudget: 50_000 },
+      );
+      return report.cases[0]!.message;
+    };
+    expect(messageOf('return "leer";')).toBe("E: leer");
+    expect(messageOf("throw this;")).toBe("E");
+    expect(messageOf("while (true) { }")).toMatch(/^Der Test wurde nach sehr vielen Schritten angehalten\./);
+  });
+
+  it("a test can catch the exception itself", () => {
+    expect(
+      outcomes(`
+      @Test void faengt() {
+        try { new Konto().abheben(11); fail("Keine Ausnahme"); } catch (IllegalArgumentException e) { assertEquals("Zu wenig Geld", e.getMessage()); }
+      }
+      @Test void fehlt() {
+        try { new Konto().abheben(5); fail("Keine Ausnahme"); } catch (IllegalArgumentException e) { }
+      }
+      @Test void unerwartet() { new Konto().abheben(11); }`),
+    ).toEqual({
+      faengt: "passed: ",
+      fehlt: "failed: Keine Ausnahme",
+      unerwartet: "error: IllegalArgumentException: Zu wenig Geld",
+    });
+  });
+
+  it("a program cannot pass by swallowing an endless loop", () => {
+    const { schleife } = outcomes(`
+      @Test void schleife() { while (true) { try { while (true) { } } catch (Throwable t) { return; } finally { } } }`);
+    expect(schleife).not.toMatch(/^passed/);
+  });
+});

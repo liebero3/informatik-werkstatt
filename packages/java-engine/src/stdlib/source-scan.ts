@@ -1,67 +1,32 @@
 /**
- * Lexer-backed Java type-declaration & compilation-mode detection (`@oide/java-engine/stdlib`).
+ * Type declarations & compilation mode of Java source files (`@oide/java-engine/stdlib`).
  *
- * Uses `@oide/java-engine/syntax`'s `lexJava` so comments (`// class List`) and string
- * literals (`"class Assertions"`) NEVER produce false positives.
+ * Asks the parser, so comments (`// class List`) and string literals (`"class Assertions"`) NEVER
+ * produce false positives and the answer is the one the analyzer works with.
  */
 
 import type { CompilationUnitMode } from "../contracts/index.js";
-import type { SourceFileInput } from "../semantics/index.js";
-import { lexJava, TokenKind } from "../syntax/index.js";
+import { findDeclaredTypes, type SourceFileInput } from "../semantics/index.js";
+import { parseJava } from "../syntax/index.js";
 
-/**
- * Extracts all declared class, interface, enum, and record names from Java source files
- * using the clean-room lexer (immune to comments and string literals).
- */
-export function extractDeclaredTypeNames(files: readonly SourceFileInput[]): Set<string> {
-  const declared = new Set<string>();
-  for (const file of files) {
-    const tokens = lexJava(file.source, { uri: file.uri }).tokens;
-    for (let i = 0; i + 1 < tokens.length; i++) {
-      const tok = tokens[i]!;
-      const prev = i > 0 ? tokens[i - 1]! : null;
-      const next = tokens[i + 1]!;
-
-      if (
-        (tok.kind === TokenKind.ClassKeyword ||
-          tok.kind === TokenKind.InterfaceKeyword ||
-          tok.kind === TokenKind.EnumKeyword) &&
-        prev?.kind !== TokenKind.Dot &&
-        next.kind === TokenKind.Identifier
-      ) {
-        declared.add(next.text);
-        continue;
-      }
-
-      // Contextual `record Name(...)` / `record Name<T>(...)`
-      if (
-        tok.kind === TokenKind.Identifier &&
-        tok.text === "record" &&
-        prev?.kind !== TokenKind.Dot &&
-        next.kind === TokenKind.Identifier
-      ) {
-        const after = i + 2 < tokens.length ? tokens[i + 2]! : null;
-        if (after !== null && (after.kind === TokenKind.LParen || after.kind === TokenKind.Lt)) {
-          declared.add(next.text);
-        }
-      }
-    }
-  }
-  return declared;
+/** Names of all classes, interfaces, enums, and records the files declare, also nested ones. */
+export function extractDeclaredTypeNames(
+  files: readonly SourceFileInput[],
+  compilationMode: CompilationUnitMode = "standard",
+): ReadonlySet<string> {
+  return new Set(
+    files.flatMap(({ uri, source }) =>
+      findDeclaredTypes(parseJava(source, { uri, compilationMode }).root).map(({ name }) => name),
+    ),
+  );
 }
 
-/**
- * Returns `true` if `source` declares any class, interface, enum, or record
- * (ignoring comments and string literals).
- */
+/** Returns `true` if `source` declares any class, interface, enum, or record outside of methods. */
 export function hasDeclaredTypeInSource(source: string): boolean {
-  return extractDeclaredTypeNames([{ uri: "ws:///Scan.java", source }]).size > 0;
+  return extractDeclaredTypeNames([{ uri: "ws:///Scan.java", source }], "compact_source").size > 0;
 }
 
-/**
- * Detects whether a Java source file should be compiled as `"standard"` or JEP-512
- * `"compact_source"` using the clean-room lexer (immune to comments and string literals).
- */
+/** Detects whether a Java source file should be compiled as `"standard"` or JEP-512 `"compact_source"`. */
 export function detectJavaCompilationMode(source: string): CompilationUnitMode {
   return hasDeclaredTypeInSource(source) ? "standard" : "compact_source";
 }
