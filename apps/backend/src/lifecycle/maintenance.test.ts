@@ -1,4 +1,13 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -77,7 +86,7 @@ describe("nightly maintenance", () => {
     const backups = () =>
       log.info.mock.calls.filter(([details]) => details.step === "backup").length;
     vi.advanceTimersByTime(30_000);
-    await vi.waitFor(() => expect(log.info).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(log.info).toHaveBeenCalledTimes(4));
     expect(backups()).toBe(1);
 
     const copy = new DatabaseSync(backupPath, { readOnly: true });
@@ -93,6 +102,78 @@ describe("nightly maintenance", () => {
 
     await maintenance.stop();
     expect(vi.getTimerCount()).toBe(0);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { hours: "05:00 to 18:00", startHour: 5 },
+    { hours: "02:00 to 18:00", startHour: 2 },
+  ])("backs up once on every day when the server only runs from $hours UTC", async ({ startHour }) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const backupPath = path.join(backupDir, "onlineide.db");
+    const backups = () =>
+      log.info.mock.calls.filter(([details]) => details.step === "backup").length;
+
+    for (let day = 1; day <= 4; day += 1) {
+      vi.setSystemTime(Date.UTC(2026, 11, day, startHour));
+      const maintenance = startMaintenance({ dbManager, casStore, gitStore, backupDir, log });
+      for (let minutes = startHour * 60; minutes < 18 * 60; minutes += 10) {
+        vi.advanceTimersByTime(10 * 60 * 1000);
+        if (vi.getTimerCount() === 0) {
+          // A run is in progress: its file work needs real time.
+          await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+          utimesSync(backupPath, new Date(), new Date());
+        }
+      }
+      await maintenance.stop();
+      // With the first start at 02:00 there is no backup yet, so one run precedes the nightly one.
+      expect(backups()).toBe(day + (startHour < 3 ? 1 : 0));
+    }
+    expect(log.error).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { access: "readable", mode: 0o600 },
+    { access: "unreadable", mode: 0o000 },
+  ])("never replaces a backup ($access) with the content of another database", async ({ mode }) => {
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log });
+    expect(log.error).not.toHaveBeenCalled();
+    const backupPath = path.join(backupDir, "onlineide.db");
+    chmodSync(backupPath, mode);
+
+    // The data directory is gone and the server has started with an empty one.
+    const emptyDir = path.join(dataDir, "empty");
+    const emptyDb = new DatabaseManager({ dbPath: path.join(emptyDir, "onlineide.db") });
+    try {
+      emptyDb.migrate();
+      await runMaintenance({
+        dbManager: emptyDb,
+        casStore: new CasBlobStore({ dataDir: emptyDir, dbManager: emptyDb }),
+        gitStore: new GitObjectStore({ dataDir: emptyDir, pseudonymSecret: "test" }),
+        backupDir,
+        log,
+      });
+    } finally {
+      emptyDb.close();
+    }
+    expect(log.error.mock.calls[0]?.[0]).toMatchObject({ step: "backup" });
+    expect(String(log.error.mock.calls[0]?.[0].err)).toMatch(/was not replaced/);
+    chmodSync(backupPath, 0o600);
+    const copy = new DatabaseSync(backupPath, { readOnly: true });
+    try {
+      expect(copy.prepare("SELECT username FROM users").get()).toEqual({ username: "ada" });
+    } finally {
+      copy.close();
+    }
+  });
+
+  it.each([
+    { damage: "overwritten", content: "damaged" },
+    { damage: "empty", content: "" },
+  ])("replaces a backup that is $damage", async ({ content }) => {
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log });
+    writeFileSync(path.join(backupDir, "onlineide.db"), content);
+    await runMaintenance({ dbManager, casStore, gitStore, backupDir, log });
     expect(log.error).not.toHaveBeenCalled();
   });
 

@@ -7,6 +7,7 @@ import { DatabaseManager } from "./db/database-manager.js";
 import { CasBlobStore } from "./storage/cas-blob-store.js";
 import { GitObjectStore } from "./storage/git-object-store.js";
 import { ShutdownCoordinator } from "./lifecycle/shutdown-coordinator.js";
+import { isBackupOutdated, isStorageFull } from "./lifecycle/storage-health.js";
 import { RealtimeBroker } from "./realtime/broker.js";
 import { CollabAuthority } from "./realtime/collab-authority.js";
 import { HelpQueueService } from "./realtime/help-queue.js";
@@ -87,6 +88,7 @@ export function createApp(
     dataDir: config.dataDir,
     pseudonymSecret: config.pseudonymSecret,
   });
+  dbManager.reserveWorkspaceIds(gitStore.highestWorkspaceId());
   const broker = new RealtimeBroker({
     heartbeatIntervalMs: config.sseHeartbeatIntervalMs,
   });
@@ -147,6 +149,9 @@ export function createApp(
     },
     onFlushDirtyWorkspaces: async () => {
       await collabAuthority.drainAll();
+    },
+    onPhaseError: (phase, err) => {
+      app.log.error({ phase, err }, "Shutdown phase failed");
     },
   });
 
@@ -219,7 +224,13 @@ export function createApp(
       if (shutdownCoordinator.isDraining() || dbManager.isClosed()) {
         return reply.code(503).send({ status: "draining" });
       }
-      return reply.code(200).send({ status: "ready" });
+      if (isStorageFull(config.dataDir)) {
+        return reply.code(503).send({ status: "storage_full" });
+      }
+      return reply.code(200).send({
+        status: "ready",
+        warnings: isBackupOutdated(config.backupDir) ? ["backup_outdated"] : [],
+      });
     },
   );
 
