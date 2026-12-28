@@ -1,6 +1,7 @@
 import { Type, type Static } from "typebox";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import {
+  AiFeedbackSettingSchema,
   ApiErrorSchema,
   AuthMeResponseSchema,
   AuthPreferencesResponseSchema,
@@ -12,6 +13,7 @@ import {
   TokenExchangeResponseSchema,
   TokenHandoffRequestSchema,
   UserUiPreferencesSchema,
+  type AiFeedbackSetting,
   type ThemeId,
   type UiProfileId,
   type UserUiPreferences,
@@ -423,6 +425,61 @@ export function registerAuthRoutes(
       return reply.code(200).send({
         preferences: result.preferences,
       });
+    },
+  );
+
+  // GET + PUT /api/v2/auth/ai-feedback — Objection to AI feedback. Unlike UI preferences it is also
+  // available on shared devices, because class tablets are the only device many learners have.
+  app.get(
+    `${OIDE_API_PREFIX}/auth/ai-feedback`,
+    {
+      config: { policy: { zones: ["ide", "control"], auth: "user" } },
+      schema: { response: { 200: AiFeedbackSettingSchema, 404: ApiErrorSchema } },
+    },
+    async (request, reply) => {
+      const row = dbManager?.read((db) =>
+        db
+          .prepare("SELECT ai_feedback_opt_out FROM users WHERE id = ?")
+          .get(Number(request.authContext!.principal.userId)),
+      ) as { ai_feedback_opt_out: number } | undefined;
+      if (row === undefined) {
+        return reply.code(404).send({ code: "user_not_found", message: "User record not found" });
+      }
+      return reply.code(200).send({ optOut: row.ai_feedback_opt_out === 1 });
+    },
+  );
+
+  app.put(
+    `${OIDE_API_PREFIX}/auth/ai-feedback`,
+    {
+      config: { policy: { zones: ["ide", "control"], auth: "user", csrfRequired: true } },
+      schema: {
+        body: AiFeedbackSettingSchema,
+        response: { 200: AiFeedbackSettingSchema, 403: ApiErrorSchema, 404: ApiErrorSchema },
+      },
+    },
+    async (request, reply) => {
+      const { principal } = request.authContext!;
+      if (principal.sessionScope.kind === "exam_only" || principal.examLockAttemptId !== undefined) {
+        return reply.code(403).send({
+          code: "exam_mode_persistence_forbidden",
+          message: "The objection to AI feedback cannot be changed during an exam session",
+        });
+      }
+      const { optOut } = request.body as AiFeedbackSetting;
+      const changes = dbManager?.writeTx(
+        (db) =>
+          db
+            .prepare(
+              "UPDATE users SET ai_feedback_opt_out = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?",
+            )
+            .run(optOut ? 1 : 0, Number(request.authContext!.principal.userId)).changes,
+        "auth:update-ai-feedback",
+      );
+      if (Number(changes ?? 0) !== 1) {
+        return reply.code(404).send({ code: "user_not_found", message: "User record not found" });
+      }
+      return reply.code(200).send({ optOut });
     },
   );
 

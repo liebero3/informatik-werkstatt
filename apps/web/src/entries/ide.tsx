@@ -7224,6 +7224,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     return (
       <>
         <HomeStartView
+          apiFetch={apiFetch}
           principal={principal}
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}

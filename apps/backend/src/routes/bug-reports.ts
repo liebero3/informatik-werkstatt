@@ -3,11 +3,15 @@ import { Type } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
   ApiErrorSchema,
+  AutomatonElementKindSchema,
   BugClusterSummarySchema,
   CreateBugReportRequestSchema,
   CreateBugReportResponseSchema,
+  DiagnosticSeveritySchema,
+  ModuleKindSchema,
   OIDE_API_PREFIX,
   ReproBundleV1Schema,
+  TargetRefV1Schema,
   TriageBugClusterRequestSchema,
   type BugCategory,
   type BugClusterStatus,
@@ -21,6 +25,7 @@ import {
   type TriageBugClusterRequest,
 } from "@oide/contracts";
 import type { BackendConfig } from "../config.js";
+import { NameIndex, SubmissionPseudonymizer, readCoursemates } from "../agent/pii-filter.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
@@ -90,6 +95,18 @@ export function scrubPiiText(
   return out;
 }
 
+/** Fixed vocabulary of the bundle. Somebody may be called like it ("info@…"), it stays anyway. */
+const SCHEMA_WORDS: Readonly<Record<string, ReadonlySet<unknown>>> = {
+  moduleKind: new Set(ModuleKindSchema.anyOf.map((word) => word.const)),
+  severity: new Set(DiagnosticSeveritySchema.anyOf.map((word) => word.const)),
+  kind: new Set(TargetRefV1Schema.anyOf.map((target) => target.properties.kind.const)),
+  elementKind: new Set(AutomatonElementKindSchema.anyOf.map((word) => word.const)),
+};
+
+function isSchemaWord(key: string, value: unknown): boolean {
+  return Object.hasOwn(SCHEMA_WORDS, key) && SCHEMA_WORDS[key]!.has(value);
+}
+
 function scrubDeepValue<T>(
   value: T,
   extraTokens: readonly string[],
@@ -104,11 +121,55 @@ function scrubDeepValue<T>(
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = scrubDeepValue(v, extraTokens, userRe);
+      out[k] = isSchemaWord(k, v) ? v : scrubDeepValue(v, extraTokens, userRe);
     }
     return out as T;
   }
   return value;
+}
+
+/** Replaces the names of coursemates; a report often contains code written with a partner. */
+function redactCoursemates(
+  bundle: ReproBundleV1,
+  pseudonymizer: SubmissionPseudonymizer,
+): ReproBundleV1 {
+  const files = pseudonymizer.redactFiles(bundle.files);
+  const renamed = new Map(files.map((file) => [file.originalPath, file.path]));
+  const redactDeep = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      return renamed.get(value) ?? pseudonymizer.redactText(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map(redactDeep);
+    }
+    if (value !== null && typeof value === "object") {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, entry]) => {
+          if (isSchemaWord(key, entry)) {
+            return [key, entry];
+          }
+          // The file may be missing in `files`: "LoesungAnna.java".
+          return typeof entry === "string" && (key === "filePath" || key === "file")
+            ? [key, renamed.get(entry) ?? pseudonymizer.redactPath(entry)]
+            : [key, redactDeep(entry)];
+        }),
+      );
+    }
+    return value;
+  };
+  return {
+    ...(redactDeep({ ...bundle, files: [] }) as ReproBundleV1),
+    files: files.map(({ path, content }) => ({ path, content })),
+  };
+}
+
+/** A placeholder may be longer than the name; these are the limits of `ReproBundleV1Schema`. */
+function withinLimits(bundle: ReproBundleV1): ReproBundleV1 {
+  return {
+    ...bundle,
+    ...(bundle.stdinLog !== undefined ? { stdinLog: bundle.stdinLog.slice(0, 4096) } : {}),
+    ...(bundle.errorStack !== undefined ? { errorStack: bundle.errorStack.slice(0, 16384) } : {}),
+  };
 }
 
 function deriveFingerprintKind(
@@ -263,12 +324,19 @@ export function registerBugReportRoutes(
         }
       }
       const userRe = buildUserPiiRegex(extraRedactions);
+      const pseudonymizer = new SubmissionPseudonymizer(
+        new NameIndex(dbManager.read((db) => readCoursemates(db, userId))),
+        userId,
+      );
 
       // Recursively scrub ALL string values inside BOTH reproBundle AND env!
-      const scrubbedBundle: ReproBundleV1 = scrubDeepValue(
-        body.reproBundle,
-        extraRedactions,
-        userRe,
+      // Coursemates first: "Bo Bauer" is only recognised while the surname they share still stands.
+      const scrubbedBundle: ReproBundleV1 = withinLimits(
+        scrubDeepValue(
+          redactCoursemates(body.reproBundle, pseudonymizer),
+          extraRedactions,
+          userRe,
+        ),
       );
       const scrubbedEnv: EnvSummary = scrubDeepValue(
         body.env,
@@ -277,7 +345,7 @@ export function registerBugReportRoutes(
       );
       const scrubbedSummary =
         body.summary !== undefined
-          ? scrubPiiText(body.summary, extraRedactions, userRe)
+          ? scrubPiiText(pseudonymizer.redactText(body.summary), extraRedactions, userRe)
           : undefined;
 
       // Determine exam quarantine status from session lock or active writing attempt.

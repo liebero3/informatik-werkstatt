@@ -335,6 +335,17 @@ describe("PATCH /api/v2/auth/preferences & GET /api/v2/auth/me hydration", () =>
     });
     expect(examRes.statusCode).toBe(403);
     expect(examRes.json().code).toBe("exam_mode_persistence_forbidden");
+    const objection = await backend.app.inject({
+      method: "PUT",
+      url: "/api/v2/auth/ai-feedback",
+      headers: {
+        host: "localhost",
+        authorization: `Bearer ${examSession.accessToken}`,
+      },
+      payload: { optOut: true },
+    });
+    expect(objection.statusCode).toBe(403);
+    expect(objection.json().code).toBe("exam_mode_persistence_forbidden");
 
     // Seed an oversized unrelated payload to trigger the 4096-byte cap.
     backend.dbManager.writeTx((db) => {
