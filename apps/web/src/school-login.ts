@@ -6,6 +6,14 @@ export function isInNativeApp(): boolean {
   return new NativeHostAdapter().isAvailable();
 }
 
+/**
+ * Whether this page runs in the iPad app on a shared device. A page has to know this before it
+ * renders: if it changed under an open task, the text typed there would not be saved.
+ */
+export function isSharedAppDevice(): Promise<boolean> {
+  return new NativeHostAdapter().isSharedDevice();
+}
+
 /** What a page keeps in its history entry about how it was signed in. */
 export interface SignInHistoryState {
   /** Signed in with a one-time code, for this page only. */

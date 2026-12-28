@@ -25,6 +25,8 @@ const TEACHER = { sub: "muster", name: "Frau Muster" };
 const OTHER_TEACHER = { sub: "beispiel", name: "Herr Beispiel" };
 const logins = new Map<string, { nonce: string; person: typeof TEACHER }>();
 let isCancelling = false;
+/** `prompt` of the last login: whether the sign-on server had to ask again. */
+let askedPrompt: string | null = null;
 /** Who signs in next. */
 let person = TEACHER;
 let issuer = "";
@@ -55,6 +57,7 @@ function signIdToken(code: string): string {
 const signOnServer = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", issuer);
   if (url.pathname === "/auth") {
+    askedPrompt = url.searchParams.get("prompt");
     const target = new URL(url.searchParams.get("redirect_uri")!);
     target.searchParams.set("state", url.searchParams.get("state")!);
     if (isCancelling) {
@@ -170,6 +173,41 @@ async function openTaskFromCockpit(page: Page): Promise<void> {
   });
   expect(opened).toEqual([TASK_PATH, TASK_PATH]);
   await expect(inIde(page)).toHaveAttribute("href", TASK_PATH);
+}
+
+/** Like the windows of the app, new tabs do not get this bridge. */
+async function pretendIpadApp(
+  page: Page,
+  options: { sharedDevice: boolean; answersAfterMs?: number },
+): Promise<void> {
+  await page.addInitScript(({ sharedDevice, answersAfterMs = 0 }) => {
+    const none = async () => null;
+    const nativeTokens: (string | null)[] = [];
+    const wipes: string[] = [];
+    Object.assign(window, {
+      nativeTokens,
+      wipes,
+      oideNative: {
+        protocolVersion: 1,
+        getEnvironment: async () => {
+          await new Promise((resolve) => setTimeout(resolve, answersAfterMs));
+          const isBlank = document.querySelector("#app")?.childElementCount === 0;
+          Object.assign(window, { wasBlankUntilAnswer: isBlank });
+          return { sharedDevice };
+        },
+        getDiagnostics: none,
+        registerDirtyCollector: () => () => {},
+        onNativeSaveAck: () => () => {},
+        flushPendingOfflineSaves: none,
+        setEditorContext: () => {},
+        onCommand: () => () => {},
+        onInsertText: () => () => {},
+        onExamEvent: () => () => {},
+        setAuthToken: (token: string | null) => void nativeTokens.push(token),
+        wipeSharedDevice: async () => void wipes.push(window.location.pathname),
+      },
+    });
+  }, options);
 }
 
 async function logInToCockpit(page: Page): Promise<void> {
@@ -426,27 +464,7 @@ test.describe("School login", () => {
     page,
   }) => {
     await logInToCockpit(page);
-    // Like the windows of the app, new tabs do not get this bridge.
-    await page.addInitScript(() => {
-      const none = async () => null;
-      Object.assign(window, {
-        nativeTokens: [],
-        oideNative: {
-          protocolVersion: 1,
-          getEnvironment: none,
-          getDiagnostics: none,
-          registerDirtyCollector: () => () => {},
-          onNativeSaveAck: () => () => {},
-          flushPendingOfflineSaves: none,
-          setEditorContext: () => {},
-          onCommand: () => () => {},
-          onInsertText: () => () => {},
-          onExamEvent: () => () => {},
-          setAuthToken: (token: string | null) =>
-            (window as unknown as { nativeTokens: unknown[] }).nativeTokens.push(token),
-        },
-      });
-    });
+    await pretendIpadApp(page, { sharedDevice: false });
     await page.goto(`${base}/cockpit`);
     await expect(schoolLogin(page)).toBeVisible();
     await page.goto(`${base}/app`);
@@ -490,6 +508,78 @@ test.describe("School login", () => {
     await schoolLogin(page).click();
     await expect(page.getByRole("alert")).toContainText("Die Anmeldung wurde abgebrochen.");
   });
+
+  test("the iPad app on a shared device keeps nothing of whoever used it before", async ({
+    page,
+  }) => {
+    await pretendIpadApp(page, { sharedDevice: true });
+    const wipes = () => page.evaluate(() => (window as unknown as { wipes: string[] }).wipes);
+    const sharedBox = page.getByRole("checkbox", { name: /Gemeinsames Gerät/ });
+
+    for (const path of ["/app", "/cockpit"]) {
+      await page.goto(`${base}${path}`);
+      await expect(sharedBox).toBeChecked();
+      await expect(sharedBox).toBeDisabled();
+      askedPrompt = null;
+      await schoolLogin(page).click();
+      await expect(page.getByText("Frau Muster").first()).toBeVisible();
+      expect(askedPrompt).toBe("login");
+      if (path === "/app") {
+        await expect(page.getByRole("button", { name: "iPad leeren" }).first()).toBeVisible();
+      }
+      expect(await wipes()).toEqual([]);
+      await page.getByRole("button", { name: "Abmelden" }).click();
+      // The app still holds the cookies of the sign-on server.
+      await expect.poll(wipes).toEqual([path]);
+    }
+
+    // A launch from an LMS does not say that the device is shared.
+    const code = (await logInWithoutCookies()).split("#")[1];
+    await page.goto(`${base}/app/dock-handoff#${code}&next=${encodeURIComponent(TASK_PATH)}`);
+    await expect(page.locator(".cm-content").first()).toBeVisible();
+    await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+    await expect(page.getByRole("menuitem", { name: "iPad leeren" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.route("**/files/*", (route) =>
+      route.request().method() === "PUT" ? route.abort() : route.continue(),
+    );
+    const failed = page.waitForEvent("requestfailed", (request) => request.method() === "PUT");
+    await page.locator(".cm-content").first().fill("class Unsaved {}");
+    await failed;
+    await expect.poll(() => page.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);
+    await assertZeroBrowserStorage(page);
+  });
+
+  for (const sharedDevice of [false, true]) {
+    test(`the iPad app shows nothing before it answers sharedDevice=${sharedDevice}, then saves`, async ({
+      page,
+    }) => {
+      await pretendIpadApp(page, { sharedDevice, answersAfterMs: 1500 });
+      const expectBlankUntilAnswer = async () =>
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { wasBlankUntilAnswer: boolean }).wasBlankUntilAnswer,
+          ),
+        ).toBe(true);
+      await page.goto(`${base}/cockpit`);
+      await expect(schoolLogin(page)).toBeVisible();
+      await expectBlankUntilAnswer();
+
+      const openTask = async () => {
+        const code = (await logInWithoutCookies()).split("#")[1];
+        await page.goto(`${base}/app/dock-handoff#${code}&next=${encodeURIComponent(TASK_PATH)}`);
+        await expect(page.locator(".cm-content").first()).toBeVisible();
+        await expectBlankUntilAnswer();
+      };
+      await openTask();
+      const typed = `class TypedEarly${sharedDevice ? "Shared" : "Personal"} {}`;
+      const saved = page.waitForResponse((response) => response.request().method() === "PUT");
+      await page.locator(".cm-content").first().fill(typed);
+      expect((await saved).status()).toBe(200);
+      await openTask();
+      await expect(page.locator(".cm-content").first()).toContainText(typed);
+    });
+  }
 
   test("an IDE inside the LMS opens the cockpit signed in, in a tab of its own", async ({ page }) => {
     const openCockpitFrom = async (lms: string, src: string) => {
@@ -576,6 +666,8 @@ test.describe("School login", () => {
     answerLogout();
     await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
     await expect(ready).toHaveCount(0);
+    // The next login is one for a shared device again.
+    await expect(page.getByRole("checkbox", { name: /Gemeinsames Gerät/ })).toBeChecked();
     await page.reload();
     await expect(schoolLogin(page)).toBeVisible();
   });
