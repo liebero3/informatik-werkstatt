@@ -2598,28 +2598,28 @@ class SemanticAnalyzer {
    */
   private resolveTypeArguments(node: SyntaxNode, uri: FileUri, lineIndex: LineIndex): JavaType[] | undefined {
     const names: string[] = [];
-    let isBehindArguments = false;
+    let namesWithArguments: string[] = [];
     let args: JavaType[] | undefined;
     for (const part of node.allElements()) {
       if (part instanceof SyntaxNode) {
         if (part.kind !== SyntaxKind.TypeArgumentList) continue;
         args = this.resolveTypeArgumentList(part, node, names, uri, lineIndex);
-        isBehindArguments = true;
+        namesWithArguments.push(names.at(-1)!);
       } else if (part.kind === TokenKind.Identifier) {
         // `Box<String>.Part` only makes sense if a `Part` belongs to a certain box (JLS §4.5).
-        if (isBehindArguments && this.typeParamCounts.has(part.text) && !this.innerClassNames.has(part.text)) {
+        if (namesWithArguments.length > 0 && this.typeParamCounts.has(part.text) && !this.innerClassNames.has(part.text)) {
           this.diagnostics.push(
             diagNotAllowed(uri, lineIndex, {
               span: node.span,
               nodeId: node.id,
               headline: `Vor '.${part.text}' stehen keine Typen in spitzen Klammern.`,
-              message: `'${part.text}' ist 'static' und gehört zu keinem Objekt von '${names.at(-1)}'. Lass <...> hinter '${names.at(-1)}' weg.`,
+              message: `'${part.text}' ist 'static' und gehört zu keinem Objekt von '${names.at(-1)}'. Lass <...> hinter ${namesWithArguments.map((name) => `'${name}'`).join(" und ")} weg.`,
               jlsRef: "JLS §4.5",
             }),
           );
+          namesWithArguments = [];
         }
         names.push(part.text);
-        isBehindArguments = false;
         args = undefined;
       }
     }
@@ -2648,7 +2648,7 @@ class SemanticAnalyzer {
     }
     const isTypeParameter = names.length === 1 && this.activeTypeParams.has(owner);
     const expected = isTypeParameter ? 0 : this.typeParamCounts.get(owner);
-    const isDiamond = args.length === 0 && node.parent?.kind === SyntaxKind.NewExpr;
+    const isDiamond = args.length === 0 && node.parent?.kind === SyntaxKind.NewExpr && [...node.allElements()].at(-1) === list;
     if (expected !== undefined && (expected === 0 || (args.length !== expected && !isDiamond))) {
       this.diagnostics.push(diagTypeArgumentCount(uri, node.span, lineIndex, owner, expected, args.length, node.id));
       return expected === 0 ? undefined : Array.from({ length: expected }, (_, i) => args[i] ?? TYPE_ERROR);
