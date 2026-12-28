@@ -637,6 +637,7 @@ export function StageViewport({
         aria-label="Bühnen-Werkzeugleiste"
         style={{
           display: "flex",
+          flexShrink: 0,
           flexWrap: useCompactToolbar ? "nowrap" : "nowrap",
           alignItems: "center",
           gap: "6px",
@@ -696,6 +697,7 @@ export function StageViewport({
           aria-label="Bühnen-Werkzeuge"
           style={{
             display: "flex",
+            flexShrink: 0,
             flexWrap: "wrap",
             alignItems: "center",
             gap: "6px",
@@ -760,6 +762,7 @@ export function StageViewport({
         aria-label="Zeitachsen-Steuerung"
         style={{
           display: activeToolView === "stage" ? "flex" : "none",
+          flexShrink: 0,
           flexWrap: useCompactToolbar ? "wrap" : "nowrap",
           alignItems: "center",
           gap: "6px",
