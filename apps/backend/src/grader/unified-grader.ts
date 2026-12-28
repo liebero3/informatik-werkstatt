@@ -138,6 +138,8 @@ export function resolveGraderDistPaths(workerEntryOverride?: string): GraderDist
  * - `--allow-fs-read=<path>` (read-only built `dist/` & package metadata; ZERO `--allow-fs-write`)
  * - `--disallow-code-generation-from-strings` (blocks `eval` & `new Function` at V8 level)
  * - `--no-experimental-sqlite` (physically removes `node:sqlite`)
+ * - `--max-semi-space-size`, `--max-old-space-size` (MiB): without them V8 rather grows than cleans up,
+ *   and a correct solution can reach the limit for `VmRSS`. A program that keeps on allocating still does.
  */
 export function buildHardenedWorkerArgs(
   paths: Pick<GraderDistPaths, "readAllowList" | "workerEntryPath">,
@@ -150,6 +152,8 @@ export function buildHardenedWorkerArgs(
   args.push(
     "--disallow-code-generation-from-strings",
     "--no-experimental-sqlite",
+    "--max-semi-space-size=8",
+    "--max-old-space-size=256",
     ...extraArgs,
     paths.workerEntryPath,
   );
@@ -540,10 +544,15 @@ export class UnifiedGraderService {
         errorMessage: message,
       });
 
-      const stopTimeWatch = watchTimeLimits(child, limits, (phase) => {
-        killedReason ??= phase === "start" ? "start_timeout" : "timeout";
+      /** The first reason counts: a killed worker can take a while to end. */
+      const kill = (reason: NonNullable<typeof killedReason>): void => {
+        killedReason ??= reason;
         child.kill("SIGKILL");
-      });
+      };
+
+      const stopTimeWatch = watchTimeLimits(child, limits, (phase) =>
+        kill(phase === "start" ? "start_timeout" : "timeout"),
+      );
 
       const rssTimer = setInterval(() => {
         if (child.pid === undefined) {
@@ -551,8 +560,7 @@ export class UnifiedGraderService {
         }
         const rssBytes = readLinuxProcessRssBytes(child.pid);
         if (rssBytes !== null && rssBytes > this.maxRssBytes) {
-          killedReason = "oom";
-          child.kill("SIGKILL");
+          kill("oom");
         }
       }, this.rssPollIntervalMs);
 
@@ -561,8 +569,7 @@ export class UnifiedGraderService {
           return;
         }
         if (stdoutBytes + chunk.length > this.maxStdoutBytes) {
-          killedReason = "output_limit";
-          child.kill("SIGKILL");
+          kill("output_limit");
           return;
         }
         stdoutBytes += chunk.length;
@@ -585,6 +592,19 @@ export class UnifiedGraderService {
 
       child.on("close", (code, signal) => {
         const durationMs = Math.max(0, Math.round(performance.now() - start));
+        // Without the empty line that reports the start.
+        const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
+        const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+
+        // V8 reports the full heap first and then needs time to end, so the time limit may come second.
+        if (
+          (killedReason === null || killedReason === "timeout") &&
+          stdoutText.length === 0 &&
+          stderrText.includes("JavaScript heap out of memory")
+        ) {
+          finish(makeError("oom", "Grader worker reached the heap limit of V8 and ended itself."));
+          return;
+        }
 
         if (killedReason === "start_timeout") {
           finish(
@@ -626,9 +646,7 @@ export class UnifiedGraderService {
           return;
         }
 
-        const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
         if (stdoutText.length === 0) {
-          const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
           finish(
             makeError(
               "crashed",
