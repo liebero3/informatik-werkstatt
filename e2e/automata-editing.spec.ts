@@ -1,0 +1,389 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { VIEWPORTS, trackPageErrors } from "./helpers.js";
+
+const PRESETS = "Beispiel-Automat laden";
+
+/** Opens the default automaton: q0 and q1 side by side, a loop on each, an arrow in each direction. */
+async function openAutomata(
+  page: Page,
+  size: { readonly width: number; readonly height: number },
+): Promise<Locator> {
+  await page.setViewportSize({ width: size.width, height: size.height });
+  await page.goto("/app/werkstatt/automata", { waitUntil: "domcontentloaded" });
+  const viewport = page.locator('.oide-diagram-viewport[aria-label="Interaktiver Automaten-Graph"]');
+  await expect(viewport.locator(stateNamed("q1"))).toBeVisible();
+  return viewport;
+}
+
+const stateNamed = (name: string) => `g[role="button"][aria-label^="Zustand ${name}"]`;
+const edges = (viewport: Locator) =>
+  viewport.locator('g[role="button"][aria-label^="Übergang von "]');
+const edgePanel = (page: Page) => page.getByText(/^Kante q\d → q\d:$/);
+const FOCUS_RING = '[stroke="var(--oide-focus-ring)"]';
+const undoButton = (page: Page) => page.getByRole("button", { name: "Rückgängig" });
+const redoButton = (page: Page) => page.getByRole("button", { name: "Wiederholen" });
+
+interface Circle {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+}
+
+async function circleOf(viewport: Locator, name: string): Promise<Circle> {
+  const box = (await viewport.locator(stateNamed(name)).locator("circle").last().boundingBox())!;
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2, width: box.width };
+}
+
+async function documentPosition(viewport: Locator, name: string): Promise<readonly number[]> {
+  const circle = viewport.locator(stateNamed(name)).locator("circle").last();
+  return [Number(await circle.getAttribute("cx")), Number(await circle.getAttribute("cy"))];
+}
+
+/** Waits until the diagram has not moved for a few frames. */
+async function settled(viewport: Locator, name = "q0"): Promise<Circle> {
+  let last = await circleOf(viewport, name);
+  await expect
+    .poll(async () => {
+      const previous = last;
+      last = await circleOf(viewport, name);
+      return Math.hypot(last.x - previous.x, last.y - previous.y, last.width - previous.width);
+    })
+    .toBeLessThan(0.1);
+  return last;
+}
+
+/** A point `distance` pixels beside the middle of the arrow. */
+async function pointBesideEdge(viewport: Locator, label: string, distance: number) {
+  return edges(viewport)
+    .and(viewport.locator(`[aria-label^="${label}"]`))
+    .locator("path")
+    .last()
+    .evaluate((el, distance) => {
+      const path = el as SVGPathElement;
+      const ctm = path.getScreenCTM()!;
+      const half = path.getTotalLength() / 2;
+      const a = path.getPointAtLength(half).matrixTransform(ctm);
+      const b = path.getPointAtLength(half + 1).matrixTransform(ctm);
+      const length = Math.hypot(b.x - a.x, b.y - a.y);
+      return {
+        x: a.x - ((b.y - a.y) / length) * distance,
+        y: a.y + ((b.x - a.x) / length) * distance,
+      };
+    }, distance);
+}
+
+test.describe("Automata editor — drawing and editing", () => {
+  test("a dragged state stays below the mouse while everything else stands still", async ({
+    page,
+  }) => {
+    const pageErrors = trackPageErrors(page);
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    const q0 = await settled(viewport);
+    const q1 = await circleOf(viewport, "q1");
+    const before = await documentPosition(viewport, "q1");
+
+    // Grab the state off its center: it must not jump to the mouse either.
+    const grab = { x: q1.x + 10, y: q1.y - 8 };
+    await page.mouse.move(grab.x, grab.y);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i += 1) {
+      await page.mouse.move(grab.x + i * 10, grab.y + i * 5);
+    }
+    // A trembling hand must not push the state further
+    for (let i = 0; i < 20; i += 1) {
+      await page.mouse.move(grab.x + 120 + (i % 2) * 2, grab.y + 60);
+    }
+    await page.mouse.move(grab.x + 120, grab.y + 60);
+    await expect.poll(async () => (await circleOf(viewport, "q1")).x).toBeCloseTo(q1.x + 120, -0.5);
+    const dragged = await circleOf(viewport, "q1");
+    expect(Math.abs(dragged.x - q1.x - 120)).toBeLessThan(2);
+    expect(Math.abs(dragged.y - q1.y - 60)).toBeLessThan(2);
+    expect(Math.abs(dragged.width - q1.width)).toBeLessThan(1);
+    const q0During = await circleOf(viewport, "q0");
+    expect(Math.hypot(q0During.x - q0.x, q0During.y - q0.y)).toBeLessThan(1);
+
+    await page.mouse.up();
+    await expect(viewport.locator(stateNamed("q1"))).toHaveAttribute("aria-pressed", "true");
+    const after = await documentPosition(viewport, "q1");
+    expect(after[0]).toBeGreaterThan(before[0]!);
+    // The whole drag is one step
+    await undoButton(page).click();
+    await expect.poll(() => documentPosition(viewport, "q1")).toEqual(before);
+    await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+    await redoButton(page).click();
+    await expect.poll(() => documentPosition(viewport, "q1")).toEqual(after);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("the mouse selects an arrow next to its line, deselects it and deletes it", async ({
+    page,
+  }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await settled(viewport);
+    await expect(edges(viewport)).toHaveCount(4);
+
+    const beside = await pointBesideEdge(viewport, "Übergang von q0 nach q1", 8);
+    await page.mouse.click(beside.x, beside.y);
+    await expect(edgePanel(page)).toHaveText("Kante q0 → q1:");
+    await settled(viewport);
+
+    // Moving the view keeps the selection, a click on the empty area ends it
+    const box = (await viewport.boundingBox())!;
+    const empty = { x: box.x + 12, y: box.y + box.height - 12 };
+    const q0 = await circleOf(viewport, "q0");
+    await page.mouse.move(empty.x, empty.y);
+    await page.mouse.down();
+    await page.mouse.move(empty.x + 30, empty.y - 20, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(async () => (await circleOf(viewport, "q0")).x).toBeCloseTo(q0.x + 30, 0);
+    await expect(edgePanel(page)).toBeVisible();
+    await page.mouse.click(empty.x, empty.y);
+    await expect(edgePanel(page)).toHaveCount(0);
+
+    await edges(viewport).locator("text").getByText("1", { exact: true }).first().click();
+    await expect(edgePanel(page)).toHaveText("Kante q0 → q1:");
+    await page.getByTitle("Übergang löschen").click();
+    await expect(edges(viewport)).toHaveCount(3);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(edges(viewport)).toHaveCount(4);
+  });
+
+  test("states and arrows can be reached, moved and deleted with the keyboard", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "Safari tabs through elements only when set up to");
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await viewport.focus();
+    // Zoom buttons come first
+    for (let i = 0; i < 5; i += 1) {
+      await page.keyboard.press("Tab");
+    }
+    const firstEdge = edges(viewport).first();
+    await expect(firstEdge).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(edgePanel(page)).toHaveText("Kante q0 → q0:");
+    await page.keyboard.press("Delete");
+    await expect(edges(viewport)).toHaveCount(3);
+    await expect(viewport).toBeFocused();
+
+    const q1 = viewport.locator(stateNamed("q1"));
+    for (let i = 0; i < 4 + 3 + 2; i += 1) {
+      await page.keyboard.press("Tab");
+    }
+    await expect(q1).toBeFocused();
+    await page.keyboard.press("Space");
+    await expect(q1).toHaveAttribute("aria-pressed", "true");
+    const [x, y] = await documentPosition(viewport, "q1");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ArrowUp");
+    await expect.poll(() => documentPosition(viewport, "q1")).toEqual([x! + 20, y! - 10]);
+    await page.keyboard.press("Delete");
+    await expect(q1).toHaveCount(0);
+    await expect(edges(viewport)).toHaveCount(0);
+
+    // Deleting, moving (keys in a row are one step) and deleting the loop
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(q1).toHaveCount(1);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect.poll(() => documentPosition(viewport, "q1")).toEqual([x, y]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(edges(viewport)).toHaveCount(4);
+    await page.keyboard.press("ControlOrMeta+Shift+z");
+    await expect(edges(viewport)).toHaveCount(3);
+
+    // Deleting took the focus ring away, undoing a move keeps it
+    await expect(viewport.locator(FOCUS_RING)).toHaveCount(0);
+    await q1.press("ArrowRight");
+    await expect(viewport.locator(FOCUS_RING)).toHaveCount(1);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect.poll(() => documentPosition(viewport, "q1")).toEqual([x, y]);
+    await expect(viewport.locator(FOCUS_RING)).toHaveCount(1);
+  });
+
+  test("keyboard focus brings hidden parts into view without breaking the fit button", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName !== "chromium", "Safari tabs through elements only when set up to");
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await settled(viewport);
+    const area = (await viewport.boundingBox())!;
+    const zoomIn = viewport.getByRole("button", { name: "Vergrößern" });
+    const isInView = async (name: string) => {
+      const { x, y, width } = await circleOf(viewport, name);
+      const r = width / 2;
+      return (
+        x - r >= area.x &&
+        x + r <= area.x + area.width &&
+        y - r >= area.y &&
+        y + r <= area.y + area.height
+      );
+    };
+    const readScroll = () => viewport.evaluate((el) => [el.scrollLeft, el.scrollTop]);
+
+    for (let i = 0; i < 6; i += 1) {
+      await zoomIn.click();
+    }
+    await expect.poll(() => isInView("q0")).toBe(false);
+    await expect.poll(() => isInView("q1")).toBe(false);
+
+    // Three more buttons and four arrows come before q0, which is hidden on the left
+    for (let i = 0; i < 3 + 4 + 1; i += 1) {
+      await page.keyboard.press("Tab");
+    }
+    await expect(viewport.locator(stateNamed("q0"))).toBeFocused();
+    await expect.poll(() => isInView("q0")).toBe(true);
+    await page.keyboard.press("Tab");
+    await expect(viewport.locator(stateNamed("q1"))).toBeFocused();
+    await expect.poll(() => isInView("q1")).toBe(true);
+    await expect.poll(readScroll).toEqual([0, 0]);
+    await expect(zoomIn).toBeInViewport({ ratio: 1 });
+
+    // "f" on the focused state shows everything again
+    await page.keyboard.press("f");
+    await expect.poll(() => isInView("q0")).toBe(true);
+    await expect.poll(() => isInView("q1")).toBe(true);
+    expect(await readScroll()).toEqual([0, 0]);
+  });
+
+  test("undo keeps a grammar that was typed but not converted", async ({ page }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
+    const original = await grammar.inputValue();
+    const convert = page.getByRole("button", { name: /Grammatik → / });
+
+    await grammar.fill("S -> a S | ε\n");
+    await convert.click();
+    await expect(undoButton(page)).toHaveAttribute("aria-disabled", "false");
+    await grammar.fill("S -> b S | ε\n");
+    await undoButton(page).click();
+    await expect(viewport.locator(stateNamed("q1"))).toBeVisible();
+    await expect(grammar).toHaveValue("S -> b S | ε\n");
+    await redoButton(page).click();
+    await expect(grammar).toHaveValue("S -> b S | ε\n");
+
+    // Without own changes the text follows the automaton
+    await grammar.fill("S -> a S | ε\n");
+    await undoButton(page).click();
+    await expect(grammar).toHaveValue(original);
+  });
+
+  test("undo steps stay with their file, even if another one has the same content", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await page.goto("/app", { waitUntil: "domcontentloaded" });
+    const loginResponse = page.waitForResponse(/\/api\/v2\/auth\/dev-login$/);
+    await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+    const { accessToken } = (await (await loginResponse).json()) as { accessToken: string };
+    const content = JSON.stringify({
+      schema: "oide.automata.v1",
+      kind: "dfa",
+      alphabet: ["a"],
+      states: [{ id: "q0", label: "q0", x: 100, y: 100, isStart: true, isAccepting: true }],
+      transitions: [],
+    });
+    const created = await page.request.post("/api/v2/workspaces", {
+      headers: { authorization: `Bearer ${accessToken}` },
+      data: {
+        title: "Zwei Automaten",
+        moduleKind: "automata",
+        files: ["automaton.json", "zweiter.json"].map((path) => ({ path, content })),
+      },
+    });
+    expect(created.ok()).toBe(true);
+    await page.evaluate(
+      (route) => {
+        history.pushState(null, "", route);
+        dispatchEvent(new PopStateEvent("popstate"));
+      },
+      `/app/workspace/${((await created.json()) as { id: string }).id}`,
+    );
+
+    const states = page.locator('g[role="button"][aria-label^="Zustand "]');
+    await expect(states).toHaveCount(1);
+    await page.getByRole("button", { name: "+ Zustand" }).click();
+    await expect(states).toHaveCount(2);
+    await undoButton(page).click();
+    await expect(states).toHaveCount(1);
+    await expect(redoButton(page)).toHaveAttribute("aria-disabled", "false");
+
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    await page.getByRole("button", { name: "zweiter.json" }).click();
+    await expect(redoButton(page)).toHaveAttribute("aria-disabled", "true");
+    await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+    await expect(states).toHaveCount(1);
+  });
+
+  test("an own drawing comes back after loading an example or converting it", async ({ page }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    const presets = page.getByLabel(PRESETS);
+    const defaultPreset = await presets.inputValue();
+    await page.getByRole("button", { name: "+ Zustand" }).click();
+    await expect(viewport.locator(stateNamed("q2"))).toBeVisible();
+
+    await presets.selectOption("ends-with-ab-nfa");
+    await expect(viewport.locator("svg")).toHaveAttribute("aria-label", /NFA/);
+    await page.getByRole("tab", { name: "Umwandlung" }).click();
+    await page.getByRole("button", { name: /^NEA → DEA/ }).click();
+    await expect(viewport.locator("svg")).toHaveAttribute("aria-label", /DFA/);
+
+    // The button that was used is outside of the drawing
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(viewport.locator("svg")).toHaveAttribute("aria-label", /NFA/);
+    await expect(presets).toHaveValue("ends-with-ab-nfa");
+    await undoButton(page).click();
+    await expect(viewport.locator("svg")).toHaveAttribute("aria-label", /DFA.* 3 /);
+    // Tests and target language belong to the example, so it has to come back as well
+    await expect(presets).toHaveValue(defaultPreset);
+    await redoButton(page).click();
+    await expect(presets).toHaveValue("ends-with-ab-nfa");
+
+    // Leaving the alphabet field without a change is no step, and text fields undo themselves
+    await page.getByLabel("Alphabet").focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await page.keyboard.press("Tab");
+    await expect(viewport.locator("svg")).toHaveAttribute("aria-label", /NFA/);
+    await expect(redoButton(page)).toHaveAttribute("aria-disabled", "false");
+  });
+
+  test.describe("Touch", () => {
+    test.use({ hasTouch: true });
+
+    test("a finger selects an arrow next to its line and moves a state in place", async ({
+      page,
+      browserName,
+    }) => {
+      const viewport = await openAutomata(page, VIEWPORTS.phonePortrait);
+      await settled(viewport);
+      const beside = await pointBesideEdge(viewport, "Übergang von q1 nach q0", 8);
+      await page.touchscreen.tap(beside.x, beside.y);
+      await expect(edgePanel(page)).toHaveText("Kante q1 → q0:");
+
+      test.skip(browserName !== "chromium", "Dragging a finger needs the Chrome DevTools Protocol");
+      await settled(viewport);
+      const q1 = await circleOf(viewport, "q1");
+      const cdp = await page.context().newCDPSession(page);
+      const touch = (type: "touchStart" | "touchMove" | "touchEnd", dx = 0, dy = 0) =>
+        cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: type === "touchEnd" ? [] : [{ x: q1.x + dx, y: q1.y + dy }],
+        });
+      await touch("touchStart");
+      for (let i = 1; i <= 10; i += 1) {
+        await touch("touchMove", i * 3, i * 8);
+      }
+      await expect
+        .poll(async () => {
+          const c = await circleOf(viewport, "q1");
+          return Math.hypot(c.x - q1.x - 30, c.y - q1.y - 80) + Math.abs(c.width - q1.width);
+        })
+        .toBeLessThan(3);
+      await touch("touchEnd");
+      await expect(undoButton(page)).toHaveAttribute("aria-disabled", "false");
+    });
+  });
+});

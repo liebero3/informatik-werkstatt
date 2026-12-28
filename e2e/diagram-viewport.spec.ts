@@ -219,7 +219,7 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
   test("clicking a state with a slightly moving mouse selects it without moving it", async ({
     page,
   }) => {
-    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    const viewport = await openAutomata(page, VIEWPORTS.tabletPortrait);
     const state = viewport.locator(STATE).nth(1);
     const circle = state.locator("circle").last();
     const readPosition = async () => [
@@ -231,16 +231,19 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
     const heightBefore = (await viewport.boundingBox())!.height;
     const start = await centerOf(circle);
 
-    // Pressing opens the tool row, which shrinks the diagram and shifts it below the pointer.
+    // Selecting opens the tool row, which shrinks the diagram and shifts it below the pointer.
+    // So nothing may happen before the button is released.
     await page.mouse.move(start.x, start.y);
     await page.mouse.down();
+    await page.mouse.move(start.x + 1, start.y);
+    await page.mouse.move(start.x + 1, start.y + 1);
+    await expect.poll(() => centerOf(circle)).toEqual(start);
+    expect((await viewport.boundingBox())!.height).toBe(heightBefore);
+    await page.mouse.up();
     await expect(state).toHaveAttribute("aria-pressed", "true");
     await expect
       .poll(async () => (await viewport.boundingBox())!.height)
       .toBeLessThan(heightBefore);
-    await page.mouse.move(start.x + 1, start.y);
-    await page.mouse.move(start.x + 1, start.y + 1);
-    await page.mouse.up();
     await expect.poll(() => findFitProblems(viewport)).toEqual([]);
     expect(await readPosition()).toEqual(position);
 
@@ -248,7 +251,7 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
     const grab = await centerOf(circle);
     await page.mouse.move(grab.x, grab.y);
     await page.mouse.down();
-    await page.mouse.move(grab.x - 30, grab.y, { steps: 5 });
+    await page.mouse.move(grab.x - 60, grab.y, { steps: 5 });
     await page.mouse.up();
     await expect.poll(async () => (await readPosition())[0]).toBeLessThan(position[0]! - 20);
   });
