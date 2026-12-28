@@ -27,13 +27,22 @@ import {
 } from "../vm/index.js";
 import { createExceptionHost, type ExceptionHostOptions } from "./host-exceptions.js";
 import { createTextHostFunctions, DEFAULT_RANDOM_SEED, MAX_TEXT_LENGTH, nullArgument } from "./host-text.js";
+import {
+  compareTexts,
+  createWrapperHost,
+  equalWrapped,
+  hashDouble,
+  hashWrapped,
+  readWrapped,
+  WRAPPER_CLASSES,
+  type WrappedValue,
+} from "./host-wrappers.js";
 import { copyText } from "./java-chars.js";
 import type { CompiledJavaArtifact } from "./compiler.js";
 import { runtimeClassNameOf } from "./qualified-names.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
-export const INTEGER_CLASS_ID = 2;
 
 export const HostId = {
   STR_CONST: 0,
@@ -195,7 +204,36 @@ export const HostId = {
   EXCEPTION_CLASS_NAME: 156,
   EXCEPTION_PRINT_TRACE: 157,
   TRAP_ARRAY_STORE: 158,
-  HOST_COUNT: 159,
+  BOX_LONG: 159,
+  BOX_DOUBLE: 160,
+  BOX_CHAR: 161,
+  BOX_BOOLEAN: 162,
+  UNBOX_LONG: 163,
+  UNBOX_DOUBLE: 164,
+  UNBOX_CHAR: 165,
+  UNBOX_BOOLEAN: 166,
+  NUMBER_INT_VALUE: 167,
+  NUMBER_LONG_VALUE: 168,
+  NUMBER_DOUBLE_VALUE: 169,
+  COMPARE_OBJECTS: 170,
+  COMPARE_INTS: 171,
+  COMPARE_LONGS: 172,
+  COMPARE_CHARS: 173,
+  COMPARE_DOUBLES: 174,
+  LONG_PARSE_LONG: 175,
+  BOOLEAN_PARSE_BOOLEAN: 176,
+  TRAP_CONCURRENT_MODIFICATION: 177,
+  TRAP_UNSUPPORTED_OPERATION: 178,
+  TRAP_MISSING_ELEMENT: 179,
+  TRAP_WRONG_STATE: 180,
+  BOX_BYTE: 181,
+  BOX_SHORT: 182,
+  UNBOX_BYTE: 183,
+  UNBOX_SHORT: 184,
+  BYTE_PARSE_BYTE: 185,
+  SHORT_PARSE_SHORT: 186,
+  MATH_ROUND_WHOLE: 187,
+  HOST_COUNT: 188,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -546,47 +584,7 @@ export function createJavaHostRuntime(
     name: "String",
     fieldKinds: [FieldKind.INT],
   };
-  const integerClassDesc: ClassDescriptor = {
-    id: INTEGER_CLASS_ID,
-    name: "Integer",
-    fieldKinds: [FieldKind.INT],
-  };
-  const builtinLayouts = buildClassLayouts([stringClassDesc, integerClassDesc]);
-  const stringLayout: ClassLayout = builtinLayouts[0]!;
-  const integerLayout: ClassLayout = builtinLayouts[1]!;
-  const smallIntCache: ObjId[] = new Array<ObjId>(256).fill(NULL_OBJ_ID);
-
-  function allocIntegerObj(ctx: HostCallContext, val: number): HostCallReturn {
-    const intVal = val | 0;
-    const cacheIdx = intVal >= -128 && intVal <= 127 ? intVal + 128 : -1;
-    if (cacheIdx >= 0) {
-      const cached = smallIntCache[cacheIdx] ?? NULL_OBJ_ID;
-      if (cached !== NULL_OBJ_ID) {
-        const rec = ctx.heap.get(cached);
-        if (
-          rec !== null &&
-          rec.kind === HeapRecordKind.OBJECT &&
-          rec.classId === INTEGER_CLASS_ID &&
-          (rec.fieldsNum[0]! | 0) === intVal
-        ) {
-          return { kind: "ref", value: cached };
-        }
-      }
-    }
-    const obj = ctx.heap.allocObject(integerLayout);
-    if (obj === null) {
-      return {
-        kind: "trap",
-        trapKind: VmTrapKind.OutOfMemoryError,
-        message: OUT_OF_MEMORY_MESSAGE,
-      };
-    }
-    obj.fieldsNum[0] = intVal;
-    if (cacheIdx >= 0) {
-      smallIntCache[cacheIdx] = obj.objId;
-    }
-    return { kind: "ref", value: obj.objId };
-  }
+  const stringLayout: ClassLayout = buildClassLayouts([stringClassDesc])[0]!;
 
   function allocStringObj(ctx: Pick<HostCallContext, "heap" | "vm">, text: string, literalIdx?: number): HostCallReturn {
     let strIdx: number;
@@ -686,6 +684,11 @@ export function createJavaHostRuntime(
     }
   }
 
+  function wrappedText(wrapped: WrappedValue): string {
+    if (wrapped.type === "double") return formatJavaDouble(wrapped.value);
+    return wrapped.type === "char" ? String.fromCharCode(wrapped.value) : String(wrapped.value);
+  }
+
   function refToDisplayString(objId: ObjId, heap: HostCallContext["heap"]): string {
     if (objId === NULL_OBJ_ID) return "null";
     const rec = heap.get(objId);
@@ -695,9 +698,8 @@ export function createJavaHostRuntime(
         const idx = rec.fieldsNum[0]! | 0;
         return stringTable[idx] ?? "";
       }
-      if (rec.classId === INTEGER_CLASS_ID) {
-        return String(rec.fieldsNum[0]! | 0);
-      }
+      const wrapped = readWrapped(rec);
+      if (wrapped !== null) return wrappedText(wrapped);
     }
     return `${runtimeClassNameOf(rec, runtimeNames)}@${objId.toString(16)}`;
   }
@@ -707,7 +709,6 @@ export function createJavaHostRuntime(
   const textFunctions = createTextHostFunctions({
     classNamesById,
     runtimeNames,
-    integerClassId: INTEGER_CLASS_ID,
     randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
     allocString: allocStringObj,
     readString: readStringOrNull,
@@ -936,12 +937,7 @@ export function createJavaHostRuntime(
     if (s === null || o === null) {
       return nullArgument("String.compareTo");
     }
-    const len = Math.min(s.length, o.length);
-    for (let i = 0; i < len; i++) {
-      const diff = s.charCodeAt(i) - o.charCodeAt(i);
-      if (diff !== 0) return { kind: "int", value: diff };
-    }
-    return { kind: "int", value: s.length - o.length };
+    return { kind: "int", value: compareTexts(s, o) };
   };
 
   hostFunctions[HostId.STR_REPLACE] = (ctx) => {
@@ -1035,7 +1031,15 @@ export function createJavaHostRuntime(
     if (Math.abs(v) >= 4503599627370496) {
       return { kind: "long", value: BigInt(v) };
     }
-    return { kind: "long", value: BigInt(Math.floor(v + 0.5)) };
+    // `v + 0.5` would already round up the number just below 0.5.
+    const below = Math.floor(v);
+    return { kind: "long", value: BigInt(v - below >= 0.5 ? below + 1 : below) };
+  };
+
+  // Java has no variant for whole numbers: they become a `float`, whose result is an `int`.
+  hostFunctions[HostId.MATH_ROUND_WHOLE] = (ctx) => {
+    const float = Math.fround(Number(ctx.readLongArg(0)));
+    return { kind: "int", value: Math.max(-2147483648, Math.min(2147483647, float)) };
   };
 
   hostFunctions[HostId.MATH_SIN] = (ctx) => {
@@ -1044,21 +1048,6 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.MATH_COS] = (ctx) => {
     return { kind: "double", value: Math.cos(ctx.readDoubleArg(0)) };
-  };
-
-  hostFunctions[HostId.INT_PARSE_INT] = (ctx) => {
-    const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
-    if (s === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: "Cannot parse null string" };
-    }
-    if (!/^[+-]?\d+$/.test(s)) {
-      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: `For input string: "${s}"` };
-    }
-    const big = BigInt(s);
-    if (big < -2147483648n || big > 2147483647n) {
-      return { kind: "trap", trapKind: VmTrapKind.NumberFormatException, message: `For input string: "${s}"` };
-    }
-    return { kind: "int", value: Number(big) | 0 };
   };
 
   hostFunctions[HostId.DOUBLE_PARSE_DOUBLE] = (ctx) => {
@@ -1137,12 +1126,11 @@ export function createJavaHostRuntime(
       return { kind: "int", value: s2 !== null && s1 === s2 ? 1 : 0 };
     }
     const r1 = ctx.heap.get(recv);
-    if (r1 !== null && r1.kind === HeapRecordKind.OBJECT && r1.classId === INTEGER_CLASS_ID) {
+    const wrapped = r1?.kind === HeapRecordKind.OBJECT ? readWrapped(r1) : null;
+    if (wrapped !== null) {
       const r2 = other === NULL_OBJ_ID ? null : ctx.heap.get(other);
-      if (r2 !== null && r2.kind === HeapRecordKind.OBJECT && r2.classId === INTEGER_CLASS_ID) {
-        return { kind: "int", value: (r1.fieldsNum[0]! | 0) === (r2.fieldsNum[0]! | 0) ? 1 : 0 };
-      }
-      return { kind: "int", value: 0 };
+      const otherWrapped = r2?.kind === HeapRecordKind.OBJECT ? readWrapped(r2) : null;
+      return { kind: "int", value: equalWrapped(wrapped, otherWrapped) ? 1 : 0 };
     }
     return { kind: "int", value: recv === other ? 1 : 0 };
   };
@@ -1292,35 +1280,10 @@ export function createJavaHostRuntime(
         }
         return { kind: "int", value: h };
       }
-      if (rec.classId === INTEGER_CLASS_ID) {
-        return { kind: "int", value: rec.fieldsNum[0]! | 0 };
-      }
+      const wrapped = readWrapped(rec);
+      if (wrapped !== null) return { kind: "int", value: hashWrapped(wrapped) };
     }
     return { kind: "int", value: ref | 0 };
-  };
-
-  hostFunctions[HostId.BOX_INT] = (ctx) => {
-    return allocIntegerObj(ctx, ctx.readIntArg(0));
-  };
-
-  hostFunctions[HostId.UNBOX_INT] = (ctx) => {
-    const ref = ctx.readRefArg(0);
-    if (ref === NULL_OBJ_ID) {
-      return {
-        kind: "trap",
-        trapKind: VmTrapKind.NullPointerException,
-        message: "Cannot unbox null Integer",
-      };
-    }
-    const rec = ctx.heap.get(ref);
-    if (rec === null || rec.kind !== HeapRecordKind.OBJECT || rec.classId !== INTEGER_CLASS_ID) {
-      return {
-        kind: "trap",
-        trapKind: VmTrapKind.ClassCastException,
-        message: "Expected Integer object for unboxing",
-      };
-    }
-    return { kind: "int", value: rec.fieldsNum[0]! | 0 };
   };
 
   hostFunctions[HostId.DB_EXECUTE] = (ctx) => {
@@ -1407,10 +1370,6 @@ export function createJavaHostRuntime(
     return { kind: "void" };
   };
 
-  const doubleHashBuf = new ArrayBuffer(8);
-  const doubleHashF64 = new Float64Array(doubleHashBuf);
-  const doubleHashI32 = new Int32Array(doubleHashBuf);
-
   hostFunctions[HostId.DOUBLE_EQUALS_BITS] = (ctx) => {
     const a = ctx.readDoubleArg(0);
     const b = ctx.readDoubleArg(1);
@@ -1418,12 +1377,7 @@ export function createJavaHostRuntime(
   };
 
   hostFunctions[HostId.DOUBLE_HASH_CODE] = (ctx) => {
-    const v = ctx.readDoubleArg(0);
-    if (Number.isNaN(v)) {
-      return { kind: "int", value: 0x7ff80000 };
-    }
-    doubleHashF64[0] = v;
-    return { kind: "int", value: (doubleHashI32[0]! ^ doubleHashI32[1]!) | 0 };
+    return { kind: "int", value: hashDouble(ctx.readDoubleArg(0)) };
   };
 
   hostFunctions[HostId.TRAP_ILLEGAL_ARGUMENT] = (ctx) => {
@@ -1773,6 +1727,35 @@ export function createJavaHostRuntime(
     return { kind: "trap", trapKind: VmTrapKind.InputMismatchException, message: msg, javaMessage };
   };
 
+  // `getMessage()` gives `null` for these in Java.
+  hostFunctions[HostId.TRAP_MISSING_ELEMENT] = () => ({
+    kind: "trap",
+    trapKind: VmTrapKind.NoSuchElementException,
+    message: "Es gibt kein weiteres Element. Frage vorher mit hasNext() nach.",
+    javaMessage: null,
+  });
+  hostFunctions[HostId.TRAP_WRONG_STATE] = () => ({
+    kind: "trap",
+    trapKind: VmTrapKind.IllegalStateException,
+    message: "Rufe vor jedem remove() einmal next() auf.",
+    javaMessage: null,
+  });
+  hostFunctions[HostId.TRAP_CONCURRENT_MODIFICATION] = () => ({
+    kind: "trap",
+    trapKind: VmTrapKind.ConcurrentModificationException,
+    message: "Die Sammlung wurde verändert, während eine Schleife sie durchläuft.",
+    javaMessage: null,
+  });
+  hostFunctions[HostId.TRAP_UNSUPPORTED_OPERATION] = (ctx) => {
+    const message = readStringOrNull(ctx.readRefArg(0), ctx.heap);
+    return {
+      kind: "trap",
+      trapKind: VmTrapKind.UnsupportedOperationException,
+      message: message ?? "Diese Sammlung kann das nicht.",
+      javaMessage: message,
+    };
+  };
+
   hostFunctions[HostId.TRAP_ILLEGAL_STATE] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "IllegalStateException";
     return { kind: "trap", trapKind: VmTrapKind.IllegalStateException, message: msg };
@@ -1789,6 +1772,38 @@ export function createJavaHostRuntime(
           writeError: (ctx, text) => writeOutput(ctx, text, stderrChunks),
         })
       : null;
+  const wrappers = createWrapperHost({
+    readString: readStringOrNull,
+    describeCast: (objId, target, heap) => exceptionHost?.describeCast(objId, target, heap) ?? null,
+  });
+  hostFunctions[HostId.BOX_BYTE] = wrappers.box.byte;
+  hostFunctions[HostId.BOX_SHORT] = wrappers.box.short;
+  hostFunctions[HostId.BOX_INT] = wrappers.box.int;
+  hostFunctions[HostId.BOX_LONG] = wrappers.box.long;
+  hostFunctions[HostId.BOX_DOUBLE] = wrappers.box.double;
+  hostFunctions[HostId.BOX_CHAR] = wrappers.box.char;
+  hostFunctions[HostId.BOX_BOOLEAN] = wrappers.box.boolean;
+  hostFunctions[HostId.UNBOX_BYTE] = wrappers.unbox.byte;
+  hostFunctions[HostId.UNBOX_SHORT] = wrappers.unbox.short;
+  hostFunctions[HostId.UNBOX_INT] = wrappers.unbox.int;
+  hostFunctions[HostId.UNBOX_LONG] = wrappers.unbox.long;
+  hostFunctions[HostId.UNBOX_DOUBLE] = wrappers.unbox.double;
+  hostFunctions[HostId.UNBOX_CHAR] = wrappers.unbox.char;
+  hostFunctions[HostId.UNBOX_BOOLEAN] = wrappers.unbox.boolean;
+  hostFunctions[HostId.NUMBER_INT_VALUE] = wrappers.numberToInt;
+  hostFunctions[HostId.NUMBER_LONG_VALUE] = wrappers.numberToLong;
+  hostFunctions[HostId.NUMBER_DOUBLE_VALUE] = wrappers.numberToDouble;
+  hostFunctions[HostId.COMPARE_OBJECTS] = wrappers.compareObjects;
+  hostFunctions[HostId.COMPARE_INTS] = wrappers.compareInts;
+  hostFunctions[HostId.COMPARE_LONGS] = wrappers.compareLongs;
+  hostFunctions[HostId.COMPARE_CHARS] = wrappers.compareChars;
+  hostFunctions[HostId.COMPARE_DOUBLES] = wrappers.compareDoubles;
+  hostFunctions[HostId.BYTE_PARSE_BYTE] = wrappers.parseByte;
+  hostFunctions[HostId.SHORT_PARSE_SHORT] = wrappers.parseShort;
+  hostFunctions[HostId.INT_PARSE_INT] = wrappers.parseInt;
+  hostFunctions[HostId.LONG_PARSE_LONG] = wrappers.parseLong;
+  hostFunctions[HostId.BOOLEAN_PARSE_BOOLEAN] = wrappers.parseBoolean;
+
   const needsExceptions: HostFunction = () => {
     throw new Error("This program has no exception classes");
   };

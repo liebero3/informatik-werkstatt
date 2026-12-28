@@ -87,8 +87,8 @@ public class Main {
   }
 }`;
       const items = lsp.getCompletions(URI, source, source.lastIndexOf("a.") + 2);
-      expect(items.find((i) => i.label === "front")?.detail).toContain("Object front()");
-      expect(lsp.getInlayHints(URI, source.replace("a.\n", "\n")).map((h) => h.label)).toContain(": Queue<?>");
+      expect(items.find((i) => i.label === "front")?.detail).toBe("Comparable<? extends Comparable<?>> front()");
+      expect(lsp.getInlayHints(URI, source.replace("a.\n", "\n")).map((h) => h.label)).toContain(": Queue<? extends Comparable<? extends Comparable<?>>>");
     });
 
     it("completes the variables of a static block", () => {
@@ -495,6 +495,24 @@ public class Main {
       expect(hover?.documentationDe).toBeTruthy();
     });
 
+    it("shows what the T of a class stands for in its inner classes", () => {
+      const chain = `class Chain<T> { class Node { T value; Node next; T get() { return value; } void set(T value, Node next) { } } Node first; }
+class Names extends Chain<String> { void run() { first.value = "x"; } }`;
+      const source = `${chain}\n${inMain(`Chain<String> c = new Chain<>(); var node = c.first; c.first.value = "x"; node.next.get(); node.set("x", node); `)}`;
+      const signatureOf = (place: string, word: string): string | undefined =>
+        lsp.getHover(URI, source, source.lastIndexOf(place) + place.indexOf(word))?.signature;
+      expect(signatureOf("var node", "node")).toBe("Chain<String>.Node node");
+      expect(signatureOf(`c.first.value = "x"`, "value")).toBe("String Node.value");
+      expect(signatureOf(`c.first.value = "x"`, "first")).toBe("Chain<String>.Node Chain.first");
+      expect(signatureOf(`run() { first.value`, "value")).toBe("String Node.value");
+      expect(signatureOf("next.get()", "get")).toBe("Node.String get()");
+      expect(signatureOf("node.set(", "set")).toBe("Node.void set(String value, Chain<String>.Node next)");
+
+      const open = source.replace("c.first.value = ", "c.first. ");
+      const items = lsp.getCompletions(URI, open, open.indexOf("c.first. ") + "c.first.".length);
+      expect(items.map((item) => item.detail)).toEqual(expect.arrayContaining(["String value", "Chain<String>.Node next", "String get()"]));
+    });
+
     it("keeps the last parameter active for a variable number of values", () => {
       const source = inMain(`String t = String.format("%d %d %d", 1, 2, 3);`);
       const help = lsp.getSignatureHelp(URI, source, source.indexOf(", 3") + 2);
@@ -523,6 +541,123 @@ public class Main {
       expect(diagnostics.map((diagnostic) => diagnostic.code)).toContain("J205");
       const fixes = lsp.getQuickFixes(URI, missing, diagnostics);
       expect(fixes.filter((fix) => fix.title.startsWith("Meintest du"))).toEqual([]);
+    });
+  });
+
+  describe("Lists, wrapper classes and own generic methods", () => {
+    const inMain = (body: string): string => `public class Main {
+  static int sum(int... values) { return values.length; }
+  static <T extends Comparable<T>> T largest(ArrayList<T> list) { return list.get(0); }
+  public static void main(String[] args) {
+    HashMap<String, Double> prices = new HashMap<>();
+    ArrayList<Integer> list = new ArrayList<>();
+    Integer number = 5;
+    ${body}
+  }
+}`;
+    const details = (receiver: string): string[] => {
+      const source = inMain(receiver);
+      return lsp.getCompletions(URI, source, source.indexOf(`    ${receiver}\n`) + 4 + receiver.length).map((i) => i.detail ?? "");
+    };
+
+    it.each([
+      ["prices.", "Double get(Object key)"],
+      ["prices.", "Set<String> keySet()"],
+      ["prices.", "Set<Entry<String, Double>> entrySet()"],
+      ["prices.keySet().", "Iterator<String> iterator()"],
+      ["prices.entrySet().iterator().next().", "Double getValue()"],
+      ["list.iterator().", "Integer next()"],
+      ["(number > 3 ? list : null).", "Integer get(int"],
+      ["(switch (1) { case 1 -> list; default -> null; }).", "Integer get(int"],
+      ["number.", "int compareTo(Integer"],
+      ["largest(list).", "int intValue()"],
+      ["Double.", "double parseDouble(String"],
+    ])("completes `%s` with `%s`", (receiver, expected) => {
+      expect(details(receiver).filter((d) => d.includes(expected))).toHaveLength(1);
+    });
+
+    it("shows any number of values in the signature and keeps that parameter active", () => {
+      const source = inMain(`sum(1, 2, 3);`);
+      const help = lsp.getSignatureHelp(URI, source, source.indexOf("2, 3") + 4);
+      expect(help?.signatures[0]?.label).toContain("sum(int... values)");
+      expect(help?.activeParameter).toBe(0);
+    });
+
+    it.each(["Number", "Byte", "Short", "Long", "Character", "Boolean"])("offers nothing of Java for an own class %s", (name) => {
+      const at = (expression: string): string => `public class Main { void f() { ${expression} } } class ${name} { int ownField = 1; }`;
+      const source = at(`new ${name}().`);
+      const labels = lsp.getCompletions(URI, source, source.indexOf(`).`, source.indexOf("new ")) + 2).map((item) => item.label);
+      expect([...labels].sort()).toEqual(["equals", "hashCode", "ownField", "toString"]);
+      for (const method of ["intValue", "compareTo", "charValue", "booleanValue"]) {
+        const call = at(`new ${name}().${method}(1);`);
+        expect(lsp.getSignatureHelp(URI, call, call.indexOf("1)"))).toBeNull();
+      }
+      const declaration = at(`${name} x = null;`);
+      expect(lsp.getHover(URI, declaration, declaration.indexOf(`${name} x`) + 1)?.signature).toContain(`class ${name}`);
+    });
+
+    it.each([
+      ['Double.valueOf("1.5");', "valueOf", "Double Double.valueOf(String)"],
+      ["Integer.valueOf(5);", "valueOf", "Integer Integer.valueOf(int)"],
+      ["Integer.compare(1, 2);", "compare", "int Integer.compare(int, int)"],
+      ["number.compareTo(5);", "compareTo", "int Integer.compareTo(Integer)"],
+      ["Double.toString(1.5);", "toString", "String Double.toString(double)"],
+      ["number.intValue();", "intValue", "int Number.intValue()"],
+    ])("explains `%s` with the names of Java", (body, name, signature) => {
+      const source = inMain(body);
+      expect(lsp.getHover(URI, source, source.indexOf(`.${name}`) + 2)?.signature).toBe(signature);
+    });
+
+    it.each([
+      ["Integer.max(1, 2);", "max", "int Integer.max(int, int)"],
+      ["Long.min(1L, 2L);", "min", "long Long.min(long, long)"],
+      ["Double.max(1.5, 2);", "max", "double Double.max(double, double)"],
+      ["Math.max(1, 2);", "max", "int Math.max(int, int)"],
+    ])("names the class in front of `%s`", (body, name, signature) => {
+      const source = inMain(body);
+      const hover = lsp.getHover(URI, source, source.indexOf(`.${name}`) + 2);
+      expect(hover?.signature).toBe(signature);
+      expect(hover?.documentationDe).toBeTruthy();
+    });
+
+    it("does not describe own classes with the texts of the library", () => {
+      for (const name of ["Long", "Number", "Scanner"]) {
+        const source = `public class Main { void f() { ${name} x = null; new ${name}(); } } class ${name} { }`;
+        for (const place of [`${name} x`, `${name}()`, `${name} { }`]) {
+          const hover = lsp.getHover(URI, source, source.indexOf(place) + 1);
+          expect(hover?.signature, place).toBe(`class ${name}`);
+          expect(hover?.documentationDe, place).toBeUndefined();
+        }
+        const item = lsp.getCompletions(URI, source, source.indexOf(`${name} x`)).find((i) => i.label === name);
+        expect(item?.documentationDe).toBeUndefined();
+      }
+    });
+
+    it("shows interfaces of the library with their package next to own classes with the same name", () => {
+      const source = `import java.util.*; public class Main { void f(HashMap<String, Integer> m, ArrayList<String> l) {
+        for (var e : m.entrySet()) e.getKey(); l.iterator().hasNext(); } } class Entry { } class Iterator { }`;
+      const plain = source.replace("class Entry { } class Iterator { }", "");
+      for (const [method, signature] of [["getKey", "Entry.String getKey()"], ["hasNext", "Iterator.boolean hasNext()"]] as const) {
+        const packageName = method === "getKey" ? "java.util.Map" : "java.util";
+        const hover = lsp.getHover(URI, source, source.indexOf(method) + 1);
+        expect(hover?.signature).toBe(`${packageName}.${signature}`);
+        expect(hover).toEqual({ ...lsp.getHover(URI, plain, plain.indexOf(method) + 1), signature: hover?.signature });
+        expect(lsp.getHover(URI, plain, plain.indexOf(method) + 1)?.signature).toBe(signature);
+        expect(hover?.documentationDe).toBeTruthy();
+      }
+    });
+
+    it.each(["Number", "Byte", "Short", "Integer", "Long", "Double", "Character", "Boolean"])("explains the type %s", (name) => {
+      const source = inMain(`${name} x = null;`);
+      const hover = lsp.getHover(URI, source, source.indexOf(`${name} x`) + 1);
+      expect(hover?.signature).toBe(`class ${name}`);
+      expect(hover?.documentationDe).toBeTruthy();
+    });
+
+    it("names the element type of a loop over a list", () => {
+      const source = inMain(`for (var entry : prices.entrySet()) { System.out.println(entry); }`);
+      const hover = lsp.getHover(URI, source, source.indexOf("println(entry") + 9);
+      expect(hover?.signature).toContain("Entry<String, Double> entry");
     });
   });
 

@@ -33,7 +33,12 @@ const PROJECT_HTML =
   '<!doctype html><html><head></head><body><h1>Seite</h1><script src="app.js"></script></body></html>';
 
 /** Creates web projects that differ only in app.js and returns their routes. */
-async function createProjects(page: Page, scripts: readonly string[]): Promise<string[]> {
+async function createProjects(
+  page: Page,
+  scripts: readonly string[],
+  html = PROJECT_HTML,
+  otherFiles: Readonly<Record<string, string>> = {},
+): Promise<string[]> {
   const loginResponse = page.waitForResponse(/\/api\/v2\/auth\/dev-login$/);
   await page.getByRole("button", { name: "Dev: Schüler" }).click();
   const { accessToken } = (await (await loginResponse).json()) as { accessToken: string };
@@ -43,9 +48,10 @@ async function createProjects(page: Page, scripts: readonly string[]): Promise<s
       schema: "oide.web.v1",
       entryHtml: "index.html",
       files: [
-        { path: "index.html", mimeType: "text/html", content: PROJECT_HTML },
+        { path: "index.html", mimeType: "text/html", content: html },
         { path: "style.css", mimeType: "text/css", content: "" },
         { path: "app.js", mimeType: "text/javascript", content: script },
+        ...Object.entries(otherFiles).map(([path, content]) => ({ path, content })),
       ],
     };
     const res = await page.request.post("/api/v2/workspaces", {
@@ -421,4 +427,266 @@ test("Web: an endless loop is not blamed on the project or template opened next"
   } finally {
     await browser.close();
   }
+});
+
+/** Opens a project of its own, starts it and returns the console. */
+async function runProject(
+  page: Page,
+  html: string,
+  script: string,
+  otherFiles?: Readonly<Record<string, string>>,
+) {
+  await openWebWorkshop(page);
+  const [route] = await createProjects(page, [script], html, otherFiles);
+  await act(page, route!);
+  await expect(page.getByText("Sandbox bereit").first()).toBeVisible();
+  await expect(innerPreview(page).locator("h1")).toBeVisible();
+  await runButton(page).click();
+  return inspector(page);
+}
+
+function showTab(page: Page, name: "Vorschau" | "Konsole") {
+  return inspector(page).getByRole("tab", { name }).click();
+}
+
+test("Web: errors name the right file and line; deferred scripts and nested imports work", async ({
+  page,
+  browserName,
+}) => {
+  const css = "p { margin: 0; }\n".repeat(60);
+  const output = await runProject(
+    page,
+    `<!doctype html>
+<html><head>
+<link rel="stylesheet" href="stil.css">
+<script defer src="app.js"></script>
+<script type=module src=js/main.js></script>
+</head><body><h1 id="titel">Alt</h1>
+<script>
+let x = ;
+</script>
+<script src="kaputt.js"></script>
+</body></html>`,
+    'document.getElementById("titel").append(" und neu");\n\nfehlt();\n' + "// Text\n".repeat(200),
+    {
+      "stil.css": css,
+      "kaputt.js": "const a = 1;\nconst b = 2;\nconst c = ;\n",
+      "js/main.js": 'import { name } from "./hilfe.js";\ndocument.body.append(name);',
+      "js/hilfe.js": 'import { name } from "../name.js";\nexport { name };',
+      "name.js": 'export const name = "Importiert";',
+    },
+  );
+  await expect(innerPreview(page).locator("h1")).toHaveText("Alt und neu");
+  await expect(innerPreview(page).locator("body")).toContainText("Importiert");
+  await showTab(page, "Konsole");
+  // Safari hides the details of errors in scripts that are written into the page.
+  const hidesInlineErrors = browserName === "webkit";
+  if (hidesInlineErrors) {
+    await expect(output).toContainText("Fehler im JavaScript in der HTML-Datei.");
+  } else {
+    await expect(output.getByRole("button", { name: "index.html:8" })).toBeVisible();
+  }
+  await expect(output.getByRole("button", { name: "kaputt.js:3" })).toBeVisible();
+  await expect(output.getByRole("button", { name: "app.js:3" })).toBeVisible();
+  await expect(output.getByText("SyntaxError")).toHaveCount(hidesInlineErrors ? 1 : 2);
+  await expect(output).toContainText("ReferenceError");
+  await expect(output).not.toContainText("data:");
+});
+
+test("Web: links scroll or open pages of the project instead of emptying the preview", async ({
+  page,
+}) => {
+  const output = await runProject(
+    page,
+    `<!doctype html><html><head></head><body><h1>Eins</h1><a href="#ziel">Sprung</a>
+<a href="#" onclick="this.textContent = 'Geklickt'">Klick</a> <a href="seite2.html">Weiter</a>
+<a href="https://example.org/">Extern</a> <a href="seite3.html">Fehlt</a> <a href="#alt">Alt</a>
+<div style="height: 3000px"></div><h2 id="ziel">Ziel</h2>
+<div style="height: 3000px"></div><p><a name="alt">Alter Anker</a></p><script src="app.js"></script></body></html>`,
+    'document.querySelector("h1").append(" läuft");',
+    {
+      "seite2.html":
+        '<!doctype html><html><head></head><body><h1>Zwei</h1><a href="index.html">Zurück</a><script src="app.js"></script></body></html>',
+    },
+  );
+  const preview = innerPreview(page);
+  const heading = preview.locator("h1");
+  await expect(heading).toHaveText("Eins läuft");
+  await preview.getByRole("link", { name: "Sprung" }).click();
+  await expect(preview.getByRole("heading", { name: "Ziel" })).toBeInViewport();
+  await preview.getByRole("link", { name: "Klick" }).click();
+  await expect(preview.getByRole("heading", { name: "Ziel" })).not.toBeInViewport();
+  await expect(preview.getByRole("link", { name: "Geklickt" })).toBeVisible();
+  await preview.getByRole("link", { name: "Alt" }).click();
+  await expect(preview.getByText("Alter Anker")).toBeInViewport();
+  await preview.getByRole("link", { name: "Extern" }).click();
+  await preview.getByRole("link", { name: "Fehlt" }).click();
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("nicht öffnen: https://example.org/");
+  await expect(output).toContainText("„seite3.html“ gibt es im Projekt nicht. Meinst du „seite2.html“?");
+  await showTab(page, "Vorschau");
+
+  // The other page runs its JavaScript too and stays open while a script is edited.
+  await preview.getByRole("link", { name: "Weiter" }).click();
+  await expect(heading).toHaveText("Zwei läuft");
+  await expect(page.getByText(RUN_HINT)).toHaveCount(0);
+  await replaceFile(page, "app.js", 'document.querySelector("h1").append(" neu");');
+  await expect(page.getByText(RUN_HINT)).toBeVisible();
+  await page.waitForTimeout(600);
+  await expect(heading).toHaveText("Zwei läuft");
+  await replaceFile(page, "seite2.html", '<h1>Zwei neu</h1><a href="index.html">Zurück</a>');
+  await expect(heading).toHaveText("Zwei neu");
+  await preview.getByRole("link", { name: "Zurück" }).click();
+  await expect(heading).toHaveText("Eins");
+  await preview.getByRole("link", { name: "Weiter" }).click();
+  await expect(heading).toHaveText("Zwei neu");
+
+  // „Ausführen“ always starts with the start page.
+  await runButton(page).click();
+  await expect(heading).toHaveText("Eins neu");
+
+  // So does editing the start page: otherwise the new text would not appear anywhere.
+  await preview.getByRole("link", { name: "Weiter" }).click();
+  await expect(heading).toHaveText("Zwei neu");
+  await replaceFile(page, "index.html", "<h1>Start neu</h1>");
+  await expect(heading).toHaveText("Start neu");
+});
+
+test("Web: images and style sheets chosen by JavaScript are loaded", async ({ page }) => {
+  const svg = (size: number) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"></svg>`;
+  const output = await runProject(
+    page,
+    `<!doctype html><html><head><link id="thema" rel="stylesheet" href="hell.css"></head><body><h1>Bilder</h1>
+<div id="box"></div><a href="#" onclick="document.getElementById('neu').src='gross.svg'">Tauschen</a>
+<script src="app.js"></script></body></html>`,
+    `document.getElementById("box").innerHTML = '<img id="a" src="klein.svg">';
+const neu = new Image();
+neu.id = "neu";
+neu.src = "klein.svg";
+document.body.append(neu);
+document.getElementById("thema").href = "dunkel.css";
+const namen = ["klein.svg"];
+const drittes = new Image();
+drittes.src = namen[0];
+document.body.append(drittes);`,
+    {
+      "hell.css": "h1 { color: rgb(1, 1, 1); }",
+      "dunkel.css": "h1 { color: rgb(2, 2, 2); }",
+      "klein.svg": svg(20),
+      "gross.svg": svg(40),
+    },
+  );
+  const preview = innerPreview(page);
+  await expect(preview.locator("#a")).toHaveJSProperty("naturalWidth", 20);
+  await expect(preview.locator("#neu")).toHaveJSProperty("naturalWidth", 20);
+  await expect(preview.locator("h1")).toHaveCSS("color", "rgb(2, 2, 2)");
+  await preview.getByRole("link", { name: "Tauschen" }).click();
+  await expect(preview.locator("#neu")).toHaveJSProperty("naturalWidth", 40);
+
+  // Only names directly after src= or href= are found; the console says so.
+  await showTab(page, "Konsole");
+  await expect(output).toContainText('zum Beispiel src="klein.svg"');
+});
+
+test("Web: the console shows special values, and errors even after a lot of output", async ({
+  page,
+}) => {
+  const output = await runProject(
+    page,
+    '<!doctype html><html><head></head><body><h1 id="t" class="gross">Titel</h1><script src="app.js"></script></body></html>',
+    `console.log("a:", undefined, NaN, Infinity, null);
+console.log(document.getElementById("t"), [1, undefined, "x"], { b: 1 });
+console.log(new Map([["c", 2]]), new Set([3]));
+const knoten = [...Array(30)].map((_, nr) => ({ nr }));
+knoten.forEach((k) => (k.nachbarn = knoten));
+console.log(knoten[0]);
+for (let i = 0; i < 200; i++) console.log("Zeile " + i);
+fehlt();`,
+  );
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("a: undefined NaN Infinity null");
+  await expect(output).toContainText('<h1 id="t" class="gross"></h1> [1,undefined,"x"] {"b":1}');
+  await expect(output).toContainText('Map[["c",2]] Set[3]');
+  await expect(output).toContainText('{"nr":0,"nachbarn":[…,{"nr":1');
+  await expect(output).toContainText("Zeile 95");
+  await expect(output).not.toContainText("Zeile 96");
+  await expect(output.getByRole("button", { name: "app.js:8" })).toBeVisible();
+  await expect(output).toContainText("ReferenceError");
+  await expect(output).toContainText("Ausgaben begrenzt");
+});
+
+test("Web: missing files and blocked content are explained and disappear once corrected", async ({
+  page,
+}) => {
+  const output = await runProject(
+    page,
+    `<!doctype html><html><head><link rel="stylesheet" href="styles.css"></head><body><h1>Titel</h1>
+<img src="https://example.org/bild.png"><script type="module" src="app.js"></script></body></html>`,
+    'import { a } from "./hlife.js";\nimport "./style.css";',
+    { "hilfe.js": "export const a = 1;" },
+  );
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("„styles.css“ gibt es im Projekt nicht. Meinst du „style.css“?");
+  await expect(output).toContainText("„hlife.js“ gibt es im Projekt nicht. Meinst du „hilfe.js“?");
+  await expect(output).toContainText("nur JavaScript-Dateien importieren, nicht „style.css“");
+  await expect(output).toContainText("aus dem Internet sind in der Vorschau gesperrt: https://example.org/bild.png");
+
+  // The page is also checked while typing.
+  await replaceFile(page, "index.html", '<h1>Titel</h1><img src="logo.png">');
+  await expect(output).toContainText("„logo.png“ gibt es im Projekt nicht.");
+  await expect(output).not.toContainText("styles.css");
+  const manyImages = [...Array(101)].map((_, nr) => `<img src="bild${nr}.png">`).join("");
+  await replaceFile(page, "index.html", `<h1>Titel</h1>${manyImages}`);
+  await expect(output).toContainText("Ausgaben begrenzt");
+  await replaceFile(page, "index.html", "<h1>Titel</h1>");
+  await expect(output).not.toContainText(".png");
+  await expect(output).not.toContainText("Ausgaben begrenzt");
+});
+
+test("Web: pages in folders name the files that they mean, and folder links open index.html", async ({
+  page,
+}) => {
+  const output = await runProject(
+    page,
+    '<!-- <head> --><!doctype html><html lang="fr"><h1>Start</h1><a href="seiten/info.html">Info</a><script src="app.js"></script>',
+    `document.querySelector("h1").append(" " + document.compatMode + " " + document.documentElement.lang);
+const fehler = new TypeError("app");
+fehler.stack = "global code@app.js:1:1"; // like Safari
+class KontoFehler extends Error {
+  constructor(text) { super(text); this.name = "KontoFehler"; }
+}
+console.log(fehler, new KontoFehler("leer"));`,
+    {
+      "logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>',
+      "seiten/info.html": `<!doctype html><html><head><link rel="stylesheet" href="/weg.css"></head><body><h1>Info</h1>
+<img src="../oben.png"><img src="oben.png"><img src="unten.png"><a href="film.mp4">Film</a><video src="../film.mp4"></video><img src=""><a href="../">Start</a> <a href="https://example.org/a.pdf" download>PDF</a>
+<script>const namen = ["../logo.svg"]; const bild = new Image(); bild.src = namen[0]; document.body.append(bild);</script></body></html>`,
+    },
+  );
+  const preview = innerPreview(page);
+  await expect(preview.locator("h1")).toHaveText("Start CSS1Compat fr");
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("TypeError: app");
+  await expect(output).toContainText("KontoFehler: leer");
+  await expect(output).not.toContainText(" Error: leer");
+  await showTab(page, "Vorschau");
+  await preview.getByRole("link", { name: "Info" }).click();
+  await expect(preview.locator("h1")).toHaveText("Info");
+  await preview.getByRole("link", { name: "PDF" }).click();
+  await showTab(page, "Konsole");
+  await expect(output).toContainText("nicht öffnen: https://example.org/a.pdf");
+  for (const path of ["weg.css", "oben.png", "seiten/oben.png", "seiten/unten.png"]) {
+    await expect(output).toContainText(`Die Datei „${path}“ gibt es im Projekt nicht.`);
+  }
+  await expect(output).toContainText("Die Datei „logo.svg“ gibt es im Projekt.");
+  await expect(output).not.toContainText("„seiten/logo.svg“");
+  await expect(output).toContainText("Die Datei „film.mp4“ gibt es im Projekt nicht.");
+  await expect(output).not.toContainText("„seiten/film.mp4“");
+  // An empty address is common while typing.
+  await expect(output).not.toContainText("„seiten/info.html“");
+  await expect(output).not.toContainText("„seiten/“");
+  await showTab(page, "Vorschau");
+  await preview.getByRole("link", { name: "Start" }).click();
+  await expect(preview.locator("h1")).toHaveText("Start CSS1Compat fr");
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { typeToString, WRAPPER_TYPES } from "../semantics/index.js";
 import { runJUnitTests } from "./junit5.js";
 
 describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
@@ -195,6 +196,30 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(valueFailReport.cases[1]?.status).toBe("failed");
     expect(valueFailReport.cases[1]?.message).toContain("boom");
   });
+
+  it.each(Object.entries(WRAPPER_TYPES).filter(([type]) => type !== "boolean"))(
+    "compares %s with its class in both directions",
+    (type, wrapper) => {
+      const name = typeToString(wrapper);
+      const report = runJUnitTests(`
+        import org.junit.jupiter.api.Test;
+        import static org.junit.jupiter.api.Assertions.*;
+
+        public class PaareTest {
+          ${type} a = 5, b = 6; ${name} A = a, B = b;
+          @Test void gleich() {
+            assertEquals(a, a); assertEquals(a, A); assertEquals(A, a); assertEquals(A, A); assertEquals(A, a, "Text");
+            assertNotEquals(a, b); assertNotEquals(a, B); assertNotEquals(A, b); assertNotEquals(A, B); assertNotEquals(a, B, "Text");
+          }
+          @Test void einfach() { assertEquals(a, B); }
+          @Test void objekt() { assertEquals(A, b, "Text"); }
+          @Test void ungleich() { assertNotEquals(A, a); }
+        }
+      `);
+      expect(report.cases.map((c) => c.status)).toEqual(["passed", "failed", "failed", "failed"]);
+      expect(report.cases[2]?.message).toMatch(/^Text ==> expected: <\S+> but was: <\S+>$/);
+    },
+  );
 
   it("ANTI-SILENT-PASS: uncaught NullPointerException & ArithmeticException report status 'error'", () => {
     const source = `
@@ -579,6 +604,49 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     expect(report.cases.map((c) => c.status)).toEqual(["passed"]);
   });
 
+  it("assertThrows takes the result of a generic method only as what it needs", () => {
+    // Checked against Java 25 with the three variants of `assertThrows` that JUnit has.
+    const members = (value: string): string => `
+      static Object value = ${value};
+      static class Fehler implements Executable { public void execute() { throw new IllegalStateException(); } }
+      static class Zaehler implements Executable { int n = 3; public void execute() { n++; } }
+      static boolean ja = true;
+      static <T> T any() { return (T) value; }
+      static <T> T same(T x) { return x; }
+      static <T> T last(T a, T b) { return b; }
+      static <T extends String> T text() { return (T) value; }
+      static <T extends Number> T number() { return (T) value; }
+      static <T extends Executable> T code() { return (T) value; }
+      static <T extends Fehler> T error() { return (T) value; }`;
+    const passes = "passed: ";
+    const nothing = (text = ""): string => `failed: ${text}Expected java.lang.RuntimeException to be thrown, but nothing was thrown.`;
+    const isNoCode = "ClassCastException";
+    for (const [value, args, outcome] of [
+      ['"hi"', "any()", isNoCode], ['"hi"', "text()", isNoCode], ["new Fehler()", "text()", isNoCode], ["5", "(any())", isNoCode],
+      ["5", "KontoTest.<Fehler>any()", isNoCode], ["new Zaehler()", "error()", isNoCode], ['"hi"', "code()", isNoCode],
+      ["5", "new Zaehler(), KontoTest.<String>any()", isNoCode],
+      ["new Fehler()", "any()", passes], ["new Fehler()", "code()", passes], ["new Fehler()", "ja ? any() : new Zaehler()", passes],
+      ["0", "same(new Fehler())", passes], ["0", "last(new Fehler(), new Zaehler())", nothing()],
+      ["0", 'new Zaehler(), same("Text")', nothing("Text ==> ")], ['"m"', 'new Zaehler(), ja ? text() : "b"', nothing("m ==> ")],
+    ] as const) {
+      const call = `assertThrows(RuntimeException.class, ${args});`;
+      const isCaught = outcome === isNoCode;
+      const body = isCaught ? `try { ${call} } catch (ClassCastException e) { gefangen = true; } assertTrue(gefangen);` : call;
+      // The exception must come from the place of the argument, not from the code that ran.
+      const expected = isCaught ? { t: "passed: " } : { t: outcome };
+      const source = `${members(value)} @Test void t() { boolean gefangen = false; ${body} }`;
+      expect(outcomes(source), `${value}: ${args}`).toEqual(expected);
+    }
+    const errorsOf = (args: string): string[] =>
+      runJUnitTests([
+        { uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest { ${members("0")} @Test void t() { assertThrows(RuntimeException.class, ${args}); } }` },
+      ]).diagnostics.map((d) => d.code);
+    for (const args of ["any()", "text()", "code()", "same(null)", "null"]) expect(errorsOf(`new Zaehler(), ${args}`), args).toEqual(["J204"]);
+    expect(errorsOf("new Zaehler(), number()")).toEqual(["J205"]);
+    expect(errorsOf("new Zaehler(), 5")).toEqual(["J201"]);
+    expect(errorsOf('ja ? "a" : new Fehler()')).toEqual(["J201"]);
+  });
+
   it("assertThrows treats null as code that fails, like JUnit", () => {
     // Checked against JUnit 5.5.2.
     expect(
@@ -769,5 +837,52 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     const { schleife } = outcomes(`
       @Test void schleife() { while (true) { try { while (true) { } } catch (Throwable t) { return; } finally { } } }`);
     expect(schleife).not.toMatch(/^passed/);
+  });
+
+  it("compares wrapper objects and numbers as JUnit does", () => {
+    const { cases } = runJUnitTests(`
+      import java.util.ArrayList;
+      import java.util.HashMap;
+      import org.junit.jupiter.api.Test;
+      import static org.junit.jupiter.api.Assertions.*;
+
+      public class WrapperTest {
+        ArrayList<Integer> zahlen = new ArrayList<>();
+        ArrayList<Double> noten = new ArrayList<>();
+        HashMap<Character, Long> anzahl = new HashMap<>();
+        WrapperTest() { zahlen.add(1000); noten.add(1.5); anzahl.put('a', 5000L); }
+
+        @Test void gleich() {
+          assertEquals(1000, zahlen.get(0));
+          assertEquals(zahlen.get(0), 1000, "Zahl");
+          assertEquals(Integer.valueOf(1000), zahlen.get(0));
+          assertEquals(1.5, noten.get(0));
+          assertEquals(1.4, noten.get(0), 0.11);
+          assertEquals(1.4, noten.get(0), 0.11, "Note");
+          assertEquals(5000L, anzahl.get('a'));
+          assertEquals('a', Character.valueOf('a'));
+          assertEquals(true, Boolean.valueOf(true));
+          assertEquals(1, 1L);
+          assertEquals(2, 2.0);
+          assertNotEquals(7, zahlen.get(0));
+          assertNotEquals(1.6, noten.get(0));
+          assertNotEquals('a', 'b');
+          assertTrue(Boolean.valueOf(true));
+        }
+        @Test void delta() { assertEquals(1.4, noten.get(0), 0.01); }
+        @Test void nichts() { assertEquals(3, zahlen.size() > 5 ? zahlen.get(5) : null); }
+        @Test void falscheZahl() { assertEquals(5, zahlen.get(0), "erste Zahl"); }
+        @Test void falscherTyp() { Object lang = 5L; assertEquals(5, lang); }
+        @Test void wahr() { assertEquals(true, false); }
+      }
+    `);
+    expect(cases.map((c) => [c.methodName, c.message ?? c.status])).toEqual([
+      ["gleich", "passed"],
+      ["delta", "expected: <1.4> but was: <1.5> (delta=0.01)"],
+      ["nichts", "expected: <3> but was: <null>"],
+      ["falscheZahl", "erste Zahl ==> expected: <5> but was: <1000>"],
+      ["falscherTyp", "expected: Integer<5> but was: Long<5>"],
+      ["wahr", "expected: <true> but was: <false>"],
+    ]);
   });
 });

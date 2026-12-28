@@ -4,13 +4,13 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { isJavaOracleAvailable, WarmJavaOracle } from "../../../../tools/java-oracle/oracle-client.js";
 import { analyzeProgram } from "../semantics/index.js";
-import { compileAndRunJava } from "./run.js";
+import { compileAndRunJavaWithStdlib, getStdlibSources } from "../stdlib/index.js";
 
 /**
  * Puts every kind of expression into every place an expression can stand in. The workshop either
  * gives the same result as Java or it reports the line; nothing may be skipped or crash.
  */
-vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 60_000 });
 
 const EXPRESSIONS: readonly string[] = [
   "5", "0101", "0x1_0", "5L", "2.5", "'c'", '"text"', '"""\n  a\\n"\n  """', "true", "null", "this", "super", "System.out", "System.in",
@@ -24,8 +24,21 @@ const EXPRESSIONS: readonly string[] = [
   'switch (x) { case 1 -> "one"; default -> s; }', "switch (x) { case 1 -> w; default -> 3; }",
 ];
 
+/** Objects for numbers, generic calls and any number of values. */
+const OBJECTS_AND_CALLS: readonly string[] = [
+  "by", "sh", "BY", "L", "C", "B", "(byte) x", "by++", "W[0]", "w + 1", "list", "list.get(0)",
+  "someText()", "someChar()", "same(5)", "same('c')", "Place.<Object>same(5)", "nothingYet()", "number()", "larger(3, w)", "firstOf()", "firstOf(1, 'a')",
+  "arrayOf(1, 2)", "sumOf(1, 2, 3)", "b ? w : 2.5", "b ? same(1) : 2.5", "!b ? null : L",
+  "switch (x) { case 1 -> C; default -> 2L; }", "switch (x) { case 1 -> same(1); default -> 'a'; }",
+  "someFlag()", "comparable()", "Place.<String>nothingYet()", "b ? someText() : nothingYet()", "b ? number() : 5",
+  "switch (x) { case 1 -> someChar(); default -> nothingYet(); }",
+];
+
+/** The rest of the class behind a method, for places that are not inside of one. */
+const outside = (code: string): string => `} ${code} int last() { return 0;`;
+
 /** `@` is the place of the expression, `STATE` shows all variables. */
-const POSITIONS: Readonly<Record<string, readonly string[]>> = {
+const POSITIONS: Record<string, readonly string[]> = {
   "the left side": [
     "@ = 1; return STATE;", '@ = "new"; return STATE;', "@ = null; return STATE;", "@ += 2; return STATE;",
     "@ ^= true; return STATE;", "@++; return STATE;", "--@; return STATE;", "int q = (@ = 5) + 1; return q + STATE;",
@@ -38,6 +51,15 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
     'System.out.print(@); return "";', 'return "" + Math.abs(@);', "return String.valueOf(@);", 'return "" + ofInt(@);',
     'return "" + ofDouble(@);', 'return "" + ofChar(@);', "return show(ofObject(@));", "return show(@);",
     "return show(new Box<Object>(@).v);", "return String.format(\"%s\", @);",
+    "return show(same(@));", "return show(firstOf(@));", 'return show(firstOf(@, "z"));', 'return "" + sumOf(4, @);',
+    'return "" + arrayOf(@).length;', "return show(larger(@, @));", "return show(larger(@, 4));", 'list.add(@); return "" + list;',
+    "return objects.add(@) + show(objects.get(2));", "return show(new Box<>(@).v);", 'return "" + w.equals(@) + w.compareTo(@);',
+  ],
+  "an argument of a library method": [
+    'return "" + "a5C".indexOf(@);', 'return "" + "a2c".contains(@);', 'return "abc".substring(@);', 'return show(Integer.valueOf(@));',
+    'return "" + Double.valueOf(@);', 'return "" + Character.isDigit(@);', 'return "" + Math.sqrt(@) + Math.max(@, 3);',
+    'return String.join(",", @) + String.join(",", @, "z");', 'return String.format(@);', 'return String.format("%s %s", 1, @);',
+    'return new StringBuilder("q").append(@).toString();', 'return new String(@);',
   ],
   "a receiver": [
     "return @.toString();", 'return "" + @.length();', 'return "" + @.length;', 'return "" + @.v;', '@.println("p"); return "";',
@@ -58,7 +80,11 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
   "a value that is stored or returned": [
     "int q = @; return show(q);", "long q = @; return show(q);", "double q = @; return show(q);", "char q = @; return show(q);",
     "boolean q = @; return show(q);", "String q = @; return show(q);", "Object q = @; return show(q);", "var q = @; return show(q);",
-    "Integer q = @; return show(q);", 'int[] q = {@}; return "" + q[0];', "Object[] q = {@}; return show(q[0]);",
+    "Integer q = @; return show(q);", "byte q = @; return show(q);", "Byte q = @; return show(q);",
+    "Long q = @; return show(q);", "Number q = @; return show(q);", "Comparable<Integer> q = @; return show(q);",
+    "ArrayList<Integer> q = @; return show(q);", "ArrayList<Object> q = arrayListOf(@); return show(q.get(0));",
+    'for (int q : @) { x += q; } return STATE;', 'for (Object q : @) { x++; } return STATE;',
+    'int[] q = {@}; return "" + q[0];', "Object[] q = {@}; return show(q[0]);",
     'for (var q : @) return show(q); return "";', "o.any = @; return show(o.any);", "return @;",
   ],
   "a throw or try statement": [
@@ -77,11 +103,32 @@ const POSITIONS: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+/**
+ * Where an object or the result of a call goes to a place of a known type; `#` stands for that type.
+ * Here the workshop also has to compile everything Java compiles.
+ */
+const TYPED_PLACES: readonly string[] = [
+  `return show(value); ${outside("# value = @;")}`,
+  `return show(give()); ${outside("# give() { return @; }")}`,
+  `return show(take(1, @)); ${outside("Object take(int first, # value) { return value; }")}`,
+  `return show(takeAll(@)); ${outside("Object takeAll(#... values) { return values[0]; }")}`,
+  `value = @; return show(value); ${outside("# value;")}`,
+  `values[1] = @; return show(values[1]); ${outside("#[] values = new #[2];")}`,
+  "#[] q = {@}; return show(q[0]);", "return show(new #[][] {{@}}[0][0]);", "# q = b ? @ : @; return show(q);",
+  "# q = switch (x) { case 1: yield @; default: yield @; }; return show(q);",
+];
+const PLACE_TYPES = ["int", "long", "double", "char", "boolean", "String", "Integer", "Character", "Number", "Comparable<Integer>", "Object"];
+const KNOWN_TYPE = "a place of a known type";
+const otherPlaces = Object.values(POSITIONS).flat();
+POSITIONS[KNOWN_TYPE] = TYPED_PLACES.flatMap((place) =>
+  PLACE_TYPES.filter((type) => !type.includes("<") || !place.includes("#[]")).map((type) => place.replaceAll("#", type)),
+).filter((place) => !otherPlaces.includes(place));
+
 /** Every compound assignment to a variable of every type; an operand of each type is enough here. */
 const COMPOUND_ASSIGNMENT = "a compound assignment";
-const OPERANDS = ["5", "5L", "2.5", "'c'", "true", '"text"', "w", "ob", "null", "o", "color", "nothing()"];
+const OPERANDS = ["5", "5L", "2.5", "'c'", "true", '"text"', "w", "ob", "null", "o", "color", "nothing()", "by", "BY", "L", "C"];
 const COMPOUND_POSITIONS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"].flatMap((operator) => [
-  ...["x", "l", "d", "c", "b", "s", "w", "ob", "color", "a[1]", "this.f", "o.v", "Item.T", "box.v"].map(
+  ...["x", "l", "d", "c", "b", "s", "w", "ob", "color", "a[1]", "this.f", "o.v", "Item.T", "box.v", "by", "BY", "L", "W[0]"].map(
     (variable) => `${variable} ${operator}= @; return STATE;`,
   ),
   ...["Integer", "long", "double", "char", "String", "Object"].map(
@@ -96,9 +143,9 @@ const VARIABLES = `int x = 1; long l = 7L; double d = 2.5; char c = 'c'; boolean
 int[] a = {1, 2, 0}; int[][] aa = {{1}, {2}}; Item o = new Item(); Object ob = "obj"; Integer w = 9;
 Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65; Object five = 5;`.replaceAll("\n", " ");
 
-const STATE = `x + " " + l + d + c + b + s + a[0] + a[1] + aa[1][0] + o.v + ob + w + f + S + super.g + Item.T`;
+const STATE = `x + " " + l + d + c + b + s + a[0] + a[1] + aa[1][0] + o.v + ob + w + f + S + super.g + Item.T + by + BY + W[0]`;
 
-const DECLARATIONS = `
+const DECLARATIONS = `import java.util.ArrayList;
 class Box<T> { T v; Box(T v) { this.v = v; } }
 enum Color { RED, BLUE }
 class Item { int v = 6; static int T; Object any; public String toString() { return "item" + v; } }
@@ -106,6 +153,8 @@ class Super { int g = 4; String name() { return "super"; } }
 class Place extends Super {
   int f = 3;
   static int S;
+  byte by = 11; short sh = 12; Byte BY = 13; Long L = 15L; Character C = 'C'; Boolean B = true; Integer[] W = {16, 1000};
+  ArrayList<Integer> list = arrayListOf(4, 9); ArrayList<Object> objects = arrayListOf(9, "z");
   Place() { S = 2; Item.T = 8; }
   int m() { return 1; }
   void nothing() { }
@@ -120,6 +169,18 @@ class Place extends Super {
   static String show(char v) { return "char " + v; }
   static String show(boolean v) { return "boolean " + v; }
   static String show(Object v) { return v instanceof Integer ? "Integer " + v : v instanceof int[] ? "array" : "Object " + v; }
+  static <T> T same(T v) { return v; }
+  static <T> T nothingYet() { return null; }
+  static <T extends Number> T number() { return null; }
+  static <T extends String> T someText() { return (T) "2"; }
+  static <T extends Character> T someChar() { return (T) (Character) 'C'; }
+  static <T extends Boolean> T someFlag() { return (T) (Boolean) true; }
+  static <T extends Comparable<T>> T comparable() { return (T) (Integer) 3; }
+  static <T extends Comparable<T>> T larger(T v, T w) { return v.compareTo(w) > 0 ? v : w; }
+  static <T> T firstOf(T... v) { return v.length == 0 ? null : v[0]; }
+  static <T> T[] arrayOf(T... v) { return v; }
+  static <T> ArrayList<T> arrayListOf(T... v) { ArrayList<T> r = new ArrayList<>(); for (T one : v) r.add(one); return r; }
+  static int sumOf(int... v) { int r = 0; for (int one : v) r += one; return r; }
   String run() { return ""; }
 }
 `;
@@ -129,10 +190,13 @@ interface Combination {
   readonly expression: string;
 }
 
-const expressionsFor = (kind: string): readonly string[] => (kind === COMPOUND_ASSIGNMENT ? OPERANDS : EXPRESSIONS);
+const expressionsFor = (kind: string): readonly string[] =>
+  kind === COMPOUND_ASSIGNMENT ? OPERANDS : kind === KNOWN_TYPE ? OBJECTS_AND_CALLS : [...EXPRESSIONS, ...OBJECTS_AND_CALLS];
 
 const combinationsAt = (position: string, expressions: readonly string[]): readonly Combination[] =>
-  expressions.flatMap((e) => (expressions === OPERANDS ? [e] : [e, `(${e})`])).map((expression) => ({ position, expression }));
+  expressions
+    .flatMap((e) => (expressions !== OPERANDS && EXPRESSIONS.includes(e) ? [e, `(${e})`] : [e]))
+    .map((expression) => ({ position, expression }));
 
 /** A class per combination, together with the combination each line belongs to. */
 function programOf(combinations: readonly Combination[]): { source: string; combinationAt: Map<number, Combination> } {
@@ -151,7 +215,7 @@ function programOf(combinations: readonly Combination[]): { source: string; comb
     try { System.out.println(p.run() + "\\u0001"); } catch (Throwable e) { System.out.println("exception\\u0001"); }
   }
   public static void main(String[] args) {
-${combinations.map((_, i) => `    run(new Place${i}());`).join("\n")}
+${combinations.map((_, i) => `    try { run(new Place${i}()); } catch (Throwable e) { System.out.println("exception\\u0001"); }`).join("\n")}
   }
 }
 `;
@@ -205,10 +269,11 @@ async function runWhatCompiles(
 
 const runInWorkshop = async (source: string) => {
   // The analyzer has to find every error: what only the compiler rejects is not marked in the editor.
-  const { diagnostics } = analyzeProgram([{ uri: "ws:///Main.java", source }]);
+  const file = { uri: "ws:///Main.java", source };
+  const { diagnostics } = analyzeProgram([...getStdlibSources([file]), file]);
   const errorLines = diagnostics.filter((d) => d.severity === "error").map((d) => d.lineCol.start.line);
   if (errorLines.length > 0) return { errorLines, outputs: [] };
-  const res = compileAndRunJava(source, { stepBudget: 50_000_000 });
+  const res = compileAndRunJavaWithStdlib(source, { stepBudget: 50_000_000 });
   expect(res.diagnostics.filter((d) => d.severity === "error").map((d) => [d.headline, source.slice(d.span.from, d.span.to)])).toEqual([]);
   expect(res.compiled, res.stderr).toBe(true);
   // `new int[Integer.MAX_VALUE]` needs too much memory; that ends the program and cannot be caught.
@@ -246,7 +311,7 @@ describe("every expression in every position runs like in Java or is reported", 
               const inParentheses = expressions === OPERANDS ? plain : outputOf.get(`(${e})`);
               return [
                 ...(plain !== undefined ? [[e, plain]] : []),
-                ...(plain !== inParentheses ? [[`(${e})`, inParentheses ?? null]] : []),
+                ...(EXPRESSIONS.includes(e) && plain !== inParentheses ? [[`(${e})`, inParentheses ?? null]] : []),
               ] as [string, string | null][];
             }),
           );
@@ -271,10 +336,12 @@ describe("every expression in every position runs like in Java or is reported", 
       const wrong = results.filter(([c, output]) => output !== expectedOutput(c));
       expect(wrong.map(([c, output]) => ({ ...c, output, java: expectedOutput(c) ?? "does not compile" }))).toEqual([]);
       compiledInWorkshop += results.length;
+      const compiled = new Set(results.map(([c]) => c));
+      if (kind === KNOWN_TYPE) expect(all.filter((c) => expectedOutput(c) !== null && !compiled.has(c))).toEqual([]);
     });
   }
 
   it("does not simply reject everything", () => {
-    expect(compiledInWorkshop).toBeGreaterThan(4000);
+    expect(compiledInWorkshop).toBeGreaterThan(6000);
   });
 });
