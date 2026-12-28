@@ -210,6 +210,11 @@ export function normalizeModuleKind(raw: string | undefined | null): ModuleKind 
   return null;
 }
 
+/** Custom parameters are text, which people type into a form of the LMS. */
+export function isTrueParameter(raw: string | undefined): boolean {
+  return ["true", "1"].includes(raw?.trim().toLowerCase() ?? "");
+}
+
 export interface LtiPlatformRow {
   readonly id: number;
   readonly school_id: number;
@@ -254,6 +259,8 @@ export interface LtiLaunchResolutionInput {
   readonly templateSlug?: string;
   readonly continueFromSlug?: string;
   readonly moduleKind?: string;
+  /** The link is for devices that several people use, so nothing may stay on them. */
+  readonly sharedDevice?: boolean;
   readonly claimsJson?: Record<string, unknown>;
 }
 
@@ -706,6 +713,7 @@ export function resolveLtiLaunchIdentityAndBindings(
     userId: resolved.userId,
     purpose: "lti_launch",
     authMethod: input.dockKind,
+    sharedDevice: input.sharedDevice === true,
     ttlSeconds: 30,
   });
 

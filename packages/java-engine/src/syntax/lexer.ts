@@ -12,12 +12,14 @@ import {
   type TextSpan,
 } from "../contracts/index.js";
 import {
+  diagInvalidLiteral,
   diagSmartQuote,
   diagUnexpectedChar,
   diagUnterminatedChar,
   diagUnterminatedComment,
   diagUnterminatedString,
 } from "./diagnostics.js";
+import { readTextLiteral, type TextLiteralKind } from "./literals.js";
 import {
   GreenFlags,
   isTriviaKind,
@@ -404,6 +406,17 @@ export function lexJava(source: string, options: LexOptions = {}): LexResult {
     regions: [],
   };
 
+  const checkLiteral = (kind: TextLiteralKind, from: number, to: number): GreenFlagBits => {
+    const literal = source.slice(from, to);
+    const { problem } = readTextLiteral(kind, literal);
+    if (problem === null) return GreenFlags.None;
+    // Points to the line inside a text block.
+    const isInside = problem.kind === "escape" || problem.kind === "unicodeEscape";
+    const at = isInside ? from + Math.max(0, literal.indexOf(problem.text)) : from;
+    diagnostics.push(diagInvalidLiteral(uri, { from: at, to: isInside ? at + problem.text.length : to }, lineIndex, problem));
+    return GreenFlags.HasError;
+  };
+
   let pos = 0;
 
   while (pos < len) {
@@ -667,6 +680,7 @@ export function lexJava(source: string, options: LexOptions = {}): LexResult {
             flagBits |= GreenFlags.HasError;
             diagnostics.push(diagUnterminatedString(uri, { from: start, to: pos }, lineIndex, true));
           }
+          if (closed) flagBits |= checkLiteral(TokenKind.TextBlockLiteral, start, pos);
           builder.push(TokenKind.TextBlockLiteral, start, pos, flagBits);
           continue;
         }
@@ -700,6 +714,7 @@ export function lexJava(source: string, options: LexOptions = {}): LexResult {
         flagBits |= GreenFlags.HasError;
         diagnostics.push(diagUnterminatedString(uri, { from: start, to: pos }, lineIndex, false));
       }
+      if (closed) flagBits |= checkLiteral(TokenKind.StringLiteral, start, pos);
       builder.push(TokenKind.StringLiteral, start, pos, flagBits);
       continue;
     }
@@ -733,6 +748,7 @@ export function lexJava(source: string, options: LexOptions = {}): LexResult {
         flagBits |= GreenFlags.HasError;
         diagnostics.push(diagUnterminatedChar(uri, { from: start, to: pos }, lineIndex));
       }
+      if (closed) flagBits |= checkLiteral(TokenKind.CharLiteral, start, pos);
       builder.push(TokenKind.CharLiteral, start, pos, flagBits);
       continue;
     }

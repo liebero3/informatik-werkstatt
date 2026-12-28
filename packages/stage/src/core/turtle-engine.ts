@@ -20,8 +20,17 @@ export interface TurtlePoint {
   readonly y: number;
 }
 
-export interface TurtleSegment {
+/** Position in the drawing across all turtles; higher values lie on top. */
+interface TurtleDrawOrder {
   readonly seq: number;
+  /**
+   * Overrides `seq`. Needed for fills, which lie where they were begun, below their own outline,
+   * and for turtles with separate encoders, whose sequence numbers each start again.
+   */
+  readonly order?: number;
+}
+
+export interface TurtleSegment extends TurtleDrawOrder {
   readonly x1: number;
   readonly y1: number;
   readonly x2: number;
@@ -32,16 +41,14 @@ export interface TurtleSegment {
   readonly anchor?: SourceAnchor;
 }
 
-export interface TurtlePolygon {
-  readonly seq: number;
+export interface TurtlePolygon extends TurtleDrawOrder {
   readonly vertices: readonly TurtlePoint[];
   readonly rgba: number;
   readonly opacity: number;
   readonly anchor?: SourceAnchor;
 }
 
-export interface TurtleDot {
-  readonly seq: number;
+export interface TurtleDot extends TurtleDrawOrder {
   readonly x: number;
   readonly y: number;
   readonly radius: number;
@@ -50,8 +57,7 @@ export interface TurtleDot {
   readonly anchor?: SourceAnchor;
 }
 
-export interface TurtleTextItem {
-  readonly seq: number;
+export interface TurtleTextItem extends TurtleDrawOrder {
   readonly x: number;
   readonly y: number;
   readonly text: string;
@@ -71,6 +77,18 @@ export interface TurtleSnapshot {
   readonly texts: readonly TurtleTextItem[];
 }
 
+export type TurtleDrawItem = TurtleSegment | TurtlePolygon | TurtleDot | TurtleTextItem;
+
+/** Merges all drawn items into the order in which the program painted them. */
+export function turtleItemsInDrawOrder(
+  drawing: Pick<TurtleSnapshot, "segments" | "polygons" | "dots" | "texts">,
+): TurtleDrawItem[] {
+  const items: TurtleDrawItem[] = [];
+  return items
+    .concat(drawing.polygons, drawing.segments, drawing.dots, drawing.texts)
+    .sort((a, b) => (a.order ?? a.seq) - (b.order ?? b.seq));
+}
+
 export interface TurtleEngineOptions {
   readonly runId?: number;
   readonly turtleId?: number;
@@ -83,6 +101,11 @@ export interface TurtleEngineOptions {
   readonly maxBatchCommands?: number;
   readonly maxTotalCommands?: number;
   readonly onBatch?: (packet: CommandBatchPacket) => void;
+  /**
+   * Encoder shared by several turtles with distinct `turtleId`s, so that their commands stay in
+   * program order. Its owner flushes it; the run, batch and `onBatch` options above do not apply.
+   */
+  readonly encoder?: CommandBatchEncoder;
 }
 
 function normalizeDegrees(deg: number): number {
@@ -129,9 +152,9 @@ export class TurtleEngine {
   private _fillRgba = 0;
   private _fillOpacity = 1;
   private _fillVertices: TurtlePoint[] = [];
+  private _fillBeginSeq = 0;
 
   private _currentAnchor: SourceAnchor | undefined;
-  private _nextAnchorId = 0;
 
   private readonly _segments: TurtleSegment[] = [];
   private readonly _polygons: TurtlePolygon[] = [];
@@ -148,7 +171,7 @@ export class TurtleEngine {
     this._penWidth = options.initialWidth ?? 2;
     this.onBatchCallback = options.onBatch;
 
-    this.encoder = new CommandBatchEncoder({
+    this.encoder = options.encoder ?? new CommandBatchEncoder({
       runId: options.runId ?? 1,
       mode: StageMode.Turtle,
       ...(options.maxBatchCommands !== undefined
@@ -163,14 +186,14 @@ export class TurtleEngine {
       },
     });
 
-    this.encoder.emitInitStage(
+    this.anchoredEncoder.emitInitStage(
       StageMode.Turtle,
       this.width,
       this.height,
       StageOriginKind.CenterMath,
       this._bgRgba,
     );
-    this.encoder.emitTurtleSpawn(
+    this.anchoredEncoder.emitTurtleSpawn(
       this.turtleId,
       0,
       0,
@@ -240,22 +263,14 @@ export class TurtleEngine {
   setSourceAnchor(
     anchor: (Omit<SourceAnchor, "sourceId"> & { readonly sourceId?: number }) | null,
   ): this {
-    if (anchor === null) {
-      this._currentAnchor = undefined;
-      this.encoder.setSourceAnchor(null);
-      return this;
-    }
-    const sourceId = anchor.sourceId ?? this._nextAnchorId++;
-    const normalized: SourceAnchor = {
-      sourceId,
-      file: anchor.file,
-      line: anchor.line,
-      ...(anchor.col !== undefined ? { col: anchor.col } : {}),
-      ...(anchor.blockId !== undefined ? { blockId: anchor.blockId } : {}),
-    };
-    this._currentAnchor = normalized;
-    this.encoder.setSourceAnchor(normalized);
+    this._currentAnchor = this.encoder.setSourceAnchor(anchor) ?? undefined;
     return this;
+  }
+
+  /** The encoder with this turtle's anchor active; another turtle may have set its own since. */
+  private get anchoredEncoder(): CommandBatchEncoder {
+    this.encoder.setSourceAnchor(this._currentAnchor ?? null);
+    return this.encoder;
   }
 
   // --- Motion & Drawing API ---
@@ -278,7 +293,7 @@ export class TurtleEngine {
     this._heading = normalizeDegrees(
       this.headingMode === "compass" ? this._heading - deg : this._heading + deg,
     );
-    this.encoder.emitTurtleTurn(this.turtleId, prev, this._heading);
+    this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, this._heading);
     return this;
   }
 
@@ -290,7 +305,7 @@ export class TurtleEngine {
     if (!Number.isFinite(deg)) return this;
     const prev = this._heading;
     this._heading = normalizeDegrees(deg);
-    this.encoder.emitTurtleTurn(this.turtleId, prev, this._heading);
+    this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, this._heading);
     return this;
   }
 
@@ -309,7 +324,7 @@ export class TurtleEngine {
     if (this._heading !== 0) {
       const prev = this._heading;
       this._heading = 0;
-      this.encoder.emitTurtleTurn(this.turtleId, prev, 0);
+      this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, 0);
     }
     return this;
   }
@@ -346,7 +361,11 @@ export class TurtleEngine {
     this._fillRgba = this._rgba;
     this._fillOpacity = this._opacity;
     this._fillVertices = [{ x: this._x, y: this._y }];
-    this.encoder.emitTurtleFillBegin(this.turtleId, this._fillRgba, this._fillOpacity);
+    this._fillBeginSeq = this.anchoredEncoder.emitTurtleFillBegin(
+      this.turtleId,
+      this._fillRgba,
+      this._fillOpacity,
+    );
     return this;
   }
 
@@ -355,7 +374,7 @@ export class TurtleEngine {
     this._filling = false;
     const vertices = this._fillVertices.slice();
     this._fillVertices = [];
-    const seq = this.encoder.emitTurtleFillEnd(
+    const seq = this.anchoredEncoder.emitTurtleFillEnd(
       this.turtleId,
       this._fillRgba,
       this._fillOpacity,
@@ -364,6 +383,7 @@ export class TurtleEngine {
     if (vertices.length >= 3) {
       this._polygons.push({
         seq,
+        order: this._fillBeginSeq,
         vertices,
         rgba: this._fillRgba,
         opacity: this._fillOpacity,
@@ -375,7 +395,7 @@ export class TurtleEngine {
 
   dot(radius = 4): this {
     if (!Number.isFinite(radius) || radius <= 0) return this;
-    const seq = this.encoder.emitTurtleDot(
+    const seq = this.anchoredEncoder.emitTurtleDot(
       this.turtleId,
       this._x,
       this._y,
@@ -425,7 +445,7 @@ export class TurtleEngine {
     this._heading = normalizeDegrees(
       this.headingMode === "compass" ? this._heading - totalTurnDeg : this._heading + totalTurnDeg,
     );
-    this.encoder.emitTurtleTurn(this.turtleId, prev, this._heading);
+    this.anchoredEncoder.emitTurtleTurn(this.turtleId, prev, this._heading);
     return this;
   }
 
@@ -435,7 +455,7 @@ export class TurtleEngine {
 
   write(text: string, fontSize = 16): this {
     const size = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
-    const seq = this.encoder.emitTurtleText(
+    const seq = this.anchoredEncoder.emitTurtleText(
       this.turtleId,
       this._x,
       this._y,
@@ -460,7 +480,7 @@ export class TurtleEngine {
   setSpeed(n: number): this {
     if (Number.isFinite(n)) {
       this._speed = Math.max(0, Math.min(10, n));
-      this.encoder.emitTurtleStyle(
+      this.anchoredEncoder.emitTurtleStyle(
         this.turtleId,
         this._avatar,
         this._visible,
@@ -473,7 +493,7 @@ export class TurtleEngine {
 
   instant(enabled: boolean): this {
     this._instant = Boolean(enabled);
-    this.encoder.emitTurtleStyle(
+    this.anchoredEncoder.emitTurtleStyle(
       this.turtleId,
       this._avatar,
       this._visible,
@@ -493,7 +513,7 @@ export class TurtleEngine {
     this._texts.length = 0;
     this._filling = false;
     this._fillVertices = [];
-    this.encoder.emitClear(this._bgRgba);
+    this.anchoredEncoder.emitClear(this._bgRgba);
     return this;
   }
 
@@ -543,7 +563,7 @@ export class TurtleEngine {
     this._x = nx;
     this._y = ny;
 
-    const seq = this.encoder.emitTurtleMove(
+    const seq = this.anchoredEncoder.emitTurtleMove(
       this.turtleId,
       x1,
       y1,
@@ -689,8 +709,11 @@ function snapshotFromCommands(commands: Iterable<DecodedStageCommand>): TurtleSn
   const polygons: TurtlePolygon[] = [];
   const dots: TurtleDot[] = [];
   const texts: TurtleTextItem[] = [];
+  const fillBeginOrders = new Map<number, number>();
+  let order = 0;
 
   for (const cmd of commands) {
+    order++;
     switch (cmd.op) {
       case StageOpCode.InitStage:
         width = cmd.width;
@@ -708,6 +731,7 @@ function snapshotFromCommands(commands: Iterable<DecodedStageCommand>): TurtleSn
         if (cmd.penDown) {
           segments.push({
             seq: cmd.seq,
+            order,
             x1: cmd.x1,
             y1: cmd.y1,
             x2: cmd.x2,
@@ -719,10 +743,14 @@ function snapshotFromCommands(commands: Iterable<DecodedStageCommand>): TurtleSn
           });
         }
         break;
+      case StageOpCode.TurtleFillBegin:
+        fillBeginOrders.set(cmd.turtleId, order);
+        break;
       case StageOpCode.TurtleFillEnd:
         if (cmd.vertices.length >= 3) {
           polygons.push({
             seq: cmd.seq,
+            order: fillBeginOrders.get(cmd.turtleId) ?? order,
             vertices: cmd.vertices,
             rgba: cmd.rgba,
             opacity: cmd.opacity,
@@ -733,6 +761,7 @@ function snapshotFromCommands(commands: Iterable<DecodedStageCommand>): TurtleSn
       case StageOpCode.TurtleDot:
         dots.push({
           seq: cmd.seq,
+          order,
           x: cmd.x,
           y: cmd.y,
           radius: cmd.radius,
@@ -744,6 +773,7 @@ function snapshotFromCommands(commands: Iterable<DecodedStageCommand>): TurtleSn
       case StageOpCode.TurtleText:
         texts.push({
           seq: cmd.seq,
+          order,
           x: cmd.x,
           y: cmd.y,
           text: cmd.text,
@@ -759,6 +789,26 @@ function snapshotFromCommands(commands: Iterable<DecodedStageCommand>): TurtleSn
   }
 
   return { width, height, bgRgba, segments, polygons, dots, texts };
+}
+
+/** Rejects malformed or non-finite geometry, which must not reach the exported SVG. */
+function isDrawable(item: TurtleDrawItem): boolean {
+  if ("vertices" in item) {
+    return (
+      item.vertices.length >= 3 &&
+      item.vertices.every((v) => Number.isFinite(v.x) && Number.isFinite(v.y))
+    );
+  }
+  if ("x1" in item) {
+    return [item.x1, item.y1, item.x2, item.y2, item.width].every(Number.isFinite) && item.width > 0;
+  }
+  const size = "radius" in item ? item.radius : item.fontSize;
+  return [item.x, item.y, size].every(Number.isFinite) && size > 0;
+}
+
+function opacityAttr(paint: "fill" | "stroke", item: TurtleDrawItem): string {
+  const alpha = clamp01((unpackRgba(item.rgba).a / 255) * clamp01(item.opacity));
+  return alpha < 1 ? ` ${paint}-opacity="${fmtNum(alpha, 3)}"` : "";
 }
 
 /**
@@ -826,44 +876,48 @@ export function exportTurtleSvg(
     );
   }
 
-  // Filled polygons (world +y up -> SVG -y); skip malformed non-finite polygons
-  for (const poly of snap.polygons) {
-    if (
-      poly.vertices.length < 3 ||
-      poly.vertices.some((v) => !Number.isFinite(v.x) || !Number.isFinite(v.y))
-    ) {
+  const items = turtleItemsInDrawOrder(snap).filter(isDrawable);
+  let i = 0;
+  while (i < items.length) {
+    const item = items[i]!;
+    i++;
+
+    // Filled polygon (world +y up -> SVG -y)
+    if ("vertices" in item) {
+      const pts = item.vertices
+        .map((v) => `${fmtNum(v.x, precision)},${fmtNum(-v.y, precision)}`)
+        .join(" ");
+      lines.push(
+        `  <polygon points="${pts}" fill="${rgbaToHex(item.rgba)}"${opacityAttr("fill", item)} />`,
+      );
       continue;
     }
-    const pts = poly.vertices
-      .map((v) => `${fmtNum(v.x, precision)},${fmtNum(-v.y, precision)}`)
-      .join(" ");
-    const alpha = clamp01((unpackRgba(poly.rgba).a / 255) * clamp01(poly.opacity));
-    const opacityAttr = alpha < 1 ? ` fill-opacity="${fmtNum(alpha, 3)}"` : "";
-    lines.push(`  <polygon points="${pts}" fill="${rgbaToHex(poly.rgba)}"${opacityAttr} />`);
-  }
 
-  // Segments grouped into contiguous polylines when stroke style matches; skip non-finite segments
-  const validSegments = snap.segments.filter(
-    (s) =>
-      Number.isFinite(s.x1) &&
-      Number.isFinite(s.y1) &&
-      Number.isFinite(s.x2) &&
-      Number.isFinite(s.y2) &&
-      Number.isFinite(s.width) &&
-      s.width > 0,
-  );
-  let i = 0;
-  while (i < validSegments.length) {
-    const first = validSegments[i]!;
+    // Text (strictly XML-escaped!)
+    if ("text" in item) {
+      lines.push(
+        `  <text x="${fmtNum(item.x, precision)}" y="${fmtNum(-item.y, precision)}" font-family="sans-serif" font-size="${fmtNum(item.fontSize, precision)}" fill="${rgbaToHex(item.rgba)}"${opacityAttr("fill", item)}>${escapeXml(item.text)}</text>`,
+      );
+      continue;
+    }
+
+    if ("radius" in item) {
+      lines.push(
+        `  <circle cx="${fmtNum(item.x, precision)}" cy="${fmtNum(-item.y, precision)}" r="${fmtNum(item.radius, precision)}" fill="${rgbaToHex(item.rgba)}"${opacityAttr("fill", item)} />`,
+      );
+      continue;
+    }
+
+    // Directly following segments form one polyline while they connect and share their stroke style
     const pts: TurtlePoint[] = [
-      { x: first.x1, y: first.y1 },
-      { x: first.x2, y: first.y2 },
+      { x: item.x1, y: item.y1 },
+      { x: item.x2, y: item.y2 },
     ];
-    let j = i + 1;
-    while (j < validSegments.length) {
-      const prev = validSegments[j - 1]!;
-      const curr = validSegments[j]!;
+    let prev = item;
+    while (i < items.length) {
+      const curr = items[i]!;
       const contiguous =
+        "x1" in curr &&
         Math.abs(prev.x2 - curr.x1) < 1e-4 &&
         Math.abs(prev.y2 - curr.y1) < 1e-4 &&
         prev.rgba === curr.rgba &&
@@ -871,51 +925,24 @@ export function exportTurtleSvg(
         prev.opacity === curr.opacity;
       if (!contiguous) break;
       pts.push({ x: curr.x2, y: curr.y2 });
-      j++;
+      prev = curr;
+      i++;
     }
 
-    const alpha = clamp01((unpackRgba(first.rgba).a / 255) * clamp01(first.opacity));
-    const opacityAttr = alpha < 1 ? ` stroke-opacity="${fmtNum(alpha, 3)}"` : "";
-    const strokeHex = rgbaToHex(first.rgba);
-    const strokeW = fmtNum(first.width, precision);
-
+    const strokeHex = rgbaToHex(item.rgba);
+    const strokeW = fmtNum(item.width, precision);
     if (pts.length === 2) {
       lines.push(
-        `  <line x1="${fmtNum(pts[0]!.x, precision)}" y1="${fmtNum(-pts[0]!.y, precision)}" x2="${fmtNum(pts[1]!.x, precision)}" y2="${fmtNum(-pts[1]!.y, precision)}" stroke="${strokeHex}" stroke-width="${strokeW}" stroke-linecap="round"${opacityAttr} />`,
+        `  <line x1="${fmtNum(pts[0]!.x, precision)}" y1="${fmtNum(-pts[0]!.y, precision)}" x2="${fmtNum(pts[1]!.x, precision)}" y2="${fmtNum(-pts[1]!.y, precision)}" stroke="${strokeHex}" stroke-width="${strokeW}" stroke-linecap="round"${opacityAttr("stroke", item)} />`,
       );
     } else {
       const pointStr = pts
         .map((p) => `${fmtNum(p.x, precision)},${fmtNum(-p.y, precision)}`)
         .join(" ");
       lines.push(
-        `  <polyline points="${pointStr}" fill="none" stroke="${strokeHex}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"${opacityAttr} />`,
+        `  <polyline points="${pointStr}" fill="none" stroke="${strokeHex}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"${opacityAttr("stroke", item)} />`,
       );
     }
-    i = j;
-  }
-
-  // Dots
-  for (const d of snap.dots) {
-    if (!Number.isFinite(d.x) || !Number.isFinite(d.y) || !Number.isFinite(d.radius) || d.radius <= 0) {
-      continue;
-    }
-    const alpha = clamp01((unpackRgba(d.rgba).a / 255) * clamp01(d.opacity));
-    const opacityAttr = alpha < 1 ? ` fill-opacity="${fmtNum(alpha, 3)}"` : "";
-    lines.push(
-      `  <circle cx="${fmtNum(d.x, precision)}" cy="${fmtNum(-d.y, precision)}" r="${fmtNum(d.radius, precision)}" fill="${rgbaToHex(d.rgba)}"${opacityAttr} />`,
-    );
-  }
-
-  // Texts (strictly XML-escaped!)
-  for (const t of snap.texts) {
-    if (!Number.isFinite(t.x) || !Number.isFinite(t.y) || !Number.isFinite(t.fontSize) || t.fontSize <= 0) {
-      continue;
-    }
-    const alpha = clamp01((unpackRgba(t.rgba).a / 255) * clamp01(t.opacity));
-    const opacityAttr = alpha < 1 ? ` fill-opacity="${fmtNum(alpha, 3)}"` : "";
-    lines.push(
-      `  <text x="${fmtNum(t.x, precision)}" y="${fmtNum(-t.y, precision)}" font-family="sans-serif" font-size="${fmtNum(t.fontSize, precision)}" fill="${rgbaToHex(t.rgba)}"${opacityAttr}>${escapeXml(t.text)}</text>`,
-    );
   }
 
   lines.push("</svg>");

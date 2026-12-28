@@ -8,7 +8,9 @@ import {
 } from "@oide/sql-engine/grader-node";
 import {
   MAX_GRADE_PAYLOAD_BYTES,
+  NO_TESTS_DE,
   redactHiddenTestResults,
+  resultWithoutTests,
   usesHiddenTests,
   type NonSqliteGradeRequest,
   type SqlGradeRequest,
@@ -131,6 +133,8 @@ export function resolveGraderDistPaths(workerEntryOverride?: string): GraderDist
  * - `--allow-fs-read=<path>` (read-only built `dist/` & package metadata; ZERO `--allow-fs-write`)
  * - `--disallow-code-generation-from-strings` (blocks `eval` & `new Function` at V8 level)
  * - `--no-experimental-sqlite` (physically removes `node:sqlite`)
+ * - `--max-semi-space-size`, `--max-old-space-size` (MiB): without them V8 rather grows than cleans up,
+ *   and a correct solution can reach the limit for `VmRSS`. A program that keeps on allocating still does.
  */
 export function buildHardenedWorkerArgs(
   paths: Pick<GraderDistPaths, "readAllowList" | "workerEntryPath">,
@@ -143,6 +147,8 @@ export function buildHardenedWorkerArgs(
   args.push(
     "--disallow-code-generation-from-strings",
     "--no-experimental-sqlite",
+    "--max-semi-space-size=8",
+    "--max-old-space-size=256",
     ...extraArgs,
     paths.workerEntryPath,
   );
@@ -356,6 +362,21 @@ export class UnifiedGraderService {
         };
       }
 
+      if (iso.report.datasets.some((ds) => ds.hidden && ds.referenceFailed === true)) {
+        return {
+          ok: false,
+          engine: "sql",
+          passed: false,
+          summary: "Ungültiger versteckter Test.",
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          tests: [],
+          durationMs: Math.round(iso.durationMs),
+          errorCode: "hidden_tests_invalid",
+        };
+      }
+
       const rawTests: UnifiedGraderTestResult[] = iso.report.datasets.map((ds) => {
         if (ds.hidden) {
           return {
@@ -401,7 +422,7 @@ export class UnifiedGraderService {
       };
     }
 
-    // Fallback: isolated SQL execution check when no referenceSql/datasets are supplied
+    // Without a reference solution, only find out whether the query runs.
     const exec = await executeSqlInLockdown(
       {
         sql: request.studentSql,
@@ -435,30 +456,15 @@ export class UnifiedGraderService {
       };
     }
 
-    const queryPassed = exec.payload.result.error === undefined;
-    return {
-      ok: true,
-      engine: "sql",
-      passed: queryPassed,
-      summary: queryPassed
-        ? `SQL-Abfrage erfolgreich ausgeführt (${exec.payload.result.rowCount} Zeilen).`
-        : "SQL-Abfrage fehlgeschlagen.",
-      totalTests: 1,
-      passedTests: queryPassed ? 1 : 0,
-      failedTests: queryPassed ? 0 : 1,
-      tests: [
-        {
-          name: "SQL-Ausführung",
-          hidden: false,
-          passed: queryPassed,
-          status: queryPassed ? "passed" : "error",
-          ...(exec.payload.result.error !== undefined
-            ? { message: exec.payload.result.error }
-            : {}),
-        },
-      ],
+    const { error, rowCount } = exec.payload.result;
+    return resultWithoutTests("sql", {
+      summary:
+        error === undefined
+          ? `Deine Abfrage läuft ohne Fehler (${rowCount} ${rowCount === 1 ? "Zeile" : "Zeilen"}). ${NO_TESTS_DE}`
+          : "Deine Abfrage enthält einen Fehler.",
+      ...(error !== undefined ? { diagnostics: [{ severity: "error", message: error }] } : {}),
       durationMs: Math.round(exec.durationMs),
-    };
+    });
   }
 
   private gradeNonSqlite(request: NonSqliteGradeRequest): Promise<UnifiedGradeResponse> {
@@ -508,10 +514,13 @@ export class UnifiedGraderService {
         errorMessage: message,
       });
 
-      const timeoutTimer = setTimeout(() => {
-        killedReason = "timeout";
+      /** The first reason counts: a killed worker can take a while to end. */
+      const kill = (reason: "timeout" | "oom" | "output_limit"): void => {
+        killedReason ??= reason;
         child.kill("SIGKILL");
-      }, timeoutMs);
+      };
+
+      const timeoutTimer = setTimeout(() => kill("timeout"), timeoutMs);
 
       const rssTimer = setInterval(() => {
         if (child.pid === undefined) {
@@ -519,8 +528,7 @@ export class UnifiedGraderService {
         }
         const rssBytes = readLinuxProcessRssBytes(child.pid);
         if (rssBytes !== null && rssBytes > this.maxRssBytes) {
-          killedReason = "oom";
-          child.kill("SIGKILL");
+          kill("oom");
         }
       }, this.rssPollIntervalMs);
 
@@ -529,8 +537,7 @@ export class UnifiedGraderService {
           return;
         }
         if (stdoutBytes + chunk.length > this.maxStdoutBytes) {
-          killedReason = "output_limit";
-          child.kill("SIGKILL");
+          kill("output_limit");
           return;
         }
         stdoutBytes += chunk.length;
@@ -553,6 +560,17 @@ export class UnifiedGraderService {
 
       child.on("close", (code, signal) => {
         const durationMs = Math.max(0, Math.round(performance.now() - start));
+        const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+
+        // V8 reports the full heap first and then needs time to end, so the time limit may come second.
+        if (
+          (killedReason === null || killedReason === "timeout") &&
+          stdoutBytes === 0 &&
+          stderrText.includes("JavaScript heap out of memory")
+        ) {
+          finish(makeError("oom", "Grader worker reached the heap limit of V8 and ended itself."));
+          return;
+        }
 
         if (killedReason === "timeout") {
           finish(
@@ -586,7 +604,6 @@ export class UnifiedGraderService {
 
         const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
         if (stdoutText.length === 0) {
-          const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
           finish(
             makeError(
               "crashed",

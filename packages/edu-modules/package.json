@@ -21,6 +21,10 @@
       "types": "./dist/struktogramm/StruktogrammRenderer.d.ts",
       "import": "./dist/struktogramm/StruktogrammRenderer.js"
     },
+    "./struktogramm/doc": {
+      "types": "./dist/struktogramm/struktogramm-doc.d.ts",
+      "import": "./dist/struktogramm/struktogramm-doc.js"
+    },
     "./sql": {
       "types": "./dist/sql/index.d.ts",
       "import": "./dist/sql/index.js"
@@ -45,6 +49,11 @@
       "types": "./dist/blocks/index.d.ts",
       "import": "./dist/blocks/index.js"
     },
+    "./blocks/core": {
+      "types": "./dist/blocks/core.d.ts",
+      "import": "./dist/blocks/core.js"
+    },
+    "./blocks/blocks.css": "./src/blocks/blocks.css",
     "./web": {
       "types": "./dist/web/index.d.ts",
       "import": "./dist/web/index.js"
@@ -52,6 +61,10 @@
     "./python": {
       "types": "./dist/python/index.d.ts",
       "import": "./dist/python/index.js"
+    },
+    "./workers/java-exec": {
+      "types": "./dist/workers/java-exec.worker.d.ts",
+      "import": "./dist/workers/java-exec.worker.js"
     }
   },
   "scripts": {

@@ -130,13 +130,13 @@ export class KeepaliveBudgetScheduler {
   }
 
   /**
-   * Executes a `pagehide` flush burst:
+   * Decides what a `pagehide` flush burst would send, without sending anything:
    * 1. Drops every `"gui_state"` item unconditionally.
    * 2. Sorts `"exam_code"` before `"practice_code"` (preserving relative order within each class).
    * 3. Uses native bypass when `nativeAdapter.isAvailable()` is true (no 56 KiB cap).
-   * 4. Otherwise packs requests within `maxBytes` (default 56 KiB) and dispatches via `sendKeepalive`.
+   * 4. Otherwise packs requests within `maxBytes` (default 56 KiB).
    */
-  async flushPagehide(items: readonly KeepaliveItem[]): Promise<KeepaliveFlushResult> {
+  planPagehide(items: readonly KeepaliveItem[]): KeepaliveFlushResult {
     const droppedGuiState: KeepaliveItem[] = [];
     const eligible: KeepaliveItem[] = [];
 
@@ -150,44 +150,47 @@ export class KeepaliveBudgetScheduler {
 
     eligible.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority));
 
-    if (this.nativeAdapter?.isAvailable() === true) {
-      let bytesUsed = 0;
-      for (const item of eligible) {
-        bytesUsed += this.estimateItemBytes(item);
-      }
-      if (eligible.length > 0) {
-        await this.nativeAdapter.flushOnPagehide(eligible);
-      }
-      return {
-        sent: eligible,
-        droppedByBudget: [],
-        droppedGuiState,
-        bytesUsed,
-        usedNativeBypass: true,
-      };
-    }
-
+    const usedNativeBypass = this.nativeAdapter?.isAvailable() === true;
     const sent: KeepaliveItem[] = [];
     const droppedByBudget: KeepaliveItem[] = [];
-    const dispatches: Promise<void>[] = [];
     let bytesUsed = 0;
-
-    // Kick off ALL within-budget keepalive requests synchronously inside the pagehide turn.
     for (const item of eligible) {
       const cost = this.estimateItemBytes(item);
-      if (bytesUsed + cost <= this.maxBytes) {
+      if (usedNativeBypass || bytesUsed + cost <= this.maxBytes) {
         bytesUsed += cost;
         sent.push(item);
-        try {
-          const maybePromise = this.sendKeepaliveFn(item);
-          if (maybePromise !== undefined) {
-            dispatches.push(Promise.resolve(maybePromise));
-          }
-        } catch {
-          // Never let a single synchronous send error block remaining pagehide requests.
-        }
       } else {
         droppedByBudget.push(item);
+      }
+    }
+
+    return { sent, droppedByBudget, droppedGuiState, bytesUsed, usedNativeBypass };
+  }
+
+  /**
+   * Executes a `pagehide` flush burst as decided by `planPagehide`, through the native
+   * bridge or via `sendKeepalive`.
+   */
+  async flushPagehide(items: readonly KeepaliveItem[]): Promise<KeepaliveFlushResult> {
+    const plan = this.planPagehide(items);
+
+    if (plan.usedNativeBypass) {
+      if (plan.sent.length > 0) {
+        await this.nativeAdapter?.flushOnPagehide(plan.sent);
+      }
+      return plan;
+    }
+
+    // Kick off ALL within-budget keepalive requests synchronously inside the pagehide turn.
+    const dispatches: Promise<void>[] = [];
+    for (const item of plan.sent) {
+      try {
+        const maybePromise = this.sendKeepaliveFn(item);
+        if (maybePromise !== undefined) {
+          dispatches.push(Promise.resolve(maybePromise));
+        }
+      } catch {
+        // Never let a single synchronous send error block remaining pagehide requests.
       }
     }
 
@@ -195,12 +198,6 @@ export class KeepaliveBudgetScheduler {
       await Promise.allSettled(dispatches);
     }
 
-    return {
-      sent,
-      droppedByBudget,
-      droppedGuiState,
-      bytesUsed,
-      usedNativeBypass: false,
-    };
+    return plan;
   }
 }

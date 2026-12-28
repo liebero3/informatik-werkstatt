@@ -265,6 +265,7 @@ export function StageViewport({
       showGrid,
       showProtractor,
       showGhostPath,
+      createCanvas: () => document.createElement("canvas") as unknown as CanvasLike,
     });
     rendererRef.current = renderer;
 
@@ -342,6 +343,18 @@ export function StageViewport({
     };
   }, []);
 
+  // Sync overlay flags (before the packets, so mounting does not paint a finished drawing twice)
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (renderer === null) {
+      return;
+    }
+    renderer.showGrid = showGrid;
+    renderer.showProtractor = showProtractor;
+    renderer.showGhostPath = showGhostPath;
+    renderer.render();
+  }, [showGhostPath, showGrid, showProtractor]);
+
   // Apply packets whenever they change
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -351,9 +364,7 @@ export function StageViewport({
     setIsPlaying(false);
     setSelectedAnchor(null);
     renderer.reset();
-    for (const pkt of activePackets) {
-      renderer.applyBatch(pkt);
-    }
+    renderer.applyBatches(activePackets);
     const total = renderer.history.maxSeq;
     setMaxSeq(total);
     setCurrentSeq(total);
@@ -373,18 +384,6 @@ export function StageViewport({
     renderer.seekToSeq(clamped);
     setCurrentSeq(clamped);
   }, [activePackets, seekSeq]);
-
-  // Sync overlay flags
-  useEffect(() => {
-    const renderer = rendererRef.current;
-    if (renderer === null) {
-      return;
-    }
-    renderer.showGrid = showGrid;
-    renderer.showProtractor = showProtractor;
-    renderer.showGhostPath = showGhostPath;
-    renderer.render();
-  }, [showGhostPath, showGrid, showProtractor]);
 
   const seekTo = useCallback((seq: number) => {
     const renderer = rendererRef.current;
@@ -638,6 +637,7 @@ export function StageViewport({
         aria-label="Bühnen-Werkzeugleiste"
         style={{
           display: "flex",
+          flexShrink: 0,
           flexWrap: useCompactToolbar ? "nowrap" : "nowrap",
           alignItems: "center",
           gap: "6px",
@@ -731,11 +731,13 @@ export function StageViewport({
         ref={containerRef}
         style={{
           display: activeToolView === "stage" ? "block" : "none",
-          flex: "1 1 auto",
+          // Basis 0, not auto: otherwise the pixel height of the canvas counts as content, squeezes
+          // the toolbars and needs several resizes, each with a full repaint, to settle
+          flex: "1 1 0",
           minHeight: "100px",
           position: "relative",
           overflow: "hidden",
-          background: "#0f172a",
+          background: "var(--oide-surface-sunken)",
           touchAction: "pan-y",
         }}
       >
@@ -759,6 +761,7 @@ export function StageViewport({
         aria-label="Zeitachsen-Steuerung"
         style={{
           display: activeToolView === "stage" ? "flex" : "none",
+          flexShrink: 0,
           flexWrap: useCompactToolbar ? "wrap" : "nowrap",
           alignItems: "center",
           gap: "6px",

@@ -9,7 +9,6 @@
  */
 
 import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const INPUT_STREAM_JAVA_SOURCE = `public class InputStream {
   public InputStream() {
@@ -17,7 +16,7 @@ export const INPUT_STREAM_JAVA_SOURCE = `public class InputStream {
 }
 `;
 
-export const SCANNER_JAVA_SOURCE = `public class Scanner {
+export const SCANNER_JAVA_SOURCE = `public final class Scanner {
   private String buf;
   private int pos;
   private boolean isStream;
@@ -26,7 +25,7 @@ export const SCANNER_JAVA_SOURCE = `public class Scanner {
   private int tokenStart;
   private int tokenEnd;
 
-  public Scanner(InputStream source) {
+  public Scanner(java.io.InputStream source) {
     if (source == null) {
       OideInput.throwNullPointer("source");
     }
@@ -249,22 +248,9 @@ export const SCANNER_JAVA_SOURCE = `public class Scanner {
 }
 `;
 
-export function getScannerStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const declaredTypes = extractDeclaredTypeNames(userFiles);
-  const sources: SourceFileInput[] = [];
-  if (!declaredTypes.has("InputStream")) {
-    sources.push({
-      uri: "stdlib:///io/InputStream.java",
-      source: INPUT_STREAM_JAVA_SOURCE,
-    });
-  }
-  if (!declaredTypes.has("Scanner")) {
-    sources.push({
-      uri: "stdlib:///util/Scanner.java",
-      source: SCANNER_JAVA_SOURCE,
-    });
-  }
-  return sources;
+export function getScannerStdlibSources(): readonly SourceFileInput[] {
+  return [
+    { uri: "stdlib:///io/InputStream.java", source: INPUT_STREAM_JAVA_SOURCE },
+    { uri: "stdlib:///util/Scanner.java", source: SCANNER_JAVA_SOURCE },
+  ];
 }

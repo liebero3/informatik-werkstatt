@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId } from "@oide/contracts";
 import { ForeignDomHost } from "@oide/ui";
 import "struktolab/renderer";
 import type { StruktolabRendererElement } from "struktolab/renderer";
+import { UnreadableStruktogramm } from "./UnreadableStruktogramm.js";
 import {
   parseStruktogrammDocument,
   type StruktogrammDocument,
@@ -114,14 +115,8 @@ export function StruktogrammRenderer({
 
   const parsed = useMemo(() => parseStruktogrammDocument(value), [value]);
   const doc = parsed.ok ? parsed.doc : parsed.fallback;
-  const docRef = useRef<StruktogrammDocument>(doc);
-  docRef.current = doc;
-
-  const themeRef = useRef<ThemeId>(theme);
-  themeRef.current = theme;
-
-  const pseudocodeLockRef = useRef<boolean>(pseudocodeLock);
-  pseudocodeLockRef.current = pseudocodeLock;
+  /** A valid `value` that `struktolab` still could not draw. */
+  const [failedValue, setFailedValue] = useState<string | null>(null);
 
   const forwardedCssVars = THEME_CSS_VARS[theme];
 
@@ -129,20 +124,36 @@ export function StruktogrammRenderer({
     const el = document.createElement("struktolab-renderer") as StruktolabRendererElement;
     container.replaceChildren(el);
     elementRef.current = el;
-    applyDocToRenderer(el, docRef.current, themeRef.current, pseudocodeLockRef.current);
 
     return () => {
       elementRef.current = null;
     };
   }, []);
 
+  // Also draws the first document: the host has mounted the element by then.
   useEffect(() => {
     const el = elementRef.current;
     if (el === null) {
       return;
     }
-    applyDocToRenderer(el, doc, theme, pseudocodeLock);
-  }, [doc, pseudocodeLock, theme]);
+    try {
+      applyDocToRenderer(el, doc, theme, pseudocodeLock);
+    } catch (err: unknown) {
+      console.error("Struktogramm could not be loaded", err);
+      // The element still draws its tree once more when it initializes itself.
+      el.tree = null;
+      setFailedValue(value);
+    }
+  }, [doc, pseudocodeLock, theme, value]);
+
+  if (!parsed.ok || value === failedValue) {
+    return (
+      <UnreadableStruktogramm
+        value={value}
+        {...(className !== undefined ? { className } : {})}
+      />
+    );
+  }
 
   return (
     <ForeignDomHost

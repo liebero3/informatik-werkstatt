@@ -6,6 +6,8 @@
  * zero `node:*` imports.
  */
 
+import { LineTableBuilder, type FunctionLineTable, type SourceStepPoint } from "./line-table.js";
+
 export const ValueTag = {
   UNINIT: 0,
   INT: 1,
@@ -117,6 +119,8 @@ export const OpCode = {
   RET_VOID: 92,
   CALL_HOST: 93,
   HALT: 94,
+  /** Throws the exception object in `a`; `null` throws a `NullPointerException`. */
+  THROW: 95,
 } as const;
 
 export type OpCodeValue = (typeof OpCode)[keyof typeof OpCode];
@@ -211,12 +215,28 @@ export interface ClassDescriptor {
   readonly fieldKinds: readonly FieldKindValue[];
 }
 
+/**
+ * Code that takes over when an instruction in `fromPc <= pc < toPc` throws. The table is only
+ * searched when something is thrown, so `try` costs nothing while nothing goes wrong.
+ */
+export interface ExceptionHandler {
+  readonly fromPc: number;
+  readonly toPc: number;
+  readonly handlerPc: number;
+  /** Register that receives the exception object. */
+  readonly reg: number;
+  /** Classes the handler catches; `null` catches everything (`finally`). */
+  readonly classIds: ReadonlySet<number> | null;
+}
+
 export interface FunctionCode {
   readonly id: number;
   readonly name: string;
   readonly paramCount: number;
   readonly maxRegs: number;
   readonly code: Uint32Array;
+  /** The first matching entry counts: inner `try` statements come before outer ones. */
+  readonly handlers?: readonly ExceptionHandler[];
 }
 
 export interface CompiledProgram {
@@ -241,7 +261,9 @@ export class FunctionBuilder {
   private readonly code: number[] = [];
   private readonly labels: (number | undefined)[] = [];
   private readonly fixups: PendingFixup[] = [];
-  private readonly id: number;
+  private readonly lineTable = new LineTableBuilder();
+  private readonly handlers: ExceptionHandler[] = [];
+  readonly id: number;
   private readonly name: string;
   private readonly paramCount: number;
   private maxRegs: number;
@@ -255,6 +277,40 @@ export class FunctionBuilder {
 
   get currentPc(): number {
     return this.code.length;
+  }
+
+  /** Source line of the instructions emitted next (`0` = none). */
+  get sourceLine(): number {
+    return this.lineTable.line;
+  }
+
+  setSourceLine(file: number, line: number): void {
+    this.lineTable.setLine(this.code.length, file, line);
+  }
+
+  /** Marks the next instruction as a place where the debugger can stop; see `SourceStepPoint`. */
+  markStep(file: number, line: number, kind: SourceStepPoint["kind"]): void {
+    this.lineTable.addStep(this.code.length, file, line, kind);
+  }
+
+  /**
+   * Notes that the last instruction only stores the result of a call in `reg`, where nobody
+   * reads it. Does nothing if no such instruction was emitted since `fromPc`.
+   */
+  markDroppedResult(fromPc: number, reg: number): void {
+    const pc = this.code.length - 1;
+    const word = this.code[pc] ?? 0;
+    if (pc >= fromPc && (word & 0xff) === OpCode.MOV && ((word >>> 8) & 0xff) === reg) {
+      this.lineTable.addIdle(pc);
+    }
+  }
+
+  markFromSource(): void {
+    this.lineTable.fromSource = true;
+  }
+
+  buildLineTable(): FunctionLineTable {
+    return this.lineTable.build();
   }
 
   ensureRegs(count: number): void {
@@ -308,6 +364,7 @@ export class FunctionBuilder {
   emitJmp(labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeSAx(OpCode.JMP, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "sAx" });
     return this;
   }
@@ -315,6 +372,7 @@ export class FunctionBuilder {
   emitJmpIfZero(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_ZERO, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }
@@ -322,6 +380,7 @@ export class FunctionBuilder {
   emitJmpIfNz(reg: number, labelId: number): this {
     const pc = this.code.length;
     this.code.push(encodeAsBx(OpCode.JMP_IF_NZ, reg, 0));
+    this.lineTable.addIdle(pc);
     this.fixups.push({ pc, labelId, kind: "AsBx" });
     return this;
   }
@@ -344,6 +403,11 @@ export class FunctionBuilder {
     this.code.push(encodeABC(op, regA, regB, 0));
     this.fixups.push({ pc, labelId, kind: "s8C" });
     return this;
+  }
+
+  /** Handlers added first are asked first. */
+  addHandler(handler: ExceptionHandler): void {
+    if (handler.fromPc < handler.toPc) this.handlers.push(handler);
   }
 
   build(): FunctionCode {
@@ -383,6 +447,7 @@ export class FunctionBuilder {
       paramCount: this.paramCount,
       maxRegs: this.maxRegs,
       code: resolved,
+      ...(this.handlers.length > 0 ? { handlers: this.handlers } : {}),
     };
   }
 }
@@ -433,6 +498,11 @@ export class ProgramBuilder {
   setHostFunctionCount(count: number): this {
     this.hostFunctionCount = count;
     return this;
+  }
+
+  /** Line tables of all functions, indexed by function id. */
+  buildLineTables(): readonly FunctionLineTable[] {
+    return this.functions.map((f) => f.buildLineTable());
   }
 
   build(): CompiledProgram {
@@ -614,6 +684,7 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
         case OpCode.LOAD_NULL:
         case OpCode.RET:
         case OpCode.HALT:
+        case OpCode.THROW:
           checkReg(pc, a, "a");
           break;
 
@@ -806,18 +877,31 @@ export function verifyProgram(program: CompiledProgram): VerificationResult {
       }
     }
 
+    for (const handler of fn.handlers ?? []) {
+      const { fromPc, toPc, handlerPc } = handler;
+      if (fromPc < 0 || fromPc >= toPc || toPc > code.length || handlerPc < 0 || handlerPc >= code.length) {
+        errors.push({
+          functionId: fid,
+          pc: handlerPc,
+          message: `Exception handler [${fromPc}, ${toPc}) -> ${handlerPc} out of bounds [0, ${code.length})`,
+        });
+      }
+      checkReg(handlerPc, handler.reg, "handler");
+    }
+
     const lastPc = code.length - 1;
     const lastOp = decodeOp(code[lastPc]!);
     if (
       lastOp !== OpCode.JMP &&
       lastOp !== OpCode.RET &&
       lastOp !== OpCode.RET_VOID &&
-      lastOp !== OpCode.HALT
+      lastOp !== OpCode.HALT &&
+      lastOp !== OpCode.THROW
     ) {
       errors.push({
         functionId: fid,
         pc: lastPc,
-        message: `Function '${fn.name}' must end with an unconditional terminator (JMP, RET, RET_VOID, or HALT)`,
+        message: `Function '${fn.name}' must end with an unconditional terminator (JMP, RET, RET_VOID, THROW, or HALT)`,
       });
     }
   }

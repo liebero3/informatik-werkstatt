@@ -320,10 +320,40 @@ describe("pickInitialFile", () => {
     expect(pickInitialFile([locked, hidden, own], "java")?.id).toBe("3");
     expect(pickInitialFile([hidden, locked], "java")?.id).toBe("1");
     expect(pickInitialFile([], "java")).toBeNull();
-    // A kept text is not what learners go on working in.
+    // Neither is a robot level a program, nor a kept text what learners go on working in.
+    const level = file("5", "level.grid.json", "");
+    expect(pickInitialFile([level, file("6", "blocks.json", "")], "blocks")?.id).toBe("6");
     const kept = file("4", "Queue.java.eigene-fassung.txt", "");
     expect(pickInitialFile([kept, locked, own], "java")?.id).toBe("3");
     expect(pickInitialFile([locked, kept], "java")?.id).toBe("4");
+  });
+
+  it.each([
+    ["python", ["alt.py", "main.py"], "main.py"],
+    ["blocks", ["daten.json", "program.blocks.json"], "program.blocks.json"],
+    ["blocks", ["program.blocks.json", "blocks.json"], "blocks.json"],
+    ["automata", ["daten.json", "a.automata.json"], "a.automata.json"],
+    // All Java files belong together, so the order of the teacher counts.
+    ["java", ["Queue.java", "Main.java"], "Queue.java"],
+    // „Prüfen“ does not exist for web projects: learners start in the page of the preview.
+    ["web", ["style.css", "about.html", "index.html"], "index.html"],
+    ["web", ["level.grid.json", "style.css"], "style.css"],
+  ] as const)("starts in the main program: %s %j", (kind, paths, expected) => {
+    const files = paths.map((path) => file(path, path, ""));
+    expect(pickInitialFile(files, kind)?.path).toBe(expected);
+  });
+
+  it("continues in a stored web project, which holds all files of the learner, else in a page", () => {
+    const style = file("1", "style.css", "h1 {}");
+    const page = file("2", "index.html", "<h1></h1>");
+    const stored = file("3", "project.web.json", '{ "schema": "oide.web.v1", "files": []');
+    expect(pickInitialFile([style], "web")?.id).toBe("1");
+    expect(pickInitialFile([style, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, page, stored], "web")?.id).toBe("3");
+    // The page the preview starts with.
+    const about = file("4", "about.html", "<h1></h1>");
+    expect(pickInitialFile([about, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, about], "web")?.id).toBe("4");
   });
 });
 

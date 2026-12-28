@@ -36,7 +36,6 @@ blocks:
     goals: "Deterministische endliche Automaten (DEA) entwerfen und formal testen."
     tasks:
       - path: ./q2-automata/gerade-einsen
-        continueFromSlug: q1-java/b2-queue-drucker
 docks:
   standalone:
     mode: full

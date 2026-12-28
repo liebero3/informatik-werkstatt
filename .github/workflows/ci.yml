@@ -47,6 +47,25 @@ jobs:
       - name: Run full verification
         run: pnpm verify
 
+  docker-image:
+    name: Docker Image Build & Start
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # As described in deploy/: template, own secrets, compose. --wait needs a passing health check.
+      - name: Build image and wait until the container is healthy
+        working-directory: deploy
+        run: |
+          sed "s/CHANGE_ME_GENERATE_64_HEX_CHARS/$(openssl rand -hex 32)/" env.example > .env
+          OIDE_APP_BUILD_SHA="$GITHUB_SHA" docker compose up --build --wait --wait-timeout 120
+
+      - name: Show the server log on failure
+        if: ${{ failure() }}
+        working-directory: deploy
+        run: docker compose logs
+
   browser-e2e:
     name: Browser E2E (Chromium & WebKit)
     runs-on: ubuntu-latest

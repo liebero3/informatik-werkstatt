@@ -7,6 +7,7 @@ import { DatabaseManager } from "./db/database-manager.js";
 import { CasBlobStore } from "./storage/cas-blob-store.js";
 import { GitObjectStore } from "./storage/git-object-store.js";
 import { ShutdownCoordinator } from "./lifecycle/shutdown-coordinator.js";
+import { isBackupOutdated, isStorageFull } from "./lifecycle/storage-health.js";
 import { RealtimeBroker } from "./realtime/broker.js";
 import { CollabAuthority } from "./realtime/collab-authority.js";
 import { HelpQueueService } from "./realtime/help-queue.js";
@@ -19,6 +20,7 @@ import {
   registerSecurityLayer,
   type RegisterSecurityOptions,
 } from "./http/security.js";
+import { LOG_SERIALIZERS } from "./http/log-serializers.js";
 import { registerStaticZoneRoutes } from "./http/static-zones.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerCollabRoutes } from "./routes/collab.js";
@@ -50,6 +52,8 @@ export interface CreateAppOverrides {
   readonly oidcTokenExchanger?: OidcTokenExchanger;
   readonly lti13JwksResolver?: Lti13JwksResolver;
   readonly onZoneCookieViolation?: RegisterSecurityOptions["onZoneCookieViolation"];
+  /** Receives the log lines instead of stdout. */
+  readonly logStream?: { write(line: string): void };
   readonly sqlRoutes?: RegisterSqlRoutesOptions;
   readonly graderRoutes?: Omit<RegisterGraderRoutesOptions, "dbManager">;
   readonly registerExtraRoutes?: (app: FastifyInstance) => void;
@@ -88,6 +92,7 @@ export function createApp(
     dataDir: config.dataDir,
     pseudonymSecret: config.pseudonymSecret,
   });
+  dbManager.reserveWorkspaceIds(gitStore.highestWorkspaceId());
   const broker = new RealtimeBroker({
     heartbeatIntervalMs: config.sseHeartbeatIntervalMs,
   });
@@ -128,6 +133,8 @@ export function createApp(
         ? false
         : {
             level: config.logLevel,
+            serializers: LOG_SERIALIZERS,
+            ...(overrides?.logStream !== undefined ? { stream: overrides.logStream } : {}),
           },
     // Agents address assignments by slug, which may have 255 characters.
     routerOptions: { maxParamLength: 255 },
@@ -150,6 +157,9 @@ export function createApp(
     },
     onFlushDirtyWorkspaces: async () => {
       await collabAuthority.drainAll();
+    },
+    onPhaseError: (phase, err) => {
+      app.log.error({ phase, err }, "Shutdown phase failed");
     },
   });
 
@@ -222,7 +232,13 @@ export function createApp(
       if (shutdownCoordinator.isDraining() || dbManager.isClosed()) {
         return reply.code(503).send({ status: "draining" });
       }
-      return reply.code(200).send({ status: "ready" });
+      if (isStorageFull(config.dataDir)) {
+        return reply.code(503).send({ status: "storage_full" });
+      }
+      return reply.code(200).send({
+        status: "ready",
+        warnings: isBackupOutdated(config.backupDir) ? ["backup_outdated"] : [],
+      });
     },
   );
 
@@ -277,7 +293,7 @@ export function createApp(
   }
 
   if (config.staticWebDir !== undefined && existsSync(config.staticWebDir)) {
-    registerStaticZoneRoutes(app, config.staticWebDir);
+    registerStaticZoneRoutes(app, config.staticWebDir, config);
   }
 
   if (overrides?.registerExtraRoutes !== undefined) {

@@ -20,6 +20,8 @@ import {
   type ObjId,
   type RegisterVm,
 } from "../vm/index.js";
+import { withQualifiedThrowables } from "../semantics/java-throwables.js";
+import type { LocalVariableTracker } from "./local-variable-tracker.js";
 
 // ---------------------------------------------------------------------------
 // Public JSON-Serializable Snapshot & Incident Contracts
@@ -29,11 +31,13 @@ export type HeapValue =
   | { readonly kind: "null" }
   | {
       readonly kind: "prim";
-      readonly type: "int" | "long" | "double" | "boolean";
+      readonly type: "int" | "long" | "double" | "boolean" | "char";
       readonly value: number | string | boolean;
     }
   | { readonly kind: "ref"; readonly objId: number }
   | { readonly kind: "string"; readonly objId: number; readonly value: string };
+
+type HeapPrimitive = Extract<HeapValue, { kind: "prim" }>;
 
 export interface HeapStackSlot {
   readonly name: string;
@@ -99,6 +103,13 @@ export interface HeapSnapshotOptions {
   readonly readString?: (objId: number) => string | null;
   /** Optional source line number for the current snapshot. */
   readonly line?: number;
+  /** Leaves out the frames of the standard library; what they refer to still counts as reachable. */
+  readonly hideLibraryFrames?: boolean;
+  /**
+   * Knows which variables have a value. Without it, variables are shown behind their first
+   * assignment in the code, whether it was executed or not.
+   */
+  readonly variables?: LocalVariableTracker;
 }
 
 export type PointerIncidentKind =
@@ -125,6 +136,8 @@ export interface PointerIncident {
   readonly affectedEdges?: readonly PointerIncidentEdge[];
   readonly aliasLabels?: readonly string[];
   readonly line?: number;
+  /** Source file of `line`, if the caller knows it. */
+  readonly uri?: string;
   readonly canStepBack?: boolean;
 }
 
@@ -139,6 +152,8 @@ export interface PointerIncidentContext {
 
 const STRING_CLASS_ID = 0;
 const STATICS_CLASS_ID = 1;
+/** Fields the exceptions library needs for itself, see `java-throwables.ts`. */
+const THROWABLE_BOOKKEEPING: ReadonlySet<string> = new Set(["$trace", "$hasCause", "$lastPrint"]);
 
 const FORWARD_POINTER_FIELDS = new Set<string>([
   "next",
@@ -177,6 +192,58 @@ function readStringValue(
   return stringLiterals[idx] ?? `String#${objId}`;
 }
 
+/** An `int` of the VM as the value of its declared Java type. */
+function decodeInt(num: number, declaredType: string | undefined): HeapPrimitive {
+  if (declaredType === "char") {
+    return { kind: "prim", type: "char", value: String.fromCharCode(num) };
+  }
+  if (declaredType === "boolean") {
+    return { kind: "prim", type: "boolean", value: num !== 0 };
+  }
+  return { kind: "prim", type: "int", value: num | 0 };
+}
+
+const CHAR_ESCAPES: Readonly<Record<string, string>> = {
+  "\0": "\\0",
+  "\b": "\\b",
+  "\t": "\\t",
+  "\n": "\\n",
+  "\f": "\\f",
+  "\r": "\\r",
+  "'": "\\'",
+  "\\": "\\\\",
+};
+
+/** A primitive value as it is written in Java, e.g. `'A'`, `true` or `42`. */
+export function formatPrimitiveValue(value: HeapPrimitive): string {
+  const text = String(value.value);
+  return value.type === "char" ? `'${CHAR_ESCAPES[text] ?? text}'` : text;
+}
+
+/** Class the compiler creates for a file without a class declaration. */
+const COMPACT_CLASS = "$CompactMain";
+
+function displayClassName(className: string): string {
+  return className === COMPACT_CLASS ? "Hauptprogramm" : withQualifiedThrowables(className);
+}
+
+/** Readable name of a compiled function, e.g. `Zaehler.doppelt(int)` -> `Zaehler.doppelt`. */
+export function formatJavaMethodNameDe(functionName: string): string {
+  if (functionName === "$entry") {
+    return "Startwerte";
+  }
+  const withoutSignature = functionName.replace(/\(.*$/, "");
+  const dot = withoutSignature.lastIndexOf(".");
+  const className = withoutSignature.slice(0, dot);
+  const methodName = withoutSignature.slice(dot + 1);
+  if (methodName === "<init>") {
+    return className === COMPACT_CLASS ? "Startwerte" : `${displayClassName(className)} (Konstruktor)`;
+  }
+  if (methodName === "<clinit>") return `${displayClassName(className)} (Startwerte)`;
+  if (methodName === "<static>") return `${displayClassName(className)} (static-Block)`;
+  return className === COMPACT_CLASS ? methodName : withQualifiedThrowables(withoutSignature);
+}
+
 function decodeVmValue(
   tag: number,
   num: number,
@@ -184,10 +251,11 @@ function decodeVmValue(
   vm: RegisterVm,
   stringLiterals: readonly string[],
   customReader?: (objId: number) => string | null,
+  declaredType?: string,
 ): HeapValue {
   switch (tag) {
     case ValueTag.INT:
-      return { kind: "prim", type: "int", value: num | 0 };
+      return decodeInt(num, declaredType);
     case ValueTag.LONG:
       return { kind: "prim", type: "long", value: long.toString() };
     case ValueTag.DOUBLE:
@@ -213,6 +281,7 @@ function formatCompactValue(
   vm: RegisterVm,
   classNames: readonly string[],
   classFieldNames: readonly (readonly string[])[],
+  classFieldTypes: readonly (readonly string[])[],
   stringLiterals: readonly string[],
   customReader?: (objId: number) => string | null,
 ): string {
@@ -220,7 +289,7 @@ function formatCompactValue(
     case "null":
       return "null";
     case "prim":
-      return String(val.value);
+      return formatPrimitiveValue(val);
     case "string":
       return val.value;
     case "ref": {
@@ -231,19 +300,20 @@ function formatCompactValue(
       }
       const clsName = classNames[rec.classId] ?? `Class#${rec.classId}`;
       const fNames = classFieldNames[rec.classId] ?? [];
+      const fTypes = classFieldTypes[rec.classId] ?? [];
       // Show a compact human-readable label for objects with `id`/`name`/`key`/`value`/`content` fields
       for (const preferred of ["id", "name", "key", "value", "content"]) {
         const idx = fNames.indexOf(preferred);
         if (idx >= 0) {
-          const fv = readObjectFieldValue(rec, idx, vm, stringLiterals, customReader);
+          const fv = readObjectFieldValue(rec, idx, vm, stringLiterals, customReader, fTypes[idx]);
           if (fv.kind === "string") return `${clsName}(${fv.value})`;
-          if (fv.kind === "prim") return `${clsName}(${fv.value})`;
+          if (fv.kind === "prim") return `${clsName}(${formatPrimitiveValue(fv)})`;
         }
       }
       for (let i = 0; i < rec.fieldsTag.length; i++) {
-        const fv = readObjectFieldValue(rec, i, vm, stringLiterals, customReader);
+        const fv = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, fTypes[i]);
         if (fv.kind === "string") return `${clsName}(${fv.value})`;
-        if (fv.kind === "prim") return `${clsName}(${fv.value})`;
+        if (fv.kind === "prim") return `${clsName}(${formatPrimitiveValue(fv)})`;
       }
       return `${clsName}#${val.objId}`;
     }
@@ -256,11 +326,44 @@ function readObjectFieldValue(
   vm: RegisterVm,
   stringLiterals: readonly string[],
   customReader?: (objId: number) => string | null,
+  declaredType?: string,
 ): HeapValue {
   const tag = rec.fieldsTag[fieldIndex] ?? ValueTag.UNINIT;
   const num = rec.fieldsNum[fieldIndex] ?? 0;
   const long = rec.fieldsLong !== null ? (rec.fieldsLong[fieldIndex] ?? 0n) : 0n;
-  return decodeVmValue(tag, num, long, vm, stringLiterals, customReader);
+  return decodeVmValue(tag, num, long, vm, stringLiterals, customReader, declaredType);
+}
+
+/**
+ * Element types of all `char` and `boolean` arrays, which the VM stores as `int[]`. They are
+ * found through the variables and fields that refer to them.
+ */
+class NarrowArrayTypes {
+  private readonly elementTypes = new Map<ObjId, string>();
+  private readonly vm: RegisterVm;
+
+  constructor(vm: RegisterVm) {
+    this.vm = vm;
+  }
+
+  static covers(declaredType: string | undefined): declaredType is string {
+    return declaredType !== undefined && /^(?:char|boolean)(?:\[\])+$/.test(declaredType);
+  }
+
+  add(objId: ObjId, declaredType: string | undefined): void {
+    if (objId <= NULL_OBJ_ID || !NarrowArrayTypes.covers(declaredType)) return;
+    if (this.elementTypes.has(objId)) return;
+    const elementType = declaredType.slice(0, -2);
+    this.elementTypes.set(objId, elementType);
+    const rec = this.vm.heap.getObjectInfo(objId);
+    if (rec !== null && rec.kind === HeapRecordKind.REF_ARRAY) {
+      for (const childId of rec.data) this.add(childId, elementType);
+    }
+  }
+
+  get(objId: ObjId): string | undefined {
+    return this.elementTypes.get(objId);
+  }
 }
 
 function getFieldRefId(
@@ -280,6 +383,7 @@ function getFieldRefId(
 function getFieldValueByNames(
   rec: HeapObjectRecord,
   fieldNames: readonly string[],
+  fieldTypes: readonly string[] | undefined,
   candidateNames: readonly string[],
   vm: RegisterVm,
   stringLiterals: readonly string[],
@@ -288,7 +392,7 @@ function getFieldValueByNames(
   for (const name of candidateNames) {
     const idx = fieldNames.indexOf(name);
     if (idx >= 0) {
-      return readObjectFieldValue(rec, idx, vm, stringLiterals, customReader);
+      return readObjectFieldValue(rec, idx, vm, stringLiterals, customReader, fieldTypes?.[idx]);
     }
   }
   return null;
@@ -312,6 +416,7 @@ function recognizeObjectAdt(
   vm: RegisterVm,
   classNames: readonly string[],
   classFieldNames: readonly (readonly string[])[],
+  classFieldTypes: readonly (readonly string[])[],
   stringLiterals: readonly string[],
   maxAdtElements: number,
   customReader?: (objId: number) => string | null,
@@ -340,6 +445,7 @@ function recognizeObjectAdt(
       const contentVal = getFieldValueByNames(
         nodeRec,
         nodeFields,
+        classFieldTypes[nodeRec.classId],
         ["content", "value", "data", "item"],
         vm,
         stringLiterals,
@@ -347,7 +453,7 @@ function recognizeObjectAdt(
       );
       elements.push(
         contentVal
-          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
           : `#${curId}`,
       );
       curId = getFieldRefId(nodeRec, nodeFields, ["next", "nextNode"]);
@@ -381,6 +487,7 @@ function recognizeObjectAdt(
       const contentVal = getFieldValueByNames(
         nodeRec,
         nodeFields,
+        classFieldTypes[nodeRec.classId],
         ["content", "value", "data"],
         vm,
         stringLiterals,
@@ -388,7 +495,7 @@ function recognizeObjectAdt(
       );
       elements.push(
         contentVal
-          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
           : `#${curId}`,
       );
       curId = getFieldRefId(nodeRec, nodeFields, ["next", "nextNode"]);
@@ -427,13 +534,14 @@ function recognizeObjectAdt(
       const contentVal = getFieldValueByNames(
         nodeRec,
         nodeFields,
+        classFieldTypes[nodeRec.classId],
         ["content", "value", "data"],
         vm,
         stringLiterals,
         customReader,
       );
       const label = contentVal
-        ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+        ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
         : `#${curId}`;
       if (curId === currentId) {
         currentIndex = elements.length;
@@ -483,13 +591,14 @@ function recognizeObjectAdt(
         const contentVal = getFieldValueByNames(
           btNode,
           btFields,
+          classFieldTypes[btNode.classId],
           ["content"],
           vm,
           stringLiterals,
           customReader,
         );
         rootLabel = contentVal
-          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, stringLiterals, customReader)
+          ? formatCompactValue(contentVal, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader)
           : `#${btNodeId}`;
       }
 
@@ -570,11 +679,13 @@ export function captureHeapSnapshot(
   const program = isArtifact ? programOrArtifact.program : programOrArtifact;
   const stringLiterals = isArtifact ? programOrArtifact.stringLiterals : [];
   const classNames = isArtifact
-    ? programOrArtifact.classNamesById
+    ? programOrArtifact.classNamesById.map(displayClassName)
     : program.classes.map((c) => c.name);
   const classFieldNames: readonly (readonly string[])[] = isArtifact
     ? programOrArtifact.classFieldNamesById
     : program.classes.map((c) => c.fieldKinds.map((_, i) => `field${i}`));
+  const classFieldTypes = isArtifact ? programOrArtifact.classFieldTypesById : [];
+  const narrowArrays = new NarrowArrayTypes(vm);
   const functionLocalSlots: Readonly<Record<number, readonly LocalSlotDebugInfo[]>> = isArtifact
     ? programOrArtifact.functionLocalSlotsById
     : {};
@@ -589,15 +700,37 @@ export function captureHeapSnapshot(
     const localSlots = functionLocalSlots[frame.functionId];
     const locals: HeapStackSlot[] = [];
 
-    if (localSlots && localSlots.length > 0) {
-      // Deduplicate by reg (keep last bound name for a slot if shadowed)
-      const byReg = new Map<number, string>();
+    // Everything any register refers to is alive, whether it has a name or not.
+    for (const rv of regVals) {
+      const id = rv.tag === ValueTag.REF ? rv.num | 0 : NULL_OBJ_ID;
+      if (id > NULL_OBJ_ID) rootObjIds.add(id);
+    }
+
+    const isHidden =
+      isArtifact &&
+      // Generated by the compiler, e.g. to find the overriding method.
+      (localSlots === undefined ||
+        (options.hideLibraryFrames === true &&
+          !programOrArtifact.lineTable.functions[frame.functionId]!.fromSource));
+    if (isHidden) continue;
+
+    if (localSlots !== undefined) {
+      // Waiting frames store the pc after their CALL, where a scope may already have ended.
+      const pc = frame.depth === vm.currentCallDepth ? frame.pc : frame.pc - 1;
+      // Deduplicate by reg (keep last bound name for a slot if shadowed); out-of-scope slots hold
+      // temporaries or values of other variables
+      const byReg = new Map<number, LocalSlotDebugInfo>();
       for (const slot of localSlots) {
-        if (slot.reg >= 0 && slot.reg < regVals.length) {
-          byReg.set(slot.reg, slot.name);
+        const hasValue =
+          options.variables?.hasValue(frame.depth, slot) ??
+          (pc >= slot.fromPc &&
+            pc < slot.toPc &&
+            (slot.stores === undefined || slot.stores.some((s) => s.toPc <= pc)));
+        if (hasValue && slot.reg >= 0 && slot.reg < regVals.length) {
+          byReg.set(slot.reg, slot);
         }
       }
-      for (const [reg, name] of byReg.entries()) {
+      for (const [reg, { name, type }] of byReg.entries()) {
         const rv = regVals[reg]!;
         if (rv.tag === ValueTag.UNINIT) continue;
         const val = decodeVmValue(
@@ -607,17 +740,10 @@ export function captureHeapSnapshot(
           vm,
           stringLiterals,
           options.readString,
+          type,
         );
-        if (val.kind === "ref") rootObjIds.add(val.objId);
+        if (val.kind === "ref") narrowArrays.add(val.objId, type);
         locals.push({ name, reg, value: val });
-      }
-      // Also scan any unnamed live ref registers so GC reachability is exact
-      for (let r = 0; r < regVals.length; r++) {
-        const rv = regVals[r]!;
-        if (rv.tag === ValueTag.REF) {
-          const id = rv.num | 0;
-          if (id > NULL_OBJ_ID) rootObjIds.add(id);
-        }
       }
     } else {
       for (let r = 0; r < regVals.length; r++) {
@@ -631,7 +757,6 @@ export function captureHeapSnapshot(
           stringLiterals,
           options.readString,
         );
-        if (val.kind === "ref") rootObjIds.add(val.objId);
         if (frame.functionName !== "$entry") {
           locals.push({ name: `r${r}`, reg: r, value: val });
         }
@@ -642,7 +767,7 @@ export function captureHeapSnapshot(
       stackFrames.push({
         depth: frame.depth,
         functionId: frame.functionId,
-        methodName: frame.functionName,
+        methodName: isArtifact ? formatJavaMethodNameDe(frame.functionName) : frame.functionName,
         pc: frame.pc,
         locals,
       });
@@ -687,6 +812,18 @@ export function captureHeapSnapshot(
 
   // 3. Materialize HeapObjectSnapshots (reachable first, then unreachable/ghosts)
   const allIds = vm.heap.getAllObjectIds();
+  const classesWithNarrowArrays = new Set(
+    classFieldTypes.flatMap((types, id) => (types.some(NarrowArrayTypes.covers) ? [id] : [])),
+  );
+  if (classesWithNarrowArrays.size > 0) {
+    for (const id of allIds) {
+      const rec = vm.heap.getObjectInfo(id);
+      if (rec?.kind !== HeapRecordKind.OBJECT || !classesWithNarrowArrays.has(rec.classId)) continue;
+      for (const i of rec.refFieldIndices) {
+        narrowArrays.add(rec.fieldsNum[i]! | 0, classFieldTypes[rec.classId]![i]);
+      }
+    }
+  }
   const orderedIds: ObjId[] = [];
   const unreachableIds: ObjId[] = [];
   for (const id of allIds) {
@@ -722,6 +859,8 @@ export function captureHeapSnapshot(
         vm,
         classNames,
         classFieldNames,
+        classFieldTypes,
+        narrowArrays,
         stringLiterals,
         maxArrayPreview,
         maxAdtElements,
@@ -730,11 +869,10 @@ export function captureHeapSnapshot(
     );
   }
 
-  const topFrame = rawFrames[rawFrames.length - 1];
   return {
     stepIndex: vm.executedSteps,
     line: options.line ?? 0,
-    methodName: topFrame?.functionName ?? "$entry",
+    methodName: stackFrames[stackFrames.length - 1]?.methodName ?? "",
     stackFrames,
     objects,
     truncated,
@@ -748,6 +886,8 @@ function serializeHeapRecord(
   vm: RegisterVm,
   classNames: readonly string[],
   classFieldNames: readonly (readonly string[])[],
+  classFieldTypes: readonly (readonly string[])[],
+  narrowArrays: NarrowArrayTypes,
   stringLiterals: readonly string[],
   maxArrayPreview: number,
   maxAdtElements: number,
@@ -758,8 +898,12 @@ function serializeHeapRecord(
     const fieldNames = classFieldNames[rec.classId] ?? [];
     const fields: HeapFieldEntry[] = [];
     for (let i = 0; i < rec.fieldsTag.length; i++) {
-      const fName = fieldNames[i] ?? `field${i}`;
-      const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader);
+      if (THROWABLE_BOOKKEEPING.has(fieldNames[i] ?? "")) continue;
+      // Enum constants hold their name and position in `$name` and `$ordinal`, exceptions their
+      // text and cause in `$message` and `$cause`.
+      const fName = fieldNames[i]?.replace(/^\$(name|ordinal|message|cause)$/, "$1") ?? `field${i}`;
+      const type = classFieldTypes[rec.classId]?.[i];
+      const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, type);
       fields.push({ name: fName, value: val });
     }
 
@@ -770,6 +914,7 @@ function serializeHeapRecord(
       vm,
       classNames,
       classFieldNames,
+      classFieldTypes,
       stringLiterals,
       maxAdtElements,
       customReader,
@@ -795,13 +940,14 @@ function serializeHeapRecord(
   let totalLen = 0;
 
   if (rec.kind === HeapRecordKind.INT_ARRAY) {
-    className = "int[]";
+    const elementType = narrowArrays.get(rec.objId);
+    className = `${elementType ?? "int"}[]`;
     totalLen = rec.data.length;
     const count = Math.min(totalLen, maxArrayPreview);
     for (let i = 0; i < count; i++) {
-      const v = rec.data[i]!;
-      elements.push({ kind: "prim", type: "int", value: v });
-      previewParts.push(String(v));
+      const val = decodeInt(rec.data[i]!, elementType);
+      elements.push(val);
+      previewParts.push(formatPrimitiveValue(val));
     }
   } else if (rec.kind === HeapRecordKind.DOUBLE_ARRAY) {
     className = "double[]";
@@ -830,7 +976,7 @@ function serializeHeapRecord(
       const val = decodeVmValue(ValueTag.REF, refId, 0n, vm, stringLiterals, customReader);
       elements.push(val);
       previewParts.push(
-        formatCompactValue(val, vm, classNames, classFieldNames, stringLiterals, customReader),
+        formatCompactValue(val, vm, classNames, classFieldNames, classFieldTypes, stringLiterals, customReader),
       );
     }
   }
