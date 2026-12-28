@@ -196,6 +196,14 @@ const BLOCKED_DIALOG_HINTS_DE: Readonly<Record<string, string>> = {
 const ENDLESS_LOOP_MESSAGE_DE =
   "JavaScript angehalten: Die Vorschau hat nicht mehr geantwortet. Vermutlich läuft eine Endlosschleife. Wird die Bedingung deiner Schleife irgendwann falsch?";
 
+/**
+ * All that Safari reports about JavaScript written into the HTML file, because the preview has an
+ * opaque origin. Errors in script files keep their details.
+ */
+const HIDDEN_ERROR_MESSAGE = "Script error.";
+const HIDDEN_ERROR_HINT_DE =
+  "Fehler im JavaScript in der HTML-Datei. Dieser Browser verrät nicht, wo. Verschiebe den Code in eine eigene Datei wie app.js, dann nennt die Konsole Zeile und Grund.";
+
 /** Finds script files, `<script>`, `onclick="…"` and other handlers, and `javascript:` links. */
 function projectHasJavaScript(doc: WebProjectDocument): boolean {
   if (doc.files.some((f) => /\.m?js$/i.test(f.path))) {
@@ -374,7 +382,9 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
   const message =
     dialogHint !== undefined
       ? `${String(rawLevel)}(${JSON.stringify(rawMessage)}) ${dialogHint}`
-      : rawMessage;
+      : level === "error" && rawMessage === HIDDEN_ERROR_MESSAGE
+        ? HIDDEN_ERROR_HINT_DE
+        : rawMessage;
   const file = typeof obj["file"] === "string" ? obj["file"] : "";
   const line =
     typeof obj["line"] === "number" && Number.isFinite(obj["line"]) && obj["line"] >= 0

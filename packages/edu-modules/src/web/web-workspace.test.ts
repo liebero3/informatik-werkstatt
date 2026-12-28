@@ -141,6 +141,16 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     });
   });
 
+  it("explains errors whose details the browser hides", () => {
+    const report = (level: string, message: string) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level, message, file: "", line: 0 });
+    expect(report("error", "Script error.")).toMatchObject({
+      level: "error",
+      message: expect.stringContaining("Verschiebe den Code in eine eigene Datei"),
+    });
+    expect(report("log", "Script error.")).toMatchObject({ message: "Script error." });
+  });
+
   it("explains blocked alert, prompt and confirm calls in German", () => {
     const call = (level: string, message: string) =>
       parseSandboxConsoleMessage({ type: "console", runId: 1, level, message });

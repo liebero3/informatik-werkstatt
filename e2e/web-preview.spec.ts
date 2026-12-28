@@ -451,6 +451,7 @@ function showTab(page: Page, name: "Vorschau" | "Konsole") {
 
 test("Web: errors name the right file and line; deferred scripts and nested imports work", async ({
   page,
+  browserName,
 }) => {
   const css = "p { margin: 0; }\n".repeat(60);
   const output = await runProject(
@@ -478,10 +479,16 @@ let x = ;
   await expect(innerPreview(page).locator("h1")).toHaveText("Alt und neu");
   await expect(innerPreview(page).locator("body")).toContainText("Importiert");
   await showTab(page, "Konsole");
-  await expect(output.getByRole("button", { name: "index.html:8" })).toBeVisible();
+  // Safari hides the details of errors in scripts that are written into the page.
+  const hidesInlineErrors = browserName === "webkit";
+  if (hidesInlineErrors) {
+    await expect(output).toContainText("Fehler im JavaScript in der HTML-Datei.");
+  } else {
+    await expect(output.getByRole("button", { name: "index.html:8" })).toBeVisible();
+  }
   await expect(output.getByRole("button", { name: "kaputt.js:3" })).toBeVisible();
   await expect(output.getByRole("button", { name: "app.js:3" })).toBeVisible();
-  await expect(output.getByText("SyntaxError")).toHaveCount(2);
+  await expect(output.getByText("SyntaxError")).toHaveCount(hidesInlineErrors ? 1 : 2);
   await expect(output).toContainText("ReferenceError");
   await expect(output).not.toContainText("data:");
 });
