@@ -26,6 +26,7 @@ interface LaunchResult {
   readonly courseId: string;
   readonly userId: string;
   readonly schoolRole: string;
+  readonly sharedDevice: boolean;
   readonly accessToken: string;
 }
 
@@ -185,7 +186,7 @@ describe.each<DockKind>(["lti11", "lti13"])(
         expect(exchange.statusCode).toBe(200);
         const session = exchange.json<{
           accessToken: string;
-          principal: { userId: string; schoolRole: string };
+          principal: { userId: string; schoolRole: string; sharedDevice: boolean };
         }>();
         return {
           fragment,
@@ -193,6 +194,7 @@ describe.each<DockKind>(["lti11", "lti13"])(
           courseId: fragment.get("course")!,
           userId: session.principal.userId,
           schoolRole: session.principal.schoolRole,
+          sharedDevice: session.principal.sharedDevice,
           accessToken: session.accessToken,
         };
       };
@@ -323,6 +325,22 @@ describe.each<DockKind>(["lti11", "lti13"])(
       );
       expect(denied.statusCode).toBe(403);
       expect(countAssignments(backend)).toBe(0);
+    });
+
+    it.each([
+      [undefined, false],
+      ["false", false],
+      ["true", true],
+      [" True ", true],
+      ["1", true],
+    ])("marks the session as shared if the link says shared_device=%s: %s", async (value, shared) => {
+      const { launch } = await createHarness();
+      const { sharedDevice } = await launch({
+        user: "u1",
+        role: "Learner",
+        custom: value !== undefined ? { shared_device: value } : {},
+      });
+      expect(sharedDevice).toBe(shared);
     });
 
     it("treats an activity title without a match as no assignment reference", async () => {
