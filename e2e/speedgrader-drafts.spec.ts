@@ -79,9 +79,13 @@ async function openFromMore(page: Page, name: string): Promise<void> {
 
 const openOralExam = (page: Page) => openFromMore(page, "Kurzgespräch");
 
-/** Signs in to the cockpit and selects the assignment there. */
 async function openCockpit(page: Page, courseId: string, assignmentId: string): Promise<void> {
   await page.goto("/cockpit", { waitUntil: "domcontentloaded" });
+  await signInToCockpit(page, courseId, assignmentId);
+}
+
+/** Signs in on the page as it is and selects the assignment there. */
+async function signInToCockpit(page: Page, courseId: string, assignmentId: string): Promise<void> {
   await page.getByRole("button", { name: /Dev-Login/i }).first().click();
   await openTab(page, "SpeedGrader");
   await page.getByLabel("Kurs für SpeedGrader").selectOption(courseId);
@@ -171,7 +175,9 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expect(comment(page)).toHaveValue("Nur für Ben");
     page.once("dialog", (dialog) => void dialog.accept());
     await page.getByRole("button", { name: "Abmelden" }).click();
-    await openCockpit(page, course.id, assignment.id);
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    // Loading the page again would clear everything anyway.
+    await signInToCockpit(page, course.id, assignment.id);
     await expect(heading(page, "Anna (1 / 2)")).toBeVisible();
     await expect(drafts).toHaveCount(0);
     expect(pageErrors).toEqual([]);
