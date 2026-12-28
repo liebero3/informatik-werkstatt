@@ -303,7 +303,7 @@ export class GrammarStateLimitError extends Error {
 
   constructor(requiredStates: number) {
     super(
-      `state_limit_exceeded: Grammatik benötigt ${requiredStates} Zustände (Limit: ${MAX_INPUT_STATES}).`,
+      `Die Grammatik braucht zu viele Zustände (${requiredStates} > ${MAX_INPUT_STATES}).`,
     );
     this.name = "GrammarStateLimitError";
   }

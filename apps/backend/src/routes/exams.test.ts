@@ -226,6 +226,17 @@ describe("Unified Exam Engine 2.0 & Ed25519-Signed Klausur Archive", () => {
       meLocked.json<{ principal: { examLockAttemptId?: string } }>().principal
         .examLockAttemptId,
     ).toBe(entered.attemptId);
+    const objection = await backend.app.inject({
+      method: "PUT",
+      url: "/api/v2/auth/ai-feedback",
+      headers: {
+        host: "ide.test.local",
+        authorization: `Bearer ${studentA.token}`,
+      },
+      payload: { optOut: true },
+    });
+    expect(objection.statusCode).toBe(403);
+    expect(objection.json<{ code: string }>().code).toBe("exam_mode_persistence_forbidden");
 
     // 5. StudentA edits and saves solution in exam workspace.
     const wsRes = await backend.app.inject({

@@ -831,6 +831,13 @@ class PythonParser {
           if (this.peek().kind === "IDENT" && this.peek(1).kind === "=") {
             const kwTok = this.advance();
             this.advance(); // '='
+            if (args.some((arg) => arg.keyword === kwTok.value)) {
+              throw new PythonSyntaxError(
+                `Das Argument '${kwTok.value}' steht doppelt im Aufruf.`,
+                kwTok.line,
+                kwTok.col,
+              );
+            }
             const val = this.parseExpression();
             seenKwarg = true;
             args.push({ keyword: kwTok.value, value: val });
@@ -935,7 +942,7 @@ class PythonParser {
         if (part.kind === "text") {
           segments.push({ kind: "text", value: part.value });
         } else {
-          const subTokens = tokenizePython(part.source);
+          const subTokens = tokenizePython(part.source, part.line, part.col);
           const subParser = new PythonParser(subTokens, this.depth + 1, this.nodeCount);
           const expr = subParser.parseSingleExpression();
           segments.push({

@@ -201,6 +201,7 @@ const SIMPLE_ESCAPES: ReadonlyMap<string, string> = new Map([
   ["'", "'"],
   ['"', '"'],
   ["0", "\0"],
+  ["\n", ""], // line continuation
 ]);
 
 /** Reads the escape sequence that starts with the backslash at `pos`; unknown ones stay as typed. */
@@ -225,7 +226,10 @@ function resolveEscapes(raw: string): string {
   return out;
 }
 
-/** `raw`: the text between the quotes with its escapes; `keepEscapes` is true for `rf"..."`. */
+/**
+ * `raw`: the text between the quotes with its escapes; `keepEscapes` is true for `rf"..."`.
+ * `baseLine` and `baseCol` are the position of its first character.
+ */
 function parseFStringParts(
   raw: string,
   keepEscapes: boolean,
@@ -235,6 +239,22 @@ function parseFStringParts(
   const parts: FStringPart[] = [];
   let textBuf = "";
   let i = 0;
+
+  let measured = 0;
+  let line = baseLine;
+  let col = baseCol;
+  /** Position of `raw[index]` in the program; asked only in ascending order. */
+  const positionOf = (index: number): readonly [line: number, col: number] => {
+    for (; measured < index; measured++) {
+      if (raw[measured] === "\n") {
+        line += 1;
+        col = 1;
+      } else {
+        col += 1;
+      }
+    }
+    return [line, col];
+  };
 
   const textOf = (part: string): string => (keepEscapes ? part : resolveEscapes(part));
 
@@ -256,6 +276,7 @@ function parseFStringParts(
       flushText();
       i += 1;
       const exprStart = i;
+      const startPosition = positionOf(exprStart);
       let depth = 1;
       let inStr: string | null = null;
       let colonPos = -1;
@@ -285,8 +306,7 @@ function parseFStringParts(
             if (c !== "}") {
               throw new PythonSyntaxError(
                 "Ungültige Klammerung im f-String.",
-                baseLine,
-                baseCol + i,
+                ...positionOf(i),
               );
             }
             break;
@@ -299,26 +319,25 @@ function parseFStringParts(
       if (depth !== 0) {
         throw new PythonSyntaxError(
           "Nicht geschlossene '{' im f-String.",
-          baseLine,
-          baseCol + exprStart,
+          ...startPosition,
         );
       }
       const exprEnd = colonPos !== -1 ? colonPos : i;
-      const exprSrc = raw.slice(exprStart, exprEnd).trim();
+      const exprSrc = raw.slice(exprStart, exprEnd).trimStart();
       if (exprSrc.length === 0) {
         throw new PythonSyntaxError(
           "Leerer Ausdruck '{}' im f-String.",
-          baseLine,
-          baseCol + exprStart,
+          ...startPosition,
         );
       }
       const formatSpec = colonPos !== -1 ? textOf(raw.slice(colonPos + 1, i)).trim() : undefined;
+      const [exprLine, exprCol] = positionOf(exprEnd - exprSrc.length);
       parts.push({
         kind: "expr",
         source: exprSrc,
         ...(formatSpec !== undefined && formatSpec.length > 0 ? { formatSpec } : {}),
-        line: baseLine,
-        col: baseCol + exprStart,
+        line: exprLine,
+        col: exprCol,
       });
       i += 1; // skip closing '}'
       continue;
@@ -331,8 +350,7 @@ function parseFStringParts(
       }
       throw new PythonSyntaxError(
         "Einzelne '}' im f-String nicht erlaubt (verwende '}}').",
-        baseLine,
-        baseCol + i,
+        ...positionOf(i),
       );
     }
     textBuf += ch;
@@ -343,7 +361,8 @@ function parseFStringParts(
   return parts;
 }
 
-export function tokenizePython(source: string): readonly PythonToken[] {
+/** `firstLine` and `firstCol` tell where the text begins if it is only a part of the program. */
+export function tokenizePython(source: string, firstLine = 1, firstCol = 1): readonly PythonToken[] {
   if (source.length > MAX_SOURCE_LENGTH) {
     throw new PythonSyntaxError(
       `Quelltext überschreitet das Limit von ${MAX_SOURCE_LENGTH} Zeichen.`,
@@ -359,8 +378,8 @@ export function tokenizePython(source: string): readonly PythonToken[] {
   const indentStack: number[] = [0];
 
   let pos = 0;
-  let line = 1;
-  let col = 1;
+  let line = firstLine;
+  let col = firstCol;
   let parenDepth = 0;
   let atLineStart = true;
 
@@ -377,13 +396,15 @@ export function tokenizePython(source: string): readonly PythonToken[] {
 
   const readString = (quote: string, isTriple: boolean, isRaw: boolean, isFString: boolean, startLine: number, startCol: number): void => {
     let out = "";
+    const textLine = line;
+    const textCol = col;
     while (pos < len) {
       if (isTriple) {
         if (src[pos] === quote && src[pos + 1] === quote && src[pos + 2] === quote) {
           pos += 3;
           col += 3;
           if (isFString) {
-            const parts = parseFStringParts(out, isRaw, startLine, startCol);
+            const parts = parseFStringParts(out, isRaw, textLine, textCol);
             pushToken({ kind: "FSTRING", value: out, line: startLine, col: startCol, fstringParts: parts });
           } else {
             pushToken({ kind: "STRING", value: out, line: startLine, col: startCol });
@@ -395,7 +416,7 @@ export function tokenizePython(source: string): readonly PythonToken[] {
           pos += 1;
           col += 1;
           if (isFString) {
-            const parts = parseFStringParts(out, isRaw, startLine, startCol);
+            const parts = parseFStringParts(out, isRaw, textLine, textCol);
             pushToken({ kind: "FSTRING", value: out, line: startLine, col: startCol, fstringParts: parts });
           } else {
             pushToken({ kind: "STRING", value: out, line: startLine, col: startCol });
@@ -415,6 +436,7 @@ export function tokenizePython(source: string): readonly PythonToken[] {
       if (ch === "\\" && !isRaw && pos + 1 < len) {
         const next = src[pos + 1]!;
         if (next === "\n") {
+          if (isFString) out += "\\\n"; // parseFStringParts counts the lines and removes it
           pos += 2;
           line += 1;
           col = 1;

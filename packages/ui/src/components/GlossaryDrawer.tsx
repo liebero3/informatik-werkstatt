@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   GLOSSARY_CATEGORIES,
   GLOSSARY_CATEGORY_LABELS_DE,
@@ -36,11 +36,12 @@ export function GlossaryDrawer({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
+  // Before the dialog is painted, or a term typed at once would be cleared again.
+  useLayoutEffect(() => {
     setQuery(initialQuery);
   }, [initialQuery]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setCategory(initialCategory);
   }, [initialCategory]);
 
