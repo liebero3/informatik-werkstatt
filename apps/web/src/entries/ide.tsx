@@ -177,6 +177,7 @@ import {
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
+  collabSyncStatusTone,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
   replaceBlockedReasonDe,
@@ -2474,10 +2475,18 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     [courses, navigateToRoute],
   );
 
+  /** The server refuses text of somebody with the role „Schaut zu“. */
+  const isWatchingPartner = collabSession?.role === "navigator";
   const handleContentChange = useCallback(
     (nextValue: string) => {
       if (activeWorkspace !== null && activeFile?.readOnly === true) {
         return;
+      }
+      if (
+        isWatchingPartner &&
+        nextValue !== collabClientRef.current?.files.getDocument(activeFile?.id ?? "")?.text
+      ) {
+        return; // Not the text of the others, but an example or a quick fix.
       }
       setSource(nextValue);
       setBeamerOptOut((on) => beamerOptOutAfterEdit(moduleKind, nextValue, on));
@@ -2498,14 +2507,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         saveFreeDraft(moduleKind, nextValue, [], activeFilePath);
       }
     },
-    [activeFile, activeFilePath, activeWorkspace, moduleKind, saveEngine, saveFreeDraft],
+    [activeFile, activeFilePath, activeWorkspace, isWatchingPartner, moduleKind, saveEngine, saveFreeDraft],
   );
 
   const handleToggleBeamerOptOut = useCallback(() => {
     const next = !beamerOptOut;
-    // A read-only file keeps its text; the setting below covers the whole workspace.
+    // A text we may not change stays as it is; the setting below covers the whole workspace.
     const updated =
-      activeWorkspace !== null && activeFile?.readOnly === true
+      activeWorkspace !== null && (activeFile?.readOnly === true || isWatchingPartner)
         ? source
         : setModuleOptOut(moduleKind, source, next);
 
@@ -2539,7 +2548,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         },
       ).catch(() => {});
     }
-  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, saveFreeDraft, source]);
+  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, isWatchingPartner, moduleKind, saveEngine, saveFreeDraft, source]);
 
   // Realtime Pair Programming eligibility & lifecycle (#75)
   const isCollabAllowed =
@@ -3130,6 +3139,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   ]);
 
   const openFileId = activeFile?.id;
+  useEffect(() => {
+    if (openFileId !== undefined) {
+      collabClientRef.current?.files.showFile(openFileId);
+    }
+  }, [openFileId]);
   const editorCollabConfig: EditorCollabConfig | undefined = useMemo(() => {
     const document =
       collabSession !== null && openFileId !== undefined
@@ -3223,6 +3237,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   /** Shows a file the server has just created and leaves the others with their unsaved text alone. */
   const addWorkspaceFile = useCallback(
     (workspaceId: string, file: WorkspaceFile, priority: "exam_code" | "practice_code") => {
+      // In a pair session the server announces the file to everybody, perhaps before it answers
+      // here. Then somebody may already have typed into it.
+      const known = workspaceFilesRef.current.find((f) => f.id === file.id);
+      setActiveFileId(file.id);
+      setActiveFilePath(file.path);
+      setSource(known?.content ?? file.content);
+      if (known !== undefined) {
+        return;
+      }
       saveEngine.registerFile({
         workspaceId,
         fileId: file.id,
@@ -3230,11 +3253,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         version: file.version,
         priority,
       });
-      // In a pair session the server announces the file to everybody, perhaps before it answers here.
       setWorkspaceFiles((prev) => [...prev.filter((f) => f.id !== file.id), file]);
-      setActiveFileId(file.id);
-      setActiveFilePath(file.path);
-      setSource(file.content);
       void shareFiles([file]);
     },
     [saveEngine, shareFiles],
@@ -7111,14 +7130,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                         ) : null;
                       })()}
                       <span
-                        class={`oide-status-pill ${
-                          collabSession.syncStatus === "synced"
-                            ? "oide-status-pill--ok"
-                            : collabSession.syncStatus === "reconnecting" ||
-                                collabSession.syncStatus === "disconnected"
-                              ? "oide-status-pill--error"
-                              : "oide-status-pill--idle"
-                        }`}
+                        class={`oide-status-pill oide-status-pill--${collabSyncStatusTone(collabSession.syncStatus)}`}
                         role="status"
                         aria-live="polite"
                       >

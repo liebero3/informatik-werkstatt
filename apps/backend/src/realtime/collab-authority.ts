@@ -718,7 +718,9 @@ export class CollabAuthority {
 
   /** Resolves when no hold is left on this workspace. */
   async whenWritable(workspaceId: number): Promise<void> {
-    await this.heldWorkspaces.get(workspaceId);
+    while (this.heldWorkspaces.has(workspaceId)) {
+      await this.heldWorkspaces.get(workspaceId);
+    }
   }
 
   /**

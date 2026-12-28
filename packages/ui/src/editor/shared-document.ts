@@ -229,15 +229,18 @@ export class SharedDocument {
 
   /**
    * Returns the changes that make an editor with this text show the shared text, or `null` if the
-   * editor shows another file. Text typed before the editor was connected is taken over first.
+   * editor shows another file. Text typed before must have been reported with `setText()`.
    */
   prepareView(viewText: string): ChangeSet | null {
-    if (this.shown !== null) {
-      this.setText(viewText);
-      const { changes } = this.shown;
-      return changes;
+    if (viewText === this.shown?.text) {
+      return this.shown.changes;
     }
     return viewText === this.text ? ChangeSet.empty(viewText.length) : null;
+  }
+
+  /** The editor that should have been connected shows another file. */
+  stopAwaitingEditor(): void {
+    this.shown = null;
   }
 
   /** From now on the editor shows every change. It must already show the shared text. */

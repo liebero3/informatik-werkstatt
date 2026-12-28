@@ -405,6 +405,73 @@ test.describe("Pair work", () => {
     });
   });
 
+  test("a new file the partner is faster in keeps the partner's text", async ({
+    page: child,
+    browser,
+  }) => {
+    const task = await createTask(child, "java", [{ path: "Main.java", content: "class Main {}\n" }]);
+    await open(child, task, "Schüler", "?collab=join");
+    await expectSynced(child);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+
+      // Everybody hears of the new file, but the answer to the child is late.
+      const typed = Promise.withResolvers<void>();
+      await child.route(/\/workspaces\/\d+\/files$/, async (route) => {
+        const response = await route.fetch();
+        await typed.promise;
+        await route.fulfill({ response });
+      });
+      await child.getByRole("button", { name: /Neue Datei/ }).first().click();
+      const name = child.getByRole("textbox", { name: /Dateiname|Klassenname/ }).first();
+      await name.fill("Neu.java");
+      await name.press("Enter");
+      await teacher.getByRole("tab", { name: /Neu\.java/ }).click();
+      await expect(editor(teacher)).toContainText("class Neu");
+      await editor(teacher).press("ControlOrMeta+Home");
+      await teacher.keyboard.type("// Tipp ");
+      await expect.poll(async () => (await task.readFiles())["Neu.java"]).toMatch(/^\/\/ Tipp /);
+      await expect(child.getByRole("tab", { name: /Neu\.java/ })).toBeVisible();
+      typed.resolve();
+
+      await expect(editor(child)).toContainText("// Tipp ");
+      await expect(editor(child)).toContainText("class Neu");
+      await editor(child).press("ControlOrMeta+Home");
+      await child.keyboard.type("// Kind ");
+      await expect
+        .poll(async () => (await task.readFiles())["Neu.java"])
+        .toMatch(/^\/\/ Kind \/\/ Tipp /);
+      const text = await editorText(child);
+      await expect.poll(() => editorText(teacher)).toBe(text);
+    });
+  });
+
+  test("whoever only watches changes no text, and refused text is shown in red", async ({ page }) => {
+    const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+    await open(page, task, "Schüler", "?collab=join");
+    await expectSynced(page);
+    await panel(page).getByRole("button", { name: /wechseln zu Schaut zu/ }).click();
+    await expect(panel(page)).toContainText("Du: Schaut zu");
+
+    await page.getByRole("button", { name: /Beamer-Schutz/ }).first().click();
+    await expect.poll(task.isHiddenFromBeamer).toBe(true);
+    await page.getByLabel("Python-Beispiel laden").selectOption({ index: 1 });
+    await page.waitForTimeout(1_000); // Nothing may happen, not even later.
+    await expectSynced(page);
+    expect(await editorText(page)).toBe(START);
+
+    await panel(page).getByRole("button", { name: /wechseln zu Schreibt/ }).click();
+    await expect(panel(page)).toContainText("Du: Schreibt");
+    await page.route(/\/collab\/files\/\d+\/updates$/, (route) =>
+      route.fulfill({ status: 400, json: { code: "validation_error", message: "no" } }),
+    );
+    await goToLine(page, 1);
+    await page.keyboard.type("x");
+    await expect(panel(page).getByText("Nicht gespeichert")).toHaveClass(/oide-status-pill--error/);
+    expect(await task.savedText()).toBe(START);
+  });
+
   test("switching files while the partner types never mixes their texts", async ({
     page: child,
     browser,

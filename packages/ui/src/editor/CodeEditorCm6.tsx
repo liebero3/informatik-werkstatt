@@ -198,8 +198,8 @@ export interface CollabSyncViewLike {
 
 /**
  * Shows another text and connects the editor with the shared document of a pair session, if there
- * is one. Text typed until this moment goes into the shared document; the text of the others and
- * the text of another file never count as typed here.
+ * is one. Text typed until this moment has already reached the shared document through `onChange`.
+ * The text of the others and the text of another file never count as typed here.
  */
 export function syncAndReconfigureCollab(
   view: CollabSyncViewLike,

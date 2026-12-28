@@ -2295,7 +2295,9 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      collabAuthority.followWorkspace(wsId, { fileListChanged: true });
+      collabAuthority.followWorkspace(wsId, {
+        fileListChanged: preflight.file.is_hidden_test === 0,
+      });
       return reply.code(200).send({
         workspaceId: String(wsId),
         file: mapWorkspaceFile(txResult.file),
@@ -2535,7 +2537,9 @@ export function registerWorkspaceRoutes(
         });
       }
 
-      collabAuthority.followWorkspace(wsId, { fileListChanged: true });
+      collabAuthority.followWorkspace(wsId, {
+        fileListChanged: preflight.file.is_hidden_test === 0,
+      });
       return reply.code(200).send({
         workspaceId: String(wsId),
         deletedFileId: String(fileId),

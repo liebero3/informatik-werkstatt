@@ -352,6 +352,7 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
       });
       // Typed after the session began, but before the editor was connected.
       view.dispatch({ changes: { from: own.indexOf("X") + 1, insert: "Y" }, selection: { anchor: own.indexOf("X") + 2 } });
+      document.setText(view.state.doc.toString()); // The IDE does this for every `onChange`.
       syncAndReconfigureCollab(view, own, [], { document, role: "driver" });
       const merged = server.replace("b = 2", "b = 2XY");
       expect(view.state.doc.toString()).toBe(merged);
@@ -359,6 +360,24 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
       expect(document.confirmedText).toBe(server);
       expect(view.state.selection.main.head).toBe(merged.indexOf("XY") + 2);
     }
+  });
+
+  it("never takes the text of another file for typed text", () => {
+    const own = "class Main {}";
+    const document = new SharedDocument({
+      clientId: "clientA",
+      version: 5,
+      content: `// Tipp\n${own}`,
+      local: { base: own, text: own, awaitsEditor: true },
+    });
+    // The other file was opened before the editor was connected.
+    const view = createFakeView(
+      EditorState.create({ doc: "class Helfer {}", extensions: [collabCompartment.of([])] }),
+    );
+    syncAndReconfigureCollab(view, own, [], { document, role: "driver" });
+    expect(document.text).toBe(`// Tipp\n${own}`);
+    expect(document.hasUnsentText).toBe(false);
+    expect(view.state.doc.toString()).toBe(document.text);
   });
 
   it.each([

@@ -247,6 +247,38 @@ describe("Pair sessions and other ways of saving", () => {
     expect(announcements()).toBe(2);
     await child.send("DELETE", `/files/${created.body.file.id}`);
     expect(announcements()).toBe(3);
+
+    // Nobody may learn about hidden tests.
+    const hidden = await teacher.send<{ file: { id: string } }>("POST", "/files", {
+      path: "geheim.py",
+      content: "",
+    });
+    backend.dbManager.writeTx((db) => {
+      db.prepare("UPDATE workspace_files SET is_hidden_test = 1 WHERE id = ?").run(
+        Number(hidden.body.file.id),
+      );
+    }, "test:hide");
+    const count = announcements();
+    const renamed = await teacher.send("PATCH", `/files/${hidden.body.file.id}`, { path: ".hidden-tests/neu.py" });
+    expect(renamed.status).toBe(200);
+    expect((await teacher.send("DELETE", `/files/${hidden.body.file.id}`)).status).toBe(200);
+    expect(announcements()).toBe(count);
+  });
+
+  it("shared typing waits until the last of several holds has ended", async () => {
+    await join(child);
+    const { collabAuthority } = backend;
+    const workspaceId = Number(workspaceUrl.split("/").at(-1));
+    const first = collabAuthority.holdUpdates(workspaceId);
+    const writable = vi.fn();
+    void collabAuthority.whenWritable(workspaceId).then(writable);
+    const second = collabAuthority.holdUpdates(workspaceId);
+    first[Symbol.dispose]();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(writable).not.toHaveBeenCalled();
+    second[Symbol.dispose]();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(writable).toHaveBeenCalledOnce();
   });
 
   it("answers what was missed since a version, or the whole text", async () => {

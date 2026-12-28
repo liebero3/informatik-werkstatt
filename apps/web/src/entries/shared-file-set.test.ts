@@ -182,6 +182,49 @@ describe("SharedFileSet", () => {
     expect(await journal.listForWorkspace("ws")).toEqual([]);
   });
 
+  it.each(["after", "before"])(
+    "everything is fine again when the own update arrives %s the request has failed",
+    async (order) => {
+      const onStateChange = vi.fn();
+      const answer = Promise.withResolvers<Response>();
+      const files = create({ onStateChange, apiFetch: () => answer.promise });
+      files.start([file("1", server.text)], null);
+      files.setText("1", "start!\n");
+      const updates = files.getDocument("1")!.nextUpdates(9);
+      await vi.advanceTimersByTimeAsync(UNCONFIRMED_GRACE_MS);
+      expect(files.state).toBe("pending");
+      expect(await journal.listForWorkspace("ws")).toHaveLength(1);
+      const fail = async () => {
+        answer.reject(new TypeError("connection lost"));
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      if (order === "after") {
+        await fail();
+        expect(files.state).toBe("retrying");
+      }
+      onStateChange.mockClear();
+      files.receive({ fileId: "1", version: 2, updates });
+      expect(onStateChange).toHaveBeenCalled();
+      expect(files.state).toBe("synced");
+      if (order === "before") {
+        await fail();
+        expect(files.state).toBe("synced");
+      }
+      expect(await journal.listForWorkspace("ws")).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("does not repeat the text of the partner if the open file was left before it was connected", () => {
+    server = new SharedDocument({ clientId: "server", version: 2, content: "Tipp\nstart\n" });
+    const files = create({ heldFiles: [held("1", "start\n", "start\n")] });
+    files.start([file("1", server.text, 2), file("2", "")], "1");
+    files.showFile("2");
+    // A replacement in the whole project begins with the current text.
+    files.setText("1", "Tipp\nanfang\n");
+    expect(files.get("1")!.content).toBe("Tipp\nanfang\n");
+  });
+
   it("asks for updates that were too large for an event", async () => {
     const files = create();
     files.start([file("1", server.text)], null);

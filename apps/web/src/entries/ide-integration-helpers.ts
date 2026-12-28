@@ -206,6 +206,21 @@ export function collabSyncStatusLabelDe(status: CollabSyncStatus): string {
   }
 }
 
+/** The colour that goes with `collabSyncStatusLabelDe()`: red as long as text might not arrive. */
+export function collabSyncStatusTone(status: CollabSyncStatus): "ok" | "idle" | "error" {
+  switch (status) {
+    case "synced":
+      return "ok";
+    case "connected":
+    case "resyncing":
+      return "idle";
+    case "reconnecting":
+    case "refused":
+    case "disconnected":
+      return "error";
+  }
+}
+
 /**
  * Resolves the display name of the currently active writing person (driver) so
  * writing authority is always clear without relying on color alone (#128).

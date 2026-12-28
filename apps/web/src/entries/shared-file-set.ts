@@ -192,6 +192,15 @@ export class SharedFileSet implements SharedFiles {
     return this.entries.get(fileId)?.document ?? null;
   }
 
+  /** Call this when another file is opened. */
+  showFile(openFileId: string): void {
+    for (const { fileId, document } of this.entries.values()) {
+      if (fileId !== openFileId) {
+        document?.stopAwaitingEditor();
+      }
+    }
+  }
+
   list(): readonly SharedFile[] {
     return [...this.entries.values()].map(describeEntry);
   }
@@ -225,7 +234,9 @@ export class SharedFileSet implements SharedFiles {
     }
     if (entry.document === null) {
       this.hasMissedUpdates = true;
-    } else if (!tryReceive(entry.document, event.version, event.updates)) {
+    } else if (tryReceive(entry.document, event.version, event.updates)) {
+      this.settleIfConfirmed(entry);
+    } else {
       void this.catchUp(entry);
     }
     return true;
@@ -365,7 +376,10 @@ export class SharedFileSet implements SharedFiles {
         return;
       }
       // Perhaps only a part is refused that was undone since, e.g. a pasted text that is too long.
-      if ((await this.catchUp(entry)) && document.combineUnsentUpdates()) {
+      if (
+        (await this.catchUp(entry)) &&
+        (!document.hasUnsentText || document.combineUnsentUpdates())
+      ) {
         continue;
       }
       entry.failure = "refused";
@@ -375,7 +389,7 @@ export class SharedFileSet implements SharedFiles {
   }
 
   private planRetry(entry: Entry): void {
-    if (!this.isActive(entry)) {
+    if (!this.isActive(entry) || this.settleIfConfirmed(entry)) {
       return;
     }
     entry.failure = "retrying";
@@ -413,13 +427,12 @@ export class SharedFileSet implements SharedFiles {
       return false;
     }
     const { version, updates, content } = (await response.json()) as CollabFileStateResponse;
-    if (updates !== undefined && tryReceive(document, version, updates)) {
-      return true;
-    }
-    if (version > document.version || version < since) {
+    const isReceived = updates !== undefined && tryReceive(document, version, updates);
+    if (!isReceived && (version > document.version || version < since)) {
       // The second case: the server had to go back to an older state, e.g. a backup.
       document.receiveText(version, content);
     }
+    this.settleIfConfirmed(entry);
     return true;
   }
 
@@ -446,6 +459,19 @@ export class SharedFileSet implements SharedFiles {
         updatedAt: Date.now(),
       })
       .catch(() => {});
+  }
+
+  /** The server may have our text although the answer to our request was lost. */
+  private settleIfConfirmed(entry: Entry): boolean {
+    if (entry.document?.hasUnsentText !== false) {
+      return false;
+    }
+    const wasReported = entry.isOverdue || entry.failure !== null;
+    this.settle(entry);
+    if (wasReported) {
+      this.options.onStateChange?.();
+    }
+    return true;
   }
 
   /** Nothing is waiting any more. */
