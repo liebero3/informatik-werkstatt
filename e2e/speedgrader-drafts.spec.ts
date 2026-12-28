@@ -307,7 +307,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     expect(requestCount).toBe(countWhenExpired);
 
     await page.getByRole("button", { name: "Abmelden" }).click();
-    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    await expect(page.getByLabel("Anmeldung Lehrkraft")).toBeVisible();
     await expect(alert).toHaveCount(0);
 
     await page.unroute("**/help-requests");
@@ -315,6 +315,79 @@ test.describe("Grading keeps drafts with the right learner", () => {
     const loaded = page.waitForResponse("**/help-requests");
     await openTab(page, "Hilfe");
     expect((await loaded).status()).toBe(200);
+  });
+
+  test("another account in the other tab sees nothing of the previous one", async ({ page }) => {
+    const { course, assignment } = await createSubmissions(page);
+    await openCockpit(page, course.id, assignment.id);
+    await page.route("**/help-requests", (route) =>
+      route.fulfill({
+        json: {
+          requests: [
+            {
+              id: "1",
+              courseId: course.id,
+              studentUserId: "1",
+              studentDisplayName: "Clara",
+              topicTag: "logic",
+              status: "open",
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+          clusterAlerts: [],
+        },
+      }),
+    );
+    await openTab(page, "Hilfe");
+    await expect(page.getByText("Clara")).toBeVisible();
+    await page.unroute("**/help-requests");
+    await page.route(
+      "**/help-requests",
+      (route) => route.fulfill({ status: 401, json: { code: "unauthorized", message: "Expired" } }),
+      { times: 1 },
+    );
+    const expired = page.getByRole("alert");
+    await expect(expired).toContainText("Deine Anmeldung ist abgelaufen");
+    await expect(page.getByText("Clara")).toBeVisible();
+
+    // Anna is in the same course, but may not see who asked for help.
+    const student = await logIn(page, "anna@preview.local", "student");
+    await page.route("**/api/v2/**", (route) =>
+      route.fallback({ headers: { ...route.request().headers(), ...student } }),
+    );
+    const requested: string[] = [];
+    page.on("request", (request) => requested.push(new URL(request.url()).pathname));
+    await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
+    await expect(expired).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Unterricht" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // The first thing the new account asks for is its own list of courses.
+    await expect.poll(() => requested.slice(0, 3)).toEqual([
+      "/api/v2/auth/me",
+      "/api/v2/auth/me",
+      "/api/v2/courses",
+    ]);
+    await openTab(page, "Hilfe");
+    await expect(page.getByText("sind gerade nicht verfügbar")).toBeVisible();
+    await expect(page.getByText("Clara")).toHaveCount(0);
+  });
+
+  test("exams are loaded after signing in again", async ({ page }) => {
+    const { course, assignment } = await createSubmissions(page);
+    await openCockpit(page, course.id, assignment.id);
+    await comment(page).fill("Gut");
+    const expired = await saveWithExpiredSession(page);
+    await page.route("**/exams", (route) => route.fulfill({ status: 401, json: {} }), { times: 1 });
+    await page.getByRole("tab", { name: "Prüfungen" }).click();
+    await expect(page.getByText("Die Prüfungen erscheinen wieder")).toBeVisible();
+    await page.unroute("**/exams");
+    const loaded = page.waitForResponse("**/exams");
+    await expired.getByRole("button", { name: "Dev-Login" }).click();
+    expect((await loaded).status()).toBe(200);
+    await expect(page.getByText("Die Prüfungen erscheinen wieder")).toHaveCount(0);
   });
 
   test("signing out while feedback is being saved leaves no trace on the sign-in page", async ({
@@ -334,7 +407,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await page.getByRole("button", { name: "Feedback speichern" }).click();
     page.once("dialog", (dialog) => void dialog.accept());
     await page.getByRole("button", { name: "Abmelden" }).click();
-    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    await expect(page.getByLabel("Anmeldung Lehrkraft")).toBeVisible();
 
     let requestCount = 0;
     page.on("request", () => {
@@ -345,7 +418,6 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await (await lateAnswer).finished();
     await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)));
     expect(requestCount).toBe(0);
-    await expect(page.getByText("Abgemeldet.")).toBeVisible();
     await expect(page.getByText("gespeichert")).toHaveCount(0);
     await expect(page.getByRole("alert")).toHaveCount(0);
   });

@@ -141,6 +141,34 @@ async function readErrorBody(
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = authClient.onAuthChange((state) => {
+      setPrincipal(state.principal);
+    });
+    void authClient.fetchMe().catch(() => {});
+    return unsubscribe;
+  }, [authClient]);
+
+  // Every account gets a cockpit of its own, so nothing passes from one to another, not even a late
+  // answer. Signing in again to the same account keeps everything.
+  return (
+    <AccountCockpit
+      key={principal?.userId ?? ""}
+      authClient={authClient}
+      principal={principal}
+    />
+  );
+}
+
+interface AccountCockpitProps {
+  readonly authClient: AuthClient;
+  /** Null: the sign-in page. */
+  readonly principal: Principal | null;
+}
+
+function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
+  const userId = principal?.userId ?? null;
   const [tab, setTab] = useState<CockpitTab>("lesson");
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -303,43 +331,12 @@ export function CockpitApp() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [moreMenuOpen]);
 
-  useEffect(() => {
-    const unsubscribe = authClient.onAuthChange((state) => {
-      setPrincipal(state.principal);
-    });
-    void authClient.fetchMe().catch(() => {});
-    return unsubscribe;
-  }, [authClient]);
-
-  const userId = principal?.userId ?? null;
-  /** False in what a panel of the previous account still has to finish. */
-  const isSameAccount = useCallback(
-    () => (authClient.getPrincipal()?.userId ?? null) === userId,
-    [authClient, userId],
-  );
-  const showPanelNotice = useCallback(
-    (msg: string | null) => {
-      if (isSameAccount()) {
-        setNotice(msg);
-      }
-    },
-    [isSameAccount],
-  );
-  const showPanelError = useCallback(
-    (msg: string | null) => {
-      if (isSameAccount()) {
-        setErrorMsg(msg);
-      }
-    },
-    [isSameAccount],
-  );
-
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
-      if (!isSameAccount()) {
-        throw new Error("Die Anmeldung hat gewechselt.");
-      }
       const sentAs = authClient.getPrincipal();
+      if ((sentAs?.userId ?? null) !== userId) {
+        throw new Error("Hier ist jetzt ein anderes Konto angemeldet.");
+      }
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -365,7 +362,7 @@ export function CockpitApp() {
       }
       return res;
     },
-    [authClient, isSameAccount],
+    [authClient, userId],
   );
 
   const loadCourses = useCallback(async () => {
@@ -630,23 +627,8 @@ export function CockpitApp() {
     };
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
-  // Nothing passes from one account to another. Signing in again to the same one keeps everything.
-  const clearGrading = grading.clear;
   useEffect(() => {
-    setCourses([]);
-    setSelectedCourseId("");
-    setAssignments([]);
-    setSelectedAssignmentId("");
-    setShowsAllAssignments(false);
-    setEditing(null);
-    setBugClusters([]);
-    setOpenHelpCount(0);
-    clearGrading();
-    resetBeamerState();
-  }, [clearGrading, resetBeamerState, userId]);
-
-  useEffect(() => {
-    // Only signing in or out ends an expired session: both bring another principal object.
+    // Signing in again brings another principal object. Nothing else ends an expired session.
     setSessionExpired(false);
     setErrorMsg(null);
     if (principal === null) {
@@ -765,7 +747,6 @@ export function CockpitApp() {
     }
     authClient.setAccessToken(data.accessToken, data.expiresAt);
     await authClient.fetchMe();
-    setNotice("Als Lehrkraft (Dev-Login) angemeldet.");
     return null;
   };
 
@@ -1233,7 +1214,6 @@ export function CockpitApp() {
                     }
                     resetBeamerState();
                     void authClient.logout();
-                    setNotice("Abgemeldet.");
                   }}
                 >
                   Abmelden
@@ -1862,8 +1842,8 @@ export function CockpitApp() {
                   onQueueCountChange={setOpenHelpCount}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={showPanelNotice}
-                  onError={showPanelError}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
                 />
               ) : null}
 
@@ -1878,8 +1858,8 @@ export function CockpitApp() {
                   grading={grading}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={showPanelNotice}
-                  onError={showPanelError}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
                 />
               ) : null}
 
@@ -1894,8 +1874,8 @@ export function CockpitApp() {
                   grading={grading}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={showPanelNotice}
-                  onError={showPanelError}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
                 />
               ) : null}
 
@@ -1905,9 +1885,10 @@ export function CockpitApp() {
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={showPanelNotice}
-                  onError={showPanelError}
+                  onNotice={setNotice}
+                  onError={setErrorMsg}
                 />
               ) : null}
 

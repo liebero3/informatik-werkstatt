@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -31,6 +31,8 @@ export interface ExamControlPanelProps {
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
+  /** Signing in again loads what could not be loaded meanwhile. */
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -75,12 +77,20 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     selectedCourseId,
     onSelectCourse,
     assignments,
+    sessionExpired,
     apiFetch,
     onNotice,
     onError,
   } = props;
 
-  const [exams, setExams] = useState<readonly ExamListItem[]>([]);
+  const [loaded, setLoaded] = useState<{
+    readonly courseId: string;
+    readonly exams: readonly ExamListItem[];
+  } | null>(null);
+  const isLoaded = loaded !== null && loaded.courseId === selectedCourseId;
+  const exams = isLoaded ? loaded.exams : [];
+  const selectedCourseIdRef = useRef<string>(selectedCourseId);
+  selectedCourseIdRef.current = selectedCourseId;
   const [title, setTitle] = useState<string>("");
   const [moduleKind, setModuleKind] = useState<ModuleKind>("java");
   const [examMode, setExamMode] = useState<"test" | "klausur">("klausur");
@@ -94,25 +104,33 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
   const loadExams = useCallback(
     async (courseId: string) => {
       if (courseId.length === 0) {
-        setExams([]);
         return;
       }
       const res = await apiFetch(
         `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/exams`,
       );
+      if (courseId !== selectedCourseIdRef.current) {
+        return;
+      }
       if (!res.ok) {
         throw new Error(`Prüfungen konnten nicht geladen werden (HTTP ${res.status})`);
       }
-      setExams((await res.json()) as ExamListItem[]);
+      const list = (await res.json()) as ExamListItem[];
+      if (courseId === selectedCourseIdRef.current) {
+        setLoaded({ courseId, exams: list });
+      }
     },
     [apiFetch],
   );
 
   useEffect(() => {
+    if (sessionExpired) {
+      return;
+    }
     void loadExams(selectedCourseId).catch((err: unknown) => {
       onError(err instanceof Error ? err.message : "Fehler beim Laden der Prüfungen");
     });
-  }, [loadExams, onError, selectedCourseId]);
+  }, [loadExams, onError, selectedCourseId, sessionExpired]);
 
   const handleCreateExam = async (event: Event) => {
     event.preventDefault();
@@ -375,7 +393,13 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
       </form>
 
       <div class="oide-ctrl-list">
-        {exams.length === 0 ? (
+        {!isLoaded && selectedCourseId.length > 0 ? (
+          <div class="oide-ctrl-empty">
+            {sessionExpired
+              ? "Die Prüfungen erscheinen wieder, sobald du angemeldet bist."
+              : "Die Prüfungen sind noch nicht geladen."}
+          </div>
+        ) : exams.length === 0 ? (
           <div class="oide-ctrl-empty">
             Keine Prüfungen in diesem Kurs vorhanden.
           </div>

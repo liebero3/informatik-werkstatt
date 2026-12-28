@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useState } from "preact/hooks";
 import { ORAL_EXAM_DEFAULT_SECONDS, type OralRubricLevel } from "./oral-exam-helpers.js";
 import type { SubmissionItem } from "./SpeedGraderPanel.js";
 
@@ -80,7 +80,7 @@ export interface GradingDesk<D> {
   readonly discardSaved: (workspaceId: string, saved: Partial<D>) => void;
 }
 
-function useGradingDesk<D extends object>(blank: D) {
+function useGradingDesk<D extends object>(blank: D): GradingDesk<D> {
   const [selectedWorkspaceId, select] = useState<string>("");
   const [loaded, setLoaded] = useState<LoadedSubmissions | null>(null);
   const [drafts, setDrafts] = useState<Drafts<D>>({});
@@ -93,24 +93,7 @@ function useGradingDesk<D extends object>(blank: D) {
     (workspaceId, saved) => setDrafts((prev) => discardSavedDraft(prev, workspaceId, saved)),
     [],
   );
-  const clear = useCallback(() => {
-    select("");
-    setLoaded(null);
-    setDrafts({});
-  }, []);
-  return useMemo(
-    () => ({
-      selectedWorkspaceId,
-      select,
-      loaded,
-      setLoaded,
-      drafts,
-      change,
-      discardSaved,
-      clear,
-    }),
-    [selectedWorkspaceId, loaded, drafts, change, discardSaved, clear],
-  );
+  return { selectedWorkspaceId, select, loaded, setLoaded, drafts, change, discardSaved };
 }
 
 export interface GradingState {
@@ -119,12 +102,11 @@ export interface GradingState {
   readonly blindMode: boolean;
   readonly setBlindMode: (blindMode: boolean) => void;
   readonly hasDrafts: boolean;
-  readonly clear: () => void;
 }
 
 /**
  * Lives above the panels, so that switching tabs and signing in again lose nothing. In memory only:
- * the texts are about learners and must not outlive the page. Clear them when the account changes.
+ * the texts are about learners and must not outlive the page or pass to another account.
  */
 export function useGradingState(): GradingState {
   const feedback = useGradingDesk(BLANK_FEEDBACK_DRAFT);
@@ -132,12 +114,6 @@ export function useGradingState(): GradingState {
   const [blindMode, setBlindMode] = useState<boolean>(false);
   const hasDrafts =
     Object.keys(feedback.drafts).length > 0 || Object.keys(oralExam.drafts).length > 0;
-
-  const clear = useCallback(() => {
-    feedback.clear();
-    oralExam.clear();
-    setBlindMode(false);
-  }, [feedback.clear, oralExam.clear]);
 
   useLayoutEffect(() => {
     if (!hasDrafts) {
@@ -148,8 +124,5 @@ export function useGradingState(): GradingState {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [hasDrafts]);
 
-  return useMemo(
-    () => ({ feedback, oralExam, blindMode, setBlindMode, hasDrafts, clear }),
-    [feedback, oralExam, blindMode, hasDrafts, clear],
-  );
+  return { feedback, oralExam, blindMode, setBlindMode, hasDrafts };
 }
