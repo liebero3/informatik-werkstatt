@@ -17,6 +17,7 @@ import {
   type LineIndex,
   type TextSpan,
 } from "../contracts/index.js";
+import { withQualifiedThrowables } from "./java-throwables.js";
 
 export interface SemanticDiagnosticInput {
   readonly code: DiagnosticCode;
@@ -48,8 +49,8 @@ export function createSemanticDiagnostic(input: SemanticDiagnosticInput): Diagno
     span: input.span,
     lineCol,
     ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
-    headline: input.headline,
-    message: input.message,
+    headline: withQualifiedThrowables(input.headline),
+    message: withQualifiedThrowables(input.message),
     ...(input.explanationMarkdown !== undefined
       ? { explanationMarkdown: input.explanationMarkdown }
       : {}),
@@ -175,6 +176,30 @@ export function diagUnresolvedSymbol(
     explanationMarkdown:
       "Jede Variable, Methode und Klasse muss vor der Verwendung deklariert oder importiert sein.",
     jlsRef: "JLS §6.5",
+  });
+}
+
+/** `new T()`, `T.f()` or `extends T` inside `class Box<T>`, even next to an own class `T` (JLS §6.4.1). */
+export function diagTypeParameterAsClass(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  hidesClass: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Hier muss eine Klasse stehen, '${name}' ist aber ein Typparameter.`,
+    message: hidesClass
+      ? `'${name}' in spitzen Klammern verdeckt deine Klasse '${name}'. Gib dem Typparameter einen anderen Namen.`
+      : `Wofür '${name}' steht, ist erst bekannt, wenn ein Objekt erzeugt wird. Verwende den Namen einer Klasse.`,
+    jlsRef: "JLS §4.4",
   });
 }
 
@@ -794,6 +819,166 @@ export function diagOverridesNothing(
   });
 }
 
+/** What is wrong with a `try`, `catch`, `throw` or `throws`. */
+export type ExceptionProblem =
+  /** `place`: what has to declare the exception, e.g. "der Methode 'lies'"; `null` if nothing can. */
+  | { readonly kind: "unreported"; readonly exception: string; readonly place: string | null }
+  | { readonly kind: "neverThrown"; readonly exception: string }
+  | { readonly kind: "alreadyCaught"; readonly exception: string; readonly caughtAs: string }
+  | { readonly kind: "relatedAlternatives"; readonly exception: string; readonly superClass: string }
+  | { readonly kind: "notThrowable"; readonly type: string; readonly place: "throw" | "catch" | "throws" }
+  /** `catch (T e)` in `class Box<T extends Exception>`; `bound`: the exception class behind `extends`, if any. */
+  | { readonly kind: "typeParameterCaught"; readonly name: string; readonly bound: string | null }
+  | { readonly kind: "tryAlone" }
+  | { readonly kind: "unreachable" }
+  | { readonly kind: "initializerNeverEnds" }
+  | { readonly kind: "genericThrowable"; readonly className: string }
+  /** At the constructor that gets all components, or with `method` at the method that returns one. */
+  | { readonly kind: "recordThrows"; readonly className: string; readonly method: string | null }
+  | {
+      readonly kind: "broaderThrows";
+      readonly exception: string;
+      readonly method: string;
+      readonly methodClass: string;
+      readonly superClass: string;
+      readonly isOwnSuperClass: boolean;
+      readonly isStatic: boolean;
+      /** Class that inherits the method and needs it for the interface `superClass`; `null` if it declares it itself. */
+      readonly inheritedBy: string | null;
+    };
+
+type ProblemText = Pick<SemanticDiagnosticInput, "code" | "category" | "headline" | "message" | "jlsRef">;
+
+function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
+  switch (problem.kind) {
+    case "unreported":
+      return {
+        code: "J501",
+        category: "CHECKED_EXCEPTION",
+        headline: `Die Ausnahme '${problem.exception}' kann hier auftreten und muss behandelt werden.`,
+        message:
+          problem.place !== null
+            ? `Fange sie mit 'try' und 'catch' ab oder schreibe 'throws ${problem.exception}' in den Kopf ${problem.place}.`
+            : "Hier hilft 'throws' nicht. Verschiebe die Stelle in eine Methode oder einen Konstruktor und fange die Ausnahme dort mit 'try' und 'catch' ab.",
+        jlsRef: "JLS §11.2.3",
+      };
+    case "neverThrown":
+      return {
+        code: "J502",
+        category: "CHECKED_EXCEPTION",
+        headline: `Im 'try' kann keine '${problem.exception}' auftreten.`,
+        message: "Java verbietet dieses 'catch', weil es nie ausgeführt würde. Lass es weg oder fange eine andere Ausnahme.",
+        jlsRef: "JLS §11.2.3",
+      };
+    case "alreadyCaught":
+      return {
+        code: "J503",
+        category: "CHECKED_EXCEPTION",
+        headline: `Die Ausnahme '${problem.exception}' wird schon weiter oben gefangen.`,
+        message:
+          problem.exception === problem.caughtAs
+            ? `Es gibt vorher schon ein 'catch' für '${problem.caughtAs}'. Lass dieses weg.`
+            : `Das 'catch' für '${problem.caughtAs}' fängt auch jede '${problem.exception}'. Schreibe das 'catch' für '${problem.exception}' davor.`,
+        jlsRef: "JLS §14.20",
+      };
+    case "relatedAlternatives":
+      return {
+        code: "J504",
+        category: "CHECKED_EXCEPTION",
+        headline: `'${problem.exception}' und '${problem.superClass}' dürfen nicht zusammen in einem 'catch' stehen.`,
+        message:
+          problem.exception === problem.superClass
+            ? "Dieselbe Ausnahme steht zweimal da. Lass eine davon weg."
+            : `Jede '${problem.exception}' ist auch eine '${problem.superClass}'. Lass '${problem.exception}' weg.`,
+        jlsRef: "JLS §14.20",
+      };
+    case "notThrowable": {
+      const action = { throw: "geworfen", catch: "gefangen", throws: "angekündigt" }[problem.place];
+      return {
+        code: "J505",
+        category: "TYPE_MISMATCH",
+        headline: `'${problem.type}' ist keine Ausnahme und kann nicht ${action} werden.`,
+        message:
+          problem.place === "throw"
+            ? "Hinter 'throw' muss ein Ausnahme-Objekt stehen, zum Beispiel: throw new IllegalArgumentException(\"Text\");"
+            : "Hier muss eine Ausnahmeklasse stehen, zum Beispiel IllegalArgumentException oder eine eigene Klasse mit 'extends Exception'.",
+        jlsRef: "JLS §11.1.1",
+      };
+    }
+    case "typeParameterCaught":
+      return {
+        code: "J505",
+        category: "TYPE_MISMATCH",
+        headline: `'${problem.name}' kann nicht gefangen werden.`,
+        message:
+          `'${problem.name}' steht für eine Klasse, die Java beim Ausführen nicht mehr kennt. ` +
+          `Fange eine bestimmte Klasse, zum Beispiel '${problem.bound ?? "Exception"}'.`,
+        jlsRef: "JLS §14.20",
+      };
+    case "tryAlone":
+      return {
+        code: "J506",
+        category: "SYNTAX",
+        headline: "Zu diesem 'try' fehlt ein 'catch' oder 'finally'.",
+        message: "Schreibe hinter den Block zum Beispiel: catch (Exception e) { ... }",
+        jlsRef: "JLS §14.20",
+      };
+    case "unreachable":
+      return {
+        code: "J507",
+        category: "UNREACHABLE_CODE",
+        headline: "Diese Anweisung wird nie erreicht.",
+        message: "Die Anweisung davor wirft immer eine Ausnahme oder verlässt die Methode. Lösche diese Stelle oder schreibe sie davor.",
+        jlsRef: "JLS §14.22",
+      };
+    case "initializerNeverEnds":
+      return {
+        code: "J507",
+        category: "UNREACHABLE_CODE",
+        headline: "Dieser Block wirft immer eine Ausnahme.",
+        message: "Ein Block, der Startwerte setzt, muss auch bis zum Ende laufen können. Wirf die Ausnahme nur unter einer Bedingung.",
+        jlsRef: "JLS §8.7",
+      };
+    case "genericThrowable":
+      return {
+        code: "J508",
+        category: "GENERIC_BOUNDS",
+        headline: `Die Ausnahmeklasse '${problem.className}' darf keinen Typparameter haben.`,
+        message: "Lass die spitzen Klammern hinter dem Klassennamen weg.",
+        jlsRef: "JLS §8.1.2",
+      };
+    case "recordThrows":
+      return {
+        code: "J510",
+        category: "CHECKED_EXCEPTION",
+        headline: `${problem.method === null ? "Dieser Konstruktor" : `Die Methode '${problem.method}'`} von '${problem.className}' darf kein 'throws' haben.`,
+        message: `${problem.method === null ? "Er nimmt die Werte des Records entgegen." : "Sie liefert einen Wert des Records."} Lass 'throws' weg und wirf dort nur Ausnahmen, die niemand ankündigen muss, zum Beispiel IllegalArgumentException.`,
+        jlsRef: "JLS §8.10.4",
+      };
+    case "broaderThrows":
+      return {
+        code: "J509",
+        category: "OVERRIDE_CONTRACT",
+        headline: `Die Methode '${problem.method}' darf hier keine '${problem.exception}' ankündigen.`,
+        message:
+          problem.inheritedBy !== null
+            ? `'${problem.inheritedBy}' erbt sie von '${problem.methodClass}' und braucht sie für '${problem.superClass}'. Dort ist diese Ausnahme nicht angekündigt. Überschreibe die Methode in '${problem.inheritedBy}' und fange die Ausnahme dort ab.`
+            : `Sie ${problem.isStatic ? "verdeckt" : "überschreibt"} die Methode aus '${problem.superClass}', und die kündigt diese Ausnahme nicht an. Fange die Ausnahme in der Methode ab${problem.isOwnSuperClass ? ` oder ergänze 'throws' auch in '${problem.superClass}'` : ""}.`,
+        jlsRef: "JLS §8.4.8.3",
+      };
+  }
+}
+
+export function diagExceptionProblem(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  problem: ExceptionProblem,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({ ...describeExceptionProblem(problem), uri, span, lineIndex, nodeId });
+}
+
 /** The superclass has no constructor without parameters Java could call by itself. */
 export function diagMissingSuperCall(
   uri: FileUri,
@@ -1084,8 +1269,8 @@ export function diagFinalWithoutValue(uri: FileUri, span: TextSpan, lineIndex: L
     span,
     lineIndex,
     nodeId,
-    headline: `'${name}' bekommt keinen Wert.`,
-    message: `Ein Feld mit 'final' braucht einen Startwert, oder jeder Konstruktor setzt es, zum Beispiel mit 'this.${name} = ...'.`,
+    headline: `'${name}' bekommt nicht in jedem Fall einen Wert.`,
+    message: `Ein Feld mit 'final' braucht einen Startwert, oder jeder Konstruktor setzt es auf jedem Weg, zum Beispiel mit 'this.${name} = ...'.`,
     jlsRef: "JLS §8.3.1.2",
   });
 }
@@ -1122,5 +1307,27 @@ export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineInd
     message:
       "Erlaubt sind Zahlen, Zeichen, Texte und Konstanten, zum Beispiel final int GRENZE = 10; Vergleiche veränderliche Werte mit 'if'.",
     jlsRef: "JLS §14.11.1",
+  });
+}
+
+/** `o instanceof ArrayList<String>`: objects do not know their type arguments (JLS §15.20.2). */
+export function diagUncheckableType(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  type: string,
+  erased: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Ob ein Objekt vom Typ '${type}' ist, lässt sich beim Ausführen nicht prüfen.`,
+    message: `Ein Objekt merkt sich nicht, was in spitzen Klammern stand. Prüfe nur auf '${erased}'.`,
+    jlsRef: "JLS §15.20.2",
   });
 }

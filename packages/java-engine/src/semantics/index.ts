@@ -67,6 +67,11 @@ export {
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
 
+export { catchTypeNodes } from "./checked-exceptions.js";
+export { findDeclaredTypes } from "./declared-types.js";
+
+export { displayThrowableName, qualifiedLibraryName, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames, withQualifiedThrowables } from "./java-throwables.js";
+
 export type { ConstantValue } from "./constant-expressions.js";
 
 export { hasBody, MethodResolver } from "./method-resolution.js";

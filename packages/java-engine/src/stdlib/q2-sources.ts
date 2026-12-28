@@ -11,7 +11,6 @@
  */
 
 import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
   private Object[] elements;
@@ -24,7 +23,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
 
   public ArrayList(int initialCapacity) {
     if (initialCapacity < 0) {
-      OideInternal.throwIndexOutOfBounds("Illegal Capacity: " + initialCapacity);
+      OideInternal.throwIllegalArgument("Illegal Capacity: " + initialCapacity);
     }
     this.elements = new Object[initialCapacity];
     this.size = 0;
@@ -188,7 +187,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
         result = result + ", ";
       }
       Object elem = this.elements[i];
-      result = result + (elem == null ? "null" : elem.toString());
+      result = result + (elem == this ? "(this Collection)" : elem == null ? "null" : elem.toString());
     }
     return result + "]";
   }
@@ -426,8 +425,8 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
         if (!first) {
           result = result + ", ";
         }
-        String kStr = cur.key == null ? "null" : cur.key.toString();
-        String vStr = cur.value == null ? "null" : cur.value.toString();
+        String kStr = cur.key == this ? "(this Map)" : cur.key == null ? "null" : cur.key.toString();
+        String vStr = cur.value == this ? "(this Map)" : cur.value == null ? "null" : cur.value.toString();
         result = result + kStr + "=" + vStr;
         first = false;
         cur = cur.next;
@@ -515,7 +514,7 @@ export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
 
   public char charAt(int i) {
     if (i < 0 || i >= this.count) {
-      OideInternal.throwIndexOutOfBounds("Index " + i + " out of bounds for length " + this.count);
+      OideInternal.throwStringIndexOutOfBounds("Index " + i + " out of bounds for length " + this.count);
     }
     return this.buf[i];
   }
@@ -536,7 +535,7 @@ export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
   public StringBuilder delete(int start, int end) {
     int actualEnd = end > this.count ? this.count : end;
     if (start < 0 || start > this.count || start > actualEnd) {
-      OideInternal.throwIndexOutOfBounds(
+      OideInternal.throwStringIndexOutOfBounds(
         "Range [" + start + ", " + actualEnd + ") out of bounds for length " + this.count
       );
     }
@@ -552,7 +551,9 @@ export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
 
   public StringBuilder insert(int offset, String s) {
     if (offset < 0 || offset > this.count) {
-      OideInternal.throwIndexOutOfBounds("offset " + offset + ", length " + this.count);
+      OideInternal.throwStringIndexOutOfBounds(
+        "Range [" + offset + ", " + this.count + ") out of bounds for length " + this.count
+      );
     }
     String text = s == null ? "null" : s;
     int len = text.length();
@@ -592,21 +593,7 @@ export const Q2_STDLIB_MODULES: readonly Q2StdlibModule[] = [
   { className: "StringBuilder", fileName: "StringBuilder.java", source: Q2_STRING_BUILDER_SOURCE },
 ];
 
-/**
- * Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`),
- * automatically omitting any class that the user already declared in `userFiles`.
- */
-export function getQ2StdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclaredNames = extractDeclaredTypeNames(userFiles);
-  return Q2_STDLIB_MODULES.filter((mod) => {
-    if (userDeclaredNames.has(mod.className)) return false;
-    // `HashMap.keys()` depends on stdlib `ArrayList<K>`, so omit `HashMap` if the user replaced `ArrayList`.
-    if (mod.className === "HashMap" && userDeclaredNames.has("ArrayList")) return false;
-    return true;
-  }).map((mod) => ({
-    uri: `stdlib:///q2/${mod.fileName}`,
-    source: mod.source,
-  }));
+/** Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`). */
+export function getQ2StdlibSources(): readonly SourceFileInput[] {
+  return Q2_STDLIB_MODULES.map((mod) => ({ uri: `stdlib:///q2/${mod.fileName}`, source: mod.source }));
 }
