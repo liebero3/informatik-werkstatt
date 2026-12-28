@@ -677,6 +677,7 @@ test.describe("Assignments in exam mode (#212)", () => {
       });
       await type(page, "# nur hier");
       await goHome(page);
+      await page.getByRole("dialog").getByRole("button", { name: "Später entscheiden" }).last().click();
       await expect(unsaved(page)).toContainText("an anderer Stelle geändert");
       await expect(unsaved(page).getByRole("button", { name: "Erneut versuchen" })).toHaveCount(0);
       await expect(editor(page)).toContainText("# nur hier");

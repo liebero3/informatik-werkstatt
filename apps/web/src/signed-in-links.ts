@@ -47,3 +47,12 @@ export function keepLinksSignedIn(authClient: AuthClient): () => void {
     document.removeEventListener("auxclick", onClick);
   };
 }
+
+/** Follows such a link from code, for example once the open task has been saved. */
+export function followLink(href: string): void {
+  const link = document.createElement("a");
+  link.href = href;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
