@@ -2291,6 +2291,8 @@ class JavaBytecodeCompiler {
         regs.declareLocal(varTok.text, elemVarReg, declaredType);
         const loadPc = fb.currentPc;
         this.emitArrayLoad(fb, regs, elemVarReg, arrReg, idxReg, elemType);
+        // Only fails for `for (I x : array)` with an array of `A & I`, where Java fails at the first call.
+        this.emitErasureCast(fb, regs, elemVarReg, elemType, elemType, declaredType);
         this.emitConvert(fb, regs, elemVarReg, elemVarReg, elemType, declaredType);
         regs.markStored(elemVarReg, loadPc);
 
@@ -2623,7 +2625,7 @@ class JavaBytecodeCompiler {
     };
     const saved = regs.currentTop;
     const iterableReg = regs.allocTemp();
-    callOn(iterableReg, this.compileExpression(fb, regs, loop.iterableNode, iterableReg), iterator);
+    callOn(iterableReg, this.compileReceiver(fb, regs, loop.iterableNode, iterableReg, iterator), iterator);
     fb.emitABC(OpCode.MOV, iteratorReg, win, 0);
     regs.restoreTop(saved);
 
@@ -2858,6 +2860,8 @@ class JavaBytecodeCompiler {
     const outerNode = this.currentNode;
     this.currentNode = node;
     const type = this.inPatternScope(regs, node, () => this.compileExpressionNode(fb, regs, node, dst, place));
+    // In `c ? a : b`, each value has gone to the place on its own.
+    if (!isChoice(node)) this.emitInterfaceCast(fb, regs, dst, node, place);
     regs.noteExpression(dst, node);
     this.currentNode = outerNode;
     fb.setSourceLine(this.currentFile, outerLine);
@@ -2876,6 +2880,7 @@ class JavaBytecodeCompiler {
    */
   private compileYieldedValue(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, dst: number, type: JavaType): void {
     const actual = this.compileExpression(fb, regs, node, dst, isChoice(node) ? type : undefined);
+    if (!isChoice(node)) this.emitInterfaceCast(fb, regs, dst, node, type);
     this.emitConvert(fb, regs, dst, dst, actual, type);
   }
 
@@ -3234,10 +3239,7 @@ class JavaBytecodeCompiler {
       if (!method.isStatic) {
         recvReg = regs.allocTemp();
         if (callee.kind === SyntaxKind.MemberAccessExpr) {
-          const recvNode = callee.children()[0]!;
-          const rt = this.compileExpression(fb, regs, recvNode, recvReg);
-          // The method can also belong to an interface next to the class, e.g. to `I` in `A & I`.
-          if (rt.kind === "class" && this.model.isSubtype(rt.name, method.className)) recvType = rt;
+          recvType = this.compileReceiver(fb, regs, callee.children()[0]!, recvReg, method);
         } else {
           fb.emitABC(OpCode.MOV, recvReg, 0, 0);
           if (this.currentClass) recvType = makeClassType(this.currentClass.name);
@@ -4110,7 +4112,8 @@ class JavaBytecodeCompiler {
     const found = new Map<string, JavaType>();
     const add = (type: JavaType): void => {
       if (type.kind !== "class" && type.kind !== "array") return;
-      if (!isStringType(type)) found.set(typeIdentity(type), erasedType(type));
+      const erased = erasedType(type);
+      if (!isStringType(erased)) found.set(typeIdentity(erased), erased);
       if (type.kind === "array") add(type.element);
     };
     for (const type of this.model.exprTypes.values()) {
@@ -4893,6 +4896,29 @@ class JavaBytecodeCompiler {
     if (needed.kind !== "class" && needed.kind !== "array") return;
     if (declared.kind === "primitive" || isAssignableStrict(needed, erasedType(declared), this.model.relations)) return;
     this.emitCheckedCast(fb, regs, reg, needed);
+  }
+
+  /**
+   * At run time, a value of the type `A & I` is only known to be an `A`. As Java does, check whether it
+   * is an `I` where one is needed.
+   */
+  private emitInterfaceCast(fb: FunctionBuilder, regs: RegAllocator, reg: number, node: SyntaxNode, needed: JavaType | null): void {
+    if (this.currentLineIndex === null || needed === null || (needed.kind !== "class" && needed.kind !== "array")) return;
+    const type = this.model.exprTypes.get(makeNodeKey(this.currentUri, node.id));
+    if (type === undefined) return;
+    const known = withoutInterfaces(type);
+    const target = erasedType(needed);
+    if (known === type || isAssignableStrict(target, erasedType(known), this.model.relations)) return;
+    this.emitCheckedCast(fb, regs, reg, target);
+  }
+
+  /** The object whose `method` is called. The method can belong to `I` in `A & I`, too. */
+  private compileReceiver(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, reg: number, method: MethodSymbol): JavaType {
+    const type = this.compileExpression(fb, regs, node, reg);
+    if (type.kind === "class" && this.model.isSubtype(type.name, method.className)) return type;
+    const owner = makeClassType(method.className);
+    this.emitInterfaceCast(fb, regs, reg, node, owner);
+    return owner;
   }
 
   /** Whether `node` reads something like the `T` of a `Box<Dog>`: only a check would tell if it is a `Dog`. */

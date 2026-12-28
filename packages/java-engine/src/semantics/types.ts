@@ -67,6 +67,7 @@ export type JavaType =
    * `fixed`: stands for one certain type nobody knows, as in what `box.list = ...` takes for a
    * `Box<?>` with an `ArrayList<T> list` (JLS §5.1.10); here the key of `T`. `origin`: the same for
    * a value read from the box, both `?` in the `Pair<T, T>` of a `Box<?>` stand for one type.
+   * `of`: the unknown `T` behind `? super T` or `? extends T`, of which `bound` only says what a reader knows.
    */
   | {
       readonly kind: "wildcard";
@@ -75,6 +76,7 @@ export type JavaType =
       readonly limit?: () => JavaType;
       readonly fixed?: string;
       readonly origin?: string;
+      readonly of?: Wildcard;
     }
   | {
       readonly kind: "array";
@@ -239,8 +241,8 @@ export function substituteTypeParams(
     if (bound.kind === "wildcard") {
       if (bound.fixed === undefined) {
         // What fits `extends` of the `T` says something about `? extends T`, but nothing about `? super T`.
-        if (type.isLower) return { ...type, bound: bound.isLower ? bound.bound : null };
-        return bound.isLower ? { ...type, bound: bound.limit?.() ?? null } : bound;
+        if (type.isLower) return { ...type, bound: bound.isLower ? bound.bound : null, of: bound };
+        return bound.isLower ? { ...type, bound: bound.limit?.() ?? null, of: bound } : bound;
       }
       // An `ArrayList<? super T>` for a `Box<? extends Number>` has to take every `Number` to be sure.
       if (type.isLower) return { ...type, bound: upperBound(bound) };
@@ -470,7 +472,9 @@ export function upperBound(arg: JavaType): JavaType {
 /** Whether the type depends on what a `?` stands for, as the `ArrayList<T>` of a `Box<?>` does. */
 function mentionsUnknown(type: JavaType): boolean {
   if (type.kind === "array") return mentionsUnknown(type.element);
-  if (type.kind === "wildcard") return type.origin !== undefined || (type.bound !== null && mentionsUnknown(type.bound));
+  if (type.kind === "wildcard") {
+    return type.origin !== undefined || type.of !== undefined || (type.bound !== null && mentionsUnknown(type.bound));
+  }
   return type.kind === "class" && [...(type.typeArgs ?? []), ...(type.alsoIs ?? [])].some(mentionsUnknown);
 }
 
@@ -503,9 +507,34 @@ function withoutUnknowns(type: JavaType, open: readonly (() => JavaType)[]): Jav
     const { limit } = arg;
     if (limit !== undefined && open.includes(limit)) return { kind: "wildcard", bound: null, isLower: false };
     const upper = withoutUnknowns(upperBound(arg), limit === undefined ? open : [...open, limit]);
-    return sameType(upper, TYPE_OBJECT) ? { kind: "wildcard", bound: arg.bound, isLower: arg.isLower } : extending(upper);
+    if (!sameType(upper, TYPE_OBJECT)) return extending(upper);
+    const lower = arg.isLower && arg.bound !== null ? withFixedUnknowns(arg.bound) : null;
+    return lower === null || hasFixedType(lower) ? { kind: "wildcard", bound: null, isLower: false } : { kind: "wildcard", bound: lower, isLower: true };
   });
   return { ...type, ...(typeArgs !== undefined ? { typeArgs } : {}) };
+}
+
+/**
+ * `type` as a place: what goes there has to fit whatever a `?` stands for. That is a `Box<Object>` for the
+ * `Box<? super T>` of an `Outer<?>`, but for its `Box<T>` no box is surely the right one (JLS §4.10.5).
+ */
+export function withFixedUnknowns(type: JavaType): JavaType {
+  if (!mentionsUnknown(type)) return type;
+  if (type.kind === "wildcard") return type.isLower && type.bound !== null ? withFixedUnknowns(type.bound) : asFixed(type);
+  if (type.kind === "array") return { ...type, element: withFixedUnknowns(type.element) };
+  if (type.kind !== "class") return type;
+  const typeArgs = type.typeArgs?.map((arg): JavaType => {
+    if (arg.kind !== "wildcard" || !mentionsUnknown(arg)) return withFixedUnknowns(arg);
+    if (arg.origin !== undefined) return asFixed(arg);
+    const known = arg.of ?? arg.bound!;
+    return { kind: "wildcard", bound: arg.isLower ? withoutUnknowns(upperBound(known), []) : withFixedUnknowns(known), isLower: arg.isLower };
+  });
+  const alsoIs = type.alsoIs?.map((t) => withFixedUnknowns(t) as ClassType);
+  return { ...type, ...(typeArgs !== undefined ? { typeArgs } : {}), ...(alsoIs !== undefined ? { alsoIs } : {}) };
+}
+
+function asFixed(type: Wildcard): Wildcard {
+  return { ...type, fixed: type.fixed ?? type.origin ?? "?" };
 }
 
 /** `Stall<?>` and `Stall<? extends Tier>` are the same for a `class Stall<T extends Tier>` (JLS §4.5.1). */

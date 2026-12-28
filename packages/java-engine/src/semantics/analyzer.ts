@@ -167,6 +167,7 @@ import {
   sameType,
   unboxedType,
   typeOfVar,
+  withFixedUnknowns,
   upperBound,
   numberClassNamed,
   TYPE_BOOLEAN,
@@ -6276,15 +6277,12 @@ class SemanticAnalyzer {
     const seen = this.methodResolver.typeSeenFrom(owner.name, member, type);
     const { typeArgs } = this.withLimits(owner);
     if (cls === undefined || cls.allTypeParams.length === 0 || typeArgs === undefined) return seen;
-    return substituteTypeParams(
-      seen,
-      new Map(
-        cls.allTypeParams.map((tp, i) => {
-          const arg = typeArgs[i] ?? TYPE_ERROR;
-          return [tp.key, arg.kind !== "wildcard" ? arg : { ...arg, ...(isPlace ? { fixed: tp.key } : { origin: arg.origin ?? tp.key }) }];
-        }),
-      ),
-    );
+    const inObject = (arg: JavaType, key: string): JavaType => {
+      if (arg.kind !== "wildcard") return isPlace ? withFixedUnknowns(arg) : arg;
+      if (!isPlace) return { ...arg, origin: arg.origin ?? key };
+      return { ...arg, fixed: key, ...(arg.isLower && arg.bound !== null ? { bound: withFixedUnknowns(arg.bound) } : {}) };
+    };
+    return substituteTypeParams(seen, new Map(cls.allTypeParams.map(({ key }, i) => [key, inObject(typeArgs[i] ?? TYPE_ERROR, key)])));
   }
 
   /** The type of a value read from the object; of `? extends A` only `A` is known. */
