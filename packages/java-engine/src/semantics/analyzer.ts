@@ -21,7 +21,6 @@ import type {
 import {
   diagInvalidLiteral,
   findNumberProblem,
-  parseJava,
   readTextLiteral,
   SyntaxKind,
   SyntaxNode,
@@ -138,6 +137,7 @@ import {
   throwableClassName,
   usesExceptions,
 } from "./java-throwables.js";
+import { parseFile } from "./library-files.js";
 import { ConstantExpressions, type ConstantValue } from "./constant-expressions.js";
 import { Attempts, type Attempt } from "./attempts.js";
 import { CONSTANT_RANGES, findLibraryConstant } from "./constants.js";
@@ -1703,16 +1703,6 @@ function takesExactly(param: JavaType, wanted: JavaType): boolean {
   return sameType(param, wanted);
 }
 
-let lastThrowables: { readonly source: string; readonly mode: CompilationUnitMode; readonly parseResult: ParseResult } | null = null;
-
-/** The exception classes are the same for nearly all programs; while typing, every change needs them again. */
-function parseThrowables(source: string, mode: CompilationUnitMode): ParseResult {
-  if (lastThrowables?.source !== source || lastThrowables.mode !== mode) {
-    lastThrowables = { source, mode, parseResult: parseJava(source, { uri: THROWABLES_URI, compilationMode: mode }) };
-  }
-  return lastThrowables.parseResult;
-}
-
 class SemanticAnalyzer {
   /** Every map that checking an expression changes has to be made by `attempts.notes()`, see `speculate`. */
   private readonly attempts = new Attempts();
@@ -1860,18 +1850,15 @@ class SemanticAnalyzer {
     for (const input of inputs) this.addFile(input);
     this.hasExceptions = inputs.some(({ uri, source }) => !uri.startsWith("stdlib:") && usesExceptions(source));
     if (this.hasExceptions) {
-      const source = getThrowablesSource(this.ownClassNames);
-      this.addFile({ uri: THROWABLES_URI, source }, parseThrowables(source, this.compilationMode));
+      this.addFile({ uri: THROWABLES_URI, source: getThrowablesSource(this.ownClassNames) });
     }
     const { source, hasCollections } = getLibraryInterfaces(inputs, this.ownClassNames);
     this.hasInterfaces = hasCollections;
     if (source !== "") this.addFile({ uri: INTERFACES_URI, source });
   }
 
-  private addFile(
-    { uri, source }: SourceFileInput,
-    parseResult = parseJava(source, { uri, compilationMode: this.compilationMode }),
-  ): void {
+  private addFile({ uri, source }: SourceFileInput): void {
+    const parseResult = parseFile(uri, source, this.compilationMode);
     this.files.push({ uri, parseResult });
     this.lineIndices.set(uri, parseResult.lineIndex);
     this.diagnostics.push(...parseResult.diagnostics);
