@@ -1221,12 +1221,13 @@ describe("SaveEngine recovery", () => {
     _name,
     drop,
   ) => {
-    for (const outcome of ["saved", "conflict", "stale_client_seq"] as const) {
+    for (const outcome of ["saved", "conflict", "exam_late_save", "stale_client_seq"] as const) {
       for (const hasSeq of [true, false]) {
         const report = vi.fn();
         const { engine } = setupEngine(async (request) => savedResponse(request), {
           onSaved: report,
           onConflict: report,
+          onExamLateSave: report,
           onStaleSeq: report,
         });
         engine.markDirty("ws", "f", "v1");
@@ -1249,6 +1250,30 @@ describe("SaveEngine recovery", () => {
         engine.dispose();
       }
     }
+  });
+
+  it("still hands in what was typed after the native app sent late exam text", async () => {
+    const { engine, requests } = setupEngine(async () =>
+      jsonResponse(
+        { outcome: "exam_late_save", version: 1, contentSha256: SHA, showcaseOptOut: false },
+        423,
+      ),
+    );
+    engine.markDirty("ws", "f", "v1");
+    const [snapshot] = engine.collectDirtySnapshots();
+    engine.markDirty("ws", "f", "v2");
+    await engine.applyNativeSaveAck({
+      workspaceId: "ws",
+      fileId: "f",
+      outcome: "exam_late_save",
+      version: 1,
+      savedAt: "2026-12-27T00:00:00.000Z",
+      clientSeq: snapshot!.clientSeq,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests.map((request) => request.content)).toEqual(["v2"]);
+    expect(engine.getFailureKind("ws")).toBe("frozen");
+    engine.dispose();
   });
 
   it("reports no native save for an old baseline when clearing the journal takes longer", async () => {

@@ -890,6 +890,9 @@ export class SaveEngine {
     }
 
     if (ack.outcome === "exam_late_save") {
+      if (isStaleAck) {
+        return;
+      }
       if (state.saveTimer !== null) {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;

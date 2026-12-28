@@ -2036,18 +2036,20 @@ function IdeApp() {
         return;
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), LEAVE_SAVE_TIMEOUT_MS);
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS);
       });
-      const saved = saveEngine.flushAll(workspaceId).catch(() => null);
-      void Promise.race([saved, timeout]).then((result) => {
+      const saved = saveEngine.flushAll(workspaceId).catch(() => {});
+      void Promise.race([saved, timeout]).then(() => {
         clearTimeout(timer);
         if (leaveSeqRef.current !== seq || activeWorkspaceIdRef.current !== workspaceId) {
           return;
         }
-        const isUnsaved = saveEngine.hasRetryableDirtyChanges(workspaceId);
         // Text after the end of an exam needs no decision, the server keeps it as handed in late.
-        if (!isUnsaved && (result?.conflictFileIds.length ?? 0) === 0) {
+        if (
+          !saveEngine.hasRetryableDirtyChanges(workspaceId) &&
+          saveEngine.getFailureKind(workspaceId) !== "conflict"
+        ) {
           proceed();
           return;
         }

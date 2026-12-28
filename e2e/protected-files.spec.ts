@@ -357,6 +357,56 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(editorText(page)).toContainText("mein Text");
   });
 
+  test("a file that is locked while leaving does not hide the conflict of another one", async ({
+    page,
+    request,
+  }) => {
+    const { slug, change } = await createAssignment(request, [
+      { path: "Main.java", content: "class Main {}\n" },
+      { path: "Hilfe.java", content: "class Hilfe {}\n" },
+    ]);
+    await openAsStudent(page, slug);
+    await page.route(/\/files\/\d+$/, (route) =>
+      route.request().postData()?.includes("eigene Arbeit")
+        ? route.fulfill({
+            status: 409,
+            json: {
+              outcome: "conflict",
+              version: 9,
+              serverVersion: 9,
+              serverContent: "class Main { /* anderes Gerät */ }\n",
+              contentSha256: "a".repeat(64),
+              showcaseOptOut: false,
+            },
+          })
+        : route.fallback(),
+    );
+    await editorText(page).fill("class Main { /* eigene Arbeit */ }\n");
+    await page.getByRole("dialog").getByRole("button", { name: "Später entscheiden" }).last().click();
+
+    // Coming back to the tab fetches the files again; the answer arrives while the task is left.
+    const refresh = Promise.withResolvers<void>();
+    await page.route(/\/workspaces\/\d+$/, async (route) => {
+      await refresh.promise;
+      await route.continue();
+    });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.getByRole("tab", { name: "Hilfe.java" }).click();
+    const release = await typeWithoutSaving(page, "class Hilfe { int x; }\n");
+    await change([
+      { path: "Main.java", content: "class Main {}\n" },
+      { path: "Hilfe.java", content: "class Hilfe {}\n", mode: "readonly" },
+    ]);
+    await page.getByRole("button", { name: "Startseite", exact: true }).click();
+    refresh.resolve();
+    await expect(page.getByRole("alert", { name: "Noch nicht gespeichert" })).toContainText(
+      "an anderer Stelle geändert",
+    );
+    release();
+    await page.getByRole("tab", { name: "Main.java" }).click();
+    await expect(editorText(page)).toContainText("eigene Arbeit");
+  });
+
   test("learners whose program was taken over can go on in the new file", async ({
     page,
     request,
