@@ -754,25 +754,32 @@ describe("pseudonymising submissions", () => {
   });
 
   it("finds names with two letters next to the other half of the name", () => {
-    const people = [person(1, "Bo", "Schmidt"), person(2, "Anna", "Li"), person(3, "Bo", "So")];
+    const people = [
+      person(1, "Bo", "Schmidt"), person(2, "Anna", "Li"), person(3, "Bo", "So"), person(4, "Mai", "Le"), person(5, "Max", "Do"),
+    ];
     for (const [path, shown] of [
       ["bo_schmidt.py", "person1_nachname1.py"],
       ["anna_li.py", "person2_nachname2.py"],
       ["Bo-So.py", "Person2-Nachname2.py"],
+      ["bo_so.py", "person2_nachname2.py"],
+      ["mai_le.py", "person2_nachname2.py"],
+      ["le_mai.py", "nachname2_person2.py"],
+      ["max_do.py", "person2_nachname2.py"],
+      ["max_in_do.py", "max_in_do.py"],
     ] as const) {
       expect(redactAll([{ path, content: "" }], 1, people)[0]!.path).toBe(shown);
     }
     expect(
       redactAll(
-        [{ path: "a.py", content: "# bo schmidt, Bo schmidt; anna Li; bo Schmidt; bo so wie Li" }],
+        [{ path: "a.py", content: "# bo schmidt, Bo schmidt; anna Li; bo Schmidt; so geht bo; Bo so; mai le; Mai le wie Li" }],
         1,
         people,
       )[0]!.content,
-    ).toBe("# person1 nachname1, Person1 nachname1; person2 Nachname2; person1 Nachname1; bo so wie Li");
+    ).toBe("# person1 nachname1, Person1 nachname1; person2 Nachname2; person1 Nachname1; so geht bo; Person3 nachname3; person4 nachname4; Person4 nachname4 wie Li");
     expect(
-      redactAll([{ path: "a.py", content: "for x in anna: pass" }], 1, [person(1, "Anna", "In")])[0]!
+      redactAll([{ path: "a.py", content: "x in y; anna x in y; Anna in" }], 1, [person(1, "Anna", "In")])[0]!
         .content,
-    ).toBe("for x in person1: pass");
+    ).toBe("x in y; person1 x in y; Person1 nachname1");
   });
 
   it("replaces addresses in Python comments, whatever follows", () => {
@@ -1064,6 +1071,17 @@ describe("pseudonymising submissions", () => {
     );
     // The initial belongs to the name in front of it, whatever follows.
     expect(show("Bauer, A. Schmidt", 1, ["Anna", "Bauer"], ["Anton", "Schmidt"])).toBe("Nachname1. Nachname2");
+  });
+
+  it("takes no operator for a part of the name", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Tim", "To"), person(3, "Mia", "Li")];
+    const text = "anna - B.x; A. - Anna; Anna, - B.x; Anna___B.x; A. ToString(); A. LiTest; fooLi A.";
+    expect(redactAll([{ path: "a.py", content: text }], 1, people)[0]!.content).toBe(
+      "person1 - B.x; A. - Person1; Person1, - B.x; Person1___B.x; A. ToString(); A. LiTest; fooLi A.",
+    );
+    expect(redactAll([{ path: "a.py", content: "Anna-B.; Anna_B.; A.-Bauer; A. Li; Li, A." }], 1, people)[0]!.content).toBe(
+      "Person1.; Person1.; Nachname1; Nachname2; Nachname2.",
+    );
   });
 
   it("takes the initial behind a comma", () => {

@@ -158,10 +158,11 @@ const NAME_GAP_RE = new RegExp(
     String.raw`|[ \u00a0_-](?!(?:und|and)[ \u00a0_-])(?:(?:${PARTICLES.replaceAll(" ", "|")})[ \u00a0_-]){1,3})$`,
   "i",
 );
-/** "A. Bauer", "A., Bauer" */
-const INITIAL_BEFORE_RE = /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.[ \t\u00a0]{0,3},?[ \t\u00a0_-]{0,3}$/u;
+/** "A. Bauer", "A., Bauer", "A._Bauer", but not "anna - B.x" */
+const INITIAL_BEFORE_RE =
+  /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.(?:[ \t\u00a0]{0,3},?[ \t\u00a0]{0,3}|[_-])$/u;
 /** "Anna B.", "Bauer, A."; the dot stays. */
-const INITIAL_BEHIND_RE = /^(?=[^\p{L}])[ \t\u00a0]{0,3},?[ \t\u00a0_-]{0,3}\p{Lu}\p{M}*(?=\.)/u;
+const INITIAL_BEHIND_RE = /^(?=[^\p{L}])(?:[ \t\u00a0]{0,3},?[ \t\u00a0]{0,3}|[_-])\p{Lu}\p{M}*(?=\.)/u;
 /** Begins with a letter or digit: `--` and `<!--` in front of an address are comment marks. */
 const EMAIL_RE =
   /[\p{L}\p{N}_][\p{L}\p{M}\p{N}._%+-]{0,63}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
@@ -370,8 +371,7 @@ function namesIn(text: string, index: NameIndex): readonly NameWord[] {
   const names: NameWord[] = [];
   const add = (start: number, raw: string, run: string, isPart: boolean): boolean => {
     const found = index.lookup(raw);
-    // "anna so wie", `for x in anna`
-    if (found === undefined || (raw.length < 3 && !isCapitalized(raw) && isEveryday(raw))) {
+    if (found === undefined) {
       return false;
     }
     const { entries, length } = found;
@@ -856,6 +856,7 @@ function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boole
   }
   if (raw.length < 3) {
     return (
+      !name.isPart &&
       isCapitalized(raw) &&
       initialBefore(text, name.start) + initialBehind(text, name.end) > 0
     );
