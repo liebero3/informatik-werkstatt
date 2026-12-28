@@ -21,6 +21,7 @@ import {
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
 import { openBlockProgram, runBlocksProgram } from "@oide/edu-modules/blocks/core";
+import { isBlankDocument } from "@oide/edu-modules/meta";
 import { runPython, type PythonRunResult } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
@@ -29,6 +30,7 @@ import {
   type RunJUnitOptions,
   type SourceFileInput,
 } from "@oide/java-engine";
+import { parseGridWorldV1 } from "@oide/stage/core";
 import { HeadlessStage } from "@oide/stage/headless";
 import {
   NO_TESTS_DE,
@@ -669,6 +671,9 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     }
     document = opened.doc;
   }
+  if (request.gridMap !== undefined) {
+    document = { ...document, gridMap: parseGridWorldV1(request.gridMap) };
+  }
   const run = runBlocksProgram(document, {
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
     ...(request.pressedKeys !== undefined ? { pressedKeys: request.pressedKeys } : {}),
@@ -792,27 +797,23 @@ function resolveAutomatonDoc(
 }
 
 function gradeAutomata(request: AutomataGradeRequest, startedAt: number): UnifiedGradeResponse {
+  const withoutTests = (outcome: Omit<Parameters<typeof resultWithoutTests>[1], "durationMs">) =>
+    resultWithoutTests("automata", {
+      ...outcome,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    });
+  if (typeof request.studentDoc === "string" && isBlankDocument(request.studentDoc)) {
+    return withoutTests({
+      summary:
+        "Du hast noch keinen eigenen Automaten gespeichert. Zeichne ihn und prüfe dann noch einmal.",
+    });
+  }
   const studentParsed = resolveAutomatonDoc(request.studentDoc);
   if (!studentParsed.ok) {
-    return {
-      ok: true,
-      engine: "automata",
-      passed: false,
-      summary: "Ungültiges Automaten-Dokument.",
-      totalTests: 1,
-      passedTests: 0,
-      failedTests: 1,
-      tests: [
-        {
-          name: "Automaten-Syntax",
-          hidden: false,
-          passed: false,
-          status: "error",
-          message: studentParsed.error,
-        },
-      ],
-      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-    };
+    return withoutTests({
+      summary: "Dein Automat konnte nicht gelesen werden.",
+      diagnostics: [{ severity: "error", message: studentParsed.error }],
+    });
   }
 
   const rawTests: UnifiedGraderTestResult[] = [];
@@ -894,9 +895,8 @@ function gradeAutomata(request: AutomataGradeRequest, startedAt: number): Unifie
     }
   }
 
-  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
   if (rawTests.length === 0) {
-    return resultWithoutTests("automata", { summary: NO_TESTS_DE, durationMs });
+    return withoutTests({ summary: NO_TESTS_DE });
   }
 
   const tests = redactHiddenTestResults(rawTests);
@@ -914,7 +914,7 @@ function gradeAutomata(request: AutomataGradeRequest, startedAt: number): Unifie
     failedTests,
     tests,
     ...(counterexample !== undefined ? { counterexample } : {}),
-    durationMs,
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
   };
 }
 

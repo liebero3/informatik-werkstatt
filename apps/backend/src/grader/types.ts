@@ -90,6 +90,8 @@ export interface BlocksGradeRequest {
   readonly turtleAssertions?: TurtleAssertions;
   readonly gridGoalRequired?: boolean;
   readonly forbidCollisions?: boolean;
+  /** Replaces the map in the program, which learners could have made easier. */
+  readonly gridMap?: Record<string, unknown>;
   /** Expectations come from a hidden test: only report whether they are met. */
   readonly hiddenExpectations?: boolean;
 }
@@ -150,8 +152,8 @@ export interface UnifiedGradeResponse {
   readonly engine: GraderEngine;
   readonly passed: boolean;
   /**
-   * Nobody can say whether the solution is right: there are no tests, or no input for the program.
-   * `passed` is false then, but nothing failed either.
+   * Nobody can say whether the solution is right: there are no tests, no input for the program, or
+   * no solution yet. `passed` is false then, but nothing failed either.
    */
   readonly unchecked?: true;
   /** German; learners read it if there are no test results. */

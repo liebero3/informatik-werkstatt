@@ -1212,6 +1212,35 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       const own = { path: "automaton.json", content: automaton(true) };
       const ws = await open(student, await create([own], { moduleKind: "automata" }));
       expect(await grade(student, ws.id)).toMatchObject({ passed: false, unchecked: true });
+
+      await save(student, ws, own.path, "Notizen");
+      const failed = await grade(student, ws.id);
+      expect(failed).toMatchObject({ ok: true, passed: false, totalTests: 0 });
+      expect(failed).toMatchObject({ diagnostics: [{ severity: "error" }] });
+      expect(failed).not.toHaveProperty("unchecked");
+    });
+
+    it.each([
+      ["no test", []],
+      [
+        "a hidden test",
+        [
+          {
+            path: "x.json",
+            content: '{"wordTests": [{"word": "0", "expected": true}]}',
+            mode: "hidden" as const,
+          },
+        ],
+      ],
+    ])("gives no verdict before learners save an automaton of their own: %s", async (_, files) => {
+      const ws = await open(student, await create(files, { moduleKind: "automata" }));
+      expect(await grade(student, ws.id)).toMatchObject({
+        checkedFile: "automaton.json",
+        passed: false,
+        unchecked: true,
+        totalTests: 0,
+        summary: expect.stringContaining("noch keinen eigenen Automaten") as string,
+      });
     });
 
     it("grades the main program if a level or a text is open", async () => {
@@ -1264,6 +1293,21 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect((await grade(student, ws.id)).passed).toBe(false);
       await save(student, ws, "program.blocks.json", mazeProgram(1, 2), 2);
       expect((await grade(student, ws.id)).passed).toBe(true);
+    });
+
+    it("does not solve the maze of a hidden test with the empty default program", async () => {
+      const hidden = { gridMap: maze(2), gridGoalRequired: true };
+      const id = await create(
+        [{ path: "x.json", content: JSON.stringify(hidden), mode: "hidden" }],
+        { moduleKind: "blocks" },
+      );
+      const ws = await open(student, id);
+      expect(await grade(student, ws.id)).toMatchObject({
+        checkedFile: "blocks.json",
+        passed: false,
+        passedTests: 1,
+        failedTests: 1,
+      });
     });
 
     it.each([

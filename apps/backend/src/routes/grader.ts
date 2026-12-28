@@ -1,10 +1,10 @@
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
-  DEFAULT_FILE_PATHS,
   isProgramFile,
   isPythonDataFile,
   OIDE_API_PREFIX,
+  pickMainProgram,
   type ModuleKind,
   type Principal,
 } from "@oide/contracts";
@@ -300,26 +300,10 @@ function pickStudentFile(
   engine: GraderEngine,
   ownPrograms: readonly WorkspaceGradeFileRow[],
   preferredPath: string | undefined,
-  preferredExtension = "",
 ): WorkspaceGradeFileRow | undefined {
   return (
-    ownPrograms.find((f) => f.path === preferredPath) ??
-    ownPrograms.find((f) => f.path === DEFAULT_FILE_PATHS[engine]) ??
-    ownPrograms.find((f) => f.path.toLowerCase().endsWith(preferredExtension)) ??
-    ownPrograms[0]
+    ownPrograms.find((f) => f.path === preferredPath) ?? pickMainProgram(engine, ownPrograms)
   );
-}
-
-/** Replaces the map in the program, which learners could have made easier. */
-function withGridMap(documentJson: string, gridMap: Record<string, unknown>): string {
-  try {
-    const parsed: unknown = JSON.parse(documentJson);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? JSON.stringify({ ...parsed, gridMap })
-      : documentJson;
-  } catch {
-    return documentJson;
-  }
 }
 
 type BuiltGradeRequest =
@@ -439,7 +423,7 @@ function buildGradeRequest(
     }
 
     case "blocks": {
-      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile, ".blocks.json");
+      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile);
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -448,19 +432,15 @@ function buildGradeRequest(
         return HIDDEN_TESTS_INVALID;
       }
       if (hidden !== undefined) {
-        const { gridMap, ...checks } = hidden.tests;
         return {
           ok: true,
           request: {
             engine: "blocks",
             filePath: studentFile.path,
-            document:
-              gridMap !== undefined
-                ? withGridMap(studentFile.content_text, gridMap)
-                : studentFile.content_text,
+            document: studentFile.content_text,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
-            ...checks,
+            ...hidden.tests,
           },
         };
       }
@@ -489,7 +469,7 @@ function buildGradeRequest(
     }
 
     case "automata": {
-      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile, ".automata.json");
+      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile);
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }

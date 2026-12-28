@@ -36,6 +36,25 @@ export function isProgramFile(kind: ModuleKind, path: string): boolean {
   );
 }
 
+/**
+ * The program learners start in and „Prüfen“ takes. Java and web projects have none: all their
+ * files belong together, so the first one counts.
+ */
+export function pickMainProgram<T extends { readonly path: string }>(
+  kind: ModuleKind,
+  files: readonly T[],
+): T | undefined {
+  const programs = files.filter((file) => isProgramFile(kind, file.path));
+  if (kind === "java" || kind === "web") {
+    return programs[0];
+  }
+  return (
+    programs.find((file) => file.path === DEFAULT_FILE_PATHS[kind]) ??
+    programs.find((file) => file.path.toLowerCase().endsWith(`.${kind}.json`)) ??
+    programs[0]
+  );
+}
+
 export function hasEditableProgram(
   kind: ModuleKind,
   files: readonly Pick<AssignmentStarterFile, "path" | "mode">[],

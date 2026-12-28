@@ -327,6 +327,18 @@ describe("pickInitialFile", () => {
     expect(pickInitialFile([kept, locked, own], "java")?.id).toBe("3");
     expect(pickInitialFile([locked, kept], "java")?.id).toBe("4");
   });
+
+  it.each([
+    ["python", ["alt.py", "main.py"], "main.py"],
+    ["blocks", ["daten.json", "program.blocks.json"], "program.blocks.json"],
+    ["blocks", ["program.blocks.json", "blocks.json"], "blocks.json"],
+    ["automata", ["daten.json", "a.automata.json"], "a.automata.json"],
+    // All Java files belong together, so the order of the teacher counts.
+    ["java", ["Queue.java", "Main.java"], "Queue.java"],
+  ] as const)("starts in the program that „Prüfen“ takes: %s %j", (kind, paths, expected) => {
+    const files = paths.map((path) => file(path, path, ""));
+    expect(pickInitialFile(files, kind)?.path).toBe(expected);
+  });
 });
 
 describe("texts", () => {

@@ -1,5 +1,5 @@
 import type { SaveEngine } from "@oide/client-core";
-import { isProgramFile, type ModuleKind, type WorkspaceFile } from "@oide/contracts";
+import { pickMainProgram, type ModuleKind, type WorkspaceFile } from "@oide/contracts";
 
 /**
  * Brings the open files in line with the server after the teacher changed read-only files of the
@@ -226,7 +226,7 @@ export function findOwnFile(
   const own = files.filter(
     (file) => file.readOnly !== true && file.hiddenFromStudents !== true,
   );
-  return own.find((file) => isProgramFile(moduleKind, file.path)) ?? own[0];
+  return pickMainProgram(moduleKind, own) ?? own[0];
 }
 
 /** The file learners start in: read-only files are for reference. */

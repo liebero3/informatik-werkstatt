@@ -242,6 +242,22 @@ function setStruktogrammTopLevelOptOut(source: string, optOut: boolean): string 
 }
 
 /**
+ * New tasks start with an empty file or `{}`, and the beamer opt-out adds `meta` to that. Learners
+ * have not saved anything of their own in any of these.
+ */
+export function isBlankDocument(source: string): boolean {
+  if (source.trim() === "") {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(source) as unknown;
+    return isPlainRecord(parsed) && Object.keys(parsed).every((key) => key === "meta");
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Pure, engine-free check whether `source` requests `/beamer` opt-out for `kind`.
  */
 export function hasModuleOptOut(kind: ModuleKind, source: string): boolean {
