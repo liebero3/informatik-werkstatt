@@ -71,6 +71,9 @@ describe("ide-integration-helpers", () => {
     expect(replaceBlockedReasonDe("web", SAMPLE_WEB_DOC)).toBeNull();
     // Stored as separate files, the source is the text of one of them.
     expect(replaceBlockedReasonDe("web", "<p>Hallo</p>")).toContain("Ersetzen ausgeschaltet");
+    const withoutFiles = JSON.stringify({ ...JSON.parse(SAMPLE_WEB_DOC), files: [] });
+    expect(replaceBlockedReasonDe("web", withoutFiles)).toContain("Ersetzen ausgeschaltet");
+    expect(applyUpdatedWebProjectFiles(withoutFiles, [])).toBeNull();
   });
 
   describe("buildSearchableProjectFiles", () => {

@@ -58,6 +58,9 @@ function tryParseWebProjectDoc(source: string): RawWebProjectDoc | null {
       return null;
     }
     const rawFiles = (parsed as { files: unknown[] }).files;
+    if (rawFiles.length === 0) {
+      return null;
+    }
     const files: RawWebProjectFile[] = [];
     for (const entry of rawFiles) {
       if (
@@ -121,7 +124,7 @@ export function buildSearchableProjectFiles(
 
   if (moduleKind === "web") {
     const webDoc = tryParseWebProjectDoc(source);
-    if (webDoc !== null && webDoc.files.length > 0) {
+    if (webDoc !== null) {
       const isLocked = workspaceFiles.find((f) => f.id === activeFileId)?.readOnly === true;
       return webDoc.files.map((f) => ({
         path: f.path,
