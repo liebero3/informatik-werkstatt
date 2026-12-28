@@ -84,7 +84,8 @@ export function findDeclarationProblems(cls: ClassSymbol, node: SyntaxNode): rea
   if (cls.isEnum) {
     for (const method of cls.methods) {
       const signature = signatureOf(method.name, method.params);
-      if (!ENUM_METHODS.has(signature) && ![cls.name, "Object"].some((type) => signature === `compareTo(${type})`)) continue;
+      const isInEnum = ENUM_METHODS.has(signature) || [cls.name, "Object"].some((type) => signature === `compareTo(${type})`);
+      if (method.syntheticKind !== undefined || !isInEnum) continue;
       report(method, "JLS §8.9.2", `'${signature}' gibt es in jedem Enum schon.`, "Java erlaubt hier keine eigene Fassung. Gib deiner Methode einen anderen Namen.");
     }
   }

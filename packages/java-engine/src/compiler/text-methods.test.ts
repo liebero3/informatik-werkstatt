@@ -75,6 +75,31 @@ public class Main {
     expect(res.stdout).toBe("[]\nAhorn, null, Eiche\n");
   });
 
+  // The expected output comes from Java 25.
+  it("joins own subclasses of ArrayList<String>", () => {
+    const res = compileAndRunJavaWithStdlib(`import java.util.ArrayList;
+interface Named { }
+class Words extends ArrayList<String> { }
+class Names extends Words implements Named { }
+class Places extends Words implements Named { }
+public class Main {
+  static <T extends ArrayList<String>> String joined(T list) { return String.join("-", list); }
+  static <T> T first(T a, T b) { return a; }
+  static Words words(String... all) { Words w = new Words(); for (String s : all) w.add(s); return w; }
+  public static void main(String[] args) {
+    Words w = words("a", "b", null);
+    Names n = new Names();
+    n.add("x");
+    n.add("y");
+    System.out.println(String.join(", ", w) + String.join(", ", n) + String.join(", ", new Words()) + "|");
+    System.out.println(joined(w) + joined(n) + String.join("+", first(n, new Places())));
+    System.out.println(String.join("/", args.length == 0 ? w : new ArrayList<String>()) + String.join("/", words("c", "d")));
+  }
+}`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("a, b, nullx, y|\na-b-nullx-yx+y\na/b/nullc/d\n");
+  });
+
   it("uses toString() of own classes in String.format and printf", () => {
     const res = compileAndRunJava(`class Knoten {
   int wert;

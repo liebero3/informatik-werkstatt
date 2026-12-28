@@ -23,20 +23,19 @@ import {
   diagUnsupportedSyntax,
   displayThrowableName,
   hasBody,
-  isAssignable,
+  erasedType,
   isAssignableStrict,
   isBooleanType,
   isCharArrayType,
-  isIntegerType,
-  isIntegralType,
   isNumericType,
   isStringType,
   makeArrayType,
   makeClassType,
   isVoidType,
+  isWrapperType,
   makeNodeKey,
   MethodResolver,
-  runtimeType,
+  withoutInterfaces,
   TYPE_BOOLEAN,
   TYPE_CHAR,
   TYPE_INT,
@@ -45,16 +44,23 @@ import {
   TYPE_STRING,
   TYPE_VOID,
   typesEqual,
+  typeIdentity,
   typeToString,
+  boxedType,
   unaryNumericPromotion,
+  unboxedType,
+  WRAPPER_TYPES,
   type BuiltinCallKind,
   type ClassSymbol,
+  type ClassType,
   type ConstantValue,
   type ConstructorSymbol,
   type FieldSymbol,
   type JavaType,
   type LocalVarSymbol,
   type MethodSymbol,
+  type PackedArguments,
+  type PrimitiveName,
   type ResolvedSymbol,
   type SemanticModel,
 } from "../semantics/index.js";
@@ -72,11 +78,11 @@ import type { ExceptionTable } from "./host-exceptions.js";
 import { FormatArgTag, JOIN_ARRAY_COUNT } from "./host-text.js";
 import {
   HostId,
-  INTEGER_CLASS_ID,
   STATICS_CLASS_ID,
   STRING_CLASS_ID,
   type HostIdValue,
 } from "./host-runtime.js";
+import { INT_ARRAY_CODES, WRAPPER_CLASSES } from "./host-wrappers.js";
 import { arrayKindText, NullMessages, type NullCheck } from "./null-messages.js";
 import { qualifiedClassNames, runtimeClassName, type RuntimeClassNames } from "./qualified-names.js";
 import { needsInitializer } from "./start-values.js";
@@ -134,6 +140,11 @@ export class UntranslatableProgramError extends Error {
     super(`Zeile ${diagnostic.lineCol.start.line}: ${diagnostic.headline}`, { cause });
     this.diagnostic = diagnostic;
   }
+}
+
+/** `c ? a : b`, whose values go to a place on their own (JLS §15.25). */
+function isChoice(node: SyntaxNode): boolean {
+  return withoutParentheses(node).kind === SyntaxKind.TernaryExpr;
 }
 
 /** The program is larger than the bytecode allows. The texts belong into `diagUnsupportedSyntax`. */
@@ -208,12 +219,59 @@ const INTERNAL_HOST_IDS: Partial<Record<BuiltinCallKind, HostIdValue>> = {
   "OideInternal.throwIndexOutOfBounds": HostId.TRAP_INDEX_OUT_OF_BOUNDS,
   "OideInternal.throwStringIndexOutOfBounds": HostId.TRAP_STRING_INDEX_OUT_OF_BOUNDS,
   "OideInternal.throwIllegalArgument": HostId.TRAP_ILLEGAL_ARGUMENT,
+  "OideInternal.throwUnsupportedOperation": HostId.TRAP_UNSUPPORTED_OPERATION,
+  "OideInternal.throwConcurrentModification": HostId.TRAP_CONCURRENT_MODIFICATION,
+  "OideInternal.throwNoSuchElement": HostId.TRAP_MISSING_ELEMENT,
+  "OideInternal.throwIllegalState": HostId.TRAP_WRONG_STATE,
   "OideInternal.captureTrace": HostId.EXCEPTION_CAPTURE_TRACE,
   "OideInternal.className": HostId.EXCEPTION_CLASS_NAME,
   "OideInternal.printTrace": HostId.EXCEPTION_PRINT_TRACE,
 };
 
-const UNBOXING = 'Cannot invoke "java.lang.Integer.intValue()"';
+const BOXING: Readonly<Record<PrimitiveName, { readonly box: HostIdValue; readonly unbox: HostIdValue }>> = {
+  byte: { box: HostId.BOX_BYTE, unbox: HostId.UNBOX_BYTE },
+  short: { box: HostId.BOX_SHORT, unbox: HostId.UNBOX_SHORT },
+  int: { box: HostId.BOX_INT, unbox: HostId.UNBOX_INT },
+  long: { box: HostId.BOX_LONG, unbox: HostId.UNBOX_LONG },
+  double: { box: HostId.BOX_DOUBLE, unbox: HostId.UNBOX_DOUBLE },
+  char: { box: HostId.BOX_CHAR, unbox: HostId.UNBOX_CHAR },
+  boolean: { box: HostId.BOX_BOOLEAN, unbox: HostId.UNBOX_BOOLEAN },
+};
+
+/** `x.intValue()` for every `Number`. */
+const NUMBER_VALUES: Partial<Record<BuiltinCallKind, HostIdValue>> = {
+  "Number.intValue": HostId.NUMBER_INT_VALUE,
+  "Number.longValue": HostId.NUMBER_LONG_VALUE,
+  "Number.doubleValue": HostId.NUMBER_DOUBLE_VALUE,
+};
+
+/** `Integer.compare(a, b)` and so on by the type of the values. */
+const VALUE_COMPARISONS: Readonly<Record<PrimitiveName, HostIdValue>> = {
+  // Both give the difference of the values, as Java does.
+  byte: HostId.COMPARE_CHARS,
+  short: HostId.COMPARE_CHARS,
+  int: HostId.COMPARE_INTS,
+  long: HostId.COMPARE_LONGS,
+  double: HostId.COMPARE_DOUBLES,
+  char: HostId.COMPARE_CHARS,
+  boolean: HostId.COMPARE_INTS,
+};
+
+/** `Integer.valueOf(text)` and so on. */
+const PARSERS: Partial<Record<PrimitiveName, HostIdValue>> = {
+  byte: HostId.BYTE_PARSE_BYTE,
+  short: HostId.SHORT_PARSE_SHORT,
+  int: HostId.INT_PARSE_INT,
+  long: HostId.LONG_PARSE_LONG,
+  double: HostId.DOUBLE_PARSE_DOUBLE,
+  boolean: HostId.BOOLEAN_PARSE_BOOLEAN,
+};
+
+/** Classes whose objects the host creates; the ids of all others follow behind. */
+const HOST_CLASSES: readonly { readonly classId: number; readonly type: ClassType }[] = [
+  { classId: STRING_CLASS_ID, type: TYPE_STRING },
+  ...WRAPPER_CLASSES.map(({ id, wraps }) => ({ classId: id, type: WRAPPER_TYPES[wraps] })),
+];
 
 type DebugLocal = Omit<LocalSlotDebugInfo, "fromPc" | "toPc"> & {
   fromPc: number;
@@ -231,7 +289,7 @@ class RegAllocator {
   readonly debugLocals: DebugLocal[] = [];
   private readonly scopeDebugLocals: number[] = [];
   /** Expression whose value was last put into a register since it was reserved. */
-  private readonly expressions = new Map<number, SyntaxNode>();
+  private readonly expressions = new Map<number, SyntaxNode | string>();
 
   constructor(fb: FunctionBuilder, initialRegCount: number) {
     this.fb = fb;
@@ -278,7 +336,7 @@ class RegAllocator {
 
   /** The pattern variable, which already has its value, is in scope from here on, until `endScope` or the end of the block. */
   declarePatternVar({ name, declNodeId, type }: LocalVarSymbol): DebugLocal {
-    const local: DebugLocal = { name, reg: this.lookupLocal(declNodeId), ...this.scopeFromHere(runtimeType(type)) };
+    const local: DebugLocal = { name, reg: this.lookupLocal(declNodeId), ...this.scopeFromHere(type) };
     this.debugLocals.push(local);
     return local;
   }
@@ -333,11 +391,12 @@ class RegAllocator {
     return this.tryLookupLocal(variable.declNodeId) ?? this.lookupLocal(variable.name);
   }
 
-  noteExpression(reg: number, node: SyntaxNode): void {
-    this.expressions.set(reg, node);
+  /** `source`: the expression, or its description for messages if it is not written in the program. */
+  noteExpression(reg: number, source: SyntaxNode | string): void {
+    this.expressions.set(reg, source);
   }
 
-  expressionIn(reg: number): SyntaxNode | undefined {
+  expressionIn(reg: number): SyntaxNode | string | undefined {
     return this.expressions.get(reg);
   }
 
@@ -557,13 +616,12 @@ class JavaBytecodeCompiler {
       ...hiddenStatics.map((name) => (name.startsWith(INIT_FAILED_PREFIX) ? "Throwable" : "int")),
     ]);
 
-    const intId = this.pb.addClass("Integer", [FieldKind.INT]);
-    if (intId !== INTEGER_CLASS_ID) {
-      throw new Error("Expected Integer classId 2");
+    for (const { id, name, fieldKinds, wraps } of WRAPPER_CLASSES) {
+      if (this.pb.addClass(name, fieldKinds) !== id) throw new Error(`Expected ${name} classId ${id}`);
+      this.classNamesById.push(name);
+      this.classFieldNamesById.push(["value"]);
+      this.classFieldTypesById.push([wraps]);
     }
-    this.classNamesById.push("Integer");
-    this.classFieldNamesById.push(["value"]);
-    this.classFieldTypesById.push(["int"]);
 
     // 2. Register user classes in topological inheritance order (superclass before subclass)
     for (const cls of orderedClasses) {
@@ -1094,14 +1152,8 @@ class JavaBytecodeCompiler {
 
       if (ctor !== null) {
         const argNodes = ec.argListNode ? ec.argListNode.children() : [];
-        const argTemps: number[] = [];
-        for (let i = 0; i < argNodes.length; i++) {
-          const tmp = regs.allocTemp();
-          const actualType = this.compileExpression(fb, regs, argNodes[i]!, tmp);
-          const paramType = ctor.params[i]?.type ?? actualType;
-          this.emitConvert(fb, regs, tmp, tmp, actualType, paramType);
-          argTemps.push(tmp);
-        }
+        const packed = resolved?.kind === "constructor" ? resolved.packed : undefined;
+        const argTemps = this.compileArguments(fb, regs, argNodes, ctor.params, packed);
         const win = regs.allocWindow(1 + argTemps.length);
         fb.emitABC(OpCode.MOV, win, instReg, 0);
         for (let i = 0; i < argTemps.length; i++) {
@@ -1299,12 +1351,12 @@ class JavaBytecodeCompiler {
           if (sym.kindName === "this") {
             delegatingThis = true;
             if (sym.symbol) {
-              this.emitConstructorCallArgs(fb, regs, expr, 0, sym.symbol);
+              this.emitConstructorCallArgs(fb, regs, expr, 0, sym.symbol, sym.packed);
             }
           } else {
             explicitSuper = true;
             if (sym.symbol) {
-              this.emitConstructorCallArgs(fb, regs, expr, 0, sym.symbol);
+              this.emitConstructorCallArgs(fb, regs, expr, 0, sym.symbol, sym.packed);
             }
           }
         }
@@ -1348,24 +1400,40 @@ class JavaBytecodeCompiler {
     }
   }
 
+  /** Evaluates the arguments of a call one by one, each into a register of its own. */
+  private compileArguments(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    argNodes: readonly SyntaxNode[],
+    params: readonly { readonly type: JavaType }[],
+    packed: PackedArguments | undefined,
+  ): number[] {
+    const single = packed === undefined ? argNodes : argNodes.slice(0, packed.from);
+    const argRegs = single.map((node, i) => {
+      const reg = regs.allocTemp();
+      const { type } = params[i]!;
+      const place = this.model.argumentPlaces.get(makeNodeKey(this.currentUri, node.id)) ?? type;
+      this.emitConvert(fb, regs, reg, reg, this.compileExpression(fb, regs, node, reg, place), type);
+      return reg;
+    });
+    if (packed?.arrayType.kind !== "array") return argRegs;
+    const arrayReg = regs.allocTemp();
+    this.compileArrayOf(fb, regs, argNodes.slice(packed.from), packed.arrayType.element, arrayReg);
+    return [...argRegs, arrayReg];
+  }
+
   private emitConstructorCallArgs(
     fb: FunctionBuilder,
     regs: RegAllocator,
     callNode: SyntaxNode,
     thisReg: number,
     ctor: ConstructorSymbol,
+    packed: PackedArguments | undefined,
   ): void {
     const argList = findDirectChild(callNode, SyntaxKind.ArgumentList);
     const argNodes = argList ? argList.children() : [];
     const saved = regs.currentTop;
-    const argTemps: number[] = [];
-    for (let i = 0; i < argNodes.length; i++) {
-      const tmp = regs.allocTemp();
-      const actualType = this.compileExpression(fb, regs, argNodes[i]!, tmp);
-      const paramType = ctor.params[i]?.type ?? actualType;
-      this.emitConvert(fb, regs, tmp, tmp, actualType, paramType);
-      argTemps.push(tmp);
-    }
+    const argTemps = this.compileArguments(fb, regs, argNodes, ctor.params, packed);
     const win = regs.allocWindow(1 + argTemps.length);
     fb.emitABC(OpCode.MOV, win, thisReg, 0);
     for (let i = 0; i < argTemps.length; i++) {
@@ -1590,6 +1658,17 @@ class JavaBytecodeCompiler {
         return;
       }
 
+      case "enum_compareTo": {
+        const idx = layout.fieldIndices.get("$ordinal")!;
+        const own = regs.allocTemp();
+        const other = regs.allocTemp();
+        fb.emitABC(OpCode.GET_FIELD, own, 0, idx);
+        fb.emitABC(OpCode.GET_FIELD, other, 1, idx);
+        fb.emitABC(OpCode.ISUB, own, own, other);
+        fb.emitABC(OpCode.RET, own, 0, 0);
+        return;
+      }
+
       case "enum_values": {
         const constants = cls.enumConstants ?? [];
         const lenReg = regs.allocTemp();
@@ -1740,7 +1819,11 @@ class JavaBytecodeCompiler {
     methodSym: MethodSymbol,
   ): { readonly fnId: number; readonly isMonomorphic: boolean } {
     const impls = this.collectConcreteImplementations(baseClass, methodSym);
-    if (impls.length <= 1) {
+    const isDirect =
+      impls.length <= 1 &&
+      !this.isComparison(methodSym) &&
+      !impls.some(({ method }) => this.bridgeCasts(methodSym, method).length > 0);
+    if (isDirect) {
       const target = impls[0]?.method ?? methodSym;
       return { fnId: this.methodFnIds.get(target.id)!, isMonomorphic: true };
     }
@@ -1761,6 +1844,23 @@ class JavaBytecodeCompiler {
     return { fnId, isMonomorphic: false };
   }
 
+  /** `Comparable.compareTo`, which `String` and the wrapper classes have without any code in Java. */
+  private isComparison(method: MethodSymbol): boolean {
+    return this.model.hasInterfaces && method.className === this.model.interfaceName("Comparable");
+  }
+
+  /**
+   * `compareTo(Punkt other)` called as the method of a raw `Comparable`: Java checks the class of the
+   * argument first. Only unchecked code can get here with a wrong one.
+   */
+  private bridgeCasts(called: MethodSymbol, method: MethodSymbol): readonly { readonly index: number; readonly type: JavaType }[] {
+    if (called === method) return [];
+    return method.params.flatMap(({ type }, index) => {
+      const own = erasedType(type);
+      return isAssignableStrict(own, erasedType(called.params[index]!.type), this.model.relations) ? [] : [{ index, type: own }];
+    });
+  }
+
   private collectConcreteImplementations(
     baseClass: string,
     methodSym: MethodSymbol,
@@ -1769,7 +1869,7 @@ class JavaBytecodeCompiler {
     for (const [clsName, layout] of this.classLayouts.entries()) {
       if (layout.classSym.isInterface || layout.classSym.isAbstract === true) continue;
       if (!this.model.isSubtype(clsName, baseClass)) continue;
-      const resolved = this.methods.resolve(clsName, methodSym);
+      const resolved = this.methods.resolveAtRunTime(clsName, methodSym);
       if (resolved !== null && hasBody(resolved)) {
         out.push({ classId: layout.classId, method: resolved });
       }
@@ -1883,14 +1983,14 @@ class JavaBytecodeCompiler {
 
     fb.emitABC(OpCode.GET_CLASS_ID, cidReg, 0, 0);
 
-    const impls = this.collectConcreteImplementations(baseClass, methodSym).map(({ classId, method }) => ({
-      classId,
-      fnId: this.methodFnIds.get(method.id)!,
-    }));
+    const found = this.collectConcreteImplementations(baseClass, methodSym);
+    const impls = found.map(({ classId, method }) => ({ classId, fnId: this.methodFnIds.get(method.id)! }));
     for (const { ids, fnId } of groupByFunction(impls)) {
       const nextLabel = fb.createLabel();
       this.emitJumpUnlessClass(fb, cidReg, 0, ids, { expectedReg, diffReg }, nextLabel);
 
+      const { method } = found.find(({ classId }) => classId === ids.first)!;
+      for (const { index, type } of this.bridgeCasts(methodSym, method)) this.emitCheckedCast(fb, regs, index + 1, type);
       for (let i = 0; i < paramCount; i++) {
         fb.emitABC(OpCode.MOV, callWin + i, i, 0);
       }
@@ -1908,7 +2008,8 @@ class JavaBytecodeCompiler {
     for (let i = 0; i < paramCount; i++) {
       fb.emitABC(OpCode.MOV, callWin + i, i, 0);
     }
-    fb.emitABx(OpCode.CALL, callWin, this.methodFnIds.get(methodSym.id)!);
+    if (this.isComparison(methodSym)) fb.emitABC(OpCode.CALL_HOST, callWin, paramCount, HostId.COMPARE_OBJECTS);
+    else fb.emitABx(OpCode.CALL, callWin, this.methodFnIds.get(methodSym.id)!);
     if (isVoidType(methodSym.returnType)) {
       fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
     } else {
@@ -1945,7 +2046,7 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const tmp = regs.allocTemp();
     const from = fb.currentPc;
-    this.compileExpression(fb, regs, expr, tmp);
+    this.compileExpression(fb, regs, expr, tmp, null);
     if (expr.kind === SyntaxKind.CallExpr) fb.markDroppedResult(from, tmp);
     regs.restoreTop(saved);
   }
@@ -1993,7 +2094,7 @@ class JavaBytecodeCompiler {
 
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
-        this.compileExpression(fb, regs, cond, condReg);
+        this.compileValue(fb, regs, cond, condReg, TYPE_BOOLEAN);
 
         const elseLabel = fb.createLabel();
         fb.emitJmpIfZero(condReg, elseLabel);
@@ -2029,7 +2130,7 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, line);
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
-        this.compileExpression(fb, regs, cond, condReg);
+        this.compileValue(fb, regs, cond, condReg, TYPE_BOOLEAN);
         fb.emitJmpIfZero(condReg, endLabel);
         regs.restoreTop(saved);
 
@@ -2063,7 +2164,7 @@ class JavaBytecodeCompiler {
         this.beginStep(fb, condLine);
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
-        this.compileExpression(fb, regs, cond, condReg);
+        this.compileValue(fb, regs, cond, condReg, TYPE_BOOLEAN);
         fb.emitJmpIfNz(condReg, bodyLabel);
         regs.restoreTop(saved);
 
@@ -2113,7 +2214,7 @@ class JavaBytecodeCompiler {
           this.beginStep(fb, this.lineAt(condNode.span.from));
           const s = regs.currentTop;
           const condReg = regs.allocTemp();
-          this.compileExpression(fb, regs, condNode, condReg);
+          this.compileValue(fb, regs, condNode, condReg, TYPE_BOOLEAN);
           fb.emitJmpIfZero(condReg, endLabel);
           regs.restoreTop(s);
         } else {
@@ -2156,6 +2257,13 @@ class JavaBytecodeCompiler {
           }
         }
 
+        const iteration = this.getResolvedSymbol(stmt);
+        if (iteration?.kind === "iteration") {
+          this.compileIteration(fb, regs, stmt, { name: varTok.text, iterableNode: iterableNode!, bodyNode: bodyNode! }, iteration);
+          regs.popScope();
+          return;
+        }
+
         const arrReg = regs.allocTemp();
         const arrType = this.compileExpression(fb, regs, iterableNode!, arrReg);
         const elemType = arrType.kind === "array" ? arrType.element : TYPE_INT;
@@ -2183,6 +2291,8 @@ class JavaBytecodeCompiler {
         regs.declareLocal(varTok.text, elemVarReg, declaredType);
         const loadPc = fb.currentPc;
         this.emitArrayLoad(fb, regs, elemVarReg, arrReg, idxReg, elemType);
+        // Only fails for `for (I x : array)` with an array of `A & I`, where Java fails at the first call.
+        this.emitErasureCast(fb, regs, elemVarReg, elemType, elemType, declaredType);
         this.emitConvert(fb, regs, elemVarReg, elemVarReg, elemType, declaredType);
         regs.markStored(elemVarReg, loadPc);
 
@@ -2216,8 +2326,7 @@ class JavaBytecodeCompiler {
         }
         const saved = regs.currentTop;
         const valReg = regs.allocTemp();
-        const actual = this.compileExpression(fb, regs, expr, valReg);
-        this.emitConvert(fb, regs, valReg, valReg, actual, this.currentReturnType);
+        this.compileValue(fb, regs, expr, valReg, this.currentReturnType);
         if (this.emitFinallyBlocks(fb, regs, 0)) this.beginStep(fb, line, "resumed");
         fb.emitABC(OpCode.RET, valReg, 0, 0);
         regs.restoreTop(saved);
@@ -2230,8 +2339,7 @@ class JavaBytecodeCompiler {
         const expr = stmt.children()[0];
         if (target?.kind !== "switchExpression" || !expr) throw this.untranslated(stmt);
         this.beginStep(fb, line);
-        const actual = this.compileExpression(fb, regs, expr, target.dst);
-        this.emitConvert(fb, regs, target.dst, target.dst, actual, target.exprType);
+        this.compileYieldedValue(fb, regs, expr, target.dst, target.exprType);
         this.emitFinallyBlocks(fb, regs, index + 1);
         fb.emitJmp(target.endLabel);
         return;
@@ -2498,6 +2606,59 @@ class JavaBytecodeCompiler {
     fb.bindLabel(notNullLbl);
   }
 
+  /** `for (x : object)` calls `iterator()`, `hasNext()` and `next()` of the object (JLS §14.14.2). */
+  private compileIteration(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    stmt: SyntaxNode,
+    loop: { readonly name: string; readonly iterableNode: SyntaxNode; readonly bodyNode: SyntaxNode },
+    { iterator, hasNext, next, elementType }: Extract<ResolvedSymbol, { readonly kind: "iteration" }>,
+  ): void {
+    const line = this.lineAt(stmt.span.from);
+    const declaredType = this.getExprType(stmt);
+    const iteratorType = makeClassType(this.model.interfaceName("Iterator"));
+    const iteratorReg = regs.allocTemp();
+    const win = regs.allocWindow(1);
+    const callOn = (objReg: number, type: JavaType, method: MethodSymbol): void => {
+      fb.emitABC(OpCode.MOV, win, objReg, 0);
+      this.emitVirtualCall(fb, regs, win, objReg, type, method);
+    };
+    const saved = regs.currentTop;
+    const iterableReg = regs.allocTemp();
+    callOn(iterableReg, this.compileReceiver(fb, regs, loop.iterableNode, iterableReg, iterator), iterator);
+    fb.emitABC(OpCode.MOV, iteratorReg, win, 0);
+    regs.restoreTop(saved);
+
+    const varReg = regs.bindLocal(loop.name);
+    const nextLabel = fb.createLabel();
+    const stepLabel = fb.createLabel();
+    const endLabel = fb.createLabel();
+    fb.bindLabel(nextLabel);
+    callOn(iteratorReg, iteratorType, hasNext);
+    // Like the condition of `while`: taking the answer is work, so the debugger stops here again.
+    const answerSaved = regs.currentTop;
+    const answerReg = regs.allocTemp();
+    fb.emitABC(OpCode.MOV, answerReg, win, 0);
+    fb.emitJmpIfZero(answerReg, endLabel);
+    regs.restoreTop(answerSaved);
+
+    regs.declareLocal(loop.name, varReg, declaredType);
+    const loadPc = fb.currentPc;
+    callOn(iteratorReg, iteratorType, next);
+    this.emitErasureCast(fb, regs, win, next.returnType, elementType, declaredType);
+    regs.noteExpression(win, 'the return value of "java.util.Iterator.next()"');
+    this.emitConvert(fb, regs, varReg, win, elementType, declaredType);
+    regs.markStored(varReg, loadPc);
+
+    this.inJumpScope({ kind: "loop", breakLabel: endLabel, continueLabel: stepLabel }, () => {
+      this.compileBody(fb, regs, loop.bodyNode);
+    });
+    fb.bindLabel(stepLabel);
+    this.beginStep(fb, line, "nextPass");
+    fb.emitJmp(nextLabel);
+    fb.bindLabel(endLabel);
+  }
+
   /** `result`: where a `switch` expression puts its value. */
   private compileSwitch(
     fb: FunctionBuilder,
@@ -2513,9 +2674,9 @@ class JavaBytecodeCompiler {
     const selReg = regs.allocTemp();
     const rawSelType = this.compileExpression(fb, regs, selector, selReg);
     let selType = rawSelType;
-    if (isIntegerType(rawSelType)) {
-      this.emitConvert(fb, regs, selReg, selReg, rawSelType, TYPE_INT);
-      selType = TYPE_INT;
+    if (isWrapperType(rawSelType)) {
+      selType = unboxedType(rawSelType);
+      this.emitConvert(fb, regs, selReg, selReg, rawSelType, selType);
     }
     const selClass = selType.kind === "class" ? selType.name : "";
     const switchMethod = isStringType(selType) ? "String.hashCode" : `${this.qualifiedNames.get(selClass)}.ordinal`;
@@ -2582,8 +2743,7 @@ class JavaBytecodeCompiler {
           }
           if (result) {
             this.beginBranch(fb, selector, child);
-            const type = this.compileExpression(fb, regs, child, result.dst);
-            this.emitConvert(fb, regs, result.dst, result.dst, type, result.exprType);
+            this.compileYieldedValue(fb, regs, child, result.dst, result.exprType);
           } else {
             this.beginStep(fb, this.lineAt(child.span.from));
             this.compileUnusedExpression(fb, regs, child);
@@ -2634,31 +2794,44 @@ class JavaBytecodeCompiler {
       const elemType = expectedType.kind === "array" ? expectedType.element : TYPE_INT;
       const elems = initNode.children();
       const saved = regs.currentTop;
-      const lenReg = regs.allocTemp();
-      this.emitLoadInt(fb, lenReg, elems.length);
-      this.emitNewArray(fb, dst, lenReg, elemType);
-      const idxReg = regs.allocTemp();
-      const valReg = regs.allocTemp();
-      for (let i = 0; i < elems.length; i++) {
-        const elemActual = this.compileInitializer(fb, regs, elems[i]!, elemType, valReg);
-        this.emitConvert(fb, regs, valReg, valReg, elemActual, elemType);
-        this.emitLoadInt(fb, idxReg, i);
-        this.emitArrayStore(fb, regs, dst, idxReg, valReg, elemType);
-      }
+      this.compileArrayOf(fb, regs, elems, elemType, dst);
       regs.restoreTop(saved);
       return expectedType;
     }
-    return this.compileExpression(fb, regs, initNode, dst);
+    return this.compileExpression(fb, regs, initNode, dst, expectedType);
+  }
+
+  /** Puts a new array with these elements into `dst`. */
+  private compileArrayOf(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    elems: readonly SyntaxNode[],
+    elemType: JavaType,
+    dst: number,
+  ): void {
+    const saved = regs.currentTop;
+    const lenReg = regs.allocTemp();
+    this.emitLoadInt(fb, lenReg, elems.length);
+    this.emitNewArray(fb, dst, lenReg, elemType);
+    const idxReg = regs.allocTemp();
+    const valReg = regs.allocTemp();
+    for (let i = 0; i < elems.length; i++) {
+      const elemActual = this.compileInitializer(fb, regs, elems[i]!, elemType, valReg);
+      this.emitConvert(fb, regs, valReg, valReg, elemActual, elemType);
+      this.emitLoadInt(fb, idxReg, i);
+      this.emitArrayStore(fb, regs, dst, idxReg, valReg, elemType);
+    }
+    regs.restoreTop(saved);
   }
 
   // -------------------------------------------------------------------------
   // Expressions
   // -------------------------------------------------------------------------
 
-  /** The program only knows `runtimeType`s: `A & I` stands for the same values and arrays as `A`. */
+  /** While the program runs, `A & I` stands for the same values and arrays as `A` (JLS §4.6). */
   private typeOfNode(node: SyntaxNode): JavaType | undefined {
     const type = this.model.exprTypes.get(makeNodeKey(this.currentUri, node.id));
-    return type && runtimeType(type);
+    return type && withoutInterfaces(type);
   }
 
   private getExprType(node: SyntaxNode): JavaType {
@@ -2671,21 +2844,44 @@ class JavaBytecodeCompiler {
     return this.model.resolvedSymbols.get(makeNodeKey(this.currentUri, node.id));
   }
 
+  /**
+   * `place`: type of the place the value goes to, `null` if objects of all classes may go there.
+   * Without it, the value has to be of the type of `node` (see `emitErasureCast`).
+   */
   private compileExpression(
     fb: FunctionBuilder,
     regs: RegAllocator,
     node: SyntaxNode,
     dst: number,
+    place: JavaType | null = this.getExprType(node),
   ): JavaType {
     const outerLine = fb.sourceLine;
     if (!this.inCaseLabel) fb.setSourceLine(this.currentFile, this.lineOfExpression(node));
     const outerNode = this.currentNode;
     this.currentNode = node;
-    const type = this.inPatternScope(regs, node, () => this.compileExpressionNode(fb, regs, node, dst));
+    const type = this.inPatternScope(regs, node, () => this.compileExpressionNode(fb, regs, node, dst, place));
+    // In `c ? a : b`, each value has gone to the place on its own.
+    if (!isChoice(node)) this.emitInterfaceCast(fb, regs, dst, node, place);
     regs.noteExpression(dst, node);
     this.currentNode = outerNode;
     fb.setSourceLine(this.currentFile, outerLine);
     return type;
+  }
+
+  /** Evaluates `node` and converts its value to `type`. */
+  private compileValue(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, dst: number, type: JavaType): void {
+    const actual = this.compileExpression(fb, regs, node, dst, type);
+    this.emitConvert(fb, regs, dst, dst, actual, type);
+  }
+
+  /**
+   * `compileValue` for the value of a `switch`. Java makes sure that it is of its own type before it
+   * goes anywhere, even to an `Object`; only `c ? a : b` leaves that to the place.
+   */
+  private compileYieldedValue(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, dst: number, type: JavaType): void {
+    const actual = this.compileExpression(fb, regs, node, dst, isChoice(node) ? type : undefined);
+    if (!isChoice(node)) this.emitInterfaceCast(fb, regs, dst, node, type);
+    this.emitConvert(fb, regs, dst, dst, actual, type);
   }
 
   /** The instruction emitted last fails if the object in `reg` is `null`. `action`: see `NullMessages`. */
@@ -2721,6 +2917,7 @@ class JavaBytecodeCompiler {
     regs: RegAllocator,
     node: SyntaxNode,
     dst: number,
+    place: JavaType | null,
   ): JavaType {
     const exprType = this.getExprType(node);
 
@@ -2737,7 +2934,7 @@ class JavaBytecodeCompiler {
         return exprType;
 
       case SyntaxKind.ParenthesizedExpr:
-        return this.compileExpression(fb, regs, node.children()[0]!, dst);
+        return this.compileExpression(fb, regs, node.children()[0]!, dst, place);
 
       case SyntaxKind.ThisExpr:
       case SyntaxKind.SuperExpr:
@@ -2746,14 +2943,17 @@ class JavaBytecodeCompiler {
 
       case SyntaxKind.IdentifierExpr:
         this.compileIdentifierRead(fb, regs, node, dst);
+        this.emitErasureCastOf(fb, regs, node, dst, exprType, place);
         return exprType;
 
       case SyntaxKind.MemberAccessExpr:
         this.compileMemberAccessRead(fb, regs, node, dst);
+        this.emitErasureCastOf(fb, regs, node, dst, exprType, place);
         return exprType;
 
       case SyntaxKind.CallExpr:
         this.compileCallExpr(fb, regs, node, dst);
+        this.emitErasureCastOf(fb, regs, node, dst, exprType, place);
         return exprType;
 
       case SyntaxKind.NewExpr:
@@ -2769,8 +2969,7 @@ class JavaBytecodeCompiler {
         const arrReg = regs.allocTemp();
         const idxReg = regs.allocTemp();
         const arrType = this.compileExpression(fb, regs, node.children()[0]!, arrReg);
-        const idxType = this.compileExpression(fb, regs, node.children()[1]!, idxReg);
-        this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
+        this.compileValue(fb, regs, node.children()[1]!, idxReg, TYPE_INT);
         const elemType = arrType.kind === "array" ? arrType.element : exprType;
         this.emitArrayLoad(fb, regs, dst, arrReg, idxReg, elemType);
         regs.restoreTop(saved);
@@ -2787,27 +2986,32 @@ class JavaBytecodeCompiler {
         return this.compileBinaryExpr(fb, regs, node, dst, exprType);
 
       case SyntaxKind.AssignmentExpr:
-        return this.compileAssignmentExpr(fb, regs, node, dst);
+        this.compileAssignmentExpr(fb, regs, node, dst);
+        this.emitErasureCastOf(fb, regs, withoutParentheses(node.children()[0]!), dst, exprType, place);
+        return exprType;
 
       case SyntaxKind.TernaryExpr: {
         const children = node.children();
         const hasOwnScope = this.openPatternScope(regs, children[0]!);
         const saved = regs.currentTop;
         const condReg = regs.allocTemp();
-        this.compileExpression(fb, regs, children[0]!, condReg);
+        this.compileValue(fb, regs, children[0]!, condReg, TYPE_BOOLEAN);
         const elseLabel = fb.createLabel();
         const endLabel = fb.createLabel();
         fb.emitJmpIfZero(condReg, elseLabel);
         regs.restoreTop(saved);
 
         this.beginBranch(fb, children[0]!, children[1]!);
-        const t1 = this.compileExpression(fb, regs, children[1]!, dst);
+        // A choice between numbers is one itself; otherwise each value goes to the place on its own (JLS §15.25).
+        // In `"" + (c ? a : b)` there is no place that says anything about the type.
+        const branchPlace = place === null || exprType.kind === "primitive" || isWrapperType(exprType) ? exprType : place;
+        const t1 = this.compileExpression(fb, regs, children[1]!, dst, branchPlace);
         this.emitConvert(fb, regs, dst, dst, t1, exprType);
         fb.emitJmp(endLabel);
 
         fb.bindLabel(elseLabel);
         this.beginBranch(fb, children[0]!, children[2]!);
-        const t2 = this.compileExpression(fb, regs, children[2]!, dst);
+        const t2 = this.compileExpression(fb, regs, children[2]!, dst, branchPlace);
         this.emitConvert(fb, regs, dst, dst, t2, exprType);
         fb.bindLabel(endLabel);
         if (hasOwnScope) regs.popScope();
@@ -2816,32 +3020,15 @@ class JavaBytecodeCompiler {
 
       case SyntaxKind.CastExpr: {
         const inner = node.children()[node.children().length - 1]!;
-        const srcType = this.compileExpression(fb, regs, inner, dst);
-        // `(int) object` first checks that the object is an `Integer`.
-        const target = exprType.kind === "primitive" && srcType.kind === "class" ? TYPE_INTEGER : exprType;
-        if (
-          (target.kind === "class" || target.kind === "array") &&
-          srcType.kind !== "null" &&
-          !isAssignable(target, srcType, (a, b) => this.model.isSubtype(a, b))
-        ) {
-          const okLabel = fb.createLabel();
-          fb.emitJmpIfZero(dst, okLabel);
-          this.emitTypeMatchJump(fb, regs, dst, target, okLabel);
-          const trapSaved = regs.currentTop;
-          const trapWin = regs.allocWindow(2);
-          if (this.model.hasExceptions) {
-            this.emitLoadStringLiteral(fb, regs, trapWin + 1, runtimeClassName(target, this.qualifiedNames));
-          } else {
-            fb.emitABC(OpCode.LOAD_NULL, trapWin + 1, 0, 0);
-          }
-          fb.emitABC(OpCode.MOV, trapWin, dst, 0);
-          fb.emitABC(OpCode.CALL_HOST, trapWin, 2, HostId.TRAP_CLASS_CAST);
-          regs.restoreTop(trapSaved);
-          fb.bindLabel(okLabel);
-          this.emitConvert(fb, regs, dst, dst, target, exprType);
-        } else {
-          this.emitConvert(fb, regs, dst, dst, srcType, exprType);
-        }
+        const isCheck = exprType.kind !== "primitive";
+        const srcType = this.compileExpression(fb, regs, inner, dst, isCheck && !isChoice(inner) ? exprType : undefined);
+        const isKnown =
+          srcType.kind === "primitive" ||
+          srcType.kind === "null" ||
+          !isCheck ||
+          isAssignableStrict(erasedType(exprType), erasedType(srcType), this.model.relations);
+        if (isKnown) this.emitConvert(fb, regs, dst, dst, srcType, exprType);
+        else this.emitCheckedCast(fb, regs, dst, exprType);
         return exprType;
       }
 
@@ -2905,6 +3092,7 @@ class JavaBytecodeCompiler {
         this.emitLoadLong(fb, dst, sym.value as bigint);
       } else {
         this.emitLoadInt(fb, dst, sym.value as number);
+        this.emitConvert(fb, regs, dst, dst, unboxedType(sym.type), sym.type);
       }
       return;
     }
@@ -2958,7 +3146,9 @@ class JavaBytecodeCompiler {
   private compileStaticOwner(fb: FunctionBuilder, regs: RegAllocator, owner: SyntaxNode): void {
     const kind = this.getResolvedSymbol(owner)?.kind;
     if (kind !== "class_ref" && kind !== "builtin_class" && kind !== "local") {
-      this.compileUnusedExpression(fb, regs, owner);
+      const saved = regs.currentTop;
+      this.compileExpression(fb, regs, owner, regs.allocTemp());
+      regs.restoreTop(saved);
     }
   }
 
@@ -3045,35 +3235,21 @@ class JavaBytecodeCompiler {
 
       // Evaluate receiver (if instance method)
       let recvReg = -1;
-      let recvStaticClass = method.className;
-      let recvType = makeClassType(method.className);
+      let recvType: JavaType = makeClassType(method.className);
       if (!method.isStatic) {
         recvReg = regs.allocTemp();
         if (callee.kind === SyntaxKind.MemberAccessExpr) {
-          const recvNode = callee.children()[0]!;
-          const rt = this.compileExpression(fb, regs, recvNode, recvReg);
-          // The method can also belong to an interface next to the class, e.g. to `I` in `A & I`.
-          if (rt.kind === "class" && this.model.isSubtype(rt.name, method.className)) {
-            recvStaticClass = rt.name;
-            recvType = rt;
-          }
+          recvType = this.compileReceiver(fb, regs, callee.children()[0]!, recvReg, method);
         } else {
           fb.emitABC(OpCode.MOV, recvReg, 0, 0);
-          if (this.currentClass) recvStaticClass = this.currentClass.name;
+          if (this.currentClass) recvType = makeClassType(this.currentClass.name);
         }
       } else if (callee.kind === SyntaxKind.MemberAccessExpr) {
         this.compileStaticOwner(fb, regs, callee.children()[0]!);
       }
 
       // Evaluate arguments into temps first (safe against nested calls)
-      const argTemps: number[] = [];
-      for (let i = 0; i < argNodes.length; i++) {
-        const tmp = regs.allocTemp();
-        const actualType = this.compileExpression(fb, regs, argNodes[i]!, tmp);
-        const paramType = method.params[i]?.type ?? actualType;
-        this.emitConvert(fb, regs, tmp, tmp, actualType, paramType);
-        argTemps.push(tmp);
-      }
+      const argTemps = this.compileArguments(fb, regs, argNodes, method.params, sym.packed);
 
       const totalArgs = (method.isStatic ? 0 : 1) + argTemps.length;
       const win = regs.allocWindow(Math.max(1, totalArgs));
@@ -3089,20 +3265,7 @@ class JavaBytecodeCompiler {
       if (method.isStatic || sym.isSuperCall) {
         fb.emitABx(OpCode.CALL, win, this.methodFnIds.get(method.id)!);
       } else {
-        const disp =
-          method.isPrivate === true
-            ? { fnId: this.methodFnIds.get(method.id)!, isMonomorphic: true }
-            : this.getOrCreateVirtualDispatch(recvStaticClass, method);
-        if (disp.isMonomorphic) {
-          // Enforce NullPointerException on null receiver even for monomorphic calls
-          const cidTmp = regs.allocTemp();
-          fb.emitABC(OpCode.GET_CLASS_ID, cidTmp, recvReg, 0);
-        } else {
-          fb.emitABx(OpCode.CALL, win, disp.fnId);
-        }
-        // Without an object, the dispatch function fails right at its start.
-        if (this.nullMessages !== null) this.noteNullCheck(fb, regs, recvReg, this.nullMessages.invoke(method, recvType));
-        if (disp.isMonomorphic) fb.emitABx(OpCode.CALL, win, disp.fnId);
+        this.emitVirtualCall(fb, regs, win, recvReg, recvType, method);
       }
 
       if (!isVoidType(method.returnType)) {
@@ -3111,6 +3274,33 @@ class JavaBytecodeCompiler {
       regs.restoreTop(saved);
     }
     if (sym.kind !== "method" && sym.kind !== "ctor_chain") throw this.untranslated(node);
+  }
+
+  /** Calls `method` on the object in `recvReg`; the arguments, the object first, are at `win` already. */
+  private emitVirtualCall(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    win: number,
+    recvReg: number,
+    recvType: JavaType,
+    method: MethodSymbol,
+  ): void {
+    const staticClass = recvType.kind === "class" ? recvType.name : method.className;
+    const { fnId, isMonomorphic } =
+      method.isPrivate === true
+        ? { fnId: this.methodFnIds.get(method.id)!, isMonomorphic: true }
+        : this.getOrCreateVirtualDispatch(staticClass, method);
+    if (isMonomorphic) {
+      // Enforce NullPointerException on null receiver even for monomorphic calls
+      const saved = regs.currentTop;
+      fb.emitABC(OpCode.GET_CLASS_ID, regs.allocTemp(), recvReg, 0);
+      regs.restoreTop(saved);
+    } else {
+      fb.emitABx(OpCode.CALL, win, fnId);
+    }
+    // Without an object, the dispatch function fails right at its start.
+    if (this.nullMessages !== null) this.noteNullCheck(fb, regs, recvReg, this.nullMessages.invoke(method, recvType));
+    if (isMonomorphic) fb.emitABx(OpCode.CALL, win, fnId);
   }
 
   /** `dst` gets what the code has thrown, unless that is not `sym.expected` and the test fails. */
@@ -3124,9 +3314,9 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const [, code, message] = argNodes;
     const codeReg = regs.allocTemp();
-    this.compileExpression(fb, regs, code!, codeReg);
+    this.compileExpression(fb, regs, code!, codeReg, sym.run.params[0]!.type);
     const messageReg = regs.allocTemp();
-    if (message !== undefined) this.compileExpression(fb, regs, message, messageReg);
+    if (message !== undefined) this.compileExpression(fb, regs, message, messageReg, TYPE_STRING);
     else fb.emitABC(OpCode.LOAD_NULL, messageReg, 0, 0);
 
     const thrownReg = regs.allocWindow(1);
@@ -3177,9 +3367,9 @@ class JavaBytecodeCompiler {
         return;
       }
       const valReg = regs.allocTemp();
-      const valType = this.compileExpression(fb, regs, argNodes[0]!, valReg);
+      const valType = this.compilePrintedValue(fb, regs, argNodes[0]!, valReg);
       const strReg = regs.allocTemp();
-      this.emitTextValue(fb, regs, strReg, valReg, valType);
+      this.emitTextValue(fb, regs, strReg, valReg, valType, argNodes[0]!);
       this.emitPrint(fb, regs, strReg, withNewline);
       regs.restoreTop(saved);
       return;
@@ -3210,10 +3400,11 @@ class JavaBytecodeCompiler {
     // String.valueOf(x)
     if (sym.builtin === "String.valueOf") {
       const valReg = regs.allocTemp();
-      const valType = this.compileExpression(fb, regs, argNodes[0]!, valReg);
+      const valType = this.compilePrintedValue(fb, regs, argNodes[0]!, valReg, false);
       // A bare `null` selects Java's variant for `char[]`, which does not accept it.
-      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : valType;
-      this.emitTextValue(fb, regs, dst, valReg, textType);
+      // An empty `String` counts as any object and becomes the text "null".
+      const textType = valType.kind === "null" ? makeArrayType(TYPE_CHAR) : isStringType(valType) ? TYPE_OBJECT : valType;
+      this.emitTextValue(fb, regs, dst, valReg, textType, argNodes[0]!);
       regs.restoreTop(saved);
       return;
     }
@@ -3225,7 +3416,7 @@ class JavaBytecodeCompiler {
       sym.builtin === "Object.hashCode"
     ) {
       const recvReg = regs.allocTemp();
-      let recvType = TYPE_OBJECT;
+      let recvType: JavaType = TYPE_OBJECT;
       if (callee.kind === SyntaxKind.IdentifierExpr) {
         // `toString()` alone means `this.toString()`.
         fb.emitABC(OpCode.MOV, recvReg, 0, 0);
@@ -3251,8 +3442,7 @@ class JavaBytecodeCompiler {
         fb.emitABC(OpCode.MOV, dst, win, 0);
       } else {
         const otherReg = regs.allocTemp();
-        const otherType = this.compileExpression(fb, regs, argNodes[0]!, otherReg);
-        this.emitConvert(fb, regs, otherReg, otherReg, otherType, TYPE_OBJECT);
+        this.compileValue(fb, regs, argNodes[0]!, otherReg, TYPE_OBJECT);
         const win = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, win, recvReg, 0);
         fb.emitABC(OpCode.MOV, win + 1, otherReg, 0);
@@ -3279,18 +3469,11 @@ class JavaBytecodeCompiler {
       return;
     }
 
-    // Integer.intValue() instance method
-    if (sym.builtin === "Integer.intValue") {
-      const recvNode = callee.children()[0]!;
-      const recvReg = regs.allocTemp();
-      this.compileExpression(fb, regs, recvNode, recvReg);
-      const win = regs.allocWindow(1);
-      fb.emitABC(OpCode.MOV, win, recvReg, 0);
-      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
-      this.noteNullCheck(fb, regs, recvReg, UNBOXING);
-      fb.emitABC(OpCode.MOV, dst, win, 0);
-      regs.restoreTop(saved);
-      return;
+    if (sym.builtin.startsWith("Wrapper.") || callee.kind === SyntaxKind.MemberAccessExpr) {
+      if (this.compileWrapperCall(fb, regs, callee, argNodes, sym, dst)) {
+        regs.restoreTop(saved);
+        return;
+      }
     }
 
     // OideDb.* leaf host intrinsics
@@ -3298,9 +3481,7 @@ class JavaBytecodeCompiler {
       const argTemps: number[] = [];
       for (let i = 0; i < argNodes.length; i++) {
         const t = regs.allocTemp();
-        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
-        const pt = sym.argTypes[i] ?? at;
-        this.emitConvert(fb, regs, t, t, at, pt);
+        this.compileValue(fb, regs, argNodes[i]!, t, sym.argTypes[i]!);
         argTemps.push(t);
       }
       const win = regs.allocWindow(Math.max(1, argTemps.length));
@@ -3331,9 +3512,7 @@ class JavaBytecodeCompiler {
       const argTemps: number[] = [];
       for (let i = 0; i < argNodes.length; i++) {
         const t = regs.allocTemp();
-        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
-        const pt = sym.argTypes[i] ?? at;
-        this.emitConvert(fb, regs, t, t, at, pt);
+        this.compileValue(fb, regs, argNodes[i]!, t, sym.argTypes[i]!);
         argTemps.push(t);
       }
       const win = regs.allocWindow(Math.max(1, argTemps.length));
@@ -3382,9 +3561,7 @@ class JavaBytecodeCompiler {
       const argTemps: number[] = [];
       for (let i = 0; i < argNodes.length; i++) {
         const t = regs.allocTemp();
-        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
-        const pt = sym.argTypes[i] ?? at;
-        this.emitConvert(fb, regs, t, t, at, pt);
+        this.compileValue(fb, regs, argNodes[i]!, t, sym.argTypes[i]!);
         argTemps.push(t);
       }
       const win = regs.allocWindow(Math.max(1, argTemps.length));
@@ -3450,9 +3627,7 @@ class JavaBytecodeCompiler {
       const argTemps: number[] = [];
       for (let i = 0; i < argNodes.length; i++) {
         const t = regs.allocTemp();
-        const at = this.compileExpression(fb, regs, argNodes[i]!, t);
-        const pt = sym.argTypes[i] ?? at;
-        this.emitConvert(fb, regs, t, t, at, pt);
+        this.compileValue(fb, regs, argNodes[i]!, t, sym.argTypes[i]!);
         argTemps.push(t);
       }
       const win = regs.allocWindow(1 + argTemps.length);
@@ -3501,9 +3676,7 @@ class JavaBytecodeCompiler {
     const argTemps: number[] = [];
     for (let i = 0; i < argNodes.length; i++) {
       const t = regs.allocTemp();
-      const at = this.compileExpression(fb, regs, argNodes[i]!, t);
-      const pt = sym.argTypes[i] ?? at;
-      this.emitConvert(fb, regs, t, t, at, pt);
+      this.compileValue(fb, regs, argNodes[i]!, t, sym.argTypes[i]!);
       argTemps.push(t);
     }
     const win = regs.allocWindow(Math.max(1, argTemps.length));
@@ -3537,12 +3710,14 @@ class JavaBytecodeCompiler {
     else if (sym.builtin === "Math.pow") hid = HostId.MATH_POW;
     else if (sym.builtin === "Math.floor") hid = HostId.MATH_FLOOR;
     else if (sym.builtin === "Math.ceil") hid = HostId.MATH_CEIL;
-    else if (sym.builtin === "Math.round") hid = HostId.MATH_ROUND;
+    else if (sym.builtin === "Math.round") hid = typesEqual(sym.returnType, TYPE_INT) ? HostId.MATH_ROUND_WHOLE : HostId.MATH_ROUND;
     else if (sym.builtin === "Math.sin") hid = HostId.MATH_SIN;
     else if (sym.builtin === "Math.cos") hid = HostId.MATH_COS;
+    else if (sym.builtin === "Byte.parseByte") hid = HostId.BYTE_PARSE_BYTE;
+    else if (sym.builtin === "Short.parseShort") hid = HostId.SHORT_PARSE_SHORT;
     else if (sym.builtin === "Integer.parseInt") hid = HostId.INT_PARSE_INT;
-    else if (sym.builtin === "Integer.toString") hid = HostId.TO_STR_INT;
-    else if (sym.builtin === "Integer.valueOf") hid = HostId.BOX_INT;
+    else if (sym.builtin === "Long.parseLong") hid = HostId.LONG_PARSE_LONG;
+    else if (sym.builtin === "Boolean.parseBoolean") hid = HostId.BOOLEAN_PARSE_BOOLEAN;
     else if (sym.builtin === "Double.parseDouble") hid = HostId.DOUBLE_PARSE_DOUBLE;
     else if (sym.builtin === "Double.isNaN") hid = HostId.DOUBLE_IS_NAN;
     else if (sym.builtin === "Character.isDigit") hid = HostId.CHAR_IS_DIGIT;
@@ -3562,6 +3737,113 @@ class JavaBytecodeCompiler {
     regs.restoreTop(saved);
   }
 
+  /**
+   * `print` has versions of its own for texts and `char[]`, `String.valueOf` only for `char[]`.
+   * All other objects are only `Object`s to them.
+   */
+  private compilePrintedValue(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    node: SyntaxNode,
+    dst: number,
+    hasTextVersion = true,
+  ): JavaType {
+    const type = this.getExprType(node);
+    const isOwnVersion = isCharArrayType(type) || (hasTextVersion && isStringType(type));
+    return this.compileExpression(fb, regs, node, dst, isOwnVersion ? type : null);
+  }
+
+  /** Methods of `Integer`, `Double`, ... and their objects. Returns `false` for all other methods. */
+  private compileWrapperCall(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    callee: SyntaxNode,
+    argNodes: readonly SyntaxNode[],
+    sym: Extract<ResolvedSymbol, { readonly kind: "builtin_call" }>,
+    dst: number,
+  ): boolean {
+    const { builtin, argTypes, returnType } = sym;
+    const argument = (index: number): number => {
+      const reg = regs.allocTemp();
+      this.compileValue(fb, regs, argNodes[index]!, reg, argTypes[index]!);
+      return reg;
+    };
+    const simpleType = (type: JavaType): PrimitiveName => {
+      const value = unboxedType(type);
+      if (value.kind !== "primitive") throw this.untranslated(callee);
+      return value.name;
+    };
+    const callOnObject = (hostId: HostIdValue, objReg: number, args: readonly number[] = []): void => {
+      const win = regs.allocWindow(1 + args.length);
+      [objReg, ...args].forEach((reg, i) => fb.emitABC(OpCode.MOV, win + i, reg, 0));
+      fb.emitABC(OpCode.CALL_HOST, win, 1 + args.length, hostId);
+      const type = this.getExprType(callee.children()[0]!);
+      if (this.nullMessages !== null) this.noteNullCheck(fb, regs, objReg, this.nullMessages.invokeBuiltin(sym, type));
+      fb.emitABC(OpCode.MOV, dst, win, 0);
+    };
+    const receiver = (): number => {
+      const reg = regs.allocTemp();
+      this.compileExpression(fb, regs, callee.children()[0]!, reg);
+      return reg;
+    };
+
+    const numberValue = NUMBER_VALUES[builtin];
+    if (numberValue !== undefined) {
+      callOnObject(numberValue, receiver());
+      return true;
+    }
+    switch (builtin) {
+      case "Number.byteValue":
+      case "Number.shortValue":
+        callOnObject(HostId.NUMBER_INT_VALUE, receiver());
+        this.emitConvert(fb, regs, dst, dst, TYPE_INT, returnType);
+        return true;
+
+      case "Character.charValue":
+      case "Boolean.booleanValue":
+        callOnObject(BOXING[simpleType(returnType)].unbox, receiver());
+        return true;
+
+      case "Double.isNaN":
+      case "Double.isInfinite": {
+        if (argTypes.length > 0) return false;
+        const hostId = builtin === "Double.isNaN" ? HostId.DOUBLE_IS_NAN : HostId.DOUBLE_IS_INFINITE;
+        const objReg = receiver();
+        callOnObject(HostId.UNBOX_DOUBLE, objReg);
+        this.emitHostCall(fb, regs, hostId, [dst], dst);
+        return true;
+      }
+
+      case "Wrapper.compareTo": {
+        const objReg = receiver();
+        callOnObject(HostId.COMPARE_OBJECTS, objReg, [argument(0)]);
+        return true;
+      }
+
+      case "Wrapper.valueOf":
+        this.emitConvert(fb, regs, dst, argument(0), argTypes[0]!, returnType);
+        return true;
+
+      case "Wrapper.parse":
+        this.emitHostCall(fb, regs, PARSERS[simpleType(returnType)]!, [argument(0)], dst);
+        this.emitConvert(fb, regs, dst, dst, unboxedType(returnType), returnType);
+        return true;
+
+      case "Wrapper.toString":
+        this.emitToString(fb, regs, dst, argument(0), argTypes[0]!);
+        return true;
+
+      case "Wrapper.compare": {
+        const first = argument(0);
+        this.emitHostCall(fb, regs, VALUE_COMPARISONS[simpleType(argTypes[0]!)], [first, argument(1)], dst);
+        return true;
+      }
+
+      default:
+        return false;
+    }
+  }
+
   private emitPrint(fb: FunctionBuilder, regs: RegAllocator, strReg: number, withNewline: boolean): void {
     const saved = regs.currentTop;
     const win = regs.allocWindow(2);
@@ -3578,9 +3860,10 @@ class JavaBytecodeCompiler {
     dst: number,
     src: number,
     type: JavaType,
+    node?: SyntaxNode,
   ): void {
     if (!isCharArrayType(type)) {
-      this.emitToString(fb, regs, dst, src, type);
+      this.emitToString(fb, regs, dst, src, type, node);
       return;
     }
     const saved = regs.currentTop;
@@ -3617,11 +3900,14 @@ class JavaBytecodeCompiler {
     // All values first, then `toString()`: the order Java uses, too.
     const values = argNodes.slice(1).map((argNode) => {
       const reg = regs.allocTemp();
-      return { reg, type: this.compileExpression(fb, regs, argNode, reg) };
+      // A single array is handed over as all the values, so it has to be one.
+      const type = this.getExprType(argNode);
+      const isArray = argNodes.length === 2 && type.kind === "array" && type.element.kind !== "primitive";
+      return { reg, argNode, type: this.compileExpression(fb, regs, argNode, reg, isArray ? type : null) };
     });
     let tags = "";
     const slots: number[] = [];
-    for (const { reg, type } of values) {
+    for (const { reg, argNode, type } of values) {
       slots.push(reg);
       if (type.kind === "primitive") {
         tags += FormatArgTag[type.name];
@@ -3633,7 +3919,7 @@ class JavaBytecodeCompiler {
       } else {
         tags += FormatArgTag.ref;
         const textReg = regs.allocTemp();
-        this.emitToString(fb, regs, textReg, reg, type);
+        this.emitToString(fb, regs, textReg, reg, type, argNode);
         slots.push(textReg);
       }
     }
@@ -3662,8 +3948,9 @@ class JavaBytecodeCompiler {
     if (only !== null && (only.type.kind === "array" || !isStringType(only.type))) {
       count = JOIN_ARRAY_COUNT;
       if (only.type.kind === "class") {
+        // The type can also be an own subclass, which only inherits the method.
         const toArray = this.model.classes
-          .get(only.type.name)!
+          .get("ArrayList")!
           .methods.find((method) => method.name === "$toStringArray")!;
         const win = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, win, only.reg, 0);
@@ -3730,7 +4017,7 @@ class JavaBytecodeCompiler {
     const layout = this.classLayouts.get(ctor.className)!;
     this.emitClassInitialization(fb, regs, ctor.className);
     fb.emitABx(OpCode.NEW_OBJ, dst, layout.classId);
-    this.emitConstructorCallArgs(fb, regs, node, dst, ctor);
+    this.emitConstructorCallArgs(fb, regs, node, dst, ctor, sym.packed);
   }
 
   private compileArrayCreationExpr(
@@ -3763,8 +4050,7 @@ class JavaBytecodeCompiler {
     const sizeRegs: number[] = [];
     for (const sNode of sizeNodes) {
       const sReg = regs.allocTemp();
-      const sType = this.compileExpression(fb, regs, sNode, sReg);
-      this.emitConvert(fb, regs, sReg, sReg, sType, TYPE_INT);
+      this.compileValue(fb, regs, sNode, sReg, TYPE_INT);
       sizeRegs.push(sReg);
     }
     this.emitAllocMultiArray(fb, regs, dst, sizeRegs, 0, arrType);
@@ -3809,11 +4095,11 @@ class JavaBytecodeCompiler {
   /** Number stored with an array of `elemType` elements (see `ArrayElementCode`). */
   private arrayElementCode(elemType: JavaType): number {
     if (elemType.kind === "primitive") {
-      if (elemType.name === "char") return ArrayElementCode.CHAR;
-      return elemType.name === "boolean" ? ArrayElementCode.BOOLEAN : ArrayElementCode.PLAIN;
+      return elemType.name === "long" || elemType.name === "double" ? ArrayElementCode.PLAIN : INT_ARRAY_CODES[elemType.name];
     }
     if (isStringType(elemType)) return ArrayElementCode.STRING;
-    const index = this.arrayElementTypes().findIndex((t) => typesEqual(t, elemType));
+    const erased = erasedType(withoutInterfaces(elemType));
+    const index = this.arrayElementTypes().findIndex((t) => typesEqual(t, erased));
     const code = ArrayElementCode.FIRST_OTHER + index;
     if (index === -1 || code > 0xff) {
       throw new LimitError("so viele verschiedene Arten von Arrays", "Verwende weniger verschiedene Typen in Arrays.");
@@ -3827,11 +4113,15 @@ class JavaBytecodeCompiler {
     const found = new Map<string, JavaType>();
     const add = (type: JavaType): void => {
       if (type.kind !== "class" && type.kind !== "array") return;
-      if (!isStringType(type)) found.set(typeToString(type), type);
+      const erased = erasedType(type);
+      if (!isStringType(erased)) found.set(typeIdentity(erased), erased);
       if (type.kind === "array") add(type.element);
     };
     for (const type of this.model.exprTypes.values()) {
-      if (type.kind === "array") add(runtimeType(type.element));
+      if (type.kind === "array") add(withoutInterfaces(type.element));
+    }
+    for (const symbol of this.model.resolvedSymbols.values()) {
+      if ("packed" in symbol && symbol.packed?.arrayType.kind === "array") add(symbol.packed.arrayType.element);
     }
     for (const cls of this.model.classes.values()) {
       if (cls.isEnum === true) add(makeClassType(cls.name));
@@ -3903,7 +4193,8 @@ class JavaBytecodeCompiler {
     valueType: JavaType,
   ): void {
     if (elemType.kind === "primitive" || this.currentUri.startsWith("stdlib:")) return;
-    const fits = (target: JavaType, type: JavaType): boolean => isAssignableStrict(target, type, this.model.isSubtype);
+    const fits = (target: JavaType, type: JavaType): boolean =>
+      isAssignableStrict(erasedType(target), erasedType(type), this.model.relations);
     const narrower = [TYPE_STRING, ...this.arrayElementTypes()].filter((t) => !fits(t, elemType) && fits(elemType, t) && !fits(t, valueType));
     if (narrower.length === 0) return;
     const saved = regs.currentTop;
@@ -3944,11 +4235,13 @@ class JavaBytecodeCompiler {
       return this.compileIncDec(fb, regs, operand, dst, delta, true);
     }
 
-    const opType = this.compileExpression(fb, regs, operand, dst);
+    const rawType = this.compileExpression(fb, regs, operand, dst);
+    const opType = unboxedType(rawType);
+    this.emitConvert(fb, regs, dst, dst, rawType, opType);
     switch (opTok.kind) {
       case TokenKind.Plus:
         this.emitConvert(fb, regs, dst, dst, opType, unaryNumericPromotion(opType));
-        return exprType;
+        return unaryNumericPromotion(opType);
 
       case TokenKind.Minus: {
         const promo = unaryNumericPromotion(opType);
@@ -4019,31 +4312,37 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const oldVal = regs.allocTemp();
     const newVal = regs.allocTemp();
+    const valueType = unboxedType(targetType);
 
     const applyDelta = (): void => {
-      if (targetType.kind === "primitive" && targetType.name === "long") {
+      let current = oldVal;
+      if (valueType !== targetType) {
+        regs.noteExpression(oldVal, target);
+        this.emitErasureCastOf(fb, regs, target, oldVal, targetType, targetType);
+        this.emitConvert(fb, regs, newVal, oldVal, targetType, valueType);
+        current = newVal;
+      }
+      if (valueType.kind === "primitive" && valueType.name === "long") {
         const oneReg = regs.allocTemp();
         this.emitLoadLong(fb, oneReg, BigInt(delta));
-        fb.emitABC(OpCode.LADD, newVal, oldVal, oneReg);
-      } else if (targetType.kind === "primitive" && targetType.name === "double") {
+        fb.emitABC(OpCode.LADD, newVal, current, oneReg);
+      } else if (valueType.kind === "primitive" && valueType.name === "double") {
         const oneReg = regs.allocTemp();
         this.emitLoadDouble(fb, oneReg, delta);
-        fb.emitABC(OpCode.DADD, newVal, oldVal, oneReg);
+        fb.emitABC(OpCode.DADD, newVal, current, oneReg);
       } else {
-        fb.emitABC(OpCode.MOV, newVal, oldVal, 0);
+        if (current !== newVal) fb.emitABC(OpCode.MOV, newVal, current, 0);
         fb.emitAsBx(OpCode.IADD_IMM, newVal, delta);
-        if (targetType.kind === "primitive" && targetType.name === "char") {
-          this.emitConvert(fb, regs, newVal, newVal, TYPE_INT, TYPE_CHAR);
-        }
+        if (valueType.kind === "primitive") this.emitNarrow(fb, regs, newVal, newVal, valueType.name);
       }
+      if (valueType !== targetType) this.emitConvert(fb, regs, newVal, newVal, valueType, targetType);
     };
 
     if (target.kind === SyntaxKind.ArrayAccessExpr) {
       const arrReg = regs.allocTemp();
       const idxReg = regs.allocTemp();
       const arrType = this.compileExpression(fb, regs, target.children()[0]!, arrReg);
-      const idxType = this.compileExpression(fb, regs, target.children()[1]!, idxReg);
-      this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
+      this.compileValue(fb, regs, target.children()[1]!, idxReg, TYPE_INT);
       const elemType = arrType.kind === "array" ? arrType.element : targetType;
       this.emitArrayLoad(fb, regs, oldVal, arrReg, idxReg, elemType);
       applyDelta();
@@ -4087,10 +4386,10 @@ class JavaBytecodeCompiler {
     if (opTok.kind === TokenKind.AmpAmp) {
       const hasOwnScope = this.openPatternScope(regs, lhsNode);
       const endLabel = fb.createLabel();
-      this.compileExpression(fb, regs, lhsNode, dst);
+      this.compileValue(fb, regs, lhsNode, dst, TYPE_BOOLEAN);
       fb.emitJmpIfZero(dst, endLabel);
       this.beginBranch(fb, lhsNode, rhsNode);
-      this.compileExpression(fb, regs, rhsNode, dst);
+      this.compileValue(fb, regs, rhsNode, dst, TYPE_BOOLEAN);
       fb.bindLabel(endLabel);
       if (hasOwnScope) regs.popScope();
       return TYPE_BOOLEAN;
@@ -4099,10 +4398,10 @@ class JavaBytecodeCompiler {
     if (opTok.kind === TokenKind.PipePipe) {
       const hasOwnScope = this.openPatternScope(regs, lhsNode);
       const endLabel = fb.createLabel();
-      this.compileExpression(fb, regs, lhsNode, dst);
+      this.compileValue(fb, regs, lhsNode, dst, TYPE_BOOLEAN);
       fb.emitJmpIfNz(dst, endLabel);
       this.beginBranch(fb, lhsNode, rhsNode);
-      this.compileExpression(fb, regs, rhsNode, dst);
+      this.compileValue(fb, regs, rhsNode, dst, TYPE_BOOLEAN);
       fb.bindLabel(endLabel);
       if (hasOwnScope) regs.popScope();
       return TYPE_BOOLEAN;
@@ -4111,24 +4410,27 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const lhsReg = regs.allocTemp();
     const rhsReg = regs.allocTemp();
-    let lhsType = this.compileExpression(fb, regs, lhsNode, lhsReg);
     const isEqualityTest = opTok.kind === TokenKind.EqEq || opTok.kind === TokenKind.BangEq;
-    const otherType = this.getExprType(rhsNode);
-    const staysObject = isEqualityTest ? otherType.kind !== "primitive" : isStringType(otherType);
-    if (isIntegerType(lhsType) && !staysObject) {
+    const [leftType, otherType] = [this.getExprType(lhsNode), this.getExprType(rhsNode)];
+    const isText = opTok.kind === TokenKind.Plus && (isStringType(leftType) || isStringType(otherType));
+    const comparesObjects = isEqualityTest && leftType.kind !== "primitive" && otherType.kind !== "primitive";
+    /** `==` and joining texts take any object, all other operators need the value in it. */
+    const placeOf = (type: JavaType): JavaType | null => ((isText && !isStringType(type)) || comparesObjects ? null : type);
+    let lhsType = this.compileExpression(fb, regs, lhsNode, lhsReg, placeOf(leftType));
+    if (!isText && !comparesObjects) {
       // Fails for `null` before the right-hand side runs (JLS §15.7.1).
-      this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, TYPE_INT);
-      lhsType = TYPE_INT;
+      this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, unboxedType(lhsType));
+      lhsType = unboxedType(lhsType);
     }
 
     // String concatenation
-    if (opTok.kind === TokenKind.Plus && (isStringType(lhsType) || isStringType(otherType))) {
+    if (isText) {
       const s1 = regs.allocTemp();
       const s2 = regs.allocTemp();
       // Each operand becomes text before the next one runs.
-      this.emitToString(fb, regs, s1, lhsReg, lhsType);
-      const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
-      this.emitToString(fb, regs, s2, rhsReg, rhsType);
+      this.emitToString(fb, regs, s1, lhsReg, lhsType, lhsNode);
+      const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg, placeOf(otherType));
+      this.emitToString(fb, regs, s2, rhsReg, rhsType, rhsNode);
       const win = regs.allocWindow(2);
       fb.emitABC(OpCode.MOV, win, s1, 0);
       fb.emitABC(OpCode.MOV, win + 1, s2, 0);
@@ -4137,7 +4439,11 @@ class JavaBytecodeCompiler {
       regs.restoreTop(saved);
       return TYPE_STRING;
     }
-    const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
+    let rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg, placeOf(otherType));
+    if (!comparesObjects) {
+      this.emitConvert(fb, regs, rhsReg, rhsReg, rhsType, unboxedType(rhsType));
+      rhsType = unboxedType(rhsType);
+    }
 
     // Equality & Relational Comparisons
     if (
@@ -4148,16 +4454,9 @@ class JavaBytecodeCompiler {
       opTok.kind === TokenKind.Gt ||
       opTok.kind === TokenKind.GtEq
     ) {
-      const isEquality = opTok.kind === TokenKind.EqEq || opTok.kind === TokenKind.BangEq;
-      const bothNumeric =
-        (isNumericType(lhsType) && isNumericType(rhsType)) ||
-        (!isEquality && (isNumericType(lhsType) || isIntegerType(lhsType)) && (isNumericType(rhsType) || isIntegerType(rhsType))) ||
-        (isEquality &&
-          ((isNumericType(lhsType) && isIntegerType(rhsType)) ||
-            (isIntegerType(lhsType) && isNumericType(rhsType))));
       if (isBooleanType(lhsType) && isBooleanType(rhsType)) {
         this.emitIntComparison(fb, dst, lhsReg, rhsReg, opTok.kind);
-      } else if (bothNumeric) {
+      } else if (isNumericType(lhsType) && isNumericType(rhsType)) {
         const promo = binaryNumericPromotion(lhsType, rhsType);
         this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, promo);
         this.emitConvert(fb, regs, rhsReg, rhsReg, rhsType, promo);
@@ -4186,10 +4485,7 @@ class JavaBytecodeCompiler {
         ? TYPE_BOOLEAN
         : binaryNumericPromotion(lhsType, rhsType);
 
-    if (
-      (isNumericType(lhsType) || isIntegerType(lhsType)) &&
-      (isNumericType(rhsType) || isIntegerType(rhsType))
-    ) {
+    if (isNumericType(lhsType) && isNumericType(rhsType)) {
       this.emitConvert(fb, regs, lhsReg, lhsReg, lhsType, promo);
       if (isShift) {
         this.emitConvert(fb, regs, rhsReg, rhsReg, rhsType, TYPE_INT);
@@ -4200,7 +4496,7 @@ class JavaBytecodeCompiler {
 
     this.emitArithmeticOp(fb, dst, lhsReg, rhsReg, opTok.kind, promo);
     regs.restoreTop(saved);
-    return exprType;
+    return promo;
   }
 
   private emitArithmeticOp(
@@ -4391,15 +4687,21 @@ class JavaBytecodeCompiler {
 
     const computeCompound = (curValReg: number, outReg: number): void => {
       // Fails for `null` before the right-hand side runs.
-      const curType = isIntegerType(lhsType) ? TYPE_INT : lhsType;
+      const isText = isStringType(lhsType) || !(lhsType.kind === "primitive" || isWrapperType(lhsType));
+      const curType = isText ? lhsType : unboxedType(lhsType);
       regs.noteExpression(curValReg, lhsNode);
+      // Unlike in `box.text + "!"`, `javac` takes any object here: `box.text += "!"` never fails.
+      if (!isText) this.emitErasureCastOf(fb, regs, lhsNode, curValReg, lhsType, lhsType);
       this.emitConvert(fb, regs, curValReg, curValReg, lhsType, curType);
-      const rhsType = this.compileExpression(fb, regs, rhsNode, rhsReg);
-      if (opTok.kind === TokenKind.PlusAssign && (isStringType(lhsType) || isStringType(rhsType))) {
+      const addedType = this.getExprType(rhsNode);
+      const rawType = this.compileExpression(fb, regs, rhsNode, rhsReg, isText && !isStringType(addedType) ? null : addedType);
+      const rhsType = isText ? rawType : unboxedType(rawType);
+      this.emitConvert(fb, regs, rhsReg, rhsReg, rawType, rhsType);
+      if (isText) {
         const s1 = regs.allocTemp();
         const s2 = regs.allocTemp();
-        this.emitToString(fb, regs, s1, curValReg, lhsType);
-        this.emitToString(fb, regs, s2, rhsReg, rhsType);
+        this.emitToString(fb, regs, s1, curValReg, lhsType, lhsNode);
+        this.emitToString(fb, regs, s2, rhsReg, rhsType, rhsNode);
         const win = regs.allocWindow(2);
         fb.emitABC(OpCode.MOV, win, s1, 0);
         fb.emitABC(OpCode.MOV, win + 1, s2, 0);
@@ -4426,30 +4728,31 @@ class JavaBytecodeCompiler {
       const isShift =
         binOp === TokenKind.LtLt || binOp === TokenKind.GtGt || binOp === TokenKind.GtGtGt;
       const promo = isShift
-        ? unaryNumericPromotion(lhsType)
-        : isBooleanType(lhsType)
+        ? unaryNumericPromotion(curType)
+        : isBooleanType(curType)
           ? TYPE_BOOLEAN
-          : binaryNumericPromotion(lhsType, rhsType);
+          : binaryNumericPromotion(curType, rhsType);
       const aReg = regs.allocTemp();
       const bReg = regs.allocTemp();
       this.emitConvert(fb, regs, aReg, curValReg, curType, promo);
       this.emitConvert(fb, regs, bReg, rhsReg, rhsType, isShift ? TYPE_INT : promo);
       this.emitArithmeticOp(fb, outReg, aReg, bReg, binOp, promo);
-      this.emitConvert(fb, regs, outReg, outReg, promo, lhsType);
+      this.emitConvert(fb, regs, outReg, outReg, promo, curType);
+      this.emitConvert(fb, regs, outReg, outReg, curType, lhsType);
     };
 
     if (lhsNode.kind === SyntaxKind.ArrayAccessExpr) {
       const arrReg = regs.allocTemp();
       const idxReg = regs.allocTemp();
       const arrType = this.compileExpression(fb, regs, lhsNode.children()[0]!, arrReg);
-      const idxType = this.compileExpression(fb, regs, lhsNode.children()[1]!, idxReg);
-      this.emitConvert(fb, regs, idxReg, idxReg, idxType, TYPE_INT);
+      this.compileValue(fb, regs, lhsNode.children()[1]!, idxReg, TYPE_INT);
       const elemType = arrType.kind === "array" ? arrType.element : lhsType;
 
       if (opTok.kind === TokenKind.Assign) {
-        const rt = this.compileExpression(fb, regs, rhsNode, rhsReg);
+        const rt = this.compileExpression(fb, regs, rhsNode, rhsReg, elemType);
         this.emitConvert(fb, regs, rhsReg, rhsReg, rt, elemType);
-        this.emitArrayStoreCheck(fb, regs, arrReg, idxReg, rhsReg, elemType, rt.kind === "primitive" ? elemType : rt);
+        const isCertain = rt.kind !== "primitive" && !this.isErasedRead(rhsNode);
+        this.emitArrayStoreCheck(fb, regs, arrReg, idxReg, rhsReg, elemType, isCertain ? rt : elemType);
         this.emitArrayStore(fb, regs, arrReg, idxReg, rhsReg, elemType);
         fb.emitABC(OpCode.MOV, dst, rhsReg, 0);
       } else {
@@ -4470,7 +4773,7 @@ class JavaBytecodeCompiler {
       const localReg = regs.registerOf(sym.symbol);
       const assignPc = fb.currentPc;
       if (opTok.kind === TokenKind.Assign) {
-        const rt = this.compileExpression(fb, regs, rhsNode, rhsReg);
+        const rt = this.compileExpression(fb, regs, rhsNode, rhsReg, lhsType);
         this.emitConvert(fb, regs, localReg, rhsReg, rt, lhsType);
       } else {
         // JLS §15.26.2: save current LHS value BEFORE evaluating RHS (e.g. `x += (x = 3)`)
@@ -4483,8 +4786,10 @@ class JavaBytecodeCompiler {
     } else if (sym?.kind === "field") {
       const objReg = this.compileFieldOwner(fb, regs, lhsNode, sym.symbol);
       if (opTok.kind === TokenKind.Assign) {
-        const rt = this.compileExpression(fb, regs, rhsNode, rhsReg);
-        this.emitConvert(fb, regs, rhsReg, rhsReg, rt, lhsType);
+        // A field of type `T` takes any object, also in a `Box<String>`. Only `c ? a : b` has to give a `String`.
+        const isExact = lhsType.kind === "primitive" || isChoice(rhsNode);
+        const type = this.compileExpression(fb, regs, rhsNode, rhsReg, isExact ? lhsType : sym.symbol.type);
+        this.emitConvert(fb, regs, rhsReg, rhsReg, type, lhsType);
         this.emitFieldWrite(fb, regs, sym.symbol, objReg, rhsReg);
         fb.emitABC(OpCode.MOV, dst, rhsReg, 0);
       } else {
@@ -4532,21 +4837,19 @@ class JavaBytecodeCompiler {
     if (targetType.kind === "class") {
       if (targetType.name === "Object") {
         fb.emitJmpIfNz(tagReg, trueLabel);
-      } else if (targetType.name === "String") {
-        this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + STRING_CLASS_ID);
-        fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
-        fb.emitJmpIfZero(diffReg, trueLabel);
       } else if (targetType.name === "java.io.InputStream") {
-        this.emitLoadInt(fb, expReg, 1000 + this.systemInClassId());
-        fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
-        fb.emitJmpIfZero(diffReg, trueLabel);
-      } else if (targetType.name === "Integer") {
-        this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + INTEGER_CLASS_ID);
+        this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + this.systemInClassId());
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
         fb.emitJmpIfZero(diffReg, trueLabel);
       } else {
-        const fitting = [...this.classLayouts].filter(([name]) => this.model.isSubtype(name, targetType.name));
-        for (const { ids } of groupByFunction(fitting.map(([, { classId }]) => ({ classId, fnId: 0 })))) {
+        const { relations } = this.model;
+        const fitting = HOST_CLASSES.filter(({ type }) => isAssignableStrict(erasedType(targetType), type, relations));
+        if (!isWrapperType(targetType)) {
+          for (const [name, { classId }] of this.classLayouts) {
+            if (this.model.isSubtype(name, targetType.name)) fitting.push({ classId, type: makeClassType(name) });
+          }
+        }
+        for (const { ids } of groupByFunction(fitting.map(({ classId }) => ({ classId, fnId: 0 })))) {
           if (ids.first === ids.last) {
             this.emitLoadInt(fb, expReg, OBJECT_TAG_BASE + ids.first);
             fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
@@ -4561,11 +4864,10 @@ class JavaBytecodeCompiler {
       }
     } else if (targetType.kind === "array") {
       const elem = targetType.element;
-      const isSubtype = this.model.isSubtype;
       const fitting =
         elem.kind === "primitive"
           ? [elem]
-          : [TYPE_STRING, ...this.arrayElementTypes()].filter((t) => isAssignableStrict(elem, t, isSubtype));
+          : [TYPE_STRING, ...this.arrayElementTypes()].filter((t) => isAssignableStrict(erasedType(elem), t, this.model.relations));
       for (const type of fitting) {
         this.emitLoadInt(fb, expReg, this.arrayTag(type));
         fb.emitABC(OpCode.ISUB, diffReg, tagReg, expReg);
@@ -4574,6 +4876,94 @@ class JavaBytecodeCompiler {
     }
 
     regs.restoreTop(saved);
+  }
+
+  /**
+   * Java only knows at run time that `list.get(0)` gives an object, so it checks its class where the
+   * program needs a certain one: a place of type `place`, or the type of the expression where its
+   * methods or value are used. This only fails where raw types or unchecked casts let a wrong object
+   * in, but the checks are always there: whether a program can go wrong is not decided anywhere.
+   */
+  private emitErasureCast(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    reg: number,
+    declared: JavaType,
+    type: JavaType,
+    place: JavaType | null,
+  ): void {
+    if (this.currentLineIndex === null || place === null) return;
+    const needed = erasedType(place.kind === "primitive" ? type : place);
+    if (needed.kind !== "class" && needed.kind !== "array") return;
+    if (declared.kind === "primitive" || isAssignableStrict(needed, erasedType(declared), this.model.relations)) return;
+    this.emitCheckedCast(fb, regs, reg, needed);
+  }
+
+  /**
+   * At run time, a value of the type `A & I` is only known to be an `A`. As Java does, check whether it
+   * is an `I` where one is needed.
+   */
+  private emitInterfaceCast(fb: FunctionBuilder, regs: RegAllocator, reg: number, node: SyntaxNode, needed: JavaType | null): void {
+    if (this.currentLineIndex === null || needed === null || (needed.kind !== "class" && needed.kind !== "array")) return;
+    const type = this.model.exprTypes.get(makeNodeKey(this.currentUri, node.id));
+    if (type === undefined) return;
+    const known = withoutInterfaces(type);
+    const target = erasedType(needed);
+    if (known === type || isAssignableStrict(target, erasedType(known), this.model.relations)) return;
+    this.emitCheckedCast(fb, regs, reg, target);
+  }
+
+  /** The object whose `method` is called. The method can belong to `I` in `A & I`, too. */
+  private compileReceiver(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, reg: number, method: MethodSymbol): JavaType {
+    const type = this.compileExpression(fb, regs, node, reg);
+    if (type.kind === "class" && this.model.isSubtype(type.name, method.className)) return type;
+    const owner = makeClassType(method.className);
+    this.emitInterfaceCast(fb, regs, reg, node, owner);
+    return owner;
+  }
+
+  /** Whether `node` reads something like the `T` of a `Box<Dog>`: only a check would tell if it is a `Dog`. */
+  private isErasedRead(node: SyntaxNode): boolean {
+    const read = withoutParentheses(node);
+    // `box.value = other.value` has the value of the field, which can take any object.
+    if (read.kind === SyntaxKind.AssignmentExpr) return this.isErasedRead(read.children()[0]!);
+    const symbol = this.getResolvedSymbol(read);
+    const declared =
+      symbol?.kind === "field" ? symbol.symbol.type : symbol?.kind === "method" ? symbol.symbol.returnType : null;
+    if (declared === null) return false;
+    return !isAssignableStrict(erasedType(this.getExprType(node)), erasedType(declared), this.model.relations);
+  }
+
+  /** `emitErasureCast` for the field or method that `node` names. */
+  private emitErasureCastOf(
+    fb: FunctionBuilder,
+    regs: RegAllocator,
+    node: SyntaxNode,
+    reg: number,
+    type: JavaType,
+    place: JavaType | null,
+  ): void {
+    const symbol = this.getResolvedSymbol(node);
+    if (symbol?.kind === "field") this.emitErasureCast(fb, regs, reg, symbol.symbol.type, type, place);
+    if (symbol?.kind === "method") this.emitErasureCast(fb, regs, reg, symbol.symbol.returnType, type, place);
+  }
+
+  /** Fails with a `ClassCastException` unless the object in `reg` is `null` or of the type `target`. */
+  private emitCheckedCast(fb: FunctionBuilder, regs: RegAllocator, reg: number, target: JavaType): void {
+    const okLabel = fb.createLabel();
+    fb.emitJmpIfZero(reg, okLabel);
+    this.emitTypeMatchJump(fb, regs, reg, target, okLabel);
+    const saved = regs.currentTop;
+    const win = regs.allocWindow(2);
+    if (this.model.hasExceptions) {
+      this.emitLoadStringLiteral(fb, regs, win + 1, runtimeClassName(target, this.qualifiedNames));
+    } else {
+      fb.emitABC(OpCode.LOAD_NULL, win + 1, 0, 0);
+    }
+    fb.emitABC(OpCode.MOV, win, reg, 0);
+    fb.emitABC(OpCode.CALL_HOST, win, 2, HostId.TRAP_CLASS_CAST);
+    regs.restoreTop(saved);
+    fb.bindLabel(okLabel);
   }
 
   /** What GET_HEAP_TAG gives for an array created with elements of this type. */
@@ -4647,7 +5037,7 @@ class JavaBytecodeCompiler {
 
     const saved = regs.currentTop;
     const objReg = regs.allocTemp();
-    this.compileExpression(fb, regs, exprNode, objReg);
+    this.compileExpression(fb, regs, exprNode, objReg, null);
 
     const falseLabel = fb.createLabel();
     const trueLabel = fb.createLabel();
@@ -4672,6 +5062,23 @@ class JavaBytecodeCompiler {
   // Type Conversions & Stringification
   // -------------------------------------------------------------------------
 
+  /** Keeps only the bits of an `int` that a `byte`, `short` or `char` has. */
+  private emitNarrow(fb: FunctionBuilder, regs: RegAllocator, dst: number, src: number, name: PrimitiveName): void {
+    const saved = regs.currentTop;
+    const reg = regs.allocTemp();
+    if (name === "char") {
+      this.emitLoadInt(fb, reg, 0xffff);
+      fb.emitABC(OpCode.IAND, dst, src, reg);
+    } else if (name === "byte" || name === "short") {
+      this.emitLoadInt(fb, reg, name === "byte" ? 24 : 16);
+      fb.emitABC(OpCode.ISHL, dst, src, reg);
+      fb.emitABC(OpCode.ISHR, dst, dst, reg);
+    } else if (dst !== src) {
+      fb.emitABC(OpCode.MOV, dst, src, 0);
+    }
+    regs.restoreTop(saved);
+  }
+
   private emitConvert(
     fb: FunctionBuilder,
     regs: RegAllocator,
@@ -4685,90 +5092,52 @@ class JavaBytecodeCompiler {
         if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
         return;
       }
-      if ((from.name === "int" || from.name === "char") && to.name === "long") {
-        fb.emitABC(OpCode.I2L, dst, src, 0);
-        return;
-      }
-      if ((from.name === "int" || from.name === "char") && to.name === "double") {
-        fb.emitABC(OpCode.I2D, dst, src, 0);
-        return;
-      }
       if (from.name === "long" && to.name === "double") {
         fb.emitABC(OpCode.L2D, dst, src, 0);
-        return;
-      }
-      if (from.name === "long" && (to.name === "int" || to.name === "char")) {
-        fb.emitABC(OpCode.L2I, dst, src, 0);
-        if (to.name === "char") {
-          const saved = regs.currentTop;
-          const maskReg = regs.allocTemp();
-          this.emitLoadInt(fb, maskReg, 0xffff);
-          fb.emitABC(OpCode.IAND, dst, dst, maskReg);
-          regs.restoreTop(saved);
-        }
-        return;
-      }
-      if (from.name === "double" && (to.name === "int" || to.name === "char")) {
-        fb.emitABC(OpCode.D2I, dst, src, 0);
-        if (to.name === "char") {
-          const saved = regs.currentTop;
-          const maskReg = regs.allocTemp();
-          this.emitLoadInt(fb, maskReg, 0xffff);
-          fb.emitABC(OpCode.IAND, dst, dst, maskReg);
-          regs.restoreTop(saved);
-        }
-        return;
-      }
-      if (from.name === "double" && to.name === "long") {
+      } else if (from.name === "double" && to.name === "long") {
         fb.emitABC(OpCode.D2L, dst, src, 0);
-        return;
-      }
-      if (from.name === "int" && to.name === "char") {
-        const saved = regs.currentTop;
-        const maskReg = regs.allocTemp();
-        this.emitLoadInt(fb, maskReg, 0xffff);
-        fb.emitABC(OpCode.IAND, dst, src, maskReg);
-        regs.restoreTop(saved);
-        return;
-      }
-      if (from.name === "char" && to.name === "int") {
+      } else if (to.name === "long") {
+        fb.emitABC(OpCode.I2L, dst, src, 0);
+      } else if (to.name === "double") {
+        fb.emitABC(OpCode.I2D, dst, src, 0);
+      } else if (from.name === "long" || from.name === "double") {
+        // `(byte) 3.99e9` becomes an `int` first (JLS §5.1.3).
+        fb.emitABC(from.name === "long" ? OpCode.L2I : OpCode.D2I, dst, src, 0);
+        this.emitNarrow(fb, regs, dst, dst, to.name);
+      } else if (isAssignableStrict(to, from, this.model.relations)) {
         if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
-        return;
+      } else {
+        this.emitNarrow(fb, regs, dst, src, to.name);
       }
+      return;
     }
-    // Boxing: `int` -> `Integer` or `Object`
-    if (
-      from.kind === "primitive" &&
-      from.name === "int" &&
-      to.kind === "class" &&
-      (to.name === "Integer" || to.name === "Object")
-    ) {
+    if (from.kind === "primitive" && to.kind === "class") {
+      // `Character c = 65` stores a `char`; an `Object` gets the wrapper class of the value itself.
+      const value = unboxedType(to);
+      const boxed = value.kind === "primitive" ? value : from;
       const saved = regs.currentTop;
       const win = regs.allocWindow(1);
-      fb.emitABC(OpCode.MOV, win, src, 0);
-      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.BOX_INT);
+      this.emitConvert(fb, regs, win, src, from, boxed);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, BOXING[boxed.name].box);
       fb.emitABC(OpCode.MOV, dst, win, 0);
       regs.restoreTop(saved);
       return;
     }
-    // Unboxing: `Integer` -> `int` / `long` / `double`
-    if (
-      from.kind === "class" &&
-      from.name === "Integer" &&
-      to.kind === "primitive" &&
-      (to.name === "int" || to.name === "long" || to.name === "double")
-    ) {
+    if (to.kind === "primitive" && (from.kind === "class" || from.kind === "null")) {
       const saved = regs.currentTop;
       const win = regs.allocWindow(1);
       fb.emitABC(OpCode.MOV, win, src, 0);
-      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.UNBOX_INT);
-      this.noteNullCheck(fb, regs, src, UNBOXING);
-      fb.emitABC(OpCode.MOV, dst, win, 0);
-      if (to.name === "long") {
-        fb.emitABC(OpCode.I2L, dst, dst, 0);
-      } else if (to.name === "double") {
-        fb.emitABC(OpCode.I2D, dst, dst, 0);
+      let value = unboxedType(from);
+      if (value.kind !== "primitive") {
+        // `(int) object` only works for an `Integer`.
+        value = to;
+        this.emitCheckedCast(fb, regs, win, boxedType(to));
       }
+      fb.emitABC(OpCode.CALL_HOST, win, 1, BOXING[value.name].unbox);
+      this.noteNullCheck(
+        fb, regs, src, `Cannot invoke "java.lang.${typeToString(boxedType(value))}.${value.name}Value()"`,
+      );
+      this.emitConvert(fb, regs, dst, win, value, to);
       regs.restoreTop(saved);
       return;
     }
@@ -4799,22 +5168,26 @@ class JavaBytecodeCompiler {
     return out;
   }
 
+  /** `node`: where the value comes from, if its class has not been checked (see `emitErasureCast`). */
   private emitToString(
     fb: FunctionBuilder,
     regs: RegAllocator,
     dst: number,
     src: number,
     from: JavaType,
+    node?: SyntaxNode,
   ): void {
-    if (isStringType(from)) {
+    const isObject = from.kind === "class" && from.name === "Object";
+    const canBeOther = node !== undefined && from.kind !== "primitive" && !isObject && this.isErasedRead(node);
+    if (isStringType(from) && !canBeOther) {
       if (dst !== src) fb.emitABC(OpCode.MOV, dst, src, 0);
       return;
     }
 
     // Virtual bytecode dispatch for user classes overriding `toString()` (zero host re-entrancy!)
-    if (from.kind === "class") {
-      const impls = this.collectToStringImplementations(from.name);
-      if (impls.length > 0) {
+    if (canBeOther || (from.kind === "class" && !isWrapperType(from))) {
+      const impls = from.kind === "class" ? this.collectToStringImplementations(from.name) : [];
+      if (impls.length > 0 || canBeOther) {
         const saved = regs.currentTop;
         const nullLabel = fb.createLabel();
         const fallbackLabel = fb.createLabel();
@@ -4843,7 +5216,8 @@ class JavaBytecodeCompiler {
         fb.bindLabel(fallbackLabel);
         const fbWin = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, fbWin, src, 0);
-        fb.emitABC(OpCode.CALL_HOST, fbWin, 1, HostId.TO_STR_OBJ);
+        if (canBeOther) this.emitObjectMethodCall(fb, fbWin, "toString", false);
+        else fb.emitABC(OpCode.CALL_HOST, fbWin, 1, HostId.TO_STR_OBJ);
         fb.emitABC(OpCode.MOV, dst, fbWin, 0);
         fb.emitJmp(endLabel);
 
@@ -4862,13 +5236,11 @@ class JavaBytecodeCompiler {
 
     let hid: HostIdValue = HostId.TO_STR_OBJ;
     if (from.kind === "primitive") {
-      if (from.name === "int") hid = HostId.TO_STR_INT;
-      else if (from.name === "long") hid = HostId.TO_STR_LONG;
+      if (from.name === "long") hid = HostId.TO_STR_LONG;
       else if (from.name === "double") hid = HostId.TO_STR_DOUBLE;
       else if (from.name === "boolean") hid = HostId.TO_STR_BOOL;
       else if (from.name === "char") hid = HostId.TO_STR_CHAR;
-    } else if (isIntegralType(from)) {
-      hid = HostId.TO_STR_INT;
+      else hid = HostId.TO_STR_INT;
     }
 
     fb.emitABC(OpCode.CALL_HOST, win, 1, hid);

@@ -25,7 +25,7 @@ const { libraryNames } = analyze(`class Main { ${USES} }`, "standard");
 /** Other classes of the library, or the analyzer itself, are built on these. */
 const NAMES_WITH_USERS = [
   "List", "Vertex", "Edge", "ComparableContent", "ArrayList", "InputStream", "Throwable", "Exception", "RuntimeException",
-  "Executable", "Assertions",
+  "Executable", "Assertions", "Iterator", "Entry", "Map", "Collection",
 ];
 
 /** Programs with an own `class name { }`, spelled by `declare` as another kind of type if possible. */

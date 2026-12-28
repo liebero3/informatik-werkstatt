@@ -189,8 +189,9 @@ const REJECTED_FORMS: Record<string, Program> = {
     statements: "double d = 0x1p3; // !",
     rejected: "Die Werkstatt unterstützt die Schreibweise `0x1p3` nicht.",
   },
-  "byte": { statements: "byte b = 1; // !", rejected: notSupported("den Typ 'byte'") },
-  "short": { statements: "short s = 1; // !", rejected: notSupported("den Typ 'short'") },
+  "byte": { statements: "byte b = 127; b++; b -= 1.5; System.out.println(b + \" \" + (byte) 200);", prints: "127 -56" },
+  "short": { statements: "short[] s = { 32767, (short) 40000 }; s[0] += 1; System.out.println(s[0] + s[1]);", prints: "-58304" },
+  "a byte that needs a cast": { statements: "byte b = 1; b = b + 1; // !", rejected: "Typfehler: 'int' passt nicht zu erwartetem Typ 'byte'." },
   "float": { statements: "float f = 1; // !", rejected: notSupported("den Typ 'float'") },
   "a float literal": { statements: "double d = 1.5f; // !", rejected: notSupported("Zahlen vom Typ 'float'") },
   "a class in a method": {
@@ -210,17 +211,13 @@ const REJECTED_FORMS: Record<string, Program> = {
     declarations: "enum E { X { } } // !",
     rejected: notSupported("eigene Methoden für einzelne Enum-Konstanten"),
   },
-  "a method with a type parameter": {
-    declarations: "class A {\n<T> T f(T t) { return t; } // !\n}",
-    rejected: notSupported("Methoden mit eigenem Typparameter (<T>)"),
+  "a constructor with a type parameter": {
+    declarations: "class A {\n<T> A(T t) { } // !\n}",
+    rejected: notSupported("Konstruktoren mit eigenem Typparameter (<T>)"),
   },
-  "a method with any number of arguments": {
-    declarations: "class A {\nint f(int... v) { return v.length; } // !\n}",
-    rejected: notSupported("Parameter mit beliebig vielen Werten (...)"),
-  },
-  "a record with any number of values": {
-    declarations: "record A(int... v) { } // !",
-    rejected: notSupported("Parameter mit beliebig vielen Werten (...)"),
+  "a type parameter with two bounds": {
+    declarations: "class A<T extends Number & Comparable<T>> { } // !",
+    rejected: notSupported("mehrere Schranken für einen Typparameter (&)"),
   },
   "an own annotation": { declarations: "@interface A { } // !", rejected: notSupported("eigene Annotationen (@interface)") },
   "new after an object": {
@@ -503,6 +500,31 @@ const VARIANTS: Record<string, Program> = {
   },
   "an enum without constants": { declarations: "enum E { }", statements: "System.out.println(E.values().length);", prints: "0" },
   "an enum without constants nobody uses": { declarations: "enum E { }", statements: "System.out.println(1);", prints: "1" },
+  "a method with a type parameter": {
+    declarations: "class A {\n<T> T f(T t) { return t; }\nstatic <K, V extends Comparable<V>> V g(K k, V a, V b) { return a.compareTo(b) > 0 ? a : b; }\n}",
+    statements: 'int i = new A().f(5); String s = new A().f("a"); System.out.println(i + s + A.g(1, 2.5, 1.0) + A.<Integer, String>g(1, "x", "y"));',
+    prints: "5a2.5y",
+  },
+  "a method with any number of arguments": {
+    declarations: "class A {\nstatic int f(int... v) { return v.length; }\nstatic String f(String s, Object... v) { return s + v.length; }\n}",
+    statements: 'System.out.println(A.f() + A.f(1, 2) + A.f(new int[5]) + A.f("a", 1, "b", 2.0));',
+    prints: "7a3",
+  },
+  "a record with any number of values": {
+    declarations: "record A(int... v) { }",
+    statements: "System.out.println(new A(4, 5).v()[1] + new A().v().length);",
+    prints: "5",
+  },
+  "a loop over an own class": {
+    declarations:
+      "import java.util.Iterator;\nclass A implements Iterable<Integer>, Iterator<Integer> {\nint i;\npublic Iterator<Integer> iterator() { return this; }\npublic boolean hasNext() { return i < 3; }\npublic Integer next() { return i++; }\n}",
+    statements: "for (int x : new A()) System.out.println(x);",
+    prints: "0 1 2",
+  },
+  "a switch between numbers of two types": {
+    statements: "int k = 1; Object o = switch (k) { case 1 -> 1; default -> 2.0; }; double d = k == 1 ? 1 : 2.0; System.out.println(o + \" \" + d + (k == 1 ? 1 : 2.0));",
+    prints: "1 1.01.0",
+  },
   "super with a type argument": {
     declarations: `${BOX}\nclass W extends Box<String> { W() { super("ab"); } int f() { return super.get().length() + v.length(); } }`,
     statements: "System.out.println(new W().f());",
@@ -604,6 +626,10 @@ describe("the start of the program", () => {
     ["only main(String)", `class Main { static void main(String x) { } }`, NO_MAIN],
     ["only main(Object[])", `class Main { static void main(Object[] x) { } }`, NO_MAIN],
     ["only main(String[][])", `class Main { static void main(String[][] x) { } }`, NO_MAIN],
+    ["only main(int...)", `class Main { static void main(int... x) { } }`, NO_MAIN],
+    ["only main(int, String...)", `class Main { static void main(int x, String... a) { } }`, NO_MAIN],
+    ["only main(String, String...)", `class Main { static void main(String x, String... a) { } }`, NO_MAIN],
+    ["only main(String[]...)", `class Main { static void main(String[]... a) { } }`, NO_MAIN],
     ["only a private main", `class Main { private static void main(String[] a) { } }`, NO_MAIN],
     ["no constructor without parameters", `class Main { Main(int x) { } void main() { } }`, NO_OBJECT],
     ["a private constructor", `class Main { private Main() { } void main() { } }`, NO_OBJECT],
@@ -614,10 +640,4 @@ describe("the start of the program", () => {
     expect(res.stderr).toContain(message);
   });
 
-  it.each(["int... x", "int x, String... a", "String x, String... a", "String[]... a", "String... a[]"])("rejects main(%s)", (params) => {
-    const res = compileAndRunJavaWithStdlib(`class Main { static void main(${params}) { } }`, { compilationMode: "standard" });
-    expect(res.diagnostics.map((d) => d.headline)).toEqual([
-      "Die Werkstatt unterstützt Parameter mit beliebig vielen Werten (...) nicht.",
-    ]);
-  });
 });

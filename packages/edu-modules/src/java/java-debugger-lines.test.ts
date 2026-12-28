@@ -320,6 +320,8 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["for with nothing but an initial value", "int i = 0;\nfor (i = 1;;) {\ni++;\nif (i == 3) break;\n}\ni = 9;", "3 4 5 6 5 6 8 9"],
       ["for each over an array on its own line", "int[] a = {1, 2};\nfor (int x :\na) {\nint y = x;\n}", "3 4 6 4 6 4 8"],
       ["for each over an empty array on its own line", "int[] a = {};\nfor (int x :\na) {\nint y = x;\n}", "3 4 8"],
+      ["for each over a list on its own line", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>(); a.add(1); a.add(2);\nfor (int x :\na) {\nint y = x;\n}", "3 4 6 4 6 4 8"],
+      ["for each over a list without a body", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>(); a.add(1); a.add(2);\nfor (int x : a);\nfor (int x :\na);", "3 4 4 4 5 5 5 7"],
       ["for each without a body", "int[] a = {1, 2};\nfor (int x : a);\nfor (int x :\na);", "3 4 4 4 5 5 5 7"],
       ["do and while on one line", "int n = 0;\ndo while (n % 2 == 0) n++; while (n++ < 2);", "3 4 4 4 4 5"],
       ["nested", "for (int i = 0; i < 2; i++) {\n  for (int j = 0; j < 1; j++) {\n    int k = j;\n  }\n}", "3 4 5 4 3 4 5 4 3 8"],
@@ -757,10 +759,12 @@ describe("breakpoints on lines without a statement", () => {
   });
 
   it.each([
-    ["an empty array", "{}", ["4", "end"]],
-    ["two elements", "{10, 20}", ["4", "4", "4", "end"]],
-  ])("on the head of a for each over lines are hit once per pass: %s", (_name, elements, hits) => {
-    const session = start(`public class Main {\n  public static void main(String[] args) {\nint[] a = ${elements};\nfor (int x :\na) {\nint y = x;\n}\n  }\n}\n`);
+    ["an empty array", "int[] a = {};", ["4", "end"]],
+    ["two elements", "int[] a = {10, 20};", ["4", "4", "4", "end"]],
+    ["an empty list", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>();", ["4", "end"]],
+    ["a list", "java.util.ArrayList<Integer> a = new java.util.ArrayList<>(); a.add(10); a.add(20);", ["4", "4", "4", "end"]],
+  ])("on the head of a for each over lines are hit once per pass: %s", (_name, declaration, hits) => {
+    const session = start(`public class Main {\n  public static void main(String[] args) {\n${declaration}\nfor (int x :\na) {\nint y = x;\n}\n  }\n}\n`);
     const stops: string[] = [];
     while (stops.at(-1) !== "end") {
       const { step } = continueJavaDebugSession(session, { breakpoints: at(4) });
@@ -1143,6 +1147,61 @@ describe("variable values", () => {
       );
   }
 
+  it("shows numbers as objects with value and identity, and the variable of a loop over a list", () => {
+    const values = valuesOf(`public class Main {
+  public static void main(String[] args) {
+    Integer a = 128;
+    Integer b = 128;
+    Double none = null;
+    ArrayList<Double> list = new ArrayList<>();
+    list.add(1.5);
+    for (double d : list) {
+      a++;
+    }
+  }
+}
+`);
+    const all = values.join("\n");
+    const [, first, second] = /a=128 \(Integer #(\d+)\)[^]*b=128 \(Integer #(\d+)\)/.exec(all) ?? [];
+    expect(first).toBeDefined();
+    expect(second).not.toBe(first);
+    expect(all).toContain("none=null");
+    expect(all).toContain(" d=1.5");
+    expect(all).toMatch(/a=129 \(Integer #\d+\)/);
+    expect(all).not.toContain("$");
+  });
+
+  it("follows the iterator of an own class, also when it ends the loop", () => {
+    const session = start(`import java.util.Iterator;
+public class Main {
+  static class Bereich implements Iterable<Integer>, Iterator<Integer> {
+    int i = 0;
+    public Iterator<Integer> iterator() {
+      return this;
+    }
+    public boolean hasNext() {
+      return i < 1;
+    }
+    public Integer next() {
+      i++;
+      return i;
+    }
+  }
+  public static void main(String[] args) {
+    Bereich b = new Bereich();
+    int s = 0;
+    for (int x : b) {
+      s += x;
+    }
+    s = 5;
+  }
+}
+`);
+    const steps = runToEnd(session).join(" ").replaceAll("Main:", "");
+    // As in Java 25: back on line 19 after each of the four calls.
+    expect(steps).toContain("18 19 6 19< 9 19< 12 13 19< 20 19 9 19< 22");
+  });
+
   it("shows variables of another case once they are assigned", () => {
     const source = (selector: number): string => `public class Main {
   public static void main(String[] args) {
@@ -1286,7 +1345,7 @@ describe("variable values", () => {
   }
 }
 `;
-    const values = valuesOf(source).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+    const values = valuesOf(source).map((v) => v.replace(/ o=(?:7 \(Integer #\d+\)|\S+)/, ""));
     expect(values).toEqual([
       "10:",
       "12:",
@@ -1327,7 +1386,7 @@ describe("variable values", () => {
     f(1);
   }
 }
-`).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+`).map((v) => v.replace(/ o=\S+( \(Integer #\d+\))?/, ""));
     expect(values).toEqual([
       "16:",
       "3:",

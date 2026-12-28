@@ -19,10 +19,11 @@ import {
   type SyntaxNode,
 } from "../syntax/index.js";
 import type { FieldSymbol, ResolvedSymbol } from "./analyzer.js";
+import { narrowInt } from "./constants.js";
 import { isStringType, type JavaType, type PrimitiveName } from "./types.js";
 
 export type ConstantValue =
-  | { readonly type: "char" | "int" | "double"; readonly value: number }
+  | { readonly type: "byte" | "short" | "char" | "int" | "double"; readonly value: number }
   | { readonly type: "long"; readonly value: bigint }
   | { readonly type: "boolean"; readonly value: boolean }
   | { readonly type: "String"; readonly value: string };
@@ -70,8 +71,7 @@ function convert(constant: ConstantValue, type: PrimitiveName | "String"): Const
   if (!isNumber(constant) || type === "String" || type === "boolean") return null;
   if (type === "double") return { type, value: Number(constant.value) };
   if (type === "long") return { type, value: toLong(constant) };
-  const value = toInt(constant);
-  return { type, value: type === "char" ? value & 0xffff : value };
+  return { type, value: narrowInt(type, toInt(constant)) };
 }
 
 /** What stands in a text for the constant. */
