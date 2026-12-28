@@ -274,6 +274,95 @@ describe("@oide/java-engine/semantics", () => {
     expect(model.classes.has("$CompactMain")).toBe(true);
   });
 
+  it.each([
+    ["Main.<String, Integer>one(null);", 3, "einen Typ"],
+    ["Main.<int>one(5);", 3, "Integer"],
+    ["Main.<byte>one(null);", 3, "Byte"],
+    ["Main.<?>one(null);", 3, "kein '?'"],
+    ["Main.<? extends String>one(null);", 3, "kein '?'"],
+  ])("explains wrong type arguments of a call: %s", (call, line, hint) => {
+    const model = analyzeProgram([
+      {
+        uri: "ws:///Main.java",
+        source: `public class Main { static <T> void one(T x) { }
+  public static void main(String[] args) {
+    ${call}
+  }
+}`,
+      },
+    ]);
+    expect(model.diagnostics).toHaveLength(1);
+    expect(model.diagnostics[0]!.lineCol.start.line).toBe(line);
+    expect(`${model.diagnostics[0]!.headline} ${model.diagnostics[0]!.message}`).toContain(hint);
+  });
+
+  it.each([
+    [`"hi" instanceof Integer`, "'String' passt nicht zu erwartetem Typ 'Integer'"],
+    ["texts instanceof ArrayList<Integer>", "'ArrayList<String>' passt nicht zu erwartetem Typ 'ArrayList<Integer>'"],
+    ["object instanceof ArrayList<String>", "ArrayList<String>"],
+    ["object instanceof int", "Integer"],
+  ])("gives one message for a wrong instanceof: %s", (test, hint) => {
+    const model = analyzeProgram([
+      { uri: "ws:///ArrayList.java", source: "class ArrayList<T> { }" },
+      { uri: "ws:///Main.java", source: `class Main { boolean f(Object object, ArrayList<String> texts) { return ${test}; } }` },
+    ]);
+    expect(model.diagnostics).toHaveLength(1);
+    expect(`${model.diagnostics[0]!.headline} ${model.diagnostics[0]!.message}`).toContain(hint);
+  });
+
+  it("knows that null is an object of no type, even one that is unknown at run time", () => {
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: "class Box<T> { boolean f() { return null instanceof T || null instanceof Box<String>; } }" },
+    ]);
+    expect(model.diagnostics).toEqual([]);
+  });
+
+  it("tells a class with the name of a type parameter from it by the class around it", () => {
+    const uses = "Mid.T t = new Mid.T(); Object o = t; if (o instanceof Mid.T) { } Mid.T[] many = { t }; return t.n;";
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: `class Box<T> { static class Mid { static class T { int n; } } static int f() { ${uses} } int g() { ${uses} } }` },
+    ]);
+    expect(model.diagnostics).toEqual([]);
+  });
+
+  it("names a library class like in Java next to an own class of that name", () => {
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: "class Comparable { } class Main { String f(boolean b) { return b ? 1 : 'c' + \"\"; } int g(boolean b) { Main m = b ? 1 : \"a\"; return 1; } }" },
+    ]);
+    expect(model.hasErrors).toBe(true);
+    for (const d of model.diagnostics) expect(d.headline + d.message).not.toContain("$");
+  });
+
+  it("reports type parameters bounded by each other instead of following them forever", () => {
+    const model = analyzeProgram([
+      { uri: "ws:///Main.java", source: "class Main<T extends U, U extends T> { void f(U u) { u.g(); int i = u + 1; } }" },
+    ]);
+    expect(model.diagnostics.filter((d) => d.code === "J210")).not.toHaveLength(0);
+  });
+
+  it.each([
+    ["class Box<T> { static T value; }", "J202 Der Typparameter 'T' lässt sich hier nicht verwenden."],
+    ["class Box<T> { record Part(T value) { } }", "J202 Der Typparameter 'T' lässt sich hier nicht verwenden."],
+    ["class Box<T> { class Node { } static void f() { Node n = null; } }", "J202 Die Klasse 'Node' lässt sich in statischem Code nicht verwenden."],
+    ["class Box<T> { class Node { } Node[] n = new Node[3]; }", "(Node[]) new Box.Node[...]"],
+    ["class Box<T> { class Node { boolean f(Object o) { return o instanceof Node; } } }", "Prüfe nur auf 'Box.Node'."],
+    ["class Box<T> { class Node { } Node n; } class Use { void f(Box<String> a, Box<Integer> b) { a.n = b.n; } }", "'Box<Integer>.Node' passt nicht zu erwartetem Typ 'Box<String>.Node'."],
+    ["class Box<T> { class Node { } void f(Box<String> b, Node n) { n = b.n; } Node n; }", "'Box<String>.Node' passt nicht zu erwartetem Typ 'Node'."],
+    ["class Box<T> { class Node { } Node n; } class Use { void f(Box<?> a, Box<?> b) { a.n = b.n; } }", "Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt."],
+    ["class Box<T> { void put(T t) { } } class Use { void f(Box<?> b) { b.put(1); } }", "Sicher passt dazu nur 'null'."],
+    ["class Box<T> { static class Node { } Box<String>.Node n; }", "J201 Vor '.Node' passen keine spitzen Klammern."],
+    ["class Box<T> { static class Node { } Box<String>.Node n; }", "Schreibe 'Box.Node'."],
+    ["class Box<T> { class Node<S> { } } class Use { Box.Node<String> n; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { class Node<S> { } } class Use { Box<String>.Node n; }", "J201 'Node' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { } class Use { Box<> b; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { class Node { } } class Use { Object o = new Box<>.Node(); }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+    ["class Box<T> { } class Use { Box<Box<>> b; }", "J201 'Box' braucht einen Typ in spitzen Klammern, hier steht keiner."],
+  ])("explains what belongs to the objects of a generic class: %s", (source, hint) => {
+    const [first, ...others] = analyzeProgram([{ uri: "ws:///Box.java", source }]).diagnostics;
+    expect(others).toEqual([]);
+    expect(`${first!.code} ${first!.headline} ${first!.message}`).toContain(hint);
+  });
+
   it("rejects a package in a file with methods outside of all classes", () => {
     const model = analyzeProgram(
       [{ uri: "ws:///Main.java", source: "package a;\nvoid main() { IO.println(1); }" }],

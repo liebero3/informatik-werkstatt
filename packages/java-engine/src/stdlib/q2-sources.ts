@@ -12,9 +12,11 @@
 
 import type { SourceFileInput } from "../semantics/index.js";
 
-export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
+export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> implements Collection<E> {
   private Object[] elements;
   private int size;
+  // Counts additions and removals, so that an iterator notices them.
+  private int $modCount;
 
   public ArrayList() {
     this.elements = new Object[10];
@@ -46,6 +48,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
   }
 
   public boolean add(E e) {
+    this.$modCount++;
     this.ensureCapacity(this.size + 1);
     this.elements[this.size] = e;
     this.size = this.size + 1;
@@ -56,6 +59,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
     if (index < 0 || index > this.size) {
       OideInternal.throwIndexOutOfBounds("Index: " + index + ", Size: " + this.size);
     }
+    this.$modCount++;
     this.ensureCapacity(this.size + 1);
     for (int i = this.size; i > index; i--) {
       this.elements[i] = this.elements[i - 1];
@@ -84,6 +88,7 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
     if (index < 0 || index >= this.size) {
       OideInternal.throwIndexOutOfBounds("Index " + index + " out of bounds for length " + this.size);
     }
+    this.$modCount++;
     E old = (E) this.elements[index];
     for (int i = index; i < this.size - 1; i++) {
       this.elements[i] = this.elements[i + 1];
@@ -132,10 +137,57 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
   }
 
   public void clear() {
+    this.$modCount++;
     for (int i = 0; i < this.size; i++) {
       this.elements[i] = null;
     }
     this.size = 0;
+  }
+
+  public Iterator<E> iterator() {
+    return new $ArrayListIterator<E>(this);
+  }
+
+  // Reads the list on every step, so that changes through the list itself are noticed as in Java.
+  private static class $ArrayListIterator<E> implements Iterator<E> {
+    private final ArrayList<E> list;
+    private int cursor;
+    private int last = -1;
+    private int expectedModCount;
+
+    $ArrayListIterator(ArrayList<E> list) {
+      this.list = list;
+      this.expectedModCount = list.$modCount;
+    }
+
+    public boolean hasNext() {
+      return this.cursor != this.list.size;
+    }
+
+    public E next() {
+      if (this.list.$modCount != this.expectedModCount) {
+        OideInternal.throwConcurrentModification();
+      }
+      if (this.cursor >= this.list.size) {
+        OideInternal.throwNoSuchElement();
+      }
+      this.last = this.cursor;
+      this.cursor = this.cursor + 1;
+      return (E) this.list.elements[this.last];
+    }
+
+    public void remove() {
+      if (this.last < 0) {
+        OideInternal.throwIllegalState();
+      }
+      if (this.list.$modCount != this.expectedModCount) {
+        OideInternal.throwConcurrentModification();
+      }
+      this.list.remove(this.last);
+      this.cursor = this.last;
+      this.last = -1;
+      this.expectedModCount = this.list.$modCount;
+    }
   }
 
   public boolean equals(Object o) {
@@ -194,24 +246,348 @@ export const Q2_ARRAY_LIST_SOURCE = `public class ArrayList<E> {
 }
 `;
 
-export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
-  private static class MapEntry<K, V> {
+/** `keySet()`, `values()` and `entrySet()` of `HashMap`. */
+const HASH_MAP_VIEWS = `  // The same objects on every call, as in Java.
+  private $KeySet<K, V> $keySet;
+  private $Values<K, V> $values;
+  private $EntrySet<K, V> $entrySet;
+
+  public Set<K> keySet() {
+    if (this.$keySet == null) {
+      this.$keySet = new $KeySet<K, V>(this);
+    }
+    return this.$keySet;
+  }
+
+  public Collection<V> values() {
+    if (this.$values == null) {
+      this.$values = new $Values<K, V>(this);
+    }
+    return this.$values;
+  }
+
+  public Set<Entry<K, V>> entrySet() {
+    if (this.$entrySet == null) {
+      this.$entrySet = new $EntrySet<K, V>(this);
+    }
+    return this.$entrySet;
+  }
+
+  // Walks through the entries in the order of the buckets.
+  private static class $MapIterator<K, V> {
+    private final HashMap<K, V> map;
+    private int bucket;
+    private $MapNode<K, V> upcoming;
+    private $MapNode<K, V> last;
+    private int expectedModCount;
+
+    $MapIterator(HashMap<K, V> map) {
+      this.map = map;
+      this.expectedModCount = map.$modCount;
+      this.findUpcoming();
+    }
+
+    private void findUpcoming() {
+      Object[] buckets = this.map.buckets;
+      while (this.upcoming == null && this.bucket < buckets.length) {
+        this.upcoming = ($MapNode<K, V>) buckets[this.bucket];
+        this.bucket = this.bucket + 1;
+      }
+    }
+
+    public boolean hasNext() {
+      return this.upcoming != null;
+    }
+
+    $MapNode<K, V> nextEntry() {
+      if (this.map.$modCount != this.expectedModCount) {
+        OideInternal.throwConcurrentModification();
+      }
+      if (this.upcoming == null) {
+        OideInternal.throwNoSuchElement();
+      }
+      this.last = this.upcoming;
+      this.upcoming = this.last.next;
+      this.findUpcoming();
+      return this.last;
+    }
+
+    public void remove() {
+      if (this.last == null) {
+        OideInternal.throwIllegalState();
+      }
+      if (this.map.$modCount != this.expectedModCount) {
+        OideInternal.throwConcurrentModification();
+      }
+      this.map.remove(this.last.key);
+      this.last = null;
+      this.expectedModCount = this.map.$modCount;
+    }
+  }
+
+  private static class $KeyIterator<K, V> extends $MapIterator<K, V> implements Iterator<K> {
+    $KeyIterator(HashMap<K, V> map) {
+      super(map);
+    }
+
+    public K next() {
+      return this.nextEntry().key;
+    }
+  }
+
+  private static class $ValueIterator<K, V> extends $MapIterator<K, V> implements Iterator<V> {
+    $ValueIterator(HashMap<K, V> map) {
+      super(map);
+    }
+
+    public V next() {
+      return this.nextEntry().value;
+    }
+  }
+
+  private static class $EntryIterator<K, V> extends $MapIterator<K, V> implements Iterator<Entry<K, V>> {
+    $EntryIterator(HashMap<K, V> map) {
+      super(map);
+    }
+
+    public Entry<K, V> next() {
+      return this.nextEntry();
+    }
+  }
+
+  // What keySet(), values() and entrySet() have in common: they show the map itself, not a copy.
+  private abstract static class $MapView<E> implements Collection<E> {
+    public abstract Iterator<E> iterator();
+
+    public abstract int size();
+
+    public abstract void clear();
+
+    public boolean isEmpty() {
+      return this.size() == 0;
+    }
+
+    public boolean add(E element) {
+      OideInternal.throwUnsupportedOperation(null);
+      return false;
+    }
+
+    public boolean remove(Object o) {
+      Iterator<E> it = this.iterator();
+      while (it.hasNext()) {
+        E element = it.next();
+        if (o == null ? element == null : o.equals(element)) {
+          it.remove();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    public String toString() {
+      String result = "[";
+      Iterator<E> it = this.iterator();
+      while (it.hasNext()) {
+        Object element = it.next();
+        result = result + (element == this ? "(this Collection)" : element);
+        if (it.hasNext()) {
+          result = result + ", ";
+        }
+      }
+      return result + "]";
+    }
+  }
+
+  private abstract static class $MapSet<E> extends $MapView<E> implements Set<E> {
+    public boolean equals(Object o) {
+      if (o == this) {
+        return true;
+      }
+      if (!(o instanceof Set)) {
+        return false;
+      }
+      Set other = (Set) o;
+      if (other.size() != this.size()) {
+        return false;
+      }
+      Iterator it = other.iterator();
+      while (it.hasNext()) {
+        if (!this.contains(it.next())) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    public int hashCode() {
+      int h = 0;
+      Iterator<E> it = this.iterator();
+      while (it.hasNext()) {
+        E element = it.next();
+        h = h + (element == null ? 0 : element.hashCode());
+      }
+      return h;
+    }
+  }
+
+  private static class $KeySet<K, V> extends $MapSet<K> {
+    private final HashMap<K, V> map;
+
+    $KeySet(HashMap<K, V> map) {
+      this.map = map;
+    }
+
+    public int size() {
+      return this.map.size;
+    }
+
+    public void clear() {
+      this.map.clear();
+    }
+
+    public boolean contains(Object o) {
+      return this.map.containsKey(o);
+    }
+
+    public boolean remove(Object o) {
+      int before = this.map.size;
+      this.map.remove(o);
+      return this.map.size != before;
+    }
+
+    public Iterator<K> iterator() {
+      return new $KeyIterator<K, V>(this.map);
+    }
+  }
+
+  private static class $Values<K, V> extends $MapView<V> {
+    private final HashMap<K, V> map;
+
+    $Values(HashMap<K, V> map) {
+      this.map = map;
+    }
+
+    public int size() {
+      return this.map.size;
+    }
+
+    public void clear() {
+      this.map.clear();
+    }
+
+    public boolean contains(Object o) {
+      Iterator<V> it = this.iterator();
+      while (it.hasNext()) {
+        V value = it.next();
+        if (o == null ? value == null : o == value || o.equals(value)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    public Iterator<V> iterator() {
+      return new $ValueIterator<K, V>(this.map);
+    }
+  }
+
+  private static class $EntrySet<K, V> extends $MapSet<Entry<K, V>> {
+    private final HashMap<K, V> map;
+
+    $EntrySet(HashMap<K, V> map) {
+      this.map = map;
+    }
+
+    public int size() {
+      return this.map.size;
+    }
+
+    public void clear() {
+      this.map.clear();
+    }
+
+    public boolean contains(Object o) {
+      if (!(o instanceof Entry)) {
+        return false;
+      }
+      Entry entry = (Entry) o;
+      Object key = entry.getKey();
+      Object value = entry.getValue();
+      if (!this.map.containsKey(key)) {
+        return false;
+      }
+      Object own = this.map.get(key);
+      return own == null ? value == null : own.equals(value);
+    }
+
+    public boolean remove(Object o) {
+      if (!this.contains(o)) {
+        return false;
+      }
+      this.map.remove(((Entry) o).getKey());
+      return true;
+    }
+
+    public Iterator<Entry<K, V>> iterator() {
+      return new $EntryIterator<K, V>(this.map);
+    }
+  }
+
+`;
+
+export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> implements Map<K, V> {
+  private static class $MapNode<K, V> implements Entry<K, V> {
     K key;
     V value;
     int hash;
-    MapEntry<K, V> next;
+    $MapNode<K, V> next;
 
-    MapEntry(K key, V value, int hash, MapEntry<K, V> next) {
+    $MapNode(K key, V value, int hash, $MapNode<K, V> next) {
       this.key = key;
       this.value = value;
       this.hash = hash;
       this.next = next;
+    }
+
+    public K getKey() {
+      return this.key;
+    }
+
+    public V getValue() {
+      return this.value;
+    }
+
+    public V setValue(V value) {
+      V old = this.value;
+      this.value = value;
+      return old;
+    }
+
+    public boolean equals(Object o) {
+      if (!(o instanceof Entry)) {
+        return false;
+      }
+      Entry other = (Entry) o;
+      Object otherKey = other.getKey();
+      Object otherValue = other.getValue();
+      return (this.key == null ? otherKey == null : this.key.equals(otherKey))
+        && (this.value == null ? otherValue == null : this.value.equals(otherValue));
+    }
+
+    public int hashCode() {
+      return (this.key == null ? 0 : this.key.hashCode()) ^ (this.value == null ? 0 : this.value.hashCode());
+    }
+
+    public String toString() {
+      return this.key + "=" + this.value;
     }
   }
 
   private Object[] buckets;
   private int size;
   private int threshold;
+  // Counts additions and removals, so that an iterator notices them.
+  private int $modCount;
 
   public HashMap() {
     this.buckets = new Object[16];
@@ -244,15 +620,15 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
     Object[] tails = new Object[newCap];
     int mask = newCap - 1;
     for (int i = 0; i < this.buckets.length; i++) {
-      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[i];
       while (cur != null) {
-        MapEntry<K, V> next = cur.next;
+        $MapNode<K, V> next = cur.next;
         int idx = cur.hash & mask;
         cur.next = null;
         if (tails[idx] == null) {
           newBuckets[idx] = cur;
         } else {
-          ((MapEntry<K, V>) tails[idx]).next = cur;
+          (($MapNode<K, V>) tails[idx]).next = cur;
         }
         tails[idx] = cur;
         cur = next;
@@ -265,8 +641,8 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public V put(K key, V value) {
     int h = this.computeHash(key);
     int idx = h & (this.buckets.length - 1);
-    MapEntry<K, V> last = null;
-    MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[idx];
+    $MapNode<K, V> last = null;
+    $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[idx];
     while (cur != null) {
       if (cur.hash == h && this.keysEqual(cur.key, key)) {
         V old = cur.value;
@@ -276,7 +652,8 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
       last = cur;
       cur = cur.next;
     }
-    MapEntry<K, V> entry = new MapEntry<K, V>(key, value, h, null);
+    this.$modCount++;
+    $MapNode<K, V> entry = new $MapNode<K, V>(key, value, h, null);
     if (last == null) {
       this.buckets[idx] = entry;
     } else {
@@ -292,7 +669,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public V get(Object key) {
     int h = this.computeHash(key);
     int idx = h & (this.buckets.length - 1);
-    MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[idx];
+    $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[idx];
     while (cur != null) {
       if (cur.hash == h && this.keysEqual(cur.key, key)) {
         return cur.value;
@@ -305,7 +682,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public V getOrDefault(Object key, V defaultValue) {
     int h = this.computeHash(key);
     int idx = h & (this.buckets.length - 1);
-    MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[idx];
+    $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[idx];
     while (cur != null) {
       if (cur.hash == h && this.keysEqual(cur.key, key)) {
         return cur.value;
@@ -318,7 +695,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public boolean containsKey(Object key) {
     int h = this.computeHash(key);
     int idx = h & (this.buckets.length - 1);
-    MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[idx];
+    $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[idx];
     while (cur != null) {
       if (cur.hash == h && this.keysEqual(cur.key, key)) {
         return true;
@@ -331,10 +708,11 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public V remove(Object key) {
     int h = this.computeHash(key);
     int idx = h & (this.buckets.length - 1);
-    MapEntry<K, V> prev = null;
-    MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[idx];
+    $MapNode<K, V> prev = null;
+    $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[idx];
     while (cur != null) {
       if (cur.hash == h && this.keysEqual(cur.key, key)) {
+        this.$modCount++;
         if (prev == null) {
           this.buckets[idx] = cur.next;
         } else {
@@ -358,16 +736,17 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   }
 
   public void clear() {
+    this.$modCount++;
     for (int i = 0; i < this.buckets.length; i++) {
       this.buckets[i] = null;
     }
     this.size = 0;
   }
 
-  public ArrayList<K> keys() {
+${HASH_MAP_VIEWS}  public ArrayList<K> keys() {
     ArrayList<K> result = new ArrayList<K>(this.size);
     for (int i = 0; i < this.buckets.length; i++) {
-      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[i];
       while (cur != null) {
         result.add(cur.key);
         cur = cur.next;
@@ -388,7 +767,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
       return false;
     }
     for (int i = 0; i < this.buckets.length; i++) {
-      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[i];
       while (cur != null) {
         Object value = other.get(cur.key);
         if (cur.value == null ? value != null || !other.containsKey(cur.key) : !cur.value.equals(value)) {
@@ -403,7 +782,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
   public int hashCode() {
     int h = 0;
     for (int i = 0; i < this.buckets.length; i++) {
-      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[i];
       while (cur != null) {
         int keyHash = cur.key == null ? 0 : cur.key.hashCode();
         h = h + (keyHash ^ (cur.value == null ? 0 : cur.value.hashCode()));
@@ -420,7 +799,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
     String result = "{";
     boolean first = true;
     for (int i = 0; i < this.buckets.length; i++) {
-      MapEntry<K, V> cur = (MapEntry<K, V>) this.buckets[i];
+      $MapNode<K, V> cur = ($MapNode<K, V>) this.buckets[i];
       while (cur != null) {
         if (!first) {
           result = result + ", ";
@@ -581,6 +960,10 @@ export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
 }
 `;
 
+function withoutMapViews(source: string): string {
+  return source.replace(HASH_MAP_VIEWS, "").replace(" implements Map<K, V>", "");
+}
+
 export interface Q2StdlibModule {
   readonly className: string;
   readonly fileName: string;
@@ -593,7 +976,14 @@ export const Q2_STDLIB_MODULES: readonly Q2StdlibModule[] = [
   { className: "StringBuilder", fileName: "StringBuilder.java", source: Q2_STRING_BUILDER_SOURCE },
 ];
 
-/** Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`). */
-export function getQ2StdlibSources(): readonly SourceFileInput[] {
-  return Q2_STDLIB_MODULES.map((mod) => ({ uri: `stdlib:///q2/${mod.fileName}`, source: mod.source }));
+/**
+ * Returns `SourceFileInput[]` for Q2 standard classes (`ArrayList`, `HashMap`, `StringBuilder`).
+ * Most programs need no maps. Then the editor only has to know the class.
+ */
+export function getQ2StdlibSources(userFiles: readonly SourceFileInput[] = []): readonly SourceFileInput[] {
+  const usesMaps = userFiles.some(({ source }) => source.includes("Map"));
+  return Q2_STDLIB_MODULES.map((mod) => ({
+    uri: `stdlib:///q2/${mod.fileName}`,
+    source: usesMaps ? mod.source : withoutMapViews(mod.source),
+  }));
 }

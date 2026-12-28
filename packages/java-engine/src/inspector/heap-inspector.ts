@@ -12,6 +12,8 @@ import {
   type CompiledProgram,
 } from "../bytecode/isa.js";
 import type { CompiledJavaArtifact, LocalSlotDebugInfo } from "../compiler/compiler.js";
+import { readWrapped, type WrappedValue } from "../compiler/host-wrappers.js";
+import { typeToString, withQualifiedNames, WRAPPER_TYPES } from "../semantics/index.js";
 import {
   HeapRecordKind,
   NULL_OBJ_ID,
@@ -20,7 +22,6 @@ import {
   type ObjId,
   type RegisterVm,
 } from "../vm/index.js";
-import { withQualifiedThrowables } from "../semantics/java-throwables.js";
 import type { LocalVariableTracker } from "./local-variable-tracker.js";
 
 // ---------------------------------------------------------------------------
@@ -31,10 +32,15 @@ export type HeapValue =
   | { readonly kind: "null" }
   | {
       readonly kind: "prim";
-      readonly type: "int" | "long" | "double" | "boolean" | "char";
+      readonly type: "byte" | "short" | "int" | "long" | "double" | "boolean" | "char";
       readonly value: number | string | boolean;
     }
-  | { readonly kind: "ref"; readonly objId: number }
+  | {
+      readonly kind: "ref";
+      readonly objId: number;
+      /** What an object like `Integer` or `Double` holds. */
+      readonly wrapped?: { readonly className: string; readonly text: string };
+    }
   | { readonly kind: "string"; readonly objId: number; readonly value: string };
 
 type HeapPrimitive = Extract<HeapValue, { kind: "prim" }>;
@@ -152,8 +158,20 @@ export interface PointerIncidentContext {
 
 const STRING_CLASS_ID = 0;
 const STATICS_CLASS_ID = 1;
-/** Fields the exceptions library needs for itself, see `java-throwables.ts`. */
-const THROWABLE_BOOKKEEPING: ReadonlySet<string> = new Set(["$trace", "$hasCause", "$lastPrint"]);
+/**
+ * Enum constants hold their name and position in `$name` and `$ordinal`, exceptions their text
+ * and cause in `$message` and `$cause`. All other fields like this the library needs for itself.
+ */
+const SHOWN_LIBRARY_FIELD = /^\$(name|ordinal|message|cause)$/;
+
+function isBookkeeping(fieldName: string | undefined): boolean {
+  return fieldName?.startsWith("$") === true && !SHOWN_LIBRARY_FIELD.test(fieldName);
+}
+
+/** `$Node` and the like: classes that only the library knows. */
+function isLibraryInternal(className: string): boolean {
+  return className.startsWith("$") && className !== COMPACT_CLASS;
+}
 
 const FORWARD_POINTER_FIELDS = new Set<string>([
   "next",
@@ -200,7 +218,7 @@ function decodeInt(num: number, declaredType: string | undefined): HeapPrimitive
   if (declaredType === "boolean") {
     return { kind: "prim", type: "boolean", value: num !== 0 };
   }
-  return { kind: "prim", type: "int", value: num | 0 };
+  return { kind: "prim", type: declaredType === "byte" || declaredType === "short" ? declaredType : "int", value: num | 0 };
 }
 
 const CHAR_ESCAPES: Readonly<Record<string, string>> = {
@@ -224,7 +242,12 @@ export function formatPrimitiveValue(value: HeapPrimitive): string {
 const COMPACT_CLASS = "$CompactMain";
 
 function displayClassName(className: string): string {
-  return className === COMPACT_CLASS ? "Hauptprogramm" : withQualifiedThrowables(className);
+  return className === COMPACT_CLASS ? "Hauptprogramm" : withQualifiedNames(className);
+}
+
+/** Without the `$` that keeps classes of the library apart from own ones: `$KeySet` -> `KeySet`. */
+function shownClassName(className: string): string {
+  return isLibraryInternal(className) ? className.slice(1) : className;
 }
 
 /** Readable name of a compiled function, e.g. `Zaehler.doppelt(int)` -> `Zaehler.doppelt`. */
@@ -241,7 +264,12 @@ export function formatJavaMethodNameDe(functionName: string): string {
   }
   if (methodName === "<clinit>") return `${displayClassName(className)} (Startwerte)`;
   if (methodName === "<static>") return `${displayClassName(className)} (static-Block)`;
-  return className === COMPACT_CLASS ? methodName : withQualifiedThrowables(withoutSignature);
+  return className === COMPACT_CLASS ? methodName : withQualifiedNames(withoutSignature);
+}
+
+function primitiveOf({ type, value }: WrappedValue): HeapPrimitive {
+  if (type === "char") return { kind: "prim", type, value: String.fromCharCode(value) };
+  return { kind: "prim", type, value: type === "long" || !Number.isFinite(Number(value)) ? String(value) : value };
 }
 
 function decodeVmValue(
@@ -269,7 +297,11 @@ function decodeVmValue(
       if (strVal !== null) {
         return { kind: "string", objId, value: strVal };
       }
-      return { kind: "ref", objId };
+      const rec = vm.heap.getObjectInfo(objId);
+      const wrapped = rec?.kind === HeapRecordKind.OBJECT ? readWrapped(rec) : null;
+      if (wrapped === null) return { kind: "ref", objId };
+      const text = formatPrimitiveValue(primitiveOf(wrapped));
+      return { kind: "ref", objId, wrapped: { className: typeToString(WRAPPER_TYPES[wrapped.type]), text } };
     }
     default:
       return { kind: "null" };
@@ -293,12 +325,13 @@ function formatCompactValue(
     case "string":
       return val.value;
     case "ref": {
+      if (val.wrapped !== undefined) return val.wrapped.text;
       const rec = vm.heap.getObjectInfo(val.objId);
       if (rec === null) return `#${val.objId}`;
       if (rec.kind !== HeapRecordKind.OBJECT) {
         return `Array#${val.objId}`;
       }
-      const clsName = classNames[rec.classId] ?? `Class#${rec.classId}`;
+      const clsName = shownClassName(classNames[rec.classId] ?? `Class#${rec.classId}`);
       const fNames = classFieldNames[rec.classId] ?? [];
       const fTypes = classFieldTypes[rec.classId] ?? [];
       // Show a compact human-readable label for objects with `id`/`name`/`key`/`value`/`content` fields
@@ -335,7 +368,7 @@ function readObjectFieldValue(
 }
 
 /**
- * Element types of all `char` and `boolean` arrays, which the VM stores as `int[]`. They are
+ * Element types of all arrays of `char`, `boolean`, `byte` and `short`, which the VM stores as `int[]`. They are
  * found through the variables and fields that refer to them.
  */
 class NarrowArrayTypes {
@@ -347,7 +380,7 @@ class NarrowArrayTypes {
   }
 
   static covers(declaredType: string | undefined): declaredType is string {
-    return declaredType !== undefined && /^(?:char|boolean)(?:\[\])+$/.test(declaredType);
+    return declaredType !== undefined && /^(?:char|boolean|byte|short)(?:\[\])+$/.test(declaredType);
   }
 
   add(objId: ObjId, declaredType: string | undefined): void {
@@ -824,11 +857,39 @@ export function captureHeapSnapshot(
       }
     }
   }
+  // `for (x : list)` holds an iterator no variable refers to. The library alone knows about it.
+  const internalIds = new Set(
+    allIds.filter((id) => {
+      const rec = vm.heap.getObjectInfo(id);
+      return rec?.kind === HeapRecordKind.OBJECT && isLibraryInternal(classNames[rec.classId] ?? "");
+    }),
+  );
+  const shownIds = new Set<ObjId>();
+  if (internalIds.size > 0) {
+    const pending: ObjId[] = [
+      ...allIds.filter((id) => !internalIds.has(id)),
+      ...stackFrames.flatMap((f) => f.locals.flatMap(({ value }) => (value.kind === "ref" ? [value.objId] : []))),
+    ];
+    for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+      if (id <= NULL_OBJ_ID || shownIds.has(id)) continue;
+      shownIds.add(id);
+      const rec = vm.heap.getObjectInfo(id);
+      if (rec?.kind === HeapRecordKind.REF_ARRAY) {
+        for (const childId of rec.data) if (internalIds.has(childId)) pending.push(childId);
+      } else if (rec?.kind === HeapRecordKind.OBJECT) {
+        for (const i of rec.refFieldIndices) {
+          const childId = rec.fieldsNum[i]! | 0;
+          if (internalIds.has(childId) && !isBookkeeping(classFieldNames[rec.classId]?.[i])) pending.push(childId);
+        }
+      }
+    }
+  }
+
   const orderedIds: ObjId[] = [];
   const unreachableIds: ObjId[] = [];
   for (const id of allIds) {
     const rec = vm.heap.getObjectInfo(id);
-    if (rec === null) continue;
+    if (rec === null || (internalIds.has(id) && !shownIds.has(id))) continue;
     // Skip internal String and $Statics wrapper objects from top-level graph
     if (
       rec.kind === HeapRecordKind.OBJECT &&
@@ -898,10 +959,8 @@ function serializeHeapRecord(
     const fieldNames = classFieldNames[rec.classId] ?? [];
     const fields: HeapFieldEntry[] = [];
     for (let i = 0; i < rec.fieldsTag.length; i++) {
-      if (THROWABLE_BOOKKEEPING.has(fieldNames[i] ?? "")) continue;
-      // Enum constants hold their name and position in `$name` and `$ordinal`, exceptions their
-      // text and cause in `$message` and `$cause`.
-      const fName = fieldNames[i]?.replace(/^\$(name|ordinal|message|cause)$/, "$1") ?? `field${i}`;
+      if (isBookkeeping(fieldNames[i])) continue;
+      const fName = fieldNames[i]?.replace(SHOWN_LIBRARY_FIELD, "$1") ?? `field${i}`;
       const type = classFieldTypes[rec.classId]?.[i];
       const val = readObjectFieldValue(rec, i, vm, stringLiterals, customReader, type);
       fields.push({ name: fName, value: val });
@@ -922,7 +981,7 @@ function serializeHeapRecord(
 
     return {
       objId: rec.objId,
-      className,
+      className: shownClassName(className),
       kind: adt.kind,
       fields,
       reachable,

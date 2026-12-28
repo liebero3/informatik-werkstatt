@@ -59,7 +59,7 @@ export function getStdlibSources(
     stdlibFiles.push(...getNrwStdlibSources());
   }
   if (options.includeQ2Stdlib !== false) {
-    stdlibFiles.push(...getQ2StdlibSources());
+    stdlibFiles.push(...getQ2StdlibSources(userFiles));
   }
   if (options.includeDatabase !== false) {
     stdlibFiles.push(...getDatabaseStdlibSources());
@@ -85,7 +85,8 @@ export function getStdlibSources(
   if (options.includeAssertions !== false) {
     const hasAssertThrows = userFiles.some((f) => usesAssertThrows(f.source));
     const throwable = hasAssertThrows ? throwableClassName("Throwable", declaredTypes) : null;
-    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource(throwable) });
+    const comparesValues = userFiles.some((f) => /\bassert(?:Not)?Equals\b/.test(f.source));
+    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource({ throwable, comparesValues }) });
     if (throwable !== null) {
       stdlibFiles.push({ uri: "stdlib:///junit/Executable.java", source: getExecutableSource(throwable) });
     }

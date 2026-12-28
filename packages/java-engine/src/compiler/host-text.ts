@@ -25,8 +25,9 @@ import {
   toJavaLowerCase,
   toJavaUpperCase,
 } from "./java-chars.js";
-import { withQualifiedThrowables } from "../semantics/java-throwables.js";
+import { withQualifiedNames } from "../semantics/java-throwables.js";
 import { formatJavaString, JavaFormatError, type JavaFormatArg } from "./java-format.js";
+import { readWrapped } from "./host-wrappers.js";
 import {
   compileJavaRegex,
   JavaRegexError,
@@ -46,6 +47,8 @@ export const DEFAULT_RANDOM_SEED = 0x5eed1234;
  * `ref` values occupy two argument slots: the reference and its `toString()` text.
  */
 export const FormatArgTag = {
+  byte: "b",
+  short: "s",
   int: "i",
   long: "j",
   double: "d",
@@ -56,13 +59,14 @@ export const FormatArgTag = {
   array: "a",
 } as const;
 
+const INTEGER_BY_TAG = { b: "byte", s: "short", i: "int" } as const;
+
 /** Marks that `String.join` receives one array instead of single texts. */
 export const JOIN_ARRAY_COUNT = -1;
 
 export interface TextHostDependencies {
   readonly classNamesById: readonly string[];
   readonly runtimeNames: RuntimeClassNames;
-  readonly integerClassId: number;
   readonly randomSeed: number;
   allocString(ctx: HostCallContext, text: string): HostCallReturn;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
@@ -246,10 +250,9 @@ export function createTextHostFunctions(
     if (rec === null) return { type: "null" };
     const javaClassName = runtimeClassNameOf(rec, deps.runtimeNames);
     if (rec.kind !== HeapRecordKind.OBJECT) return { type: "object", className: "Array", javaClassName, text };
-    if (rec.classId === deps.integerClassId) {
-      return { type: "int", value: rec.fieldsNum[0]! | 0 };
-    }
-    const className = withQualifiedThrowables(deps.classNamesById[rec.classId] ?? "Object");
+    const wrapped = readWrapped(rec);
+    if (wrapped !== null) return wrapped.type === "double" ? { ...wrapped, text } : wrapped;
+    const className = withQualifiedNames(deps.classNamesById[rec.classId] ?? "Object");
     return { type: "object", className, javaClassName, text };
   }
 
@@ -259,8 +262,10 @@ export function createTextHostFunctions(
     let slot = 2;
     for (const tag of tags) {
       switch (tag) {
+        case FormatArgTag.byte:
+        case FormatArgTag.short:
         case FormatArgTag.int:
-          args.push({ type: "int", value: ctx.readIntArg(slot) });
+          args.push({ type: INTEGER_BY_TAG[tag], value: ctx.readIntArg(slot) });
           break;
         case FormatArgTag.long:
           args.push({ type: "long", value: ctx.readLongArg(slot) });
@@ -372,6 +377,7 @@ export function createTextHostFunctions(
         throw new HostTrap(
           VmTrapKind.NullPointerException,
           "NullPointerException: Das Zeichen-Array ist null",
+          'Cannot read the array length because "value" is null',
         );
       }
       let text = "";

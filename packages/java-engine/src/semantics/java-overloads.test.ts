@@ -20,10 +20,13 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.lang.Object": [],
   "java.lang.String": [],
   "java.lang.Character": [],
+  "java.lang.Byte": [],
+  "java.lang.Short": [],
   "java.lang.Integer": [],
   "java.lang.Long": [],
   "java.lang.Double": [],
   "java.lang.Boolean": [],
+  "java.lang.Number": [],
   "java.lang.Math": [],
   "java.lang.System": [],
   "java.lang.IO": [],
@@ -31,6 +34,11 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.io.PrintStream": [],
   "java.util.ArrayList": ["java.util.List", "java.util.Collection", "java.util.AbstractCollection"],
   "java.util.HashMap": ["java.util.Map", "java.util.AbstractMap"],
+  "java.util.Map": [],
+  "java.util.Map$Entry": [],
+  "java.util.Collection": ["java.lang.Iterable"],
+  "java.util.Set": ["java.util.Collection", "java.lang.Iterable"],
+  "java.util.Iterator": [],
   "java.util.Scanner": [],
   "java.lang.Enum": [],
   "java.util.Stack": ["java.util.Vector", "java.util.List", "java.util.Collection"],
@@ -38,7 +46,7 @@ const CLASSES: Readonly<Record<string, readonly string[]>> = {
   "java.util.List": ["java.util.Collection", "java.lang.Iterable"],
 };
 
-const simpleName = (className: string): string => className.slice(className.lastIndexOf(".") + 1);
+const simpleName = (className: string): string => className.slice(Math.max(className.lastIndexOf("."), className.lastIndexOf("$")) + 1);
 
 /** `java.util.Map<? extends K, ? extends V>` becomes `Map`, the type variable `K` becomes `Object`. */
 function simpleType(type: string): string {
@@ -99,13 +107,27 @@ const signatures = JSON.parse(readFileSync(SIGNATURES_FILE, "utf8")) as Record<s
 const VARIABLES = `
     Object objekt = new Main();
     String text = "Baum";
+    Byte kleineZahl = 5;
+    Short kurzeZahl = 5;
     Integer zahl = 5;
     Long grosseZahl = null;
     Double kommazahl = null;
+    Boolean wahrheit = true;
+    Character zeichen = 'a';
+    Number nummer = 5;
     StringBuilder puffer = new StringBuilder("Baum");
     ArrayList<String> texte = new ArrayList<String>();
     ArrayList<Object> liste = new ArrayList<Object>();
     HashMap<Object, Object> tabelle = new HashMap<Object, Object>();
+    Map<Object, Object> zuordnung = tabelle;
+    Collection<Object> sammlung = liste;
+    Set<Object> menge = zuordnung.keySet();
+    HashMap<String, String> woerter = new HashMap<String, String>();
+    Collection<String> textsammlung = woerter.values();
+    Set<String> textmenge = woerter.keySet();
+    Iterable<String> textfolge = texte;
+    Iterator<Object> durchlauf = liste.iterator();
+    Map.Entry<Object, Object> eintrag = null;
     Scanner eingabe = new Scanner("Baum");
     Stack<Object> stapel = new Stack<Object>();
     Queue<Object> schlange = new Queue<Object>();
@@ -125,16 +147,25 @@ interface Receiver {
 const RECEIVERS: Readonly<Record<string, Receiver>> = {
   Object: { javaClass: "Object", object: "objekt" },
   String: { javaClass: "String", object: "text" },
-  Character: { javaClass: "Character", object: null },
+  Character: { javaClass: "Character", object: "zeichen" },
+  Byte: { javaClass: "Byte", object: "kleineZahl" },
+  Short: { javaClass: "Short", object: "kurzeZahl" },
   Integer: { javaClass: "Integer", object: "zahl" },
   Long: { javaClass: "Long", object: "grosseZahl" },
   Double: { javaClass: "Double", object: "kommazahl" },
+  Boolean: { javaClass: "Boolean", object: "wahrheit" },
+  Number: { javaClass: "Number", object: "nummer" },
   Math: { javaClass: "Math", object: null },
   System: { javaClass: "System", object: null },
   IO: { javaClass: "IO", object: null },
   StringBuilder: { javaClass: "StringBuilder", object: "puffer" },
   ArrayList: { javaClass: "ArrayList", object: "liste" },
   HashMap: { javaClass: "HashMap", object: "tabelle" },
+  Map: { javaClass: "Map", object: "zuordnung" },
+  "Map.Entry": { javaClass: "Entry", object: "eintrag" },
+  Collection: { javaClass: "Collection", object: "sammlung" },
+  Set: { javaClass: "Set", object: "menge" },
+  Iterator: { javaClass: "Iterator", object: "durchlauf" },
   Scanner: { javaClass: "Scanner", object: "eingabe" },
   Stack: { javaClass: "Stack", object: "stapel" },
   Queue: { javaClass: "Queue", object: "schlange" },
@@ -152,6 +183,8 @@ const EXAM_METHODS = new Set(["new", "append", "concat", "insert", "isEmpty", "n
 
 /** Arguments per type. Other types get `(Type) null`, which is reported as a missing class. */
 const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
+  "byte": ["(byte) 1"],
+  "short": ["(short) 1"],
   "int": ["1"],
   "long": ["1L"],
   "double": ["1.5"],
@@ -162,25 +195,36 @@ const ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
   "String": ["text"],
   "CharSequence": ["text", "puffer"],
   "StringBuilder": ["puffer"],
+  "Byte": ["kleineZahl"],
+  "Short": ["kurzeZahl"],
   "Integer": ["zahl"],
   "Long": ["grosseZahl"],
   "Double": ["kommazahl"],
+  "Boolean": ["wahrheit"],
+  "Character": ["zeichen"],
   "char[]": ["new char[2]"],
   "int[]": ["new int[2]"],
   "byte[]": ["new byte[2]"],
   "Object[]": ["new Object[2]"],
   "Object...": ["", "text", "1, text"],
   "CharSequence...": ["", "text", "text, text", "puffer"],
-  "Collection": ["texte"],
-  "Iterable": ["texte"],
-  "Map": ["tabelle"],
+  "Collection": ["texte", "textsammlung", "textmenge"],
+  "Iterable": ["texte", "textsammlung", "textmenge", "textfolge"],
+  "Map": ["tabelle", "zuordnung"],
   "InputStream": ["System.in"],
   "PrintStream": ["System.out"],
+  "Map.Entry": ["eintrag"],
+  "Map.Entry...": [""],
+  "Enum": ["Farbe.BLAU"],
   "MethodHandles.Lookup": ["null"],
 };
 
 /** Parameter types Java accepts each argument for, besides `Object`. */
 const ACCEPTED_FOR: Readonly<Record<string, readonly string[]>> = {
+  "(byte) 1": ["byte", "short", "int", "long", "float", "double", "Byte"],
+  "(short) 1": ["short", "int", "long", "float", "double", "Short"],
+  "kleineZahl": ["Byte", "byte", "short", "int", "long", "float", "double"],
+  "kurzeZahl": ["Short", "short", "int", "long", "float", "double"],
   "1": ["int", "long", "float", "double", "Integer"],
   "1L": ["long", "float", "double", "Long"],
   "1.5": ["double", "Double"],
@@ -193,22 +237,27 @@ const ACCEPTED_FOR: Readonly<Record<string, readonly string[]>> = {
   "zahl": ["Integer", "int", "long", "float", "double"],
   "grosseZahl": ["Long", "long", "float", "double"],
   "kommazahl": ["Double", "double"],
+  "wahrheit": ["Boolean", "boolean"],
+  "zeichen": ["Character", "char", "int", "long", "float", "double"],
   "new char[2]": ["char[]"],
   "new int[2]": ["int[]"],
   "new byte[2]": ["byte[]"],
   "new Object[2]": ["Object[]"],
   "texte": ["Collection", "Iterable"],
+  "textsammlung": ["Collection", "Iterable"],
+  "textmenge": ["Collection", "Iterable"],
+  "textfolge": ["Iterable"],
   "tabelle": ["Map"],
+  "zuordnung": ["Map"],
+  "eintrag": ["Map.Entry"],
+  "Farbe.BLAU": ["Enum"],
   "System.in": ["InputStream"],
   "System.out": ["PrintStream"],
 };
-/** The workshop turns only `int` into an object, for all of the language and not only here. */
-const NOT_BOXED = new Set(["1L", "1.5", "1.5f", "true", "'x'"]);
-
 const isMissingType = (argument: string): boolean => /^\(\S+\) null$/.test(argument);
 
 /** Arguments of a primitive type the workshop lacks, with that type. */
-const PRIMITIVE_TYPE_MISSING: Readonly<Record<string, string>> = { "1.5f": "float", "new byte[2]": "byte" };
+const PRIMITIVE_TYPE_MISSING: Readonly<Record<string, string>> = { "1.5f": "float" };
 
 function accepts(param: string, argument: string): boolean {
   return (
@@ -246,7 +295,9 @@ function overloadsOf(javaClass: string): Overload[] {
   const inherited =
     javaClass === "Object" ? [] : signatures.Object!.filter((signature) => !signature.startsWith("new("));
   if (javaClass === "Enum") inherited.push(...ENUM_METHODS);
-  return [...new Set([...signatures[javaClass]!, ...inherited])].map((signature) => {
+  // `compareTo(E)`: only constants of the same enum are accepted.
+  const own = signatures[javaClass]!.map((s) => (javaClass === "Enum" && s === "compareTo(Object)" ? "compareTo(Enum)" : s));
+  return [...new Set([...own, ...inherited])].map((signature) => {
     const [, isStatic, name, params] = /^(static )?(\w+)\((.*)\)$/.exec(signature)!;
     return {
       name: name!,
@@ -290,10 +341,6 @@ function callsOn(className: string, { javaClass, object }: Receiver, target: Tar
     const all = [...own, ...own.map((args) => [...args, "true"]), [], ["1"], ["'x'"], ["true"], ["text"], ["objekt"]];
     const distinct = new Map(all.map((args) => [args.join(", "), args]));
     return [...distinct].flatMap(([list, args]) => {
-      const fitsAsObject = overloads.some(({ params }) =>
-        params.some((param, i) => /^(CharSequence|Object)?(\.\.\.)?$/.test(param) && NOT_BOXED.has(args[i] ?? "")),
-      );
-      if (fitsAsObject) return [];
       const callee = target === "new" ? `new ${className}` : `${target === "class" ? className : object}.${name}`;
       return [{ code: `${callee}(${list})`, target, name, args, overloads }];
     });
@@ -357,7 +404,9 @@ describe("messages for calls of Java methods follow from their signatures", () =
   const calls = receivers.flatMap(([className, receiver]) =>
     (["class", "object", "new"] as const)
       .filter((target) => target === "object" || className !== "System.out")
-      .filter((target) => target !== "new" || className === receiver.javaClass)
+      // The learner's classes have constructors of their own; `Number` is abstract.
+      .filter((target) => target !== "new" || (className === receiver.javaClass && className !== "Number"))
+      .filter((target) => target === "object" || className !== "Map.Entry")
       .map((target) => ({ className, target, list: callsOn(className, receiver, target) })),
   );
   const all = calls.flatMap(({ className, list }) => list.map((call) => ({ ...call, className })));
@@ -400,6 +449,66 @@ describe("messages for calls of Java methods follow from their signatures", () =
     },
     60_000,
   );
+});
+
+describe("collections as arguments: missing here or wrong in Java, too", () => {
+  const VALUES = `ArrayList<String> texts = new ArrayList<>(); ArrayList<? extends String> someTexts = texts; ArrayList<Integer> numbers = new ArrayList<>();
+    ArrayList<StringBuilder> builders = new ArrayList<>(); HashMap<String, Integer> ages = new HashMap<>(); Map<String, Integer> map = ages;
+    Map<Integer, String> names = new HashMap<Integer, String>(); Collection raw = texts; Collection<String> words = names.values(); Iterable<String> all = words;`;
+  const codesOf = (statement: string, classes: string, values: string): readonly string[] =>
+    compileAndRunJavaWithStdlib(
+      `import java.util.*; ${classes} public class Main { public static void main(String[] args) { ${values} ${statement} } }`,
+    ).diagnostics.map(({ code }) => code);
+
+  // What Java accepts is missing here, what `javac` rejects is a wrong type.
+  it.each([
+    ["J205", `String.join(",", ages.keySet());`],
+    ["J205", `String.join(",", names.values());`],
+    ["J205", `String.join(",", words);`],
+    ["J205", `String.join(",", all);`],
+    ["J205", `String.join(",", someTexts);`],
+    ["J205", `String.join(",", builders);`],
+    ["J205", `String.join(",", raw);`],
+    ["J205", `String.join(",", new StringBuilder[1]);`],
+    ["J205", `String.join(new StringBuilder("-"), words);`],
+    ["J201", `String.join(",", numbers);`],
+    ["J201", `String.join(",", ages.values());`],
+    ["J201", `String.join(",", ages);`],
+    ["J201", `String.join(",", words, "a");`],
+    ["J201", `String.join(3, words);`],
+    ["J205", `new ArrayList<>(ages.keySet());`],
+    ["J205", `new ArrayList<>(words);`],
+    ["J205", `new ArrayList<>(texts);`],
+    ["J205", `new ArrayList<String>(words);`],
+    ["J205", `new ArrayList<Object>(words);`],
+    ["J205", `new ArrayList<String>(raw);`],
+    ["J201", `new ArrayList<String>(numbers);`],
+    ["J201", `new ArrayList<String>(ages.values());`],
+    ["J201", `new ArrayList<>(all);`],
+    ["J201", `new ArrayList<>(map);`],
+    ["J205", `new HashMap<>(map);`],
+    ["J205", `new HashMap<>(ages);`],
+    ["J205", `new HashMap<Object, Number>(map);`],
+    ["J201", `new HashMap<String, Integer>(names);`],
+    ["J201", `new HashMap<>(words);`],
+  ])("%s for %s", (code, statement) => {
+    expect(codesOf(statement, "", VALUES)).toEqual([code]);
+  });
+
+  const LIBRARY = "HashMap<String, String> map = new HashMap<>(); ArrayList<String> list = new ArrayList<>();";
+  it.each([
+    ["J201", "class Collection<T> { }", `new ArrayList<>(new Collection<String>());`],
+    ["J205", "class Collection<T> { }", `new ArrayList<>(map.keySet());`],
+    ["J205", "class Collection<T> { }", `new ArrayList<>(list);`],
+    ["J201", "class Map<K, V> { }", `new HashMap<>(new Map<String, String>());`],
+    ["J205", "class Map<K, V> { }", `new HashMap<>(map);`],
+    ["J201", "class Iterable<T> { }", `String.join(",", new Iterable<String>());`],
+    ["J205", "class Iterable<T> { }", `String.join(",", map.keySet());`],
+    ["J205", "class Words extends ArrayList<String> { Words(Collection<String> words) { super(words); } }", ""],
+    ["J201", "class Words extends ArrayList<String> { Words(Collection<Integer> words) { super(words); } }", ""],
+  ])("%s next to %s: %s", (code, classes, statement) => {
+    expect(codesOf(statement, classes, LIBRARY)).toEqual([code]);
+  });
 });
 
 describe("names in java-api.ts", () => {

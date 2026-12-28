@@ -33,6 +33,7 @@ import {
   type WebWorkspaceFile,
 } from "./web-doc.js";
 import { WEB_PRESETS, getWebPreset, type WebPresetId } from "./examples.js";
+import { describeDeadLink, describeLoadProblem, type PreviewAddress } from "./preview-messages.js";
 
 export interface WebWorkspaceViewProps {
   /** Text of the open file: a whole project (`oide.web.v1`) or one file of `files`. */
@@ -158,6 +159,8 @@ export interface WebConsoleEntry {
   readonly col: number;
   readonly count: number;
   readonly timestamp: string;
+  /** About a link or a file of the shown page, not from its JavaScript. */
+  readonly isAboutPage?: boolean;
 }
 
 export type SandboxConsoleInboundMessage =
@@ -175,7 +178,13 @@ export type SandboxConsoleInboundMessage =
       readonly file: string;
       readonly line: number;
       readonly col: number;
-    };
+    }
+  /** The page has reached the limit for output or errors. */
+  | { readonly type: "limit"; readonly runId: number }
+  /** A link was clicked. */
+  | ({ readonly type: "link"; readonly runId: number } & PreviewAddress)
+  /** A file or other content was not loaded, in some cases because of a CSP directive. */
+  | ({ readonly type: "load"; readonly runId: number; readonly directive: string } & PreviewAddress);
 
 /** Dialogs are blocked in the sandbox (no `allow-modals`); the bridge reports the calls instead. */
 const BLOCKED_DIALOG_HINTS_DE: Readonly<Record<string, string>> = {
@@ -190,17 +199,39 @@ const BLOCKED_DIALOG_HINTS_DE: Readonly<Record<string, string>> = {
 const ENDLESS_LOOP_MESSAGE_DE =
   "JavaScript angehalten: Die Vorschau hat nicht mehr geantwortet. Vermutlich läuft eine Endlosschleife. Wird die Bedingung deiner Schleife irgendwann falsch?";
 
+/**
+ * All that Safari reports about JavaScript written into the HTML file, because the preview has an
+ * opaque origin. Errors in script files keep their details.
+ */
+const HIDDEN_ERROR_MESSAGE = "Script error.";
+const HIDDEN_ERROR_HINT_DE =
+  "Fehler im JavaScript in der HTML-Datei. Dieser Browser verrät nicht, wo. Verschiebe den Code in eine eigene Datei wie app.js, dann nennt die Konsole Zeile und Grund.";
+
+/** Turns `a%20b.svg` into `a b.svg`. File names may also contain a `%` that encodes nothing. */
+function decodeUrlPath(path: string): string {
+  try {
+    return path.replace(/(?:%[\da-f]{2})+/gi, decodeURIComponent);
+  } catch {
+    return path;
+  }
+}
+
 /** Finds script files, `<script>`, `onclick="…"` and other handlers, and `javascript:` links. */
 function projectHasJavaScript(doc: WebProjectDocument): boolean {
   if (doc.files.some((f) => /\.m?js$/i.test(f.path))) {
     return true;
   }
-  const html = doc.files.find((f) => f.path === doc.entryHtml)?.content ?? "";
-  const page = new DOMParser().parseFromString(html, "text/html");
-  return [...page.querySelectorAll("*")].some(
-    (el) =>
-      el.localName === "script" ||
-      [...el.attributes].some((a) => /^on/i.test(a.name) || /^\s*javascript:/i.test(a.value)),
+  // A link can open any page of the project.
+  return doc.files.some(
+    (f) =>
+      (f.path === doc.entryHtml || isHtmlPath(f.path)) &&
+      [
+        ...new DOMParser().parseFromString(f.content, "text/html").querySelectorAll("*"),
+      ].some(
+        (el) =>
+          el.localName === "script" ||
+          [...el.attributes].some((a) => /^on/i.test(a.name) || /^\s*javascript:/i.test(a.value)),
+      ),
   );
 }
 
@@ -234,6 +265,19 @@ function hasSameFiles(a: WebProjectDocument, b: WebProjectDocument): boolean {
     a.files.length === b.files.length &&
     a.files.every((f, i) => f.path === b.files[i]!.path && f.content === b.files[i]!.content)
   );
+}
+
+/**
+ * The project with the page that is shown in `rendered`, where a link may have opened another one.
+ * Editing the start page leads back to it.
+ */
+function withShownPage(doc: WebProjectDocument, rendered: WebProjectDocument): WebProjectDocument {
+  const contentOf = (d: WebProjectDocument, path: string) =>
+    d.files.find((f) => f.path === path)?.content;
+  return contentOf(doc, rendered.entryHtml) !== undefined &&
+    contentOf(doc, doc.entryHtml) === contentOf(rendered, doc.entryHtml)
+    ? { ...doc, entryHtml: rendered.entryHtml }
+    : doc;
 }
 
 /**
@@ -281,7 +325,10 @@ export function mapSandboxConsoleSource(
   }
   if (!file && rawFile && rawFile !== "about:srcdoc") {
     const normalized = rawFile.replace(/^\.?\//, "");
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+    if (
+      Object.values(urlMap).includes(normalized) ||
+      !/^[a-z][a-z0-9+.-]*:/i.test(normalized)
+    ) {
       file = normalized;
     }
   }
@@ -327,6 +374,18 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
     return null;
   }
   const rawLevel = obj["level"];
+  if (rawLevel === "limit") {
+    return { type: "limit", runId };
+  }
+  if (rawLevel === "link" || rawLevel === "load") {
+    const address = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
+    const path = typeof obj["path"] === "string" ? decodeUrlPath(obj["path"]) : null;
+    const directive = typeof obj["directive"] === "string" ? obj["directive"] : "";
+    return rawLevel === "link"
+      ? // Like on a web server, the address of a folder means its index.html.
+        { type: "link", runId, address, path: path?.replace(/(^|\/)$/, "$1index.html") ?? null }
+      : { type: "load", runId, address, path, directive };
+  }
   const dialogHint =
     typeof rawLevel === "string" && Object.hasOwn(BLOCKED_DIALOG_HINTS_DE, rawLevel)
       ? BLOCKED_DIALOG_HINTS_DE[rawLevel]
@@ -339,7 +398,9 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
   const message =
     dialogHint !== undefined
       ? `${String(rawLevel)}(${JSON.stringify(rawMessage)}) ${dialogHint}`
-      : rawMessage;
+      : level === "error" && rawMessage === HIDDEN_ERROR_MESSAGE
+        ? HIDDEN_ERROR_HINT_DE
+        : rawMessage;
   const file = typeof obj["file"] === "string" ? obj["file"] : "";
   const line =
     typeof obj["line"] === "number" && Number.isFinite(obj["line"]) && obj["line"] >= 0
@@ -362,7 +423,8 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
 
 /**
  * Appends a console entry, collapsing consecutive identical entries into a repeat counter
- * and enforcing a bounded maximum entry count against infinite console loops.
+ * and enforcing a bounded maximum entry count against infinite console loops. Errors have a limit
+ * of their own, so that they still appear after a lot of output.
  */
 export function appendWebConsoleEntry(
   entries: readonly WebConsoleEntry[],
@@ -384,7 +446,8 @@ export function appendWebConsoleEntry(
       truncated: false,
     };
   }
-  if (entries.length >= maxEntries) {
+  const isError = next.level === "error";
+  if (entries.filter((e) => (e.level === "error") === isError).length >= maxEntries) {
     return { entries, truncated: true };
   }
   return {
@@ -658,15 +721,24 @@ export function WebWorkspaceView({
         if (parsedMsg.type === "console-clear") {
           activeRunIdRef.current = parsedMsg.runId;
           sandboxUrlMapRef.current = parsedMsg.urlMap ?? {};
-          sandboxEntryHtmlRef.current = parsedMsg.entryHtml ?? docRef.current.entryHtml;
           const started = pendingRendersRef.current.shift() ?? null;
           startedRenderRef.current = started;
+          sandboxEntryHtmlRef.current =
+            parsedMsg.entryHtml ?? started?.doc.entryHtml ?? docRef.current.entryHtml;
           // Output of the last run stays readable while only HTML/CSS is refreshed.
           if (started?.withJavaScript === true) {
             clearConsole();
             if (!pendingRendersRef.current.some((r) => r.withJavaScript)) {
               requestedRunRef.current = null;
             }
+          } else {
+            setConsoleEntries((prev) => {
+              const remaining = prev.filter((e) => e.isAboutPage !== true);
+              if (remaining.length === 0) {
+                setConsoleTruncated(false);
+              }
+              return remaining;
+            });
           }
           return;
         }
@@ -677,31 +749,75 @@ export function WebWorkspaceView({
           return;
         }
         activeRunIdRef.current = parsedMsg.runId;
-        const mapped = mapSandboxConsoleSource(
-          parsedMsg.file,
-          parsedMsg.line,
-          parsedMsg.message,
-          sandboxUrlMapRef.current,
-          sandboxEntryHtmlRef.current,
-        );
-        consoleSeqRef.current += 1;
-        const entryId = consoleSeqRef.current;
-        const timestamp = formatConsoleTimestamp();
-        setConsoleEntries((prev) => {
-          const updated = appendWebConsoleEntry(prev, {
-            id: entryId,
-            runId: parsedMsg.runId,
-            level: parsedMsg.level,
-            message: mapped.message,
-            file: mapped.file,
-            line: parsedMsg.line,
-            col: parsedMsg.col,
-            timestamp,
+        if (parsedMsg.type === "limit") {
+          setConsoleTruncated(true);
+          return;
+        }
+        const appendEntry = (
+          entry: Pick<WebConsoleEntry, "level" | "message" | "file" | "line" | "col" | "isAboutPage">,
+        ): void => {
+          consoleSeqRef.current += 1;
+          const id = consoleSeqRef.current;
+          const timestamp = formatConsoleTimestamp();
+          setConsoleEntries((prev) => {
+            const updated = appendWebConsoleEntry(prev, {
+              ...entry,
+              id,
+              runId: parsedMsg.runId,
+              timestamp,
+            });
+            if (updated.truncated) {
+              setConsoleTruncated(true);
+            }
+            return updated.entries;
           });
-          if (updated.truncated) {
-            setConsoleTruncated(true);
-          }
-          return updated.entries;
+        };
+        if (parsedMsg.type === "console") {
+          const { level, line, col } = parsedMsg;
+          const mapped = mapSandboxConsoleSource(
+            parsedMsg.file,
+            line,
+            parsedMsg.message,
+            sandboxUrlMapRef.current,
+            sandboxEntryHtmlRef.current,
+          );
+          appendEntry({ level, line, col, ...mapped });
+          return;
+        }
+        const started = startedRenderRef.current;
+        const { path } = parsedMsg;
+        // Pupils do not know the addresses that the preview uses for the files of the project.
+        const { message: address } = mapSandboxConsoleSource(
+          "",
+          0,
+          parsedMsg.address,
+          sandboxUrlMapRef.current,
+          "",
+        );
+        const shownDoc = started?.doc ?? docRef.current;
+        const isLink = parsedMsg.type === "link";
+        if (
+          isLink &&
+          path !== null &&
+          isHtmlPath(path) &&
+          shownDoc.files.some((f) => f.path === path)
+        ) {
+          sendRenderToSandbox(
+            channel.port1,
+            { ...shownDoc, entryHtml: path },
+            started?.withJavaScript === true,
+          );
+          return;
+        }
+        appendEntry({
+          level: isLink ? "warn" : "error",
+          message: isLink
+            ? describeDeadLink({ address, path }, shownDoc.files)
+            : describeLoadProblem({ address, path }, parsedMsg.directive, shownDoc.files),
+          file: "",
+          line: 0,
+          col: 0,
+          isAboutPage: true,
         });
       };
       channel.port1.start();
@@ -799,13 +915,12 @@ export function WebWorkspaceView({
     const refreshHandle = setTimeout(() => {
       const port = portRef.current;
       const rendered = lastRenderedDocRef.current;
-      if (
-        port !== null &&
-        rendered !== null &&
-        rendered !== doc &&
-        needsStaticRefresh(rendered, doc)
-      ) {
-        sendRenderToSandbox(port, doc, false);
+      if (port === null || rendered === null || rendered === doc) {
+        return;
+      }
+      const nextDoc = withShownPage(doc, rendered);
+      if (needsStaticRefresh(rendered, nextDoc)) {
+        sendRenderToSandbox(port, nextDoc, false);
       }
     }, STATIC_PREVIEW_DELAY_MS);
     return () => clearTimeout(refreshHandle);
@@ -1118,7 +1233,7 @@ export function WebWorkspaceView({
       ? "Für die Vorschau fehlt eine HTML-Datei, zum Beispiel index.html"
       : stoppedByLoop
         ? "Angehalten: vermutlich Endlosschleife"
-        : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, doc))
+        : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, withShownPage(doc, runningDoc)))
           ? "JavaScript startet erst mit „Ausführen“"
           : null;
 

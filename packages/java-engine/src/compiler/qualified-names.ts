@@ -6,9 +6,17 @@
 
 import type { FileUri } from "../contracts/index.js";
 import { displayThrowableName, LIBRARY_PACKAGES, qualifiedLibraryName } from "../semantics/java-throwables.js";
-import type { ClassSymbol, JavaType, SemanticModel } from "../semantics/index.js";
+import {
+  isNumberClass,
+  type ClassSymbol,
+  type JavaType,
+  type PrimitiveName,
+  type SemanticModel,
+  typeToString,
+} from "../semantics/index.js";
 import { SyntaxKind, TokenKind, type SyntaxNode } from "../syntax/index.js";
 import { ArrayElementCode, HeapRecordKind, type HeapRecord } from "../vm/index.js";
+import { INT_ARRAY_CODES } from "./host-wrappers.js";
 
 /** What `getClass().getName()` gives in Java for the objects of a program. */
 export interface RuntimeClassNames {
@@ -24,6 +32,19 @@ const TYPE_DECLARATIONS: readonly SyntaxKind[] = [
   SyntaxKind.RecordDecl,
   SyntaxKind.EnumDecl,
 ];
+
+/** Library classes inside of others with the names they have in Java. */
+const INNER_LIBRARY_CLASSES: Readonly<Record<string, string>> = {
+  Entry: "java.util.Map$Entry",
+  $ArrayListIterator: "java.util.ArrayList$Itr",
+  $MapNode: "java.util.HashMap$Node",
+  $KeySet: "java.util.HashMap$KeySet",
+  $Values: "java.util.HashMap$Values",
+  $EntrySet: "java.util.HashMap$EntrySet",
+  $KeyIterator: "java.util.HashMap$KeyIterator",
+  $ValueIterator: "java.util.HashMap$ValueIterator",
+  $EntryIterator: "java.util.HashMap$EntryIterator",
+};
 
 function fileBaseName(uri: FileUri): string {
   const name = uri.slice(uri.lastIndexOf("/") + 1);
@@ -69,7 +90,9 @@ export function qualifiedClassNames(model: SemanticModel): ReadonlyMap<string, s
     if (!model.classes.has(name)) names.set(name, qualifiedLibraryName(name)!);
   }
   for (const cls of model.classes.values()) {
-    const libraryName = cls.uri.startsWith("stdlib:") ? qualifiedLibraryName(cls.name) : null;
+    const libraryName = cls.uri.startsWith("stdlib:")
+      ? (INNER_LIBRARY_CLASSES[displayThrowableName(cls.name)] ?? qualifiedLibraryName(cls.name))
+      : null;
     if (libraryName !== null) names.set(cls.name, libraryName);
   }
   return names;
@@ -86,20 +109,36 @@ export function qualifiedTypeName(
 ): string {
   if (type.kind === "primitive") return type.name;
   if (type.kind === "array") return `${qualifiedTypeName(type.element, classNames, { isShort })}[]`;
+  if (isNumberClass(type)) return `java.lang.${typeToString(type)}`;
   const name = type.kind === "class" && classNames.has(type.name) ? type.name : "Object";
   return isShort && (name === "Object" || name === "String") ? name : classNames.get(name)!;
 }
 
-const ARRAY_CODES: Readonly<Record<string, string>> = { int: "I", long: "J", double: "D", char: "C", boolean: "Z" };
+/** What stands behind the `[` in the class name of an array of simple values. */
+const ARRAY_LETTERS: Readonly<Record<PrimitiveName, string>> = {
+  byte: "B",
+  short: "S",
+  int: "I",
+  long: "J",
+  double: "D",
+  char: "C",
+  boolean: "Z",
+};
 
 /** Name of the class of an object of this type, e.g. `[I` for `int[]` (`Class.getName()`). */
 export function runtimeClassName(type: JavaType, classNames: ReadonlyMap<string, string>): string {
   if (type.kind !== "array") return qualifiedTypeName(type, classNames, { isShort: false });
   const { element } = type;
   if (element.kind === "array") return `[${runtimeClassName(element, classNames)}`;
-  if (element.kind === "primitive") return `[${ARRAY_CODES[element.name]}`;
+  if (element.kind === "primitive") return `[${ARRAY_LETTERS[element.name]}`;
   return `[L${qualifiedTypeName(element, classNames, { isShort: false })};`;
 }
+
+/** Letters in the class names of the arrays that the VM stores like an `int[]`, by their element code. */
+const INT_ARRAY_LETTERS: readonly string[] = Object.entries(INT_ARRAY_CODES).reduce<string[]>((letters, [name, code]) => {
+  letters[code] = ARRAY_LETTERS[name as keyof typeof INT_ARRAY_CODES];
+  return letters;
+}, []);
 
 /** Class name of an object or array of the running program; the only source for all texts that name it. */
 export function runtimeClassNameOf(rec: HeapRecord, names: RuntimeClassNames): string {
@@ -111,7 +150,7 @@ export function runtimeClassNameOf(rec: HeapRecord, names: RuntimeClassNames): s
     case HeapRecordKind.LONG_ARRAY:
       return "[J";
     case HeapRecordKind.INT_ARRAY:
-      return rec.elementCode === ArrayElementCode.CHAR ? "[C" : rec.elementCode === ArrayElementCode.BOOLEAN ? "[Z" : "[I";
+      return `[${INT_ARRAY_LETTERS[rec.elementCode]}`;
     case HeapRecordKind.REF_ARRAY:
       return names.arrays[rec.elementCode - ArrayElementCode.FIRST_OTHER] ?? "[Ljava.lang.String;";
   }
