@@ -3,8 +3,11 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_START_TIMEOUT_MS,
   executeSqlInLockdown,
   runIsolatedSqlGrader,
+  watchTimeLimits,
+  withCpuLimit,
 } from "@oide/sql-engine/grader-node";
 import {
   MAX_GRADE_PAYLOAD_BYTES,
@@ -23,7 +26,7 @@ import { WorkerSlotQueue } from "./worker-slot-queue.js";
 
 const DEFAULT_MAX_CONCURRENT = 4;
 const DEFAULT_MAX_QUEUED = 64;
-/** Enough for a class of 30 whose programs all run into the 5 s hard limit. */
+/** Enough for a class of 30 whose programs all run into the 3 s limit, 2.5 s per start included. */
 const DEFAULT_MAX_QUEUE_WAIT_MS = 40_000;
 const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MAX_TIMEOUT_MS = 5_000;
@@ -57,10 +60,12 @@ export interface UnifiedGraderServiceOptions {
   readonly maxQueued?: number;
   /** Longest wait for a worker slot in ms before `grader_busy`. @default 40000 */
   readonly maxQueueWaitMs?: number;
-  /** Default wall-clock SIGKILL timeout in ms. @default 3000 */
+  /** Default time for the program itself in ms before SIGKILL, without starting the worker. @default 3000 */
   readonly defaultTimeoutMs?: number;
-  /** Hard upper bound on wall-clock SIGKILL timeout in ms. @default 5000 */
+  /** Hard upper bound on the time for the program itself in ms. @default 5000 */
   readonly maxTimeoutMs?: number;
+  /** Time for starting a worker in ms before SIGKILL; the result is then `crashed`. @default 10000 */
+  readonly startTimeoutMs?: number;
   /** Maximum Linux VmRSS in bytes before SIGKILL. @default 268435456 (256 MiB) */
   readonly maxRssBytes?: number;
   /** Polling interval for Linux `/proc/<pid>/status` VmRSS check. @default 25 */
@@ -186,13 +191,17 @@ export function readLinuxProcessRssBytes(pid: number): number | null {
  * Unified 3-Ring Hardened Node 26 Grader Service across all 5 engines:
  * - `java`, `python`, `blocks`, `automata`: isolated Node 26 child process with
  *   `--permission`, read-only `--allow-fs-read`, `--disallow-code-generation-from-strings`,
- *   `--no-experimental-sqlite`, sanitized `env`, parent `SIGKILL` timeout + `VmRSS` watchdog.
+ *   `--no-experimental-sqlite`, sanitized `env`, parent `SIGKILL` watchdog for start time, run time
+ *   and `VmRSS`, CPU time limit of the operating system (also holds without the parent).
  * - `sql`: strictly delegated to `@oide/sql-engine/grader-node` (4-layer primordial lockdown).
  */
 export class UnifiedGraderService {
   private readonly slots: WorkerSlotQueue;
+  /** Aborted on `close()`; kills the running workers. */
+  private readonly shutdown = new AbortController();
   private readonly defaultTimeoutMs: number;
   private readonly maxTimeoutMs: number;
+  private readonly startTimeoutMs: number;
   private readonly maxRssBytes: number;
   private readonly rssPollIntervalMs: number;
   private readonly maxStdoutBytes: number;
@@ -212,6 +221,10 @@ export class UnifiedGraderService {
     this.defaultTimeoutMs = Math.min(
       this.maxTimeoutMs,
       Math.max(MIN_TIMEOUT_MS, Math.floor(options?.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS)),
+    );
+    this.startTimeoutMs = Math.max(
+      MIN_TIMEOUT_MS,
+      Math.floor(options?.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS),
     );
     this.maxRssBytes = Math.max(
       32 * 1024 * 1024,
@@ -240,9 +253,10 @@ export class UnifiedGraderService {
     return this.slots.max;
   }
 
-  /** Rejects waiting requests with `grader_busy`; running workers finish normally. */
+  /** Ends running and waiting requests with `grader_busy`, so no worker outlives the server. */
   close(): void {
     this.slots.close();
+    this.shutdown.abort();
   }
 
   private clampTimeout(requested?: number): number {
@@ -252,10 +266,14 @@ export class UnifiedGraderService {
     return Math.min(this.maxTimeoutMs, Math.max(MIN_TIMEOUT_MS, Math.floor(requested)));
   }
 
-  /** `signal` gives up a waiting request; a worker that already runs is not interrupted. */
+  /**
+   * `signal` gives up a waiting request; a worker that already runs is not interrupted.
+   * With an `account`, the fair-share rules of `WorkerSlotQueue` apply.
+   */
   async grade(
     request: UnifiedGradeRequest,
     signal?: AbortSignal,
+    account?: string,
   ): Promise<UnifiedGradeResponse> {
     // Hard pre-spawn payload size cap (defense-in-depth for all engines including SQL)
     const payloadBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
@@ -275,20 +293,21 @@ export class UnifiedGraderService {
       };
     }
 
-    if (!(await this.slots.acquire(signal))) {
-      return {
-        ok: false,
-        engine: request.engine,
-        passed: false,
-        summary: "Grader ist derzeit ausgelastet. Bitte kurz warten und erneut versuchen.",
-        totalTests: 0,
-        passedTests: 0,
-        failedTests: 0,
-        tests: [],
-        durationMs: 0,
-        errorCode: "grader_busy",
-        errorMessage: "No grader worker slot became available.",
-      };
+    const busy: UnifiedGradeResponse = {
+      ok: false,
+      engine: request.engine,
+      passed: false,
+      summary: "Grader ist derzeit ausgelastet. Bitte kurz warten und erneut versuchen.",
+      totalTests: 0,
+      passedTests: 0,
+      failedTests: 0,
+      tests: [],
+      durationMs: 0,
+      errorCode: "grader_busy",
+      errorMessage: "No grader worker slot became available.",
+    };
+    if (!(await this.slots.acquire(signal, account))) {
+      return busy;
     }
 
     try {
@@ -296,6 +315,9 @@ export class UnifiedGraderService {
         request.engine === "sql"
           ? await this.gradeSql(request)
           : await this.gradeNonSqlite(request);
+      if (response.errorCode === "crashed" && this.shutdown.signal.aborted) {
+        return busy;
+      }
 
       // Final defense-in-depth redaction pass on parent side
       const tests = redactHiddenTestResults(response.tests);
@@ -307,7 +329,7 @@ export class UnifiedGraderService {
           : {}),
       };
     } finally {
-      this.slots.release();
+      this.slots.release(account);
     }
   }
 
@@ -336,9 +358,11 @@ export class UnifiedGraderService {
         },
         {
           timeoutMs,
+          startTimeoutMs: this.startTimeoutMs,
           maxRssBytes: this.maxRssBytes,
           maxStdoutBytes: this.maxStdoutBytes,
           maxStderrBytes: this.maxStderrBytes,
+          signal: this.shutdown.signal,
         },
       );
 
@@ -430,9 +454,11 @@ export class UnifiedGraderService {
       },
       {
         timeoutMs,
+        startTimeoutMs: this.startTimeoutMs,
         maxRssBytes: this.maxRssBytes,
         maxStdoutBytes: this.maxStdoutBytes,
         maxStderrBytes: this.maxStderrBytes,
+        signal: this.shutdown.signal,
       },
     );
 
@@ -467,20 +493,24 @@ export class UnifiedGraderService {
     const start = performance.now();
     const timeoutMs = this.clampTimeout(request.timeoutMs);
     const paths = resolveGraderDistPaths(this.workerEntryOverride);
-    const args = buildHardenedWorkerArgs(paths);
+    const { startTimeoutMs } = this;
+    const limits = { startTimeoutMs, timeoutMs };
+    const worker = withCpuLimit(process.execPath, buildHardenedWorkerArgs(paths), limits);
     const env = buildSanitizedWorkerEnv();
 
     return new Promise<UnifiedGradeResponse>((resolve) => {
       let settled = false;
-      let killedReason: "timeout" | "oom" | "output_limit" | null = null;
+      let killedReason: "start_timeout" | "timeout" | "oom" | "output_limit" | null = null;
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let stdoutBytes = 0;
       let stderrBytes = 0;
 
-      const child = spawn(process.execPath, args, {
+      const child = spawn(worker.command, worker.args, {
         stdio: ["pipe", "pipe", "pipe"],
         env,
+        signal: this.shutdown.signal,
+        killSignal: "SIGKILL",
       });
 
       const finish = (response: UnifiedGradeResponse): void => {
@@ -488,7 +518,7 @@ export class UnifiedGraderService {
           return;
         }
         settled = true;
-        clearTimeout(timeoutTimer);
+        stopTimeWatch();
         clearInterval(rssTimer);
         resolve(response);
       };
@@ -510,10 +540,10 @@ export class UnifiedGraderService {
         errorMessage: message,
       });
 
-      const timeoutTimer = setTimeout(() => {
-        killedReason = "timeout";
+      const stopTimeWatch = watchTimeLimits(child, limits, (phase) => {
+        killedReason ??= phase === "start" ? "start_timeout" : "timeout";
         child.kill("SIGKILL");
-      }, timeoutMs);
+      });
 
       const rssTimer = setInterval(() => {
         if (child.pid === undefined) {
@@ -550,11 +580,21 @@ export class UnifiedGraderService {
       });
 
       child.on("error", (err: Error) => {
-        finish(makeError("crashed", `Failed to spawn hardened grader worker: ${err.message}`));
+        finish(makeError("crashed", `Hardened grader worker failed: ${err.message}`));
       });
 
       child.on("close", (code, signal) => {
         const durationMs = Math.max(0, Math.round(performance.now() - start));
+
+        if (killedReason === "start_timeout") {
+          finish(
+            makeError(
+              "crashed",
+              `Grader worker did not start within ${startTimeoutMs} ms and was terminated with SIGKILL.`,
+            ),
+          );
+          return;
+        }
 
         if (killedReason === "timeout") {
           finish(

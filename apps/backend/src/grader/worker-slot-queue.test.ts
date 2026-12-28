@@ -65,6 +65,47 @@ describe("WorkerSlotQueue", () => {
     expect(queue.active).toBe(0);
   });
 
+  it("lets an account hold one slot and wait for one more; a newer request replaces that", async () => {
+    const queue = new WorkerSlotQueue({ maxConcurrent: 2, maxQueued: 1, maxWaitMs: 60_000 });
+    expect(await queue.acquire(undefined, "clara")).toBe(true);
+    const older = queue.acquire(undefined, "clara");
+    const newer = queue.acquire(undefined, "clara");
+    expect(await older).toBe(false);
+    expect([queue.active, queue.queued]).toEqual([1, 1]);
+
+    // The second slot stays free for others, even while Clara waits.
+    expect(await queue.acquire(undefined, "anna")).toBe(true);
+    queue.release("anna");
+    expect([queue.active, queue.queued]).toEqual([1, 1]);
+
+    queue.release("clara");
+    expect(await newer).toBe(true);
+    queue.release("clara");
+    expect([queue.active, queue.queued]).toEqual([0, 0]);
+  });
+
+  it("gives free slots to the accounts in turn", async () => {
+    const queue = new WorkerSlotQueue({ maxConcurrent: 1, maxQueued: 10, maxWaitMs: 60_000 });
+    const served: string[] = [];
+    const check = async (account: string, name: string): Promise<void> => {
+      if (await queue.acquire(undefined, account)) {
+        served.push(name);
+        await new Promise((resolve) => setImmediate(resolve));
+        queue.release(account);
+      }
+    };
+    await Promise.all([
+      check("clara", "clara 1"),
+      check("clara", "clara 2"),
+      check("anna", "anna 1"),
+      check("ben", "ben, replaced"),
+      check("carl", "carl 1"),
+      check("ben", "ben, newer"),
+    ]);
+    // Clara has just had a slot. Ben keeps his place although his request is a newer one.
+    expect(served).toEqual(["clara 1", "anna 1", "ben, newer", "carl 1", "clara 2"]);
+  });
+
   it("rejects waiting and new callers on close", async () => {
     const queue = new WorkerSlotQueue({ maxConcurrent: 1, maxQueued: 5, maxWaitMs: 60_000 });
     await queue.acquire();
