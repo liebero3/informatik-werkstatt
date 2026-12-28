@@ -184,6 +184,43 @@ test.describe("Signing out in one tab", () => {
     await assertZeroBrowserStorage(page);
   });
 
+  test("nobody is signed in on an emptied page by a one-time code that was still on its way", async ({
+    page,
+    context,
+  }) => {
+    const login = await page.request.post("/api/v2/auth/dev-login", {
+      data: { username: "demo-student", role: "student", mode: "bearer" },
+    });
+    const { accessToken } = (await login.json()) as { accessToken: string };
+    const code = randomBytes(24).toString("base64url");
+    await page.request.post("/api/v2/auth/handoff", {
+      headers: { authorization: `Bearer ${accessToken}` },
+      data: { exchangeToken: code },
+    });
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    await page.route("**/auth/exchange", async (route) => {
+      await answered;
+      await route.continue();
+    });
+    await page.goto(`/app#${new URLSearchParams({ code, next: "/app" })}`);
+    await expect(page.getByText("Anmeldung wird geprüft…")).toBeVisible();
+    await wipeDevice(await context.newPage());
+    await expect(page.getByText(CLEARED_DE)).toBeVisible();
+
+    const exchange = page.waitForResponse("**/auth/exchange");
+    const logout = page.waitForResponse("**/auth/logout");
+    answer();
+    const { accessToken: late } = (await (await exchange).json()) as { accessToken: string };
+    await logout;
+    const me = await page.request.get("/api/v2/auth/me", {
+      headers: { authorization: `Bearer ${late}` },
+    });
+    expect(me.status()).toBe(401);
+    await expect(loginBox(page)).toBeVisible();
+    await expect(signOut(page)).toHaveCount(0);
+  });
+
   test("clears a guest's program only when the device is wiped", async ({ page, context }) => {
     await page.goto("/app/werkstatt/python");
     await editorText(page).fill("# GAST");
@@ -376,6 +413,22 @@ test.describe("When the connection fails while signing in", () => {
     await page.getByRole("button", { name: "Kurse neu laden" }).click();
     await expect(page.getByText(/Prüfe die Verbindung/).first()).toBeVisible();
     await expect(page.getByText(/nicht eingeschrieben/)).toHaveCount(0);
+
+    // Nor while they are being loaded once more.
+    await page.unroute("**/api/v2/courses");
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => (answer = resolve));
+    await page.route("**/api/v2/courses", async (route) => {
+      await answered;
+      await route.continue();
+    });
+    const asked = page.waitForRequest("**/api/v2/courses");
+    await page.getByRole("button", { name: "Erneut versuchen" }).first().click();
+    await asked;
+    await expect(page.getByRole("button", { name: "Erneut versuchen" })).toHaveCount(0);
+    await expect(page.getByText(/nicht eingeschrieben/)).toHaveCount(0);
+    answer();
+    await expect(editorText(page)).toContainText("Astart");
   });
 
   test("a start from the LMS survives an outage and names an old code", async ({ page }) => {

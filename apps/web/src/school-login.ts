@@ -1,5 +1,5 @@
-import { NativeHostAdapter } from "@oide/client-core";
-import { OIDE_API_PREFIX } from "@oide/contracts";
+import { AuthClientError, NativeHostAdapter, type AuthClient } from "@oide/client-core";
+import { OIDE_API_PREFIX, type SchoolRole, type TokenExchangeResponse } from "@oide/contracts";
 
 /** The iPad app saves with a token of its own while the page sleeps; a cookie is no use to it. */
 export function isInNativeApp(): boolean {
@@ -61,6 +61,47 @@ export const LOGIN_FAILED_DE =
 
 export const CONNECTION_LOST_DE =
   "Keine Verbindung zum Server. Prüfe das WLAN und versuche es noch einmal.";
+
+export const OTHER_ACCOUNT_LOGIN_DE =
+  "Das war ein anderes Konto. Melde dich mit dem Konto an, zu dem der Text hier gehört.";
+
+/** Signs in with an account for development; resolves to an error message or `null`. */
+export async function devLogin(
+  authClient: AuthClient,
+  role: SchoolRole,
+  sharedDevice: boolean,
+  mayReplace?: (userId: string) => boolean,
+): Promise<string | null> {
+  const requestSession = async () => {
+    const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      credentials: "omit",
+      body: JSON.stringify({
+        username: role === "teacher" ? "demo-teacher" : "demo-student",
+        displayName: role === "teacher" ? "Lehrkraft (Dev)" : "Schüler:in (Dev)",
+        role,
+        sharedDevice,
+        mode: "bearer",
+      }),
+    });
+    if (!res.ok) {
+      throw new AuthClientError(`Dev login failed with HTTP ${res.status}`, res.status);
+    }
+    return (await res.json()) as TokenExchangeResponse;
+  };
+  try {
+    const result = await authClient.signIn(requestSession(), mayReplace);
+    return result === "other_account" ? OTHER_ACCOUNT_LOGIN_DE : null;
+  } catch (error) {
+    if (!(error instanceof AuthClientError)) {
+      return "Dev-Login fehlgeschlagen. Bitte prüfe die Internetverbindung.";
+    }
+    return error.status === 404
+      ? "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false)."
+      : `Dev-Login fehlgeschlagen (HTTP ${error.status})`;
+  }
+}
 
 /** Explains why a school login came back without signing in; `null` if the fragment names no error. */
 export function describeLoginError(fragment: string): string | null {

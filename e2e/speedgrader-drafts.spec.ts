@@ -374,8 +374,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
       "true",
     );
     // The first thing the new account asks for is its own list of courses.
-    await expect.poll(() => requested.slice(0, 3)).toEqual([
-      "/api/v2/auth/me",
+    await expect.poll(() => requested.slice(0, 2)).toEqual([
       "/api/v2/auth/me",
       "/api/v2/courses",
     ]);

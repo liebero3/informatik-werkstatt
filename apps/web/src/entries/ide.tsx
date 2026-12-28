@@ -17,7 +17,6 @@ import {
   type Principal,
   type SchoolRole,
   type ThemeId,
-  type TokenExchangeResponse,
   type UiProfileId,
   type UserUiPreferences,
   type WorkspaceDetail,
@@ -131,10 +130,11 @@ import {
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
 import { canManageCourse } from "../course-permissions.js";
-import { tellOtherTabs } from "../account-tabs.js";
+import { lookForOwnLogin, tellOtherTabs } from "../account-tabs.js";
 import {
   CONNECTION_LOST_DE,
   describeLoginError,
+  devLogin,
   isSharedAppDevice,
   LOGOUT_FAILED_DE,
   wasSignedInByCode,
@@ -191,7 +191,6 @@ import { useUnloadQuestion } from "./leave-guard.js";
 import {
   ConnectionLostBanner,
   LoginWindow,
-  OTHER_ACCOUNT_LOGIN_DE,
   SessionExpiredBanner,
   buildSchoolLoginLink,
   readLoginWindow,
@@ -1307,9 +1306,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     const unsubscribe = authClient.onAuthChange((state) => {
       const nextUserId = state.principal?.userId ?? null;
       const prevUserId = lastPrincipalUserIdRef.current;
+      // After a wipe, the one-time code of the previous person must not be tried again.
+      setRetrySignIn(null);
       if (nextUserId !== null) {
         setWipeHandoverNotice(null);
-        setRetrySignIn(null);
       }
       if (prevUserId !== null && prevUserId !== nextUserId) {
         // What the previous account's link and course role revealed is not for the next one.
@@ -1382,7 +1382,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       const redeemCode = () => {
         setAuthPending(true);
         void authClient
-          .exchangeOneTimeCode(handoff.code)
+          .signIn(authClient.redeemOneTimeCode(handoff.code))
           .catch((error: unknown) => {
             if (isConnectionError(error)) {
               setRetrySignIn(() => redeemCode);
@@ -1452,8 +1452,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   useEffect(() => keepLinksSignedIn(authClient), [authClient]);
 
   const apiFetch = useCallback(
-    (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {
-      const sentAs = authClient.getPrincipal();
+    (path: string, init: RequestInit = {}) => authClient.send(() => {
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -1461,17 +1460,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
         },
       });
-      const response = await fetch(path, {
-        ...init,
-        headers,
-        credentials: authClient.getCredentialsMode(),
-      });
-      if (response.status === 401) {
-        authClient.reportUnauthorized(sentAs);
-      }
-      return response;
-    }),
-    [authClient],
+      return fetch(path, { ...init, headers, credentials: authClient.getCredentialsMode() });
+    }, principalUserId ?? null),
+    [authClient, principalUserId],
   );
 
   // Latest auth/preference refs for explicit user-action debounced saves (0 effect-driven PATCHes).
@@ -1551,7 +1542,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   // Hydrate persisted preferences when a non-shared user signs in via exchange/dev-login.
   useEffect(() => {
-    if (principal === null || sharedDevice) {
+    // Effects run a little later: for a guest, asking would sign in with the cookie.
+    if (principal === null || sharedDevice || authClient.getPrincipal() === null) {
       return;
     }
     if (hydratedUserIdRef.current === principal.userId) {
@@ -1799,29 +1791,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const handleDevLogin = useCallback(
     async (role: SchoolRole) => {
       setAuthError(null);
-      const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        credentials: "omit",
-        body: JSON.stringify({
-          username: role === "teacher" ? "demo-teacher" : "demo-student",
-          displayName: role === "teacher" ? "Lehrkraft (Dev)" : "Schüler:in (Dev)",
-          role,
-          sharedDevice: isSharedLogin,
-          mode: "bearer",
-        }),
-      });
-      if (res.status === 404) {
-        setAuthError("Dev-Login ist auf diesem Server deaktiviert.");
-        return;
-      }
-      if (!res.ok) {
-        setAuthError(`Dev-Login fehlgeschlagen (HTTP ${res.status})`);
-        return;
-      }
-      if (!(await authClient.signInAgain((await res.json()) as TokenExchangeResponse))) {
-        setAuthError(OTHER_ACCOUNT_LOGIN_DE);
-      }
+      setAuthError(await devLogin(authClient, role, isSharedLogin));
     },
     [authClient, isSharedLogin],
   );
@@ -2127,7 +2097,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       const timeout = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS);
       });
-      const saved = saveEngine.flushAll(workspaceId).catch(() => {});
+      const saved = lookForOwnLogin(authClient)
+        .then(() => saveEngine.flushAll(workspaceId))
+        .catch(() => {});
       void Promise.race([saved, timeout]).then(() => {
         clearTimeout(timer);
         if (leaveSeqRef.current !== seq || activeWorkspaceIdRef.current !== workspaceId) {
@@ -2141,7 +2113,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         setBlockedLeave({ workspaceId, proceed });
       });
     },
-    [hasTextToDecide, restoreAddress, saveEngine],
+    [authClient, hasTextToDecide, restoreAddress, saveEngine],
   );
 
   /** The browser can only ask before it leaves the page; it does not wait for a save. */
@@ -2324,7 +2296,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       );
       return;
     }
-    if (!coursesLoaded) {
+    if (!coursesLoaded || coursesLoading) {
       return;
     }
     const matchedCourse = courses.find(
@@ -2418,6 +2390,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     courses,
     coursesError,
     coursesLoaded,
+    coursesLoading,
     dirtyJournal,
     principal,
     resetGradeState,
@@ -4421,14 +4394,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
-    void Promise.race([
+    const lastRequests = Promise.race([
       teardownPromise,
       new Promise<void>((resolve) => {
         setTimeout(resolve, 800);
       }),
-    ])
-      .catch(() => {})
-      .then(() => (isFollowing ? authClient.followLogout() : authClient.logout()))
+    ]);
+    void (isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests))
       .then(
         () =>
           setWipeHandoverNotice(
@@ -4528,16 +4500,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
-    void Promise.race([
+    const lastRequests = Promise.race([
       teardownPromise,
       new Promise<void>((resolve) => {
         setTimeout(resolve, 800);
       }),
-    ]).finally(() => {
-      void (isFollowing ? authClient.followLogout() : authClient.logout()).catch(() =>
-        setAuthError(LOGOUT_FAILED_DE),
-      );
-    });
+    ]);
+    void (
+      isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests)
+    ).catch(() => setAuthError(LOGOUT_FAILED_DE));
     nativeHost.setAuthToken(null);
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
@@ -4696,6 +4667,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return;
     }
     setSaveState("saving");
+    await lookForOwnLogin(authClient);
     const result = await saveEngine.flushAll(activeWorkspace.id, { retryConflicts: true });
     if (activeWorkspaceIdRef.current !== activeWorkspace.id) {
       return;
@@ -4704,7 +4676,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     if (result.conflictFileIds.length > 0) {
       openSaveConflicts();
     }
-  }, [activeWorkspace, openSaveConflicts, saveEngine]);
+  }, [activeWorkspace, authClient, openSaveConflicts, saveEngine]);
 
   /**
    * The person at the other tab is done, but text that could not be saved waits for its account,
@@ -4714,6 +4686,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     if (principal === null) {
       if (isWipe) {
         handleSharedWipe(true);
+      } else {
+        // Nothing to clear, but a sign-in may be under way.
+        void authClient.endOwnSession();
       }
       return;
     }

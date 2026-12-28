@@ -252,6 +252,8 @@ export class SaveEngine {
 
   private readonly baseUrl: string;
   private readonly authClient: AuthClient;
+  /** All texts here belong to the account that was signed in at the start. */
+  private readonly userId: string | null;
   private readonly dirtyJournal: DirtyJournal;
   private readonly keepaliveScheduler: KeepaliveBudgetScheduler;
   private readonly fetchImpl: FetchLike;
@@ -274,6 +276,7 @@ export class SaveEngine {
   constructor(options: SaveEngineOptions) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
     this.authClient = options.authClient;
+    this.userId = options.authClient.getPrincipal()?.userId ?? null;
     this.dirtyJournal = options.dirtyJournal;
     this.keepaliveScheduler = options.keepaliveScheduler;
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -721,6 +724,9 @@ export class SaveEngine {
 
   private buildKeepaliveItems(): KeepaliveItem[] {
     const items: KeepaliveItem[] = [];
+    if (!this.authClient.maySend(this.userId)) {
+      return items;
+    }
 
     for (const state of this.files.values()) {
       if (!state.dirty || isHalted(state)) {
@@ -790,6 +796,9 @@ export class SaveEngine {
    */
   collectDirtySnapshots(): readonly NativeDirtyFileSnapshot[] {
     const snapshots: NativeDirtyFileSnapshot[] = [];
+    if (!this.authClient.maySend(this.userId)) {
+      return snapshots;
+    }
     for (const state of this.files.values()) {
       if (
         !state.dirty ||
@@ -961,7 +970,7 @@ export class SaveEngine {
    * after the session has ended, when nothing can be saved, not even by the iPad app.
    */
   private readonly handleBeforeUnload = (event: Event): void => {
-    const isSignedOut = this.authClient.getState().sessionEnd !== null;
+    const isSignedOut = !this.authClient.maySend(this.userId);
     const plan = this.keepaliveScheduler.planPagehide(this.buildKeepaliveItems());
     const isOffline = globalThis.navigator?.onLine === false;
     const failing = plan.usedNativeBypass
@@ -979,8 +988,7 @@ export class SaveEngine {
         (state.lastFailureKind === "conflict" ||
           (isSignedOut && state.lastFailureKind !== "frozen")),
     );
-    const isSaving = !isSignedOut && this.saveNormally([...plan.droppedByBudget, ...failing]);
-    if (isSaving || isWaiting) {
+    if (this.saveNormally([...plan.droppedByBudget, ...failing]) || isWaiting) {
       event.preventDefault();
       // Chrome and Edge before version 119 only ask when returnValue is set.
       (event as BeforeUnloadEvent).returnValue = "unsaved";
@@ -1095,13 +1103,14 @@ export class SaveEngine {
           () => request.abort(new Error("File save timed out")),
           SAVE_REQUEST_TIMEOUT_MS + body.length / SLOW_UPLOAD_CHARS_PER_MS,
         );
-        const { csrfToken, principal } = this.authClient.getState();
         let response: Response;
         let parsedBody: unknown;
         try {
-          response = await this.fetchImpl(
-            this.buildFileUrl(state.workspaceId, state.fileId),
-            {
+          response = await this.authClient.send(async () => {
+            if (this.files.get(key) !== state) {
+              throw new Error("File was dropped while its save was being repeated");
+            }
+            return this.fetchImpl(this.buildFileUrl(state.workspaceId, state.fileId), {
               method: "PUT",
               headers: this.authClient.buildAuthHeaders({
                 includeCsrf: true,
@@ -1113,8 +1122,8 @@ export class SaveEngine {
               credentials: this.authClient.getCredentialsMode(),
               body,
               signal: request.signal,
-            },
-          );
+            });
+          }, this.userId);
           // HTTP 200 (normal), 409 (conflict / stale_client_seq), and 423 (exam frozen) can return FileSaveResponse JSON.
           if (response.ok || response.status === 409 || response.status === 423) {
             parsedBody = await response.json().catch((error: unknown) => {
@@ -1136,16 +1145,6 @@ export class SaveEngine {
         } finally {
           clearTimeout(timeout);
           state.request = null;
-        }
-
-        if (
-          response.status === 403 &&
-          (await this.authClient.renewCsrfToken(csrfToken).catch(() => false))
-        ) {
-          continue;
-        }
-        if (response.status === 401 && this.authClient.reportUnauthorized(principal)) {
-          continue;
         }
 
         if (this.files.get(key) !== state) {

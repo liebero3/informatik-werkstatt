@@ -14,6 +14,7 @@ import {
 import {
   CONNECTION_LOST_DE,
   LOGIN_FAILED_DE,
+  OTHER_ACCOUNT_LOGIN_DE,
   buildSchoolLoginHref,
   describeLoginError,
   type SignInHistoryState,
@@ -22,9 +23,6 @@ import { sanitizeAppReturnPath } from "./ide-router.js";
 
 /** Where a login in a window of its own ends. */
 const LOGIN_WINDOW_PATH = "/app/login-window";
-
-export const OTHER_ACCOUNT_LOGIN_DE =
-  "Das war ein anderes Konto. Melde dich mit dem Konto an, zu dem der Text hier gehört.";
 
 /** Attributes for the link to the school login. */
 export interface SchoolLoginLink {
@@ -142,7 +140,11 @@ export function useAccountTabs(options: AccountTabsOptions): SessionEnd | null {
     const stopListening = listenToOtherTabs((message) => {
       if (message.kind === "login-finished" && message.pageId === PAGE_ID) {
         tellOtherTabs({ kind: "login-received", pageId: PAGE_ID });
-        void finishLogin(authClient, message).then(latest.current.onLoginMessage);
+        void finishLogin(authClient, message).then((textDe) => {
+          if (textDe !== undefined) {
+            latest.current.onLoginMessage(textDe);
+          }
+        });
         return;
       }
       if (message.kind === "signed-out") {
@@ -161,23 +163,28 @@ export function useAccountTabs(options: AccountTabsOptions): SessionEnd | null {
   return sessionEnd;
 }
 
-/** Signs this page in with what its login window brought back; resolves to an error message. */
+/**
+ * Signs this page in with what its login window brought back. Resolves to an error message, `null`
+ * if it went well, or nothing if somebody signed out here in the meantime.
+ */
 async function finishLogin(
   authClient: AuthClient,
   { code, fragment }: Extract<TabMessage, { kind: "login-finished" }>,
-): Promise<string | null> {
+): Promise<string | null | undefined> {
   const loginError = describeLoginError(fragment);
   if (loginError !== null) {
     return loginError;
   }
   try {
-    const session = code !== null ? await authClient.redeemOneTimeCode(code) : null;
-    if (!(await authClient.signInAgain(session))) {
-      return OTHER_ACCOUNT_LOGIN_DE;
+    const result = await authClient.signIn(
+      code !== null ? authClient.redeemOneTimeCode(code) : null,
+    );
+    if (result !== "signed_in") {
+      return result === "other_account" ? OTHER_ACCOUNT_LOGIN_DE : undefined;
     }
     const history: SignInHistoryState = {
       ...window.history.state,
-      oideCodeLogin: session !== null,
+      oideCodeLogin: code !== null,
     };
     window.history.replaceState(history, "");
     return null;

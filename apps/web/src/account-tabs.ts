@@ -86,7 +86,18 @@ export function followCookieLogin(authClient: AuthClient, message: TabMessage): 
     return;
   }
   // If the server cannot be reached, everything stays as it is.
-  void authClient.signInAgain(null).catch(() => {});
+  void authClient.signIn(null).catch(() => {});
+}
+
+/**
+ * Before somebody tries again to save: this page may not have heard that its account is back, such
+ * as inside an LMS.
+ */
+export async function lookForOwnLogin(authClient: AuthClient): Promise<void> {
+  const { hasBearerToken, sessionEnd } = authClient.getState();
+  if (sessionEnd !== null && !hasBearerToken) {
+    await authClient.signIn(null).catch(() => {});
+  }
 }
 
 /** Tells the other tabs whose session the cookie keeps as soon as this page learns it. */

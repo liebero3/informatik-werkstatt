@@ -76,14 +76,25 @@ describe("SaveEngine", () => {
     const refuse = async () => new Response(null, { status: 401 });
 
     it("keeps the text and saves it after signing in again", async () => {
-      const { authClient, engine } = setup(refuse);
+      const { authClient, engine, requests } = setup(refuse);
       engine.markDirty("ws", "f", "typed");
       expect((await engine.flushAll("ws")).ok).toBe(false);
       expect(authClient.getState().sessionEnd).toBe("expired");
 
-      await authClient.signInAgain(newSession);
+      // Until then the server would only refuse everything.
+      const sentUntilExpired = requests.length;
+      engine.markDirty("ws", "f", "typed on");
+      expect((await engine.flushAll("ws")).ok).toBe(false);
+      await engine.flushPagehide();
+      expect(engine.collectDirtySnapshots()).toEqual([]);
+      expect(requests).toHaveLength(sentUntilExpired);
+
+      await authClient.signIn(Promise.resolve(newSession));
       expect((await engine.flushAll("ws")).ok).toBe(true);
-      expect(engine.getFileState("ws", "f")).toMatchObject({ content: "typed", dirty: false });
+      expect(engine.getFileState("ws", "f")).toMatchObject({
+        content: "typed on",
+        dirty: false,
+      });
       engine.dispose();
     });
 
@@ -93,11 +104,24 @@ describe("SaveEngine", () => {
       const { authClient, engine } = setup(() => answered.then(refuse));
       engine.markDirty("ws", "f", "typed");
       const save = engine.flushFile("ws", "f");
-      await authClient.signInAgain(newSession);
+      await authClient.signIn(Promise.resolve(newSession));
       answer();
       await save;
       expect(authClient.getState().sessionEnd).toBeNull();
       expect(engine.getFileState("ws", "f")).toMatchObject({ dirty: false, lastFailureKind: null });
+      engine.dispose();
+    });
+
+    it("never saves under another account, even before the page has changed over", async () => {
+      const { authClient, engine, requests } = setup(refuse);
+      engine.markDirty("ws", "f", "typed");
+      const other = { ...newSession, principal: { ...principal, userId: "8" } };
+      await authClient.signIn(Promise.resolve(other), () => true);
+      expect((await engine.flushAll("ws")).ok).toBe(false);
+      await engine.flushPagehide();
+      expect(engine.collectDirtySnapshots()).toEqual([]);
+      expect(requests).toEqual([]);
+      expect(engine.getFileState("ws", "f")).toMatchObject({ content: "typed", dirty: true });
       engine.dispose();
     });
 
@@ -109,7 +133,7 @@ describe("SaveEngine", () => {
       engine.markDirty("ws", "f", "typed on");
       expect(leave()).toBe(true);
 
-      await authClient.signInAgain(newSession);
+      await authClient.signIn(Promise.resolve(newSession));
       await engine.flushAll("ws");
       await authClient.endOwnSession();
       expect(leave()).toBe(false);
@@ -126,7 +150,7 @@ describe("SaveEngine", () => {
       ]) {
         const { authClient, engine, requests, leave } = setup(refuse, options);
         engine.markDirty("ws", "f", "typed");
-        authClient.reportUnauthorized(authClient.getPrincipal());
+        await authClient.send(refuse);
         expect(leave()).toBe(true);
         expect(requests).toEqual([]);
         engine.dispose();

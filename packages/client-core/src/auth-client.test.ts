@@ -20,6 +20,9 @@ const SAMPLE_PRINCIPAL: Principal = {
   sessionScope: { kind: "full" },
 };
 
+/** Stands for a request that finds the session of this page ended. */
+const refuse = async () => new Response(null, { status: 401 });
+
 describe("AuthClient", () => {
   it("exchanges a one-time code for an in-RAM Bearer token with credentials='omit' and notifies subscribers", async () => {
     const exchangeResponse: TokenExchangeResponse = {
@@ -44,12 +47,11 @@ describe("AuthClient", () => {
     const states: AuthState[] = [];
     const unsub = client.onAuthChange((state) => states.push(state));
 
-    const result = await client.exchangeOneTimeCode(
-      "onetime_code_abcdefghijklmnop",
-      "embed",
+    const result = await client.signIn(
+      client.redeemOneTimeCode("onetime_code_abcdefghijklmnop", "embed"),
     );
 
-    expect(result.accessToken).toBe(exchangeResponse.accessToken);
+    expect(result).toBe("signed_in");
     expect(client.getAccessToken()).toBe(exchangeResponse.accessToken);
     expect(client.isSharedDevice()).toBe(true);
     expect(client.getCredentialsMode()).toBe("omit");
@@ -96,7 +98,7 @@ describe("AuthClient", () => {
     expect(client.buildAuthHeaders({ includeCsrf: false })).toEqual({});
   });
 
-  it("clears in-RAM state on 401 from fetchMe and unconditionally wipes on logout", async () => {
+  it("keeps showing the account on 401 from fetchMe, but wipes unconditionally on logout", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
@@ -110,10 +112,9 @@ describe("AuthClient", () => {
 
     const me = await client.fetchMe();
     expect(me).toBeNull();
-    expect(client.getAccessToken()).toBeNull();
-    expect(client.getPrincipal()).toBeNull();
+    // Text that is open here may still be waiting to be saved.
+    expect(client.getState()).toMatchObject({ principal: SAMPLE_PRINCIPAL, sessionEnd: "expired" });
 
-    client.setAccessToken("oides_second_token_123456");
     await expect(client.logout()).rejects.toThrow("network down");
     // Even though network failed, RAM token must be cleared.
     expect(client.getAccessToken()).toBeNull();
@@ -143,21 +144,23 @@ describe("AuthClient", () => {
       return { session, fetchSession, client: new AuthClient({ fetch: fetchSession }) };
     };
 
-    it("renews the CSRF token only for the same account", async () => {
-      const { session, client } = makeBrowser();
+    it("asks only once for the token when several requests are refused at the same time", async () => {
+      const { session, fetchSession } = makeBrowser();
+      const fetchMock = vi.fn<FetchLike>(fetchSession);
+      const client = new AuthClient({ fetch: fetchMock });
       await client.fetchMe();
-      expect(await client.renewCsrfToken("first")).toBe(false);
-
       session.csrfToken = "second";
-      expect(await client.renewCsrfToken("first")).toBe(true);
+      const save = async () => {
+        const isCurrent = client.buildAuthHeaders()["X-CSRF-Token"] === session.csrfToken;
+        await new Promise((resolve) => setTimeout(resolve));
+        return new Response(null, { status: isCurrent ? 200 : 403 });
+      };
+      fetchMock.mockClear();
+      const responses = await Promise.all(Array.from({ length: 10 }, () => client.send(save)));
+      expect(responses.map(({ status }) => status)).toEqual(Array(10).fill(200));
+      // Once more for those that were refused while the first answer was on its way.
+      expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(2);
       expect(client.getState().csrfToken).toBe("second");
-      // For another request that was still refused with the first one.
-      expect(await client.renewCsrfToken("first")).toBe(true);
-
-      Object.assign(session, { userId: "usr_43", csrfToken: "third" });
-      expect(await client.renewCsrfToken("second")).toBe(false);
-      expect(client.getState().csrfToken).toBe("second");
-      expect(client.getPrincipal()?.userId).toBe("usr_42");
     });
 
     it("sends a refused request again once, and only if a newer token exists", async () => {
@@ -166,7 +169,7 @@ describe("AuthClient", () => {
       const sent: Array<string | undefined> = [];
       let isPermitted = true;
       const save = () =>
-        client.sendWithCurrentCsrfToken(async () => {
+        client.send(async () => {
           const token = client.buildAuthHeaders()["X-CSRF-Token"];
           sent.push(token);
           return new Response(null, {
@@ -188,6 +191,26 @@ describe("AuthClient", () => {
       Object.assign(session, { userId: "usr_43", csrfToken: "third" });
       expect((await save()).status).toBe(403);
       expect(sent).toEqual(["second"]);
+      expect(client.getState()).toMatchObject({
+        csrfToken: "second",
+        principal: { userId: "usr_42" },
+      });
+    });
+
+    it("does not repeat a refused request under another account that signed in meanwhile", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      const send = vi.fn(() => answered.then(() => new Response(null, { status: 403 })));
+      const late = client.send(send);
+      // Another request learns the new token first, then somebody else takes over the browser.
+      session.csrfToken = "second";
+      expect(await client.signIn(null)).toBe("signed_in");
+      client.reportOtherAccount();
+      answer();
+      await late;
+      expect(send).toHaveBeenCalledOnce();
     });
 
     it("notices another account and sends nothing until the first one is back", async () => {
@@ -196,39 +219,45 @@ describe("AuthClient", () => {
       const send = vi.fn(async () => new Response(null, { status: 200 }));
 
       Object.assign(session, { userId: "usr_43", csrfToken: "second" });
-      expect(await client.renewCsrfToken("first")).toBe(false);
+      await client.send(async () => new Response(null, { status: 403 }));
       expect(client.getState()).toMatchObject({
         sessionEnd: "other_account",
         principal: { userId: "usr_42" },
       });
-      expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(401);
-      expect(await client.signInAgain(null)).toBe(false);
+      expect((await client.send(send)).status).toBe(401);
+      expect(await client.signIn(null)).toBe("other_account");
       expect(client.getState().sessionEnd).toBe("other_account");
       expect(send).not.toHaveBeenCalled();
 
       Object.assign(session, { userId: "usr_42", csrfToken: "third" });
-      expect(await client.signInAgain(null)).toBe(true);
+      expect(await client.signIn(null)).toBe("signed_in");
       expect(client.getState()).toMatchObject({ sessionEnd: null, csrfToken: "third" });
-      expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(200);
+      expect((await client.send(send)).status).toBe(200);
     });
 
     it("sends nothing either after the session has expired, and a late answer hides no other account", async () => {
       const { client } = makeBrowser();
       await client.fetchMe();
       const send = vi.fn(async () => new Response(null, { status: 200 }));
-      client.reportUnauthorized(client.getPrincipal());
-      expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(401);
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      const late = client.send(() => answered.then(refuse));
+      await client.send(refuse);
+      expect(client.getState().sessionEnd).toBe("expired");
+      expect((await client.send(send)).status).toBe(401);
       expect(send).not.toHaveBeenCalled();
 
       client.reportOtherAccount();
-      client.reportUnauthorized(client.getPrincipal());
+      answer();
+      await late;
       expect(client.getState().sessionEnd).toBe("other_account");
       // The cookie still belongs to this account after all.
-      expect(await client.signInAgain(null)).toBe(true);
+      expect(await client.signIn(null)).toBe("signed_in");
       expect(client.getState().sessionEnd).toBeNull();
     });
 
-    it("only the last question about the cookie counts", async () => {
+    /** Like `makeBrowser`, but every answer about the session waits for `answer(index)`. */
+    const makeSlowBrowser = async () => {
       const { session, fetchSession } = makeBrowser();
       const answers: (() => void)[] = [];
       let isSlow = false;
@@ -241,51 +270,56 @@ describe("AuthClient", () => {
           return response;
         },
       });
-      const asked = (count: number) => vi.waitFor(() => expect(answers).toHaveLength(count));
       await client.fetchMe();
       isSlow = true;
+      const answer = async (index: number) => {
+        await vi.waitFor(() => expect(answers.length).toBeGreaterThan(index));
+        answers[index]!();
+        await new Promise((resolve) => setTimeout(resolve));
+      };
+      return { session, client, answer };
+    };
 
-      // Three questions meet the own account, but before the answers another one has signed in.
-      const questions = [
-        client.signInAgain(null),
-        client.fetchMe(),
-        client.renewCsrfToken(session.csrfToken),
-      ];
-      await asked(3);
-      session.userId = "usr_43";
+    it("only the latest answer about the cookie counts, and all who asked get it", async () => {
+      const { session, client, answer } = await makeSlowBrowser();
       client.reportOtherAccount();
-      const other = client.signInAgain(null);
-      await asked(4);
-      for (const answer of answers.slice(0, 3)) {
-        answer();
-      }
-      await Promise.all(questions);
+      // The first question meets the own account, but another one signs in before the answer.
+      const first = client.signIn(null);
+      session.userId = "usr_43";
+      const second = client.signIn(null);
+      await answer(0);
       expect(client.getState().sessionEnd).toBe("other_account");
+      await answer(1);
+      expect(await Promise.all([first, second])).toEqual(["other_account", "other_account"]);
+    });
 
-      // The other way round: the own account is back before the answer about the other one.
-      session.userId = "usr_42";
-      const own = client.signInAgain(null);
-      await asked(5);
-      answers[4]!();
-      expect(await own).toBe(true);
-      answers[3]!();
-      expect(await other).toBe(true);
-      expect(client.getState().sessionEnd).toBeNull();
-
-      const late = client.signInAgain(null);
-      await asked(6);
+    it("never takes the own account for another one when two tabs ask at the same time", async () => {
+      const { client, answer } = await makeSlowBrowser();
       await client.endOwnSession();
-      answers[5]!();
-      expect(await late).toBe(false);
-      expect(client.getState().sessionEnd).toBe("expired");
+      const login = client.signIn(null);
+      // The other tab was faster and says that the same account is signed in.
+      const echo = client.signIn(null);
+      await answer(0);
+      await answer(1);
+      expect(await Promise.all([login, echo])).toEqual(["signed_in", "signed_in"]);
+      expect(client.getState().sessionEnd).toBeNull();
     });
 
     it("does not come back when somebody signed out here in the meantime", async () => {
-      const { client } = makeBrowser();
-      await client.fetchMe();
-      const again = client.signInAgain(null);
-      client.clearSession();
-      expect(await again).toBe(false);
+      const { client, answer } = await makeSlowBrowser();
+      client.reportOtherAccount();
+      const late = client.signIn(null);
+      await client.endOwnSession();
+      await answer(0);
+      await answer(1);
+      expect(await late).toBe("superseded");
+      expect(client.getState().sessionEnd).toBe("expired");
+
+      const again = client.signIn(null);
+      await client.followLogout();
+      await answer(2);
+      await answer(3);
+      expect(await again).toBe("superseded");
       expect(client.getState().status).toBe("anonymous");
     });
 
@@ -354,11 +388,13 @@ describe("AuthClient", () => {
 
   it("hands over a Bearer session with a code of its own, and never a cookie session", async () => {
     const fetchMock = vi.fn<FetchLike>(async () => new Response(null, { status: 204 }));
-    const client = new AuthClient({ fetch: fetchMock });
-    expect(client.handOffSession()).toBeNull();
+    expect(new AuthClient({ fetch: fetchMock }).handOffSession()).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
 
-    client.setAccessToken("oides_token_1234567890");
+    const client = new AuthClient({
+      fetch: fetchMock,
+      initialAccessToken: "oides_token_1234567890",
+    });
     const code = client.handOffSession();
     expect(code).toMatch(/^[A-Za-z0-9_-]{32}$/);
     expect(client.handOffSession()).not.toBe(code);
@@ -367,6 +403,20 @@ describe("AuthClient", () => {
     expect(init).toMatchObject({ method: "POST", keepalive: true });
     expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer oides_token_1234567890");
     expect(JSON.parse(String(init?.body))).toEqual({ exchangeToken: code });
+  });
+
+  it("takes a refused beamer token for what it is", async () => {
+    const client = new AuthClient({
+      initialAccessToken: "oides_token_1234567890",
+      initialPrincipal: SAMPLE_PRINCIPAL,
+    });
+    const refuseWith = (code: string) => () =>
+      client.send(async () => Response.json({ code }, { status: 401 }));
+    const response = await refuseWith("invalid_beamer_token")();
+    expect(await response.json()).toEqual({ code: "invalid_beamer_token" });
+    expect(client.getState().sessionEnd).toBeNull();
+    await refuseWith("unauthorized")();
+    expect(client.getState().sessionEnd).toBe("expired");
   });
 
   it("tries a code again that the opening page was still registering", async () => {
@@ -384,7 +434,7 @@ describe("AuthClient", () => {
           }),
         );
       const client = new AuthClient({ fetch: fetchMock });
-      const exchanged = client.exchangeOneTimeCode("code_1234567890123456");
+      const exchanged = client.signIn(client.redeemOneTimeCode("code_1234567890123456"));
       await vi.runAllTimersAsync();
       await exchanged;
       expect(client.getState().status).toBe("authenticated");
@@ -394,7 +444,7 @@ describe("AuthClient", () => {
   });
 
   describe("when the session has ended", () => {
-    const loginOf = (userId: string): TokenExchangeResponse => ({
+    const loginOf = async (userId: string): Promise<TokenExchangeResponse> => ({
       accessToken: `oides_new_token_of_${userId}`,
       tokenType: "Bearer",
       expiresAt: "2026-12-28T20:00:00.000Z",
@@ -408,14 +458,19 @@ describe("AuthClient", () => {
         initialAccessToken: "oides_ended_token_123456",
         initialPrincipal: SAMPLE_PRINCIPAL,
       });
-      client.reportUnauthorized(client.getPrincipal());
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      const send = vi.fn(async () => new Response(null, { status: 200 }));
+      send.mockImplementationOnce(() => answered.then(refuse));
+      const late = client.send(send);
+      await client.send(refuse);
       expect(client.getState()).toMatchObject({
         status: "authenticated",
         sessionEnd: "expired",
       });
 
       // Nobody uses the session of the other account, so it must not stay open.
-      expect(await client.signInAgain(loginOf("usr_43"))).toBe(false);
+      expect(await client.signIn(loginOf("usr_43"))).toBe("other_account");
       expect(client.getPrincipal()?.userId).toBe("usr_42");
       const [url, init] = fetchMock.mock.calls[0]!;
       expect(url).toBe("/api/v2/auth/logout");
@@ -424,13 +479,70 @@ describe("AuthClient", () => {
         "Bearer oides_new_token_of_usr_43",
       );
 
-      const sentBefore = client.getPrincipal();
-      expect(await client.signInAgain(loginOf("usr_42"))).toBe(true);
+      expect(await client.signIn(loginOf("usr_42"))).toBe("signed_in");
       expect(client.getState().sessionEnd).toBeNull();
       expect(client.getAccessToken()).toBe("oides_new_token_of_usr_42");
       // A late answer to the old session.
-      client.reportUnauthorized(sentBefore);
+      answer();
+      expect((await late).status).toBe(200);
+      expect(send).toHaveBeenCalledTimes(2);
       expect(client.getState().sessionEnd).toBeNull();
+    });
+
+    it("lets another account in only if the person agrees", async () => {
+      const client = new AuthClient({
+        fetch: async () => new Response(null, { status: 204 }),
+        initialAccessToken: "oides_ended_token_123456",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+      const mayReplace = vi.fn(() => true);
+      expect(await client.signIn(loginOf("usr_42"), mayReplace)).toBe("signed_in");
+      expect(mayReplace).not.toHaveBeenCalled();
+      expect(await client.signIn(loginOf("usr_43"), mayReplace)).toBe("signed_in");
+      expect(mayReplace).toHaveBeenCalledWith("usr_43");
+      expect(client.getAccessToken()).toBe("oides_new_token_of_usr_43");
+    });
+
+    it.each([
+      { page: "a guest's page", initialPrincipal: undefined },
+      { page: "the page of the account", initialPrincipal: SAMPLE_PRINCIPAL },
+    ])("signs nobody in on $page that was emptied meanwhile", async ({ initialPrincipal }) => {
+      const revoked: (string | null)[] = [];
+      let hasRevoked = () => {};
+      const isTold = new Promise<void>((resolve) => (hasRevoked = resolve));
+      const client = new AuthClient({
+        fetch: async (_url, init) => {
+          revoked.push(new Headers(init?.headers).get("Authorization"));
+          await isTold;
+          return new Response(null, { status: 204 });
+        },
+        ...(initialPrincipal !== undefined
+          ? { initialPrincipal, initialAccessToken: "oides_own_token_1234567" }
+          : {}),
+      });
+      const states: AuthState[] = [];
+      client.onAuthChange((state) => states.push(state));
+      let arrive = () => {};
+      const arrived = new Promise<void>((resolve) => (arrive = resolve));
+      const early = client.signIn(arrived.then(() => loginOf("usr_42")));
+
+      // The session arrives while the last requests are still being sent.
+      let finish = () => {};
+      const wiped = client.followLogout(new Promise<void>((resolve) => (finish = resolve)));
+      const late = client.signIn(loginOf("usr_42"));
+      hasRevoked();
+      expect(await late).toBe("superseded");
+      finish();
+      await wiped;
+      arrive();
+      expect(await early).toBe("superseded");
+      expect(client.getState()).toMatchObject({ status: "anonymous", hasBearerToken: false });
+      expect(states.map(({ status }) => status)).toEqual(["anonymous"]);
+      expect(
+        revoked.filter((token) => token === "Bearer oides_new_token_of_usr_42"),
+      ).toHaveLength(2);
+      // Whoever comes next can sign in.
+      expect(await client.signIn(loginOf("usr_43"))).toBe("signed_in");
     });
 
     it("ends its own session without touching the cookie", async () => {
@@ -480,18 +592,21 @@ describe("AuthClient", () => {
       await vi.runAllTimersAsync();
       expect((await asked)?.principal.userId).toBe("usr_42");
 
-      client.reportUnauthorized(client.getPrincipal());
+      await client.send(refuse);
       fetchMock
         .mockRejectedValueOnce(new TypeError("network down"))
         .mockResolvedValueOnce(Response.json(me));
-      const again = client.signInAgain(null).catch(() => false);
+      const again = client.signIn(null).catch(() => null);
       await vi.runAllTimersAsync();
-      expect(await again).toBe(true);
+      expect(await again).toBe("signed_in");
 
       fetchMock.mockRejectedValue(new TypeError("network down"));
       const code = client.redeemOneTimeCode("code_1234567890123456").catch((err: unknown) => err);
       await vi.runAllTimersAsync();
       expect(isConnectionError(await code)).toBe(true);
+      const cookie = client.signIn(null).catch((err: unknown) => err);
+      await vi.runAllTimersAsync();
+      expect(isConnectionError(await cookie)).toBe(true);
       // Nothing is known about the account, so it stays.
       expect(client.getState().status).toBe("authenticated");
     });
@@ -503,7 +618,9 @@ describe("AuthClient", () => {
         // The server took the code, only the answer got lost.
         .mockRejectedValueOnce(new TypeError("network down"));
       const client = new AuthClient({ fetch: fetchMock });
-      const code = client.exchangeOneTimeCode("code_1234567890123456").catch((err: unknown) => err);
+      const code = client
+        .signIn(client.redeemOneTimeCode("code_1234567890123456"))
+        .catch((err: unknown) => err);
       await vi.runAllTimersAsync();
       expect(isConnectionError(await code)).toBe(false);
       expect(client.getState().status).toBe("anonymous");
@@ -514,8 +631,8 @@ describe("AuthClient", () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 400 }));
     const client = new AuthClient({ fetch: fetchMock });
 
-    await expect(client.exchangeOneTimeCode("bad_code_1234567890")).rejects.toBeInstanceOf(
-      AuthClientError,
-    );
+    await expect(
+      client.signIn(client.redeemOneTimeCode("bad_code_1234567890")),
+    ).rejects.toBeInstanceOf(AuthClientError);
   });
 });

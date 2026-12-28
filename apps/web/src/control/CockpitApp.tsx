@@ -75,6 +75,7 @@ import {
   CONNECTION_LOST_DE,
   buildSchoolLoginHref,
   describeLoginError,
+  devLogin,
   isInNativeApp,
   LOGOUT_FAILED_DE,
   wasSignedInByCode,
@@ -160,16 +161,6 @@ async function readErrorBody(
   return res.json().catch(() => ({}));
 }
 
-/** Whether the answer shows that this page is not signed in any more. */
-async function isSignInOver(res: Response): Promise<boolean> {
-  if (res.status !== 401 && res.status !== 403) {
-    return false;
-  }
-  const { code } = await readErrorBody(res.clone());
-  // Another account that signed in in another tab has taken over the cookie, but not the token.
-  return res.status === 403 ? code === "csrf_invalid" : code !== INVALID_BEAMER_TOKEN;
-}
-
 /** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
 function reportFailure(
   loading: Promise<void>,
@@ -223,7 +214,7 @@ export function CockpitApp({ isSharedApp }: CockpitAppProps) {
     };
     const findSession = async () => {
       if (code !== null) {
-        return authClient.exchangeOneTimeCode(code);
+        return authClient.signIn(authClient.redeemOneTimeCode(code));
       }
       return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
     };
@@ -493,12 +484,8 @@ function AccountCockpit({
   }, [moreMenuOpen]);
 
   const apiFetch = useCallback(
-    async (path: string, init: RequestInit = {}): Promise<Response> => {
-      const sentAs = authClient.getPrincipal();
-      const res = await authClient.sendWithCurrentCsrfToken(async () => {
-        if ((authClient.getPrincipal()?.userId ?? null) !== userId) {
-          throw new Error("Hier ist jetzt ein anderes Konto angemeldet.");
-        }
+    (path: string, init: RequestInit = {}): Promise<Response> =>
+      authClient.send(() => {
         const headers = authClient.buildAuthHeaders({
           includeCsrf: init.method !== undefined && init.method !== "GET",
           extra: {
@@ -514,12 +501,7 @@ function AccountCockpit({
           headers,
           credentials: authClient.getCredentialsMode(),
         });
-      });
-      if (await isSignInOver(res)) {
-        authClient.reportUnauthorized(sentAs);
-      }
-      return res;
-    },
+      }, userId),
     [authClient, userId],
   );
 
@@ -844,10 +826,7 @@ function AccountCockpit({
   // for everybody or is to be ready for the next person.
   const followSignOutRef = useRef<(isWipe: boolean) => void>(() => {});
   followSignOutRef.current = (isWipe) => {
-    if (principal === null) {
-      return;
-    }
-    if (isWipe || sharedDeviceChecked || !hasUnsavedInput()) {
+    if (isWipe || (principal !== null && (sharedDeviceChecked || !hasUnsavedInput()))) {
       onLogout(true);
     } else {
       void authClient.endOwnSession();
@@ -872,49 +851,11 @@ function AccountCockpit({
       "Das ist ein anderes Konto. Deine nicht gespeicherten Eingaben gehen dabei verloren. Trotzdem wechseln?",
     );
 
-  /** Resolves to an error message, or null after signing in. */
-  const handleDevLogin = async (): Promise<string | null> => {
+  const handleDevLogin = (): Promise<string | null> => {
     setErrorMsg(null);
     setNotice(null);
     onClearSignInMessage();
-    return devLogin().catch(
-      () => "Dev-Login fehlgeschlagen. Bitte prüfe die Internetverbindung.",
-    );
-  };
-
-  const devLogin = async (): Promise<string | null> => {
-    const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      credentials: "omit",
-      body: JSON.stringify({
-        username: "demo-teacher",
-        displayName: "Lehrkraft (Dev)",
-        role: "teacher",
-        sharedDevice: sharedDeviceChecked,
-        mode: "bearer",
-      }),
-    });
-    if (res.status === 404) {
-      return "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).";
-    }
-    if (!res.ok) {
-      return `Dev-Login fehlgeschlagen (HTTP ${res.status})`;
-    }
-    const data = (await res.json()) as {
-      accessToken: string;
-      expiresAt: string;
-      principal: Principal;
-    };
-    if (!confirmAccount(data.principal.userId)) {
-      return null;
-    }
-    authClient.setAccessToken(data.accessToken, data.expiresAt);
-    await authClient.fetchMe();
-    return null;
+    return devLogin(authClient, "teacher", sharedDeviceChecked, confirmAccount);
   };
 
   const handleCreateCourse = async (event: Event) => {
