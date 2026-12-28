@@ -602,7 +602,10 @@ export function DiagramViewport({
   // Pointers are tracked in the capture phase so that a pinch also works when a finger
   // lands on a diagram element that handles (and stops) pointer events itself.
   const handlePointerDownCapture = useCallback((event: PointerEvent) => {
-    if (controlsRef.current?.contains(event.target as Node | null) === true) {
+    if (
+      event.button !== 0 || // always 0 for fingers
+      controlsRef.current?.contains(event.target as Node | null) === true
+    ) {
       return;
     }
     const pointers = pointersRef.current;
@@ -625,12 +628,34 @@ export function DiagramViewport({
   }, []);
 
   const handlePointerDown = useCallback((event: PointerEvent) => {
+    if (!pointersRef.current.has(event.pointerId)) {
+      return;
+    }
     isMovingViewRef.current = true;
     pressedPointerRef.current = event.pointerId;
   }, []);
 
+  /** Several events lead here, because the release itself can stay unseen. */
+  const handlePointerEndCapture = useCallback(
+    (event: PointerEvent) => {
+      if (event.type === "lostpointercapture" && event.target !== event.currentTarget) {
+        return; // the viewport has taken the pointer over from a diagram element
+      }
+      const pointers = pointersRef.current;
+      if (pointers.delete(event.pointerId) && pointers.size === 0) {
+        isMovingViewRef.current = false;
+        refitChangedContent();
+      }
+    },
+    [refitChangedContent],
+  );
+
   const handlePointerMoveCapture = useCallback(
     (event: PointerEvent) => {
+      if (event.buttons === 0) {
+        handlePointerEndCapture(event);
+        return;
+      }
       const pointers = pointersRef.current;
       const position = pointers.get(event.pointerId);
       if (position === undefined) {
@@ -662,21 +687,7 @@ export function DiagramViewport({
       }
       panBy(after.x - before.x, after.y - before.y);
     },
-    [panBy, zoomBy],
-  );
-
-  const handlePointerEndCapture = useCallback(
-    (event: PointerEvent) => {
-      if (event.type === "lostpointercapture" && event.target !== event.currentTarget) {
-        return; // the viewport has taken the pointer over from a diagram element
-      }
-      const pointers = pointersRef.current;
-      if (pointers.delete(event.pointerId) && pointers.size === 0) {
-        isMovingViewRef.current = false;
-        refitChangedContent();
-      }
-    },
-    [refitChangedContent],
+    [handlePointerEndCapture, panBy, zoomBy],
   );
 
   return (

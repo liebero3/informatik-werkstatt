@@ -256,6 +256,41 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
     await expect.poll(async () => (await readPosition())[0]).toBeLessThan(position[0]! - 20);
   });
 
+  test("only the left mouse button moves the view, and only while it is down", async ({ page }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await expect.poll(() => findFitProblems(viewport)).toEqual([]);
+    const state = viewport.locator(STATE).first().locator("circle").last();
+    const start = await centerOf(state);
+    const box = (await viewport.boundingBox())!;
+    const empty = { x: box.x + 20, y: box.y + box.height - 60 };
+    for (const button of ["right", "middle"] as const) {
+      await page.mouse.move(empty.x, empty.y);
+      await page.mouse.down({ button });
+      await page.mouse.move(empty.x + 60, empty.y - 40, { steps: 4 });
+      await page.mouse.up({ button });
+    }
+
+    // A dialog or another window can swallow the release
+    await page.evaluate(() => {
+      window.addEventListener("pointerup", (event) => event.stopImmediatePropagation(), {
+        capture: true,
+        once: true,
+      });
+    });
+    await page.mouse.move(empty.x, empty.y);
+    await page.mouse.down();
+    await page.mouse.up();
+    await page.mouse.move(empty.x + 60, empty.y - 40, { steps: 4 });
+    await page.waitForTimeout(200);
+    expect(await centerOf(state)).toEqual(start);
+
+    await page.mouse.move(empty.x, empty.y);
+    await page.mouse.down();
+    await page.mouse.move(empty.x + 60, empty.y - 40, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(async () => (await centerOf(state)).x).toBeCloseTo(start.x + 60, 0);
+  });
+
   test("a mouse button released outside does not stop the diagram from fitting", async ({ page }) => {
     const viewport = await openAutomata(page, VIEWPORTS.phonePortrait);
     await expect.poll(() => findFitProblems(viewport)).toEqual([]);
