@@ -360,6 +360,29 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
       );
     }) as [string, string];
 
+    // The other kind of exam work: an assignment in exam mode.
+    const { id: examAssignmentId } = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${courseId}/assignments`,
+        headers,
+        payload: {
+          slug: "2026-27/beamer-all/klausur",
+          title: "Klausur",
+          moduleKind: "java",
+          preset: "exam",
+          starterFiles: [{ path: "Main.java", content: "public class Main {}" }],
+        },
+      })
+    ).json() as { id: string };
+    const { id: examModeId } = (
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/assignments/${examAssignmentId}/open`,
+        headers,
+      })
+    ).json() as { id: string };
+
     const candidates = await backend.app.inject({
       method: "GET",
       url: `/api/v2/courses/${courseId}/beamer-candidates`,
@@ -396,8 +419,11 @@ describe("Courses, Assignments, Baseline Git Ref & Anonymous /beamer API", () =>
         })
       ).statusCode;
     expect(await stage({ workspaceId: freeId })).toBe(200);
-    expect(await stage({ workspaceId: examId })).toBe(404);
-    expect(await stage({ workspaceId: freeId, secondaryWorkspaceId: examId })).toBe(404);
+    expect(examModeId).toMatch(/^\d+$/);
+    for (const id of [examId, examModeId]) {
+      expect(await stage({ workspaceId: id })).toBe(404);
+      expect(await stage({ workspaceId: freeId, secondaryWorkspaceId: id })).toBe(404);
+    }
   });
 
   it("enforces strict multi-tenant school_id and course_memberships isolation across courses and beamer", async () => {

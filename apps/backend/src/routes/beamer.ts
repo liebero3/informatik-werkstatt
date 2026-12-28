@@ -85,6 +85,11 @@ const StageBeamerWorkspaceBodySchema = Type.Object(
 );
 type StageBeamerWorkspaceBody = Static<typeof StageBeamerWorkspaceBodySchema>;
 
+/** Exam work never gets onto the beamer: neither exam attempts nor assignments in exam mode. */
+const NOT_EXAM_WORK = `w.exam_attempt_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM assignments a
+                                       WHERE a.id = w.assignment_id AND a.preset = 'exam')`;
+
 function parsePositiveIntId(raw: string): number | null {
   if (!/^\d+$/.test(raw)) {
     return null;
@@ -246,7 +251,6 @@ export function registerBeamerRoutes(
   );
 
   // GET /api/v2/courses/:courseId/beamer-candidates — Atomic teacher-only list of non-opt-out workspaces (0 PII)
-  // Exam work never gets onto the beamer, here and in the two routes below.
   app.get(
     `${OIDE_API_PREFIX}/courses/:courseId/beamer-candidates`,
     {
@@ -322,7 +326,7 @@ export function registerBeamerRoutes(
                      FROM workspaces w
                     WHERE w.course_id = ?
                       AND w.assignment_id = ?
-                      AND w.exam_attempt_id IS NULL
+                      AND ${NOT_EXAM_WORK}
                       AND w.showcase_opt_out = 0
                     ORDER BY w.id ASC`,
                 )
@@ -336,7 +340,7 @@ export function registerBeamerRoutes(
                               AND f.is_hidden_test = 0) AS file_count
                      FROM workspaces w
                     WHERE w.course_id = ?
-                      AND w.exam_attempt_id IS NULL
+                      AND ${NOT_EXAM_WORK}
                       AND w.showcase_opt_out = 0
                     ORDER BY w.id ASC`,
                 )
@@ -386,23 +390,23 @@ export function registerBeamerRoutes(
           beamer.assignmentId !== null
             ? db
                 .prepare(
-                  `SELECT id, kind, updated_at
-                     FROM workspaces
-                    WHERE course_id = ?
-                      AND assignment_id = ?
-                      AND exam_attempt_id IS NULL
-                      AND showcase_opt_out = 0
-                    ORDER BY id ASC`,
+                  `SELECT w.id, w.kind, w.updated_at
+                     FROM workspaces w
+                    WHERE w.course_id = ?
+                      AND w.assignment_id = ?
+                      AND ${NOT_EXAM_WORK}
+                      AND w.showcase_opt_out = 0
+                    ORDER BY w.id ASC`,
                 )
                 .all(beamer.courseId, beamer.assignmentId)
             : db
                 .prepare(
-                  `SELECT id, kind, updated_at
-                     FROM workspaces
-                    WHERE course_id = ?
-                      AND exam_attempt_id IS NULL
-                      AND showcase_opt_out = 0
-                    ORDER BY id ASC`,
+                  `SELECT w.id, w.kind, w.updated_at
+                     FROM workspaces w
+                    WHERE w.course_id = ?
+                      AND ${NOT_EXAM_WORK}
+                      AND w.showcase_opt_out = 0
+                    ORDER BY w.id ASC`,
                 )
                 .all(beamer.courseId)
         ) as Array<{ id: number; kind: ModuleKind; updated_at: string }>;
@@ -489,7 +493,7 @@ export function registerBeamerRoutes(
       const ws = dbManager.read((db) => {
         return db
           .prepare(
-            "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ? AND exam_attempt_id IS NULL",
+            `SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces w WHERE id = ? AND ${NOT_EXAM_WORK}`,
           )
           .get(wsId) as
           | {
@@ -534,7 +538,7 @@ export function registerBeamerRoutes(
         const secondaryWs = dbManager.read((db) => {
           return db
             .prepare(
-              "SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces WHERE id = ? AND exam_attempt_id IS NULL",
+              `SELECT id, course_id, assignment_id, showcase_opt_out FROM workspaces w WHERE id = ? AND ${NOT_EXAM_WORK}`,
             )
             .get(secondaryWsId) as
             | {

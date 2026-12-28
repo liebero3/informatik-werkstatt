@@ -108,6 +108,9 @@ async function saveWithExpiredSession(page: Page) {
 }
 
 test.describe("Grading keeps drafts with the right learner", () => {
+  // A list may still be on its way through the route above when a test is done.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
+
   test("a comment stays with its submission while moving on, changing tabs and signing in again", async ({
     page,
   }) => {
@@ -191,6 +194,12 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await page.route("**/api/v2/**", (route) =>
       route.fallback({ headers: { ...route.request().headers(), ...teacher } }),
     );
+    // An answer to the new session is no reason to go on: the account is not checked yet.
+    const reloaded = page.waitForResponse("**/submissions?*blind=0");
+    await page.getByRole("button", { name: "Aktualisieren" }).click();
+    expect((await reloaded).status()).toBe(200);
+    await expect(page.getByText("Abgaben werden geladen…")).toHaveCount(0);
+    await expect(expired).toBeVisible();
     await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
     await expect(expired).toHaveCount(0);
     await expect(comment(page)).toHaveValue("Leerfall fehlt");
@@ -274,6 +283,38 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expect(page.getByText("Feedback für Anna gespeichert.")).toBeVisible();
   });
 
+  test("the help queue rests while the session is expired, and signing out leaves no error", async ({
+    page,
+  }) => {
+    const { course, assignment } = await createSubmissions(page);
+    await openCockpit(page, course.id, assignment.id);
+    let requestCount = 0;
+    await page.route("**/help-requests", async (route) => {
+      requestCount += 1;
+      await route.fulfill({
+        status: 401,
+        json: { code: "unauthorized", message: "Invalid or expired session token" },
+      });
+    });
+    await openTab(page, "Hilfe");
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText("Deine Anmeldung ist abgelaufen");
+    const countWhenExpired = requestCount;
+    // The queue asks again every 5 seconds.
+    await page.waitForTimeout(5_500);
+    expect(requestCount).toBe(countWhenExpired);
+
+    await page.getByRole("button", { name: "Abmelden" }).click();
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    await expect(alert).toHaveCount(0);
+
+    await page.unroute("**/help-requests");
+    await openCockpit(page, course.id, assignment.id);
+    const loaded = page.waitForResponse("**/help-requests");
+    await openTab(page, "Hilfe");
+    expect((await loaded).status()).toBe(200);
+  });
+
   test("a late refusal from before signing in again is ignored", async ({ page }) => {
     const { course, assignment } = await createSubmissions(page);
     await openCockpit(page, course.id, assignment.id);
@@ -296,7 +337,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expired.getByRole("button", { name: "Dev-Login" }).click();
     await expect(expired).toHaveCount(0);
 
-    // Later answers may take a wrong banner away again, so even a short one counts.
+    // Even a short one counts.
     await page.evaluate(() => {
       new MutationObserver(() => {
         if (document.querySelector("[role=alert]") !== null) {

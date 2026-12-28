@@ -13,16 +13,17 @@ export interface SessionExpiredBannerProps {
   readonly onDevLogin: () => Promise<string | null>;
   /** Asks before the unsaved texts of this account give way to another account. */
   readonly confirmAccount: (userId: string) => boolean;
-  readonly onResumed: () => void;
 }
 
-/** Shown on top of the page as it is: signing in happens in another tab, so nothing typed gets lost. */
+/**
+ * Shown on top of the page as it is, until the auth client brings a principal again. Signing in
+ * happens in another tab, so nothing typed gets lost.
+ */
 export function SessionExpiredBanner({
   authClient,
   loginHref,
   onDevLogin,
   confirmAccount,
-  onResumed,
 }: SessionExpiredBannerProps) {
   const [hint, setHint] = useState<string | null>(null);
 
@@ -42,7 +43,6 @@ export function SessionExpiredBanner({
     }
     authClient.setAccessToken(null);
     await authClient.fetchMe().catch(() => setHint(STILL_SIGNED_OUT_DE));
-    onResumed();
   };
 
   return (

@@ -329,12 +329,13 @@ export function CockpitApp() {
         headers,
         credentials: authClient.getCredentialsMode(),
       });
-      const expired =
+      if (
         res.status === 401 &&
-        (await readErrorBody(res.clone())).code !== INVALID_BEAMER_TOKEN;
-      // A late answer to an earlier sign-in says nothing about the current one.
-      if (authClient.getPrincipal() === sentAs) {
-        setSessionExpired(expired);
+        (await readErrorBody(res.clone())).code !== INVALID_BEAMER_TOKEN &&
+        // A late answer to an earlier sign-in says nothing about the current one.
+        authClient.getPrincipal() === sentAs
+      ) {
+        setSessionExpired(true);
       }
       return res;
     },
@@ -615,12 +616,14 @@ export function CockpitApp() {
     setEditing(null);
     setBugClusters([]);
     setOpenHelpCount(0);
-    setSessionExpired(false);
     clearGrading();
     resetBeamerState();
   }, [clearGrading, resetBeamerState, userId]);
 
   useEffect(() => {
+    // Only signing in or out ends an expired session: both bring another principal object.
+    setSessionExpired(false);
+    setErrorMsg(null);
     if (principal === null) {
       return;
     }
@@ -1240,7 +1243,6 @@ export function CockpitApp() {
               loginHref={oidcLoginHref}
               onDevLogin={handleDevLogin}
               confirmAccount={confirmAccount}
-              onResumed={() => setErrorMsg(null)}
             />
           ) : errorMsg !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
@@ -1833,6 +1835,7 @@ export function CockpitApp() {
                   selectedAssignmentTitle={effectiveAssignment?.title ?? null}
                   onOpenAssignment={() => handleSelectTab("lesson")}
                   onQueueCountChange={setOpenHelpCount}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1980,8 +1983,8 @@ export function CockpitApp() {
 
                         {beamerCandidates.length === 0 ? (
                           <div class="oide-ctrl-empty">
-                            Keine freigegebenen Lösungen vorhanden (Opt-out wird
-                            automatisch ausgeschlossen).
+                            Keine freigegebenen Lösungen vorhanden (Klausuren
+                            und Opt-out werden automatisch ausgeschlossen).
                           </div>
                         ) : (
                           <>
