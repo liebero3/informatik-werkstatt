@@ -2010,7 +2010,11 @@ function IdeApp() {
   /** The browser's own buttons change the address before anyone can object. */
   const restoreAddress = useCallback(() => {
     if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
-      window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+      window.history.pushState(
+        { ...window.history.state, oideRoute: routeRef.current },
+        "",
+        formatIdeRoute(routeRef.current),
+      );
     }
   }, []);
 
@@ -4308,14 +4312,19 @@ function IdeApp() {
       new Promise<void>((resolve) => {
         setTimeout(resolve, 800);
       }),
-    ]).finally(() => {
-      void authClient.logout().catch(() => {
-        setWipeHandoverNotice(null);
-        setAuthError(LOGOUT_FAILED_DE);
-      });
-    });
+    ])
+      .catch(() => {})
+      .then(() => authClient.logout())
+      .then(
+        () =>
+          setWipeHandoverNotice(
+            "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+          ),
+        () => setAuthError(LOGOUT_FAILED_DE),
+      )
+      // The app throws this page away, and with it a logout that is still on its way.
+      .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
-    void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
     setActiveFileId(null);
@@ -4339,9 +4348,6 @@ function IdeApp() {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
-    setWipeHandoverNotice(
-      "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
-    );
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };

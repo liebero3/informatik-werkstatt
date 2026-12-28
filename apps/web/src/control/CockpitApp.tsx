@@ -1208,6 +1208,8 @@ export function CockpitApp() {
                     resetBeamerState();
                     setErrorMsg(null);
                     setNotice(null);
+                    // A reload may find a session in the cookie that is still to be ended.
+                    window.history.replaceState(null, "");
                     void authClient.logout().then(
                       () => setNotice("Abgemeldet."),
                       () => setErrorMsg(LOGOUT_FAILED_DE),

@@ -341,8 +341,20 @@ test.describe("School login", () => {
     const other = await page.context().newPage();
     await logInToCockpit(other);
     await other.close();
+    const hasCookie = await hasSessionCookie(page);
+    await page.route("**/auth/logout", (route) => route.fulfill({ status: 500 }));
     await page.getByRole("button", { name: "Abmelden" }).click();
-    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
+    await page.unroute("**/auth/logout");
+    if (hasCookie) {
+      // Outside the app, reloading brings the session back, so that signing out can be repeated.
+      expect(await page.evaluate(() => history.state)).toBeNull();
+      const tab = await page.context().newPage();
+      await tab.goto(`${base}/cockpit`);
+      await tab.getByRole("button", { name: "Abmelden" }).click();
+      await expect(tab.getByText("Abgemeldet.")).toBeVisible();
+      await tab.close();
+    }
     expect(await hasSessionCookie(page)).toBe(false);
 
     isCancelling = true;
@@ -400,13 +412,42 @@ test.describe("School login", () => {
     expect(await page.context().cookies()).toEqual([]);
     await assertZeroBrowserStorage(page);
 
-    // Emptying the device must not claim that it is ready while the session is still open.
+    // Unsaved text holds back the way to the start page, and the page stays marked.
     await page.getByRole("link", { name: "IDE", exact: true }).first().click();
-    await page.route("**/auth/logout", (route) => route.fulfill({ status: 500 }));
+    const openTask = page
+      .getByRole("article")
+      .filter({ hasText: "Felder" })
+      .getByRole("button", { name: /^(Öffnen|Weiterarbeiten)$/ })
+      .first();
+    await openTask.click();
+    await page.route("**/files/*", (route) =>
+      route.request().method() === "PUT" ? route.abort() : route.continue(),
+    );
+    await page.locator(".cm-content").first().fill("class Unsaved {}");
+    await page.evaluate(() => history.back());
+    await expect(page.getByRole("alert", { name: "Noch nicht gespeichert" })).toBeVisible();
+    await expect(page).toHaveURL(/\/app\/kurs\//);
+    expect(await page.evaluate(() => history.state?.oideCodeLogin)).toBe(true);
+    await page.unroute("**/files/*");
+    await page.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(openTask).toBeVisible();
+
+    // Emptying the device must not claim that it is ready while the session is still open.
+    let answerLogout = () => {};
+    const answered = new Promise<void>((resolve) => (answerLogout = resolve));
+    await page.route("**/auth/logout", async (route) => {
+      await answered;
+      await route.fulfill({ status: 500 });
+    });
+    const logout = page.waitForRequest("**/auth/logout");
     await page.getByRole("button", { name: "iPad leeren" }).first().click();
     await page.getByRole("button", { name: "Ja, iPad leeren" }).click();
+    await logout;
+    const ready = page.getByText(/bereit für die nächste Person/);
+    await expect(ready).toHaveCount(0);
+    answerLogout();
     await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
-    await expect(page.getByText(/bereit für die nächste Person/)).toHaveCount(0);
+    await expect(ready).toHaveCount(0);
     await page.reload();
     await expect(schoolLogin(page)).toBeVisible();
   });

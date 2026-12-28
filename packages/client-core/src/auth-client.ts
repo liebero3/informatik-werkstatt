@@ -48,6 +48,7 @@ export interface BuildAuthHeadersOptions {
 
 const HANDOFF_CODE_BYTES = 24;
 const EXCHANGE_RETRY_DELAY_MS = 1000;
+const LOGOUT_TIMEOUT_MS = 5000;
 
 /**
  * Typed error raised when an authentication HTTP call fails.
@@ -248,7 +249,7 @@ export class AuthClient {
     return data;
   }
 
-  private requestMe(): Promise<Response> {
+  private requestMe(signal: AbortSignal | null = null): Promise<Response> {
     return this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
       method: "GET",
       headers: this.buildAuthHeaders({
@@ -256,6 +257,7 @@ export class AuthClient {
         extra: { Accept: "application/json" },
       }),
       credentials: this.getCredentialsMode(),
+      signal,
     });
   }
 
@@ -331,6 +333,8 @@ export class AuthClient {
    * metadata. Throws if a session may still be valid, because a reload could then sign in again.
    */
   async logout(): Promise<void> {
+    // Whoever hands the device on is waiting for the result.
+    const signal = AbortSignal.timeout(LOGOUT_TIMEOUT_MS);
     const requestLogout = () =>
       this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
         method: "POST",
@@ -339,6 +343,7 @@ export class AuthClient {
           extra: { Accept: "application/json" },
         }),
         credentials: "include",
+        signal,
       });
 
     try {
@@ -347,7 +352,7 @@ export class AuthClient {
         // The own session has ended or another tab signed in again. Whoever it was, this browser is
         // to be signed out.
         this.accessToken = null;
-        const me = await this.requestMe();
+        const me = await this.requestMe(signal);
         if (me.ok) {
           this.csrfToken = ((await me.json()) as AuthMeResponse).csrfToken ?? null;
           response = await requestLogout();
