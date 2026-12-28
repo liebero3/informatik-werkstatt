@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { createServer, type AddressInfo, type Server } from "node:net";
@@ -194,6 +194,8 @@ test.describe("School login", () => {
         OIDE_DATA_DIR: dataDir,
         OIDE_STATIC_WEB_DIR: path.resolve("apps/web/dist"),
         OIDE_LOG_LEVEL: "silent",
+        OIDE_PSEUDONYM_SECRET: randomBytes(32).toString("hex"),
+        OIDE_AGENT_TOKEN_MASTER_KEY: randomBytes(32).toString("hex"),
         OIDE_IDE_HOST: "127.0.0.1",
         OIDE_IDE_ORIGIN: base,
         OIDE_LMS_ORIGINS: `${issuer},${sameSiteLms}`,
@@ -346,6 +348,10 @@ test.describe("School login", () => {
     await page.getByRole("button", { name: "Abmelden" }).click();
     await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
     await page.unroute("**/auth/logout");
+    // The app must not go on saving with the token of the IDE.
+    expect(
+      await page.evaluate(() => (window as unknown as { nativeTokens: unknown[] }).nativeTokens),
+    ).toEqual([null]);
     if (hasCookie) {
       // Outside the app, reloading brings the session back, so that signing out can be repeated.
       expect(await page.evaluate(() => history.state)).toBeNull();

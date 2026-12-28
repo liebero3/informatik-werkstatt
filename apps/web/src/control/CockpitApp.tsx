@@ -13,7 +13,7 @@ import {
   type RealtimeEvent,
   type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient, FetchSSEClient } from "@oide/client-core";
+import { AuthClient, FetchSSEClient, NativeHostAdapter } from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -1210,6 +1210,8 @@ export function CockpitApp() {
                     setNotice(null);
                     // A reload may find a session in the cookie that is still to be ended.
                     window.history.replaceState(null, "");
+                    // The iPad app still keeps the token of the IDE for saving in the background.
+                    new NativeHostAdapter().setAuthToken(null);
                     void authClient.logout().then(
                       () => setNotice("Abgemeldet."),
                       () => setErrorMsg(LOGOUT_FAILED_DE),
