@@ -758,7 +758,9 @@ export class SubmissionPseudonymizer {
       const stem = match[0].replace(FILE_EXTENSION_RE, "");
       const address = /@.+\./.test(stem) ? stem : match[0];
       const person = this.index.personByAddress(address);
-      if (person === undefined && isPython && MATRIX_ATTRIBUTE_RE.test(address)) {
+      // "logo@2x.png"; only .py and .md are also countries.
+      const isFile = address !== stem && !/\.(?:py|md)$/i.test(address);
+      if (person === undefined && (isFile || (isPython && MATRIX_ATTRIBUTE_RE.test(address)))) {
         continue;
       }
       const key = String(person ?? this.personOfAddress(address) ?? `unknown:${canonical(address)}`);
@@ -918,22 +920,32 @@ function personsBeside(
   const people = new Map<number, number>();
   for (const step of [-1, 1]) {
     let weight = NEXT_TO_EACH_OTHER;
-    // Words of somebody else in between end the name: `for max in lang` with an Anna In.
-    let own = names[position]!.entries;
-    for (let distance = 1; distance <= 3; distance += 1) {
-      const near = names[position + step * (distance - 1)]!;
-      const other = names[position + step * distance];
-      const gap = other && text.slice(Math.min(near.end, other.end), Math.max(near.start, other.start)).slice(0, NAME_GAP_LIMIT);
+    let near = names[position]!;
+    let own = near.entries;
+    for (let next = position + step, count = 0; count < 3; next += step) {
+      const other = names[next];
+      const gap =
+        other && text.slice(Math.min(near.end, other.end), Math.max(near.start, other.start)).slice(0, NAME_GAP_LIMIT);
       if (other === undefined || !NAME_GAP_RE.test(gap!)) {
         break;
       }
-      weight = gap!.includes(",") ? 1 : weight;
-      own = own.filter(({ person, word }) =>
+      const shared = own.filter(({ person, word }) =>
         other.entries.some((entry) => entry.person === person && entry.word !== word),
       );
-      for (const person of new Set(own.map((entry) => entry.person))) {
+      if (shared.length === 0) {
+        // "max al mansur" with an Al in the course, but not `for max in lang` with an Anna In.
+        if (PARTICLE_WORDS.has(canonical(other.raw))) {
+          continue;
+        }
+        break;
+      }
+      weight = gap!.includes(",") ? 1 : weight;
+      for (const person of new Set(shared.map((entry) => entry.person))) {
         people.set(person, (people.get(person) ?? 0) + weight);
       }
+      own = shared;
+      near = other;
+      count += 1;
     }
   }
   return people;

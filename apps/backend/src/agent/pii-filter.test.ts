@@ -1107,6 +1107,25 @@ describe("pseudonymising submissions", () => {
     );
   });
 
+  it("takes an addition for one, even if somebody has it as a name", () => {
+    const show = (names: readonly (readonly [string, string])[], content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, names.map(([first, last], index) => person(index + 1, first, last)))[0]!.content;
+    expect(show([["Max", "al Mansur"], ["Al", "Amin"]], "MAX AL MANSUR, max al mansur; max_al_mansur; Al Amin")).toBe(
+      "PERSON1 AL NACHNAME1, person1 al nachname1; person1_al_nachname1; Person2 Nachname2",
+    );
+    expect(show([["Bo", "le Roy"], ["Mai", "Le"]], "Bo le Roy, bo le roy; mai le")).toBe("Person1 le Nachname1, person1 le nachname1; person2 nachname2");
+    expect(show([["Max", "von und zu Berg"], ["Lin", "Zu"]], "max von und zu berg; lin zu")).toBe("person1 von und zu nachname1; person2 nachname2");
+    expect(show([["Anna", "Bauer"], ["Anna", "de Berg"], ["Minh", "De"]], "Anna de Berg")).toBe("Person2 de Nachname2");
+  });
+
+  it("takes no file name for an address", () => {
+    const text = '<img src="logo@2x.png" srcset="hero@3x.webp 3x"> url(icons/menu@2x.svg) a@b.java';
+    expect(redactAll([{ path: "a.html", content: text }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(text);
+    expect(redactAll([{ path: "a.html", content: "anna@2x.png zoe@web.example.png zoe@web.py" }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(
+      "person1@2x.png person2@example.invalid.png person3@example.invalid",
+    );
+  });
+
   it("does not look for the other half of a name behind somebody else's", () => {
     const names = [["Max", "Lang"], ["Bo", "Li"], ["Anna", "In"], ["Tim", "Min"], ["Lisa", "Is"], ["Ben", "Not"], ["Max-Moritz", "Link"]];
     const people = names.map(([first, last], index) => person(index + 1, first!, last!));

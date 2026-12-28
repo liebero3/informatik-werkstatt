@@ -38,7 +38,7 @@ const CODE: Readonly<Record<string, readonly string[]>> = {
   "js": [
     "const o = { autor: buch.autor, name: titel };", "log(`Autor: ${buch.autor}`);", "/\\d+\\s*\\.a/.test(x);",
   ],
-  "html": ['<meta name="author" content="Zoe Quast">', "<p lang=\"de\">Hallo &auml; &#252; %20</p>", '<div class="box">'],
+  "html": ['<meta name="author" content="Zoe Quast">', "<p lang=\"de\">Hallo &auml; &#252; %20</p>", '<div class="box">', '<img src="logo@2x.png">'],
   "txt": ["Partner: Kim Fremd, siehe Aufgabe 3 b.", "C:\\neu\\alt\\text.txt \\\\server\\frei\\readme.md",
     "C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print", "\\\\server\\frei\\a.py \\n@app.route",
     "C:\\Meine Dateien\\a.txt\\n{wert} Team A:\\n(wert) C:\\Daten ist da\\n@app.route"],
