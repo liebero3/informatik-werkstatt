@@ -182,12 +182,22 @@ async function logInToCockpit(page: Page): Promise<void> {
 
 const comment = (page: Page) => page.getByLabel("Feedback-Kommentar");
 
-async function writeComment(page: Page, text: string): Promise<void> {
+async function openSpeedGrader(page: Page): Promise<void> {
   await page.getByRole("combobox", { name: "Aktuelle Aufgabe" }).selectOption({
     label: "Verkettete Listen",
   });
   await page.getByRole("tab", { name: "SpeedGrader" }).click();
+}
+
+async function writeComment(page: Page, text: string): Promise<void> {
+  await openSpeedGrader(page);
   await comment(page).fill(text);
+}
+
+async function expectNoDraft(page: Page): Promise<void> {
+  await openSpeedGrader(page);
+  await expect(comment(page)).toHaveValue("");
+  await expect(page.getByRole("group", { name: "Nicht gespeicherte Entwürfe" })).toHaveCount(0);
 }
 
 /** Saves although this page is not signed in any more; returns the banner that says so. */
@@ -376,8 +386,7 @@ test.describe("School login", () => {
     await expect(page.getByText("Abgemeldet.")).toBeVisible();
     person = TEACHER;
     await schoolLogin(page).click();
-    await writeComment(page, "");
-    await expect(page.getByRole("group", { name: "Nicht gespeicherte Entwürfe" })).toHaveCount(0);
+    await expectNoDraft(page);
   });
 
   test("on a shared device, an expired login leaves the text to copy and nothing behind", async ({
@@ -408,8 +417,7 @@ test.describe("School login", () => {
     // The next login is one for a shared device again.
     await expect(page.getByRole("checkbox", { name: /Gemeinsames Gerät/ })).toBeChecked();
     await schoolLogin(page).click();
-    await writeComment(page, "");
-    await expect(page.getByRole("group", { name: "Nicht gespeicherte Entwürfe" })).toHaveCount(0);
+    await expectNoDraft(page);
     expect(await page.context().cookies()).toEqual([]);
     await assertZeroBrowserStorage(page);
   });
