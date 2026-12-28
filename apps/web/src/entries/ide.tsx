@@ -5882,6 +5882,7 @@ function IdeApp() {
             key={programKey}
             source={source}
             theme={theme}
+            examMode={isExamMode}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined

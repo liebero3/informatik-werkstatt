@@ -25,11 +25,12 @@ import {
   EPSILON,
   checkEquivalence,
   evaluateWordTests,
+  findSizeLimitError,
   formatTransitionSymbol,
   minimizeDfa,
   nfaToDfa,
   normalizeTransitionSymbol,
-  parseAutomatonDocument,
+  openAutomatonDocument,
   serializeAutomatonDocument,
   simulateWord,
   validateAutomatonDocument,
@@ -37,6 +38,7 @@ import {
   type AutomatonKind,
   type AutomatonState,
   type EquivalenceCheckResult,
+  type SimulationTrace,
   type WordTestBatchReport,
 } from "./engine.js";
 import {
@@ -56,6 +58,7 @@ import {
   type GraphEdge,
   type Point,
 } from "./graph-geometry.js";
+import { EMPTY_AUTOMATON } from "../meta/index.js";
 
 export type AutomataInspectorTab = "simulator" | "table" | "transform" | "grammar";
 
@@ -63,7 +66,8 @@ export interface AutomataWorkspaceViewProps {
   readonly source: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
-  readonly referenceDocument?: AutomatonDocument;
+  /** Leaves out everything that would solve a typical exam task: conversions and examples. */
+  readonly examMode?: boolean;
   readonly onChange?: (nextSource: string) => void;
   /** Optional WorkbenchShell split-slot callback to project Simulator/Table/Transform/Grammar into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
@@ -91,9 +95,49 @@ const UNDO_AREA = { "data-automata-area": "" };
 interface PresetSwitch {
   readonly before: string;
   readonly after: string;
-  readonly from: AutomataPresetId;
+  readonly from: AutomataPresetId | null;
   readonly to: AutomataPresetId;
 }
+
+/** Results and messages describe one automaton and are only shown as long as it is drawn. */
+interface Results {
+  readonly behavior: string;
+  readonly batchReport: WordTestBatchReport | null;
+  readonly equivalence: EquivalenceCheckResult | null;
+  readonly partition: readonly (readonly string[])[] | null;
+  readonly message: string | null;
+  readonly error: string | null;
+}
+
+const NO_RESULTS: Results = {
+  behavior: "",
+  batchReport: null,
+  equivalence: null,
+  partition: null,
+  message: null,
+  error: null,
+};
+
+/** Everything that decides how the automaton works, so not where its states are drawn. */
+function describeBehavior({ kind, alphabet, states, transitions }: AutomatonDocument): string {
+  return JSON.stringify([
+    kind,
+    alphabet,
+    states.map((s) => [s.id, s.label, s.isStart, s.isAccepting]),
+    transitions.map((t) => [t.from, t.to, t.symbol]),
+  ]);
+}
+
+/** Conversions keep the text a learner wrote. */
+function withGrammarOf(before: AutomatonDocument, next: AutomatonDocument): AutomatonDocument {
+  return before.grammarText === undefined ? next : { ...next, grammarText: before.grammarText };
+}
+
+const SIMULATION_ERRORS_DE: Readonly<Record<NonNullable<SimulationTrace["error"]>, string>> = {
+  invalid_automaton: "Startzustand fehlt",
+  state_limit_exceeded: "Zu viele Zustände",
+  word_length_exceeded: "Wort ist zu lang",
+};
 
 function getHistoryShortcut(event: KeyboardEvent): HistoryDirection | null {
   if (event.defaultPrevented || event.altKey || !(event.ctrlKey || event.metaKey)) {
@@ -151,19 +195,90 @@ function HistoryButton({
   );
 }
 
+function UnreadableNotice({
+  detail,
+  onStartOver,
+}: {
+  readonly detail: string;
+  readonly onStartOver: (() => void) | null;
+}) {
+  return (
+    <div role="alert" class="oide-card oide-card--error" style={{ margin: "16px" }}>
+      <p>
+        <strong>Diese Datei enthält keinen lesbaren Automaten.</strong>
+      </p>
+      <p>
+        Sie bleibt unverändert, solange du nicht neu beginnst. Zeige diese Meldung deiner Lehrkraft:{" "}
+        <span style={{ overflowWrap: "anywhere" }}>{detail}</span>
+      </p>
+      {onStartOver !== null ? (
+        <button type="button" class="oide-btn" onClick={onStartOver}>
+          Datei ersetzen und neu beginnen
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * The tabs are drawn by the shell, which gets a new text a moment after the editor. Until then the
+ * field shows what was typed; the older text would move the cursor to the end.
+ */
+function GrammarField({
+  text,
+  readOnly,
+  onType,
+  onBlur,
+}: {
+  readonly text: string;
+  readonly readOnly: boolean;
+  readonly onType: (text: string) => void;
+  readonly onBlur: () => void;
+}) {
+  const [typed, setTyped] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (typed === text) {
+      setTyped(null);
+    }
+  }, [text, typed]);
+  return (
+    <textarea
+      aria-label="Rechtslineare reguläre Grammatik"
+      class="oide-code"
+      rows={8}
+      value={typed ?? text}
+      readOnly={readOnly}
+      onInput={(e) => {
+        setTyped(e.currentTarget.value);
+        onType(e.currentTarget.value);
+      }}
+      onBlur={onBlur}
+      style={{
+        width: "100%",
+        resize: "vertical",
+        padding: "8px",
+        borderRadius: "var(--oide-radius-sm)",
+        border: "1px solid var(--oide-border)",
+        background: "var(--oide-editor-bg)",
+      }}
+    />
+  );
+}
+
 /**
  * Interactive Q1/Q2 Automata & Regular Grammar Workbench (`@oide/edu-modules/automata`).
  * Zero `innerHTML`, zero external CDNs, zero local browser storage.
  */
 export function AutomataWorkspaceView({
   source,
-  readOnly = false,
-  referenceDocument,
+  readOnly: isLocked = false,
+  examMode = false,
   onChange,
   onSecondarySlotChange,
 }: AutomataWorkspaceViewProps) {
-  const parsed = useMemo(() => parseAutomatonDocument(source), [source]);
-  const doc = parsed.ok ? parsed.doc : parsed.fallback;
+  const opened = useMemo(() => openAutomatonDocument(source), [source]);
+  const doc = opened.ok ? opened.doc : opened.fallback;
+  const readOnly = isLocked || !opened.ok;
 
   const [activeTab, setActiveTab] = useState<AutomataInspectorTab>("simulator");
   const focusSeqRef = useRef<number>(0);
@@ -174,14 +289,13 @@ export function AutomataWorkspaceView({
     focusSeqRef.current += 1;
     setFocusTabRequest({ tabId: tab, seq: focusSeqRef.current, revealOnCompact });
   }, []);
-  const [selectedPresetId, setSelectedPresetId] = useState<AutomataPresetId>("even-ones-dfa");
+  const [selectedPresetId, setSelectedPresetId] = useState<AutomataPresetId | null>(null);
   const [selectedStateId, setSelectedStateId] = useState<string | null>(null);
   const [selectedEdgeKey, setSelectedEdgeKey] = useState<string | null>(null);
 
   // Word simulator state
   const [inputWord, setInputWord] = useState<string>("101101");
   const [stepIndex, setStepIndex] = useState<number>(0);
-  const [batchReport, setBatchReport] = useState<WordTestBatchReport | null>(null);
 
   // Transition creator state
   const [newFrom, setNewFrom] = useState<string>("");
@@ -216,17 +330,31 @@ export function AutomataWorkspaceView({
     };
   }, []);
 
-  // Transformation & proof feedback
-  const [transformMessage, setTransformMessage] = useState<string | null>(null);
-  const [transformError, setTransformError] = useState<string | null>(null);
-  const [lastPartition, setLastPartition] = useState<readonly (readonly string[])[] | null>(null);
-  const [equivResult, setEquivResult] = useState<EquivalenceCheckResult | null>(null);
+  // Transformation, proof & test feedback
+  const behavior = useMemo(() => describeBehavior(doc), [doc]);
+  const [latestResults, setLatestResults] = useState<Results>(NO_RESULTS);
+  const results = latestResults.behavior === behavior ? latestResults : NO_RESULTS;
+  /** Adds to what is already known about `target`. */
+  const showResults = useCallback((target: AutomatonDocument, found: Partial<Results>) => {
+    const targetBehavior = describeBehavior(target);
+    setLatestResults((prev) => ({
+      ...(prev.behavior === targetBehavior ? prev : NO_RESULTS),
+      ...found,
+      behavior: targetBehavior,
+    }));
+  }, []);
 
-  // Grammar editor state
-  const [grammarDraft, setGrammarDraft] = useState<string>(
-    doc.grammarText ?? automatonToGrammar(doc),
+  const hasOwnGrammar = doc.grammarText !== undefined;
+  /** Without a text of its own the document shows the grammar of the automaton. */
+  const grammarText = useMemo(
+    () =>
+      doc.grammarText ?? (examMode || doc.states.length === 0 ? "" : automatonToGrammar(doc)),
+    [doc, examMode],
   );
-  const lastDocGrammarTextRef = useRef<string | undefined>(doc.grammarText);
+
+  /** Why the last change was not made. Shown until another change works. */
+  const [refusal, setRefusal] = useState<string | null>(null);
+  useLayoutEffect(() => setRefusal(null), [source]);
 
   const [history, setHistory] = useState(EMPTY_HISTORY);
   const presetSwitchesRef = useRef<readonly PresetSwitch[]>([]);
@@ -260,20 +388,18 @@ export function AutomataWorkspaceView({
       setNewFrom((prev) => (doc.states.some((s) => s.id === prev) ? prev : doc.states[0]!.id));
       setNewTo((prev) => (doc.states.some((s) => s.id === prev) ? prev : doc.states[0]!.id));
     }
-    if (doc.grammarText !== lastDocGrammarTextRef.current) {
-      lastDocGrammarTextRef.current = doc.grammarText;
-      if (doc.grammarText !== undefined && doc.grammarText.length > 0) {
-        setGrammarDraft(doc.grammarText);
-      }
-    }
   }, [doc]);
 
   /** The only way to change the file, apart from undo. Steps in a row with one key are one step. */
   const emitDoc = useCallback(
     (next: AutomatonDocument, mergeKey: string | null = null): string | null => {
       const nextSource = serializeAutomatonDocument(next);
-      // An unreadable file is shown as an empty automaton and must not become one by itself.
       if (readOnly || nextSource === serializeAutomatonDocument(doc)) {
+        return null;
+      }
+      const sizeError = findSizeLimitError(next);
+      if (sizeError !== null) {
+        setRefusal(`Änderung nicht übernommen: ${sizeError}`);
         return null;
       }
       setHistory((prev) => recordStep(prev, source, nextSource, mergeKey));
@@ -282,6 +408,18 @@ export function AutomataWorkspaceView({
     },
     [doc, onChange, readOnly, source],
   );
+
+  /** The only way to replace a file that cannot be read. */
+  const handleStartOver = useCallback(() => {
+    const nextSource = serializeAutomatonDocument(EMPTY_AUTOMATON);
+    setHistory((prev) => recordStep(prev, source, nextSource));
+    onChange?.(nextSource);
+  }, [onChange, source]);
+
+  // Always the current document, although the shell can hold on to an older field for a moment
+  const typeGrammarRef = useRef<(text: string) => void>(() => {});
+  typeGrammarRef.current = (text) => emitDoc({ ...doc, grammarText: text }, "grammar");
+  const handleTypeGrammar = useCallback((text: string) => typeGrammarRef.current(text), []);
 
   const diagnostics = useMemo(() => validateAutomatonDocument(doc), [doc]);
   const trace = useMemo(() => simulateWord(doc, inputWord), [doc, inputWord]);
@@ -316,29 +454,19 @@ export function AutomataWorkspaceView({
   );
 
   const parsedGrammar = useMemo(
-    () => parseRegularGrammar(grammarDraft),
-    [grammarDraft],
+    () => parseRegularGrammar(grammarText),
+    [grammarText],
   );
 
   const activePreset = useMemo(
-    () => getAutomataPreset(selectedPresetId),
+    () => (selectedPresetId === null ? null : getAutomataPreset(selectedPresetId)),
     [selectedPresetId],
   );
-  const effectiveReference = referenceDocument ?? activePreset.referenceDocument;
 
   const svgViewBox = useMemo(
     () => computeAutomatonViewBox(doc.states, doc.transitions),
     [doc.states, doc.transitions],
   );
-
-  /** Results and messages describe the automaton they were made for. */
-  const clearResults = useCallback(() => {
-    setBatchReport(null);
-    setEquivResult(null);
-    setLastPartition(null);
-    setTransformMessage(null);
-    setTransformError(null);
-  }, []);
 
   const selectState = useCallback((stateId: string) => {
     setSelectedStateId(stateId);
@@ -362,10 +490,9 @@ export function AutomataWorkspaceView({
       setSelectedPresetId(presetId);
       setInputWord(preset.sampleWord);
       setStepIndex(0);
-      clearResults();
+      setLatestResults(NO_RESULTS);
       setSelectedStateId(null);
       setSelectedEdgeKey(null);
-      setGrammarDraft(preset.document.grammarText ?? automatonToGrammar(preset.document));
       const preservedOptOut = doc.meta?.showcaseOptOut;
       const after = emitDoc({
         ...preset.document,
@@ -381,17 +508,16 @@ export function AutomataWorkspaceView({
         ].slice(-MAX_UNDO_STEPS);
       }
     },
-    [clearResults, doc.meta?.showcaseOptOut, emitDoc, selectedPresetId, source],
+    [doc.meta?.showcaseOptOut, emitDoc, selectedPresetId, source],
   );
 
   const travelHistory = useCallback(
     (direction: HistoryDirection) => {
-      const next = readOnly ? null : travel(history, source, direction);
+      const next = isLocked ? null : travel(history, source, direction);
       if (next === null) {
         return;
       }
       setHistory(next);
-      clearResults();
       const [before, after] =
         direction === "undo" ? [next.present, source] : [source, next.present];
       const presetSwitch = presetSwitchesRef.current.findLast(
@@ -399,18 +525,11 @@ export function AutomataWorkspaceView({
       );
       if (presetSwitch !== undefined) {
         setSelectedPresetId(direction === "undo" ? presetSwitch.from : presetSwitch.to);
-      }
-      const target = parseAutomatonDocument(next.present);
-      if (target.ok) {
-        // A grammar that was typed but not converted yet is in no step and could not come back.
-        if (grammarDraft === (doc.grammarText ?? automatonToGrammar(doc))) {
-          setGrammarDraft(target.doc.grammarText ?? automatonToGrammar(target.doc));
-        }
-        lastDocGrammarTextRef.current = target.doc.grammarText;
+        setLatestResults(NO_RESULTS);
       }
       onChange?.(next.present);
     },
-    [clearResults, doc, grammarDraft, history, onChange, readOnly, source],
+    [history, isLocked, onChange, source],
   );
 
   // On the document, because the focus is nowhere after some taps and clicks.
@@ -606,8 +725,8 @@ export function AutomataWorkspaceView({
     event.stopPropagation();
   };
 
-  /** Arrow keys in a row are one step, but only until the focus leaves the state. */
-  const handleStateBlur = () => setHistory(endStep);
+  /** Keys in a row are one step, but only until the focus leaves the state or the text. */
+  const handleBlur = useCallback(() => setHistory(endStep), []);
 
   const toDiagramPoint = useCallback((event: PointerEvent): Point | null => {
     const ctm = svgRef.current?.getScreenCTM() ?? null;
@@ -689,78 +808,78 @@ export function AutomataWorkspaceView({
 
   // Transformation & proof actions
   const handleNfaToDfa = useCallback(() => {
-    setTransformError(null);
-    setTransformMessage(null);
     const res = nfaToDfa(doc);
     if (!res.ok) {
-      setTransformError(res.messageDe);
+      showResults(doc, { message: null, error: res.messageDe });
       return;
     }
-    emitDoc(res.dfa);
-    setLastPartition(null);
-    setTransformMessage(
-      `Potenzmengenkonstruktion erfolgreich: ${res.dfa.states.length} DEA-Zustände erzeugt.`,
-    );
-  }, [doc, emitDoc]);
+    emitDoc(withGrammarOf(doc, res.dfa));
+    showResults(res.dfa, {
+      partition: null,
+      message: `Potenzmengenkonstruktion erfolgreich: ${res.dfa.states.length} DEA-Zustände erzeugt.`,
+      error: null,
+    });
+  }, [doc, emitDoc, showResults]);
 
   const handleMinimizeDfa = useCallback(() => {
-    setTransformError(null);
-    setTransformMessage(null);
     const res = minimizeDfa(doc);
     if (!res.ok) {
-      setTransformError(res.messageDe);
+      showResults(doc, { message: null, error: res.messageDe });
       return;
     }
-    emitDoc(res.dfa);
-    setLastPartition(res.partitionLabels);
-    setTransformMessage(
-      `Hopcroft-Minimierung erfolgreich: ${res.dfa.states.length} minimale Äquivalenzklassen.`,
-    );
-  }, [doc, emitDoc]);
+    emitDoc(withGrammarOf(doc, res.dfa));
+    showResults(res.dfa, {
+      partition: res.partitionLabels,
+      message: `Hopcroft-Minimierung erfolgreich: ${res.dfa.states.length} minimale Äquivalenzklassen.`,
+      error: null,
+    });
+  }, [doc, emitDoc, showResults]);
 
   const handleCheckEquivalence = useCallback(() => {
-    setTransformError(null);
-    const res = checkEquivalence(doc, effectiveReference);
-    setEquivResult(res);
-  }, [doc, effectiveReference]);
+    if (activePreset !== null) {
+      const equivalence = checkEquivalence(doc, activePreset.referenceDocument);
+      showResults(doc, { equivalence, error: null });
+    }
+  }, [activePreset, doc, showResults]);
 
   const handleAutomatonToGrammar = useCallback(() => {
-    const generated = automatonToGrammar(doc);
-    setGrammarDraft(generated);
-    emitDoc({ ...doc, grammarText: generated });
+    emitDoc({ ...doc, grammarText: automatonToGrammar(doc) });
     requestPanelTab("grammar");
-    setTransformMessage("Rechtslineare Grammatik (Typ 3) aus dem aktuellen Automaten erzeugt.");
-  }, [doc, emitDoc, requestPanelTab]);
+    showResults(doc, {
+      message: "Rechtslineare Grammatik (Typ 3) aus dem aktuellen Automaten erzeugt.",
+    });
+  }, [doc, emitDoc, requestPanelTab, showResults]);
 
   const handleGrammarToAutomaton = useCallback(() => {
     if (!parsedGrammar.isValid) {
       return;
     }
-    setTransformError(null);
     try {
       const generatedNfa = grammarToNfa(parsedGrammar);
       const preservedOptOut = doc.meta?.showcaseOptOut;
       emitDoc({
         ...generatedNfa,
-        grammarText: grammarDraft,
+        grammarText,
         meta: {
           ...(generatedNfa.meta ?? {}),
           ...(preservedOptOut !== undefined ? { showcaseOptOut: preservedOptOut } : {}),
         },
       });
       setStepIndex(0);
-      setTransformMessage(
-        `ε-NEA mit ${generatedNfa.states.length} Zuständen aus der Grammatik erzeugt.`,
-      );
+      showResults(generatedNfa, {
+        message: `ε-NEA mit ${generatedNfa.states.length} Zuständen aus der Grammatik erzeugt.`,
+        error: null,
+      });
     } catch (err) {
-      setTransformError(err instanceof Error ? err.message : String(err));
+      showResults(doc, { error: err instanceof Error ? err.message : String(err) });
     }
-  }, [doc.meta?.showcaseOptOut, emitDoc, grammarDraft, parsedGrammar]);
+  }, [doc, emitDoc, grammarText, parsedGrammar, showResults]);
 
   const handleRunBatchTests = useCallback(() => {
-    const report = evaluateWordTests(doc, activePreset.tests);
-    setBatchReport(report);
-  }, [activePreset.tests, doc]);
+    if (activePreset !== null) {
+      showResults(doc, { batchReport: evaluateWordTests(doc, activePreset.tests) });
+    }
+  }, [activePreset, doc, showResults]);
 
   const selectedState = selectedStateId !== null ? (stateById.get(selectedStateId) ?? null) : null;
   const selectedEdge =
@@ -800,10 +919,10 @@ export function AutomataWorkspaceView({
           </label>
           <span
             role="status"
-            class={`oide-status-pill ${trace.accepted ? "oide-status-pill--ok" : "oide-status-pill--error"}`}
+            class={`oide-status-pill${trace.accepted ? " oide-status-pill--ok" : trace.error ? "" : " oide-status-pill--error"}`}
           >
             {trace.error ? (
-              `Fehler: ${trace.error}`
+              SIMULATION_ERRORS_DE[trace.error]
             ) : trace.accepted ? (
               <>
                 <CheckIcon size={12} />
@@ -859,14 +978,16 @@ export function AutomataWorkspaceView({
           <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)", marginLeft: "4px", whiteSpace: "nowrap" }}>
             {clampedStepIndex} / {Math.max(0, trace.steps.length - 1)}
           </span>
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact oide-btn--primary"
-            style={{ marginLeft: "auto" }}
-            onClick={handleRunBatchTests}
-          >
-            Alle testen
-          </button>
+          {activePreset !== null ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact oide-btn--primary"
+              style={{ marginLeft: "auto" }}
+              onClick={handleRunBatchTests}
+            >
+              Beispielwörter testen
+            </button>
+          ) : null}
         </div>
 
         {/* Visual tape */}
@@ -930,7 +1051,7 @@ export function AutomataWorkspaceView({
           </div>
         ) : null}
 
-        {batchReport !== null ? (
+        {results.batchReport !== null && activePreset !== null ? (
           <div
             style={{
               borderTop: "1px solid var(--oide-border)",
@@ -941,9 +1062,10 @@ export function AutomataWorkspaceView({
             }}
           >
             <strong>
-              Testsuite: {batchReport.passed} / {batchReport.total} bestanden
+              Wörter zum Beispiel „{activePreset.titleDe}“: {results.batchReport.passed} /{" "}
+              {results.batchReport.total} bestanden
             </strong>
-            {batchReport.results.map((r) => (
+            {results.batchReport.results.map((r) => (
               <div
                 key={r.index}
                 style={{
@@ -962,7 +1084,17 @@ export function AutomataWorkspaceView({
         ) : null}
       </div>
     ),
-    [batchReport, clampedStepIndex, currentStep, handleRunBatchTests, inputWord, stateById, trace, wordChars],
+    [
+      activePreset,
+      clampedStepIndex,
+      currentStep,
+      handleRunBatchTests,
+      inputWord,
+      results,
+      stateById,
+      trace,
+      wordChars,
+    ],
   );
 
   const renderTableTab = useCallback(
@@ -1067,13 +1199,19 @@ export function AutomataWorkspaceView({
           >
             DEA minimieren (Hopcroft-Algorithmus)
           </button>
-          <button
-            type="button"
-            class="oide-btn oide-btn--primary"
-            onClick={handleCheckEquivalence}
-          >
-            Äquivalenz gegen Zielsprache prüfen
-          </button>
+          {activePreset !== null ? (
+            <button
+              type="button"
+              class="oide-btn oide-btn--primary"
+              onClick={handleCheckEquivalence}
+            >
+              Mit Beispiel „{activePreset.titleDe}“ vergleichen (Äquivalenz)
+            </button>
+          ) : (
+            <span style={{ fontSize: "0.85rem", color: "var(--oide-fg-muted)" }}>
+              Lade oben ein Beispiel. Dann kannst du es verändern und mit dem Original vergleichen.
+            </span>
+          )}
           <button
             type="button"
             class="oide-btn"
@@ -1084,25 +1222,32 @@ export function AutomataWorkspaceView({
           </button>
         </div>
 
-        {transformMessage !== null ? (
+        {results.message !== null ? (
           <div role="status" class="oide-card oide-card--ok" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
             <CheckIcon size={13} />
-            <span>{transformMessage}</span>
+            <span>{results.message}</span>
           </div>
         ) : null}
 
-        {transformError !== null ? (
-          <div role="alert" class="oide-card oide-card--error" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <CloseIcon size={13} />
-            <span>{transformError}</span>
-          </div>
-        ) : null}
+        {[results.error, refusal].map((error) =>
+          error !== null ? (
+            <div
+              key={error}
+              role="alert"
+              class="oide-card oide-card--error"
+              style={{ display: "flex", alignItems: "center", gap: "6px" }}
+            >
+              <CloseIcon size={13} />
+              <span>{error}</span>
+            </div>
+          ) : null,
+        )}
 
-        {lastPartition !== null ? (
+        {results.partition !== null ? (
           <div style={{ fontSize: "0.84rem" }}>
             <strong>Äquivalenzklassen:</strong>
             <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
-              {lastPartition.map((cls, i) => (
+              {results.partition.map((cls, i) => (
                 <li key={i} class="oide-code">
                   q{i} = &#123;{cls.join(", ")}&#125;
                 </li>
@@ -1111,26 +1256,26 @@ export function AutomataWorkspaceView({
           </div>
         ) : null}
 
-        {equivResult !== null ? (
+        {results.equivalence !== null ? (
           <div
             role="status"
-            class={`oide-card ${equivResult.equivalent ? "oide-card--ok" : "oide-card--error"}`}
+            class={`oide-card ${results.equivalence.equivalent ? "oide-card--ok" : "oide-card--error"}`}
           >
-            {equivResult.equivalent ? (
+            {results.equivalence.equivalent ? (
               <>
                 <strong style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
                   <CheckIcon size={13} />
                   <span>Äquivalenz bewiesen: L(A) = L(B)</span>
                 </strong>
                 <div>
-                  Produktautomat vollständig geprüft ({equivResult.checkedPairs} Zustandspaare, Σ ={" "}
-                  &#123;{equivResult.unifiedAlphabet.join(", ")}&#125;).
+                  Produktautomat vollständig geprüft ({results.equivalence.checkedPairs} Zustandspaare, Σ ={" "}
+                  &#123;{results.equivalence.unifiedAlphabet.join(", ")}&#125;).
                 </div>
               </>
-            ) : "error" in equivResult ? (
+            ) : "error" in results.equivalence ? (
               <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
                 <CloseIcon size={13} />
-                <span>{equivResult.messageDe}</span>
+                <span>{results.equivalence.messageDe}</span>
               </span>
             ) : (
               <>
@@ -1141,14 +1286,14 @@ export function AutomataWorkspaceView({
                 <div>
                   Kürzestes Gegenbeispiel:{" "}
                   <code class="oide-code">
-                    {equivResult.counterexample.length === 0
+                    {results.equivalence.counterexample.length === 0
                       ? "ε (leeres Wort)"
-                      : equivResult.counterexample}
+                      : results.equivalence.counterexample}
                   </code>
                 </div>
                 <div>
-                  Dein Automat: {equivResult.studentAccepts ? "akzeptiert" : "abgelehnt"} ·
-                  Zielsprache: {equivResult.referenceAccepts ? "akzeptiert" : "abgelehnt"}
+                  Dein Automat: {results.equivalence.studentAccepts ? "akzeptiert" : "abgelehnt"} ·
+                  Beispiel: {results.equivalence.referenceAccepts ? "akzeptiert" : "abgelehnt"}
                 </div>
               </>
             )}
@@ -1157,15 +1302,14 @@ export function AutomataWorkspaceView({
       </div>
     ),
     [
-      equivResult,
+      activePreset,
       handleAutomatonToGrammar,
       handleCheckEquivalence,
       handleMinimizeDfa,
       handleNfaToDfa,
-      lastPartition,
       readOnly,
-      transformError,
-      transformMessage,
+      refusal,
+      results,
     ],
   );
 
@@ -1177,43 +1321,42 @@ export function AutomataWorkspaceView({
           Kommentare mit <code class="oide-code">#</code> oder <code class="oide-code">//</code>.
         </p>
 
-        <textarea
-          aria-label="Rechtslineare reguläre Grammatik"
-          class="oide-code"
-          rows={8}
-          value={grammarDraft}
+        <GrammarField
+          text={grammarText}
           readOnly={readOnly}
-          onInput={(e) => setGrammarDraft(e.currentTarget.value)}
-          style={{
-            width: "100%",
-            resize: "vertical",
-            padding: "8px",
-            borderRadius: "var(--oide-radius-sm)",
-            border: "1px solid var(--oide-border)",
-            background: "var(--oide-editor-bg)",
-          }}
+          onType={handleTypeGrammar}
+          onBlur={handleBlur}
         />
 
-        <div class="oide-toolbar" style={{ padding: 0 }}>
-          <button
-            type="button"
-            class="oide-btn oide-btn--primary"
-            disabled={readOnly || !parsedGrammar.isValid}
-            onClick={handleGrammarToAutomaton}
-          >
-            Grammatik → Automat erzeugen
-          </button>
-          <button
-            type="button"
-            class="oide-btn"
-            disabled={readOnly}
-            onClick={handleAutomatonToGrammar}
-          >
-            Aus Automat aktualisieren
-          </button>
-        </div>
+        {!examMode ? (
+          <div class="oide-toolbar" style={{ padding: 0 }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--primary"
+              disabled={readOnly || !parsedGrammar.isValid}
+              onClick={handleGrammarToAutomaton}
+            >
+              Grammatik → Automat erzeugen
+            </button>
+            <button
+              type="button"
+              class="oide-btn"
+              disabled={readOnly}
+              onClick={handleAutomatonToGrammar}
+            >
+              Aus Automat aktualisieren
+            </button>
+          </div>
+        ) : null}
 
-        {parsedGrammar.isValid ? (
+        {hasOwnGrammar ? (
+          <p style={{ margin: 0, fontSize: "0.83rem", color: "var(--oide-fg-muted)" }}>
+            Dieser Text ist mit in der Datei gespeichert. Er bleibt gleich, wenn du den Automaten
+            änderst.
+          </p>
+        ) : null}
+
+        {grammarText.trim() === "" ? null : parsedGrammar.isValid ? (
           <div
             role="status"
             style={{
@@ -1251,7 +1394,17 @@ export function AutomataWorkspaceView({
         )}
       </div>
     ),
-    [grammarDraft, handleAutomatonToGrammar, handleGrammarToAutomaton, parsedGrammar, readOnly],
+    [
+      examMode,
+      grammarText,
+      handleAutomatonToGrammar,
+      handleBlur,
+      handleGrammarToAutomaton,
+      handleTypeGrammar,
+      hasOwnGrammar,
+      parsedGrammar,
+      readOnly,
+    ],
   );
 
   const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
@@ -1268,19 +1421,23 @@ export function AutomataWorkspaceView({
         shortLabelDe: "δ",
         render: renderTableTab,
       },
-      {
-        id: "transform",
-        labelDe: "Umwandlung",
-        shortLabelDe: "Umw.",
-        render: renderTransformTab,
-      },
+      ...(examMode
+        ? []
+        : [
+            {
+              id: "transform",
+              labelDe: "Umwandlung",
+              shortLabelDe: "Umw.",
+              render: renderTransformTab,
+            },
+          ]),
       {
         id: "grammar",
         labelDe: "Grammatik",
         render: renderGrammarTab,
       },
     ],
-    [renderGrammarTab, renderSimulatorTab, renderTableTab, renderTransformTab],
+    [examMode, renderGrammarTab, renderSimulatorTab, renderTableTab, renderTransformTab],
   );
 
   const standaloneTabItems: readonly AdaptiveTabItem[] = useMemo(
@@ -1315,7 +1472,11 @@ export function AutomataWorkspaceView({
 
   const isSplitSlot = onSecondarySlotChange !== undefined;
 
-  const canvasPane = (
+  const canvasPane = !opened.ok ? (
+    <div class="oide-workspace-editor-slot" style={{ minHeight: 0, overflowY: "auto" }}>
+      <UnreadableNotice detail={opened.error} onStartOver={isLocked ? null : handleStartOver} />
+    </div>
+  ) : (
     <div
       class="oide-workspace-editor-slot"
       style={
@@ -1503,7 +1664,7 @@ export function AutomataWorkspaceView({
                       e.stopPropagation();
                       selectState(state.id);
                     }}
-                    onBlur={handleStateBlur}
+                    onBlur={handleBlur}
                   >
                     <circle
                       class="oide-diagram-focus-ring"
@@ -1577,7 +1738,7 @@ export function AutomataWorkspaceView({
       </div>
 
       {/* Inline quick transition creator — collapsible & always reachable in landscape (#105) */}
-      {!readOnly ? (
+      {!readOnly && doc.states.length > 0 ? (
         <div
           class="oide-toolbar oide-toolbar--footer"
           style={{ fontSize: "0.84rem", flexShrink: 0 }}
@@ -1645,7 +1806,7 @@ export function AutomataWorkspaceView({
       ) : null}
 
       {/* Validation diagnostics bar */}
-      {diagnostics.length > 0 ? (
+      {diagnostics.length > 0 || refusal !== null ? (
         <div
           role="status"
           aria-label="Automaten-Diagnose"
@@ -1659,16 +1820,19 @@ export function AutomataWorkspaceView({
             fontSize: "0.82rem",
           }}
         >
-          {diagnostics.map((d) => (
-            <div
-              key={d.id}
-              style={{
-                color: d.severity === "error" ? "var(--oide-danger)" : "var(--oide-warning)",
-              }}
-            >
-              [{d.severity === "error" ? "Fehler" : "Hinweis"}] {d.messageDe}
-            </div>
-          ))}
+          {refusal !== null ? <div style={{ color: "var(--oide-danger)" }}>{refusal}</div> : null}
+          {doc.states.length === 0
+            ? "Noch leer. Lege mit „+ Zustand“ den ersten Zustand an."
+            : diagnostics.map((d) => (
+                <div
+                  key={d.id}
+                  style={{
+                    color: d.severity === "error" ? "var(--oide-danger)" : "var(--oide-warning)",
+                  }}
+                >
+                  [{d.severity === "error" ? "Fehler" : "Hinweis"}] {d.messageDe}
+                </div>
+              ))}
         </div>
       ) : null}
     </div>
@@ -1712,19 +1876,24 @@ export function AutomataWorkspaceView({
           </button>
         </div>
 
-        <select
-          aria-label="Beispiel-Automat laden"
-          class="oide-select oide-toolbar-select"
-          value={selectedPresetId}
-          disabled={readOnly}
-          onChange={(e) => handleSelectPreset(e.currentTarget.value as AutomataPresetId)}
-        >
-          {AUTOMATA_PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.titleDe}
+        {!examMode ? (
+          <select
+            aria-label="Beispiel-Automat laden"
+            class="oide-select oide-toolbar-select"
+            value={selectedPresetId ?? ""}
+            disabled={readOnly}
+            onChange={(e) => handleSelectPreset(e.currentTarget.value as AutomataPresetId)}
+          >
+            <option value="" disabled>
+              Beispiel laden…
             </option>
-          ))}
-        </select>
+            {AUTOMATA_PRESETS.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.titleDe}
+              </option>
+            ))}
+          </select>
+        ) : null}
 
         <label
           style={{
@@ -1767,14 +1936,14 @@ export function AutomataWorkspaceView({
             labelDe="Rückgängig"
             shortcutDe="Strg+Z"
             iconPath="M8 4L3 9l5 5M3 9h11a6 6 0 0 1 0 12h-4"
-            isEnabled={!readOnly && countSteps(history, source, "undo") > 0}
+            isEnabled={!isLocked && countSteps(history, source, "undo") > 0}
             onClick={() => travelHistory("undo")}
           />
           <HistoryButton
             labelDe="Wiederholen"
             shortcutDe="Strg+Umschalt+Z"
             iconPath="M16 4l5 5-5 5M21 9H10a6 6 0 0 0 0 12h4"
-            isEnabled={!readOnly && countSteps(history, source, "redo") > 0}
+            isEnabled={!isLocked && countSteps(history, source, "redo") > 0}
             onClick={() => travelHistory("redo")}
           />
         </div>

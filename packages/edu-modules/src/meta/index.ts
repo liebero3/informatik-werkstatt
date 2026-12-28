@@ -1,4 +1,6 @@
 import type { ModuleKind } from "@oide/contracts";
+import type { AutomatonDocument } from "../automata/engine.js";
+import type { BlockProgramDocument } from "../blocks/ast.js";
 import { hasWebOptOut, setWebOptOut } from "../web/web-doc.js";
 
 export { createDefaultJavaClassContent, JAVA_FILE_NAME_RE } from "./java-file-name.js";
@@ -244,7 +246,7 @@ function setStruktogrammTopLevelOptOut(source: string, optOut: boolean): string 
 }
 
 /**
- * New tasks start with an empty file or `{}`, and the beamer opt-out adds `meta` to that. Learners
+ * Older tasks started with an empty file or `{}`, and the beamer opt-out adds `meta` to that. Learners
  * have not saved anything of their own in any of these.
  */
 export function isBlankDocument(source: string): boolean {
@@ -257,6 +259,34 @@ export function isBlankDocument(source: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Nothing drawn yet. The first state a learner adds becomes the start state. */
+export const EMPTY_AUTOMATON: AutomatonDocument = {
+  schema: "oide.automata.v1",
+  kind: "dfa",
+  alphabet: [],
+  states: [],
+  transitions: [],
+};
+
+export const EMPTY_BLOCK_PROGRAM: BlockProgramDocument = {
+  schema: "oide.blocks.v1",
+  mode: "turtle",
+  fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+};
+
+/**
+ * Turns a blank file into an empty document that keeps its `meta`; anything else stays as it is.
+ * New tasks, the editors and the grader all use this, so they agree on what "empty" means.
+ */
+export function completeBlankDocument(kind: "automata" | "blocks", source: string): string {
+  if (!isBlankDocument(source)) {
+    return source;
+  }
+  const empty = kind === "automata" ? EMPTY_AUTOMATON : EMPTY_BLOCK_PROGRAM;
+  const own = source.trim() === "" ? {} : (JSON.parse(source) as object);
+  return `${JSON.stringify({ ...empty, ...own }, null, 2)}\n`;
 }
 
 /**

@@ -2,6 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { VIEWPORTS, trackPageErrors } from "./helpers.js";
 
 const PRESETS = "Beispiel-Automat laden";
+const COURSE_SLUG = "2026-27/q1-q2-informatik";
 
 /** Opens the default automaton: q0 and q1 side by side, a loop on each, an arrow in each direction. */
 async function openAutomata(
@@ -96,6 +97,42 @@ async function openTwoFiles(page: Page, moduleKind: string, document: object): P
     },
     `/app/workspace/${((await created.json()) as { id: string }).id}`,
   );
+}
+
+/** Creates an automata assignment in the demo course and opens it as a learner. */
+async function openTask(page: Page, starterFiles: readonly object[], preset = "practice") {
+  const logIn = async (role: "teacher" | "student") => {
+    const login = await page.request.post("/api/v2/auth/dev-login", { data: { role } });
+    const { accessToken } = (await login.json()) as { accessToken: string };
+    return { authorization: `Bearer ${accessToken}` };
+  };
+  const teacher = await logIn("teacher");
+  const courses = await page.request.get("/api/v2/courses", { headers: teacher });
+  const course = ((await courses.json()) as { id: string; slug: string }[]).find(
+    ({ slug }) => slug === COURSE_SLUG,
+  )!;
+  const slug = `e2e/automat-${Date.now()}-${test.info().workerIndex}`;
+  const created = await page.request.post(`/api/v2/courses/${course.id}/assignments`, {
+    headers: teacher,
+    data: { slug, title: slug, moduleKind: "automata", preset, starterFiles },
+  });
+  expect(created.ok(), await created.text()).toBe(true);
+  const { id } = (await created.json()) as { id: string };
+
+  await page.setViewportSize({ width: 1366, height: 768 });
+  const reopen = async () => {
+    await page.goto(`/app/kurs/${encodeURIComponent(COURSE_SLUG)}/${encodeURIComponent(slug)}`);
+    await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+  };
+  await reopen();
+  const student = await logIn("student");
+  return {
+    reopen,
+    readFile: async () => {
+      const opened = await page.request.post(`/api/v2/assignments/${id}/open`, { headers: student });
+      return ((await opened.json()) as { files: { content: string }[] }).files[0]!.content;
+    },
+  };
 }
 
 async function openFile(page: Page, path: string): Promise<void> {
@@ -357,27 +394,28 @@ test.describe("Automata editor — drawing and editing", () => {
     expect(await readScroll()).toEqual([0, 0]);
   });
 
-  test("undo keeps a grammar that was typed but not converted", async ({ page }) => {
+  test("a typed grammar can be undone and comes back like every other step", async ({ page }) => {
     const viewport = await openAutomata(page, VIEWPORTS.laptop);
     await page.getByRole("tab", { name: "Grammatik" }).click();
     const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
     const original = await grammar.inputValue();
-    const convert = page.getByRole("button", { name: /Grammatik → / });
 
     await grammar.fill("S -> a S | ε\n");
-    await convert.click();
-    await expect(undoButton(page)).toHaveAttribute("aria-disabled", "false");
+    await page.getByRole("button", { name: /Grammatik → / }).click();
+    await expect(viewport.locator(stateNamed("q1"))).toHaveCount(0);
     await grammar.fill("S -> b S | ε\n");
+
+    await undoButton(page).click();
+    await expect(grammar).toHaveValue("S -> a S | ε\n");
     await undoButton(page).click();
     await expect(viewport.locator(stateNamed("q1"))).toBeVisible();
-    await expect(grammar).toHaveValue("S -> b S | ε\n");
-    await redoButton(page).click();
-    await expect(grammar).toHaveValue("S -> b S | ε\n");
-
-    // Without own changes the text follows the automaton
-    await grammar.fill("S -> a S | ε\n");
+    await expect(grammar).toHaveValue("S -> a S | ε\n");
     await undoButton(page).click();
     await expect(grammar).toHaveValue(original);
+    for (let i = 0; i < 3; i += 1) {
+      await redoButton(page).click();
+    }
+    await expect(grammar).toHaveValue("S -> b S | ε\n");
   });
 
   test("undo steps, selection and results stay with their file, even if another one has the same content", async ({
@@ -404,12 +442,14 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
     await expect(states).toHaveCount(1);
 
-    // Selection, results and typed grammar belong to one file as well
+    // Selection, example, results and typed grammar belong to one file as well
+    await page.getByLabel(PRESETS).selectOption("even-ones-dfa");
+    await expect(states).toHaveCount(2);
     await states.first().click();
     await expect(states.first()).toHaveAttribute("aria-pressed", "true");
     await page.getByRole("tab", { name: "Simulation" }).click();
-    await page.getByRole("button", { name: "Alle testen" }).click();
-    await expect(page.getByText(/^Testsuite: /)).toBeVisible();
+    await page.getByRole("button", { name: "Beispielwörter testen" }).click();
+    await expect(page.getByText(/^Wörter zum Beispiel /)).toBeVisible();
     await page.getByRole("tab", { name: "Grammatik" }).click();
     const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
     await grammar.fill("S -> b S | ε\n");
@@ -418,7 +458,8 @@ test.describe("Automata editor — drawing and editing", () => {
     await page.getByRole("tab", { name: "Grammatik" }).click();
     await expect(grammar).not.toHaveValue("S -> b S | ε\n");
     await page.getByRole("tab", { name: "Simulation" }).click();
-    await expect(page.getByText(/^Testsuite: /)).toHaveCount(0);
+    await expect(page.getByText(/^Wörter zum Beispiel /)).toHaveCount(0);
+    await expect(page.getByLabel(PRESETS)).toHaveValue("");
   });
 
   for (const { moduleKind, document, away, button, target } of [
@@ -497,6 +538,179 @@ test.describe("Automata editor — drawing and editing", () => {
     await page.keyboard.press("Tab");
     await expect(viewport.locator("svg")).toHaveAttribute("aria-label", /NFA/);
     await expect(redoButton(page)).toHaveAttribute("aria-disabled", "false");
+  });
+
+  test("results disappear when the automaton changes, but not when it is only moved", async ({
+    page,
+  }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    await page.getByRole("tab", { name: "Umwandlung" }).click();
+    const compare = page.getByRole("button", { name: /^Mit Beispiel .* vergleichen/ });
+    // Without an example there is nothing to compare with
+    await expect(page.getByRole("button", { name: /^NEA → DEA/ })).toBeVisible();
+    await expect(compare).toHaveCount(0);
+
+    await page.getByLabel(PRESETS).selectOption("even-ones-dfa");
+    await compare.click();
+    const proof = page.getByText("Äquivalenz bewiesen: L(A) = L(B)");
+    await expect(proof).toBeVisible();
+    const q0 = viewport.locator(stateNamed("q0"));
+    const [x] = await documentPosition(viewport, "q0");
+    await q0.press("ArrowRight");
+    await expect.poll(async () => (await documentPosition(viewport, "q0"))[0]).toBe(x! + 10);
+    await expect(proof).toBeVisible();
+
+    await page.getByRole("button", { name: "Akzeptierend", exact: true }).click();
+    await expect(proof).toHaveCount(0);
+    await compare.click();
+    await expect(page.getByText("Nicht äquivalent")).toBeVisible();
+
+    await page.getByRole("tab", { name: "Simulation" }).click();
+    await page.getByRole("button", { name: "Beispielwörter testen" }).click();
+    const report = page.getByText(/^Wörter zum Beispiel /);
+    await expect(report).toBeVisible();
+    await page.getByRole("button", { name: "Akzeptierend", exact: true }).click();
+    await expect(report).toHaveCount(0);
+  });
+
+  test("a new task starts empty and keeps a grammar that is not finished yet", async ({ page }) => {
+    const task = await openTask(page, []);
+    const states = page.locator('g[role="button"][aria-label^="Zustand "]');
+    await expect(page.getByText("Noch leer. Lege mit „+ Zustand“ den ersten Zustand an.")).toBeVisible();
+    await expect(states).toHaveCount(0);
+    await page.getByRole("button", { name: "+ Zustand" }).click();
+    await expect(page.locator(`${stateNamed("q0")}[aria-label*="Startzustand"]`)).toBeVisible();
+
+    // Letters in the middle of the text must not send the cursor to the end
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
+    await grammar.fill("# meine Grammatik\nS -> |");
+    await grammar.press("ControlOrMeta+Home");
+    await page.keyboard.press("End");
+    await page.keyboard.type(" für Einsen", { delay: 0 });
+    const text = "# meine Grammatik für Einsen\nS -> |";
+    await expect(grammar).toHaveValue(text);
+    await expect(page.getByRole("alert")).toContainText("Leere Alternative");
+    await expect
+      .poll(async () => (JSON.parse(await task.readFile()) as { grammarText?: string }).grammarText)
+      .toBe(text);
+
+    await task.reopen();
+    await expect(states).toHaveCount(1);
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    await expect(grammar).toHaveValue(text);
+
+    // Conversions keep the text as well
+    await page.getByRole("tab", { name: "Umwandlung" }).click();
+    await page.getByRole("button", { name: /^NEA → DEA/ }).click();
+    await expect(page.getByText(/^Potenzmengenkonstruktion erfolgreich/)).toBeVisible();
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    await expect(grammar).toHaveValue(text);
+  });
+
+  test("a file that cannot be read is only replaced on request", async ({ page }) => {
+    const broken = JSON.stringify({
+      schema: "oide.automata.v1",
+      kind: "nea",
+      alphabet: ["a"],
+      states: [{ id: "z0", label: "z0", x: 100, y: 100, isStart: true, isAccepting: true }],
+      transitions: [],
+    });
+    const task = await openTask(page, [{ path: "automaton.json", content: broken }]);
+    const notice = page.getByRole("alert").filter({ hasText: "keinen lesbaren Automaten" });
+    await expect(notice).toContainText("Ungültiger Automatentyp");
+    await expect(page.locator('g[role="button"][aria-label^="Zustand "]')).toHaveCount(0);
+    const addState = page.getByRole("button", { name: "+ Zustand" });
+    await expect(addState).toBeDisabled();
+    await expect(page.getByLabel(PRESETS)).toBeDisabled();
+    expect(await task.readFile()).toBe(broken);
+
+    await notice.getByRole("button", { name: "Datei ersetzen und neu beginnen" }).click();
+    await expect(notice).toHaveCount(0);
+    await addState.click();
+    await expect(page.locator(stateNamed("q0"))).toBeVisible();
+    await undoButton(page).click();
+    await undoButton(page).click();
+    await expect(notice).toBeVisible();
+    await redoButton(page).click();
+    await redoButton(page).click();
+    await expect(page.locator(stateNamed("q0"))).toBeVisible();
+  });
+
+  test("a change that makes the automaton too large to be opened again is not made", async ({
+    page,
+  }) => {
+    // Seventh symbol from the end is 1: its DFA has 128 states
+    const nfa = {
+      schema: "oide.automata.v1",
+      kind: "nfa",
+      alphabet: ["0", "1"],
+      states: Array.from({ length: 8 }, (_, i) => ({
+        id: `q${i}`,
+        label: `q${i}`,
+        x: 100 + i * 90,
+        y: 100,
+        isStart: i === 0,
+        isAccepting: i === 7,
+      })),
+      transitions: [
+        { id: "a", from: "q0", to: "q0", symbol: "0" },
+        { id: "b", from: "q0", to: "q0", symbol: "1" },
+        { id: "c", from: "q0", to: "q1", symbol: "1" },
+        ...[1, 2, 3, 4, 5, 6].flatMap((i) =>
+          ["0", "1"].map((symbol) => ({
+            id: `t${i}-${symbol}`,
+            from: `q${i}`,
+            to: `q${i + 1}`,
+            symbol,
+          })),
+        ),
+      ],
+    };
+    const content = JSON.stringify(nfa);
+    const task = await openTask(page, [{ path: "automaton.json", content }]);
+    const states = page.locator('g[role="button"][aria-label^="Zustand "]');
+    await page.getByRole("tab", { name: "Umwandlung" }).click();
+    await page.getByRole("button", { name: /^NEA → DEA/ }).click();
+    const refusal = "Änderung nicht übernommen: Zu viele Zustände (128 > 64).";
+    await expect(page.getByRole("alert").filter({ hasText: refusal })).toBeVisible();
+    await expect(page.getByLabel("Automaten-Diagnose")).toContainText(refusal);
+    await expect(page.getByText(/^Potenzmengenkonstruktion erfolgreich/)).toHaveCount(0);
+    await expect(states).toHaveCount(8);
+    await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+
+    // The next change works and takes the message away
+    await page.getByRole("button", { name: "+ Zustand" }).click();
+    await expect(states).toHaveCount(9);
+    await expect(page.getByText(refusal)).toHaveCount(0);
+    await expect
+      .poll(async () => (JSON.parse(await task.readFile()) as typeof nfa).states.length)
+      .toBe(9);
+  });
+
+  test("an exam offers neither conversions nor examples", async ({ page }) => {
+    const content = JSON.stringify({
+      schema: "oide.automata.v1",
+      kind: "nfa",
+      alphabet: ["a"],
+      states: [{ id: "q0", label: "q0", x: 100, y: 100, isStart: true, isAccepting: true }],
+      transitions: [{ id: "t0", from: "q0", to: "q0", symbol: "a" }],
+    });
+    await openTask(page, [{ path: "automaton.json", content }], "exam");
+    await expect(page.getByRole("status", { name: "Prüfungsmodus" })).toBeVisible();
+    await expect(page.locator(stateNamed("q0"))).toBeVisible();
+    await expect(page.getByLabel(PRESETS)).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Umwandlung" })).toHaveCount(0);
+    await expect(page.getByLabel("Eingabewort für Simulation")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Beispielwörter testen" })).toHaveCount(0);
+
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
+    // The grammar of the automaton would be the solution
+    await expect(grammar).toHaveValue("");
+    await expect(page.getByRole("button", { name: /Automat (erzeugen|aktualisieren)/ })).toHaveCount(0);
+    await grammar.fill("S -> a S | ε");
+    await expect(page.getByText(/^Gültige rechtslineare Grammatik/)).toBeVisible();
   });
 
   test.describe("Touch", () => {

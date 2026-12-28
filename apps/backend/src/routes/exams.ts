@@ -270,38 +270,6 @@ function parseExamSettings(raw: string): ExamSettingsJson {
   return {};
 }
 
-function defaultExamStarterFiles(
-  kind: ModuleKind,
-): Array<{ readonly path: string; readonly content: string }> {
-  switch (kind) {
-    case "java":
-      return [
-        {
-          path: "Main.java",
-          content:
-            "public class Main {\n    public static void main(String[] args) {\n        \n    }\n}\n",
-        },
-      ];
-    case "python":
-      return [{ path: "main.py", content: "# Exam starter\n" }];
-    case "sql":
-      return [{ path: "query.sql", content: "-- Exam SQL starter\n" }];
-    case "web":
-      return [
-        {
-          path: "index.html",
-          content: "<!DOCTYPE html>\n<html>\n<body>\n</body>\n</html>\n",
-        },
-      ];
-    case "struktogramm":
-      return [{ path: "diagram.json", content: "{}\n" }];
-    case "automata":
-      return [{ path: "automaton.json", content: "{}\n" }];
-    case "blocks":
-      return [{ path: "blocks.json", content: "{}\n" }];
-  }
-}
-
 function formatExamResponse(exam: ExamRow, includeStaffFields: boolean) {
   const settings = parseExamSettings(exam.settings_json);
   return {
@@ -1119,30 +1087,21 @@ export function registerExamRoutes(
               is_locked: number;
             }>;
           });
-          starterFiles =
-            clonedFiles.length > 0
-              ? clonedFiles.map((f) => ({
-                  path: f.path,
-                  content: f.content_text,
-                  mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
-                }))
-              : defaultExamStarterFiles(exam.kind);
+          starterFiles = clonedFiles.map((f) => ({
+            path: f.path,
+            content: f.content_text,
+            mode: f.is_locked === 1 ? ("readonly" as const) : ("editable" as const),
+          }));
           originSource = "predecessor";
           sourceSpec = {
             kind: "student_workspace",
             sourceWorkspaceId,
           };
         } else {
-          starterFiles =
-            settings.starterFiles !== undefined && settings.starterFiles.length > 0
-              ? settings.starterFiles
-              : defaultExamStarterFiles(exam.kind);
+          starterFiles = settings.starterFiles ?? [];
         }
       } else {
-        starterFiles =
-          settings.starterFiles !== undefined && settings.starterFiles.length > 0
-            ? settings.starterFiles
-            : defaultExamStarterFiles(exam.kind);
+        starterFiles = settings.starterFiles ?? [];
       }
       const initialFiles = initialWorkspaceFiles(exam.kind, starterFiles);
       if (!hasEditableProgram(exam.kind, initialFiles)) {

@@ -1,4 +1,5 @@
 import type { TargetRefV1 } from "@oide/contracts";
+import { completeBlankDocument, EMPTY_AUTOMATON } from "../meta/index.js";
 
 /**
  * Canonical empty-word / epsilon symbol used in `AutomatonTransition.symbol`.
@@ -169,28 +170,6 @@ export function formatTransitionSymbol(symbol: string): string {
 }
 
 /**
- * Creates a clean default 2-state DFA document (even number of '1's over {0, 1}).
- */
-export function createEmptyAutomatonDocument(kind: AutomatonKind = "dfa"): AutomatonDocument {
-  return {
-    schema: "oide.automata.v1",
-    kind,
-    alphabet: ["0", "1"],
-    states: [
-      { id: "q0", label: "q0", x: 180, y: 180, isStart: true, isAccepting: true },
-      { id: "q1", label: "q1", x: 400, y: 180, isStart: false, isAccepting: false },
-    ],
-    transitions: [
-      { id: "t0", from: "q0", to: "q0", symbol: "0" },
-      { id: "t1", from: "q0", to: "q1", symbol: "1" },
-      { id: "t2", from: "q1", to: "q1", symbol: "0" },
-      { id: "t3", from: "q1", to: "q0", symbol: "1" },
-    ],
-    meta: { title: "Gerade Anzahl Einsen (DEA)" },
-  };
-}
-
-/**
  * Computes deterministic circular/grid layout coordinates for a list of states.
  */
 export function computeAutoLayoutPositions(
@@ -237,7 +216,7 @@ export function computeAutoLayoutPositions(
  * Safely parses a JSON string into a canonical `AutomatonDocument`.
  */
 export function parseAutomatonDocument(raw: string): ParseAutomatonResult {
-  const fallback = createEmptyAutomatonDocument("dfa");
+  const fallback = EMPTY_AUTOMATON;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -378,6 +357,14 @@ export function parseAutomatonDocument(raw: string): ParseAutomatonResult {
 }
 
 /**
+ * Reads the file of a learner: a blank one is an empty automaton. If the file cannot be read,
+ * `fallback` is only a stand-in for the views and must never be saved.
+ */
+export function openAutomatonDocument(raw: string): ParseAutomatonResult {
+  return parseAutomatonDocument(completeBlankDocument("automata", raw));
+}
+
+/**
  * Serializes an `AutomatonDocument` to deterministic pretty-printed JSON.
  */
 export function serializeAutomatonDocument(doc: AutomatonDocument): string {
@@ -393,15 +380,18 @@ export function hasAutomatonOptOut(raw: string): boolean {
 }
 
 /**
- * Toggles Beamer showcase opt-out in a serialized `AutomatonDocument`.
+ * Toggles Beamer showcase opt-out in a serialized `AutomatonDocument`. A file that cannot be read
+ * stays as it is.
  */
 export function setAutomatonOptOut(raw: string, optOut: boolean): string {
-  const parsed = parseAutomatonDocument(raw);
-  const base = parsed.ok ? parsed.doc : parsed.fallback;
+  const opened = openAutomatonDocument(raw);
+  if (!opened.ok) {
+    return raw;
+  }
   const next: AutomatonDocument = {
-    ...base,
+    ...opened.doc,
     meta: {
-      ...(base.meta ?? {}),
+      ...(opened.doc.meta ?? {}),
       showcaseOptOut: optOut,
     },
   };
@@ -928,6 +918,12 @@ const LIMIT_ERROR_CODES = new Set<string>([
   "transition_limit_exceeded",
   "alphabet_limit_exceeded",
 ]);
+
+/** The message if `doc` is too large to be opened again. Such an automaton must not be saved. */
+export function findSizeLimitError(doc: AutomatonDocument): string | null {
+  const limitErr = validateAutomatonDocument(doc).find((d) => LIMIT_ERROR_CODES.has(d.code));
+  return limitErr?.messageDe ?? null;
+}
 
 function checkStructuralValidity(
   doc: AutomatonDocument,

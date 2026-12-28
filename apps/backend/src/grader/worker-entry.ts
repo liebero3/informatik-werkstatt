@@ -17,11 +17,11 @@
 import {
   checkEquivalence,
   evaluateWordTests,
+  openAutomatonDocument,
   parseAutomatonDocument,
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
 import { openBlockProgram, runBlocksProgram } from "@oide/edu-modules/blocks/core";
-import { isBlankDocument } from "@oide/edu-modules/meta";
 import { runPython, type PythonRunResult } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
@@ -809,17 +809,20 @@ function gradeAutomata(request: AutomataGradeRequest, startedAt: number): Unifie
       ...outcome,
       durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     });
-  if (typeof request.studentDoc === "string" && isBlankDocument(request.studentDoc)) {
-    return withoutTests({
-      summary:
-        "Du hast noch keinen eigenen Automaten gespeichert. Zeichne ihn und prüfe dann noch einmal.",
-    });
-  }
-  const studentParsed = resolveAutomatonDoc(request.studentDoc);
+  const studentParsed =
+    typeof request.studentDoc === "string"
+      ? openAutomatonDocument(request.studentDoc)
+      : resolveAutomatonDoc(request.studentDoc);
   if (!studentParsed.ok) {
     return withoutTests({
       summary: "Dein Automat konnte nicht gelesen werden.",
       diagnostics: [{ severity: "error", message: studentParsed.error }],
+    });
+  }
+  if (studentParsed.doc.states.length === 0) {
+    return withoutTests({
+      summary:
+        "Du hast noch keinen eigenen Automaten gespeichert. Zeichne ihn und prüfe dann noch einmal.",
     });
   }
 
