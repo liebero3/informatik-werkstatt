@@ -560,7 +560,13 @@ describe("Security, Correctness & Review Regression Tests", () => {
     expect(parsed.isValid).toBe(true);
 
     expect(() => grammarToNfa(parsed)).toThrowError(GrammarStateLimitError);
-    expect(() => grammarToNfa(parsed)).toThrowError(/state_limit_exceeded/);
+    expect(() => grammarToNfa(parsed)).toThrowError(
+      expect.objectContaining({
+        code: "state_limit_exceeded",
+        // Shown to learners as it is
+        message: "Die Grammatik braucht zu viele Zustände (66 > 64).",
+      }),
+    );
   });
 
   it("emits exactly one grammar_rule_limit_exceeded diagnostic when exceeding MAX_GRAMMAR_RULES", () => {

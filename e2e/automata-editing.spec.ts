@@ -773,6 +773,30 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(report).toBeVisible();
   });
 
+  test("the reason for a failed conversion goes away with the next step", async ({ page }) => {
+    await openTask(page, []);
+    const alerts = page.getByRole("alert");
+    await page.getByRole("tab", { name: "Umwandlung" }).click();
+    await page.getByRole("button", { name: /^NEA → DEA/ }).click();
+    await expect(alerts).toHaveText("Der Automat enthält keine Zustände.");
+    await page.getByRole("button", { name: /^Automat → Reguläre Grammatik/ }).click();
+    const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
+    await expect(grammar).toBeVisible();
+    await expect(alerts).toHaveCount(0);
+
+    const convert = page.getByRole("button", { name: /Grammatik → / });
+    const names = Array.from({ length: 65 }, (_, i) => `N${i}`);
+    await grammar.fill(names.map((name, i) => `${name} -> a ${names[i + 1] ?? "N0"}`).join("\n"));
+    await convert.click();
+    await expect(alerts).toHaveCount(1);
+    await expect(alerts).toContainText("64");
+    const letters = Array.from({ length: 65 }, (_, i) => String.fromCodePoint(0x4e00 + i));
+    await grammar.fill(`S -> ${letters.join(" | ")}`);
+    await expect(alerts).toHaveCount(0);
+    await convert.click();
+    await expect(alerts).toHaveText("Änderung nicht übernommen: Zu viele Alphabetsymbole (65 > 64).");
+  });
+
   test("an exam offers neither conversions nor examples", async ({ page }) => {
     const content = JSON.stringify({
       schema: "oide.automata.v1",

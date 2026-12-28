@@ -106,7 +106,6 @@ interface Results {
   readonly equivalence: EquivalenceCheckResult | null;
   readonly partition: readonly (readonly string[])[] | null;
   readonly message: string | null;
-  readonly error: string | null;
 }
 
 const NO_RESULTS: Results = {
@@ -115,7 +114,6 @@ const NO_RESULTS: Results = {
   equivalence: null,
   partition: null,
   message: null,
-  error: null,
 };
 
 /** Everything that decides how the automaton works, so not where its states are drawn. */
@@ -350,9 +348,9 @@ export function AutomataWorkspaceView({
     [doc, examMode],
   );
 
-  /** Why the last change was not made. Shown until another change works. */
-  const [refusal, setRefusal] = useState<string | null>(null);
-  useLayoutEffect(() => setRefusal(null), [source]);
+  /** Why the last step did not work. Shown until the next one works. */
+  const [failure, setFailure] = useState<string | null>(null);
+  useLayoutEffect(() => setFailure(null), [examMode, source]);
 
   const [history, setHistory] = useState(EMPTY_HISTORY);
   const presetSwitchesRef = useRef<readonly PresetSwitch[]>([]);
@@ -399,11 +397,12 @@ export function AutomataWorkspaceView({
         return null;
       }
       if (nextSource === serializeAutomatonDocument(doc)) {
+        setFailure(null);
         return source;
       }
       const sizeError = findSizeLimitError(next);
       if (sizeError !== null) {
-        setRefusal(`Änderung nicht übernommen: ${sizeError}`);
+        setFailure(`Änderung nicht übernommen: ${sizeError}`);
         return null;
       }
       setHistory((prev) => recordStep(prev, source, nextSource, mergeKey));
@@ -815,7 +814,7 @@ export function AutomataWorkspaceView({
   const handleNfaToDfa = useCallback(() => {
     const res = nfaToDfa(doc);
     if (!res.ok) {
-      showResults(doc, { message: null, error: res.messageDe });
+      setFailure(res.messageDe);
       return;
     }
     if (emitDoc(withGrammarOf(doc, res.dfa)) === null) {
@@ -824,14 +823,13 @@ export function AutomataWorkspaceView({
     showResults(res.dfa, {
       partition: null,
       message: `Potenzmengenkonstruktion erfolgreich: ${res.dfa.states.length} DEA-Zustände erzeugt.`,
-      error: null,
     });
   }, [doc, emitDoc, showResults]);
 
   const handleMinimizeDfa = useCallback(() => {
     const res = minimizeDfa(doc);
     if (!res.ok) {
-      showResults(doc, { message: null, error: res.messageDe });
+      setFailure(res.messageDe);
       return;
     }
     if (emitDoc(withGrammarOf(doc, res.dfa)) === null) {
@@ -840,14 +838,13 @@ export function AutomataWorkspaceView({
     showResults(res.dfa, {
       partition: res.partitionLabels,
       message: `Hopcroft-Minimierung erfolgreich: ${res.dfa.states.length} minimale Äquivalenzklassen.`,
-      error: null,
     });
   }, [doc, emitDoc, showResults]);
 
   const handleCheckEquivalence = useCallback(() => {
     if (activePreset !== null) {
-      const equivalence = checkEquivalence(doc, activePreset.referenceDocument);
-      showResults(doc, { equivalence, error: null });
+      setFailure(null);
+      showResults(doc, { equivalence: checkEquivalence(doc, activePreset.referenceDocument) });
     }
   }, [activePreset, doc, showResults]);
 
@@ -880,15 +877,15 @@ export function AutomataWorkspaceView({
       setStepIndex(0);
       showResults(generatedNfa, {
         message: `ε-NEA mit ${generatedNfa.states.length} Zuständen aus der Grammatik erzeugt.`,
-        error: null,
       });
     } catch (err) {
-      showResults(doc, { error: err instanceof Error ? err.message : String(err) });
+      setFailure(err instanceof Error ? err.message : String(err));
     }
   }, [doc, emitDoc, grammarText, parsedGrammar, showResults]);
 
   const handleRunBatchTests = useCallback(() => {
     if (activePreset !== null) {
+      setFailure(null);
       showResults(doc, { batchReport: evaluateWordTests(doc, activePreset.tests) });
     }
   }, [activePreset, doc, showResults]);
@@ -1187,23 +1184,20 @@ export function AutomataWorkspaceView({
     [activeStateSet, currentStep?.nextSymbol, doc.kind, doc.states, doc.transitions, stateById, tableSymbols],
   );
 
-  /** Why a conversion did not work, next to the buttons that start one. */
-  const failures = useMemo(
+  /** Next to the buttons, because the panel covers the drawing on small screens. */
+  const failureCard = useMemo(
     () =>
-      [results.error, refusal].map((error) =>
-        error !== null ? (
-          <div
-            key={error}
-            role="alert"
-            class="oide-card oide-card--error"
-            style={{ display: "flex", alignItems: "center", gap: "6px" }}
-          >
-            <CloseIcon size={13} />
-            <span>{error}</span>
-          </div>
-        ) : null,
-      ),
-    [refusal, results.error],
+      failure !== null ? (
+        <div
+          role="alert"
+          class="oide-card oide-card--error"
+          style={{ display: "flex", alignItems: "center", gap: "6px" }}
+        >
+          <CloseIcon size={13} />
+          <span>{failure}</span>
+        </div>
+      ) : null,
+    [failure],
   );
 
   const renderTransformTab = useCallback(
@@ -1253,14 +1247,14 @@ export function AutomataWorkspaceView({
           </button>
         </div>
 
-        {results.message !== null ? (
+        {results.message !== null && failure === null ? (
           <div role="status" class="oide-card oide-card--ok" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
             <CheckIcon size={13} />
             <span>{results.message}</span>
           </div>
         ) : null}
 
-        {failures}
+        {failureCard}
 
         {results.partition !== null ? (
           <div style={{ fontSize: "0.84rem" }}>
@@ -1322,7 +1316,8 @@ export function AutomataWorkspaceView({
     ),
     [
       activePreset,
-      failures,
+      failure,
+      failureCard,
       handleAutomatonToGrammar,
       handleCheckEquivalence,
       handleMinimizeDfa,
@@ -1368,7 +1363,7 @@ export function AutomataWorkspaceView({
           </div>
         ) : null}
 
-        {failures}
+        {failureCard}
 
         {hasOwnGrammar ? (
           <p style={{ margin: 0, fontSize: "0.83rem", color: "var(--oide-fg-muted)" }}>
@@ -1417,7 +1412,7 @@ export function AutomataWorkspaceView({
     ),
     [
       examMode,
-      failures,
+      failureCard,
       grammarText,
       handleAutomatonToGrammar,
       handleBlur,
@@ -1832,7 +1827,7 @@ export function AutomataWorkspaceView({
       ) : null}
 
       {/* Validation diagnostics bar */}
-      {diagnostics.length > 0 || refusal !== null ? (
+      {diagnostics.length > 0 || failure !== null ? (
         <div
           role="status"
           aria-label="Automaten-Diagnose"
@@ -1846,7 +1841,7 @@ export function AutomataWorkspaceView({
             fontSize: "0.82rem",
           }}
         >
-          {refusal !== null ? <div style={{ color: "var(--oide-danger)" }}>{refusal}</div> : null}
+          {failure !== null ? <div style={{ color: "var(--oide-danger)" }}>{failure}</div> : null}
           {doc.states.length === 0
             ? "Noch leer. Lege mit „+ Zustand“ den ersten Zustand an."
             : diagnostics.map((d) => (
