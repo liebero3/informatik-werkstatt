@@ -3853,6 +3853,7 @@ function IdeApp() {
     setHistoryModalOpen(true);
     setHistoryListState("loading");
     setHistoryListError(null);
+    setHistoryCreateError(null);
     await saveEngine.flushAll().catch(() => {});
     if (activeWorkspaceIdRef.current !== targetWsId) {
       return;
@@ -8227,19 +8228,7 @@ function IdeApp() {
                 Nur in dieser Sitzung
               </span>
             ) : (
-              <>
-                <span>{saveIndicatorLabel(saveState)}</span>
-                {saveState === "error" || saveState === "conflict" ? (
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--ghost oide-btn--compact"
-                    style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "11.5px" }}
-                    onClick={() => void handleManualSave()}
-                  >
-                    {saveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern"}
-                  </button>
-                ) : null}
-              </>
+              <span>{saveIndicatorLabel(saveState)}</span>
             )}
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
@@ -8249,6 +8238,14 @@ function IdeApp() {
             ) : null}
           </>
         }
+        {...(activeWorkspace !== null && (saveState === "error" || saveState === "conflict")
+          ? {
+              statusAction: {
+                labelDe: saveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern",
+                onSelect: () => void handleManualSave(),
+              },
+            }
+          : {})}
         onBugReportClick={() => setBugModalOpen(true)}
         onSharedWipeClick={() => leaveWorkspace(handleSharedWipe)}
       />

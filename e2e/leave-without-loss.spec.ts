@@ -155,13 +155,21 @@ test.describe("No way out of a task loses text", () => {
     await expect(history.getByText("Entscheide zuerst mit „Fassungen vergleichen“")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(history).toHaveCount(0);
-    await statusBar(page).getByRole("button", { name: "Fassungen vergleichen" }).click();
+
+    // On a phone there is no status bar. The comparison opens without a connection as well.
+    await page.route(SAVE_URL, (route) => route.abort("internetdisconnected"));
     await page.setViewportSize(VIEWPORTS.smallPhone);
+    await assertNoHorizontalOverflow(page, "conflict banner");
+    await page.getByRole("button", { name: "Fassungen vergleichen" }).click();
+    await expect(conflictDialog(page)).toBeVisible();
     await assertNoHorizontalOverflow(page, "conflict dialog");
+    await page.keyboard.press("Escape");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await statusBar(page).getByRole("button", { name: "Fassungen vergleichen" }).click();
+    await page.unroute(SAVE_URL);
     await conflictDialog(page).getByRole("button", { name: /meine als Kopie/ }).click();
     await expect(conflictDialog(page)).toHaveCount(0);
     await expect(editorText(page)).toContainText("ANDERS");
-    await page.setViewportSize(VIEWPORTS.desktop);
     await typeAtStart(page, "WEITER");
     await expect(saveState(page, "Gespeichert")).toBeVisible();
     const contents = (await other.readFiles()).map((file) => file.content);
@@ -183,6 +191,13 @@ test.describe("No way out of a task loses text", () => {
     const other = await otherDevice(page, title);
     expect((await other.readSnapshots()).join()).not.toContain("Fertig");
 
+    // An old refusal is gone when the history is opened again.
+    await page.keyboard.press("Escape");
+    await expect(history).toHaveCount(0);
+    await openHistory(page);
+    await expect(history).toBeVisible();
+    await expect(history.getByRole("alert")).toHaveCount(0);
+    await name.fill("Fertig");
     await page.unroute(SAVE_URL);
     await name.press("Enter");
     await expect(name).toHaveValue("");

@@ -578,6 +578,8 @@ export interface WorkbenchShellProps {
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
   readonly bottomRight?: ComponentChildren;
+  /** What to do about the status in `bottomRight`; compact viewports show it in their banner. */
+  readonly statusAction?: { readonly labelDe: string; readonly onSelect: () => void };
   readonly topBanner?: ComponentChildren;
   readonly onBugReportClick?: () => void;
   readonly onSharedWipeClick?: () => void;
@@ -800,6 +802,7 @@ export function WorkbenchShell({
   drawerContent,
   bottomLeft,
   bottomRight,
+  statusAction,
   topBanner,
   onBugReportClick,
   onSharedWipeClick,
@@ -1501,6 +1504,15 @@ export function WorkbenchShell({
           <span class="oide-mobile-status-banner-text">
             {compactStatus.details.join(" · ") || compactStatus.label}
           </span>
+          {statusAction !== undefined && (
+            <button
+              type="button"
+              class="oide-btn oide-btn--primary oide-btn--compact"
+              onClick={statusAction.onSelect}
+            >
+              {statusAction.labelDe}
+            </button>
+          )}
           {config.showBugButton && onBugReportClick !== undefined && (
             <button
               type="button"
@@ -1866,6 +1878,16 @@ export function WorkbenchShell({
         <div class="oide-statusbar-left">{bottomLeft}</div>
         <div class="oide-statusbar-right">
           {bottomRight}
+          {statusAction !== undefined && (
+            <button
+              type="button"
+              class="oide-btn oide-btn--ghost oide-btn--compact"
+              style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "11.5px" }}
+              onClick={statusAction.onSelect}
+            >
+              {statusAction.labelDe}
+            </button>
+          )}
           {config.showBugButton && onBugReportClick !== undefined && (
             <button
               type="button"

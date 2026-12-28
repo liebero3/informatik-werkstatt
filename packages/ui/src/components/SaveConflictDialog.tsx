@@ -9,7 +9,7 @@ export type SaveConflictChoice = "mine" | "other" | "both";
 
 export interface SaveConflictDialogProps {
   readonly filePath: string;
-  /** Both versions to compare; `null` for blocks and automata, whose data nobody can read. */
+  /** Both versions to compare; `null` for blocks and diagrams, whose data nobody can read. */
   readonly texts: { readonly own: string; readonly other: string } | null;
   /** Set for text that was found in this browser when the task was opened. */
   readonly ownTime?: string;

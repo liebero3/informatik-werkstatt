@@ -1333,6 +1333,32 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
+  it("keeps a conflict when sending the text once more fails", async () => {
+    let isOnline = true;
+    const onError = vi.fn();
+    const { engine, requests } = setupEngine(
+      async () => {
+        if (!isOnline) {
+          throw new TypeError("Failed to fetch");
+        }
+        return jsonResponse(
+          { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+          409,
+        );
+      },
+      { onError },
+    );
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushAll("ws");
+    isOnline = false;
+    expect((await engine.flushAll("ws")).conflictFileIds).toEqual(["f"]);
+    expect(engine.getFailureKind("ws")).toBe("conflict");
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests).toHaveLength(2);
+    engine.dispose();
+  });
+
   it("asks before leaving during a conflict, but does not send the refused text again", async () => {
     const { engine, requests, pageEvents } = setupEngine(async () =>
       jsonResponse(

@@ -569,7 +569,7 @@ export function SnapshotHistoryModal({
         {hasUnsavedChanges && !readOnly && (
           <div class="oide-notice" role="status" style={{ marginBottom: "8px" }}>
             {hasConflict
-              ? "Es gibt zwei Fassungen von deinem Text. Entscheide zuerst mit „Fassungen vergleichen“ in der Statusleiste, welche gelten soll."
+              ? "Es gibt zwei Fassungen von deinem Text. Entscheide zuerst mit „Fassungen vergleichen“, welche gelten soll."
               : "Es gibt noch unbestätigte lokale Änderungen. Bitte zuerst speichern, bevor ein Stand wiederhergestellt wird."}
           </div>
         )}

@@ -1039,6 +1039,9 @@ export class SaveEngine {
     // Called after the loop, so listeners find the final state and can start a new save.
     let reportResult = (): void => {};
     const failWith = (error: unknown, isTemporary: boolean, httpStatus?: number): void => {
+      if (state.lastFailureKind === "conflict") {
+        return; // The server still has another version, so the decision is still due.
+      }
       state.lastFailureKind = "error";
       if (isTemporary) {
         this.planRetry(state);

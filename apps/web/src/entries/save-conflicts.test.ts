@@ -194,7 +194,8 @@ describe("toReadableText", () => {
     expect(toReadableText("web", content)).toBe("index.html:\n<h1>\nHallo\n\nstyle.css:\nh1 {}");
   });
 
-  it("offers nothing to read for blocks and automata", () => {
+  it("offers nothing to read for diagrams, blocks and automata", () => {
+    expect(toReadableText("struktogramm", "{}")).toBeNull();
     expect(toReadableText("blocks", "{}")).toBeNull();
     expect(toReadableText("automata", "{}")).toBeNull();
     expect(toReadableText("python", "x = 1")).toBe("x = 1");

@@ -183,21 +183,21 @@ export async function resolveSaveConflict(options: ResolveConflictOptions): Prom
   return true;
 }
 
-/** Kinds whose files are plain text, so that a copy can be opened and read as well. */
-const PLAIN_TEXT_MODULES: ReadonlySet<ModuleKind> = new Set([
+/** Kinds that can open the copy of a file as well. */
+const MODULES_WITH_COPIES: ReadonlySet<ModuleKind> = new Set([
   "java",
   "python",
   "sql",
   "struktogramm",
 ]);
 
-/** What learners know as their text; `null` if there is none, as with blocks and automata. */
+/** What learners know as their text; `null` if there is none, as with blocks and diagrams. */
 export function toReadableText(moduleKind: ModuleKind, content: string): string | null {
-  if (PLAIN_TEXT_MODULES.has(moduleKind)) {
-    return content;
-  }
-  if (MODULES_WITHOUT_TEXT.has(moduleKind)) {
+  if (MODULES_WITHOUT_TEXT.has(moduleKind) || moduleKind === "struktogramm") {
     return null;
+  }
+  if (moduleKind !== "web") {
+    return content;
   }
   // The pages of a web project are stored together in one file.
   const pages = buildSearchableProjectFiles({
@@ -309,7 +309,7 @@ export function SaveConflictPanel({
     <SaveConflictDialog
       filePath={filePath}
       texts={own !== null && other !== null ? { own, other } : null}
-      canKeepBoth={PLAIN_TEXT_MODULES.has(moduleKind)}
+      canKeepBoth={MODULES_WITH_COPIES.has(moduleKind)}
       {...(known !== undefined ? { ownTime: known.ownTime, otherTime: known.otherTime } : {})}
       busy={busy}
       error={error}
