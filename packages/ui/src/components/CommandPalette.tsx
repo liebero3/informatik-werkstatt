@@ -294,8 +294,13 @@ export function groupCommandPaletteItems(
  * Zero-dependency accessible Command Palette (`Strg+K` / `⌘K`) with fuzzy
  * German/English search, grouped commands, keyboard navigation, and focus restoration.
  */
-export function CommandPalette({
-  open,
+export function CommandPalette({ open, ...props }: CommandPaletteProps) {
+  // Starts anew each time it opens. Clearing the last search afterwards would also clear what has
+  // been typed until then, and Enter would run another command.
+  return open ? <OpenCommandPalette {...props} /> : null;
+}
+
+function OpenCommandPalette({
   items,
   recentIds,
   examMode = false,
@@ -305,7 +310,7 @@ export function CommandPalette({
   placeholder = "Datei, Aufgabe oder Befehl suchen…",
   onClose,
   onOpenShortcuts,
-}: CommandPaletteProps) {
+}: Omit<CommandPaletteProps, "open">) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -328,18 +333,10 @@ export function CommandPalette({
     [filtered],
   );
 
-  useDialogFocusTrap(open, dialogRef, {
+  useDialogFocusTrap(true, dialogRef, {
     initialFocusRef: inputRef,
     onEscape: () => onCloseRef.current(),
   });
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    setQuery("");
-    setActiveIndex(0);
-  }, [open]);
 
   useEffect(() => {
     if (activeIndex >= orderedItems.length) {
@@ -350,26 +347,16 @@ export function CommandPalette({
   const activeItem = orderedItems[activeIndex];
 
   useEffect(() => {
-    if (!open || activeItem === undefined || typeof document === "undefined") {
+    if (activeItem === undefined || typeof document === "undefined") {
       return;
     }
     const activeEl = document.getElementById(`oide-palette-opt-${activeItem.id}`);
     if (activeEl !== null && typeof activeEl.scrollIntoView === "function") {
       activeEl.scrollIntoView({ block: "nearest" });
     }
-  }, [activeItem, open]);
-
-  if (!open) {
-    return null;
-  }
+  }, [activeItem]);
 
   const handleKeyDown = (event: KeyboardEvent) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onClose();
-      return;
-    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (orderedItems.length > 0) {
