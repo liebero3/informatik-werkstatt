@@ -162,8 +162,7 @@ const NAME_GAP_RE = new RegExp(
     String.raw`(?:(?:${PARTICLES.replaceAll(" ", "|")})(?:[\t\p{Zs}]{1,3}|[._-])|\p{L}['’]){0,3}$`,
   "iu",
 );
-/** Longer than any of them. */
-const NAME_GAP_LIMIT = 26;
+const NAME_GAP_LIMIT = 25;
 /** "A. Bauer", "A., Bauer", "A._Bauer", but not "anna - B.x" */
 const INITIAL_BEFORE_RE =
   /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.(?:[\t\p{Zs}]{0,3},?[\t\p{Zs}]{0,3}|[_-])$/u;
@@ -758,8 +757,8 @@ export class SubmissionPseudonymizer {
       const stem = match[0].replace(FILE_EXTENSION_RE, "");
       const address = /@.+\./.test(stem) ? stem : match[0];
       const person = this.index.personByAddress(address);
-      // "logo@2x.png"; only .py and .md are also countries.
-      const isFile = address !== stem && !/\.(?:py|md)$/i.test(address);
+      // "logo@2x.png", "jquery@3.min.js"; only .py and .md are also countries.
+      const isFile = !/\.(?:py|md)$/i.test(match[0]) && (address !== stem || (stem !== match[0] && /@\d{1,2}x?\./.test(stem)));
       if (person === undefined && (isFile || (isPython && MATRIX_ATTRIBUTE_RE.test(address)))) {
         continue;
       }
@@ -911,6 +910,12 @@ function initialBehind(text: string, end: number): number {
 /** More than all commas around a word add up to. */
 const NEXT_TO_EACH_OTHER = 8;
 
+/** What stands between two words, unless it is too long to be a gap in a name. */
+function gapBetween(text: string, one: NameWord, other: NameWord): string | undefined {
+  const [first, second] = one.start < other.start ? [one, other] : [other, one];
+  return second.start - first.end > NAME_GAP_LIMIT ? undefined : text.slice(first.end, second.start);
+}
+
 /** How sure it is that the words around belong to the same name, for each person. */
 function personsBeside(
   text: string,
@@ -922,29 +927,35 @@ function personsBeside(
     let weight = NEXT_TO_EACH_OTHER;
     let near = names[position]!;
     let own = near.entries;
+    let additions = 0;
     for (let next = position + step, count = 0; count < 3; next += step) {
       const other = names[next];
-      const gap =
-        other && text.slice(Math.min(near.end, other.end), Math.max(near.start, other.start)).slice(0, NAME_GAP_LIMIT);
-      if (other === undefined || !NAME_GAP_RE.test(gap!)) {
+      const gap = other && gapBetween(text, near, other);
+      if (other === undefined || gap === undefined) {
         break;
       }
-      const shared = own.filter(({ person, word }) =>
-        other.entries.some((entry) => entry.person === person && entry.word !== word),
-      );
-      if (shared.length === 0) {
-        // "max al mansur" with an Al in the course, but not `for max in lang` with an Anna In.
-        if (PARTICLE_WORDS.has(canonical(other.raw))) {
-          continue;
-        }
+      const isNear = NAME_GAP_RE.test(gap);
+      const isAddition = additions < 3 && PARTICLE_WORDS.has(canonical(other.raw));
+      if (!isNear && !isAddition) {
         break;
       }
-      weight = gap!.includes(",") ? 1 : weight;
-      for (const person of new Set(shared.map((entry) => entry.person))) {
+      const words = new Map(other.entries.map(({ person, word }) => [person, word]));
+      const shared = own.filter(({ person, word }) => words.has(person) && words.get(person) !== word);
+      // "max al mansur" with an Al in the course, but not `for max in lang` with an Anna In.
+      if (shared.length === 0 && isAddition) {
+        additions += 1;
+        continue;
+      }
+      if (shared.length === 0 || !isNear) {
+        break;
+      }
+      weight = gap.includes(",") ? 1 : weight;
+      for (const { person } of shared) {
         people.set(person, (people.get(person) ?? 0) + weight);
       }
       own = shared;
       near = other;
+      additions = 0;
       count += 1;
     }
   }

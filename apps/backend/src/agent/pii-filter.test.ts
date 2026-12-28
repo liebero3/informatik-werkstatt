@@ -1115,14 +1115,18 @@ describe("pseudonymising submissions", () => {
     );
     expect(show([["Bo", "le Roy"], ["Mai", "Le"]], "Bo le Roy, bo le roy; mai le")).toBe("Person1 le Nachname1, person1 le nachname1; person2 nachname2");
     expect(show([["Max", "von und zu Berg"], ["Lin", "Zu"]], "max von und zu berg; lin zu")).toBe("person1 von und zu nachname1; person2 nachname2");
+    const three = [["Max", "von und zu Berg"], ["Kim", "Von"], ["Lin", "Zu"]] as const;
+    expect(show(three, "max von und zu berg; berg von und zu max; kim von")).toBe(
+      "person1 von und zu nachname1; nachname1 von und zu person1; person2 nachname2",
+    );
     expect(show([["Anna", "Bauer"], ["Anna", "de Berg"], ["Minh", "De"]], "Anna de Berg")).toBe("Person2 de Nachname2");
   });
 
   it("takes no file name for an address", () => {
-    const text = '<img src="logo@2x.png" srcset="hero@3x.webp 3x"> url(icons/menu@2x.svg) a@b.java';
+    const text = '<img src="logo@2x.png" srcset="hero@3x.webp 3x"> url(icons/menu@2x.svg) a@b.java jquery@3.min.js a@1.5x.png';
     expect(redactAll([{ path: "a.html", content: text }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(text);
-    expect(redactAll([{ path: "a.html", content: "anna@2x.png zoe@web.example.png zoe@web.py" }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(
-      "person1@2x.png person2@example.invalid.png person3@example.invalid",
+    expect(redactAll([{ path: "a.html", content: "anna@2x.png zoe@web.example.png zoe@web.py zoe@163.com.java" }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(
+      "person1@2x.png person2@example.invalid.png person3@example.invalid person4@example.invalid.java",
     );
   });
 
