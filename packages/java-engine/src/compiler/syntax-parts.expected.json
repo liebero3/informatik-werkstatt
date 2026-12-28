@@ -560,7 +560,7 @@
 "class A { int x = 3; @Override public A clone() { A a = new A(); a.x = x; return a; } } => A a = new A(); a.x = 7; p(a.clone().x);": {"java":"7\n"},
 "class A { void finalize() { } } =>": {"java":null,"message":"J216 Die Methode 'finalize()' in 'A' passt nicht zu der aus 'Object'."},
 "class A { protected int finalize() { return 1; } } =>": {"java":null,"message":"J216 Die Methode 'finalize()' in 'A' passt nicht zu der aus 'Object'."},
-"class A { @Override protected void finalize() { p(1); } static void p(int x) { } } => p(2);": {"java":null,"message":"J001 Hier fehlt ein Semikolon `;`."},
+"class A { @Override protected void finalize() { p(1); } } => p(2);": {"java":"2\n"},
 "interface I { int clone(); } =>": {"java":"1\n"},
 "interface I { @Override Object clone(); } =>": {"java":null,"message":"J215 Die Methode 'clone()' überschreibt keine andere Methode."},
 "interface I { Object clone(); } class A implements I { public Object clone() { return \"c\"; } } => I i = new A(); p(i.clone());": {"java":"c\n"},

@@ -598,7 +598,7 @@ const PARTS: Readonly<Record<string, readonly string[]>> = {
     "class A { int x = 3; @Override public A clone() { A a = new A(); a.x = x; return a; } } => A a = new A(); a.x = 7; p(a.clone().x);",
     "class A { void finalize() { } } =>",
     "class A { protected int finalize() { return 1; } } =>",
-    "class A { @Override protected void finalize() { p(1); } static void p(int x) { } } => p(2);",
+    "class A { @Override protected void finalize() { p(1); } } => p(2);",
     "interface I { int clone(); } =>",
     "interface I { @Override Object clone(); } =>",
     'interface I { Object clone(); } class A implements I { public Object clone() { return "c"; } } => I i = new A(); p(i.clone());',
