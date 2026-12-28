@@ -175,14 +175,19 @@ function reportFailure(
   };
 }
 
-export function CockpitApp() {
+interface CockpitAppProps {
+  /** The iPad app runs on a shared device. */
+  readonly isSharedApp: boolean;
+}
+
+export function CockpitApp({ isSharedApp }: CockpitAppProps) {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
   /** Until the first answer about the session, the page does not ask to sign in. */
   const [authPending, setAuthPending] = useState<boolean>(true);
   const [signInMessage, setSignInMessage] = useState<SignInMessage | null>(null);
   /** Outlives signing out, so that the next person at a shared device finds the box ticked. */
-  const [sharedDeviceChecked, setSharedDeviceChecked] = useState<boolean>(false);
+  const [sharedDeviceTicked, setSharedDeviceChecked] = useState<boolean>(false);
 
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -225,11 +230,20 @@ export function CockpitApp() {
     // A reload may find a session in the cookie that is still to be ended.
     window.history.replaceState(null, "");
     // The iPad app still keeps the token of the IDE for saving in the background.
-    new NativeHostAdapter().setAuthToken(null);
-    void authClient.logout().then(
-      () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
-      () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
-    );
+    const nativeHost = new NativeHostAdapter();
+    nativeHost.setAuthToken(null);
+    void authClient
+      .logout()
+      .then(
+        () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
+        () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
+      )
+      .finally(() => {
+        if (isSharedApp) {
+          // The app still holds the cookies of the school login, which only a wipe removes.
+          void nativeHost.wipeSharedDevice();
+        }
+      });
   };
 
   // Every account gets a cockpit of its own, so nothing passes from one to another, not even a late
@@ -242,7 +256,8 @@ export function CockpitApp() {
       authPending={authPending}
       signInMessage={signInMessage}
       onClearSignInMessage={() => setSignInMessage(null)}
-      sharedDeviceChecked={sharedDeviceChecked}
+      isSharedApp={isSharedApp}
+      sharedDeviceChecked={isSharedApp || sharedDeviceTicked}
       onSharedDeviceChange={setSharedDeviceChecked}
       onLogout={handleLogout}
     />
@@ -262,6 +277,8 @@ interface AccountCockpitProps {
   readonly authPending: boolean;
   readonly signInMessage: SignInMessage | null;
   readonly onClearSignInMessage: () => void;
+  /** The iPad app runs on a shared device, so the box stays ticked. */
+  readonly isSharedApp: boolean;
   /** While somebody is signed in: whether the session is one for a shared device. */
   readonly sharedDeviceChecked: boolean;
   readonly onSharedDeviceChange: (checked: boolean) => void;
@@ -274,6 +291,7 @@ function AccountCockpit({
   authPending,
   signInMessage,
   onClearSignInMessage,
+  isSharedApp,
   sharedDeviceChecked,
   onSharedDeviceChange,
   onLogout,
@@ -1443,6 +1461,7 @@ function AccountCockpit({
                     <input
                       type="checkbox"
                       checked={sharedDeviceChecked}
+                      disabled={isSharedApp}
                       onChange={(e) => onSharedDeviceChange(e.currentTarget.checked)}
                     />
                     <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
