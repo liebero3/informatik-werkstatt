@@ -24,7 +24,7 @@ const LAST_NAMES = [
 /** Without any name, but with everything that looks like one. */
 const CODE: Readonly<Record<string, readonly string[]>> = {
   "java": [
-    "int max = Math.max(a, b); // sucht max", "@Override public int getWert() { return wert; }",
+    "int max = Math.max(a, b); // sucht MAX(x)", "@Override public int getWert() { return wert; }",
     'String s = "a\\n@app.route()\\t@media.print";', "return x > autor ? \"C:\\\\temp\\\\neu\" : t;",
     "List<String> liste = new ArrayList<>(); // Autor: Zoe Fremd", "// Klasse 10A, Team B: fertig",
     "s = \"Option A:\\n@app.route\" + \"B:\\t@media.print\";",
@@ -65,7 +65,8 @@ interface Member {
   readonly identity: PersonIdentity;
   readonly first: string;
   readonly last: string;
-  readonly onlyDisplayName: boolean;
+  /** The words of the display name count, because the first or the last name is empty. */
+  readonly usesDisplayName: boolean;
 }
 
 function randomPeople(): readonly Member[] {
@@ -75,12 +76,12 @@ function randomPeople(): readonly Member[] {
   }
   return [...names].map((name, index) => {
     const [first, last] = name.split("|") as [string, string];
-    const onlyDisplayName = below(4) === 0;
+    const empty = pick(["", "", "", "first", "last", "first last"]);
     const account = `${simplified(first).replace(/\W/g, "") || "konto"}.k${index}x`;
     return {
       first,
       last,
-      onlyDisplayName,
+      usesDisplayName: empty !== "",
       identity: {
         id: index + 1,
         username: pick([
@@ -90,8 +91,8 @@ function randomPeople(): readonly Member[] {
           `${first.charAt(0)}.${lettersIn(last).join("")}`,
         ]),
         display_name: pick([`${first} ${last}`, `${last}, ${first}`, `Frau ${last}, ${first} (Klasse 10b)`]),
-        first_name: onlyDisplayName ? "" : first,
-        last_name: onlyDisplayName ? "" : last,
+        first_name: empty.includes("first") ? "" : first,
+        last_name: empty.includes("last") ? "" : last,
         email: pick([
           null,
           `post${index}@web.example`,
@@ -145,9 +146,9 @@ function leaksIn(shown: string, people: readonly Member[]): readonly string[] {
     .replace(/(?:person|nachname)\d+(?:@example\.invalid)?/gi, " ")
     .match(/\p{L}[\p{L}\p{M}]*/gu) ?? [];
   const names = new Map<string, "first" | "last">();
-  for (const { first, last, onlyDisplayName, identity } of people) {
+  for (const { first, last, usesDisplayName, identity } of people) {
     for (const word of lettersIn(last)) {
-      names.set(simplified(word), onlyDisplayName ? "first" : "last");
+      names.set(simplified(word), usesDisplayName ? "first" : "last");
     }
     for (const word of [...lettersIn(first), `${lettersIn(first).join("")}${lettersIn(last).join("")}`]) {
       names.set(simplified(word), "first");
@@ -163,7 +164,8 @@ function leaksIn(shown: string, people: readonly Member[]): readonly string[] {
       kind !== undefined &&
       word.normalize("NFC").length > 2 &&
       !["von", "zur"].includes(word.toLowerCase()) &&
-      !(isLower && (kind === "last" || ["max", "rosa", "lang"].includes(word)))
+      !(isLower && kind === "last") &&
+      !(["max", "rosa", "lang"].includes(word.toLowerCase()) && (isLower || word === word.toUpperCase()))
     );
   });
 }

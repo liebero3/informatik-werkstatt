@@ -158,9 +158,9 @@ describe("pseudonymising submissions", () => {
     expect(redact("A.java", 'print("Max Bauer"); // Bauer')).toBe(
       'print("Person2 Nachname2"); // Nachname2',
     );
-    // Only in lower case: what is written like a name is replaced everywhere.
+    // On its own only `Max` is a name, next to the other half every form is.
     expect(redact("A.java", "int getMax() { return Integer.MAX_VALUE; } // MAX BAUER")).toBe(
-      "int getPerson2() { return Integer.PERSON2_VALUE; } // PERSON2 NACHNAME2",
+      "int getPerson2() { return Integer.MAX_VALUE; } // PERSON2 NACHNAME2",
     );
     const people = [person(1, "Meta", "Link"), person(2, "Else", "Liste"), person(3, "Max", "Lang")];
     for (const [path, content] of [
@@ -571,9 +571,17 @@ describe("pseudonymising submissions", () => {
     expect(show("Ben.java", "class Ben {} // Ben B.")).toBe("class Person2 {} // Person2.");
   });
 
-  it("only reads the display name of accounts without any other name", () => {
-    const people = [person(1, "Anna", "", { display_name: "Anna Quast (Q1)" })];
-    expect(redactAll([{ path: "a.txt", content: "Anna Quast" }], 1, people)[0]!.content).toBe("Person1 Quast");
+  it("reads the display name, too, if the first or the last name is empty", () => {
+    const show = (people: readonly PersonIdentity[], content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, people)[0]!.content;
+    for (const [first, last, display_name, content, shown] of [
+      ["Anna", "", "Anna Quast (Q1)", "Anna Quast, quast", "Person1 Person1, person1"],
+      ["", "Quast", "Frau Quast, Anna", "Frau Anna Quast, anna", "Frau Person1 Person1, person1"],
+      ["Anna", "", "Klasse 10b", "Anna, Klasse", "Person1, Klasse"],
+      ["Anna", "Quast", "Annabell Kern", "Annabell Kern, Anna Quast", "Annabell Kern, Person1 Nachname1"],
+    ] as const) {
+      expect(show([person(1, first, last, { display_name })], content)).toBe(shown);
+    }
   });
 
   it("prefers the author where a first name is also a surname", () => {
@@ -767,12 +775,6 @@ describe("pseudonymising submissions", () => {
     }
   });
 
-  it("keeps escape sequences in front of a capital letter", () => {
-    const people = [person(1, "Tim", "A"), person(2, "Nina", "B"), person(3, "Ina", "C")];
-    expect(
-      redactAll([{ path: "A.java", content: '"Wert\\tIm Mittel\\nIna"' }], 1, people)[0]!.content,
-    ).toBe('"Wert\\tIm Mittel\\nPerson2"');
-  });
 
   it("replaces an initial without asking whose it is", () => {
     const people = [
@@ -898,27 +900,37 @@ describe("pseudonymising submissions", () => {
     ).toBe("Person1 O'Nachname1, person1 o'nachname1, Person2 D'Nachname2, person2 d’nachname2, d = o");
   });
 
-  it("takes the letter of an escape sequence for a name only in a path", () => {
-    const people = [person(1, "Tim", "Albers"), person(2, "Nina", "Kern", { username: "nina.kern" })];
+  it("looks a word behind a backslash up with the letter of an escape sequence, then without it", () => {
+    const people = [
+      person(1, "Tim", "Müller", { username: "t.mueller" }),
+      person(2, "Nina", "Kern", { username: "nina.kern" }),
+      person(3, "Ina", "Rand"),
+      person(4, "Max", "Bruno"),
+      person(5, "Runo", "Klein"),
+    ];
     for (const [content, shown] of [
-      ['"Hallo\\nina.kern"', '"Hallo\\nina.kern"'],
-      ['"Hallo\\nnina.kern"', '"Hallo\\nperson2"'],
-      ['r"C:\\nina.kern\\a.py"', 'r"C:\\person2\\a.py"'],
-      ['"Wert:\\tim Bereich"', '"Wert:\\tim Bereich"'],
-      ['"Warte...\\tim Bereich"', '"Warte...\\tim Bereich"'],
-      ['"x:\\tim Bereich" "a:\\nina"', '"x:\\tim Bereich" "a:\\nina"'],
-      ['r"c:\\tim\\a.py"', 'r"c:\\tim\\a.py"'],
-      ['r"..\\tim\\a.py"', 'r"..\\tim\\a.py"'],
-      ['"Team A:\\ntim, B:\\nnina.kern@web.example"', '"Team A:\\nperson1, B:\\nperson2@example.invalid"'],
-      ['"Hallo\\ntim@web.example"', '"Hallo\\nperson1@example.invalid"'],
-      ['r"C:\\Users\\tim@web.example\\a.py"', 'r"C:\\Users\\person1@example.invalid\\a.py"'],
-      ['r"\\\\server\\home\\nina.kern@web.example\\a.py"', 'r"\\\\server\\home\\person2@example.invalid\\a.py"'],
-      ['"Zeile 1\\nWert:\\tim Bereich \\ttim"', '"Zeile 1\\nWert:\\tim Bereich \\tperson1"'],
-      ['r"C:\\Meine Dateien\\tim\\nina.txt"', 'r"C:\\Meine Dateien\\person1\\person2.txt"'],
-      ['"daten\\\\tim\\\\nina"', '"daten\\\\person1\\\\person2"'],
-      ["\\\\schule-fs01\\home\\nina.kern\\abgabe.txt", "\\\\schule-fs01\\home\\person2\\abgabe.txt"],
-      ['r"\\\\server\\share\\nina.kern\\a.py"', 'r"\\\\server\\share\\person2\\a.py"'],
-      ['r"\\\\server\\Klasse 8\\tim\\a.py"', 'r"\\\\server\\Klasse 8\\person1\\a.py"'],
+      // With the letter
+      ["C:\\Users\\tim", "C:\\Users\\person1"],
+      ["C:\\Users\\nina.kern\\Meine Dateien\\tim\\a.py", "C:\\Users\\person2\\Meine Dateien\\person1\\a.py"],
+      ["c:\\tim\\nina_1\\a.py, bilder\\tim.png", "c:\\person1\\person2_1\\a.py, bilder\\person1.png"],
+      ["\\\\server\\t.mueller\\a.py", "\\\\server\\person1\\a.py"],
+      ["\\tim Wald, \\ttim, \\nina", "\\person1 Wald, \\tperson1, \\person2"],
+      ["\\nIna", "\\Person2"],
+      // Without it
+      ["Hallo\\nTim Müller\\tNina K.\\nT. Müller", "Hallo\\nPerson1 Nachname1\\tPerson2.\\nNachname1"],
+      ["\\nnina.kern \\tina \\bt.mueller", "\\nperson2 \\tperson3 \\bperson1"],
+      ["\\tTim\\r\\bIna", "\\tPerson1\\r\\bPerson2"],
+      // A surname in lower case is only replaced in the name of a file, so the first name counts.
+      ["\\bruno", "\\bperson2"],
+      ["\\nmueller.py", "\\nnachname1.py"],
+      ["C:\\\\brand\\\\a.py: rand", "C:\\\\brand\\\\a.py: rand"],
+      ["C:\\t_mueller\\n_kern\\a.py", "C:\\t_nachname1\\n_nachname2\\a.py"],
+      ["C:\\brand\\a.py", "C:\\bnachname2\\a.py"],
+      // Neither
+      ["C:\\temp\\neu\\r1\\b.txt \\bwort\\b \\n", "C:\\temp\\neu\\r1\\b.txt \\bwort\\b \\n"],
+      ["\\nklein = \\n{klein}", "\\nklein = \\n{klein}"],
+      // Two backslashes stand for one, so the letter behind them is no escape sequence.
+      ["daten\\\\tim \\\\\\tim \\\\nanna", "daten\\\\person1 \\\\\\person1 \\\\nanna"],
     ] as const) {
       expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
     }
@@ -969,14 +981,11 @@ describe("pseudonymising submissions", () => {
     }
   });
 
-  it("reads a backslash in front of a, b, f, n, r, t or v as an escape sequence", () => {
+  it("tells backslashes in a text from those in the path of a file", () => {
     const people = [person(1, "Anna", "Bauer", { username: "anna.bauer" }), person(2, "Ben", "B."), person(3, "Nina", "Kern", { username: "nina.kern" }), person(4, "Tim", "Albers")];
     for (const [path, content, shown] of [
       ["A.java", '"\\nAnna\\tBen\\tanna.bauer"', '"\\nPerson1\\tPerson2\\tperson1"'],
-      ["A.java", "// abgabe\\anna\\Main.java, abgabe\\Anna\\Main.java", "// abgabe\\anna\\Main.java, abgabe\\Person1\\Main.java"],
-      ["a.py", '"Hallo\\nanna.txt Wert:\\tim Bereich"', '"Hallo\\nperson1.txt Wert:\\tim Bereich"'],
-      // Every second backslash is a letter itself.
-      ["a.py", '"a\\\\tim b\\\\\\tim"', '"a\\\\person2 b\\\\\\tim"'],
+      ["A.java", "// abgabe\\anna\\Main.java, abgabe\\Anna\\Main.java", "// abgabe\\person1\\Main.java, abgabe\\Person1\\Main.java"],
     ] as const) {
       expect(redactAll([{ path, content }], 1, people)[0]!.content).toBe(shown);
     }
@@ -1215,83 +1224,20 @@ describe("pseudonymising submissions", () => {
     );
   });
 
-  it("tells addresses in Windows paths from escape sequences", () => {
+  it("never begins an address inside of an escape sequence", () => {
     for (const [content, shown] of [
-      ['"Option A:\\n@app.route"', '"Option A:\\n@app.route"'],
-      ['"Fall B:\\t@media.print"', '"Fall B:\\t@media.print"'],
-      ['"Team A:\\nzoe@web.example"', '"Team A:\\nperson2@example.invalid"'],
-      ['r"C:\\Users\\tSmith@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
-      ['r"C:\\Users\\aBauer@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
-      ['r"\\\\server\\tSmith@web.example\\a.py"', 'r"\\\\server\\person2@example.invalid\\a.py"'],
-      ['r"C:\\Users\\a@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
-      ['r"\\\\server\\n@schule.example\\x.py"', 'r"\\\\server\\person2@example.invalid\\x.py"'],
-      // Doubled backslashes separate the folders here, so a single one begins an escape sequence.
-      ['"C:\\\\Users\\\\a.txt\\nzoe@web.example"', '"C:\\\\Users\\\\a.txt\\nperson2@example.invalid"'],
-      ['"C:\\\\Users\\\\ben\\\\a.txt\\tim Ordner\\nA. Bauer"', '"C:\\\\Users\\\\person2\\\\a.txt\\tim Ordner\\nNachname3"'],
+      ["Option A:\\n@app.route", "Option A:\\n@app.route"],
+      ["C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print", "C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print"],
+      ["Team A:\\nzoe@web.example", "Team A:\\nperson2@example.invalid"],
+      ["\\na@web.example", "\\nperson2@example.invalid"],
+      ["C:\\Users\\tSmith@web.example\\a.py", "C:\\Users\\tperson2@example.invalid\\a.py"],
+      ["C:\\\\Users\\\\zoe@web.example", "C:\\\\Users\\\\person2@example.invalid"],
     ] as const) {
       expect(redact("a.py", content)).toBe(shown);
     }
   });
 
-  it("finds every name in a Windows path and leaves the text behind it alone", () => {
-    const people = [
-      person(1, "Tim", "Müller"),
-      person(2, "Anna", "Klein"),
-      person(3, "Max", "Nina"),
-      person(4, "Ina", "Kern", { email: "ina@web.example" }),
-    ];
-    for (const [content, shown] of [
-      ["C:\\Users\\mueller\\t_tim\\a.py", "C:\\Users\\nachname1\\t_person1\\a.py"],
-      ["C:\\Users\\mueller\\n_anna\\a.py", "C:\\Users\\nachname1\\n_person2\\a.py"],
-      ["C:\\Users\\mueller\\tAnna\\a.py", "C:\\Users\\nachname1\\tPerson2\\a.py"],
-      ["C:\\Users\\mueller\\n_max\\a.py", "C:\\Users\\nachname1\\n_max\\a.py"],
-      ["\\\\server\\mueller\\t_tim\\a.py", "\\\\server\\nachname1\\t_person1\\a.py"],
-      ["C:\\Users\\mueller\\Meine Dateien\\tim\\a.py", "C:\\Users\\nachname1\\Meine Dateien\\person1\\a.py"],
-      ["C:\\Meine Dateien\\mueller\\a.py", "C:\\Meine Dateien\\nachname1\\a.py"],
-      ["C:\\Daten\\a.txt ist klein", "C:\\Daten\\a.txt ist klein"],
-      ["C:\\Daten\\a.txt \\n@app.route", "C:\\Daten\\a.txt \\n@app.route"],
-      ["C:\\Ordner\\demo.py und \\t@media.print", "C:\\Ordner\\demo.py und \\t@media.print"],
-      ["\\\\server\\share\\a.txt und \\n@app.route", "\\\\server\\share\\a.txt und \\n@app.route"],
-      ["C:\\Daten\\a.txt\\r\\n@app.route", "C:\\Daten\\a.txt\\r\\n@app.route"],
-      ["C:\\Daten\\A.TXT\\n@app.route", "C:\\Daten\\A.TXT\\n@app.route"],
-      ["Option A:\\nina@web.example", "Option A:\\nperson2@example.invalid"],
-      ["Option A:\\tim@web.example", "Option A:\\tperson2@example.invalid"],
-    ] as const) {
-      expect(redactAll([{ path: "a.py", content: `s = "${content}"` }], 1, people)[0]!.content).toBe(`s = "${shown}"`);
-    }
-  });
 
-  it("knows where a Windows path ends", () => {
-    const people = [person(1, "Tim", "Müller"), person(2, "Anna", "Klein"), person(3, "Nina", "Kern")];
-    for (const [content, shown] of [
-      // More than one path in a line.
-      ["// C:\\Daten\\a.txt und C:\\Users\\a@web.example\\a.py", "// C:\\Daten\\a.txt und C:\\Users\\person2@example.invalid\\a.py"],
-      ["// Team A:\\nText mit C:\\Users\\a@web.example\\a.py", "// Team A:\\nText mit C:\\Users\\person2@example.invalid\\a.py"],
-      ["// C:\\Daten\\a.txt und \\\\server\\t_mueller\\a.py", "// C:\\Daten\\a.txt und \\\\server\\t_nachname1\\a.py"],
-      ["// C:\\Daten\\a.txt C:\\Users\\tSmith@web.example\\a.py", "// C:\\Daten\\a.txt C:\\Users\\person2@example.invalid\\a.py"],
-      // Folders with a space, and folders that begin like an escape sequence.
-      ["\\\\server\\Meine Dateien\\a@web.example\\a.py", "\\\\server\\Meine Dateien\\person2@example.invalid\\a.py"],
-      ["C:\\temp\\a@web.example\\a.py", "C:\\temp\\person2@example.invalid\\a.py"],
-      ["\\\\server\\Klasse 8\\nina@web.example\\a.py", "\\\\server\\Klasse 8\\person2@example.invalid\\a.py"],
-      ["C:\\Users\\Meine Dateien\\t_mueller\\a.py", "C:\\Users\\Meine Dateien\\t_nachname1\\a.py"],
-      ["C:\\temp\\t_mueller\\a.py", "C:\\temp\\t_nachname1\\a.py"],
-      // The text behind a file, or without any path, is code like any other.
-      ['f"C:\\Daten\\a.txt\\n{klein}"\nklein = 1', 'f"C:\\Daten\\a.txt\\n{klein}"\nklein = 1'],
-      ['"C:\\Daten\\a.txt\\n(klein)"\nklein = 1', '"C:\\Daten\\a.txt\\n(klein)"\nklein = 1'],
-      ['f"Team A:\\n{klein}"\nklein = 1', 'f"Team A:\\n{klein}"\nklein = 1'],
-      ['"Team A:\\n(klein)"\nklein = 1', '"Team A:\\n(klein)"\nklein = 1'],
-      ["C:\\Daten\\a.txt \\tim Bereich", "C:\\Daten\\a.txt \\tim Bereich"],
-      ["C:\\Daten\\a.txt\\r\\tim Bereich", "C:\\Daten\\a.txt\\r\\tim Bereich"],
-      ["\\\\server\\share\\a.txt \\tim Bereich", "\\\\server\\share\\a.txt \\tim Bereich"],
-      ["C:\\Daten ist der Ordner\\n@app.route", "C:\\Daten ist der Ordner\\n@app.route"],
-      ["C:\\Daten \\n@app.route\\nMain.java", "C:\\Daten \\n@app.route\\nMain.java"],
-      ["C:\\Daten\\a.txt\\n@app.route\\nMain.java", "C:\\Daten\\a.txt\\n@app.route\\nMain.java"],
-      // Whether this is a folder or a new line, the name is hidden.
-      ["C:\\Daten\\ntim", "C:\\Daten\\nperson1"],
-    ] as const) {
-      expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
-    }
-  });
 
   it("finds surnames in one word that begin with a small letter", () => {
     const people = [person(1, "Ina", "de Vries"), person(2, "Max", "von Berg")];
@@ -1386,6 +1332,7 @@ describe("pseudonymising submissions", () => {
       ["a.txt", "\\n", "C:"],
       ["a.txt", "\\nVorak", "C:"],
       ["a.txt", "A:\\n"],
+      ["a.txt", "C:\\nach\\b.py "],
       ["a.txt", "\\\\a"],
       ["a.txt", "\u0308", "Vorak"],
       ["a.txt", "o\u0308"],

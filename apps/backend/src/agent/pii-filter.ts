@@ -6,26 +6,29 @@ import type { DatabaseSync } from "node:sqlite";
  * is guessed from the order of words, from commas or from what a text may mean.
  *
  * 1. Who: everybody in the course or at the workspace. Names of other people stay readable.
- * 2. Names are the words of `first_name` (`Person1`) and `last_name` (`Nachname1`). If both are
- *    empty, every word of `display_name` with three letters or more is a `Person1`, except for
+ * 2. Names are the words of `first_name` (`Person1`) and `last_name` (`Nachname1`). If one of them is
+ *    empty, every word of `display_name` with three letters or more is a `Person1`, too, except for
  *    `TITLE_WORDS`. The account name and the address belong to the person as well; `PARTICLES` such
  *    as "von" do not.
  * 3. A word is replaced the same way wherever it stands: comment, string, code, link or file name.
  *    Upper and lower case and the number of lines stay the same.
  * 4. A single capital letter with a dot next to a replaced name is replaced with it, whoever it
  *    belongs to: "Anna B.", "B. Bauer", "Bauer, A.".
- * 5. `\` and one of a, b, f, n, r, t, v is an escape sequence and stays; the text behind it is read
- *    as usual. Only in `C:\…` and `\\server\…`, and in the path of a file, it separates folders.
+ * 5. Behind `\` and one of a, b, f, n, r, t, v nobody can tell a folder from an escape sequence. So
+ *    the word is looked up with this letter first, then without it: `C:\Users\tim`, "\nAnna". Only
+ *    in the path of a file, a backslash always separates folders.
  * 6. An address never begins inside of an escape sequence: `\n@app.route` is none.
  * 7. Upper and lower case, decomposed letters and spellings such as `Mueller` or `Muller` for
  *    `Müller` make no difference.
- * 8. Not replaced: nicknames, typos, names with less than three letters on their own, lower-case
- *    words of everyday life and of the languages (`max`), lower-case surnames outside of file names,
- *    surnames inside of longer identifiers (`istKlein`), names that do not begin where an identifier
- *    does (`loesunganna`), names of assignment files, and accounts that only consist of ordinary
- *    words and digits (`schueler1`) or of less than four characters (`k7`).
+ * 8. `EVERYDAY_WORDS` of the languages are only replaced as `Max` on their own, so that `max(x)` and
+ *    the `MAX(x)` of SQL stay.
+ * 9. Limits. Not replaced: nicknames, typos, names with less than three letters on their own,
+ *    lower-case surnames outside of file names, surnames inside of longer identifiers (`istKlein`),
+ *    names that do not begin where an identifier does (`loesunganna`), names of assignment files, and
+ *    accounts that only consist of ordinary words and digits (`schueler1`) or of less than four
+ *    characters (`k7`). Replaced although nobody is meant: `getMax`, "\tim Wald", `C:\brand` (Rand).
  *
- * What rule 8 leaves alone is still replaced directly next to another name of the same person
+ * What rules 8 and 9 leave alone is still replaced directly next to another name of the same person
  * ("anna schmidt", "Bo Kern"). Placeholders are numbered per submission: 1 is always its owner,
  * everybody else gets the next free number, so two submissions cannot be linked through them.
  */
@@ -124,7 +127,7 @@ const ACCOUNT_WORDS = setOf(
    lehrer nachname name namen partner partnerin person schueler string student studentin teacher text
    vorname`,
 );
-/** In lower case, these words of everyday life and of the languages are not taken for a name. */
+/** Words of everyday life and of the languages; see rule 8. */
 const EVERYDAY_WORDS = setOf(
   `${[...ACCOUNT_WORDS].join(" ")}
    art can chance ernst grace jade lang mai mark max min nil nur per ring rosa rose sei set son sum
@@ -148,6 +151,7 @@ const CAMEL_RE =
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** The parts of an account name such as `max.bauer`. */
 const ACCOUNT_PART_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
+const WORD_AT_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/uy;
 /** Between the words of one name: `Anna Bauer`, `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `Lia D'Angelo`. */
 const NAME_GAP_RE =
   /^(?:[ \t\u00a0]{0,3}|[._-]|[,.][ \t\u00a0]{1,2}|[ \u00a0_-](?:(?:von|van|der|den|dem|de|di|da|la|zu|zur|zum)[ \u00a0_-]){1,2}|[ \u00a0][a-z]['’])$/i;
@@ -170,25 +174,8 @@ const FILE_PATH_RE = new RegExp(
   String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}(?:\/|\\{1,2})){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
   "giu",
 );
-const FOLDER_CHAR = String.raw`(?!(?i:${FILE_EXTENSION})(?![\p{L}\p{N}_]))[^\\/:*?"'\u0060<>|\n{}=;$]`;
-const FOLDER_CHAR_NO_SPACE = String.raw`(?!\s)${FOLDER_CHAR}`;
-/**
- * `C:\Users\…` and `\\server\…`: folders up to a file, or up to the first space. A folder is never
- * named like a file and never ends in a space, so the text behind a path does not belong to it.
- * Not `C:\\Users\\…`: where a string doubles its backslashes, a single one begins an escape sequence.
- */
-const WINDOWS_PATH_RE = new RegExp(
-  String.raw`(?<![\p{L}\p{N}\\])(?:[A-Z]:|\\\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63})\\(?!\\)` +
-    String.raw`(?:(?:(?:${FOLDER_CHAR}){1,80}(?<![\s.])\\){0,20}(?:${FOLDER_CHAR_NO_SPACE}){1,120}(?i:${FILE_EXTENSION})(?![\p{L}\p{N}_])` +
-    String.raw`|(?:(?:${FOLDER_CHAR_NO_SPACE}){1,80}\\){0,20}(?:${FOLDER_CHAR_NO_SPACE}){0,120})`,
-  "gu",
-);
-/** "Team A:\nBen" looks like a path, too, but does not lead to a file like `C:\temp\ben\a.py`. */
-const UNCERTAIN_PATH_RE = new RegExp(
-  String.raw`^[A-Z]:\\[abfnrtv](?![^\s@\\]*\\\S*(?i:${FILE_EXTENSION})$)`,
-  "u",
-);
-const ADDRESS_START_RE = /^[\p{L}\p{M}\p{N}._%+-]{0,63}@/u;
+/** Two backslashes stand for one, which is no part of an escape sequence: the t of `daten\\tim`. */
+const ESCAPE_RE = /\\[\\abfnrtv]/g;
 /** In the form `readable` gives JSON. */
 const WEB_PROJECT_PATH_RE = /\n(?:path|entryHtml)\n\s{0,9}:\s{0,9}\n([^\n]{1,200})\n/g;
 
@@ -216,12 +203,11 @@ export class NameIndex {
     for (const person of people) {
       const given = nameForms(person.first_name, PARTICLE_WORDS);
       const family = nameForms(person.last_name, PARTICLE_WORDS);
-      if (given.length > 0 || family.length > 0) {
-        this.addNames(person.id, given, family);
-      } else {
-        const names = nameForms(person.display_name, TITLE_WORDS);
-        this.addNames(person.id, names, names);
-      }
+      const shown =
+        given.length > 0 && family.length > 0 ? [] : nameForms(person.display_name, TITLE_WORDS);
+      // "Klasse" can only be the name of somebody without any other one.
+      const others = given.length + family.length > 0 ? shown.filter((word) => !isTitle(word)) : shown;
+      this.addNames(person.id, [...given, ...others], [...family, ...others]);
       for (const account of [person.username, person.email ?? ""]) {
         if (account.includes("@")) {
           spellings(account).forEach((address) => this.addresses.set(address, person.id));
@@ -264,13 +250,15 @@ export class NameIndex {
     return found;
   }
 
-  /** Whether the "tim" of `C:\tim` or the "anna.b" of "\nanna.b" is a name or begins with one. */
-  hasNameAt(text: string, position: number): boolean {
-    const folder = /^[\p{L}\p{M}\p{N}._-]{1,80}/u.exec(text.slice(position, position + 80))?.[0] ?? "";
-    const word = folder.match(LETTERS_RE)?.[0] ?? "";
+  /** Quickly rules out most places where neither a name nor an account begins. */
+  mayBeginAt(text: string, position: number): boolean {
+    WORD_AT_RE.lastIndex = position;
+    const word = WORD_AT_RE.exec(text)?.[0] ?? "";
+    const letters = word.match(LETTERS_RE)?.[0] ?? "";
     return (
-      [word, word.match(CAMEL_RE)?.[0] ?? ""].some((name) => this.lookup(name) !== undefined) ||
-      this.findAccounts(folder)[0]?.start === 0
+      this.accountParts.has(canonical(word)) ||
+      this.lookup(letters) !== undefined ||
+      this.lookup(letters.match(CAMEL_RE)?.[0] ?? "") !== undefined
     );
   }
 
@@ -336,7 +324,12 @@ function nameForms(name: string, ignored: ReadonlySet<string>): readonly string[
   return known.length === 0 ? [] : [...new Set([...known, known.join(""), letters.join("")])];
 }
 
-function matchesOf(pattern: RegExp, text: string): readonly { start: number; end: number }[] {
+interface Place {
+  readonly start: number;
+  readonly end: number;
+}
+
+function matchesOf(pattern: RegExp, text: string): readonly Place[] {
   return Array.from(text.matchAll(pattern), ({ 0: match, index }) => ({
     start: index,
     end: index + match.length,
@@ -397,6 +390,10 @@ function namesIn(text: string, index: NameIndex): readonly NameWord[] {
 /** Scripts such as Arabic have no lower case that could tell a noun from a name. */
 function isCapitalized(text: string): boolean {
   return /^[\p{Lu}\p{Lt}\p{Lo}]/u.test(text);
+}
+
+function isTitle(word: string): boolean {
+  return TITLE_WORDS.has(canonical(word));
 }
 
 function isEveryday(word: string): boolean {
@@ -675,50 +672,19 @@ export class SubmissionPseudonymizer {
     const { text, offsets } = readable(stored, path);
     // Placeholders of the bug report filter stay; the names next to them must still be found.
     const own = text.replace(/\[REDACTED_[A-Z]+\]/g, (found) => "\0".repeat(found.length));
-    return { text: this.withoutEscapes(own), offsets };
-  }
-
-  private withoutEscapes(text: string): string {
-    if (!text.includes("\\")) {
-      return text;
-    }
-    const paths = matchesOf(WINDOWS_PATH_RE, text).map(({ start, end }) => {
-      const path = text.slice(start, end);
-      const isCertain = !UNCERTAIN_PATH_RE.test(path);
-      if (isCertain) {
-        addRuns(this.pathRuns, path);
-      }
-      return { start, end, isCertain };
-    });
-    let next = 0;
-    return text.replace(/\\[\\abfnrtv]/g, (sequence, position: number) => {
-      while (next < paths.length && paths[next]!.end <= position) {
-        next += 1;
-      }
-      const path = paths[next];
-      const isKept =
-        // A backslash itself: the t of `daten\\tim` belongs to the name.
-        sequence === "\\\\" ||
-        (path !== undefined && path.start <= position && this.isFolder(text, position + 1, path.isCertain));
-      return isKept ? sequence : "\0\0";
-    });
-  }
-
-  /** Whether the letter behind a backslash begins the name of a folder. */
-  private isFolder(text: string, position: number, isCertain: boolean): boolean {
-    if (ADDRESS_START_RE.test(text.slice(position + 1, position + 65))) {
-      return isCertain;
-    }
-    // Either way a name is found: `C:\tim`, "Team A:\nTim", "C:\Daten\nTim".
-    return (
-      this.index.hasNameAt(text, position) ||
-      (isCertain && !(/\p{L}/u.test(text.charAt(position + 1)) && this.index.hasNameAt(text, position + 1)))
-    );
+    return { text: own, offsets };
   }
 
   private addMentionedPaths(text: string): void {
-    for (const [path] of text.matchAll(FILE_PATH_RE)) {
-      addRuns(this.pathRuns, path);
+    const escapes = new Set(matchesOf(ESCAPE_RE, text).map(({ end }) => end - 1));
+    for (const { 0: path, index } of text.matchAll(FILE_PATH_RE)) {
+      for (const run of path.matchAll(RUN_RE)) {
+        this.pathRuns.add(run[0]);
+        // The "mueller" of "\nmueller.py"; see rule 5.
+        if (escapes.has(index + run.index)) {
+          this.pathRuns.add(run[0].slice(1));
+        }
+      }
     }
     for (const match of text.matchAll(WEB_PROJECT_PATH_RE)) {
       addRuns(this.pathRuns, match[1]!);
@@ -728,8 +694,28 @@ export class SubmissionPseudonymizer {
   /** Names are only searched outside of addresses, so no replacement cuts another one in half. */
   private findEdits(content: DecodedText, path: string): readonly Edit[] {
     const { text } = content;
-    const emails = this.findEmails(text, /\.py$/i.test(path));
-    return toStored([...emails, ...this.findNames(blankOut(text, emails))], content);
+    const escapes = matchesOf(ESCAPE_RE, text);
+    const emails = this.findEmails(blankOut(text, escapes), /\.py$/i.test(path));
+    const rest = blankOut(text, emails);
+    const words = this.wordsWithEscapeLetter(rest, escapes);
+    const names = this.findNames(blankOut(rest, escapes.filter(({ end }) => !words.has(end - 1))));
+    return toStored([...emails, ...names], content);
+  }
+
+  /** Where the letter of an escape sequence begins a name that is replaced: the t of `C:\tim`. */
+  private wordsWithEscapeLetter(text: string, escapes: readonly Place[]): ReadonlySet<number> {
+    const letters = new Set<number>();
+    for (const { end } of escapes) {
+      if (this.index.mayBeginAt(text, end - 1)) {
+        letters.add(end - 1);
+      }
+    }
+    const names = letters.size === 0 ? [] : namesIn(text, this.index);
+    return new Set(
+      names
+        .filter(({ start }, at) => letters.has(start) && this.entryOf(text, names, at) !== undefined)
+        .map(({ start }) => start),
+    );
   }
 
   private findEmails(text: string, isPython: boolean): readonly Edit[] {
@@ -803,11 +789,14 @@ export class SubmissionPseudonymizer {
       return undefined;
     }
     const beside = personsBeside(text, names, position);
-    const isAlone = (kind: NameKind) => !isOfAssignment && isNameAlone(text, name, kind, inPath);
+    const isAlone = {
+      given: !isOfAssignment && isNameAlone(text, name, "given", inPath),
+      family: !isOfAssignment && isNameAlone(text, name, "family", inPath),
+    };
     /** "Li, Anna" has a comma, but `klein, tim = 1, 2` are two variables. */
     const least = isCapitalized(name.raw) ? 1 : NEXT_TO_EACH_OTHER;
     const candidates = name.entries.filter(
-      ({ person, kind }) => isAlone(kind) || (beside.get(person) ?? 0) >= least,
+      ({ person, kind }) => isAlone[kind] || (beside.get(person) ?? 0) >= least,
     );
     // Several people may share a name. The other half of it tells whom it means; without one the
     // owner is the most likely person.
@@ -863,9 +852,12 @@ function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boole
       initialBefore(text, name.start) + initialBehind(text, name.end) > 0
     );
   }
+  if (isEveryday(raw) && !/^\p{Lu}[^\p{Lu}]+$/u.test(raw)) {
+    return false;
+  }
   // "deVries" is written with capitals, too.
   if (!isCapitalized(raw) && (name.isPart || raw === raw.toLowerCase())) {
-    return !isEveryday(raw) && (kind === "given" || inPath);
+    return kind === "given" || inPath;
   }
   return kind === "given" || inPath || !name.isPart;
 }
@@ -935,7 +927,7 @@ function toStored(edits: readonly Edit[], { offsets }: DecodedText): readonly Ed
 }
 
 /** Same length, but nothing in the replaced places looks like a word or a gap between words. */
-function blankOut(text: string, places: readonly { start: number; end: number }[]): string {
+function blankOut(text: string, places: readonly Place[]): string {
   return applyEdits(
     text,
     places.map(({ start, end }) => ({ start, end, text: "\0".repeat(end - start) })),
