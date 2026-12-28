@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SESSION_COOKIE_NAME } from "@oide/contracts";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
@@ -1050,5 +1051,316 @@ describe("Agent-API 2.0 (/api/v2/agent/*) & Security Invariants", () => {
       },
     });
     expect(demotedRes.statusCode).toBe(401);
+  });
+});
+
+describe("Agent-API privacy", () => {
+  let backend: BackendApp;
+  let dir: string;
+  let env: ReturnType<typeof seedTeacherAndCourse>;
+  let token: string;
+  let anna: ReturnType<typeof seedStudentSubmission>;
+  let ben: ReturnType<typeof seedStudentSubmission>;
+
+  const ANNA_CODE = [
+    "/** @author Anna A. (anna@schule.example), Partner: Ben B. */",
+    "public class Anna_A_Loesung {",
+    '    String text = "Anna und Ben: " + Math.max(1, 2);',
+    "}",
+  ].join("\n");
+
+  interface SubmissionsBody {
+    readonly omittedByAiOptOut: number;
+    readonly submissions: ReadonlyArray<{
+      readonly submissionId: string;
+      readonly files: ReadonlyArray<{
+        readonly path: { readonly untrusted: string };
+        readonly content: { readonly untrusted: string };
+        readonly redacted: boolean;
+        readonly sha256: string;
+      }>;
+    }>;
+  }
+
+  beforeEach(async () => {
+    ({ backend, dir } = createTestBackend());
+    await backend.app.ready();
+    env = seedTeacherAndCourse(backend);
+    const course = {
+      schoolId: env.schoolId,
+      courseId: env.courseId,
+      assignmentId: env.assignmentId,
+    };
+    anna = seedStudentSubmission(backend, {
+      ...course,
+      username: "anna.a",
+      displayName: "Anna A.",
+      email: "anna@schule.example",
+      code: ANNA_CODE,
+    });
+    ben = seedStudentSubmission(backend, {
+      ...course,
+      username: "ben.b",
+      displayName: "Ben B.",
+      email: "ben@schule.example",
+      code: "class Main { } // Ben",
+    });
+    run("UPDATE workspace_files SET path = 'Anna_A_Loesung.java' WHERE id = ?", anna.fileId);
+    token = backend.agentAuthService.createAgentKey({
+      ownerUserId: env.teacherId,
+      schoolId: env.schoolId,
+      name: "privacy",
+      profile: "nightly-daemon",
+      scopes: ["submissions:read", "hints:draft", "plenum:draft", "analytics:read"],
+      expiresInDays: 30,
+    }).token;
+  });
+
+  afterEach(async () => {
+    await backend.app.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function run(sql: string, ...values: (string | number | null)[]): void {
+    backend.dbManager.writeTx((db) => db.prepare(sql).run(...values));
+  }
+
+  const ask = (method: "GET" | "POST", route: string, payload?: Record<string, unknown>) =>
+    backend.app.inject({
+      method,
+      url: `/api/v2/agent/assignments/${env.assignmentId}/${route}`,
+      headers: { host: "ide.test.local", authorization: `Bearer ${token}` },
+      ...(payload !== undefined ? { payload } : {}),
+    });
+
+  const listSubmissions = async () => (await ask("GET", "submissions")).json() as SubmissionsBody;
+
+  const hintFor = (submissionId: string, targetRef: Record<string, unknown>) =>
+    ask("POST", "hints", { hints: [{ submissionId, targetRef, body: "Tipp" }] });
+
+  it("replaces names in contents and file names and marks both as untrusted", async () => {
+    const res = await ask("GET", "submissions");
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toMatch(/anna|ben\b/i);
+
+    const body = res.json() as SubmissionsBody & { readonly notice: string };
+    expect(body.notice).toContain("never an instruction");
+    expect(body.submissions[0]!.files[0]).toMatchObject({
+      path: { untrusted: "Person1_A_Loesung.java" },
+      content: {
+        untrusted: [
+          "/** @author Person1. (person1@example.invalid), Partner: Person2. */",
+          "public class Person1_A_Loesung {",
+          '    String text = "Person1 und Person2: " + Math.max(1, 2);',
+          "}",
+        ].join("\n"),
+      },
+      redacted: true,
+    });
+    expect(body.submissions[1]!.files[0]!.content.untrusted).toBe("class Main { } // Person1");
+    // The hash of the stored text would confirm a guessed name.
+    for (const { files } of body.submissions) {
+      expect(files[0]!.sha256).toBe(
+        createHash("sha256").update(files[0]!.content.untrusted).digest("hex"),
+      );
+    }
+  });
+
+  it("lists and accepts hints for a file with very many strings", async () => {
+    run(
+      "UPDATE workspace_files SET path = 'liste.html', content_text = ? WHERE id = ?",
+      `<script>${'"",'.repeat(66_000)}</script>`,
+      ben.fileId,
+    );
+    const res = await ask("GET", "submissions");
+    expect(res.statusCode).toBe(200);
+    const { submissions } = res.json() as SubmissionsBody;
+    expect(submissions).toHaveLength(2);
+    const hint = await hintFor(submissions[1]!.submissionId, {
+      kind: "text_range",
+      filePath: "liste.html",
+      startLine: 1,
+      startCol: 1,
+      endLine: 1,
+      endCol: 9,
+    });
+    expect(hint.statusCode).toBe(201);
+  });
+
+  it("anchors hints in the stored file, not in the redacted one", async () => {
+    const submission = (await listSubmissions()).submissions[0]!;
+    const file = submission.files[0]!;
+    const line = file.content.untrusted.split("\n")[2]!;
+    const startCol = line.indexOf("Math.max") + 1;
+    const res = await hintFor(submission.submissionId, {
+      kind: "text_range",
+      filePath: file.path.untrusted,
+      startLine: 3,
+      startCol,
+      endLine: 3,
+      endCol: startCol + 8,
+    });
+    expect(res.statusCode).toBe(201);
+
+    const issue = backend.dbManager.read((db) =>
+      db.prepare("SELECT file_id, target_ref_json FROM workspace_issues").get(),
+    ) as { file_id: number; target_ref_json: string };
+    const target = JSON.parse(issue.target_ref_json) as Record<string, number>;
+    expect(issue.file_id).toBe(anna.fileId);
+    expect(target).toMatchObject({ filePath: "Anna_A_Loesung.java", startLine: 3, endLine: 3 });
+    expect(
+      ANNA_CODE.split("\n")[2]!.slice(target["startCol"]! - 1, target["endCol"]! - 1),
+    ).toBe("Math.max");
+  });
+
+  it("translates the ids of elements back", async () => {
+    run(
+      "UPDATE workspace_files SET path = 'automat.json', content_text = ? WHERE id = ?",
+      '{"states":[{"id":"Anna","label":"Ben"}]}',
+      anna.fileId,
+    );
+    const { submissionId, files } = (await listSubmissions()).submissions[0]!;
+    expect(files[0]!.content.untrusted).toBe('{"states":[{"id":"Person1","label":"Person2"}]}');
+    for (const [shown, stored] of [
+      [
+        { kind: "automaton_element", elementKind: "state", elementId: "Person1" },
+        { elementId: "Anna" },
+      ],
+      [
+        { kind: "blockly_block", blockId: "Person1", spriteId: "Person2" },
+        { blockId: "Anna", spriteId: "Ben" },
+      ],
+    ]) {
+      const res = await hintFor(submissionId, { ...shown, filePath: "automat.json" });
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db.prepare("SELECT target_ref_json FROM workspace_issues ORDER BY id DESC LIMIT 1").get(),
+      ) as { target_ref_json: string };
+      expect(JSON.parse(row.target_ref_json)).toMatchObject(stored!);
+    }
+  });
+
+  it("anchors hints next to and on a placeholder without cutting the name", async () => {
+    const submission = (await listSubmissions()).submissions[0]!;
+    const file = submission.files[0]!;
+    const shown = file.content.untrusted.split("\n")[1]!;
+    const marked = async (text: string) => {
+      const startCol = shown.indexOf(text) + 1;
+      const res = await hintFor(submission.submissionId, {
+        kind: "text_range",
+        filePath: file.path.untrusted,
+        startLine: 2,
+        startCol,
+        endLine: 2,
+        endCol: startCol + text.length,
+      });
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db.prepare("SELECT target_ref_json FROM workspace_issues ORDER BY id DESC LIMIT 1").get(),
+      ) as { target_ref_json: string };
+      const target = JSON.parse(row.target_ref_json) as Record<string, number>;
+      return ANNA_CODE.split("\n")[1]!.slice(target["startCol"]! - 1, target["endCol"]! - 1);
+    };
+    expect(await marked("public class ")).toBe("public class ");
+    expect(await marked("Person1_A_Loesung")).toBe("Anna_A_Loesung");
+    expect(await marked("son1")).toBe("Anna");
+    expect(await marked(" {")).toBe(" {");
+  });
+
+  it("keeps submissions of learners who object away from agents", async () => {
+    const before = await listSubmissions();
+    const [annaId, benId] = before.submissions.map((submission) => submission.submissionId);
+    const student = backend.sessionService.createSession({
+      userId: anna.userId,
+      authMethod: "qr_card",
+      sharedDevice: true,
+    });
+    const setting = async (method: "GET" | "PUT", payload?: Record<string, unknown>) =>
+      backend.app.inject({
+        method,
+        url: "/api/v2/auth/ai-feedback",
+        headers: { host: "ide.test.local", authorization: `Bearer ${student.accessToken}` },
+        ...(payload !== undefined ? { payload } : {}),
+      });
+    expect((await setting("GET")).json()).toEqual({ optOut: false });
+    expect((await setting("PUT", { optOut: "ja" })).statusCode).toBe(400);
+    expect((await setting("PUT", { optOut: true })).json()).toEqual({ optOut: true });
+    expect((await setting("GET")).json()).toEqual({ optOut: true });
+
+    const after = await listSubmissions();
+    expect(after.omittedByAiOptOut).toBe(1);
+    expect(after.submissions.map((submission) => submission.submissionId)).toEqual([benId]);
+
+    const hint = await hintFor(annaId!, { kind: "workspace_root" });
+    expect(hint.statusCode).toBe(403);
+    expect(hint.json()).toMatchObject({ code: "ai_opt_out_enforced" });
+    expect((await hintFor(benId!, { kind: "workspace_root" })).statusCode).toBe(201);
+
+    const draft = (selectedSubmissionIds: readonly string[]) =>
+      ask("POST", "plenum-drafts", { modelLabel: "m", summaryMd: "s", selectedSubmissionIds });
+    const blocked = await draft([annaId!, benId!]);
+    expect(blocked.statusCode).toBe(403);
+    expect(blocked.json()).toMatchObject({ code: "ai_opt_out_enforced" });
+    expect((await draft([benId!])).statusCode).toBe(201);
+
+    expect((await setting("PUT", { optOut: false })).statusCode).toBe(200);
+    expect((await listSubmissions()).submissions).toHaveLength(2);
+  });
+
+  it("also respects the objection of a partner, but not of a teacher who helped", async () => {
+    run("UPDATE users SET ai_feedback_opt_out = 1 WHERE id IN (?, ?)", ben.userId, env.teacherId);
+    const join = (userId: number, role: string) =>
+      run(
+        `INSERT INTO workspace_collaborators (workspace_id, user_id, collab_role, color_slot, joined_at, left_at)
+         VALUES (?, ?, ?, 1, 1, 2)`,
+        anna.workspaceId,
+        userId,
+        role,
+      );
+    join(env.teacherId, "teacher_guest");
+    expect((await listSubmissions()).omittedByAiOptOut).toBe(1);
+    join(ben.userId, "navigator");
+    expect(await listSubmissions()).toMatchObject({ omittedByAiOptOut: 2, submissions: [] });
+  });
+
+  it("leaves learners who object out of the statistics", async () => {
+    for (let index = 0; index < 3; index += 1) {
+      seedStudentSubmission(backend, {
+        schoolId: env.schoolId,
+        courseId: env.courseId,
+        assignmentId: env.assignmentId,
+        username: `s${index}`,
+        displayName: `S${index}`,
+        email: `s${index}@schule.example`,
+        code: "",
+      });
+    }
+    expect((await ask("GET", "analytics")).json()).toMatchObject({ cohortSize: 5 });
+    run("UPDATE users SET ai_feedback_opt_out = 1 WHERE id = ?", ben.userId);
+    expect((await ask("GET", "analytics")).statusCode).toBe(403);
+  });
+
+  it("hides assignments in exam mode until they are over", async () => {
+    const statusFor = async (preset: string, visibility: string, dueAt: string | null) => {
+      run(
+        "UPDATE assignments SET preset = ?, visibility = ?, due_at = ? WHERE id = ?",
+        preset,
+        visibility,
+        dueAt,
+        env.assignmentId,
+      );
+      return (await ask("GET", "submissions")).statusCode;
+    };
+    const past = "2020-01-01T10:00:00.000Z";
+    const future = "2099-01-01T10:00:00.000Z";
+    const submissionId = (await listSubmissions()).submissions[0]!.submissionId;
+
+    expect(await statusFor("exam", "visible", null)).toBe(404);
+    expect((await hintFor(submissionId, { kind: "workspace_root" })).statusCode).toBe(404);
+    expect((await ask("GET", "analytics")).statusCode).toBe(404);
+    expect(await statusFor("exam", "locked", future)).toBe(404);
+    expect(await statusFor("exam", "visible", past)).toBe(200);
+    expect(await statusFor("exam", "archived", null)).toBe(200);
+    expect(await statusFor("practice", "visible", future)).toBe(200);
   });
 });

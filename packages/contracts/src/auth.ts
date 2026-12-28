@@ -95,6 +95,16 @@ export type AuthPreferencesResponse = Static<
 >;
 
 /**
+ * Payload of `GET` and `PUT /api/v2/auth/ai-feedback`: whether learners object to having their
+ * submissions read by an AI agent. Belongs to the account, not to the device.
+ */
+export const AiFeedbackSettingSchema = Type.Object(
+  { optOut: Type.Boolean() },
+  { additionalProperties: false },
+);
+export type AiFeedbackSetting = Static<typeof AiFeedbackSettingSchema>;
+
+/**
  * Response payload for `GET /api/v2/auth/me`.
  */
 export const AuthMeResponseSchema = Type.Object({
