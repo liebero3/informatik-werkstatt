@@ -234,6 +234,19 @@ describe("AuthClient", () => {
     expect(client.getState().status).toBe("anonymous");
   });
 
+  it.each([
+    { logout: 401, me: 500, result: "logout_failed" },
+    { logout: 403, me: 401, result: "done" },
+  ])("judges a logout refused with $logout by the session left ($me)", async (status) => {
+    const client = new AuthClient({
+      initialAccessToken: "oides_ended_token_123456",
+      fetch: async (url) =>
+        new Response(null, { status: String(url).endsWith("/me") ? status.me : status.logout }),
+    });
+    const result = await client.logout().then(() => "done", (err: AuthClientError) => err.code);
+    expect(result).toBe(status.result);
+  });
+
   it("hands over a Bearer session with a code of its own, and never a cookie session", async () => {
     const fetchMock = vi.fn<FetchLike>(async () => new Response(null, { status: 204 }));
     const client = new AuthClient({ fetch: fetchMock });

@@ -6,7 +6,10 @@ import type { AuthClient } from "@oide/client-core";
  * address, and the browser then opens it as usual. Returns a function that stops this.
  */
 export function keepLinksSignedIn(authClient: AuthClient): () => void {
+  let restoreLink = (): void => {};
   const onClick = (event: MouseEvent): void => {
+    // The second click of a double click can come before the timer below.
+    restoreLink();
     const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
     // The secondary button opens a menu.
     if (!(link instanceof HTMLAnchorElement) || event.defaultPrevented || event.button === 2) {
@@ -17,24 +20,25 @@ export function keepLinksSignedIn(authClient: AuthClient): () => void {
     if (origin !== location.origin || !(isCockpit || /^\/app(\/|$)/.test(pathname))) {
       return;
     }
-    const code = authClient.handOffSession();
-    if (code === null) {
-      return;
-    }
     const plain = { href: link.getAttribute("href")!, target: link.target };
-    link.href = isCockpit
-      ? `${pathname}${search}#code=${code}`
-      : `/app/dock-handoff#code=${code}&next=${encodeURIComponent(pathname + search)}`;
+    const code = authClient.handOffSession();
+    if (code !== null) {
+      link.href = isCockpit
+        ? `${pathname}${search}#code=${code}`
+        : `/app/dock-handoff#code=${code}&next=${encodeURIComponent(pathname + search)}`;
+    }
     if (isCockpit && window.self !== window.top) {
       // The cockpit refuses to be shown inside a frame.
       link.target = "_blank";
       link.relList.add("noopener");
     }
     // The browser reads the address right after this event; the code works only once.
-    setTimeout(() => {
+    restoreLink = () => {
       link.setAttribute("href", plain.href);
       link.target = plain.target;
-    });
+      restoreLink = () => {};
+    };
+    setTimeout(restoreLink);
   };
   document.addEventListener("click", onClick);
   document.addEventListener("auxclick", onClick);

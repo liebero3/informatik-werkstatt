@@ -351,6 +351,8 @@ export class AuthClient {
         if (me.ok) {
           this.csrfToken = ((await me.json()) as AuthMeResponse).csrfToken ?? null;
           response = await requestLogout();
+        } else {
+          response = me;
         }
       }
       if (!response.ok && response.status !== 401) {

@@ -202,14 +202,13 @@ interface LaunchHistoryState extends SignInHistoryState {
   readonly oideLmsLaunch?: boolean;
 }
 
-function isLmsLaunch(): boolean {
-  return (window.history.state as LaunchHistoryState | null)?.oideLmsLaunch === true;
-}
-
 /** The bearer token is gone after a reload; people from the LMS sign in by opening its link again. */
 function cameFromLms(): boolean {
   // Only configured LMS origins may frame the IDE (`frame-ancestors`).
-  return window.self !== window.top || isLmsLaunch();
+  return (
+    window.self !== window.top ||
+    (window.history.state as LaunchHistoryState | null)?.oideLmsLaunch === true
+  );
 }
 
 interface MissingAssignment {
@@ -4310,7 +4309,10 @@ function IdeApp() {
         setTimeout(resolve, 800);
       }),
     ]).finally(() => {
-      void authClient.logout();
+      void authClient.logout().catch(() => {
+        setWipeHandoverNotice(null);
+        setAuthError(LOGOUT_FAILED_DE);
+      });
     });
     nativeHost.setAuthToken(null);
     void nativeHost.wipeSharedDevice();

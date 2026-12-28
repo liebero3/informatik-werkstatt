@@ -24,6 +24,8 @@ const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 20
 const nonces = new Map<string, string>();
 let isCancelling = false;
 let issuer = "";
+/** The same server under the host name of the IDE, so that a frame there gets the cookie. */
+let sameSiteLms = "";
 
 function base64url(value: object): string {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -143,7 +145,21 @@ async function openTaskFromCockpit(page: Page): Promise<void> {
   await expect(task.locator(".cm-content").first()).toBeVisible();
   await assertZeroBrowserStorage(task);
   await task.close();
-  // The link itself carries no code.
+  // The link itself carries no code, and a double click opens the task twice.
+  await expect(inIde(page)).toHaveAttribute("href", TASK_PATH);
+  const opened = await inIde(page).evaluate((link: HTMLAnchorElement) => {
+    const targets: (string | null)[] = [];
+    const record = (event: Event) => {
+      event.preventDefault();
+      targets.push(new URLSearchParams(link.hash.slice(1)).get("next") ?? link.pathname);
+    };
+    window.addEventListener("click", record);
+    link.click();
+    link.click();
+    window.removeEventListener("click", record);
+    return targets;
+  });
+  expect(opened).toEqual([TASK_PATH, TASK_PATH]);
   await expect(inIde(page)).toHaveAttribute("href", TASK_PATH);
 }
 
@@ -162,6 +178,7 @@ test.describe("School login", () => {
   test.beforeAll(async () => {
     const signOnPort = await listenOnFreePort(signOnServer);
     issuer = `http://localhost:${signOnPort}`;
+    sameSiteLms = `http://127.0.0.1:${signOnPort}`;
     const portProbe = createServer();
     const port = await listenOnFreePort(portProbe);
     await new Promise((resolve) => portProbe.close(resolve));
@@ -179,7 +196,7 @@ test.describe("School login", () => {
         OIDE_LOG_LEVEL: "silent",
         OIDE_IDE_HOST: "127.0.0.1",
         OIDE_IDE_ORIGIN: base,
-        OIDE_LMS_ORIGINS: issuer,
+        OIDE_LMS_ORIGINS: `${issuer},${sameSiteLms}`,
         OIDE_OIDC_ISSUER: issuer,
         OIDE_OIDC_CLIENT_ID: "werkstatt",
         OIDE_OIDC_REDIRECT_URI: `${base}/api/v2/auth/oidc/callback`,
@@ -335,16 +352,25 @@ test.describe("School login", () => {
   });
 
   test("an IDE inside the LMS opens the cockpit signed in, in a tab of its own", async ({ page }) => {
-    await page.goto(`${issuer}/lms`);
+    const openCockpitFrom = async (lms: string, src: string) => {
+      await page.goto(`${lms}/lms`);
+      await page.evaluate((address) => {
+        document.querySelector("iframe")!.src = address;
+      }, src);
+      const [cockpit] = await Promise.all([
+        page.waitForEvent("popup"),
+        page.frameLocator("iframe").getByRole("link", { name: "Lehrer-Cockpit" }).click(),
+      ]);
+      await expect(cockpitUser(cockpit)).toHaveText("Frau Muster");
+      await cockpit.close();
+    };
     const code = (await logInWithoutCookies()).split("#")[1];
-    await page.evaluate((src) => {
-      document.querySelector("iframe")!.src = src;
-    }, `${base}/app/dock-handoff#${code}&next=/app`);
-    const [cockpit] = await Promise.all([
-      page.waitForEvent("popup"),
-      page.frameLocator("iframe").getByRole("link", { name: "Lehrer-Cockpit" }).click(),
-    ]);
-    await expect(cockpitUser(cockpit)).toHaveText("Frau Muster");
+    await openCockpitFrom(issuer, `${base}/app/dock-handoff#${code}&next=/app`);
+
+    await logInToCockpit(page);
+    if (await hasSessionCookie(page)) {
+      await openCockpitFrom(sameSiteLms, `${base}/app`);
+    }
   });
 
   test("the IDE returns to the task, and a shared device forgets the login on reload", async ({
@@ -373,6 +399,14 @@ test.describe("School login", () => {
     expect(page.url()).toBe(`${base}/cockpit`);
     expect(await page.context().cookies()).toEqual([]);
     await assertZeroBrowserStorage(page);
+
+    // Emptying the device must not claim that it is ready while the session is still open.
+    await page.getByRole("link", { name: "IDE", exact: true }).first().click();
+    await page.route("**/auth/logout", (route) => route.fulfill({ status: 500 }));
+    await page.getByRole("button", { name: "iPad leeren" }).first().click();
+    await page.getByRole("button", { name: "Ja, iPad leeren" }).click();
+    await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
+    await expect(page.getByText(/bereit für die nächste Person/)).toHaveCount(0);
     await page.reload();
     await expect(schoolLogin(page)).toBeVisible();
   });
