@@ -277,6 +277,8 @@ export interface CodeLookup {
 
 /** Whether `code` contains `x = ...` or `this.x = ...` for the field `x`. */
 function assignsField(code: SyntaxNode, field: FieldSymbol, lookup: CodeLookup): boolean {
+  // It runs later, so it cannot give a `final` field its value.
+  if (code.kind === SyntaxKind.LambdaExpr) return false;
   if (code.kind === SyntaxKind.AssignmentExpr && code.tokens()[0]?.kind === TokenKind.Assign) {
     const target = withoutParentheses(code.children()[0]!);
     if (isOwnName(target) && lookup.fieldOf(target) === field) return true;

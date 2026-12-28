@@ -300,10 +300,10 @@ function checkCaseLabel(node: SyntaxNode, report: Report): void {
   report(guard, "JLS §14.11.1", "'when' passt nicht zu einem festen Wert.", "Trenne mehrere Werte mit einem Komma, oder prüfe die Bedingung hinter dem Fall mit 'if'.");
 }
 
-/** The types in `a.<String>f()` and `new <String>A()`. */
+/** The types in `a.<String>f()`, `A::<String>f` and `new <String>A()`. */
 function checkCalledTypeArguments(list: SyntaxNode, report: Report): void {
   const place = list.parent;
-  if (place?.kind !== SyntaxKind.MemberAccessExpr && place?.kind !== SyntaxKind.NewExpr) return;
+  if (place?.kind !== SyntaxKind.MemberAccessExpr && place?.kind !== SyntaxKind.NewExpr && place?.kind !== SyntaxKind.MethodRefExpr) return;
   if (list.children().length === 0) {
     report(list, "JLS §15.12", "In den spitzen Klammern fehlt ein Typ.", "Ergänze ihn oder lass die Klammern weg. Java findet den Typ meist selbst.");
   } else if (place.kind === SyntaxKind.NewExpr) {
@@ -311,7 +311,7 @@ function checkCalledTypeArguments(list: SyntaxNode, report: Report): void {
     if (last instanceof SyntaxNode && last.kind === SyntaxKind.TypeArgumentList && last.children().length === 0) {
       report(list, "JLS §15.9", "Typen vor dem Namen der Klasse passen nicht zu '<>' dahinter.", `Lass '${list.text().trim()}' weg.`);
     }
-  } else if (place.parent?.kind !== SyntaxKind.CallExpr || place.parent.children()[0] !== place) {
+  } else if (place.kind === SyntaxKind.MemberAccessExpr && (place.parent?.kind !== SyntaxKind.CallExpr || place.parent.children()[0] !== place)) {
     report(list, "JLS §15.11", "Vor dem Namen eines Attributs stehen keine Typen in spitzen Klammern.", `Lass '${list.text().trim()}' weg.`);
   }
 }

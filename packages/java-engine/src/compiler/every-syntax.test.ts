@@ -160,8 +160,16 @@ const PROGRAMS: Record<keyof typeof SyntaxKind, Program> = {
   NewExpr: { declarations: "class A { public String toString() { return \"A\"; } }", statements: "System.out.println(new A());", prints: "A" },
   ArrayCreationExpr: { statements: "int[][] a = new int[2][3]; System.out.println(a[1].length + a[1][2]);", prints: "3" },
   ArrayInitializer: { statements: "String[] a = {\"a\", \"b\"}; System.out.println(a[1]);", prints: "b" },
-  LambdaExpr: { statements: "Runnable r = () -> { }; // !", rejected: notSupported("Lambda-Ausdrücke (->)") },
-  MethodRefExpr: { statements: "Runnable r = Main::new; // !", rejected: notSupported("Methodenverweise (::)") },
+  LambdaExpr: {
+    declarations: "interface Calculation { int of(int a, int b); }",
+    statements: "int c = 3; Calculation f = (a, b) -> a * b + c; Runnable r = () -> { System.out.println(f.of(4, 5)); }; r.run();",
+    prints: "23",
+  },
+  MethodRefExpr: {
+    declarations: "interface Calculation { int of(int a, int b); }",
+    statements: "Calculation f = Math::max; System.out.println(f.of(4, 5));",
+    prints: "5",
+  },
   SwitchExpr: { statements: "String s = switch (3) { case 1, 2 -> \"a\"; default -> { yield \"b\"; } }; System.out.println(s);", prints: "b" },
   LiteralExpr: { statements: "System.out.println(0x1F + 0b11 + 1_000 + \" \" + 2L + 1.5 + 'c' + true + null);", prints: "1034 21.5ctruenull" },
   IdentifierExpr: { statements: "int größe = 3; System.out.println(größe);", prints: "3" },

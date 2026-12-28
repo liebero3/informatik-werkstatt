@@ -272,10 +272,12 @@ export class ConstantExpressions {
   }
 
   private workOut(uri: FileUri, node: SyntaxNode): ConstantValue | null {
-    const type = this.names.typeOf(uri, node);
-    if (type === undefined || type.kind === "error") return null;
     const children = node.children();
     const token = node.tokens()[0];
+    // Whether the code of a lambda expression ends is asked before it has types.
+    if (token?.kind === TokenKind.TrueKeyword && node.kind === SyntaxKind.LiteralExpr) return booleanOf(true);
+    const type = this.names.typeOf(uri, node);
+    if (type === undefined || type.kind === "error") return null;
     switch (node.kind) {
       case SyntaxKind.LiteralExpr:
         return token === undefined ? null : this.valueOfLiteral(token.kind, token.text);

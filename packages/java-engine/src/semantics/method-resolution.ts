@@ -7,7 +7,21 @@
  */
 
 import type { ClassSymbol, MethodSymbol, TypeParamSymbol } from "./analyzer.js";
-import { areSameTypes, erasedType, makeClassType, sameType, substituteTypeParams, typesEqual, typeToString, type ClassType, type JavaType } from "./types.js";
+import { commonThrows } from "./checked-exceptions.js";
+import {
+  areSameTypes,
+  canReplaceReturnType,
+  erasedType,
+  isAssignableStrict,
+  makeClassType,
+  sameType,
+  substituteTypeParams,
+  typesEqual,
+  typeToString,
+  type ClassType,
+  type JavaType,
+  type TypeRelations,
+} from "./types.js";
 
 export type SubtypePredicate = (subClassName: string, superClassName: string) => boolean;
 
@@ -130,6 +144,25 @@ export class MethodResolver {
     return found
       .filter((m) => !found.some((o) => o !== m && this.isSubtype(o.className, m.className)))
       .sort((a, b) => Number(hasBody(b)) - Number(hasBody(a)));
+  }
+
+  /**
+   * Like `resolve`. Of methods without a body that several interfaces declare, the one with the
+   * most exact return type counts, and only what all of them announce can be thrown (JLS §9.9, §15.12.2.5).
+   */
+  inherited(className: string, method: MethodSymbol, relations: TypeRelations): MethodSymbol | null {
+    const own = this.resolveInClasses(className, method);
+    if (own !== null && hasBody(own)) return own;
+    const inherited = this.interfaceMethods(className, method).filter((m) => own === null || !this.isSubtype(own.className, m.className));
+    const all = own === null ? inherited : [own, ...inherited];
+    const [first, ...others] = all;
+    if (first === undefined || others.length === 0 || hasBody(first)) return first ?? null;
+    const seen = (m: MethodSymbol, type: JavaType): JavaType =>
+      withTypeParamsOf(this.typeSeenFrom(className, m, type), m.typeParams ?? [], first.typeParams ?? []);
+    const best = all.find((m) => all.every((o) => canReplaceReturnType(seen(m, m.returnType), seen(o, o.returnType), relations))) ?? first;
+    const throwsOf = (m: MethodSymbol): readonly JavaType[] => (m.throws ?? []).map((type) => seen(m, type));
+    const thrown = commonThrows(all.map(throwsOf), (sub, sup) => isAssignableStrict(sup, sub, relations));
+    return areSameTypes(thrown, throwsOf(best)) ? best : { ...best, throws: thrown };
   }
 
   /**

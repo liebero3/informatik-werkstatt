@@ -232,8 +232,9 @@ export const HostId = {
   UNBOX_SHORT: 184,
   BYTE_PARSE_BYTE: 185,
   SHORT_PARSE_SHORT: 186,
-  MATH_ROUND_WHOLE: 187,
-  HOST_COUNT: 188,
+  REQUIRE_NON_NULL: 187,
+  MATH_ROUND_WHOLE: 188,
+  HOST_COUNT: 189,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -1740,6 +1741,15 @@ export function createJavaHostRuntime(
     message: "Rufe vor jedem remove() einmal next() auf.",
     javaMessage: null,
   });
+  hostFunctions[HostId.REQUIRE_NON_NULL] = (ctx) =>
+    ctx.readRefArg(0) !== NULL_OBJ_ID
+      ? { kind: "void" }
+      : {
+          kind: "trap",
+          trapKind: VmTrapKind.NullPointerException,
+          message: "Hier steht 'null', obwohl ein Objekt gebraucht wird.",
+          javaMessage: null,
+        };
   hostFunctions[HostId.TRAP_CONCURRENT_MODIFICATION] = () => ({
     kind: "trap",
     trapKind: VmTrapKind.ConcurrentModificationException,
