@@ -1420,6 +1420,28 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
+  it("reports during a conflict that the file is locked or gone, but keeps the conflict", async () => {
+    let isLocked = false;
+    const onError = vi.fn();
+    const { engine } = setupEngine(
+      async () =>
+        isLocked
+          ? new Response("", { status: 403 })
+          : jsonResponse(
+              { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+              409,
+            ),
+      { onError },
+    );
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushAll("ws");
+    isLocked = true;
+    await engine.flushAll("ws", { retryConflicts: true });
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ httpStatus: 403 }));
+    expect(engine.getFailureKind("ws")).toBe("conflict");
+    engine.dispose();
+  });
+
   it("asks before leaving during a conflict, but does not send the refused text again", async () => {
     const { engine, requests, pageEvents } = setupEngine(async () =>
       jsonResponse(

@@ -357,46 +357,57 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(editorText(page)).toContainText("mein Text");
   });
 
-  test("a web file that is locked during a conflict leaves the own version as a file", async ({
-    page,
-    request,
-  }) => {
-    const page1 = { path: "index.html", content: "<h1>Seite</h1>" };
-    const { slug, change } = await createAssignment(
+  for (const noticed of ["on coming back to the tab", "on comparing the versions"] as const) {
+    test(`a web file that is locked during a conflict leaves the own version as a file (${noticed})`, async ({
+      page,
       request,
-      [page1, { path: "style.css", content: "h1 {}" }],
-      "web",
-    );
-    await openAsStudent(page, slug);
-    await page.route(/\/files\/\d+$/, (route) =>
-      route.fulfill({
-        status: 409,
-        json: {
-          outcome: "conflict",
-          version: 9,
-          serverVersion: 9,
-          serverContent: "h1 { color: red; }",
-          contentSha256: "a".repeat(64),
-          showcaseOptOut: false,
-        },
-      }),
-    );
-    await page.getByRole("tab", { name: "style.css" }).click();
-    await expect(editorText(page)).toHaveText("h1 {}");
-    await editorText(page).fill("h1 { /* eigene Arbeit */ }");
-    const conflict = page.getByRole("dialog", { name: /^Zwei Fassungen von/ });
-    await expect(conflict).toBeVisible();
+    }) => {
+      const page1 = { path: "index.html", content: "<h1>Seite</h1>" };
+      const { slug, change } = await createAssignment(
+        request,
+        [page1, { path: "style.css", content: "h1 {}" }],
+        "web",
+      );
+      await openAsStudent(page, slug);
+      await page.route(/\/files\/\d+$/, (route) =>
+        route.fulfill({
+          status: 409,
+          json: {
+            outcome: "conflict",
+            version: 9,
+            serverVersion: 9,
+            serverContent: "h1 { color: red; }",
+            contentSha256: "a".repeat(64),
+            showcaseOptOut: false,
+          },
+        }),
+      );
+      await page.getByRole("tab", { name: "style.css" }).click();
+      await expect(editorText(page)).toHaveText("h1 {}");
+      await editorText(page).fill("h1 { /* eigene Arbeit */ }");
+      const conflict = page.getByRole("dialog", { name: /^Zwei Fassungen von/ });
+      await expect(conflict).toBeVisible();
 
-    await change([page1, { path: "style.css", content: "h1 { margin: 0; }", mode: "readonly" }]);
-    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-    await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
-      "Dein Text aus „style.css“ liegt jetzt in „style.css.eigene-fassung.txt“.",
-    );
-    await expect(conflict).toHaveCount(0);
-    await expect(editorText(page)).toHaveText("h1 { margin: 0; }");
-    await page.getByRole("tab", { name: "style.css.eigene-fassung.txt" }).click();
-    await expect(editorText(page)).toHaveText("h1 { /* eigene Arbeit */ }");
-  });
+      const lockFile = () =>
+        change([page1, { path: "style.css", content: "h1 { margin: 0; }", mode: "readonly" }]);
+      if (noticed === "on coming back to the tab") {
+        await lockFile();
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      } else {
+        await page.keyboard.press("Escape");
+        await lockFile();
+        await page.unroute(/\/files\/\d+$/);
+        await page.getByRole("button", { name: "Fassungen vergleichen" }).click();
+      }
+      await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+        "Dein Text aus „style.css“ liegt jetzt in „style.css.eigene-fassung.txt“.",
+      );
+      await expect(conflict).toHaveCount(0);
+      await expect(editorText(page)).toHaveText("h1 { margin: 0; }");
+      await page.getByRole("tab", { name: "style.css.eigene-fassung.txt" }).click();
+      await expect(editorText(page)).toHaveText("h1 { /* eigene Arbeit */ }");
+    });
+  }
 
   test("a file that is locked while leaving does not hide the conflict of another one", async ({
     page,

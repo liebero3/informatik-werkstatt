@@ -1047,15 +1047,17 @@ export class SaveEngine {
     // Called after the loop, so listeners find the final state and can start a new save.
     let reportResult = (): void => {};
     const failWith = (error: unknown, isTemporary: boolean, httpStatus?: number): void => {
-      if (state.lastFailureKind === "conflict") {
+      if (state.lastFailureKind !== "conflict") {
+        state.lastFailureKind = "error";
+        if (isTemporary) {
+          this.planRetry(state);
+        } else {
+          state.retryCount = 0;
+        }
+      } else if (isTemporary) {
         return; // The server still has another version, so the decision is still due.
       }
-      state.lastFailureKind = "error";
-      if (isTemporary) {
-        this.planRetry(state);
-      } else {
-        state.retryCount = 0;
-      }
+      // A final refusal counts during a conflict as well: the file may be locked or gone by now.
       reportResult = () =>
         this.onError?.({
           workspaceId: state.workspaceId,

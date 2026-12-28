@@ -2134,13 +2134,10 @@ function IdeApp() {
     };
   }, [navigateToRoute]);
 
-  // Restoring, deleting or refetching files can settle what the question was about. No dependencies:
-  // the engine is no state, but each of these changes renders again.
+  // Saving, restoring, deleting or refetching files can settle what the question was about. No
+  // dependencies: the engine is no state, but each of these changes renders again.
   useEffect(() => {
-    if (
-      blockedLeave !== null &&
-      !saveEngine.hasPendingOrFailedChanges(blockedLeave.workspaceId)
-    ) {
+    if (blockedLeave !== null && !hasTextToDecide(blockedLeave.workspaceId)) {
       setBlockedLeave(null);
     }
   });

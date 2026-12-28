@@ -151,9 +151,13 @@ test.describe("No way out of a task loses text", () => {
     const next = await reopenInNewTab(page, `/app/workspace/${id}`);
     const again = statusBar(next).getByRole("button", { name: "Erneut speichern" });
     await expect(again).toBeVisible();
+    await next.getByRole("button", { name: "Startseite", exact: true }).click();
+    const question = next.getByRole("alert", { name: "Noch nicht gespeichert" });
+    await expect(question).toBeVisible();
     isOnline = true;
     await again.click();
     await expect(saveState(next, "Klausur eingefroren")).toBeVisible();
+    await expect(question).toHaveCount(0);
   });
 
   test("a conflict shows both versions, survives the tab and keeps the own one", async ({
