@@ -6,7 +6,13 @@
  */
 
 import type { CompilationUnitMode } from "../contracts/index.js";
-import { analyzeProgram, qualifiedLibraryName, withLibraryNames, type SourceFileInput } from "../semantics/index.js";
+import {
+  analyzeProgram,
+  JAVA_INTERFACES,
+  qualifiedLibraryName,
+  withLibraryNames,
+  type SourceFileInput,
+} from "../semantics/index.js";
 
 /** Library classes whose code uses other library classes. */
 const NEEDS: Readonly<Record<string, readonly string[]>> = {
@@ -26,7 +32,7 @@ const classNameOf = (uri: string): string => /([\w$]+)\.java$/.exec(uri)![1]!;
 
 /** Library classes inside others: `ListNode`. */
 const innerClassNames = (source: string): readonly string[] =>
-  [...source.matchAll(/\bstatic class (\w+)/g)].map((found) => found[1]!);
+  [...source.matchAll(/\bstatic class ([\w$]+)/g)].map((found) => found[1]!);
 
 /** All selections from `names`, smaller ones first. */
 const selections = (names: readonly string[]): readonly (readonly string[])[] =>
@@ -56,7 +62,8 @@ export function fitLibraryToOwnClasses(
       .filter((_, i) => (isReplaced(names[i]!) ? kept.includes(names[i]!) : isIncluded(names[i]!)))
       .map(({ uri, source }) => ({
         uri,
-        source: withLibraryNames(source, [...kept, ...innerClassNames(source)], ownNames),
+        // The analyzer adds the interfaces itself, as it does with the exceptions.
+        source: withLibraryNames(source, [...kept, ...innerClassNames(source), ...JAVA_INTERFACES], ownNames),
       }));
   if (!names.some(isReplaced)) return filesFor(() => true, []);
 

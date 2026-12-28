@@ -47,6 +47,9 @@ const MISTAKES: readonly (readonly [name: string, body: string])[] = [
   ["number that is no character", "Character.toString(-1);"],
   ["negative capacity", "new java.util.ArrayList<String>(-1);"],
   ["closed Scanner", 'java.util.Scanner s = new java.util.Scanner("a"); s.close(); s.next();'],
+  ["change of a list during a loop", "java.util.ArrayList<Integer> l = new java.util.ArrayList<>(); l.add(1); l.add(2); for (int x : l) { l.add(x); }"],
+  ["remove() without next()", "java.util.ArrayList<Integer> l = new java.util.ArrayList<>(); l.iterator().remove();"],
+  ["add() on the keys of a map", 'new java.util.HashMap<String, Integer>().keySet().add("a");'],
   ["number in a String[]", "Object[] all = new String[1]; all[0] = 1;"],
 ];
 
@@ -112,6 +115,7 @@ describe("limits of what a program calls outside the VM", { timeout: 30_000 }, (
       /^(?:NullPointer|\w*IndexOutOfBounds|ArrayStore|ClassCast|NumberFormat|InputMismatch|NoSuchElement|AssertionFailed|\w*Format\w*|PatternSyntax|OutOfMemory|UnsupportedOperation)(?:Exception|Error)$/;
     // A new one also belongs to `LIMITS` or `MISTAKES` above.
     expect(found.filter(({ kind }) => !CLEAR.test(kind)).map(({ text }) => text).sort()).toEqual([
+      'ConcurrentModificationException "Die Sammlung wurde verändert, während eine Schleife sie durchläuft."',
       "IllegalArgumentException `Die Anzahl bei repeat darf nicht negativ sein: ${count}`",
       "IllegalArgumentException `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024` (isFinal: width >= 1 && height >= 1)",
       "IllegalArgumentException `Plot series x-array length ${xsRes.length} exceeds maximum ${MAX_PLOT_POINTS} points` (isFinal: true)",
@@ -119,9 +123,12 @@ describe("limits of what a program calls outside the VM", { timeout: 30_000 }, (
       "IllegalArgumentException `Zu der Zahl ${codePoint} gibt es kein Unicode-Zeichen.`",
       "IllegalArgumentException err instanceof Error ? err.message : String(err) (isFinal: true)",
       "IllegalArgumentException msg",
+      'IllegalStateException "Rufe vor jedem remove() einmal next() auf."',
       "IllegalStateException msg",
     ]);
-    // Only `HostTrap` makes this kind final by itself.
-    expect(found.filter(({ kind, isHostTrap }) => kind === "UnsupportedOperationException" && !isHostTrap)).toEqual([]);
+    // Only `HostTrap` makes this kind final by itself; without it, only `add` on the keys of a map and the like have it.
+    expect(found.filter(({ kind, isHostTrap }) => kind === "UnsupportedOperationException" && !isHostTrap).map(({ text }) => text)).toEqual([
+      'UnsupportedOperationException message ?? "Diese Sammlung kann das nicht."',
+    ]);
   });
 });

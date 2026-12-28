@@ -12,7 +12,7 @@ import { lexJava, TokenKind } from "../syntax/index.js";
 export const THROWABLES_URI = "stdlib:///lang/Throwable.java";
 
 /** Marks a library class whose name the learner uses for a class of their own. */
-const SHADOWED_PREFIX = "$Java$";
+export const SHADOWED_PREFIX = "$Java$";
 
 /** `n`: no argument, `s`: message, `c`: message and cause, `t`: cause. */
 type ConstructorCode = "n" | "s" | "c" | "t";
@@ -234,14 +234,26 @@ export function qualifiedThrowableName(className: string): string | null {
 export const LIBRARY_PACKAGES: Readonly<Record<string, string>> = {
   ArrayList: "java.util",
   HashMap: "java.util",
+  Iterator: "java.util",
+  Collection: "java.util",
+  Set: "java.util",
+  Map: "java.util",
+  Entry: "java.util.Map",
   Scanner: "java.util",
   InputStream: "java.io",
+  Comparable: "java.lang",
+  Iterable: "java.lang",
+  Boolean: "java.lang",
+  Byte: "java.lang",
+  Character: "java.lang",
   Double: "java.lang",
   Integer: "java.lang",
   IO: "java.lang",
   Long: "java.lang",
   Math: "java.lang",
+  Number: "java.lang",
   Object: "java.lang",
+  Short: "java.lang",
   String: "java.lang",
   StringBuilder: "java.lang",
   System: "java.lang",
@@ -262,8 +274,8 @@ export function displayThrowableName(className: string): string {
 }
 
 /** `text` with library classes that own classes hide under their full name: `java.lang.Exception`. */
-export function withQualifiedThrowables(text: string): string {
-  return text.replace(/\$Java\$(\w+)/g, (_, name: string) => qualifiedLibraryName(name) ?? name);
+export function withQualifiedNames(text: string): string {
+  return text.replace(/\$Java\$([\w$]+)/g, (_, name: string) => qualifiedLibraryName(name) ?? name);
 }
 
 /** Name of the library class `name` in the class table of a program with these own classes. */
@@ -307,7 +319,8 @@ export function withLibraryNames(
 ): string {
   const shadowed = names.filter((name) => ownClassNames.has(name));
   if (shadowed.length === 0) return source;
-  const textOrName = new RegExp(`"(?:[^"\\\\]|\\\\.)*"|\\b(?:${shadowed.join("|")})\\b`, "g");
+  const anyName = shadowed.map((name) => name.replaceAll("$", "\\$")).join("|");
+  const textOrName = new RegExp(`"(?:[^"\\\\]|\\\\.)*"|(?<![\\w$])(?:${anyName})(?![\\w$])`, "g");
   return source.replace(textOrName, (found) => (found.startsWith('"') ? found : SHADOWED_PREFIX + found));
 }
 

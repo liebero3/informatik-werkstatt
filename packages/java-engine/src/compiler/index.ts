@@ -5,7 +5,6 @@
 
 export {
   HostId,
-  INTEGER_CLASS_ID,
   STATICS_CLASS_ID,
   STRING_CLASS_ID,
   createJavaHostRuntime,
@@ -19,6 +18,8 @@ export {
   type StagePlotPort,
   type StageTurtlePort,
 } from "./host-runtime.js";
+
+export { readWrapped, WRAPPER_CLASSES, type WrappedValue } from "./host-wrappers.js";
 
 export { formatJavaDouble } from "../syntax/index.js";
 

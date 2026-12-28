@@ -7,9 +7,13 @@ import { startJavaDebugSession, stepJavaDebugForward } from "./java-debugger.js"
  * evaluates the parts. From that order `follow` tells every stop and every breakpoint hit.
  */
 
-const LOOPS = ["while", "do", "for", "for-init", "for-update", "for-all", "for-ever", "each"];
+const LOOPS = ["while", "do", "for", "for-init", "for-update", "for-all", "for-ever", "each", "each-list"];
 const KINDS = [...LOOPS, "if", "if-else", "switch", "arrow", "finally", "catch", "block"];
 const LEAVES = ["assign", "empty", "call", "return", "break", "continue", "throw"];
+
+/** Two elements for `each` and `each-list`. */
+const ITERABLES =
+  "static int[] a() { return new int[]{1, 2}; } static java.util.ArrayList<Integer> a1() { java.util.ArrayList<Integer> l = new java.util.ArrayList<>(); l.add(1); l.add(2); return l; }";
 
 /** In a trace: the `return` ends the method now, after a `finally` block. */
 const RESUMED = -1;
@@ -142,11 +146,11 @@ class Program {
         return undefined;
       };
     }
-    if (kind === "each") {
+    if (kind === "each" || kind === "each-list") {
       const array = this.parts++;
       const head = this.parts++;
       this.heads.set(head, array);
-      this.text([`for (int x${array} : `, array], BREAK, ["a()", array], BREAK, [") "]);
+      this.text([`for (int x${array} : `, array], BREAK, [kind === "each" ? "a()" : "a1()", array], BREAK, [") "]);
       const body = this.block(first);
       return () => {
         this.trace.push(array);
@@ -308,7 +312,7 @@ describe("stops and breakpoint hits follow the order in which Java runs the part
       "static int c(int part) { counts[part]++; return counts[part] % 3; }",
       `static void reset() { ${Array.from({ length: 20 }, (_, n) => `counts[${n}] = 0;`).join(" ")} }`,
       "static void e() { } static RuntimeException r = new RuntimeException();",
-      "static int[] a() { return new int[]{1, 2}; }",
+      ITERABLES,
       ...Array.from({ length: 20 }, (_, n) => `static int k${n}() { return c(${n}); } static class K${n} { int v = Main.c(${n}); }`),
     ];
     const methods: { readonly text: string; readonly hits: number[]; readonly stops: string[] }[] = [];
@@ -377,7 +381,7 @@ describe("stops and breakpoint hits follow the order in which Java runs the part
 
 it("stepping stops equally often, whether an operand on its own line takes one instruction or several", () => {
   const stops = (operand: string): string[] => {
-    const lines = ["public class Main { static void e() { } static RuntimeException r = new RuntimeException(); static int[] a() { return new int[]{1, 2}; }"];
+    const lines = ["public class Main { static void e() { } static RuntimeException r = new RuntimeException();", ITERABLES];
     let methods = 0;
     // The guard ends loops that would run forever.
     for (const { program, breaks } of KINDS.flatMap((outer) => programs(outer, operand, "if (n++ > 3) return 0; "))) {
