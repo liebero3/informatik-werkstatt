@@ -375,7 +375,7 @@ export function serializeAutomatonDocument(doc: AutomatonDocument): string {
  * Checks whether Beamer showcase opt-out is active in a serialized `AutomatonDocument`.
  */
 export function hasAutomatonOptOut(raw: string): boolean {
-  const parsed = parseAutomatonDocument(raw);
+  const parsed = openAutomatonDocument(raw);
   return parsed.ok && parsed.doc.meta?.showcaseOptOut === true;
 }
 

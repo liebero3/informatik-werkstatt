@@ -128,6 +128,15 @@ async function openTask(page: Page, starterFiles: readonly object[], preset = "p
   const student = await logIn("student");
   return {
     reopen,
+    change: async (details: object) => {
+      const detail = await page.request.get(`/api/v2/assignments/${id}`, { headers: teacher });
+      const { updatedAt } = (await detail.json()) as { updatedAt: string };
+      const changed = await page.request.patch(`/api/v2/assignments/${id}`, {
+        headers: teacher,
+        data: { ...details, expectedUpdatedAt: updatedAt },
+      });
+      expect(changed.ok(), await changed.text()).toBe(true);
+    },
     readFile: async () => {
       const opened = await page.request.post(`/api/v2/assignments/${id}/open`, { headers: student });
       return ((await opened.json()) as { files: { content: string }[] }).files[0]!.content;
@@ -540,6 +549,57 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(redoButton(page)).toHaveAttribute("aria-disabled", "false");
   });
 
+  test("a letter typed at the moment the file is locked does not stay on the screen", async ({
+    page,
+  }) => {
+    const grammarText = "S -> a";
+    const content = JSON.stringify({
+      schema: "oide.automata.v1",
+      kind: "nfa",
+      alphabet: ["a"],
+      states: [{ id: "q0", label: "q0", x: 100, y: 100, isStart: true, isAccepting: true }],
+      transitions: [],
+      grammarText,
+    });
+    const task = await openTask(page, [{ path: "automaton.json", content }]);
+    await page.getByRole("tab", { name: "Grammatik" }).click();
+    const grammar = page.getByLabel("Rechtslineare reguläre Grammatik");
+    await expect(grammar).toHaveValue(grammarText);
+
+    await task.change({
+      starterFiles: [
+        { path: "automaton.json", content, mode: "readonly" },
+        { path: "aufgabe.json", content: "" },
+      ],
+    });
+
+    // One more key press after the editor was locked, before the browser has drawn the lock
+    await grammar.evaluate((field: HTMLTextAreaElement) => {
+      const addState = [...document.querySelectorAll("button")].find(
+        (button) => button.textContent === "+ Zustand",
+      )!;
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        if (!field.readOnly) {
+          field.value += "b";
+          field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+        }
+        field.dataset["pressed"] = "";
+      };
+      new MutationObserver(() => {
+        if (addState.disabled) {
+          port2.postMessage(null);
+        }
+      }).observe(addState, { attributes: true });
+    });
+    // The page learns about the lock when it tries to save
+    await grammar.press("End");
+    await page.keyboard.type("b");
+    await expect(grammar).toHaveAttribute("data-pressed", "");
+    await expect(grammar).toHaveAttribute("readonly", "");
+    await expect(grammar).toHaveValue(grammarText);
+  });
+
   test("results disappear when the automaton changes, but not when it is only moved", async ({
     page,
   }) => {
@@ -688,6 +748,31 @@ test.describe("Automata editor — drawing and editing", () => {
       .toBe(9);
   });
 
+  test("a refused conversion says why next to its button and keeps earlier results", async ({
+    page,
+  }) => {
+    // Here the panel covers the drawing and its messages
+    await openAutomata(page, { width: 800, height: 900 });
+    await page.getByLabel(PRESETS).selectOption("even-ones-dfa");
+    await page.getByRole("tab", { name: "Ausgabe" }).click();
+    await page.getByRole("button", { name: "Beispielwörter testen" }).click();
+    const report = page.getByText(/^Wörter zum Beispiel /);
+    await expect(report).toBeVisible();
+
+    // 65 different letters: a correct grammar, but its automaton could not be opened again
+    const letters = Array.from({ length: 65 }, (_, i) => String.fromCodePoint(0x4e00 + i));
+    await page.getByRole("tab", { name: /^Grammatik/ }).click();
+    await page
+      .getByLabel("Rechtslineare reguläre Grammatik")
+      .fill(`S -> ${letters.map((letter) => `${letter} S`).join(" | ")} | ε`);
+    await page.getByRole("button", { name: /Grammatik → / }).click();
+    await expect(
+      page.getByRole("alert").filter({ hasText: "Änderung nicht übernommen:" }),
+    ).toBeVisible();
+    await page.getByRole("tab", { name: /^Test/ }).first().click();
+    await expect(report).toBeVisible();
+  });
+
   test("an exam offers neither conversions nor examples", async ({ page }) => {
     const content = JSON.stringify({
       schema: "oide.automata.v1",
@@ -711,6 +796,29 @@ test.describe("Automata editor — drawing and editing", () => {
     await expect(page.getByRole("button", { name: /Automat (erzeugen|aktualisieren)/ })).toHaveCount(0);
     await grammar.fill("S -> a S | ε");
     await expect(page.getByText(/^Gültige rechtslineare Grammatik/)).toBeVisible();
+  });
+
+  test("a task that becomes an exam while it is open hides the loaded example", async ({ page }) => {
+    const task = await openTask(page, []);
+    await page.getByLabel(PRESETS).selectOption("even-ones-dfa");
+    const testWords = page.getByRole("button", { name: "Beispielwörter testen" });
+    await testWords.click();
+    await expect(page.getByText(/^Wörter zum Beispiel /)).toBeVisible();
+    await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+    await page.getByText(/^Verlauf/).first().click();
+    const history = page.getByRole("dialog");
+    await history.getByRole("button", { name: "Stand sichern" }).click();
+    const restore = history.getByRole("button", { name: "Wiederherstellen", exact: true });
+    await expect(restore.first()).toBeVisible();
+    // Going back to an earlier version loads the task again, but the editor stays on the page
+    await task.change({ dueAt: "2026-01-01T00:00:00.000Z" });
+    await task.change({ preset: "exam" });
+    await restore.first().click();
+    await history.getByRole("button", { name: "Jetzt wiederherstellen" }).click();
+    await expect(page.getByRole("status", { name: "Prüfungsmodus" })).toBeVisible();
+    await expect(page.getByLabel("Eingabewort für Simulation")).toBeVisible();
+    await expect(testWords).toHaveCount(0);
+    await expect(page.getByText(/^Wörter zum Beispiel /)).toHaveCount(0);
   });
 
   test.describe("Touch", () => {

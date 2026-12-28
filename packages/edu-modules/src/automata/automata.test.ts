@@ -100,6 +100,7 @@ describe("Automata Document Parsing, Opt-Out & Validation", () => {
         ok: true,
         doc: { ...EMPTY_AUTOMATON, meta: { showcaseOptOut: true } },
       });
+      expect(hasAutomatonOptOut(source)).toBe(true);
     }
   });
 

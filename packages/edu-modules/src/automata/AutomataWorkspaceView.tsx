@@ -222,7 +222,8 @@ function UnreadableNotice({
 
 /**
  * The tabs are drawn by the shell, which gets a new text a moment after the editor. Until then the
- * field shows what was typed; the older text would move the cursor to the end.
+ * field shows what was typed; the older text would move the cursor to the end. After that the file
+ * decides, even if it did not take the typed text.
  */
 function GrammarField({
   text,
@@ -236,11 +237,7 @@ function GrammarField({
   readonly onBlur: () => void;
 }) {
   const [typed, setTyped] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    if (typed === text) {
-      setTyped(null);
-    }
-  }, [text, typed]);
+  useLayoutEffect(() => setTyped(null), [text, readOnly]);
   return (
     <textarea
       aria-label="Rechtslineare reguläre Grammatik"
@@ -333,7 +330,8 @@ export function AutomataWorkspaceView({
   // Transformation, proof & test feedback
   const behavior = useMemo(() => describeBehavior(doc), [doc]);
   const [latestResults, setLatestResults] = useState<Results>(NO_RESULTS);
-  const results = latestResults.behavior === behavior ? latestResults : NO_RESULTS;
+  const results =
+    !examMode && latestResults.behavior === behavior ? latestResults : NO_RESULTS;
   /** Adds to what is already known about `target`. */
   const showResults = useCallback((target: AutomatonDocument, found: Partial<Results>) => {
     const targetBehavior = describeBehavior(target);
@@ -390,12 +388,18 @@ export function AutomataWorkspaceView({
     }
   }, [doc]);
 
-  /** The only way to change the file, apart from undo. Steps in a row with one key are one step. */
+  /**
+   * The only way to change the file, apart from undo. Steps in a row with one key are one step.
+   * Returns the text of the file, or `null` if `next` was refused.
+   */
   const emitDoc = useCallback(
     (next: AutomatonDocument, mergeKey: string | null = null): string | null => {
       const nextSource = serializeAutomatonDocument(next);
-      if (readOnly || nextSource === serializeAutomatonDocument(doc)) {
+      if (readOnly) {
         return null;
+      }
+      if (nextSource === serializeAutomatonDocument(doc)) {
+        return source;
       }
       const sizeError = findSizeLimitError(next);
       if (sizeError !== null) {
@@ -459,8 +463,9 @@ export function AutomataWorkspaceView({
   );
 
   const activePreset = useMemo(
-    () => (selectedPresetId === null ? null : getAutomataPreset(selectedPresetId)),
-    [selectedPresetId],
+    () =>
+      examMode || selectedPresetId === null ? null : getAutomataPreset(selectedPresetId),
+    [examMode, selectedPresetId],
   );
 
   const svgViewBox = useMemo(
@@ -813,7 +818,9 @@ export function AutomataWorkspaceView({
       showResults(doc, { message: null, error: res.messageDe });
       return;
     }
-    emitDoc(withGrammarOf(doc, res.dfa));
+    if (emitDoc(withGrammarOf(doc, res.dfa)) === null) {
+      return;
+    }
     showResults(res.dfa, {
       partition: null,
       message: `Potenzmengenkonstruktion erfolgreich: ${res.dfa.states.length} DEA-Zustände erzeugt.`,
@@ -827,7 +834,9 @@ export function AutomataWorkspaceView({
       showResults(doc, { message: null, error: res.messageDe });
       return;
     }
-    emitDoc(withGrammarOf(doc, res.dfa));
+    if (emitDoc(withGrammarOf(doc, res.dfa)) === null) {
+      return;
+    }
     showResults(res.dfa, {
       partition: res.partitionLabels,
       message: `Hopcroft-Minimierung erfolgreich: ${res.dfa.states.length} minimale Äquivalenzklassen.`,
@@ -857,7 +866,7 @@ export function AutomataWorkspaceView({
     try {
       const generatedNfa = grammarToNfa(parsedGrammar);
       const preservedOptOut = doc.meta?.showcaseOptOut;
-      emitDoc({
+      const emitted = emitDoc({
         ...generatedNfa,
         grammarText,
         meta: {
@@ -865,6 +874,9 @@ export function AutomataWorkspaceView({
           ...(preservedOptOut !== undefined ? { showcaseOptOut: preservedOptOut } : {}),
         },
       });
+      if (emitted === null) {
+        return;
+      }
       setStepIndex(0);
       showResults(generatedNfa, {
         message: `ε-NEA mit ${generatedNfa.states.length} Zuständen aus der Grammatik erzeugt.`,
@@ -1175,6 +1187,25 @@ export function AutomataWorkspaceView({
     [activeStateSet, currentStep?.nextSymbol, doc.kind, doc.states, doc.transitions, stateById, tableSymbols],
   );
 
+  /** Why a conversion did not work, next to the buttons that start one. */
+  const failures = useMemo(
+    () =>
+      [results.error, refusal].map((error) =>
+        error !== null ? (
+          <div
+            key={error}
+            role="alert"
+            class="oide-card oide-card--error"
+            style={{ display: "flex", alignItems: "center", gap: "6px" }}
+          >
+            <CloseIcon size={13} />
+            <span>{error}</span>
+          </div>
+        ) : null,
+      ),
+    [refusal, results.error],
+  );
+
   const renderTransformTab = useCallback(
     () => (
       <div class="oide-stack" {...UNDO_AREA}>
@@ -1229,19 +1260,7 @@ export function AutomataWorkspaceView({
           </div>
         ) : null}
 
-        {[results.error, refusal].map((error) =>
-          error !== null ? (
-            <div
-              key={error}
-              role="alert"
-              class="oide-card oide-card--error"
-              style={{ display: "flex", alignItems: "center", gap: "6px" }}
-            >
-              <CloseIcon size={13} />
-              <span>{error}</span>
-            </div>
-          ) : null,
-        )}
+        {failures}
 
         {results.partition !== null ? (
           <div style={{ fontSize: "0.84rem" }}>
@@ -1303,12 +1322,12 @@ export function AutomataWorkspaceView({
     ),
     [
       activePreset,
+      failures,
       handleAutomatonToGrammar,
       handleCheckEquivalence,
       handleMinimizeDfa,
       handleNfaToDfa,
       readOnly,
-      refusal,
       results,
     ],
   );
@@ -1348,6 +1367,8 @@ export function AutomataWorkspaceView({
             </button>
           </div>
         ) : null}
+
+        {failures}
 
         {hasOwnGrammar ? (
           <p style={{ margin: 0, fontSize: "0.83rem", color: "var(--oide-fg-muted)" }}>
@@ -1396,6 +1417,7 @@ export function AutomataWorkspaceView({
     ),
     [
       examMode,
+      failures,
       grammarText,
       handleAutomatonToGrammar,
       handleBlur,
@@ -1450,7 +1472,8 @@ export function AutomataWorkspaceView({
     [secondaryTabs],
   );
 
-  useEffect(() => {
+  // Before the next key press, so that no tab works with an older document
+  useLayoutEffect(() => {
     if (onSecondarySlotChange === undefined) {
       return;
     }
@@ -1461,7 +1484,7 @@ export function AutomataWorkspaceView({
     });
   }, [focusTabRequest, onSecondarySlotChange, secondaryTabs]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (onSecondarySlotChange === undefined) {
       return;
     }
@@ -1469,6 +1492,9 @@ export function AutomataWorkspaceView({
       onSecondarySlotChange(null);
     };
   }, [onSecondarySlotChange]);
+
+  // The open tab can disappear when the task becomes an exam
+  const standaloneTab = secondaryTabs.find((t) => t.id === activeTab) ?? secondaryTabs[0]!;
 
   const isSplitSlot = onSecondarySlotChange !== undefined;
 
@@ -2041,7 +2067,7 @@ export function AutomataWorkspaceView({
             <div class="oide-tabbar-strip">
               <AdaptiveTabBar
                 items={standaloneTabItems}
-                activeId={activeTab}
+                activeId={standaloneTab.id}
                 onSelect={(id) => setActiveTab(id as AutomataInspectorTab)}
                 ariaLabel="Automaten-Inspektor"
                 variant="segmented"
@@ -2049,10 +2075,7 @@ export function AutomataWorkspaceView({
             </div>
 
             <div style={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
-              {activeTab === "simulator" ? renderSimulatorTab() : null}
-              {activeTab === "table" ? renderTableTab() : null}
-              {activeTab === "transform" ? renderTransformTab() : null}
-              {activeTab === "grammar" ? renderGrammarTab() : null}
+              {standaloneTab.render()}
             </div>
           </div>
         </div>
