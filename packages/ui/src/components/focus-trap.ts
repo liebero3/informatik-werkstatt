@@ -140,7 +140,7 @@ export interface UseDialogFocusTrapOptions {
 }
 
 /** Dialogs that are open now, the one opened last at the end. Only that one gets keys and focus. */
-const openDialogs: object[] = [];
+const openDialogs: { returnFocusTo: HTMLElement | null }[] = [];
 
 export const hasOpenDialog = (): boolean => openDialogs.length > 0;
 
@@ -161,11 +161,11 @@ export function useDialogFocusTrap(
     if (!open || typeof document === "undefined") {
       return;
     }
-    openDialogs.push(dialogRef);
-    const isOnTop = () => openDialogs.at(-1) === dialogRef;
-
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const entry = {
+      returnFocusTo: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    openDialogs.push(entry);
+    const isOnTop = () => openDialogs.at(-1) === entry;
 
     const focusInitial = () => {
       const preferred = optionsRef.current.initialFocusRef?.current;
@@ -229,11 +229,17 @@ export function useDialogFocusTrap(
     document.addEventListener("focusin", handleFocusIn);
 
     return () => {
-      openDialogs.splice(openDialogs.lastIndexOf(dialogRef), 1);
+      const above = openDialogs[openDialogs.indexOf(entry) + 1];
+      openDialogs.splice(openDialogs.indexOf(entry), 1);
       document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("focusin", handleFocusIn);
 
-      const restoreTarget = optionsRef.current.restoreFocusRef?.current ?? previouslyFocused;
+      const restoreTarget = optionsRef.current.restoreFocusRef?.current ?? entry.returnFocusTo;
+      if (above !== undefined) {
+        // The dialog above keeps the focus. It came out of this one, which is gone when it closes.
+        above.returnFocusTo = restoreTarget;
+        return;
+      }
       if (
         restoreTarget !== null &&
         restoreTarget !== undefined &&

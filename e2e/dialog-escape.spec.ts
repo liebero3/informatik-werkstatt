@@ -27,16 +27,19 @@ async function pressEscapeOnceOpen(page: Page, name: string): Promise<() => Prom
   return () => page.evaluate(() => Reflect.get(window, "wasEscapePressed") === true);
 }
 
-/** Types in the very moment in which the command palette gets into the page, like a quick typist. */
-async function typeOncePaletteOpen(page: Page, text: string): Promise<void> {
-  await page.evaluate((typed) => {
-    new MutationObserver((_changes, observer) => {
-      if (document.querySelector(".oide-palette") !== null) {
-        observer.disconnect();
-        document.execCommand("insertText", false, typed);
-      }
-    }).observe(document.body, { childList: true, subtree: true });
-  }, text);
+/** Types in the very moment in which the search field gets into the page, like a quick typist. */
+async function typeOnceFieldIsThere(page: Page, label: string, text: string): Promise<void> {
+  await page.evaluate(
+    ([name, typed]) => {
+      new MutationObserver((_changes, observer) => {
+        if (document.querySelector(`[aria-modal="true"] input[aria-label="${name}"]`) !== null) {
+          observer.disconnect();
+          document.execCommand("insertText", false, typed);
+        }
+      }).observe(document.body, { childList: true, subtree: true });
+    },
+    [label, text] as const,
+  );
 }
 
 const anyDialog = (page: Page) => page.locator('[aria-modal="true"]');
@@ -220,11 +223,49 @@ test("the command palette keeps what is typed the moment it opens", async ({ pag
   await page.getByRole("button", { name: "Suchen öffnen" }).focus();
   // The second time, the search of the first time must be gone as well.
   for (const command of ["Üben (PRIMM & Parsons) öffnen", "Glossar (DaZ) öffnen"]) {
-    await typeOncePaletteOpen(page, command);
+    await typeOnceFieldIsThere(page, "Befehl suchen", command);
     await page.keyboard.press("ControlOrMeta+k");
     await expect(page.getByRole("option", { name: command })).toHaveCount(1);
     await expect(page.getByRole("combobox", { name: "Befehl suchen" })).toHaveValue(command);
     await page.keyboard.press("Enter");
   }
   await expect(page.getByRole("dialog", { name: /Glossar/ })).toBeVisible();
+});
+
+test("the glossary keeps what is typed the moment it opens", async ({ page }) => {
+  await page.setViewportSize(VIEWPORTS.laptop);
+  await openNewAssignment(page, "start = 1\n");
+  await typeOnceFieldIsThere(page, "Fachbegriff suchen", "Queue");
+  await page.getByRole("button", { name: "Glossar (DaZ)" }).click();
+  // Reading the value at once could be too early to see it being cleared.
+  await expect(anyDialog(page).locator(":focus")).toHaveCount(1);
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 300)));
+  await expect(page.getByLabel("Fachbegriff suchen")).toHaveValue("Queue");
+});
+
+test("a dialog that replaces another one takes over focus and way back", async ({ page }) => {
+  await page.setViewportSize(VIEWPORTS.laptop);
+  await openNewAssignment(page, "start = 1\n");
+  const trigger = page.getByRole("button", { name: "Suchen öffnen" });
+  const search = page.getByRole("combobox", { name: "Befehl suchen" });
+  await trigger.focus();
+  await page.keyboard.press("?");
+  await expect(anyDialog(page).locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(search).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(anyDialog(page)).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  await chooseCommand(page, "Üben (PRIMM & Parsons) öffnen");
+  const practiceClose = page.getByRole("button", { name: "Übungsfenster schließen" });
+  await expect(practiceClose).toBeFocused();
+  await page.keyboard.press("?");
+  await expect(page.getByRole("dialog", { name: "Tastenkürzel" }).locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(search).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(practiceClose).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
 });
