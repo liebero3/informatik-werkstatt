@@ -109,9 +109,9 @@ const SqlExecuteBodySchema = Type.Object(
 type SqlExecuteBody = Static<typeof SqlExecuteBodySchema>;
 
 export interface RegisterSqlRoutesOptions {
-  /** Timeout in ms for Zone 1 IDE SQL execution worker. @default 1500 */
+  /** Time in ms for the SQL of a Zone 1 IDE request, without starting the worker. @default 1500 */
   readonly ideTimeoutMs?: number;
-  /** Timeout in ms for Zone 3 Embed SQL execution worker. @default 1000 */
+  /** Time in ms for the SQL of a Zone 3 Embed request, without starting the worker. @default 1000 */
   readonly embedTimeoutMs?: number;
   /**
    * Max requests per window per IP on Zone 3 Embed SQL endpoint. A school usually reaches the

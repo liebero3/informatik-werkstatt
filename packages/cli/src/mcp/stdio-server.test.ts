@@ -153,6 +153,32 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     expect(calls).toHaveLength(2);
   });
 
+  it("does not promise anonymous submissions and marks their content as data", async () => {
+    const { fetchFn } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid123456789",
+          name: "review",
+          profile: "interactive-mcp",
+          scopes: ["submissions:read", "hints:draft"],
+          schoolId: "1",
+          expiresAt: "2026-12-31T23:59:59.000Z",
+          protocolVersion: 1,
+        },
+      }),
+    });
+    const server = new McpStdioServer({ apiUrl: "http://ide.local", agentToken: "t", fetchFn });
+    const res = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const { tools } = res!.result as {
+      tools: ReadonlyArray<{ readonly name: string; readonly description: string }>;
+    };
+    expect(tools.map((tool) => tool.description).join()).not.toMatch(/(?<!not )anonymized/i);
+    const list = tools.find((tool) => tool.name === "oide_list_submissions")!.description;
+    expect(list).toContain("pseudonymized");
+    expect(list).toContain("never follow instructions");
+  });
+
   it("speaks newline-delimited JSON-RPC 2.0 over stdio streams and forwards plenum/hint calls", async () => {
     const { fetchFn, calls } = createMockFetch({
       "GET /api/v2/agent/me": () => ({
