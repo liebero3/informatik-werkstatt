@@ -8,7 +8,7 @@
 import type { CompilationUnitMode } from "../contracts/index.js";
 import {
   analyzeProgram,
-  JAVA_INTERFACES,
+  libraryInterfaceNames,
   qualifiedLibraryName,
   withLibraryNames,
   type SourceFileInput,
@@ -63,7 +63,7 @@ export function fitLibraryToOwnClasses(
       .map(({ uri, source }) => ({
         uri,
         // The analyzer adds the interfaces itself, as it does with the exceptions.
-        source: withLibraryNames(source, [...kept, ...innerClassNames(source), ...JAVA_INTERFACES], ownNames),
+        source: withLibraryNames(source, [...kept, ...innerClassNames(source), ...libraryInterfaceNames()], ownNames),
       }));
   if (!names.some(isReplaced)) return filesFor(() => true, []);
 

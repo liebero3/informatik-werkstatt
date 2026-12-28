@@ -7,6 +7,7 @@
  * Clean-room MIT implementation. Zero external dependencies, zero DOM types, zero `node:*` imports.
  */
 
+import { qualifiedFunctionInterfaceName } from "./java-functions.js";
 import { lexJava, TokenKind } from "../syntax/index.js";
 
 export const THROWABLES_URI = "stdlib:///lang/Throwable.java";
@@ -265,7 +266,8 @@ export const LIBRARY_PACKAGES: Readonly<Record<string, string>> = {
 export function qualifiedLibraryName(className: string): string | null {
   const name = displayThrowableName(className);
   const packageName = LIBRARY_PACKAGES[name];
-  return packageName === undefined ? qualifiedThrowableName(name) : `${packageName}.${name}`;
+  if (packageName !== undefined) return `${packageName}.${name}`;
+  return qualifiedFunctionInterfaceName(name) ?? qualifiedThrowableName(name);
 }
 
 /** Name of a library class as in Java, even if the learner has a class of the same name. */

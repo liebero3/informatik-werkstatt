@@ -4,6 +4,7 @@ import {
   assertZeroBrowserStorage,
   trackPageErrors,
   VIEWPORTS,
+  waitForLayoutSettle,
 } from "./helpers.js";
 
 const SHARED_COURSE_SLUG = "2026-27/q1-q2-informatik";
@@ -85,6 +86,8 @@ async function openAsStudent(
 }
 
 const editorText = (page: Page) => page.locator(".cm-content").first();
+/** The line that a click on an error has jumped to. */
+const jumpLine = (page: Page) => page.locator(".oide-cm6-jump-line");
 
 /** Types into the editor and checks whether the text took it. */
 async function expectReadOnly(page: Page, readOnly: boolean): Promise<void> {
@@ -564,7 +567,9 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await check.click();
     await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
     await result.getByRole("button", { name: "main.py:1" }).click();
-    await expect(editorText(page)).toContainText("print(1 / 0)");
+    // Wait for the jump: it would end the selection that `fill` makes below.
+    await expect(jumpLine(page)).toHaveText("print(1 / 0)");
+    await expect(editorText(page)).toBeFocused();
 
     await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
     await check.click();
@@ -576,6 +581,120 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(result).toContainText("Hier sind keine Tests hinterlegt.");
     await expect(result).not.toContainText(/bestanden/i);
   });
+
+  test("typing after the jump to an error is undone in that file only", async ({ page }) => {
+    const { slug } = await createAssignment(
+      page.request,
+      [
+        { path: "main.py", content: "print(1)\nprint(2)\nprint(1 / 0)\nprint(4)" },
+        { path: "notiz.py", content: "# Notiz" },
+      ],
+      "python",
+    );
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await openAsStudent(page, slug);
+    const lines = page.locator(".cm-line");
+    const main = ["print(1)", "print(2)", "print(1 / 0)", "print(4)"];
+    await expect(lines).toHaveText(main);
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    const openFile = (name: string) => page.getByRole("button", { name, exact: true }).click();
+    // Leaves an undo step and the cursor at the end of the program.
+    await editorText(page).press("ControlOrMeta+End");
+    await page.keyboard.insertText("  # Ende");
+    const edited = [...main.slice(0, 3), "print(4)  # Ende"];
+    await expect(lines).toHaveText(edited);
+    await page.getByRole("button", { name: /^Prüfen/ }).first().click();
+    const link = page
+      .getByRole("region", { name: "Prüfergebnis" })
+      .getByRole("button", { name: "main.py:3" });
+    await expect(link).toBeVisible();
+    await openFile("notiz.py");
+    await expect(lines).toHaveText(["# Notiz"]);
+    await editorText(page).press("ControlOrMeta+End");
+    await page.keyboard.insertText(" zwei");
+    await expect(lines).toHaveText(["# Notiz zwei"]);
+
+    await link.click();
+    await expect(jumpLine(page)).toHaveText("print(1 / 0)");
+    await expect(editorText(page)).toBeFocused();
+    await page.keyboard.type("x = 5; ");
+    await expect(lines).toHaveText([edited[0]!, edited[1]!, "x = 5; print(1 / 0)", edited[3]!]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(edited);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(main);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(main);
+
+    // The other file still has its own step and its cursor.
+    await openFile("notiz.py");
+    await expect(lines).toHaveText(["# Notiz zwei"]);
+    await editorText(page).focus();
+    await page.keyboard.insertText("!");
+    await expect(lines).toHaveText(["# Notiz zwei!"]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).not.toHaveText(["# Notiz zwei!"]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(["# Notiz"]);
+  });
+
+  for (const action of ["types", "clicks"] as const) {
+    test(`the jump to an error leaves the cursor alone once someone ${action}`, async ({ page }) => {
+      const { slug } = await createAssignment(
+        page.request,
+        [
+          { path: "main.py", content: "print(1)\nprint(2)\nprint(1 / 0)\nprint(4)\n" },
+          { path: "notiz.py", content: "# Notiz" },
+        ],
+        "python",
+      );
+      await page.setViewportSize(VIEWPORTS.laptop);
+      await openAsStudent(page, slug);
+      await expect(editorText(page)).toContainText("print(1 / 0)");
+      await page.getByRole("button", { name: /^Prüfen/ }).first().click();
+      const link = page
+        .getByRole("region", { name: "Prüfergebnis" })
+        .getByRole("button", { name: "main.py:3" });
+      await expect(link).toBeVisible();
+      await page.getByRole("tab", { name: "Projektdateien" }).click();
+      await page.getByRole("button", { name: "notiz.py" }).click();
+      await expect(editorText(page)).toHaveText("# Notiz");
+
+      if (action === "types") {
+        // A slow device: the next picture takes a while.
+        await page.evaluate(() => {
+          const nextFrame = window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame = (callback) =>
+            window.setTimeout(() => nextFrame(callback), 400);
+        });
+        await link.click();
+        await expect(editorText(page)).toContainText("print(1 / 0)");
+        await editorText(page).press("ControlOrMeta+End");
+        await page.keyboard.type("fertig = True", { delay: 60 });
+        await expect(editorText(page)).toHaveText(
+          "print(1)print(2)print(1 / 0)print(4)fertig = True",
+        );
+      } else {
+        // The click comes together with the other file, before the browser paints it.
+        await page.evaluate(() => {
+          new MutationObserver((_changes, observer) => {
+            const shown = document.querySelector('button[aria-current="page"]');
+            if (shown?.textContent?.includes("main.py") === true) {
+              observer.disconnect();
+              document
+                .querySelector(".cm-content")!
+                .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+            }
+          }).observe(document.body, { attributes: true, childList: true, subtree: true });
+        });
+        await link.click();
+        await expect(editorText(page)).toContainText("print(1 / 0)");
+        await waitForLayoutSettle(page);
+        await expect(editorText(page)).not.toBeFocused();
+      }
+      await expect(jumpLine(page)).toHaveCount(0);
+    });
+  }
 
   test("a text next to the blocks replaces the stage on a phone", async ({ page }) => {
     const { slug } = await createAssignment(

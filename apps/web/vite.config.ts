@@ -46,8 +46,10 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             {
+              // `editor-document` is a Preact context shared by the shell and the editor. Otherwise it
+              // joins `codemirror`, which ide.html then loads eagerly.
               name: "preact",
-              test: /\/node_modules\/(?:\.pnpm\/)?preact/,
+              test: /\/node_modules\/(?:\.pnpm\/)?preact|\/packages\/ui\/dist\/editor\/editor-document\.js$/,
               priority: 30,
             },
             {

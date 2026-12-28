@@ -69,8 +69,8 @@ export function diagTypeMismatch(
   expected: string,
   actual: string,
   nodeId?: number,
-  /** The expected type contains the unknown type of an object like a `Box<?>`. */
-  isUnknown = false,
+  /** The expected type contains the unknown type of an object like a `Box<?>`; what fits it in any case: `null`, or `A` for `? super A`. */
+  unknown: { readonly fitting: string | null } | null = null,
 ): Diagnostic {
   return createSemanticDiagnostic({
     code: "J201",
@@ -81,8 +81,10 @@ export function diagTypeMismatch(
     nodeId,
     headline: `Typfehler: '${actual}' passt nicht zu erwartetem Typ '${expected}'.`,
     message: `Hier wird ein Wert vom Typ '${expected}' erwartet, aber der Ausdruck hat den Typ '${actual}'.${
-      isUnknown ? " Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt. Sicher passt dazu nur 'null'." :
-      withQualifiedNames(expected) === withQualifiedNames(actual) ? " Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek." : ""
+      unknown !== null ? ` Das '?' steht hier für einen bestimmten Typ, den Java nicht kennt. ${
+        unknown.fitting === null ? "Sicher passt dazu nur 'null'." : `Sicher passen dazu nur Werte vom Typ '${unknown.fitting}'.`
+      }` :
+      withQualifiedNames(expected) === withQualifiedNames(actual) && !expected.includes("?") ? " Beide heißen gleich, sind aber verschieden, zum Beispiel eine eigene Klasse und eine der Bibliothek." : ""
     }`,
     explanationMarkdown:
       "Java ist statisch typisiert: Werte müssen zum erwarteten Typ passen oder explizit umgewandelt (gecastet) werden.",
@@ -474,12 +476,15 @@ export function diagUnsupportedJavaMethod(
   name: string,
   nodeId?: number,
 ): Diagnostic {
+  const isStream = /\.(stream|parallelStream|chars)$/.test(name);
   return diagUnsupportedJavaApi(
     uri,
     span,
     lineIndex,
     `Die Werkstatt unterstützt die Java-Methode '${name}' nicht.`,
-    `In Java gibt es '${name}', in der Werkstatt aber nicht. Löse die Stelle mit anderen Methoden. Welche es gibt, zeigt der Editor nach dem Punkt.`,
+    isStream
+      ? `Streams gibt es in der Werkstatt nicht. Gehe die Werte mit einer Schleife oder mit 'forEach' durch, entferne sie mit 'removeIf' und sortiere eine Liste mit 'sort'.`
+      : `In Java gibt es '${name}', in der Werkstatt aber nicht. Löse die Stelle mit anderen Methoden. Welche es gibt, zeigt der Editor nach dem Punkt.`,
     nodeId,
   );
 }
@@ -586,7 +591,9 @@ export function diagUnsupportedJavaClass(
         span,
         lineIndex,
         `Die Werkstatt unterstützt die Java-Klasse '${name}' nicht.`,
-        `In Java gibt es die Klasse '${name}', in der Werkstatt aber nicht. Löse die Stelle ohne sie oder schreibe eine eigene Klasse.`,
+        /^(|Int|Long|Double)Stream$|^Collectors$/.test(name)
+          ? "Streams gibt es in der Werkstatt nicht. Gehe die Werte mit einer Schleife oder mit 'forEach' durch."
+          : `In Java gibt es die Klasse '${name}', in der Werkstatt aber nicht. Löse die Stelle ohne sie oder schreibe eine eigene Klasse.`,
         nodeId,
       );
 }
@@ -633,6 +640,28 @@ export function diagOverloadAmbiguous(
         ? " Ein einfaches null passt zu mehreren Typen. Schreibe den gemeinten Typ davor, zum Beispiel (String) null."
         : ""
     }`,
+    jlsRef: "JLS §15.12.2",
+  });
+}
+
+/** The workshop cannot tell which method Java takes, so it takes none. */
+export function diagOverloadUnsure(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  argTypes: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J204",
+    category: "OVERLOAD_AMBIGUOUS",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Nicht eindeutig: '${name}(${argTypes})'.`,
+    message: `Die Werkstatt kann nicht sicher sagen, welche Variante von '${name}' Java hier aufruft. Speichere die Argumente vorher in Variablen mit ihrem Typ, dann ist es eindeutig.`,
     jlsRef: "JLS §15.12.2",
   });
 }
@@ -1085,6 +1114,15 @@ export function diagOverridesNothing(
 export type ExceptionProblem =
   /** `place`: what has to declare the exception, e.g. "der Methode 'lies'"; `null` if nothing can. */
   | { readonly kind: "unreported"; readonly exception: string; readonly place: string | null }
+  /** In a lambda expression or method reference: `method` of the interface does not declare the exception. */
+  | {
+      readonly kind: "unreportedInFunction";
+      readonly exception: string;
+      readonly isLambda: boolean;
+      readonly method: string;
+      readonly interfaceName: string;
+      readonly isOwnInterface: boolean;
+    }
   | { readonly kind: "neverThrown"; readonly exception: string }
   | { readonly kind: "alreadyCaught"; readonly exception: string; readonly caughtAs: string }
   | { readonly kind: "relatedAlternatives"; readonly exception: string; readonly superClass: string }
@@ -1125,6 +1163,22 @@ function describeExceptionProblem(problem: ExceptionProblem): ProblemText {
             : "Hier hilft 'throws' nicht. Verschiebe die Stelle in eine Methode oder einen Konstruktor und fange die Ausnahme dort mit 'try' und 'catch' ab.",
         jlsRef: "JLS §11.2.3",
       };
+    case "unreportedInFunction": {
+      const { exception, isLambda, method, interfaceName, isOwnInterface } = problem;
+      const advice = isLambda
+        ? "Fange sie im Lambda-Ausdruck mit 'try' und 'catch' ab"
+        : "Schreibe statt '::' einen Lambda-Ausdruck, der sie mit 'try' und 'catch' abfängt";
+      const alternative = isOwnInterface
+        ? `, oder schreibe 'throws ${exception}' an die Methode '${method}' von '${interfaceName}'.`
+        : `. Die Methode '${method}' von '${interfaceName}' darf sie nicht weitergeben.`;
+      return {
+        code: "J501",
+        category: "CHECKED_EXCEPTION",
+        headline: `Die Ausnahme '${exception}' kann hier auftreten und muss behandelt werden.`,
+        message: advice + alternative,
+        jlsRef: "JLS §11.2.3",
+      };
+    }
     case "neverThrown":
       return {
         code: "J502",
@@ -1434,6 +1488,203 @@ export function diagInterfaceMethodOnObject(
   });
 }
 
+/** Why a lambda expression or method reference cannot stand where it does. */
+export type FunctionProblem =
+  /** Nothing says which interface it should become. */
+  | { readonly kind: "noPlace" }
+  | { readonly kind: "noInterface"; readonly type: string }
+  /** `methods`: those without a body, not exactly one. */
+  | { readonly kind: "methodCount"; readonly type: string; readonly methods: readonly string[] }
+  /** A `?` whose bound names another type parameter. */
+  | { readonly kind: "openTypeArgument"; readonly type: string }
+  | { readonly kind: "genericMethod"; readonly type: string; readonly method: string }
+  | { readonly kind: "parameterCount"; readonly method: string; readonly expected: number; readonly actual: number }
+  | { readonly kind: "mixedParameters" }
+  | { readonly kind: "varArray" }
+  | { readonly kind: "resultMissing"; readonly method: string; readonly returnType: string }
+  | { readonly kind: "resultUnused"; readonly method: string }
+  /** `wanted`: the values the method has to take, e.g. "(String, int)". */
+  | { readonly kind: "noMethod"; readonly name: string; readonly wanted: string; readonly method: string }
+  | { readonly kind: "ambiguousMethod"; readonly name: string }
+  | { readonly kind: "objectForStatic"; readonly name: string }
+  /** `ArrayList::<String>new`; `corrected`: what is probably meant. */
+  | { readonly kind: "typeArgumentsForNew"; readonly corrected: string }
+  | { readonly kind: "wrongResult"; readonly actual: string; readonly returnType: string; readonly method: string };
+
+function describeFunctionProblem(problem: FunctionProblem, what: string): Pick<ProblemText, "headline" | "message"> {
+  switch (problem.kind) {
+    case "noPlace":
+      return {
+        headline: `Ein ${what} kann hier nicht stehen.`,
+        message:
+          "Java muss wissen, welches Interface gemeint ist. Speichere ihn in einer Variablen mit einem solchen Typ, zum Beispiel Runnable, oder übergib ihn an einen Parameter mit einem solchen Typ.",
+      };
+    case "noInterface":
+      return {
+        headline: `Ein ${what} passt nicht zum Typ '${problem.type}'.`,
+        message: "Hier muss ein Interface mit genau einer Methode ohne Inhalt stehen, zum Beispiel Runnable oder ein eigenes.",
+      };
+    case "methodCount":
+      return problem.methods.length === 0
+        ? {
+            headline: `Ein ${what} passt nicht zum Interface '${problem.type}'.`,
+            message: `'${problem.type}' hat keine Methode ohne Inhalt, für die der ${what} stehen könnte.`,
+          }
+        : {
+            headline: `Ein ${what} passt nicht zum Interface '${problem.type}', weil es mehrere Methoden ohne Inhalt hat.`,
+            message: `Ein ${what} kann nur für eine Methode stehen. In '${problem.type}' sind es: ${problem.methods.join(", ")}. Schreibe eine Klasse, die das Interface implementiert.`,
+          };
+    case "openTypeArgument":
+      return {
+        headline: `Ein ${what} passt nicht zum Typ '${problem.type}'.`,
+        message: `Das '?' in '${problem.type}' lässt offen, welche Typen die Methode verwendet. Schreibe dort einen bestimmten Typ.`,
+      };
+    case "genericMethod":
+      return {
+        headline: `Ein ${what} passt nicht zum Interface '${problem.type}'.`,
+        message: `Die Methode '${problem.method}' hat einen eigenen Typparameter (<T>). Verwende eine Klasse, die das Interface implementiert.`,
+      };
+    case "parameterCount":
+      return {
+        headline: `Dieser ${what} hat ${problem.actual === 0 ? "keinen Parameter" : problem.actual === 1 ? "einen Parameter" : `${problem.actual} Parameter`}, nötig ${problem.expected === 1 ? "ist einer" : problem.expected === 0 ? "ist keiner" : `sind ${problem.expected}`}.`,
+        message: `Er steht für die Methode '${problem.method}' und braucht genauso viele Parameter wie sie.`,
+      };
+    case "mixedParameters":
+      return {
+        headline: `Entweder haben alle Parameter eines Lambda-Ausdrucks einen Typ oder keiner.`,
+        message: "Schreibe vor jeden Parameter seinen Typ, vor jeden 'var' oder lass alle Typen weg.",
+      };
+    case "varArray":
+      return {
+        headline: "'var' kann nicht zusammen mit '[]' oder '...' stehen.",
+        message: "Schreibe den Typ hin, zum Beispiel int[] a, oder nur den Namen des Parameters.",
+      };
+    case "resultMissing":
+      return {
+        headline: `Dieser ${what} muss einen Wert vom Typ '${problem.returnType}' liefern.`,
+        message: `Er steht für die Methode '${problem.method}'. In geschweiften Klammern muss jeder Weg mit 'return' und einem Wert enden.`,
+      };
+    case "resultUnused":
+      return {
+        headline: `Dieser ${what} darf keinen Wert liefern.`,
+        message: `Er steht für die Methode '${problem.method}', und die liefert nichts zurück (void). Rufe hinter dem Pfeil eine Methode auf oder schreibe Anweisungen in geschweifte Klammern.`,
+      };
+    case "noMethod":
+      return {
+        headline: `Der ${what} '${problem.name}' passt hier nicht.`,
+        message: `Er steht für die Methode '${problem.method}'. Dafür müsste sich '${problem.name}' mit ${problem.wanted} aufrufen lassen.`,
+      };
+    case "ambiguousMethod":
+      return {
+        headline: `Der ${what} '${problem.name}' ist nicht eindeutig.`,
+        message: "Es passen sowohl eine statische Methode als auch eine Methode des Objekts. Schreibe stattdessen einen Lambda-Ausdruck, zum Beispiel x -> x.methode().",
+      };
+    case "objectForStatic":
+      return {
+        headline: `'${problem.name}' ist eine statische Methode.`,
+        message: "Schreibe vor '::' den Namen der Klasse und nicht ein Objekt.",
+      };
+    case "typeArgumentsForNew":
+      return {
+        headline: "Zwischen '::' und 'new' kann hier kein Typ stehen.",
+        message: `Der Typ gehört hinter den Namen der Klasse: ${problem.corrected}.`,
+      };
+    case "wrongResult":
+      return {
+        headline: `Der ${what} liefert '${problem.actual}', gebraucht wird '${problem.returnType}'.`,
+        message: `Er steht für die Methode '${problem.method}', und die liefert einen Wert vom Typ '${problem.returnType}'.`,
+      };
+  }
+}
+
+export function diagFunctionProblem(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  problem: FunctionProblem,
+  isLambda: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J230",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    ...describeFunctionProblem(problem, isLambda ? "Lambda-Ausdruck" : "Methodenverweis"),
+    jlsRef: isLambda ? "JLS §15.27.3" : "JLS §15.13.2",
+  });
+}
+
+/** A lambda expression uses a local variable that changes (JLS §15.27.2). `changeLine`: where it does. */
+export function diagNotEffectivelyFinal(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  changeLine: number,
+  isInside: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J408",
+    category: "FINAL_MUTATION",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: isInside
+      ? `Ein Lambda-Ausdruck darf die Variable '${name}' von außen nicht ändern.`
+      : `Der Lambda-Ausdruck kann '${name}' nicht verwenden, weil sich die Variable ändert.`,
+    message: isInside
+      ? `'${name}' gehört zur Methode außen herum. Verwende ein Attribut oder ein Array mit einem Element, zum Beispiel int[] ${name} = {0};`
+      : `Ein Lambda-Ausdruck merkt sich den Wert von '${name}'. Deshalb darf '${name}' nur einmal einen Wert bekommen, hier geschieht das in Zeile ${changeLine} noch einmal. Kopiere den Wert vorher in eine neue Variable und verwende diese.`,
+    explanationMarkdown:
+      "Lokale Variablen, die ein Lambda-Ausdruck verwendet, müssen `final` sein oder sich so verhalten: Sie bekommen genau einmal einen Wert.",
+    jlsRef: "JLS §15.27.2",
+  });
+}
+
+/** `int x = x + 1;` or a lambda expression in front of the first value of the variable. */
+export function diagNoValueYet(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  isInLambda: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J409",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat an dieser Stelle vielleicht noch keinen Wert.`,
+    message: isInLambda
+      ? `Ein Lambda-Ausdruck kann '${name}' erst verwenden, wenn die Variable sicher einen Wert hat. Soll er sich selbst aufrufen, mache '${name}' zu einem Attribut.`
+      : `Gib '${name}' zuerst einen Wert.`,
+    jlsRef: "JLS §16",
+  });
+}
+
+/** A lambda expression uses a `final` field before a constructor has set it. */
+export function diagFieldWithoutValue(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J409",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Das Attribut '${name}' hat an dieser Stelle vielleicht noch keinen Wert.`,
+    message: `'${name}' ist 'final'. Ein Lambda-Ausdruck darf es erst verwenden, wenn es sicher einen Wert hat. Setze '${name}' vorher.`,
+    jlsRef: "JLS §16.9",
+  });
+}
+
 /** The left side of an assignment, or the operand of `++` and `--`, cannot store a value. */
 export function diagNotAVariable(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
   return createSemanticDiagnostic({
@@ -1465,7 +1716,15 @@ export function diagNotAStatement(uri: FileUri, span: TextSpan, lineIndex: LineI
 }
 
 /** `case x` with a value that is only known when the program runs. */
-export function diagFieldTooEarly(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+/** `inLambda`: the name Java allows here because the lambda expression runs later. */
+export function diagFieldTooEarly(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  inLambda: string | null,
+  nodeId?: number,
+): Diagnostic {
   return createSemanticDiagnostic({
     code: "J224",
     category: "OTHER",
@@ -1474,7 +1733,9 @@ export function diagFieldTooEarly(uri: FileUri, span: TextSpan, lineIndex: LineI
     lineIndex,
     nodeId,
     headline: `'${name}' hat hier noch keinen Wert.`,
-    message: `Java setzt die Startwerte einer Klasse von oben nach unten. Schreibe '${name}' weiter nach oben.`,
+    message: `Java setzt die Startwerte einer Klasse von oben nach unten. Schreibe '${name}' weiter nach oben.${
+      inLambda === null ? "" : ` In diesem Lambda-Ausdruck kannst du auch '${inLambda}' schreiben.`
+    }`,
     jlsRef: "JLS §8.3.3",
   });
 }

@@ -122,6 +122,11 @@ test("Web assignment: learners get the files of the teacher and save each one", 
   // Another tab shows the same project and leaves the running page alone.
   await tabs(page).filter({ hasText: "style.css" }).click();
   await expect(editor(page, "style.css")).toContainText("rgb(4, 5, 6)");
+  // Each file still has its own undo steps.
+  await editor(page, "style.css").press("ControlOrMeta+z");
+  await expect(editor(page, "style.css")).toHaveText(STYLE);
+  await editor(page, "style.css").press("ControlOrMeta+Shift+Z");
+  await expect(editor(page, "style.css")).toContainText("rgb(4, 5, 6)");
   await page.waitForTimeout(600);
   await expect(heading(page)).toHaveText("Skript läuft");
   await expect(
@@ -338,6 +343,29 @@ test("Web: undo, question and input of one project do not reach the next", async
   await expect(confirm).toHaveCount(0);
   await expect(undo).toHaveCount(0);
   await expect(page.getByLabel("Neuer Dateiname")).toHaveValue("");
+});
+
+test("Web: a new file whose name is the number of another file leaves the undo steps of that one alone", async ({
+  page,
+}) => {
+  const opened = page.waitForResponse(/\/api\/v2\/workspaces\/\d+$/);
+  await openWorkspace(page, [
+    { path: "index.html", content: PAGE },
+    { path: "style.css", content: STYLE },
+  ]);
+  const { files } = (await (await opened).json()) as { files: { id: string; path: string }[] };
+  await tabs(page).filter({ hasText: "style.css" }).click();
+  await replaceText(page, "style.css", "h1 {}");
+  await expect(editor(page, "style.css")).toHaveText("h1 {}");
+  await tabs(page).filter({ hasText: "index.html" }).click();
+
+  const name = String(files.find((file) => file.path === "style.css")!.id);
+  await page.getByLabel("Neuer Dateiname").fill(name);
+  await page.getByRole("button", { name: "+ Datei" }).click();
+  await expect(editor(page, name)).toBeVisible();
+  await tabs(page).filter({ hasText: "style.css" }).click();
+  await editor(page, "style.css").press("ControlOrMeta+z");
+  await expect(editor(page, "style.css")).toHaveText(STYLE);
 });
 
 test("Web: a damaged project is shown as text and never replaced", async ({ page }) => {

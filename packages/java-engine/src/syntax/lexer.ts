@@ -175,7 +175,7 @@ function isLineTerminator(ch: number): boolean {
   return ch === 0x0a || ch === 0x0d;
 }
 
-function isIdentifierStart(ch: number): boolean {
+export function isIdentifierStart(ch: number): boolean {
   if ((ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a) || ch === 0x5f || ch === 0x24) {
     return true;
   }
@@ -201,7 +201,7 @@ function isIdentifierStart(ch: number): boolean {
   return false;
 }
 
-function isIdentifierPart(ch: number): boolean {
+export function isIdentifierPart(ch: number): boolean {
   return isIdentifierStart(ch) || isAsciiDigit(ch);
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   GLOSSARY_CATEGORIES,
   GLOSSARY_CATEGORY_LABELS_DE,
@@ -8,6 +8,7 @@ import {
   type GlossaryCategory,
   type GlossaryEntry,
 } from "./glossary-data.js";
+import { useDialogFocusTrap } from "./focus-trap.js";
 
 export interface GlossaryDrawerProps {
   readonly open: boolean;
@@ -32,32 +33,19 @@ export function GlossaryDrawer({
   const [category, setCategory] = useState<GlossaryCategory | "all">(
     initialCategory,
   );
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
+  // Before the dialog is painted, or a term typed at once would be cleared again.
+  useLayoutEffect(() => {
     setQuery(initialQuery);
   }, [initialQuery]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setCategory(initialCategory);
   }, [initialCategory]);
 
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    searchInputRef.current?.focus();
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, onClose]);
+  useDialogFocusTrap(open, dialogRef, { initialFocusRef: searchInputRef, onEscape: onClose });
 
   const results = useMemo(
     () => searchGlossaryEntries(query, category, entries),
@@ -70,6 +58,7 @@ export function GlossaryDrawer({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="Informatik-Glossar (DaZ, Offline)"
