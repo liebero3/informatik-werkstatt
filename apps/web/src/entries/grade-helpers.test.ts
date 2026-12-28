@@ -139,6 +139,33 @@ describe("grade-helpers: hidden-test formatting & response parsing", () => {
     expect(hiddenTest?.message).toBeUndefined();
   });
 
+  it("gives no verdict without tests, but still reports errors (summary instead of numbers)", () => {
+    const base = { ok: true, engine: "java", passed: false, totalTests: 0, tests: [] };
+    const summary = "Dein Programm lässt sich übersetzen. Hier sind keine Tests hinterlegt.";
+    expect(parseGradeHttpResponse(200, { ...base, unchecked: true, summary }, "java")).toMatchObject({
+      unchecked: true,
+      badgeDe: "Nicht bewertet",
+      statusBannerDe: summary,
+      nextStepDe: "Vergleiche dein Ergebnis selbst mit der Aufgabenstellung.",
+    });
+    expect(
+      parseGradeHttpResponse(
+        200,
+        { ...base, unchecked: true, summary: "Läuft.", checkedFile: "main.py" },
+        "python",
+      ),
+    ).toMatchObject({ statusBannerDe: "Läuft. · Datei: main.py" });
+    const diagnostics = [{ severity: "error", file: "Main.java", line: 3, message: "; fehlt" }];
+    expect(
+      parseGradeHttpResponse(200, { ...base, summary: "Fehlgeschlagen.", diagnostics }, "java"),
+    ).toMatchObject({
+      unchecked: false,
+      badgeDe: "Fehler",
+      statusBannerDe: "Fehlgeschlagen.",
+      nextStepDe: expect.stringContaining("Main.java (Zeile 3)") as string,
+    });
+  });
+
   it("formats success banners cleanly for passing and empty runs", () => {
     expect(formatGradeSuccessBannerDe(true, 4, 4, 85.4)).toBe(
       "Alle Tests bestanden (4/4 · 85 ms)",

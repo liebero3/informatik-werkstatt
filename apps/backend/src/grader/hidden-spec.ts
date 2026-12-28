@@ -9,6 +9,7 @@ import {
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import { splitSqlStatements, type SqlProfile } from "@oide/sql-engine/profile";
 import { parseGridWorldV1 } from "@oide/stage/core";
+import { INSTAHUB_SEED_SQL } from "../routes/sql.js";
 import type { GraderEngine, PythonHiddenAssertion, TurtleAssertions } from "./types.js";
 
 /**
@@ -120,11 +121,20 @@ const objectOf =
 /** Every drawing has at least 0 segments. */
 const isTurtle = objectOf(TURTLE_KEYS, (key, value) => !(key.startsWith("min") && value === 0));
 
-const isPythonAssertion = objectOf({
-  expectedStdout: isNonBlankText,
-  stdoutContains: isNonBlankText,
-  turtleAssertions: isTurtle,
-});
+/** One entry for each `input()`. */
+const isInputLines = nonEmptyListOf(
+  (value) => typeof value === "string" && !/[\r\n]/.test(value),
+);
+
+const isPythonAssertion = objectOf(
+  {
+    stdinLines: isInputLines,
+    expectedStdout: isNonBlankText,
+    stdoutContains: isNonBlankText,
+    turtleAssertions: isTurtle,
+  },
+  (key) => key !== "stdinLines",
+);
 
 function parseReference(value: unknown): AutomatonDocument | undefined {
   const parsed = parseAutomatonDocument(isRecord(value) ? JSON.stringify(value) : String(value));
@@ -155,6 +165,7 @@ type JsonTestEngine = Exclude<GraderEngine, "java">;
 
 const JSON_TEST_KEYS: Readonly<Record<JsonTestEngine, Readonly<Record<string, Validator>>>> = {
   python: {
+    stdinLines: isInputLines,
     expectedStdout: isNonBlankText,
     stdoutContains: (value) => isNonBlankText(value) || nonEmptyListOf(isNonBlankText)(value),
     turtleAssertions: isTurtle,
@@ -191,7 +202,7 @@ const CHECK_NAMES_DE: Readonly<Record<JsonTestEngine, string>> = {
   blocks:
     "„expectedStdout“, „turtleAssertions“, „gridGoalRequired“: true oder „forbidCollisions“: true",
   automata: "„referenceDoc“ oder „wordTests“",
-  sql: "„referenceSql“ zusammen mit „seedSql“ oder „datasets“",
+  sql: "„referenceSql“",
 };
 
 /** All values of a setting, one per file; already validated. */
@@ -291,23 +302,40 @@ function mergeTurtle(rules: readonly TurtleAssertions[]): TurtleAssertions | und
 }
 
 function readPython(all: ValuesOf): HiddenTestsByEngine["python"] | undefined {
-  const hiddenAssertions: readonly PythonHiddenAssertion[] = [
+  // For every test case without input of its own.
+  const stdinLines = agreed("stdinLines", all<readonly string[]>("stdinLines"));
+  const hiddenAssertions = [
     ...all<readonly PythonHiddenAssertion[]>("hiddenAssertions").flat(),
     ...all<string>("expectedStdout").map((expectedStdout) => ({ expectedStdout })),
     ...all<string | readonly string[]>("stdoutContains")
       .flat()
       .map((stdoutContains) => ({ stdoutContains })),
     ...all<TurtleAssertions>("turtleAssertions").map((turtle) => ({ turtleAssertions: turtle })),
-  ];
-  const stdout = agreed(
-    "expectedStdout",
-    defined(hiddenAssertions.map((assertion) => assertion.expectedStdout?.trim())),
+  ].map(
+    (assertion: PythonHiddenAssertion): PythonHiddenAssertion =>
+      stdinLines === undefined ? assertion : { stdinLines, ...assertion },
   );
-  const needles = defined(hiddenAssertions.map((assertion) => assertion.stdoutContains?.trim()));
-  if (stdout !== undefined && needles.some((needle) => !stdout.includes(needle))) {
-    throw contradiction("stdoutContains");
+  // A program that reads input fails every test case without any.
+  if (new Set(hiddenAssertions.map((assertion) => assertion.stdinLines !== undefined)).size > 1) {
+    throw new HiddenTestProblem(
+      "Nur ein Teil der versteckten Tests hat Eingaben. Gib „stdinLines“ bei jedem Eintrag an oder einmal außerhalb von „hiddenAssertions“ für alle.",
+    );
   }
-  mergeTurtle(defined(hiddenAssertions.map((assertion) => assertion.turtleAssertions)));
+  // Another input may lead to another output, but the same input may not.
+  const byInput = Map.groupBy(hiddenAssertions, (assertion) =>
+    JSON.stringify(assertion.stdinLines ?? []),
+  );
+  for (const assertions of byInput.values()) {
+    const stdout = agreed(
+      "expectedStdout",
+      defined(assertions.map((assertion) => assertion.expectedStdout?.trim())),
+    );
+    const needles = defined(assertions.map((assertion) => assertion.stdoutContains?.trim()));
+    if (stdout !== undefined && needles.some((needle) => !stdout.includes(needle))) {
+      throw contradiction("stdoutContains");
+    }
+    mergeTurtle(defined(assertions.map((assertion) => assertion.turtleAssertions)));
+  }
   return hiddenAssertions.length > 0 ? { hiddenAssertions } : undefined;
 }
 
@@ -362,17 +390,19 @@ function readSql(all: ValuesOf): HiddenTestsByEngine["sql"] | undefined {
     "referenceSql",
     all<string>("referenceSql").map((sql) => sql.trim()),
   );
-  const datasets = [
+  const ownDatasets = [
     ...all<string>("seedSql").map((seedSql) => ({ name: "seedSql", seedSql })),
     ...all<readonly SqlDatasetSpec[]>("datasets").flat(),
-  ].map(({ name, seedSql }) => ({ name, seedSql, hidden: true }));
+  ];
+  // Without tables of its own the test uses the database learners see in „Ausführen“.
+  const datasets =
+    ownDatasets.length > 0 ? ownDatasets : [{ name: "instahub", seedSql: INSTAHUB_SEED_SQL }];
   const profile = agreed("profile", all<SqlProfile>("profile"));
-  // Without tables there is nothing to compare the results on.
-  return referenceSql === undefined || datasets.length === 0
+  return referenceSql === undefined
     ? undefined
     : {
         referenceSql,
-        datasets,
+        datasets: datasets.map(({ name, seedSql }) => ({ name, seedSql, hidden: true })),
         ...(all("orderSensitive").includes(true) ? { orderSensitive: true } : {}),
         ...(profile !== undefined ? { profile } : {}),
       };
