@@ -425,6 +425,7 @@ export class CollabClient {
       apiFetch: options.apiFetch,
       rejoin: () => this.rejoin(),
       onStateChange: () => this.updateSyncStatus(),
+      onFilesChanged: () => this.onFilesChangedCb?.(),
       ...(options.heldFiles !== undefined ? { heldFiles: options.heldFiles } : {}),
       ...(options.journal !== undefined ? { journal: options.journal } : {}),
       ...(options.onFileTextChange !== undefined
@@ -557,10 +558,11 @@ export class CollabClient {
 
   /**
    * Joins again after the server has ended our participation although this page is still open, e.g.
-   * because another tab of the same person has left. Resolves to `false` if that is not possible.
+   * because another tab of the same person has left or the connection was interrupted for long.
+   * Resolves to `false` if that is not possible.
    */
   private rejoin(): Promise<boolean> {
-    this.rejoining ??= this.requestJoin()
+    this.rejoining ??= this.requestJoin(this.role === "navigator" ? "navigator" : undefined)
       .then((data) => {
         if (!this.joined || this.disposed) {
           return false;
@@ -872,6 +874,7 @@ export class CollabClient {
   private catchUp(isReconnect: boolean): void {
     this.isCatchingUp = isReconnect;
     if (isReconnect) {
+      void this.rejoin();
       this.onFilesChangedCb?.();
     }
     void this.files.catchUpAll().finally(() => {

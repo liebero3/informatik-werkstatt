@@ -131,6 +131,51 @@ describe("SharedFileSet", () => {
     },
   );
 
+  it.each([
+    [403, "file_locked"],
+    [404, "file_not_found"],
+  ])("does not mix unsent text with a file that is locked or gone (HTTP %i)", async (code, reason) => {
+    const onFilesChanged = vi.fn();
+    const online = create();
+    let isLocked = false;
+    const apiFetch = vi.fn<SharedFileSetOptions["apiFetch"]>(async (path, init) =>
+      isLocked ? json({ code: reason }, code) : online["options"].apiFetch(path, init),
+    );
+    const files = create({ apiFetch, onFilesChanged });
+    files.start([file("1", server.text)], null);
+    isLocked = true;
+    files.setText("1", "start\nmeins\n");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onFilesChanged).toHaveBeenCalledOnce();
+    expect(files.get("1")).toMatchObject({ content: "start\nmeins\n", unsent: true });
+    expect(files.state).toBe("refused");
+
+    // Saving again and coming back after a break give the page another chance to keep the text.
+    await files.flush();
+    expect(onFilesChanged).toHaveBeenCalledTimes(2);
+    await files.catchUpAll();
+    expect(onFilesChanged).toHaveBeenCalledTimes(3);
+
+    // The page has read the locked file, which must not start all of this again.
+    apiFetch.mockClear();
+    files.update([file("1", "fertig\n", 2, { readOnly: true })], [], null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(files.get("1")).toMatchObject({ content: "start\nmeins\n" });
+  });
+
+  it("the editor of a file that has left the session does not bring its text back", () => {
+    const onTextChange = vi.fn();
+    const files = create({ onTextChange });
+    files.start([file("1", server.text)], null);
+    const document = files.getDocument("1")!;
+    const view = {} as Parameters<SharedDocument["connectView"]>[0];
+    document.connectView(view);
+    files.remove("1");
+    document.disconnectView(view);
+    expect(onTextChange).not.toHaveBeenCalled();
+  });
+
   it("sends a long pasted text and hundreds of waiting updates in parts", async () => {
     const files = create();
     files.start([file("1", server.text)], null);

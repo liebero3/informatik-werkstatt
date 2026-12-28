@@ -664,10 +664,13 @@ test.describe("Pair work", () => {
       const comment = "// eine Notiz der Lehrkraft, waehrend das Kind Dateien wechselt";
       const typing = teacher.keyboard.type(comment, { delay: 30 });
       for (let i = 0; i < 6; i += 1) {
+        // A key always belongs to the file that is still on the screen.
         await child.getByRole("tab", { name: /Helfer\.java/ }).click();
+        await expect(editor(child)).toContainText("class Helfer");
         await editor(child).press("ControlOrMeta+Home");
         await child.keyboard.type("h");
         await child.getByRole("tab", { name: /Main\.java/ }).click();
+        await expect(editor(child)).toContainText("class Main");
         await editor(child).press("ControlOrMeta+Home");
         await child.keyboard.type("m");
       }

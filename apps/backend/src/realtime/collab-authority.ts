@@ -45,6 +45,11 @@ import type { RealtimeBroker } from "./broker.js";
 export const MAX_STUDENT_COLLABORATORS = 4;
 export const COLLAB_COLOR_SLOT_COUNT = 8;
 const DEFAULT_PRESENCE_THROTTLE_MS = 250;
+/**
+ * Whoever is not connected for this long has left, e.g. because of a crash. Long enough for a look
+ * at another app; clients join again by themselves.
+ */
+export const DISCONNECTED_GRACE_MS = 120_000;
 /** Enough for somebody who was offline while the others typed for some minutes. */
 const MAX_KNOWN_UPDATES_PER_FILE = 2_000;
 /** Length of these updates as JSON; a few large pasted texts must not fill the memory. */
@@ -360,6 +365,28 @@ export class CollabAuthority {
     this.broker = options.broker;
     this.presenceThrottleMs =
       options.presenceThrottleMs ?? DEFAULT_PRESENCE_THROTTLE_MS;
+    this.broker.onStreamClosed((ownerKey, topics) => {
+      for (const session of this.sessions.values()) {
+        if (topics.has(`workspace:${session.workspaceId}`)) {
+          for (const userId of session.participants.keys()) {
+            if (ownerKey === `user:${userId}`) {
+              this.leaveUnlessConnected(session.workspaceId, userId);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  private leaveUnlessConnected(workspaceId: number, userId: number): void {
+    setTimeout(() => {
+      if (
+        this.sessions.get(workspaceId)?.participants.has(userId) === true &&
+        !this.broker.hasSubscribers(`workspace:${workspaceId}`, `user:${userId}`)
+      ) {
+        void this.leave(workspaceId, userId).catch(() => {});
+      }
+    }, DISCONNECTED_GRACE_MS).unref();
   }
 
   private loadActiveParticipantsFromDb(workspaceId: number): ActiveParticipant[] {
@@ -408,6 +435,7 @@ export class CollabAuthority {
     const session = this.createSession(workspaceId);
     for (const p of dbParticipants) {
       session.participants.set(p.userId, p);
+      this.leaveUnlessConnected(workspaceId, p.userId);
     }
     return session;
   }
@@ -535,19 +563,27 @@ export class CollabAuthority {
     );
   }
 
+  /** A client with unsent text must not mix it with the new text of a locked file. */
+  private assertNotLocked(isLocked: number): void {
+    if (isLocked === 1) {
+      throw new CollabError("file_locked", 403, "This file is locked and cannot be edited");
+    }
+  }
+
   /** Reads the current row and passes on what was written to it by somebody else. */
   private openFile(
     session: WorkspaceCollabSession,
     fileId: number,
     isStaff: boolean,
-  ): { readonly row: WorkspaceFileRow; readonly file: SharedFileLog } {
+  ): SharedFileLog {
     const row = this.readWorkspaceFileRow(session.workspaceId, fileId);
     if (row === undefined) {
       session.files.delete(fileId);
       throw new CollabError("file_not_found", 404, FILE_NOT_FOUND_MESSAGE);
     }
     this.assertNotHiddenTest(row.is_hidden_test === 1, isStaff);
-    return { row, file: this.followRow(session, row) };
+    this.assertNotLocked(row.is_locked);
+    return this.followRow(session, row);
   }
 
   private followRow(session: WorkspaceCollabSession, row: WorkspaceFileRow): SharedFileLog {
@@ -1012,8 +1048,9 @@ export class CollabAuthority {
   ): CollabFileStateResponse {
     const isStaff = options?.isStaff === true;
     const session = this.getExistingOrHydrateSession(workspaceId);
-    if (session !== null) {
-      const { file } = this.openFile(session, fileId, isStaff);
+    const row = this.readWorkspaceFileRow(workspaceId, fileId);
+    if (session !== null && row?.is_locked !== 1) {
+      const file = this.openFile(session, fileId, isStaff);
       const updates =
         options?.since !== undefined ? this.updatesSince(file, options.since) : undefined;
       const pendingHandover = this.serializePendingHandover(session.pendingHandover);
@@ -1030,8 +1067,7 @@ export class CollabAuthority {
       };
     }
 
-    // No active collab session: read directly from SQLite without leaking a Map entry.
-    const row = this.readWorkspaceFileRow(workspaceId, fileId);
+    // No active collab session or a locked file: read directly from SQLite without leaking a Map entry.
     if (row === undefined) {
       throw new CollabError(
         "file_not_found",
@@ -1040,6 +1076,9 @@ export class CollabAuthority {
       );
     }
     this.assertNotHiddenTest(row.is_hidden_test === 1, isStaff);
+    if (options?.since !== undefined) {
+      this.assertNotLocked(row.is_locked);
+    }
     const normalized = normalizeLineEndings(row.content_text);
     return {
       workspaceId: String(workspaceId),
@@ -1074,14 +1113,7 @@ export class CollabAuthority {
       );
     }
 
-    const { row, file } = this.openFile(session, params.fileId, params.isStaff);
-    if (row.is_locked === 1) {
-      throw new CollabError(
-        "file_locked",
-        403,
-        "This file is locked and cannot be edited",
-      );
-    }
+    const file = this.openFile(session, params.fileId, params.isStaff);
 
     if (params.clientVersion !== file.version) {
       const missedUpdates = this.updatesSince(file, params.clientVersion);

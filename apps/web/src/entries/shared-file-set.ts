@@ -59,6 +59,8 @@ export interface SharedFileSetOptions {
   /** The text of a file that is not connected with an editor has changed. */
   readonly onTextChange?: (fileId: string, content: string) => void;
   readonly onStateChange?: () => void;
+  /** A file was locked or is gone; unsent text of it can only be kept as another file. */
+  readonly onFilesChanged?: () => void;
 }
 
 interface Entry {
@@ -140,7 +142,11 @@ export class SharedFileSet implements SharedFiles {
       if (entry === undefined && isShareable(file)) {
         const held = heldFiles.find(({ fileId }) => fileId === file.id) ?? toHeldFile(file);
         this.openDocument(this.addEntry(held), file, file.id === openFileId);
-      } else if (entry?.document != null && file.version > entry.document.version) {
+      } else if (
+        entry?.document != null &&
+        isShareable(file) &&
+        file.version > entry.document.version
+      ) {
         void this.catchUp(entry);
       }
     }
@@ -175,7 +181,12 @@ export class SharedFileSet implements SharedFiles {
       content: server.content,
       local: { base: savedContent, text, awaitsEditor },
       onLocalEdit: () => this.handleLocalEdit(entry),
-      onTextChange: (text) => this.options.onTextChange?.(entry.fileId, text),
+      onTextChange: (text) => {
+        // The editor is disconnected a little later than the file leaves the session.
+        if (this.entries.get(entry.fileId) === entry) {
+          this.options.onTextChange?.(entry.fileId, text);
+        }
+      },
     });
     entry.document = document;
     if (document.text !== entry.held.content) {
@@ -366,6 +377,12 @@ export class SharedFileSet implements SharedFiles {
         return;
       }
       const code = (body as { code?: unknown } | null)?.code;
+      if (isNoLongerShared(code)) {
+        entry.failure = "refused";
+        this.keepInJournal(entry);
+        this.options.onFilesChanged?.();
+        return;
+      }
       if (code === "collab_not_joined" && (await this.options.rejoin())) {
         continue;
       }
@@ -421,10 +438,14 @@ export class SharedFileSet implements SharedFiles {
     }
     const since = document.version;
     const response = await this.request(entry, `/state?since=${since}`);
+    const answer = await readAnswer(response);
     if (!response.ok || !this.isActive(entry)) {
+      if (this.isActive(entry) && isNoLongerShared((answer as { code?: unknown } | null)?.code)) {
+        this.options.onFilesChanged?.();
+      }
       return false;
     }
-    const { version, updates, content } = (await readAnswer(response)) as CollabFileStateResponse;
+    const { version, updates, content } = answer as CollabFileStateResponse;
     const isReceived = updates !== undefined && tryReceive(document, version, updates);
     if (!isReceived && (version > document.version || version < since)) {
       // The second case: the server had to go back to an older state, e.g. a backup.
@@ -536,6 +557,10 @@ function tryReceive(
   } catch {
     return false;
   }
+}
+
+function isNoLongerShared(code: unknown): boolean {
+  return code === "file_locked" || code === "file_not_found";
 }
 
 /** Throws if something else answered for the server, e.g. the login page of a school network. */

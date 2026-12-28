@@ -1,4 +1,4 @@
-import { ChangeSet, EditorState, type TransactionSpec } from "@codemirror/state";
+import { ChangeSet, EditorState, Text, type TransactionSpec } from "@codemirror/state";
 import type { CollabSerializedUpdate } from "@oide/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { SharedDocument, type SharedDocumentOptions } from "./shared-document.js";
@@ -171,4 +171,23 @@ describe("SharedDocument", () => {
     document.receive(2, fromPartner([3, [0, "d"]]));
     expect(view.state.doc.toString()).toBe("abcd");
   });
+});
+
+it.each([
+  ["all of it", "a = 1 # neu\nb = 2 # Tipp\n", "a = 1 # neu\nb = 2 # Tipp\n"],
+  ["the beginning", "a = 1 # n\nb = 2 # Tipp\n", "a = 1 # neu\nb = 2 # Tipp\n"],
+  ["nothing", "a = 1\nb = 2 # Tipp\n", "a = 1 # neu\nb = 2 # Tipp\n"],
+  ["other text at the same place", "a = 1 # Tipp\nb = 2\n", "a = 1 # Tipp # neu\nb = 2\n"],
+])("does not repeat text the server had received before the page was closed: %s", (_case, content, expected) => {
+  const document = new SharedDocument({
+    clientId: "again",
+    version: 9,
+    content,
+    local: { base: "a = 1\nb = 2\n", text: "a = 1 # neu\nb = 2\n", awaitsEditor: true },
+  });
+  expect(document.text).toBe(expected);
+  expect(document.confirmedText).toBe(content);
+  expect(document.hasUnsentText).toBe(expected !== content);
+  const typed = document.prepareView("a = 1 # neu\nb = 2\n")!;
+  expect(typed.apply(Text.of(["a = 1 # neu", "b = 2", ""])).toString()).toBe(expected);
 });

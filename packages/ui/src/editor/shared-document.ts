@@ -46,6 +46,33 @@ export interface SharedDocumentView {
 export type ReceiveResult = "applied" | "already_known" | "gap";
 
 /**
+ * `base` with everything that `local` and `server` both changed in it. The server may have received
+ * a part of `local` before the page was closed, and then it must not be inserted a second time.
+ */
+function withSharedChanges(base: string, local: string, server: string): string {
+  const { doc } = EditorState.create({ doc: base });
+  const listChanges = (text: string) => {
+    const changes: { from: number; to: number; insert: string }[] = [];
+    const next = EditorState.create({ doc: text }).doc.toString();
+    ChangeSet.fromJSON(diffTextChanges(doc.toString(), next)).iterChanges(
+      (from, to, _fromB, _toB, inserted) =>
+        changes.push({ from, to, insert: inserted.toString() }),
+      true,
+    );
+    return changes;
+  };
+  const received = listChanges(server);
+  const shared = listChanges(local).flatMap(({ from, to, insert }) => {
+    const other = received.find((change) => change.from === from && change.to === to)?.insert;
+    if (other === undefined || !(insert.startsWith(other) || other.startsWith(insert))) {
+      return [];
+    }
+    return [{ from, to, insert: insert.length < other.length ? insert : other }];
+  });
+  return ChangeSet.of(shared, doc.length).apply(doc).toString();
+}
+
+/**
  * One file of a pair session: the text of the server plus everything typed here that the server
  * has not confirmed yet. It exists with or without an editor, so switching files or losing the
  * connection never drops unsent text. The protocol is described in `collab-authority.ts`.
@@ -73,7 +100,12 @@ export class SharedDocument {
   constructor(options: SharedDocumentOptions) {
     this.clientId = options.clientId;
     this.firstClientId = options.clientId;
-    this.state = this.createState(options.local?.base ?? options.content, options.version);
+    this.state = this.createState(
+      options.local === undefined
+        ? options.content
+        : withSharedChanges(options.local.base, options.local.text, options.content),
+      options.version,
+    );
     this.confirmed = this.state.doc;
     if (options.local !== undefined) {
       const shownText = this.state.toText(options.local.text).toString();

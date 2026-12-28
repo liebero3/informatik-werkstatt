@@ -648,6 +648,8 @@ describe("CollabClient", () => {
     expect(client.files.getDocument("7")!.text).toBe("a1");
     expect(client.files.getDocument("8")!.text).toBe("b2");
     expect(changedFiles).toBe(1);
+    // The server may have ended the participation in the meantime.
+    expect(server.joins).toBe(2);
 
     await client.destroy();
   });

@@ -1,6 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import type { ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   OIDE_API_PREFIX,
@@ -13,6 +15,7 @@ import {
 } from "@oide/contracts";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
+import { CollabAuthority, DISCONNECTED_GRACE_MS } from "../realtime/collab-authority.js";
 
 /** Shared and normal saves of one file: whoever writes, nobody's text may disappear. */
 describe("Pair sessions and other ways of saving", () => {
@@ -372,6 +375,67 @@ describe("Pair sessions and other ways of saving", () => {
     }, "test:replace");
     expect(await read(child)).toMatchObject({ version: 500, content: "neu" });
     expect(broadcasts()).toMatchObject([{ version: 500, updates: [] }]);
+  });
+
+  it("does not hand the text of a locked file to somebody who still has unsent text", async () => {
+    await join(child);
+    await typeTogether(child, "a");
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "UPDATE workspace_files SET content_text = 'fertig', version = 3, is_locked = 1 WHERE id = ?",
+      ).run(Number(fileId));
+    }, "test:lock");
+    const locked = { status: 403, body: { code: "file_locked" } };
+    const url = `/collab/files/${fileId}`;
+    const updates = [{ clientId: "c", changes: [7, [0, "b"]] }];
+    expect(await child.send("POST", `${url}/updates`, { version: 2, updates })).toMatchObject(locked);
+    expect(await child.send("GET", `${url}/state?since=2`)).toMatchObject(locked);
+    expect(await read(child)).toMatchObject({ content: "fertig", version: 3 });
+    await child.send("POST", "/collab/leave", {});
+    expect(await child.send("GET", `${url}/state?since=2`)).toMatchObject(locked);
+  });
+
+  it("whoever has lost the connection for longer has left", async () => {
+    vi.mocked(backend.broker.hasSubscribers).mockRestore();
+    const listen = (person: Person) =>
+      backend.broker.subscribe({
+        ownerKey: `user:${person.id}`,
+        topics: [workspaceUrl.replace(/.*\//, "workspace:")],
+        res: Object.assign(new PassThrough(), { writeHead: () => {} }) as unknown as ServerResponse,
+      });
+    const present = async () =>
+      (await read(child)).participants.map(({ userId }) => Number(userId)).sort();
+    await join(child);
+    await join(teacher);
+    const childTab = listen(child);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      listen(teacher).close();
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS / 2);
+      const teacherTab = listen(teacher);
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS);
+      expect(await present()).toEqual([child.id, teacher.id].sort());
+
+      teacherTab.close();
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS);
+      expect(await present()).toEqual([child.id]);
+      expect(events.at(-1)).toMatchObject({ type: "collab.participants", hasTeacherGuest: false });
+
+      childTab.close();
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS);
+      expect(await present()).toEqual([]);
+
+      // After a restart of the server only the database knows who was there.
+      await join(teacher);
+      const { broker, casStore, dbManager } = backend;
+      const restarted = new CollabAuthority({ broker, casStore, dbManager });
+      const workspaceId = Number(workspaceUrl.split("/").at(-1));
+      expect(restarted.getFileState(workspaceId, Number(fileId)).participants).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS);
+      expect(restarted.getFileState(workspaceId, Number(fileId)).participants).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("passes on the last cursor position although it follows quickly", async () => {
