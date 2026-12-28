@@ -17,6 +17,7 @@ const VALID_MODULES = new Set([
   "python",
   "web",
   "blocks",
+  "stage",
 ]);
 const VALID_THEMES = new Set(["light", "dark", "hc-light", "hc-dark", "high-contrast"]);
 
@@ -113,6 +114,7 @@ export interface BuildEmbedUrlOptions {
   readonly moduleKind: string;
   readonly parentOrigin: string;
   readonly template?: string | null;
+  readonly demo?: string | null;
   readonly theme?: string | null;
   readonly inlineCode?: string | null;
 }
@@ -127,11 +129,14 @@ export function buildEmbedIframeUrl(options: BuildEmbedUrlOptions): string {
   if (tpl) {
     url.searchParams.set("template", tpl);
   }
+  if (options.demo) {
+    url.searchParams.set("demo", options.demo);
+  }
   const theme = normalizeEmbedTheme(options.theme);
   if (theme) {
     url.searchParams.set("theme", theme);
   }
-  if (!tpl && options.inlineCode && options.inlineCode.length > 0) {
+  if (options.inlineCode) {
     url.hash = `s=${encodeInlineCodeState(mod, options.inlineCode)}`;
   }
   return url.toString();
@@ -150,22 +155,17 @@ export class OideEmbedElement extends BaseHTMLElement {
   private moduleKind = "python";
   private baseH = "420px";
   private onMessageBound: ((ev: MessageEvent<unknown>) => void) | null = null;
+  private readonly onDomReady = (): void => this.connectedCallback();
 
   connectedCallback(): void {
     if (this.iframe !== null) {
-      if (this.onMessageBound === null && this.targetOrigin) {
-        this.attachMessageListener();
-      }
+      this.attachMessageListener();
       return;
     }
-    this.moduleKind = normalizeEmbedModule(this.getAttribute("module"));
-
-    const template = this.getAttribute("template")?.trim() ?? "";
-    if (!template) {
-      const codeEl = this.querySelector("pre > code, code");
-      if (codeEl && codeEl.textContent) {
-        this.inlineCode = codeEl.textContent;
-      }
+    // A loader running synchronously in <head> sees the element before its children are parsed.
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", this.onDomReady);
+      return;
     }
 
     const lazyAttr = (this.getAttribute("lazy") ?? "true").trim().toLowerCase();
@@ -192,6 +192,7 @@ export class OideEmbedElement extends BaseHTMLElement {
   }
 
   disconnectedCallback(): void {
+    document.removeEventListener("DOMContentLoaded", this.onDomReady);
     this.observer?.disconnect();
     this.observer = null;
     if (this.onMessageBound !== null) {
@@ -203,8 +204,10 @@ export class OideEmbedElement extends BaseHTMLElement {
   private mountIframe(): void {
     if (this.iframe !== null) return;
 
-    const fallbackOrigin =
-      typeof window !== "undefined" ? window.location.origin : "";
+    this.moduleKind = normalizeEmbedModule(this.getAttribute("module"));
+    this.inlineCode = this.querySelector("code")?.textContent ?? null;
+
+    const fallbackOrigin = window.location.origin;
     this.targetOrigin = normalizeEmbedOrigin(
       this.getAttribute("origin") ?? this.getAttribute("src"),
       fallbackOrigin,
@@ -215,6 +218,7 @@ export class OideEmbedElement extends BaseHTMLElement {
       moduleKind: this.moduleKind,
       parentOrigin: fallbackOrigin,
       template: this.getAttribute("template"),
+      demo: this.getAttribute("demo"),
       theme: this.getAttribute("theme"),
       inlineCode: this.inlineCode,
     });
@@ -225,18 +229,12 @@ export class OideEmbedElement extends BaseHTMLElement {
     iframe.loading = "lazy";
     iframe.setAttribute("referrerpolicy", "strict-origin-when-cross-origin");
     this.baseH = normalizeEmbedHeight(this.getAttribute("height"));
-    iframe.style.width = "100%";
-    iframe.style.height = this.baseH;
-    iframe.style.border = "0";
-    iframe.style.display = "block";
+    iframe.style.cssText = `width:100%;height:${this.baseH};border:0;display:block`;
 
     this.attachMessageListener();
 
     // Replace fallback <pre><code> children cleanly without innerHTML.
-    while (this.firstChild) {
-      this.removeChild(this.firstChild);
-    }
-    this.appendChild(iframe);
+    this.replaceChildren(iframe);
     this.iframe = iframe;
   }
 
@@ -259,7 +257,7 @@ export class OideEmbedElement extends BaseHTMLElement {
       if (type === "oide:ready") {
         const theme = normalizeEmbedTheme(this.getAttribute("theme"));
         if (theme) this.setTheme(theme);
-        if (!this.getAttribute("template") && this.inlineCode) {
+        if (this.inlineCode) {
           this.setFiles([
             {
               path: defaultFilePathForModule(this.moduleKind),

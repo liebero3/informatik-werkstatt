@@ -84,9 +84,10 @@ export function AiFeedbackSettingPanel({ apiFetch }: { readonly apiFetch: ApiFet
         id="oide-ai-feedback-desc"
         style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)", maxWidth: "72ch" }}
       >
-        Deine Lehrkraft kann Abgaben zu Kursaufgaben mit einer KI auswerten lassen. Bekannte Namen
-        und E-Mail-Adressen aus deinem Kurs werden vorher ersetzt. Du kannst widersprechen: Dann
-        bekommt die KI deine Abgaben nicht, auch keine, an denen du mit anderen arbeitest.
+        Deine Lehrkraft kann Abgaben zu Kursaufgaben mit einer KI auswerten lassen. Namen aus
+        deinem Kurs und E-Mail-Adressen werden vorher ersetzt. Schreibe keine Namen anderer Personen
+        in deine Abgabe, denn die KI kann sie lesen. Du kannst widersprechen: Dann bekommt die KI
+        deine Abgaben nicht, auch keine, an denen du mit anderen arbeitest.
       </p>
       <label class="oide-checkbox" style={{ fontSize: "13.5px" }}>
         <input

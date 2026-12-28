@@ -9,17 +9,27 @@ import {
   FieldKind,
   type ClassDescriptor,
 } from "../bytecode/isa.js";
+import { formatJavaDouble } from "../syntax/index.js";
 import {
   buildClassLayouts,
   HeapRecordKind,
   NULL_OBJ_ID,
+  OUT_OF_MEMORY_MESSAGE,
   VmTrapKind,
   type ClassLayout,
+  type HeapObjectRecord,
   type HostCallContext,
   type HostCallReturn,
   type HostFunction,
   type ObjId,
+  type RegisterVm,
+  type VmExceptionSupport,
 } from "../vm/index.js";
+import { createExceptionHost, type ExceptionHostOptions } from "./host-exceptions.js";
+import { createTextHostFunctions, DEFAULT_RANDOM_SEED, MAX_TEXT_LENGTH, nullArgument } from "./host-text.js";
+import { copyText } from "./java-chars.js";
+import type { CompiledJavaArtifact } from "./compiler.js";
+import { runtimeClassNameOf } from "./qualified-names.js";
 
 export const STRING_CLASS_ID = 0;
 export const STATICS_CLASS_ID = 1;
@@ -156,7 +166,36 @@ export const HostId = {
   TRAP_NO_SUCH_ELEMENT: 127,
   TRAP_INPUT_MISMATCH: 128,
   TRAP_ILLEGAL_STATE: 129,
-  HOST_COUNT: 130,
+  STR_INDEX_OF_CHAR: 130,
+  STR_LAST_INDEX_OF: 131,
+  STR_LAST_INDEX_OF_CHAR: 132,
+  STR_REPLACE_CHAR: 133,
+  STR_EQUALS_IGNORE_CASE: 134,
+  STR_COMPARE_TO_IGNORE_CASE: 135,
+  STR_REPEAT: 136,
+  STR_IS_BLANK: 137,
+  STR_TO_CHAR_ARRAY: 138,
+  STR_FROM_CHAR_ARRAY: 139,
+  STR_SPLIT: 140,
+  STR_JOIN: 141,
+  STR_FORMAT: 142,
+  CHAR_IS_DIGIT: 143,
+  CHAR_IS_LETTER: 144,
+  CHAR_IS_LETTER_OR_DIGIT: 145,
+  CHAR_IS_UPPER_CASE: 146,
+  CHAR_IS_LOWER_CASE: 147,
+  CHAR_IS_WHITESPACE: 148,
+  CHAR_TO_UPPER_CASE: 149,
+  CHAR_TO_LOWER_CASE: 150,
+  CHAR_GET_NUMERIC_VALUE: 151,
+  MATH_RANDOM: 152,
+  CHAR_TO_STRING: 153,
+  TRAP_STRING_INDEX_OUT_OF_BOUNDS: 154,
+  EXCEPTION_CAPTURE_TRACE: 155,
+  EXCEPTION_CLASS_NAME: 156,
+  EXCEPTION_PRINT_TRACE: 157,
+  TRAP_ARRAY_STORE: 158,
+  HOST_COUNT: 159,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -313,49 +352,61 @@ export interface JavaHostRuntimeOptions {
   readonly interactiveInput?: boolean;
   /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
   readonly onReadLine?: (prompt: string) => string | null;
+  /** Start value of `Math.random()`; equal seeds give equal sequences. */
+  readonly randomSeed?: number;
+  /** Longest output kept; reaching it ends the current `vm.runSlice()`. Default: unlimited. */
+  readonly maxOutputLength?: number;
+  /** The program, if it contains the exception classes. */
+  readonly exceptions?: Pick<ExceptionHostOptions, "table" | "program" | "lineTable">;
 }
 
 export interface JavaHostRuntime {
   readonly hostFunctions: readonly HostFunction[];
+  /** Set if the program contains the exception classes. */
+  readonly exceptionSupport?: VmExceptionSupport;
   getStdout(): string;
+  /** `getStdout().length` without building the text. */
+  getStdoutLength(): number;
   getStderr(): string;
+  /** `getStderr().length` without building the text. */
+  getStderrLength(): number;
   readString(objId: ObjId, heap: HostCallContext["heap"]): string | null;
   /** Enqueue an interactive input line (or `null` for EOF) before resuming a suspended VM. */
   provideInputLine(line: string | null): void;
+  isOutputFull(): boolean;
+  /**
+   * Frees the texts of strings the program no longer uses, once enough have piled up.
+   * Call only between `vm.runSlice()` calls. Returns `false` if the program holds too much text.
+   */
+  releaseUnusedText(vm: RegisterVm): boolean;
 }
 
+/** Text piled up before unused strings are freed (characters and number of strings). */
+const TEXT_RELEASE_CHARS = 8 * 1024 * 1024;
+const TEXT_RELEASE_STRINGS = 100_000;
 /**
- * Format a Java `double` matching `java.lang.Double.toString(double)` for
- * standard finite, zero, negative-zero, NaN, and Infinity values.
+ * Text read by string methods after which the live strings are copied, because a string may be a
+ * part of a longer, unused one and keep it alive. Joining with `+` does not count: it cuts nothing
+ * out, and copying a long text again and again while it is built would take too long.
  */
-export function formatJavaDouble(value: number): string {
-  if (Number.isNaN(value)) return "NaN";
-  if (value === Number.POSITIVE_INFINITY) return "Infinity";
-  if (value === Number.NEGATIVE_INFINITY) return "-Infinity";
-  if (Object.is(value, -0)) return "-0.0";
-  if (value === 0) return "0.0";
-  const abs = Math.abs(value);
-  if (abs >= 1e-3 && abs < 1e7) {
-    const s = String(value);
-    if (!s.includes(".") && !s.includes("e") && !s.includes("E")) {
-      return `${s}.0`;
-    }
-    return s;
-  }
-  // Scientific notation matching Java's `E` uppercase exponent without `+`
-  const exp = value.toExponential();
-  const [mantissa, rawExp] = exp.split("e");
-  const cleanMantissa = mantissa!.includes(".") ? mantissa! : `${mantissa!}.0`;
-  const cleanExp = rawExp!.startsWith("+") ? rawExp!.slice(1) : rawExp!;
-  return `${cleanMantissa}E${cleanExp}`;
-}
+const TEXT_COPY_CHARS = 32 * 1024 * 1024;
+/** Most characters a program may hold in strings at the same time. */
+const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
-  classNamesById: readonly string[],
+  { classNamesById, runtimeNames }: Pick<CompiledJavaArtifact, "classNamesById" | "runtimeNames">,
   options: JavaHostRuntimeOptions = {},
 ): JavaHostRuntime {
-  const stringTable: string[] = [...initialStringLiterals];
+  let stringTable: string[] = [...initialStringLiterals];
+  let newTextChars = 0;
+  let newStrings = 0;
+  /** Strings and outputs before these positions are copies of their own already. */
+  let copiedStrings = 0;
+  let copiedOutputs = 0;
+  let readTextChars = 0;
+  const maxOutputLength = options.maxOutputLength ?? Number.POSITIVE_INFINITY;
+  let outputLength = 0;
   const literalObjCache: ObjId[] = new Array<ObjId>(initialStringLiterals.length).fill(NULL_OBJ_ID);
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
@@ -394,15 +445,6 @@ export function createJavaHostRuntime(
   function markPromptConsumed(): void {
     lastPromptStdoutOffset = stdoutChunks.join("").length;
   }
-
-  const inputStreamClassIdx = classNamesById.indexOf("InputStream");
-  const systemInLayout: ClassLayout = buildClassLayouts([
-    {
-      id: inputStreamClassIdx >= 0 ? inputStreamClassIdx : STATICS_CLASS_ID,
-      name: "InputStream",
-      fieldKinds: [],
-    },
-  ])[0]!;
 
   // Default fallback no-op turtle state if no StageTurtlePort is injected
   const fallbackTurtle: StageTurtlePort = {
@@ -536,7 +578,7 @@ export function createJavaHostRuntime(
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating Integer",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     obj.fieldsNum[0] = intVal;
@@ -546,7 +588,7 @@ export function createJavaHostRuntime(
     return { kind: "ref", value: obj.objId };
   }
 
-  function allocStringObj(ctx: HostCallContext, text: string, literalIdx?: number): HostCallReturn {
+  function allocStringObj(ctx: Pick<HostCallContext, "heap" | "vm">, text: string, literalIdx?: number): HostCallReturn {
     let strIdx: number;
     if (literalIdx !== undefined) {
       strIdx = literalIdx;
@@ -564,22 +606,35 @@ export function createJavaHostRuntime(
       }
     } else {
       strIdx = stringTable.length;
-      stringTable.push(text);
     }
 
-    let obj = ctx.heap.allocObject(stringLayout);
+    const obj = ctx.heap.allocObject(stringLayout);
     if (obj === null) {
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating String",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     obj.fieldsNum[0] = strIdx;
     if (literalIdx !== undefined) {
       literalObjCache[literalIdx] = obj.objId;
+    } else {
+      stringTable.push(text);
+      newStrings += 1;
+      newTextChars += text.length;
+      if (newTextChars >= TEXT_RELEASE_CHARS || newStrings >= TEXT_RELEASE_STRINGS) {
+        ctx.vm.requestYield();
+      }
     }
     return { kind: "ref", value: obj.objId };
+  }
+
+  function writeOutput(ctx: HostCallContext, text: string, chunks = stdoutChunks): HostCallReturn {
+    chunks.push(text);
+    outputLength += text.length;
+    if (outputLength > maxOutputLength) ctx.vm.requestYield();
+    return { kind: "void" };
   }
 
   function readStringOrNull(objId: ObjId, heap: HostCallContext["heap"]): string | null {
@@ -588,8 +643,15 @@ export function createJavaHostRuntime(
     if (rec === null || rec.kind !== HeapRecordKind.OBJECT || rec.classId !== STRING_CLASS_ID) {
       return null;
     }
-    const idx = rec.fieldsNum[0]! | 0;
-    return stringTable[idx] ?? "";
+    const text = stringTable[rec.fieldsNum[0]! | 0] ?? "";
+    readTextChars += text.length;
+    return text;
+  }
+
+  /** Stages keep the texts they get, so hand out copies that keep nothing else alive. */
+  function readStageText(ctx: HostCallContext, slot: number): string | null {
+    const text = readStringOrNull(ctx.readRefArg(slot), ctx.heap);
+    return text === null ? null : copyText(text);
   }
 
   const MAX_PLOT_POINTS = 16_384;
@@ -619,6 +681,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: err instanceof Error ? err.message : String(err),
+        isFinal: true,
       };
     }
   }
@@ -635,13 +698,46 @@ export function createJavaHostRuntime(
       if (rec.classId === INTEGER_CLASS_ID) {
         return String(rec.fieldsNum[0]! | 0);
       }
-      const clsName = classNamesById[rec.classId] ?? `Class#${rec.classId}`;
-      return `${clsName}@${objId.toString(16)}`;
     }
-    return `[Array@${objId.toString(16)}]`;
+    return `${runtimeClassNameOf(rec, runtimeNames)}@${objId.toString(16)}`;
   }
 
   const hostFunctions: HostFunction[] = new Array<HostFunction>(HostId.HOST_COUNT);
+
+  const textFunctions = createTextHostFunctions({
+    classNamesById,
+    runtimeNames,
+    integerClassId: INTEGER_CLASS_ID,
+    randomSeed: options.randomSeed ?? DEFAULT_RANDOM_SEED,
+    allocString: allocStringObj,
+    readString: readStringOrNull,
+    toDisplayString: (objId, heap) => readStringOrNull(objId, heap) ?? refToDisplayString(objId, heap),
+    formatDouble: formatJavaDouble,
+  });
+  hostFunctions[HostId.STR_INDEX_OF_CHAR] = textFunctions.indexOfChar;
+  hostFunctions[HostId.STR_LAST_INDEX_OF] = textFunctions.lastIndexOf;
+  hostFunctions[HostId.STR_LAST_INDEX_OF_CHAR] = textFunctions.lastIndexOfChar;
+  hostFunctions[HostId.STR_REPLACE_CHAR] = textFunctions.replaceChar;
+  hostFunctions[HostId.STR_EQUALS_IGNORE_CASE] = textFunctions.equalsIgnoreCase;
+  hostFunctions[HostId.STR_COMPARE_TO_IGNORE_CASE] = textFunctions.compareToIgnoreCase;
+  hostFunctions[HostId.STR_REPEAT] = textFunctions.repeat;
+  hostFunctions[HostId.STR_IS_BLANK] = textFunctions.isBlank;
+  hostFunctions[HostId.STR_TO_CHAR_ARRAY] = textFunctions.toCharArray;
+  hostFunctions[HostId.STR_FROM_CHAR_ARRAY] = textFunctions.fromCharArray;
+  hostFunctions[HostId.STR_SPLIT] = textFunctions.split;
+  hostFunctions[HostId.STR_JOIN] = textFunctions.join;
+  hostFunctions[HostId.STR_FORMAT] = textFunctions.format;
+  hostFunctions[HostId.CHAR_IS_DIGIT] = textFunctions.charIsDigit;
+  hostFunctions[HostId.CHAR_IS_LETTER] = textFunctions.charIsLetter;
+  hostFunctions[HostId.CHAR_IS_LETTER_OR_DIGIT] = textFunctions.charIsLetterOrDigit;
+  hostFunctions[HostId.CHAR_IS_UPPER_CASE] = textFunctions.charIsUpperCase;
+  hostFunctions[HostId.CHAR_IS_LOWER_CASE] = textFunctions.charIsLowerCase;
+  hostFunctions[HostId.CHAR_IS_WHITESPACE] = textFunctions.charIsWhitespace;
+  hostFunctions[HostId.CHAR_TO_UPPER_CASE] = textFunctions.charToUpperCase;
+  hostFunctions[HostId.CHAR_TO_LOWER_CASE] = textFunctions.charToLowerCase;
+  hostFunctions[HostId.CHAR_GET_NUMERIC_VALUE] = textFunctions.charGetNumericValue;
+  hostFunctions[HostId.CHAR_TO_STRING] = textFunctions.charToString;
+  hostFunctions[HostId.MATH_RANDOM] = textFunctions.mathRandom;
 
   hostFunctions[HostId.STR_CONST] = (ctx) => {
     const idx = ctx.readIntArg(0);
@@ -683,14 +779,10 @@ export function createJavaHostRuntime(
     const ref = ctx.readRefArg(0);
     const withNewline = ctx.readIntArg(1) !== 0;
     const text = refToDisplayString(ref, ctx.heap);
-    stdoutChunks.push(withNewline ? `${text}\n` : text);
-    return { kind: "void" };
+    return writeOutput(ctx, withNewline ? `${text}\n` : text);
   };
 
-  hostFunctions[HostId.PRINTLN_EMPTY] = () => {
-    stdoutChunks.push("\n");
-    return { kind: "void" };
-  };
+  hostFunctions[HostId.PRINTLN_EMPTY] = (ctx) => writeOutput(ctx, "\n");
 
   hostFunctions[HostId.STR_LENGTH] = (ctx) => {
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
@@ -711,6 +803,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.StringIndexOutOfBoundsException,
         message: `String index out of range: ${idx}`,
+        javaMessage: `Index ${idx} out of bounds for length ${s.length}`,
       };
     }
     return { kind: "int", value: s.charCodeAt(idx) };
@@ -727,6 +820,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.StringIndexOutOfBoundsException,
         message: `String index out of range: ${start}`,
+        javaMessage: `Range [${start}, ${s.length}) out of bounds for length ${s.length}`,
       };
     }
     return allocStringObj(ctx, s.slice(start));
@@ -762,7 +856,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || sub === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.indexOf" };
+      return nullArgument("String.indexOf");
     }
     return { kind: "int", value: s.indexOf(sub) };
   };
@@ -771,7 +865,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || sub === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.indexOf" };
+      return nullArgument("String.indexOf", 'Cannot invoke "String.length()" because "tgtStr" is null');
     }
     const from = ctx.readIntArg(2);
     return { kind: "int", value: s.indexOf(sub, Math.max(0, from)) };
@@ -805,7 +899,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const sub = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || sub === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.contains" };
+      return nullArgument("String.contains");
     }
     return { kind: "int", value: s.includes(sub) ? 1 : 0 };
   };
@@ -814,7 +908,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const p = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || p === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.startsWith" };
+      return nullArgument("String.startsWith");
     }
     return { kind: "int", value: s.startsWith(p) ? 1 : 0 };
   };
@@ -823,7 +917,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const p = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || p === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.endsWith" };
+      return nullArgument("String.endsWith");
     }
     return { kind: "int", value: s.endsWith(p) ? 1 : 0 };
   };
@@ -840,7 +934,7 @@ export function createJavaHostRuntime(
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     const o = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (s === null || o === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.compareTo" };
+      return nullArgument("String.compareTo");
     }
     const len = Math.min(s.length, o.length);
     for (let i = 0; i < len; i++) {
@@ -855,9 +949,16 @@ export function createJavaHostRuntime(
     const target = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     const replacement = readStringOrNull(ctx.readRefArg(2), ctx.heap);
     if (s === null || target === null || replacement === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in String.replace" };
+      const name = target === null ? "target" : "replacement";
+      return nullArgument("String.replace", `Cannot invoke "java.lang.CharSequence.toString()" because "${name}" is null`);
     }
-    return allocStringObj(ctx, s.split(target).join(replacement));
+    // An empty search text matches before every character and at the end.
+    const parts = target === "" ? ["", ...s.split(""), ""] : s.split(target);
+    const growth = (parts.length - 1) * (replacement.length - target.length);
+    if (growth > 0 && s.length + growth > MAX_TEXT_LENGTH) {
+      return { kind: "trap", trapKind: VmTrapKind.OutOfMemoryError, message: OUT_OF_MEMORY_MESSAGE };
+    }
+    return allocStringObj(ctx, parts.join(replacement));
   };
 
   hostFunctions[HostId.MATH_ABS_INT] = (ctx) => {
@@ -963,7 +1064,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.DOUBLE_PARSE_DOUBLE] = (ctx) => {
     const s = readStringOrNull(ctx.readRefArg(0), ctx.heap);
     if (s === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "NullPointerException in Double.parseDouble" };
+      return nullArgument("Double.parseDouble");
     }
     // Java Double.parseDouble trims leading/trailing ASCII control & space chars (<= 0x20)
     let start = 0;
@@ -1019,7 +1120,7 @@ export function createJavaHostRuntime(
     }
     const b = readStringOrNull(ctx.readRefArg(1), ctx.heap);
     if (b === null) {
-      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot pass null to String.concat()" };
+      return nullArgument("String.concat");
     }
     return allocStringObj(ctx, a + b);
   };
@@ -1054,8 +1155,25 @@ export function createJavaHostRuntime(
     return allocStringObj(ctx, refToDisplayString(recv, ctx.heap));
   };
 
-  hostFunctions[HostId.TRAP_CLASS_CAST] = () => {
-    return { kind: "trap", trapKind: VmTrapKind.ClassCastException, message: "ClassCastException" };
+  hostFunctions[HostId.TRAP_CLASS_CAST] = (ctx) => {
+    const target = readStringOrNull(ctx.readRefArg(1), ctx.heap);
+    return {
+      kind: "trap",
+      trapKind: VmTrapKind.ClassCastException,
+      message: "ClassCastException",
+      ...(exceptionHost !== null && target !== null
+        ? { javaMessage: exceptionHost.describeCast(ctx.readRefArg(0), target, ctx.heap) }
+        : {}),
+    };
+  };
+
+  hostFunctions[HostId.TRAP_ARRAY_STORE] = (ctx) => {
+    return {
+      kind: "trap",
+      trapKind: VmTrapKind.ArrayStoreException,
+      message: "ArrayStoreException",
+      ...(exceptionHost !== null ? { javaMessage: exceptionHost.classNameOf(ctx.readRefArg(0), ctx.heap) } : {}),
+    };
   };
 
   hostFunctions[HostId.TRAP_ASSERTION_FAILED] = (ctx) => {
@@ -1104,7 +1222,7 @@ export function createJavaHostRuntime(
     return { kind: "void" };
   };
   hostFunctions[HostId.TURTLE_SET_COLOR] = (ctx) => {
-    const color = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "#0072B2";
+    const color = readStageText(ctx, 0) ?? "#0072B2";
     turtlePort.setColor(color);
     return { kind: "void" };
   };
@@ -1129,7 +1247,7 @@ export function createJavaHostRuntime(
     return { kind: "void" };
   };
   hostFunctions[HostId.TURTLE_WRITE] = (ctx) => {
-    const text = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
+    const text = readStageText(ctx, 0) ?? "";
     turtlePort.write(text);
     return { kind: "void" };
   };
@@ -1151,10 +1269,15 @@ export function createJavaHostRuntime(
     return { kind: "trap", trapKind: VmTrapKind.IndexOutOfBoundsException, message: msg };
   };
 
+  hostFunctions[HostId.TRAP_STRING_INDEX_OUT_OF_BOUNDS] = (ctx) => {
+    const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Index out of bounds";
+    return { kind: "trap", trapKind: VmTrapKind.StringIndexOutOfBoundsException, message: msg };
+  };
+
   hostFunctions[HostId.OBJ_HASH_CODE] = (ctx) => {
     const ref = ctx.readRefArg(0);
     if (ref === NULL_OBJ_ID) {
-      return { kind: "int", value: 0 };
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke Object.hashCode() on null" };
     }
     const rec = ctx.heap.get(ref);
     if (rec === null) {
@@ -1310,7 +1433,8 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.TRAP_NULL_POINTER] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NullPointerException";
-    return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: msg };
+    const javaMessage = msg === "source" ? { javaMessage: null } : {};
+    return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: msg, ...javaMessage };
   };
 
   // --- StageGridPort (OideGrid.*) ---
@@ -1369,7 +1493,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.GRID_SET_TILE] = (ctx) => {
     const x = ctx.readIntArg(0);
     const y = ctx.readIntArg(1);
-    const kind = readStringOrNull(ctx.readRefArg(2), ctx.heap);
+    const kind = readStageText(ctx, 2);
     if (kind === null || kind.length === 0) {
       return { kind: "void" };
     }
@@ -1381,7 +1505,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.GRID_SET_LABEL] = (ctx) => {
     const x = ctx.readIntArg(0);
     const y = ctx.readIntArg(1);
-    const label = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "";
+    const label = readStageText(ctx, 2) ?? "";
     return guardPortCall(() => {
       gridPort.setLabel(x, y, label);
       return { kind: "void" };
@@ -1398,6 +1522,8 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Invalid PixelCanvas dimensions ${width}x${height}: must be in 1..1024`,
+        // Too large is a limit of the workshop, 0 and less a mistake as in any other method.
+        isFinal: width >= 1 && height >= 1,
       };
     }
     return guardPortCall(() => {
@@ -1483,9 +1609,9 @@ export function createJavaHostRuntime(
   // --- StagePlotPort (OidePlot.*) ---
 
   hostFunctions[HostId.PLOT_CREATE] = (ctx) => {
-    const title = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "";
-    const xLabel = readStringOrNull(ctx.readRefArg(1), ctx.heap) ?? "x";
-    const yLabel = readStringOrNull(ctx.readRefArg(2), ctx.heap) ?? "y";
+    const title = readStageText(ctx, 0) ?? "";
+    const xLabel = readStageText(ctx, 1) ?? "x";
+    const yLabel = readStageText(ctx, 2) ?? "y";
     return guardPortCall(() => {
       const id = plotPort.create(title, xLabel, yLabel);
       return { kind: "int", value: id | 0 };
@@ -1509,6 +1635,7 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Plot series x-array length ${xsRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+        isFinal: true,
       };
     }
     const ysRes = readBoundedDoubleArray(ctx.readRefArg(2), ctx.heap);
@@ -1517,13 +1644,14 @@ export function createJavaHostRuntime(
         kind: "trap",
         trapKind: VmTrapKind.IllegalArgumentException,
         message: `Plot series y-array length ${ysRes.length} exceeds maximum ${MAX_PLOT_POINTS} points`,
+        isFinal: true,
       };
     }
     if (xsRes.data === null || ysRes.data === null) {
       return { kind: "void" };
     }
-    const label = readStringOrNull(ctx.readRefArg(3), ctx.heap) ?? "";
-    const color = readStringOrNull(ctx.readRefArg(4), ctx.heap) ?? undefined;
+    const label = readStageText(ctx, 3) ?? "";
+    const color = readStageText(ctx, 4) ?? undefined;
     return guardPortCall(() => {
       addFn(id, xsRes.data!, ysRes.data!, label, color);
       return { kind: "void" };
@@ -1545,18 +1673,23 @@ export function createJavaHostRuntime(
   // --- Stdin / `System.in` / `Scanner` leaf host intrinsics ---
 
   hostFunctions[HostId.GET_SYSTEM_IN] = (ctx) => {
+    const classId = ctx.readIntArg(0);
     if (systemInObjId !== NULL_OBJ_ID) {
       const existing = ctx.heap.get(systemInObjId);
-      if (existing !== null && existing.kind === HeapRecordKind.OBJECT) {
+      if (
+        existing !== null &&
+        existing.kind === HeapRecordKind.OBJECT &&
+        existing.classId === classId
+      ) {
         return { kind: "ref", value: systemInObjId };
       }
     }
-    const obj = ctx.heap.allocObject(systemInLayout);
+    const obj = ctx.heap.allocObject(buildClassLayouts([{ id: classId, name: "InputStream", fieldKinds: [] }])[0]!);
     if (obj === null) {
       return {
         kind: "trap",
         trapKind: VmTrapKind.OutOfMemoryError,
-        message: "Out of heap memory allocating System.in",
+        message: OUT_OF_MEMORY_MESSAGE,
       };
     }
     systemInObjId = obj.objId;
@@ -1565,9 +1698,13 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.STDIN_READ_CHUNK] = (ctx) => {
     if (stdinQueue.length > 0) {
-      const next = stdinQueue.shift()!;
-      markPromptConsumed();
-      return allocStringObj(ctx, next);
+      // Take the line only once its string exists: the VM retries when memory was full.
+      const text = allocStringObj(ctx, stdinQueue[0]!);
+      if (text.kind === "ref") {
+        stdinQueue.shift();
+        markPromptConsumed();
+      }
+      return text;
     }
     if (stdinEof) {
       return { kind: "ref", value: NULL_OBJ_ID };
@@ -1580,7 +1717,10 @@ export function createJavaHostRuntime(
         stdinEof = true;
         return { kind: "ref", value: NULL_OBJ_ID };
       }
-      return allocStringObj(ctx, `${line}\n`);
+      stdinQueue.push(`${line}\n`);
+      const text = allocStringObj(ctx, stdinQueue[0]!);
+      if (text.kind === "ref") stdinQueue.shift();
+      return text;
     }
     if (options.interactiveInput === true) {
       return { kind: "suspend_input", prompt: getCurrentPrompt() };
@@ -1622,12 +1762,15 @@ export function createJavaHostRuntime(
 
   hostFunctions[HostId.TRAP_NO_SUCH_ELEMENT] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "NoSuchElementException";
-    return { kind: "trap", trapKind: VmTrapKind.NoSuchElementException, message: msg };
+    const javaMessage = msg === "No more tokens" ? null : msg;
+    return { kind: "trap", trapKind: VmTrapKind.NoSuchElementException, message: msg, javaMessage };
   };
 
   hostFunctions[HostId.TRAP_INPUT_MISMATCH] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "InputMismatchException";
-    return { kind: "trap", trapKind: VmTrapKind.InputMismatchException, message: msg };
+    // Java only names a number that is too large.
+    const javaMessage = /"[+-]?\d+"$/.test(msg) ? msg : null;
+    return { kind: "trap", trapKind: VmTrapKind.InputMismatchException, message: msg, javaMessage };
   };
 
   hostFunctions[HostId.TRAP_ILLEGAL_STATE] = (ctx) => {
@@ -1635,13 +1778,38 @@ export function createJavaHostRuntime(
     return { kind: "trap", trapKind: VmTrapKind.IllegalStateException, message: msg };
   };
 
+  const exceptionHost =
+    options.exceptions !== undefined
+      ? createExceptionHost({
+          ...options.exceptions,
+          classNamesById,
+          runtimeNames,
+          allocString: allocStringObj,
+          readString: readStringOrNull,
+          writeError: (ctx, text) => writeOutput(ctx, text, stderrChunks),
+        })
+      : null;
+  const needsExceptions: HostFunction = () => {
+    throw new Error("This program has no exception classes");
+  };
+  hostFunctions[HostId.EXCEPTION_CAPTURE_TRACE] = exceptionHost?.captureTrace ?? needsExceptions;
+  hostFunctions[HostId.EXCEPTION_CLASS_NAME] = exceptionHost?.className ?? needsExceptions;
+  hostFunctions[HostId.EXCEPTION_PRINT_TRACE] = exceptionHost?.printTrace ?? needsExceptions;
+
   return {
     hostFunctions,
+    ...(exceptionHost !== null ? { exceptionSupport: exceptionHost.support } : {}),
     getStdout(): string {
-      return stdoutChunks.join("");
+      return stdoutChunks.join("").slice(0, maxOutputLength);
+    },
+    getStdoutLength(): number {
+      return stdoutChunks.reduce((length, chunk) => length + chunk.length, 0);
     },
     getStderr(): string {
-      return stderrChunks.join("");
+      return stderrChunks.join("").slice(0, maxOutputLength);
+    },
+    getStderrLength(): number {
+      return stderrChunks.reduce((length, chunk) => length + chunk.length, 0);
     },
     readString(objId: ObjId, heap: HostCallContext["heap"]): string | null {
       return readStringOrNull(objId, heap);
@@ -1652,6 +1820,43 @@ export function createJavaHostRuntime(
       } else {
         stdinQueue.push(`${line}\n`);
       }
+    },
+    isOutputFull: () => outputLength > maxOutputLength,
+    releaseUnusedText(vm: RegisterVm): boolean {
+      if (newTextChars < TEXT_RELEASE_CHARS && newStrings < TEXT_RELEASE_STRINGS) return true;
+      vm.collectGarbage();
+      const copied: HeapObjectRecord[] = [];
+      const uncopied: HeapObjectRecord[] = [];
+      let liveChars = 0;
+      for (const objId of vm.heap.getLiveObjectIds()) {
+        const rec = vm.heap.get(objId);
+        if (rec?.kind !== HeapRecordKind.OBJECT || rec.classId !== STRING_CLASS_ID) continue;
+        const index = rec.fieldsNum[0]! | 0;
+        if (index < initialStringLiterals.length) continue;
+        liveChars += stringTable[index]!.length;
+        (index < copiedStrings ? copied : uncopied).push(rec);
+      }
+      if (liveChars > MAX_LIVE_TEXT_CHARS) return false;
+
+      const kept = stringTable.slice(0, initialStringLiterals.length);
+      const keep = (rec: HeapObjectRecord, copy: boolean): void => {
+        const text = stringTable[rec.fieldsNum[0]! | 0]!;
+        rec.fieldsNum[0] = kept.push(copy ? copyText(text) : text) - 1;
+      };
+      for (const rec of copied) keep(rec, false);
+      copiedStrings = kept.length;
+      const copyNow = readTextChars >= TEXT_COPY_CHARS;
+      for (const rec of uncopied) keep(rec, copyNow);
+      stringTable = kept;
+      if (copyNow) {
+        copiedStrings = kept.length;
+        stdoutChunks.push(copyText(stdoutChunks.splice(copiedOutputs).join("")));
+        copiedOutputs = stdoutChunks.length;
+        readTextChars = 0;
+      }
+      newTextChars = 0;
+      newStrings = 0;
+      return true;
     },
   };
 }

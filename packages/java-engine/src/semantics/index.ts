@@ -20,6 +20,7 @@ export {
   isAssignable,
   isAssignableStrict,
   isBooleanType,
+  isCharArrayType,
   isErrorType,
   isIntegerType,
   isIntegralType,
@@ -32,6 +33,10 @@ export {
   isVoidType,
   makeArrayType,
   makeClassType,
+  allTypesOf,
+  isClassItself,
+  runtimeType,
+  typeWithMembersOf,
   substituteTypeParams,
   typeToString,
   typesEqual,
@@ -53,8 +58,23 @@ export {
   diagStringEqualityWarning,
   diagTypeMismatch,
   diagUnresolvedSymbol,
+  diagUnsupportedJavaClass,
+  diagCharInsteadOfString,
+  diagRenamedNrwMethod,
+  diagUnsupportedJavaMethod,
+  diagUnsupportedJavaOverload,
+  diagUnsupportedSyntax,
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
+
+export { catchTypeNodes } from "./checked-exceptions.js";
+export { findDeclaredTypes } from "./declared-types.js";
+
+export { displayThrowableName, qualifiedLibraryName, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames, withQualifiedThrowables } from "./java-throwables.js";
+
+export type { ConstantValue } from "./constant-expressions.js";
+
+export { hasBody, MethodResolver } from "./method-resolution.js";
 
 export {
   analyzeProgram,
@@ -65,6 +85,7 @@ export {
   type ConstructorSymbol,
   type EnumConstantSymbol,
   type FieldSymbol,
+  type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,
   type ParameterSymbol,

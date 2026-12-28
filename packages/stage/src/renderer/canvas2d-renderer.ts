@@ -26,10 +26,12 @@ import {
   type StageOriginKindValue,
   type TurtleHeadingModeCodeValue,
 } from "../core/command-encoder.js";
+import type { GridWorldTheme } from "../core/grid-engine.js";
 import { parsePlotSceneJson, type PlotScene } from "../core/plot-engine.js";
 import { StagePrng } from "../core/prng.js";
 import {
   findSegmentAtPoint,
+  turtleItemsInDrawOrder,
   type TurtleDot,
   type TurtlePolygon,
   type TurtleSegment,
@@ -254,6 +256,10 @@ export interface StageRenderState {
   polygons: TurtlePolygon[];
   dots: TurtleDot[];
   texts: TurtleTextItem[];
+  /** Number of applied commands, used as drawing order across several turtles. */
+  drawOrder: number;
+  /** Drawing order of the last begun fill per turtle. */
+  fillBeginOrders: Map<number, number>;
 
   // Layer B: GridWorld
   gridCols: number;
@@ -292,6 +298,8 @@ function createInitialRenderState(): StageRenderState {
     polygons: [],
     dots: [],
     texts: [],
+    drawOrder: 0,
+    fillBeginOrders: new Map(),
     gridCols: 0,
     gridRows: 0,
     gridTheme: "clean",
@@ -311,7 +319,10 @@ function createInitialRenderState(): StageRenderState {
   };
 }
 
-function cloneRenderState(state: StageRenderState): StageRenderState {
+/**
+ * Clones everything except the turtle drawing, whose lists stay shared with `state`.
+ */
+function cloneWithSharedDrawing(state: StageRenderState): StageRenderState {
   const turtles = new Map<number, TurtleAvatarState>();
   for (const [id, t] of state.turtles) {
     turtles.set(id, { ...t });
@@ -337,10 +348,12 @@ function cloneRenderState(state: StageRenderState): StageRenderState {
     seq: state.seq,
     camera: { ...state.camera },
     turtles,
-    segments: state.segments.slice(),
-    polygons: state.polygons.slice(),
-    dots: state.dots.slice(),
-    texts: state.texts.slice(),
+    segments: state.segments,
+    polygons: state.polygons,
+    dots: state.dots,
+    texts: state.texts,
+    drawOrder: state.drawOrder,
+    fillBeginOrders: new Map(state.fillBeginOrders),
     gridCols: state.gridCols,
     gridRows: state.gridRows,
     gridTheme: state.gridTheme,
@@ -360,8 +373,38 @@ function cloneRenderState(state: StageRenderState): StageRenderState {
   };
 }
 
+interface DrawingLengths {
+  readonly segments: number;
+  readonly polygons: number;
+  readonly dots: number;
+  readonly texts: number;
+}
+
+function drawingLengths(state: StageRenderState): DrawingLengths {
+  return {
+    segments: state.segments.length,
+    polygons: state.polygons.length,
+    dots: state.dots.length,
+    texts: state.texts.length,
+  };
+}
+
+function cloneRenderState(
+  state: StageRenderState,
+  lengths: DrawingLengths = drawingLengths(state),
+): StageRenderState {
+  return {
+    ...cloneWithSharedDrawing(state),
+    segments: state.segments.slice(0, lengths.segments),
+    polygons: state.polygons.slice(0, lengths.polygons),
+    dots: state.dots.slice(0, lengths.dots),
+    texts: state.texts.slice(0, lengths.texts),
+  };
+}
+
 function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCommand): void {
   state.seq = cmd.seq;
+  const order = ++state.drawOrder;
   switch (cmd.op) {
     case StageOpCode.InitStage:
       state.mode = cmd.mode;
@@ -389,10 +432,11 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
       }
       break;
     case StageOpCode.Clear:
-      state.segments.length = 0;
-      state.polygons.length = 0;
-      state.dots.length = 0;
-      state.texts.length = 0;
+      // New lists instead of emptied ones: earlier checkpoints still point to the old lists
+      state.segments = [];
+      state.polygons = [];
+      state.dots = [];
+      state.texts = [];
       state.particleBursts.length = 0;
       if (cmd.bgRgba !== 0) state.bgRgba = cmd.bgRgba;
       break;
@@ -424,6 +468,7 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
       if (cmd.penDown) {
         state.segments.push({
           seq: cmd.seq,
+          order,
           x1: cmd.x1,
           y1: cmd.y1,
           x2: cmd.x2,
@@ -443,10 +488,14 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
       }
       break;
     }
+    case StageOpCode.TurtleFillBegin:
+      state.fillBeginOrders.set(cmd.turtleId, order);
+      break;
     case StageOpCode.TurtleFillEnd:
       if (cmd.vertices.length >= 3) {
         state.polygons.push({
           seq: cmd.seq,
+          order: state.fillBeginOrders.get(cmd.turtleId) ?? order,
           vertices: cmd.vertices,
           rgba: cmd.rgba,
           opacity: cmd.opacity,
@@ -457,6 +506,7 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
     case StageOpCode.TurtleDot:
       state.dots.push({
         seq: cmd.seq,
+        order,
         x: cmd.x,
         y: cmd.y,
         radius: cmd.radius,
@@ -468,6 +518,7 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
     case StageOpCode.TurtleText:
       state.texts.push({
         seq: cmd.seq,
+        order,
         x: cmd.x,
         y: cmd.y,
         text: cmd.text,
@@ -648,7 +699,12 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
 interface TimelineCheckpoint {
   readonly commandIndex: number;
   readonly seq: number;
+  /**
+   * Shares its drawing lists with later states, because copying them for every checkpoint would
+   * need quadratic memory. Only the first `lengths` entries belong to this checkpoint.
+   */
   readonly state: StageRenderState;
+  readonly lengths: DrawingLengths;
 }
 
 /**
@@ -689,7 +745,8 @@ export class TimelineHistory {
         this.checkpoints.push({
           commandIndex: this.commands.length - 1,
           seq: cmd.seq,
-          state: cloneRenderState(this.latestState),
+          state: cloneWithSharedDrawing(this.latestState),
+          lengths: drawingLengths(this.latestState),
         });
       }
     }
@@ -724,7 +781,7 @@ export class TimelineHistory {
     let startIdx: number;
     if (bestCpIdx >= 0) {
       const cp = this.checkpoints[bestCpIdx]!;
-      state = cloneRenderState(cp.state);
+      state = cloneRenderState(cp.state, cp.lengths);
       startIdx = cp.commandIndex + 1;
     } else {
       state = createInitialRenderState();
@@ -761,6 +818,7 @@ export interface Canvas2DContextLike {
   lineCap: string;
   lineJoin: string;
   globalAlpha: number;
+  imageSmoothingEnabled?: boolean;
   font: string;
   textAlign: string;
   textBaseline: string;
@@ -784,6 +842,7 @@ export interface Canvas2DContextLike {
   setLineDash?(segments: number[]): void;
   createImageData?(width: number, height: number): ImageDataLike;
   putImageData?(imageData: ImageDataLike, dx: number, dy: number): void;
+  drawImage?(image: CanvasLike, dx: number, dy: number, dw: number, dh: number): void;
 }
 
 export interface CanvasLike {
@@ -815,6 +874,8 @@ export interface StageRendererOptions {
   readonly showGhostPath?: boolean;
   readonly showTurtleAvatar?: boolean;
   readonly assetResolver?: SpriteAssetResolver;
+  /** Creates a detached canvas, used to scale pixel images quickly. Without it pixels are painted one by one. */
+  readonly createCanvas?: () => CanvasLike;
 }
 
 /**
@@ -840,6 +901,9 @@ export class StageCanvas2DRenderer implements StagePort {
   showTurtleAvatar: boolean;
   assetResolver: SpriteAssetResolver | undefined;
 
+  private readonly createCanvas: (() => CanvasLike) | undefined;
+  private pixelImage: { readonly canvas: CanvasLike; readonly rgba: Uint8ClampedArray } | null = null;
+
   constructor(canvas: CanvasLike, options: StageRendererOptions = {}) {
     const ctx = canvas.getContext("2d");
     if (ctx === null) {
@@ -856,6 +920,7 @@ export class StageCanvas2DRenderer implements StagePort {
     this.showGhostPath = options.showGhostPath ?? false;
     this.showTurtleAvatar = options.showTurtleAvatar ?? true;
     this.assetResolver = options.assetResolver;
+    this.createCanvas = options.createCanvas;
 
     this.viewport = computeLetterboxViewport(
       this.cssWidth,
@@ -876,17 +941,33 @@ export class StageCanvas2DRenderer implements StagePort {
   }
 
   resize(cssWidth: number, cssHeight: number, dpr?: number): void {
-    this.cssWidth = Math.max(1, cssWidth);
-    this.cssHeight = Math.max(1, cssHeight);
-    if (dpr !== undefined) {
-      this.dpr = clampDpr(dpr);
+    const nextWidth = Math.max(1, cssWidth);
+    const nextHeight = Math.max(1, cssHeight);
+    const nextDpr = dpr !== undefined ? clampDpr(dpr) : this.dpr;
+    // ResizeObserver also reports the initial size; repainting a long drawing for it is wasted time
+    if (
+      nextWidth === this.cssWidth &&
+      nextHeight === this.cssHeight &&
+      nextDpr === this.dpr
+    ) {
+      return;
     }
+    this.cssWidth = nextWidth;
+    this.cssHeight = nextHeight;
+    this.dpr = nextDpr;
     this.syncBackingStore();
     this.render();
   }
 
   applyBatch(packet: CommandBatchPacket): void {
-    this.history.appendBatch(packet);
+    this.applyBatches([packet]);
+  }
+
+  /** Applies a whole run and paints once, so long runs do not repaint the drawing per packet. */
+  applyBatches(packets: readonly CommandBatchPacket[]): void {
+    for (const packet of packets) {
+      this.history.appendBatch(packet);
+    }
     this.renderState = cloneRenderState(this.history.currentLatestState as StageRenderState);
     this.render();
   }
@@ -926,9 +1007,8 @@ export class StageCanvas2DRenderer implements StagePort {
     ctx.save();
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // Letterbox backdrop
-    ctx.fillStyle = "#0F172A";
-    ctx.fillRect(0, 0, this.cssWidth, this.cssHeight);
+    // The area around the stage stays transparent and shows the themed page background
+    ctx.clearRect(0, 0, this.cssWidth, this.cssHeight);
 
     // Stage background inside letterboxed area
     const stageW = this.viewport.worldWidth * this.viewport.scale;
@@ -986,64 +1066,46 @@ export class StageCanvas2DRenderer implements StagePort {
       ctx.restore();
     }
 
-    // Filled polygons (rgbaToCss already carries rgba alpha; globalAlpha applies opacity once)
-    for (const poly of this.renderState.polygons) {
-      if (poly.vertices.length < 3) continue;
-      ctx.save();
-      ctx.fillStyle = rgbaToCss(poly.rgba);
-      ctx.globalAlpha = clamp01(poly.opacity);
-      ctx.beginPath();
-      const first = worldToScreen(poly.vertices[0]!.x, poly.vertices[0]!.y, vp);
-      ctx.moveTo(first.x, first.y);
-      for (let i = 1; i < poly.vertices.length; i++) {
-        const pt = worldToScreen(poly.vertices[i]!.x, poly.vertices[i]!.y, vp);
-        ctx.lineTo(pt.x, pt.y);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.restore();
-    }
-
-    // Segments
+    // Drawing in program order (rgbaToCss already carries rgba alpha; globalAlpha applies opacity once)
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    for (let i = 0; i < this.renderState.segments.length; i++) {
-      const s = this.renderState.segments[i]!;
-      const p1 = worldToScreen(s.x1, s.y1, vp);
-      const p2 = worldToScreen(s.x2, s.y2, vp);
+    for (const item of turtleItemsInDrawOrder(this.renderState)) {
       ctx.save();
-      ctx.strokeStyle = rgbaToCss(s.rgba);
-      ctx.globalAlpha = clamp01(s.opacity);
-      ctx.lineWidth = Math.max(0.5, s.width * vp.scale);
-      ctx.beginPath();
-      ctx.moveTo(p1.x, p1.y);
-      ctx.lineTo(p2.x, p2.y);
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Dots
-    for (const d of this.renderState.dots) {
-      const p = worldToScreen(d.x, d.y, vp);
-      ctx.save();
-      ctx.fillStyle = rgbaToCss(d.rgba);
-      ctx.globalAlpha = clamp01(d.opacity);
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, Math.max(1, d.radius * vp.scale), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-
-    // Texts
-    for (const t of this.renderState.texts) {
-      const p = worldToScreen(t.x, t.y, vp);
-      ctx.save();
-      ctx.fillStyle = rgbaToCss(t.rgba);
-      ctx.globalAlpha = clamp01(t.opacity);
-      ctx.font = `${Math.max(8, t.fontSize * vp.scale)}px sans-serif`;
-      ctx.textAlign = "left";
-      ctx.textBaseline = "alphabetic";
-      ctx.fillText(t.text, p.x, p.y);
+      ctx.globalAlpha = clamp01(item.opacity);
+      if ("x1" in item) {
+        const p1 = worldToScreen(item.x1, item.y1, vp);
+        const p2 = worldToScreen(item.x2, item.y2, vp);
+        ctx.strokeStyle = rgbaToCss(item.rgba);
+        ctx.lineWidth = Math.max(0.5, item.width * vp.scale);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      } else if ("vertices" in item) {
+        ctx.fillStyle = rgbaToCss(item.rgba);
+        ctx.beginPath();
+        const first = worldToScreen(item.vertices[0]!.x, item.vertices[0]!.y, vp);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < item.vertices.length; i++) {
+          const pt = worldToScreen(item.vertices[i]!.x, item.vertices[i]!.y, vp);
+          ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else if ("radius" in item) {
+        const p = worldToScreen(item.x, item.y, vp);
+        ctx.fillStyle = rgbaToCss(item.rgba);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(1, item.radius * vp.scale), 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const p = worldToScreen(item.x, item.y, vp);
+        ctx.fillStyle = rgbaToCss(item.rgba);
+        ctx.font = `${Math.max(8, item.fontSize * vp.scale)}px sans-serif`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(item.text, p.x, p.y);
+      }
       ctx.restore();
     }
 
@@ -1165,7 +1227,7 @@ export class StageCanvas2DRenderer implements StagePort {
         const sx = vp.offsetX + x * cellW;
         const sy = vp.offsetY + y * cellH;
 
-        ctx.fillStyle = tileColor(cell.tileKind);
+        ctx.fillStyle = gridTileColor(cell.tileKind, this.renderState.gridTheme);
         ctx.fillRect(sx, sy, cellW, cellH);
 
         // Heatmap overlay (Okabe-Ito orange/vermilion ramp)
@@ -1475,15 +1537,13 @@ export class StageCanvas2DRenderer implements StagePort {
     if (rgba === null || pw <= 0 || ph <= 0) return;
 
     const vp = this.viewport;
-    if (
-      ctx.createImageData !== undefined &&
-      ctx.putImageData !== undefined &&
-      Math.abs(vp.scale - 1) < 1e-3 &&
-      this.dpr === 1
-    ) {
-      const imgData = ctx.createImageData(pw, ph);
-      imgData.data.set(rgba);
-      ctx.putImageData(imgData, Math.round(vp.offsetX), Math.round(vp.offsetY));
+    const image = this.syncPixelImage(rgba, pw, ph);
+    if (image !== null && ctx.drawImage !== undefined) {
+      ctx.save();
+      // Crisp squares when enlarged; when shrunk, smoothing keeps thin lines from vanishing
+      ctx.imageSmoothingEnabled = vp.scale * this.dpr < 1;
+      ctx.drawImage(image, vp.offsetX, vp.offsetY, pw * vp.scale, ph * vp.scale);
+      ctx.restore();
       return;
     }
 
@@ -1510,6 +1570,26 @@ export class StageCanvas2DRenderer implements StagePort {
         );
       }
     }
+  }
+
+  /**
+   * Returns a detached canvas holding the pixel image in its original size, or `null` without
+   * canvas support. Every state change brings a new `rgba` buffer, so its identity shows whether
+   * the image is still current.
+   */
+  private syncPixelImage(rgba: Uint8ClampedArray, width: number, height: number): CanvasLike | null {
+    if (this.pixelImage?.rgba === rgba) return this.pixelImage.canvas;
+    const canvas = this.pixelImage?.canvas ?? this.createCanvas?.();
+    if (canvas === undefined) return null;
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (ctx?.createImageData === undefined || ctx.putImageData === undefined) return null;
+    const imageData = ctx.createImageData(width, height);
+    imageData.data.set(rgba);
+    ctx.putImageData(imageData, 0, 0);
+    this.pixelImage = { canvas, rgba };
+    return canvas;
   }
 
   private renderPlot(ctx: Canvas2DContextLike): void {
@@ -1672,14 +1752,35 @@ function dirVector(dir: GridDirectionValue): readonly [number, number] {
   }
 }
 
-function tileColor(tile: GridTileCodeValue): string {
+interface GridThemeColors {
+  readonly floor: string;
+  readonly wall: string;
+  readonly water: string;
+}
+
+/**
+ * Colors per level theme. All floors are light, because labels, arrows and robots are drawn on
+ * them. Floor, water and wall also differ in brightness, not only in hue.
+ */
+const GRID_THEME_COLORS: Readonly<Record<GridWorldTheme, GridThemeColors>> = {
+  clean: { floor: "#F8FAFC", wall: OKABE_ITO_PALETTE.SLATE, water: OKABE_ITO_PALETTE.SKY_BLUE },
+  meadow: { floor: "#DCEFC2", wall: "#4A3218", water: OKABE_ITO_PALETTE.SKY_BLUE },
+  space: { floor: "#DCD6F7", wall: "#1B1642", water: "#9A9CF0" },
+  dungeon: { floor: "#E8D9BF", wall: "#4B2E2A", water: "#7AA7D0" },
+};
+
+/** Tile color for a level theme; goal, start and trail keep their color in every theme. */
+export function gridTileColor(tile: GridTileCodeValue, theme: string): string {
+  const colors = Object.hasOwn(GRID_THEME_COLORS, theme)
+    ? GRID_THEME_COLORS[theme as GridWorldTheme]
+    : GRID_THEME_COLORS.clean;
   switch (tile) {
     case GridTileCode.Wall:
-      return OKABE_ITO_PALETTE.SLATE;
+      return colors.wall;
     case GridTileCode.Goal:
       return OKABE_ITO_PALETTE.BLUISH_GREEN;
     case GridTileCode.Water:
-      return OKABE_ITO_PALETTE.SKY_BLUE;
+      return colors.water;
     case GridTileCode.Start:
       return "#DBEAFE";
     case GridTileCode.Visited:
@@ -1689,6 +1790,6 @@ function tileColor(tile: GridTileCodeValue): string {
     case GridTileCode.Floor:
     case GridTileCode.Item:
     default:
-      return "#F8FAFC";
+      return colors.floor;
   }
 }

@@ -4,6 +4,8 @@
  * 100% isomorphic: zero DOM mutation, zero `innerHTML`, zero `eval`.
  */
 
+import { findWebStartPage, isHtmlPath, isStoredWebProject } from "@oide/contracts";
+
 export const WEB_SCHEMA_VERSION = "oide.web.v1" as const;
 
 export const MAX_WEB_FILES = 32;
@@ -146,7 +148,8 @@ export function normalizeWebFilePath(rawPath: unknown): string | null {
   return cleanSegments.join("/");
 }
 
-function parseInternal(input: unknown): {
+/** `limits: false` also reads projects that have become larger than allowed. */
+function parseInternal(input: unknown, limits: boolean): {
   readonly doc: WebProjectDocument | null;
   readonly validation: WebValidationResult;
 } {
@@ -190,13 +193,13 @@ function parseInternal(input: unknown): {
   if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
     issues.push({ path: "$.files", message: "'files' must be a non-empty array." });
   } else {
-    if (rawFiles.length > MAX_WEB_FILES) {
+    if (limits && rawFiles.length > MAX_WEB_FILES) {
       issues.push({
         path: "$.files",
         message: `File count limit exceeded (max ${MAX_WEB_FILES}, got ${rawFiles.length}).`,
       });
     }
-    const count = Math.min(rawFiles.length, MAX_WEB_FILES);
+    const count = limits ? Math.min(rawFiles.length, MAX_WEB_FILES) : rawFiles.length;
     for (let i = 0; i < count; i += 1) {
       const fRaw = rawFiles[i];
       const fPath = `$.files[${i}]`;
@@ -226,7 +229,7 @@ function parseInternal(input: unknown): {
         issues.push({ path: `${fPath}.content`, message: "File content must be a string." });
         continue;
       }
-      const byteLength = utf8Encoder.encode(rawContent).byteLength;
+      const byteLength = limits ? utf8Encoder.encode(rawContent).byteLength : 0;
       if (byteLength > MAX_WEB_FILE_BYTES) {
         issues.push({
           path: `${fPath}.content`,
@@ -302,11 +305,15 @@ function parseInternal(input: unknown): {
 }
 
 export function validateWebProjectDocument(input: unknown): WebValidationResult {
-  return parseInternal(input).validation;
+  return parseInternal(input, true).validation;
 }
 
+/**
+ * Reads a stored project. The size limits only apply to new content (`validateWebProjectDocument`,
+ * editor): work that is already too large still has to open.
+ */
 export function parseWebProjectDocument(input: unknown): WebProjectDocument {
-  const { doc, validation } = parseInternal(input);
+  const { doc, validation } = parseInternal(input, false);
   if (doc === null || !validation.valid) {
     throw new WebProjectValidationError(validation.issues);
   }
@@ -315,6 +322,83 @@ export function parseWebProjectDocument(input: unknown): WebProjectDocument {
 
 export function serializeWebProjectDocument(doc: WebProjectDocument): string {
   return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+/** A file of the open workspace. */
+export interface WebWorkspaceFile {
+  readonly path: string;
+  readonly content: string;
+  readonly readOnly?: boolean;
+}
+
+export interface OpenWebProject {
+  /** All files for tabs and preview. `entryHtml` is empty if there is no HTML page. */
+  readonly doc: WebProjectDocument;
+  /** The page shown until another one is opened. It cannot be deleted. */
+  readonly startPage: string;
+  /** The project stored in the open file; `null` if every file is stored on its own. */
+  readonly stored: WebProjectDocument | null;
+  readonly readOnlyPaths: ReadonlySet<string>;
+  /** The open file holds a damaged project. It is shown as text and must not be changed. */
+  readonly isDamaged: boolean;
+}
+
+function toProjectFile({ path, content }: WebWorkspaceFile): WebProjectFile {
+  return { path, mimeType: inferMimeTypeFromPath(path), content };
+}
+
+/**
+ * Builds the project from the workspace. Normally every file is stored on its own. If the open file
+ * holds a whole project (`oide.web.v1`), its files can be edited and the other files of the
+ * workspace are shown next to them read-only. `source` is the current text of the open file,
+ * `openedPage` the HTML page opened last: the preview keeps showing it next to a style sheet or script.
+ */
+export function openWebProject(
+  source: string,
+  activeFilePath = "project.web.json",
+  workspaceFiles: readonly WebWorkspaceFile[] = [{ path: activeFilePath, content: source }],
+  openedPage?: string,
+): OpenWebProject {
+  const holdsProject = isStoredWebProject(source);
+  if (holdsProject) {
+    try {
+      const stored = parseWebProjectDocument(source);
+      const names = new Set(stored.files.map((f) => f.path));
+      // A read-only project belongs to the assignment, so the other files are the learner's.
+      const isFromAssignment = workspaceFiles.some((f) => f.path === activeFilePath && f.readOnly === true);
+      const otherLabel = isFromAssignment ? "Meine Datei" : "Aufgabe";
+      const others = workspaceFiles
+        .filter((f) => f.path !== activeFilePath)
+        .map((f) => (names.has(f.path) ? { ...f, path: `${otherLabel}: ${f.path}` } : f));
+      return {
+        doc: { ...stored, files: [...stored.files, ...others.map(toProjectFile)] },
+        startPage: stored.entryHtml,
+        stored,
+        readOnlyPaths: new Set(others.map((f) => f.path)),
+        isDamaged: false,
+      };
+    } catch {
+      // Shown as text below.
+    }
+  }
+  const files = workspaceFiles.map((f) =>
+    f.path === activeFilePath ? { ...f, content: source } : f,
+  );
+  const pages = files.filter((f) => isHtmlPath(f.path) && !isStoredWebProject(f.content));
+  const startPage = findWebStartPage(pages);
+  return {
+    doc: {
+      schema: WEB_SCHEMA_VERSION,
+      files: files.map(toProjectFile),
+      entryHtml: (pages.find((f) => f.path === openedPage) ?? startPage)?.path ?? "",
+    },
+    startPage: startPage?.path ?? "",
+    stored: null,
+    readOnlyPaths: new Set(
+      files.filter((f) => f.readOnly === true || isStoredWebProject(f.content)).map((f) => f.path),
+    ),
+    isDamaged: holdsProject,
+  };
 }
 
 export function hasWebOptOut(source: string): boolean {
@@ -352,6 +436,17 @@ export function generateSandboxNonce(): string {
   const bytes = new Uint8Array(24);
   globalThis.crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Returns the sandbox page on the origin that the server wrote into `ide.html`
+ * (`<meta name="oide-sandbox-origin">`). Without it, one host serves IDE and sandbox (dev preview).
+ */
+export function resolveSandboxUrl(
+  doc: Pick<Document, "querySelector"> | undefined = globalThis.document,
+): string {
+  const meta = doc?.querySelector<HTMLMetaElement>('meta[name="oide-sandbox-origin"]');
+  return `${meta?.content ?? ""}/sandbox.html`;
 }
 
 /**

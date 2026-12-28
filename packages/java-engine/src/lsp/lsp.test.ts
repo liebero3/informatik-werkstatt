@@ -31,6 +31,102 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(enqueueItem?.detail).toContain("enqueue(String");
     });
 
+    it("keeps the types of a list chosen by `c ? a : b` or `switch`", () => {
+      for (const code of ["a.", "b.", "(args.length == 0 ? q : null)."]) {
+        const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    var a = args.length == 0 ? q : null;
+    var b = switch (args.length) { case 0 -> q; default -> null; };
+    ${code}
+  }
+}`;
+        const items = lsp.getCompletions(URI, source, source.lastIndexOf(code) + code.length);
+        expect(items.find((i) => i.label === "front")?.detail, code).toContain("String front()");
+      }
+    });
+
+    it("knows all members of a value that is a class and an interface at once", () => {
+      const source = `interface Named { String named(int number); default void both(int number) { } }
+interface Loud extends Other { default void loud() { } }
+interface Other { default void other(int volume) { } }
+class Animal { private int secret; int age; void sound() { } public void both(int number) { } }
+class Hen extends Animal implements Named, Loud { public String named(int number) { return ""; } }
+class Cow extends Animal implements Named, Loud { public String named(int number) { return ""; } }
+public class Main {
+  public static void main(String[] args) {
+    var x = args.length > 0 ? new Hen() : new Cow();
+    var all = args.length > 0 ? new Hen[1] : new Cow[1];
+    x.named(1);
+    x.other(1);
+    x.
+  }
+}`;
+      const labels = lsp.getCompletions(URI, source, source.lastIndexOf("x.") + 2).map((i) => i.label);
+      expect(labels).toEqual(expect.arrayContaining(["age", "sound", "named", "loud", "other", "toString"]));
+      expect(labels.filter((l) => l === "both")).toEqual(["both"]);
+      expect(labels).not.toContain("secret");
+
+      const complete = source.replace("    x.\n", "");
+      expect(lsp.getHover(URI, complete, complete.indexOf("named(1)") + 1)?.signature).toContain("Named.String named(int number)");
+      expect(lsp.getSignatureHelp(URI, complete, complete.indexOf("named(1)") + 6)?.signatures.map((s) => s.label)).toEqual(["String named(int number)"]);
+      expect(lsp.getSignatureHelp(URI, complete, complete.indexOf("other(1)") + 6)?.signatures.map((s) => s.label)).toEqual(["void other(int volume)"]);
+      expect(lsp.getInlayHints(URI, complete).filter((h) => h.kind === "type").map((h) => h.label)).toEqual([
+        ": Animal & Named & Loud",
+        ": (Animal & Named & Loud)[]",
+      ]);
+    });
+
+    it("does not promise a String if `c ? a : b` can also be a queue of something else", () => {
+      const source = `public class Main {
+  public static void main(String[] args) {
+    Queue<String> q = new Queue<>();
+    Queue<Integer> r = new Queue<>();
+    var a = args.length == 0 ? q : r;
+    a.
+  }
+}`;
+      const items = lsp.getCompletions(URI, source, source.lastIndexOf("a.") + 2);
+      expect(items.find((i) => i.label === "front")?.detail).toContain("Object front()");
+      expect(lsp.getInlayHints(URI, source.replace("a.\n", "\n")).map((h) => h.label)).toContain(": Queue<?>");
+    });
+
+    it("completes the variables of a static block", () => {
+      const source = `public class Main {
+  static int[] squares = new int[5];
+  static {
+    int half = 2;
+    ha
+  }
+}`;
+      const items = lsp.getCompletions(URI, source, source.indexOf("ha\n") + 2);
+      expect(items.find((i) => i.label === "half")?.detail).toBe("int half");
+    });
+
+    it("only offers members that can be used at that place", () => {
+      const source = `interface Shape {
+  int SIDES = 4;
+  static int count() { return 1; }
+}
+class Square implements Shape {
+  private int size;
+  int area() { return this.si; }
+}
+public class Main {
+  public static void main(String[] args) {
+    Square s = new Square();
+    s.a;
+    Square.S;
+  }
+}`;
+      const labelsBehind = (code: string): string[] =>
+        lsp.getCompletions(URI, source, source.indexOf(code) + code.indexOf(".") + 1).map((i) => i.label);
+      expect(labelsBehind("this.si")).toEqual(expect.arrayContaining(["size", "area"]));
+      expect(labelsBehind("s.a;")).toContain("area");
+      expect(labelsBehind("s.a;")).not.toContain("size");
+      expect(labelsBehind("Square.S")).toEqual(["SIDES"]);
+    });
+
     it("ranks partial prefix completions on `q.en`", () => {
       const source = `public class Main {
   public static void main(String[] args) {
@@ -133,6 +229,36 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       const insideBlockComment = source.indexOf("/* block qu") + "/* block qu".length;
       expect(lsp.getCompletions(URI, source, insideBlockComment)).toEqual([]);
     });
+  });
+
+  it("never shows the inner name of an exception from Java next to an own class of that name", () => {
+    const uri = "ws:///Main.java";
+    const source = `class Exception { }
+class Throwable { }
+public class Main {
+  static java.lang.Exception first(java.lang.Exception[] all, java.lang.Throwable cause) { all[0].initCause(cause); return all[0]; }
+  public static void main(String[] args) {
+    java.util.ArrayList<java.lang.Exception> list = new java.util.ArrayList<>();
+    var e = new java.lang.Exception("a", null);
+    list.add(e);
+    Main.first(new java.lang.Exception[1], e.getCause());
+  }
+}`;
+    const service = new JavaLanguageService();
+    const shown: unknown[] = [service.getInlayHints(uri, source)];
+    for (const { index } of source.matchAll(/\w+|\(/g)) {
+      shown.push(service.getHover(uri, source, index), service.getDefinition(uri, source, index));
+      shown.push(service.getSignatureHelp(uri, source, index + 1));
+    }
+    // Each of these analyzes the program anew.
+    for (const place of ["list.add", "e.getCause", "Main.first"]) {
+      shown.push(service.getCompletions(uri, source, source.indexOf(place) + place.lastIndexOf(".") + 1));
+    }
+    const text = JSON.stringify(shown);
+    expect(text).not.toContain("$Java$");
+    expect(text).toContain("ArrayList<java.lang.Exception> list");
+    expect(text).toContain("java.lang.Throwable getCause()");
+    expect(text).toContain("java.lang.Exception first(java.lang.Exception[] all, java.lang.Throwable cause)");
   });
 
   describe("Hover", () => {
@@ -336,6 +462,99 @@ describe("@oide/java-engine/lsp — JavaLanguageService", () => {
       expect(patched).toContain("System.out.println(counter);");
     });
   });
+
+  describe("Text methods, Character and Math.random", () => {
+    const inMain = (body: string): string => `public class Main {
+  public static void main(String[] args) {
+    String s = "Baum";
+    ${body}
+  }
+}`;
+    const after = (source: string, marker: string): number =>
+      source.indexOf(marker) + marker.length;
+
+    it.each([
+      ["s.", ["split", "equalsIgnoreCase", "lastIndexOf", "toCharArray", "repeat", "isBlank"]],
+      ["Character.", ["isDigit", "isLetter", "toUpperCase", "getNumericValue"]],
+      ["String.", ["format", "join", "valueOf"]],
+      ["Math.", ["random"]],
+      ["System.out.", ["printf"]],
+    ])("completes `%s`", (receiver, expected) => {
+      const source = inMain(receiver);
+      const items = lsp.getCompletions(URI, source, after(source, `    ${receiver}`));
+      expect(items.map((item) => item.label)).toEqual(expect.arrayContaining(expected));
+      for (const name of expected) {
+        expect(items.find((item) => item.label === name)?.documentationDe).toBeTruthy();
+      }
+    });
+
+    it("explains a method on hover with its Java signature", () => {
+      const source = inMain(`String[] t = s.split(",");`);
+      const hover = lsp.getHover(URI, source, source.indexOf("split") + 1);
+      expect(hover?.signature).toContain("String[] String.split(String");
+      expect(hover?.documentationDe).toBeTruthy();
+    });
+
+    it("keeps the last parameter active for a variable number of values", () => {
+      const source = inMain(`String t = String.format("%d %d %d", 1, 2, 3);`);
+      const help = lsp.getSignatureHelp(URI, source, source.indexOf(", 3") + 2);
+      const signature = help?.signatures[help.activeSignature];
+      expect(signature?.label).toContain("format(");
+      expect(help?.activeParameter).toBe(signature!.parameters.length - 1);
+    });
+
+    it.each([
+      [`System.out.prinf("%d", 1);`, "printf"],
+      [`System.out.prnt("a");`, "print"],
+      [`System.out.printn("a");`, "println"],
+    ])("suggests the closest name for %s", (body, expected) => {
+      const source = inMain(body);
+      const fixes = lsp.getQuickFixes(URI, source, lsp.getDiagnostics(URI, source));
+      expect(fixes.map((fix) => fix.title)).toEqual([`Meintest du '${expected}'?`]);
+    });
+
+    it("offers a spelling fix for a typo but none for a method only Java has", () => {
+      const typo = inMain(`boolean b = s.equalsIgnorCase("baum");`);
+      const typoFixes = lsp.getQuickFixes(URI, typo, lsp.getDiagnostics(URI, typo));
+      expect(typoFixes.map((fix) => fix.title)).toContain("Meintest du 'equalsIgnoreCase'?");
+
+      const missing = inMain(`boolean b = s.matches("a");`);
+      const diagnostics = lsp.getDiagnostics(URI, missing);
+      expect(diagnostics.map((diagnostic) => diagnostic.code)).toContain("J205");
+      const fixes = lsp.getQuickFixes(URI, missing, diagnostics);
+      expect(fixes.filter((fix) => fix.title.startsWith("Meintest du"))).toEqual([]);
+    });
+  });
+
+  it("copes with unfinished code", () => {
+    const program = `class Pair<A, B> { A a; B b; }
+class Same<T> extends Pair<T, T> { }
+class Main {
+  void main(String[] args) {
+    HashMap<String, Integer> m = new HashMap<>();
+    HashMap<String, Integer> n = new HashMap<String, Integer>();
+    var x = args.length > 0 ? m : n;
+    Pair<String, Integer> p = null;
+    var y = switch (args.length) { case 1 -> p; case 2 -> new Same<String>(); default -> new Pair<Object, String>(); };
+  }
+}`;
+    // While `HashMap<String, Integer>` is being typed, the second type is missing.
+    const lists = [...program.matchAll(/<(\w+), \w+>/g)].map(({ 0: list, 1: first, index }) => {
+      return [`${program.slice(0, index)}<${first}>${program.slice(index + list.length)}`, index + 1 + first!.length] as const;
+    });
+    const beginnings = [...program.matchAll(/\w+|[^\s\w]/g)]
+      .filter((_, i) => i % 10 === 0)
+      .map(({ 0: token, index }) => [program.slice(0, index + token.length), index + token.length] as const);
+    for (const [source, offset] of [...lists, ...beginnings]) {
+      const diagnostics = lsp.getDiagnostics(URI, source);
+      expect(diagnostics, source).not.toEqual([]);
+      expect(() => lsp.getQuickFixes(URI, source, diagnostics), source).not.toThrow();
+      expect(() => lsp.getCompletions(URI, source, offset), source).not.toThrow();
+      expect(() => lsp.getSignatureHelp(URI, source, offset), source).not.toThrow();
+      expect(() => lsp.getHover(URI, source, offset - 1), source).not.toThrow();
+      expect(() => lsp.getInlayHints(URI, source), source).not.toThrow();
+    }
+  }, 30_000);
 
   describe("Inlay Hints", () => {
     it("emits inferred type hints for `var` and parameter-name hints for multi-arg calls", () => {

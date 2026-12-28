@@ -21,7 +21,7 @@ import {
   resolveEffectiveHideCode,
   resolveInitialHideCodePane,
 } from "./struktogramm/StruktogrammView.js";
-import { computeAutomatonViewBox } from "./automata/AutomataWorkspaceView.js";
+import { computeAutomatonViewBox } from "./automata/graph-geometry.js";
 import { getAutomataPreset } from "./automata/examples.js";
 
 describe("Edu-modules R2-4 UX polish helpers (#100, #104, #105, #107, #114)", () => {

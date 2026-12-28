@@ -3,6 +3,7 @@ import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
 import {
   captureHeapSnapshot,
   detectPointerIncidents,
+  formatJavaMethodNameDe,
   type HeapSnapshot,
 } from "./index.js";
 
@@ -27,6 +28,97 @@ function stepBackIntoMain(
 }
 
 describe("@oide/java-engine/inspector — Live-Heap & Zeiger-Unfall-Kamera", () => {
+  it("shows char and boolean contents in summaries as they are written in Java", () => {
+    const source = `
+class Node {
+  char content; Node next;
+  Node(char c) { content = c; }
+}
+class Queue { Node head; Node tail; }
+class Stack { Node top; }
+class Reihe { Node first; Node last; Node current; }
+class BNode { boolean content; Object left; Object right; }
+class BinaryTree { BNode node; }
+class Feld { boolean value; }
+class Notiz { char zeichen; }
+
+public class Main {
+  public static void main(String[] args) {
+    Queue q = new Queue();
+    q.head = new Node('A');
+    q.head.next = new Node('\\n');
+    Stack s = new Stack();
+    s.top = q.head;
+    Reihe r = new Reihe();
+    r.first = q.head;
+    r.current = q.head;
+    BinaryTree b = new BinaryTree();
+    b.node = new BNode();
+    b.node.content = true;
+    Feld f = new Feld();
+    f.value = true;
+    Notiz n = new Notiz();
+    n.zeichen = 'z';
+    Object[] a = { f, n };
+  }
+}`;
+    const res = compileAndRunJavaWithStdlib(source, { debug: true });
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+    const snap = stepBackIntoMain(res.vm!, res.artifact!, res.readString);
+    const summary = (className: string): string | undefined =>
+      snap.objects.find((o) => o.className === className && o.adtSummary !== "[]")?.adtSummary;
+    expect(["Queue", "Stack", "Reihe", "BinaryTree", "Object[]"].map(summary)).toEqual([
+      "vorn ['A', '\\n'] hinten",
+      "oben ['A', '\\n']",
+      "[>'A'<, '\\n']",
+      "Wurzel: true (1 Knoten)",
+      "[Feld(true), Notiz('z')]",
+    ]);
+  });
+
+  it("shows text and cause of an exception, but not what the library keeps for itself", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `class KontoException extends Exception {
+         int betrag = 3;
+         KontoException(String text, Throwable grund) { super(text, grund); }
+       }
+       public class Main {
+         public static void main(String[] args) {
+           Exception e = new KontoException("leer", new RuntimeException());
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    const fields = (className: string) =>
+      snapshot.objects.find((o) => o.className === className)?.fields.map((f) => f.name);
+    expect(fields("KontoException")).toEqual(["message", "cause", "betrag"]);
+    expect(fields("RuntimeException")).toEqual(["message", "cause"]);
+  });
+
+  it("shows exceptions from Java under their full name next to a class of the program with that name", () => {
+    const res = compileAndRunJavaWithStdlib(
+      `class Exception { }
+       public class Main {
+         public static void main(String[] args) {
+           java.lang.Exception e = new java.lang.Exception("hi");
+           Object[] all = { e, new Exception() };
+           while (true) { }
+         }
+       }`,
+      { stepBudget: 2_000 },
+    );
+    const snapshot = captureHeapSnapshot(res.vm!, res.artifact!, { readString: res.readString! });
+    expect(snapshot.objects.map((o) => o.className)).toEqual(expect.arrayContaining(["java.lang.Exception", "Exception"]));
+    expect(snapshot.objects.find((o) => o.elements !== undefined && o.elements.length === 2)?.adtSummary).toMatch(
+      /^\[java\.lang\.Exception\(hi\), Exception/,
+    );
+    expect(JSON.stringify(snapshot)).not.toContain("$Java$");
+    expect(formatJavaMethodNameDe("$Java$Exception.<init>($Java$Throwable)")).toBe("java.lang.Exception (Konstruktor)");
+    expect(formatJavaMethodNameDe("$Java$Throwable.getCause()")).toBe("java.lang.Throwable.getCause");
+  });
+
   it("recognizes NRW Queue<String>, List<String> (with current), and BinarySearchTree summaries", () => {
     const source = `
 class Item implements ComparableContent<Item> {

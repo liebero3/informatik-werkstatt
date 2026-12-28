@@ -13,6 +13,7 @@ function createTestBackend(): { readonly backend: BackendApp; readonly dir: stri
     OIDE_IDE_HOST: "localhost",
     OIDE_DEV_AUTH_ENABLED: "true",
     OIDE_LOG_LEVEL: "silent",
+    OIDE_APP_BUILD_SHA: "server42",
   });
   return { backend: createApp(config), dir };
 }
@@ -75,6 +76,47 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     }
     while (cleanupDirs.length > 0) {
       rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("records the server version when the client does not know its own", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    const login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "version-student", role: "student" },
+    });
+    const { accessToken } = login.json() as { accessToken: string };
+
+    const { env } = makeSampleBugPayload();
+    for (const [sent, stored] of [
+      ["dev", "server42"],
+      ["abc1234", "abc1234"],
+    ]) {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/bug-reports",
+        headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+        payload: makeSampleBugPayload({ env: { ...env, appBuildSha: sent } }),
+      });
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            `SELECT r.app_build_sha, c.first_seen_build_sha, c.last_seen_build_sha
+               FROM bug_reports r JOIN bug_clusters c ON c.id = r.cluster_id
+              ORDER BY r.id DESC LIMIT 1`,
+          )
+          .get(),
+      );
+      expect(row).toEqual({
+        app_build_sha: stored,
+        first_seen_build_sha: "server42",
+        last_seen_build_sha: stored,
+      });
     }
   });
 
@@ -219,7 +261,8 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
       schoolRole: "student",
     });
     backend.dbManager.writeTx((db) => {
-      db.exec(`INSERT INTO courses (school_id, slug, title, school_year)
+      db.exec(`UPDATE users SET first_name = 'Ben', last_name = 'Beispiel' WHERE id = ${benId};
+               INSERT INTO courses (school_id, slug, title, school_year)
                SELECT school_id, 'if', 'IF', '2026/27' FROM users WHERE id = ${benId};
                INSERT INTO course_memberships (course_id, user_id, role)
                SELECT c.id, u.id, 'student' FROM courses c, users u WHERE u.username IN ('anna.a', 'ben.b')`);
@@ -269,7 +312,7 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
     expect(bundle.schemaVersion).toBe(1);
 
-    // Names nobody in the course has, next to the reporter, whose name is replaced first.
+    // Names of people outside the course stay, those of the course next to them do not.
     const labelled = await backend.app.inject({
       method: "POST",
       url: "/api/v2/bug-reports",
@@ -299,11 +342,10 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
         )
         .get(),
     ) as { sha: string; title: string };
-    expect(report.title).toMatch(/^Autor: Person\d, /);
-    expect(report.title).not.toMatch(/zoe|fremd/i);
+    expect(report.title).toBe("Autor: Zoe Fremd, Fehler in Zeile 1");
     const labelledBundle = (await backend.casStore.get(report.sha)).data.toString("utf8");
-    expect(labelledBundle).toContain("@author Person1. ([REDACTED_EMAIL])");
-    expect(labelledBundle).not.toMatch(/zoe|fremd|kim|quast/i);
+    expect(labelledBundle).toContain("@author Person1. ([REDACTED_EMAIL]), Zoe Fremd");
+    expect(labelledBundle).toContain("Autor: Person1. und Kim Quast");
 
     // Names that are too short on their own, next to those of the reporter.
     backend.dbManager.writeTx((db) => {

@@ -118,6 +118,12 @@ export function syntaxKindName(kind: SyntaxKind): string {
   return SYNTAX_KIND_NAMES[kind] ?? `Syntax(${kind})`;
 }
 
+/** `x` for `((x))`. Java treats both alike, also on the left of an assignment (JLS §15.8.5). */
+export function withoutParentheses(node: SyntaxNode): SyntaxNode {
+  const inner = node.kind === SyntaxKind.ParenthesizedExpr ? node.children()[0] : undefined;
+  return inner === undefined ? node : withoutParentheses(inner);
+}
+
 export type GreenChild = GreenNode | GreenToken;
 
 export interface GreenNode {

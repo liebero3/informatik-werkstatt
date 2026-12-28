@@ -164,6 +164,11 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
       await page.keyboard.insertText(" -->");
       await setVirtualKeyboardInset(page, 0);
 
+      // „Ausführen“ starts the JavaScript and reveals the preview
+      await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
+      await expect(page.locator('iframe[title^="Web-Vorschau"]')).toBeVisible();
+      await clickMobileNavTab(page, /^Editor$/i);
+
       // Open preview tab on mobile and verify sandbox iframe has usable height
       await clickMobileNavTab(page, /^(Ausgabe|Vorschau|Bühne)$/i);
       const previewFrame = page.locator('iframe[title^="Web-Vorschau"]');
@@ -305,13 +310,13 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
 
       const paletteDrawer = page.locator("#oide-blocks-palette-drawer");
       await expect(paletteDrawer).toBeVisible();
-      const beforeCount = await page.getByRole("button", { name: "Block löschen" }).count();
+      const blocks = blockStack.locator("[data-block-id]");
+      const beforeCount = await blocks.count();
+      expect(beforeCount).toBeGreaterThan(0);
       const firstPaletteBlock = paletteDrawer.locator("button.oide-blocks-palette-btn").first();
       await expect(firstPaletteBlock).toBeVisible();
       await firstPaletteBlock.click();
-      await expect(page.getByRole("button", { name: "Block löschen" })).toHaveCount(
-        beforeCount + 1,
-      );
+      await expect(blocks).toHaveCount(beforeCount + 1);
 
       // Close palette and verify stack remains usable
       await page.getByRole("button", { name: /Bausteine ausblenden/i }).click();
@@ -517,7 +522,11 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
     expect(cardStyles.borderRadius).toBe("16px");
     expect(cardStyles.backgroundColor).toBe("rgb(255, 255, 255)");
 
-    // 2. JS really executes (clicking #toggle-btn toggles .accent and updates #status)
+    // 2. JS really executes after „Ausführen“ (clicking #toggle-btn toggles .accent and updates #status)
+    const runBtn = page.getByRole("button", { name: "Ausführen", exact: true }).first();
+    await expect(page.getByText("JavaScript startet erst mit „Ausführen“")).toBeVisible();
+    await runBtn.click();
+    await expect(page.getByText("JavaScript startet erst mit „Ausführen“")).toHaveCount(0);
     await innerPreview.locator("#toggle-btn").click();
     await expect(card).toHaveClass(/\baccent\b/);
     await expect(innerPreview.locator("#status")).toContainText("Farbwechsel: 1× geklickt");
@@ -529,6 +538,7 @@ test.describe("All 7 workshops — usable surfaces & real actions (Touch + Deskt
     await page.keyboard.press("ControlOrMeta+End");
     await page.keyboard.press("Enter");
     await page.keyboard.insertText('console.log("E2E_WEB_LOG_OK");');
+    await runBtn.click();
 
     const inspector = page.locator('section[aria-label="Bühne und Inspektor"]');
     await inspector.getByRole("tab", { name: /Konsole/i }).click();

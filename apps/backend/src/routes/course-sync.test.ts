@@ -299,7 +299,10 @@ hints:
       put(`${name}/starter/Schlange.java`, STARTER);
       put(`${name}/tests/basis/SchlangeTest.java`, VISIBLE_TEST);
       put(`${name}/tests/extra/Zebrafink.java`, HIDDEN_TEST);
-      put(`${name}/loesung/Schlange.java`, "class Schlange { /* MUSTERLOESUNG */ }");
+      put(
+        `${name}/loesung/Schlange.java`,
+        "class Schlange { int laenge() { return 0; } /* MUSTERLOESUNG */ }",
+      );
       put(`${name}/fehler/immer-null/Schlange.java`, "class Schlange { /* FEHLVORSTELLUNG */ }");
     };
 
