@@ -36,6 +36,8 @@ interface HelpQueueResponseDto {
   readonly clusterAlerts: readonly HelpClusterAlertDto[];
 }
 
+const EMPTY_QUEUE: HelpQueueResponseDto = { requests: [], clusterAlerts: [] };
+
 const TOPIC_LABELS_DE: Readonly<Record<HelpTopicTag, string>> = {
   syntax: "Syntax",
   logic: "Logik",
@@ -71,10 +73,11 @@ export function HelpQueuePanel({
   onNotice,
   onError,
 }: HelpQueuePanelProps) {
-  const [requests, setRequests] = useState<readonly HelpQueueEntryDto[]>([]);
-  const [clusterAlerts, setClusterAlerts] = useState<
-    readonly HelpClusterAlertDto[]
-  >([]);
+  const [queue, setQueue] = useState<
+    (HelpQueueResponseDto & { readonly courseId: string }) | null
+  >(null);
+  const isLoaded = queue !== null && queue.courseId === selectedCourseId;
+  const { requests, clusterAlerts } = isLoaded ? queue : EMPTY_QUEUE;
   const [loading, setLoading] = useState<boolean>(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -86,8 +89,6 @@ export function HelpQueuePanel({
       const period = periodRef.current;
       const isCurrent = () => period === periodRef.current;
       if (courseId.length === 0) {
-        setRequests([]);
-        setClusterAlerts([]);
         onQueueCountChange?.(0);
         return;
       }
@@ -105,8 +106,7 @@ export function HelpQueuePanel({
         if (!isCurrent()) {
           return;
         }
-        setRequests(data.requests);
-        setClusterAlerts(data.clusterAlerts);
+        setQueue({ ...data, courseId });
         onQueueCountChange?.(data.requests.length);
       } catch (err: unknown) {
         if (isCurrent()) {
@@ -265,6 +265,14 @@ export function HelpQueuePanel({
 
       {selectedCourseId.length === 0 ? (
         <div class="oide-ctrl-empty">Bitte zuerst einen Kurs auswählen.</div>
+      ) : !isLoaded ? (
+        <div class="oide-ctrl-empty">
+          {sessionExpired
+            ? "Die Hilfe-Anfragen erscheinen wieder, sobald du angemeldet bist."
+            : loading
+              ? "Hilfe-Anfragen werden geladen…"
+              : "Die Hilfe-Anfragen sind gerade nicht verfügbar."}
+        </div>
       ) : requests.length === 0 ? (
         <div class="oide-ctrl-empty">
           Aktuell keine offenen Hilfe-Anfragen in diesem Kurs.

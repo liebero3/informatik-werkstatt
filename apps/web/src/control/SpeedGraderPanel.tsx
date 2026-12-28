@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -16,7 +16,6 @@ import {
 import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
 import {
   DIDACTIC_CHIPS,
-  formatBlindSubmissionLabel,
   insertDidacticChip,
   resolveSpeedGraderKeyAction,
 } from "./speedgrader-helpers.js";
@@ -121,17 +120,6 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
     }
   };
 
-  const blindModeRef = useRef<boolean>(blindMode);
-  blindModeRef.current = blindMode;
-  const switchBlindMode = useCallback(
-    (nextBlindMode: boolean) => {
-      // It may still name the learner of the last feedback.
-      onNotice(null);
-      setBlindMode(nextBlindMode);
-    },
-    [onNotice, setBlindMode],
-  );
-
   // Dual keyboard ergonomics: j/k navigate next/prev, b toggles blind grading (ignored inside inputs/textareas!)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -154,12 +142,12 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
         selectSubmission(submissions[result.nextIndex]);
       } else if (result.action === "toggle_blind") {
         event.preventDefault();
-        switchBlindMode(result.nextBlindMode);
+        setBlindMode(result.nextBlindMode);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [blindMode, desk.select, selectedIndex, submissions, switchBlindMode]);
+  }, [blindMode, desk.select, selectedIndex, setBlindMode, submissions]);
 
   const handleSaveFeedback = async (event: Event) => {
     event.preventDefault();
@@ -211,12 +199,8 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
       }
       desk.discardSaved(current.workspaceId, { comment, scoreText, reviewStatus });
       await reload();
-      onNotice(
-        // Blind grading may have been switched on while saving: then name nobody.
-        blindModeRef.current === current.blind
-          ? `Feedback für ${current.blind ? formatBlindSubmissionLabel(selectedIndex) : current.studentLabel} gespeichert.`
-          : "Feedback gespeichert.",
-      );
+      // Names nobody: it may stay on screen while grading blind.
+      onNotice("Feedback gespeichert.");
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : "Fehler beim Speichern des Feedbacks");
     } finally {
@@ -265,7 +249,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
             type="button"
             class={`oide-btn${blindMode ? " oide-btn--primary" : ""}`}
             aria-pressed={blindMode}
-            onClick={() => switchBlindMode(!blindMode)}
+            onClick={() => setBlindMode(!blindMode)}
           >
             {blindMode ? <EyeOffIcon size={14} /> : <EyeIcon size={14} />}
             <span>{blindMode ? "Blind: AN (b)" : "Blind: AUS (b)"}</span>

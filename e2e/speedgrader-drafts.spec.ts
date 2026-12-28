@@ -152,7 +152,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expect(comment(page)).toHaveValue("Nur für Anna");
 
     await page.getByRole("button", { name: "Feedback speichern" }).click();
-    await expect(page.getByText("Feedback für Anna gespeichert.")).toBeVisible();
+    await expect(page.getByText("Feedback gespeichert.")).toBeVisible();
     await expect(comment(page)).toHaveValue("");
     await expect(drafts.getByRole("button")).toHaveText(["Ben"]);
     expect(
@@ -204,7 +204,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expect(expired).toHaveCount(0);
     await expect(comment(page)).toHaveValue("Leerfall fehlt");
     await page.getByRole("button", { name: "Feedback speichern" }).click();
-    await expect(page.getByText("Feedback für Anna gespeichert.")).toBeVisible();
+    await expect(page.getByText("Feedback gespeichert.")).toBeVisible();
   });
 
   test("the oral exam protocol survives a look at the next learner", async ({ page }) => {
@@ -249,7 +249,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
 
     // Saving takes no points away.
     await page.getByRole("button", { name: "Kurzgespräch-Protokoll speichern" }).click();
-    await expect(page.getByText(/Protokoll für Anna gespeichert/)).toBeVisible();
+    await expect(page.getByText(/Protokoll gespeichert/)).toBeVisible();
     await expect(notes).toHaveValue("");
     await expect(picker.locator("option").first()).not.toContainText("nicht gespeichert");
     const [anna] = await read();
@@ -280,7 +280,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await openTab(page, "SpeedGrader");
     await expect(comment(page)).toHaveValue("Leerfall fehlt");
     await page.getByRole("button", { name: "Feedback speichern" }).click();
-    await expect(page.getByText("Feedback für Anna gespeichert.")).toBeVisible();
+    await expect(page.getByText("Feedback gespeichert.")).toBeVisible();
   });
 
   test("the help queue rests while the session is expired, and signing out leaves no error", async ({
@@ -299,6 +299,8 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await openTab(page, "Hilfe");
     const alert = page.getByRole("alert");
     await expect(alert).toContainText("Deine Anmeldung ist abgelaufen");
+    await expect(page.getByText("Hilfe-Anfragen erscheinen wieder")).toBeVisible();
+    await expect(page.getByText("Aktuell keine offenen Hilfe-Anfragen")).toHaveCount(0);
     const countWhenExpired = requestCount;
     // The queue asks again every 5 seconds.
     await page.waitForTimeout(5_500);
@@ -313,6 +315,39 @@ test.describe("Grading keeps drafts with the right learner", () => {
     const loaded = page.waitForResponse("**/help-requests");
     await openTab(page, "Hilfe");
     expect((await loaded).status()).toBe(200);
+  });
+
+  test("signing out while feedback is being saved leaves no trace on the sign-in page", async ({
+    page,
+  }) => {
+    const { course, assignment } = await createSubmissions(page);
+    await openCockpit(page, course.id, assignment.id);
+    await comment(page).fill("Gut");
+    let answerLate = () => {};
+    const isReleased = new Promise<void>((resolve) => {
+      answerLate = resolve;
+    });
+    await page.route("**/feedback", async (route) => {
+      await isReleased;
+      await route.fulfill({ status: 201, json: {} });
+    });
+    await page.getByRole("button", { name: "Feedback speichern" }).click();
+    page.once("dialog", (dialog) => void dialog.accept());
+    await page.getByRole("button", { name: "Abmelden" }).click();
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+
+    let requestCount = 0;
+    page.on("request", () => {
+      requestCount += 1;
+    });
+    const lateAnswer = page.waitForResponse("**/feedback");
+    answerLate();
+    await (await lateAnswer).finished();
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(requestCount).toBe(0);
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    await expect(page.getByText("gespeichert")).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
   });
 
   test("a late refusal from before signing in again is ignored", async ({ page }) => {
@@ -419,7 +454,7 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await openCockpit(page, course.id, assignment.id);
     await comment(page).fill("Gut");
     await page.getByRole("button", { name: "Feedback speichern" }).click();
-    await expect(page.getByText("Feedback für Anna gespeichert.")).toBeVisible();
+    await expect(page.getByText("Feedback gespeichert.")).toBeVisible();
 
     let answerLate = () => {};
     const isReleased = new Promise<void>((resolve) => {

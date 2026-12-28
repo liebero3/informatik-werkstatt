@@ -194,9 +194,8 @@ export function OralExamPanel({
 
       desk.discardSaved(current.workspaceId, { rubric, checkedQuestionIds, notes });
       await reload();
-      onNotice(
-        `Kurzgespräch-Protokoll für ${current.studentLabel} gespeichert (${rubricOption.labelDe}).`,
-      );
+      // Names nobody: it may stay on screen while grading blind.
+      onNotice(`Kurzgespräch-Protokoll gespeichert (${rubricOption.labelDe}).`);
     } catch (err: unknown) {
       onError(
         err instanceof Error

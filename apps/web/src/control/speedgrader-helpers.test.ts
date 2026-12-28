@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   DIDACTIC_CHIPS,
   buildSubmissionsUrl,
-  formatBlindSubmissionLabel,
   insertDidacticChip,
   isEditableEventTarget,
   resolveSpeedGraderKeyAction,
@@ -85,14 +84,12 @@ describe("SpeedGrader 2.0 UI Helpers", () => {
     expect(second).toContain("#naming");
   });
 
-  it("builds blind-mode submissions URLs and deterministic anonymous labels", () => {
+  it("builds blind-mode submissions URLs", () => {
     expect(buildSubmissionsUrl("42", "99", true)).toBe(
       "/api/v2/courses/42/submissions?assignmentId=99&blind=1",
     );
     expect(buildSubmissionsUrl("42", "", false)).toBe(
       "/api/v2/courses/42/submissions?blind=0",
     );
-    expect(formatBlindSubmissionLabel(0)).toBe("Abgabe #1");
-    expect(formatBlindSubmissionLabel(4)).toBe("Abgabe #5");
   });
 });

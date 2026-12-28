@@ -311,8 +311,34 @@ export function CockpitApp() {
     return unsubscribe;
   }, [authClient]);
 
+  const userId = principal?.userId ?? null;
+  /** False in what a panel of the previous account still has to finish. */
+  const isSameAccount = useCallback(
+    () => (authClient.getPrincipal()?.userId ?? null) === userId,
+    [authClient, userId],
+  );
+  const showPanelNotice = useCallback(
+    (msg: string | null) => {
+      if (isSameAccount()) {
+        setNotice(msg);
+      }
+    },
+    [isSameAccount],
+  );
+  const showPanelError = useCallback(
+    (msg: string | null) => {
+      if (isSameAccount()) {
+        setErrorMsg(msg);
+      }
+    },
+    [isSameAccount],
+  );
+
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
+      if (!isSameAccount()) {
+        throw new Error("Die Anmeldung hat gewechselt.");
+      }
       const sentAs = authClient.getPrincipal();
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
@@ -339,7 +365,7 @@ export function CockpitApp() {
       }
       return res;
     },
-    [authClient],
+    [authClient, isSameAccount],
   );
 
   const loadCourses = useCallback(async () => {
@@ -605,7 +631,6 @@ export function CockpitApp() {
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
   // Nothing passes from one account to another. Signing in again to the same one keeps everything.
-  const userId = principal?.userId ?? null;
   const clearGrading = grading.clear;
   useEffect(() => {
     setCourses([]);
@@ -1837,8 +1862,8 @@ export function CockpitApp() {
                   onQueueCountChange={setOpenHelpCount}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={setNotice}
-                  onError={setErrorMsg}
+                  onNotice={showPanelNotice}
+                  onError={showPanelError}
                 />
               ) : null}
 
@@ -1853,8 +1878,8 @@ export function CockpitApp() {
                   grading={grading}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={setNotice}
-                  onError={setErrorMsg}
+                  onNotice={showPanelNotice}
+                  onError={showPanelError}
                 />
               ) : null}
 
@@ -1869,8 +1894,8 @@ export function CockpitApp() {
                   grading={grading}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
-                  onNotice={setNotice}
-                  onError={setErrorMsg}
+                  onNotice={showPanelNotice}
+                  onError={showPanelError}
                 />
               ) : null}
 
@@ -1881,8 +1906,8 @@ export function CockpitApp() {
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
                   apiFetch={apiFetch}
-                  onNotice={setNotice}
-                  onError={setErrorMsg}
+                  onNotice={showPanelNotice}
+                  onError={showPanelError}
                 />
               ) : null}
 
