@@ -228,6 +228,33 @@ print(personen)
     );
   });
 
+  it("shows a list as empty while it is sorted, and reports a change", () => {
+    const sortWith = (body: string) =>
+      run(`xs = [3, 1, 2]\nseen = []\ndef k(x):\n    ${body}\n    return x\nxs.sort(key=k)\nprint(xs, seen)`);
+    expect(sortWith("seen.append(len(xs))").stdout).toBe("[1, 2, 3] [0, 0, 0]\n");
+    expect(sortWith("xs.clear()").stdout).toBe("[1, 2, 3] []\n");
+    expect(sortWith("xs.append(9)")).toMatchObject({
+      exitStatus: "runtime_error",
+      line: 6,
+      message: "Die Liste wurde verändert, während sort() sie sortiert.",
+      finalLocals: { xs: "[1, 2, 3]" },
+    });
+    expect(sortWith("xs.pop()")).toMatchObject({
+      exitStatus: "runtime_error",
+      line: 4,
+      finalLocals: { xs: "[3, 1, 2]" },
+    });
+  });
+
+  it("makes no int that Python does not have", () => {
+    expect(run("import math\nprint(math.atan2(int('-0'), -1) > 0, math.atan2(round(-0.4), -1) > 0)").stdout).toBe(
+      "True True\n",
+    );
+    for (const code of ["int('9' * 400)", "int('-' + '9' * 400)", "int('1' * 1025, 2)"]) {
+      expect(run(code).exitStatus, code).toBe("runtime_error");
+    }
+  });
+
   it("uses the arguments of print()", () => {
     expect(run("print(1, 2, sep='', end='!')").stdout).toBe("12!");
     expect(run("print(1, 2, sep=None, end=None, flush=True)").stdout).toBe("1 2\n");
@@ -292,6 +319,14 @@ print([[[[[[1]]]]]])
       );
     }
   });
+
+  it("names the right line for a list nested too deeply after a call in the same line", () => {
+    const start = "def f():\n    return 1\na = []\nfor _ in range(1001):\n    a = [a]\n";
+    for (const code of ["print(f(), a)", "x = (f(), str(a))", "s = f'{f()} {a}'"]) {
+      expect(run(start + code), code).toMatchObject({ exitStatus: "runtime_error", line: 6 });
+    }
+    expect(run(`${start}s = f"""eins\nzwei {f()}\n{a}"""`).line).toBe(8);
+  });
 });
 
 describe("errors inside f-strings", () => {
@@ -318,6 +353,9 @@ describe("errors inside f-strings", () => {
     expect(positionOf('print(f"""eins\nzwei\n{stat}""")')).toEqual([3, 1]);
     expect(positionOf('print(f"""eins\n zwei {1 $ 2}""")')).toEqual([2, 10]);
     expect(positionOf('print(f"eins \\\n zwei {stat}")')).toEqual([2, 1]);
+    expect(positionOf('s = "a"\nprint(f"""eins\nzwei\n{s:.2f}""")')).toEqual([4, 1]);
+    expect(positionOf('s = "a"\nprint(f"""eins\nzwei\n{s:04d}""")')).toEqual([4, 1]);
+    expect(positionOf('s = "a" * 16000\nprint(f"""eins\n{s}\n{s}""")')).toEqual([4, 1]);
   });
 
   it("still joins lines that end with a backslash", () => {

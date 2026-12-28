@@ -84,7 +84,7 @@ const PREFIX_BASES: ReadonlyMap<string, number> = new Map([
   ["0b", 2],
 ]);
 
-/** `int(text, base)`; `null` if the whole text is not a number in that base (2 to 36). */
+/** `int(text, base)`; `null` if the whole text is not a number in that base (2 to 36), or too large. */
 export function parsePythonInt(text: string, base: number): number | null {
   const match = /^([+-]?)([0-9a-z_]+)$/i.exec(text.trim());
   if (match === null) return null;
@@ -98,6 +98,7 @@ export function parsePythonInt(text: string, base: number): number | null {
     if (Number.parseInt(digit, 36) >= base) return null;
   }
   const value = Number.parseInt(digits, base);
+  if (!Number.isFinite(value)) return null;
   return match[1] === "-" ? -value : value;
 }
 

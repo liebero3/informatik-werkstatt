@@ -214,7 +214,7 @@ function pyBool(v: boolean): PyValue {
 const TURTLE_FILL_CONTEXT = "TurtleFillContext";
 
 function pyInt(n: number): PyValue {
-  return { kind: "int", value: Math.trunc(n) };
+  return { kind: "int", value: Math.trunc(n) + 0 }; // + 0: an int has no negative zero
 }
 
 function pyFloat(n: number): PyValue {
@@ -225,7 +225,7 @@ function pyNum(n: number, forceFloat = false): PyValue {
   if (forceFloat || !Number.isInteger(n)) {
     return { kind: "float", value: n };
   }
-  return { kind: "int", value: n + 0 }; // + 0: an int has no negative zero
+  return pyInt(n);
 }
 
 /**
@@ -339,7 +339,7 @@ function toInt(v: PyValue, line: number, context = "Ganzzahl"): number {
 function toIndex(v: PyValue, line: number, context: string): number {
   if (v.kind === "float") {
     throw new PyRuntimeError(
-      `${context} muss eine ganze Zahl sein, keine Kommazahl (${formatPyValue(v)}). Ganzzahlig teilst du mit //.`,
+      `${context} muss eine ganze Zahl sein, keine Kommazahl (${formatPyValue(v, line)}). Ganzzahlig teilst du mit //.`,
       line,
     );
   }
@@ -425,6 +425,7 @@ const PREVIEW_CHARS = 256;
  */
 function formatPyValue(
   v: PyValue,
+  line: number,
   reprMode = false,
   maxChars = MAX_STRING_LENGTH,
   limits = COMPLETE,
@@ -455,7 +456,10 @@ function formatPyValue(
       return;
     }
     if (depth > MAX_TEXT_DEPTH) {
-      throw new Error("Hier stecken zu viele Listen oder Wörterbücher ineinander, um sie als Text zu zeigen.");
+      throw new PyRuntimeError(
+        "Hier stecken zu viele Listen oder Wörterbücher ineinander, um sie als Text zu zeigen.",
+        line,
+      );
     }
     switch (val.kind) {
       case "none":
@@ -863,7 +867,7 @@ function applyFormatSpec(val: PyValue, spec: string, line: number): string {
     const raw = String(Math.trunc(toNumber(val, line, "Ganzzahl für Formatierung")));
     return raw.padStart(width, padChar);
   }
-  return formatPyValue(val, false);
+  return formatPyValue(val, line);
 }
 
 function createDefaultGridDoc(cols = 6, rows = 5): GridWorldDocument {
@@ -1075,7 +1079,7 @@ class PythonVm {
       if (v.kind === "module" || v.kind === "builtin" || v.kind === "function" || v.kind === "class") {
         continue;
       }
-      out[k] = formatPyValue(v, true, PREVIEW_CHARS, PREVIEW);
+      out[k] = formatPyValue(v, this.currentLine, true, PREVIEW_CHARS, PREVIEW);
       count += 1;
     }
     return out;
@@ -1418,21 +1422,23 @@ class PythonVm {
 
   private evalFString(expr: ExprOf<"FStringExpr">, env: PyEnv): PyValue {
     let out = "";
+    let line = expr.line;
     for (const seg of expr.segments) {
       if (seg.kind === "text") {
         out += seg.value;
       } else {
         const val = this.evalExpr(seg.expr, env);
+        line = seg.expr.line;
         out +=
           seg.formatSpec !== undefined
-            ? applyFormatSpec(val, seg.formatSpec, expr.line)
-            : formatPyValue(val, false);
+            ? applyFormatSpec(val, seg.formatSpec, line)
+            : formatPyValue(val, line);
       }
       if (out.length > MAX_STRING_LENGTH) {
         throw new PyRuntimeLimitError(
           "memory_limit",
           `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-          expr.line,
+          line,
         );
       }
     }
@@ -1736,7 +1742,7 @@ class PythonVm {
     if (obj.kind === "dict") {
       const entry = obj.entries.get(dictKeyString(index, line));
       if (entry === undefined) {
-        throw new PyRuntimeError(`Schlüssel ${formatPyValue(index, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch gefunden.`, line);
+        throw new PyRuntimeError(`Schlüssel ${formatPyValue(index, line, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch gefunden.`, line);
       }
       return entry.value;
     }
@@ -2285,9 +2291,19 @@ class PythonVm {
           name: "list.sort",
           signature: takes(0, 0, { key: null, reverse: null }),
           call: (_args, kwargs, vm, l) => {
-            const sorted = vm.sortValues(items, kwargs, l);
-            items.length = 0;
-            for (const item of sorted) items.push(item);
+            // As in Python, the list is empty while `key` runs.
+            let values = items.splice(0);
+            let changed = false;
+            try {
+              values = vm.sortValues(values, kwargs, l);
+            } finally {
+              changed = items.length > 0;
+              items.length = 0;
+              for (const value of values) items.push(value);
+            }
+            if (changed) {
+              throw new PyRuntimeError("Die Liste wurde verändert, während sort() sie sortiert.", l);
+            }
             return PY_NONE;
           },
         };
@@ -2350,7 +2366,7 @@ class PythonVm {
               return found.value;
             }
             if (args.length >= 2) return args[1]!;
-            throw new PyRuntimeError(`Schlüssel ${formatPyValue(key, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch.`, l);
+            throw new PyRuntimeError(`Schlüssel ${formatPyValue(key, l, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch.`, l);
           },
         };
       case "clear":
@@ -2390,14 +2406,14 @@ class PythonVm {
       const end = textOption("end", "\n");
       let text = "";
       for (let i = 0; i < args.length && text.length <= MAX_STDOUT_BYTES; i++) {
-        text += (i > 0 ? sep : "") + formatPyValue(args[i]!, false, MAX_STDOUT_BYTES);
+        text += (i > 0 ? sep : "") + formatPyValue(args[i]!, line, false, MAX_STDOUT_BYTES);
       }
       vm.appendStdout(text + end, line);
       return PY_NONE;
     });
 
     def("input", takes(0, 1), (args, _k, vm, line) => {
-      const prompt = args.length === 1 ? formatPyValue(args[0]!, false, MAX_STDOUT_BYTES) : "";
+      const prompt = args.length === 1 ? formatPyValue(args[0]!, line, false, MAX_STDOUT_BYTES) : "";
       if (prompt.length > 0) {
         vm.appendStdout(prompt, line);
       }
@@ -2504,7 +2520,7 @@ class PythonVm {
 
     def("str", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "str", value: "" };
-      return pyStr(formatPyValue(args[0]!, false), line);
+      return pyStr(formatPyValue(args[0]!, line), line);
     });
 
     def("bool", takes(0, 1), (args) => {
@@ -2733,10 +2749,10 @@ class PythonVm {
         },
       });
     };
-    const asText = (value: PyValue): PyValue => ({ kind: "str", value: formatPyValue(value, false) });
+    const asText = (value: PyValue, line: number): PyValue => ({ kind: "str", value: formatPyValue(value, line) });
     defineConversion("add", 2, ([a, b], line) =>
       a!.kind === "str" || b!.kind === "str"
-        ? this.applyBinaryOp("+", asText(a!), asText(b!), line)
+        ? this.applyBinaryOp("+", asText(a!, line), asText(b!, line), line)
         : this.applyBinaryOp("+", a!, b!, line),
     );
     defineConversion("to_number", 1, ([value], line) => {
@@ -3077,7 +3093,7 @@ class PythonVm {
           case "write":
             return m("write", (args, _k, _vm, line) => {
               anchor(line);
-              const text = formatPyValue(args[0] ?? PY_NONE, false);
+              const text = formatPyValue(args[0] ?? PY_NONE, line);
               pyStr(text, line);
               const sz = args[1] !== undefined ? toNumber(args[1], line, "Schriftgröße") : 16;
               this.reserveStageMemory(textBytes(text), line);
@@ -3411,7 +3427,7 @@ class PythonVm {
             return m("set_label", (args, _k, _vm, line) => {
               const x = toInt(args[0] ?? PY_NONE, line, "x");
               const y = toInt(args[1] ?? PY_NONE, line, "y");
-              const label = args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, false);
+              const label = args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, line);
               if (label !== null) pyStr(label, line);
               this.reserveStageMemory(textBytes(label ?? undefined), line);
               engine.setLabel(x, y, label);
