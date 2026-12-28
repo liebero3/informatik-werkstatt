@@ -190,6 +190,7 @@ describe("Diffkurs Web Document Model & Zone-4 Sandbox Handshake", () => {
     expect(renderMsg.type).toBe("render");
     expect(renderMsg.entryHtml).toBe("index.html");
     expect(renderMsg.files).toHaveLength(3);
+    expect(renderMsg.bridge).toMatch(/^function\b/);
   });
 
   it("enforces one-shot acceptance on ready handshake so repeated ready events are rejected", () => {

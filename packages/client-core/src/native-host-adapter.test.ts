@@ -3,6 +3,7 @@ import type {
   NativeCommandEvent,
   NativeDirtyFileSnapshot,
   NativeEditorContext,
+  NativeEnvironment,
   NativeSaveAckEvent,
   OideNativeBridgeV1,
 } from "@oide/contracts";
@@ -540,6 +541,27 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     engineReconcile.dispose();
     unbind();
     saveEngine.dispose();
+  });
+
+  it("counts the app as shared unless it says otherwise, and a plain browser never", async () => {
+    const { bridge } = createMockNativeBridge();
+    const isShared = (getEnvironment: OideNativeBridgeV1["getEnvironment"]) =>
+      new NativeHostAdapter({ oideNative: { ...bridge, getEnvironment } }).isSharedDevice();
+    const environment = await bridge.getEnvironment();
+    expect(await isShared(async () => environment)).toBe(true);
+    expect(await isShared(async () => ({ ...environment, sharedDevice: false }))).toBe(false);
+    expect(await isShared(() => Promise.reject(new Error("no answer")))).toBe(true);
+    expect(await isShared(async () => ({}) as NativeEnvironment)).toBe(true);
+    expect(await new NativeHostAdapter({}).isSharedDevice()).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      const silent = isShared(() => new Promise(() => {}));
+      await vi.runAllTimersAsync();
+      expect(await silent).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("forwards editor context transitions (java -> python -> web -> blocks) and cleans up command/insert listeners (#111)", () => {

@@ -114,6 +114,53 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     );
     expect(capped.truncated).toBe(true);
     expect(capped.entries).toHaveLength(1);
+
+    // Errors still appear after the limit for output is reached
+    const { count: _count, ...output } = second.entries[0]!;
+    const withError = appendWebConsoleEntry(capped.entries, { ...output, level: "error" }, 1);
+    expect(withError.truncated).toBe(false);
+    expect(withError.entries.map((e) => e.level)).toEqual(["log", "error"]);
+  });
+
+  it("parses reports about links, files that did not load and the output limit", () => {
+    const report = (level: string, details: object = {}) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level, message: "a.html", ...details });
+    expect(report("limit")).toEqual({ type: "limit", runId: 1 });
+    expect(report("link", { path: "a.html" })).toEqual({
+      type: "link",
+      runId: 1,
+      address: "a.html",
+      path: "a.html",
+    });
+    expect(report("load", { path: null, directive: "img-src" })).toEqual({
+      type: "load",
+      runId: 1,
+      address: "a.html",
+      path: null,
+      directive: "img-src",
+    });
+  });
+
+  it("decodes the paths of links and takes a folder for its index.html", () => {
+    const link = (path: string | null) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level: "link", message: "x", path });
+    expect(link("")).toMatchObject({ path: "index.html" });
+    expect(link("seiten/")).toMatchObject({ path: "seiten/index.html" });
+    expect(link("seiten/a.html")).toMatchObject({ path: "seiten/a.html" });
+    expect(link("f%C3%BCr%20dich/")).toMatchObject({ path: "für dich/index.html" });
+    expect(link("100%%20neu.html")).toMatchObject({ path: "100% neu.html" });
+    expect(link("%ff.html")).toMatchObject({ path: "%ff.html" });
+    expect(link(null)).toMatchObject({ path: null });
+  });
+
+  it("explains errors whose details the browser hides", () => {
+    const report = (level: string, message: string) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level, message, file: "", line: 0 });
+    expect(report("error", "Script error.")).toMatchObject({
+      level: "error",
+      message: expect.stringContaining("Verschiebe den Code in eine eigene Datei"),
+    });
+    expect(report("log", "Script error.")).toMatchObject({ message: "Script error." });
   });
 
   it("explains blocked alert, prompt and confirm calls in German", () => {
@@ -144,6 +191,10 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     expect(jsError.file).toBe("app.js");
     expect(jsError.message).toContain("at app.js:14:5");
     expect(jsError.message).not.toContain("blob:null/");
+    // The colon is part of the file name here, not the end of a protocol.
+    const colon = { "data:text/javascript,x": "teil1:app.js" };
+    expect(mapSandboxConsoleSource("teil1:app.js", 1, "x", colon, "index.html").file).toBe("teil1:app.js");
+    expect(mapSandboxConsoleSource("chrome:app.js", 1, "x", colon, "index.html").file).toBe("");
 
     const inlineHtmlError = mapSandboxConsoleSource(
       "about:srcdoc",

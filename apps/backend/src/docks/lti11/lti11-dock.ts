@@ -5,6 +5,7 @@ import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import { decryptDockSecret } from "../dock-secret.js";
 import {
+  isTrueParameter,
   resolveLtiLaunchIdentityAndBindings,
   UserLockedError,
   type LtiPlatformRow,
@@ -478,6 +479,7 @@ export function registerLti11Dock(
         getParam("custom_fortsetzen");
       const moduleKind =
         getParam("custom_module_kind") || getParam("custom_typ");
+      const sharedDevice = isTrueParameter(getParam("custom_shared_device"));
 
       const externalUsername = getParam("ext_user_username");
       const displayName = getParam("lis_person_name_full");
@@ -533,6 +535,7 @@ export function registerLti11Dock(
             ...(moduleKind !== undefined && moduleKind.length > 0
               ? { moduleKind }
               : {}),
+            sharedDevice,
             claimsJson: {
               roles: rawRoles,
               matchedBaseUrl: sigResult.matchedBaseUrl ?? null,

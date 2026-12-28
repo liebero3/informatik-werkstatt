@@ -77,7 +77,7 @@ import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
 import { useGradingState } from "./grading-drafts.js";
 import { SessionExpiredBanner } from "./SessionExpiredBanner.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
-import { HelpQueuePanel } from "./HelpQueuePanel.js";
+import { HelpCountBadge, HelpQueuePanel, useHelpQueue } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
 import "./control.css";
 
@@ -175,14 +175,19 @@ function reportFailure(
   };
 }
 
-export function CockpitApp() {
+interface CockpitAppProps {
+  /** The iPad app runs on a shared device. */
+  readonly isSharedApp: boolean;
+}
+
+export function CockpitApp({ isSharedApp }: CockpitAppProps) {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
   /** Until the first answer about the session, the page does not ask to sign in. */
   const [authPending, setAuthPending] = useState<boolean>(true);
   const [signInMessage, setSignInMessage] = useState<SignInMessage | null>(null);
   /** Outlives signing out, so that the next person at a shared device finds the box ticked. */
-  const [sharedDeviceChecked, setSharedDeviceChecked] = useState<boolean>(false);
+  const [sharedDeviceTicked, setSharedDeviceChecked] = useState<boolean>(false);
 
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
@@ -225,11 +230,20 @@ export function CockpitApp() {
     // A reload may find a session in the cookie that is still to be ended.
     window.history.replaceState(null, "");
     // The iPad app still keeps the token of the IDE for saving in the background.
-    new NativeHostAdapter().setAuthToken(null);
-    void authClient.logout().then(
-      () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
-      () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
-    );
+    const nativeHost = new NativeHostAdapter();
+    nativeHost.setAuthToken(null);
+    void authClient
+      .logout()
+      .then(
+        () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
+        () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
+      )
+      .finally(() => {
+        if (isSharedApp) {
+          // The app still holds the cookies of the school login, which only a wipe removes.
+          void nativeHost.wipeSharedDevice();
+        }
+      });
   };
 
   // Every account gets a cockpit of its own, so nothing passes from one to another, not even a late
@@ -242,7 +256,8 @@ export function CockpitApp() {
       authPending={authPending}
       signInMessage={signInMessage}
       onClearSignInMessage={() => setSignInMessage(null)}
-      sharedDeviceChecked={sharedDeviceChecked}
+      isSharedApp={isSharedApp}
+      sharedDeviceChecked={isSharedApp || sharedDeviceTicked}
       onSharedDeviceChange={setSharedDeviceChecked}
       onLogout={handleLogout}
     />
@@ -262,6 +277,8 @@ interface AccountCockpitProps {
   readonly authPending: boolean;
   readonly signInMessage: SignInMessage | null;
   readonly onClearSignInMessage: () => void;
+  /** The iPad app runs on a shared device, so the box stays ticked. */
+  readonly isSharedApp: boolean;
   /** While somebody is signed in: whether the session is one for a shared device. */
   readonly sharedDeviceChecked: boolean;
   readonly onSharedDeviceChange: (checked: boolean) => void;
@@ -274,6 +291,7 @@ function AccountCockpit({
   authPending,
   signInMessage,
   onClearSignInMessage,
+  isSharedApp,
   sharedDeviceChecked,
   onSharedDeviceChange,
   onLogout,
@@ -309,7 +327,6 @@ function AccountCockpit({
   };
   const grading = useGradingState();
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
-  const [openHelpCount, setOpenHelpCount] = useState<number>(0);
   // The open editor survives switching tabs or courses, so nothing typed gets lost.
   const [editing, setEditing] = useState<{
     readonly assignmentId: string;
@@ -527,31 +544,12 @@ function AccountCockpit({
     [apiFetch],
   );
 
-  const loadOpenHelpCount = useCallback(
-    async (courseId: string) => {
-      if (courseId.length === 0) {
-        setOpenHelpCount(0);
-        return;
-      }
-      try {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`,
-        );
-        if (!res.ok) {
-          return;
-        }
-        const data = (await res.json()) as {
-          requests?: readonly unknown[];
-        };
-        if (courseId === selectedCourseIdRef.current) {
-          setOpenHelpCount(data.requests?.length ?? 0);
-        }
-      } catch {
-        // Ignore transient background count errors
-      }
-    },
-    [apiFetch],
-  );
+  const helpQueue = useHelpQueue({
+    courseId: principal !== null ? selectedCourseId : "",
+    sessionExpired,
+    apiFetch,
+  });
+  const openHelpCount = helpQueue.count ?? 0;
 
   const loadBugClusters = useCallback(async () => {
     const res = await apiFetch(`${OIDE_API_PREFIX}/cockpit/bug-clusters`);
@@ -753,16 +751,14 @@ function AccountCockpit({
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
       setAssignments([]);
-      setOpenHelpCount(0);
       return;
     }
-    void loadOpenHelpCount(selectedCourseId);
     return reportFailure(
       loadAssignments(selectedCourseId),
       "Fehler beim Laden der Aufgaben",
       setErrorMsg,
     );
-  }, [loadAssignments, loadOpenHelpCount, principal, selectedCourseId]);
+  }, [loadAssignments, principal, selectedCourseId]);
 
   useEffect(() => {
     if (principal === null || tab !== "bugs") {
@@ -1443,6 +1439,7 @@ function AccountCockpit({
                     <input
                       type="checkbox"
                       checked={sharedDeviceChecked}
+                      disabled={isSharedApp}
                       onChange={(e) => onSharedDeviceChange(e.currentTarget.checked)}
                     />
                     <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
@@ -1622,24 +1619,12 @@ function AccountCockpit({
                               <span class="oide-ctrl-badge">
                                 {getPresetLabelDe(effectiveAssignment.preset)}
                               </span>
-                              <span
-                                class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
-                              >
-                                {openHelpCount === 0
-                                  ? "Keine offenen Hilferufe"
-                                  : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
-                              </span>
+                              <HelpCountBadge count={helpQueue.count} />
                             </div>
                           </div>
                         ) : (
                           <div class="oide-ctrl-row" style={{ marginTop: "6px" }}>
-                            <span
-                              class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
-                            >
-                              {openHelpCount === 0
-                                ? "Keine offenen Hilferufe"
-                                : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
-                            </span>
+                            <HelpCountBadge count={helpQueue.count} />
                           </div>
                         )}
                       </div>
@@ -1990,12 +1975,12 @@ function AccountCockpit({
 
               {tab === "help" ? (
                 <HelpQueuePanel
+                  helpQueue={helpQueue}
                   courses={courses}
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   selectedAssignmentTitle={effectiveAssignment?.title ?? null}
                   onOpenAssignment={() => handleSelectTab("lesson")}
-                  onQueueCountChange={setOpenHelpCount}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}

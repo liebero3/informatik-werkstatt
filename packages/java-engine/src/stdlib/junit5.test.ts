@@ -838,6 +838,8 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
       @Test void schleife() { while (true) { try { while (true) { } } catch (Throwable t) { return; } finally { } } }`);
     expect(schleife).not.toMatch(/^passed/);
   });
+<<<<<<< 8aa6026b5142028dcfff6a2c047ebe0320eaf803
+=======
 
   it("compares wrapper objects and numbers as JUnit does", () => {
     const { cases } = runJUnitTests(`
@@ -885,4 +887,5 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
       ["wahr", "expected: <true> but was: <false>"],
     ]);
   });
+>>>>>>> c817ddf7e00763493ef680e0a396f2c76203d15b
 });

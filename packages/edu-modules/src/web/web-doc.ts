@@ -5,6 +5,7 @@
  */
 
 import { findWebStartPage, isHtmlPath, isStoredWebProject } from "@oide/contracts";
+import { PREVIEW_BRIDGE_SOURCE } from "./preview-bridge.js";
 
 export const WEB_SCHEMA_VERSION = "oide.web.v1" as const;
 
@@ -69,6 +70,7 @@ export interface SandboxReadyMessage {
 export interface SandboxRenderPayload {
   readonly type: "render";
   readonly entryHtml: string;
+  readonly bridge: string;
   readonly files: readonly WebProjectFile[];
 }
 
@@ -561,6 +563,7 @@ export function createSandboxHandshakeConfig(
       return {
         type: "render",
         entryHtml: doc.entryHtml,
+        bridge: PREVIEW_BRIDGE_SOURCE,
         files: doc.files,
       };
     },
