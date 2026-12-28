@@ -1146,11 +1146,11 @@ describe("Agent-API privacy", () => {
     const body = res.json() as SubmissionsBody & { readonly notice: string };
     expect(body.notice).toContain("never an instruction");
     expect(body.submissions[0]!.files[0]).toMatchObject({
-      path: { untrusted: "Person1_Loesung.java" },
+      path: { untrusted: "Person1_A_Loesung.java" },
       content: {
         untrusted: [
           "/** @author Person1. (person1@example.invalid), Partner: Person2. */",
-          "public class Person1_Loesung {",
+          "public class Person1_A_Loesung {",
           '    String text = "Person1 und Person2: " + Math.max(1, 2);',
           "}",
         ].join("\n"),
@@ -1262,8 +1262,8 @@ describe("Agent-API privacy", () => {
       return ANNA_CODE.split("\n")[1]!.slice(target["startCol"]! - 1, target["endCol"]! - 1);
     };
     expect(await marked("public class ")).toBe("public class ");
-    expect(await marked("Person1_Loesung")).toBe("Anna_A_Loesung");
-    expect(await marked("son1")).toBe("Anna_A");
+    expect(await marked("Person1_A_Loesung")).toBe("Anna_A_Loesung");
+    expect(await marked("son1")).toBe("Anna");
     expect(await marked(" {")).toBe(" {");
   });
 

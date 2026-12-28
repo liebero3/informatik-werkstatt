@@ -219,7 +219,8 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
       schoolRole: "student",
     });
     backend.dbManager.writeTx((db) => {
-      db.exec(`INSERT INTO courses (school_id, slug, title, school_year)
+      db.exec(`UPDATE users SET first_name = 'Ben', last_name = 'Beispiel' WHERE id = ${benId};
+               INSERT INTO courses (school_id, slug, title, school_year)
                SELECT school_id, 'if', 'IF', '2026/27' FROM users WHERE id = ${benId};
                INSERT INTO course_memberships (course_id, user_id, role)
                SELECT c.id, u.id, 'student' FROM courses c, users u WHERE u.username IN ('anna.a', 'ben.b')`);
