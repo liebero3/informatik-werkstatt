@@ -275,6 +275,25 @@ test("Web: a project stored in index.html stays readable next to the starter fil
   ]);
 });
 
+test("Web: replacing in the whole project changes and restores every separate file", async ({ page }) => {
+  const files = [
+    { path: "index.html", content: '<h1 class="titel">Hallo</h1>' },
+    { path: "style.css", content: ".titel { color: rgb(1, 2, 3); }" },
+  ];
+  const readStored = await openWorkspace(page, files);
+  await expect(editor(page, "index.html")).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+Shift+F");
+  await page.getByLabel("Suchbegriff").fill("titel");
+  await page.getByLabel("Ersetzen durch").fill("kopf");
+  await page.getByRole("button", { name: "Alle ersetzen (2)" }).click();
+  await expect.poll(readStored).toEqual({
+    "index.html": '<h1 class="kopf">Hallo</h1>',
+    "style.css": ".kopf { color: rgb(1, 2, 3); }",
+  });
+  await page.getByRole("dialog").getByRole("button", { name: "Rückgängig" }).click();
+  await expect.poll(readStored).toEqual(Object.fromEntries(files.map((f) => [f.path, f.content])));
+});
+
 test("Web: undo, question and input of one project do not reach the next", async ({ page }) => {
   await openWorkspace(page, [
     { path: "index.html", content: PAGE },

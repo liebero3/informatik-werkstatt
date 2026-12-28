@@ -125,6 +125,24 @@ export function buildSearchableProjectFiles(
 }
 
 /**
+ * Why replacing is off, else `null`. Drawings and blocks are stored as JSON and the search sees that
+ * JSON, so replacing text in it could make the document unreadable. Damaged web projects are locked
+ * one by one, see `buildSearchableProjectFiles`.
+ */
+export function replaceBlockedReasonDe(moduleKind: ModuleKind): string | null {
+  switch (moduleKind) {
+    case "blocks":
+      return "Bei Blöcken ist Ersetzen ausgeschaltet. Ändere Werte direkt in den Blöcken.";
+    case "automata":
+      return "Bei Automaten ist Ersetzen ausgeschaltet. Ändere den Automaten direkt in der Zeichnung.";
+    case "struktogramm":
+      return "Bei Struktogrammen ist Ersetzen ausgeschaltet. Ändere Texte direkt im Struktogramm.";
+    default:
+      return null;
+  }
+}
+
+/**
  * Applies replaced file contents back into a serialized `oide.web.v1` JSON document (#120).
  * Returns `null` if `rawSource` is not a valid `oide.web.v1` document.
  */

@@ -1,11 +1,15 @@
 # Production-ready single-container deployment for informatik-werkstatt (Node 26).
 # Copy deploy/env.example to deploy/.env and configure your school's hostnames and secrets.
+# Build and start, with the current commit as the version that bug reports name:
+#   OIDE_APP_BUILD_SHA=$(git rev-parse HEAD) docker compose up -d --build
 
 services:
   informatik-werkstatt:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        OIDE_APP_BUILD_SHA: "${OIDE_APP_BUILD_SHA:-}"
     image: informatik-werkstatt:latest
     container_name: informatik-werkstatt
     restart: unless-stopped
@@ -19,6 +23,12 @@ services:
       - no-new-privileges:true
     mem_limit: 1536m
     pids_limit: 256
+    # Without limits Docker keeps the log forever.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     env_file:
       - .env
     environment:

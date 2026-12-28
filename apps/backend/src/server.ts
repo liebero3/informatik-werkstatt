@@ -47,8 +47,10 @@ if (
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  void startServer(loadConfigFromEnv(process.env)).catch((err: unknown) => {
+  try {
+    await startServer(loadConfigFromEnv(process.env));
+  } catch (err: unknown) {
     console.error("[backend] Fatal startup error:", err);
     process.exit(1);
-  });
+  }
 }

@@ -13,6 +13,7 @@ import {
   collabSyncStatusLabelDe,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
+  replaceBlockedReasonDe,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
 
@@ -69,6 +70,15 @@ const SAMPLE_WEB_DOC = JSON.stringify(
 );
 
 describe("ide-integration-helpers", () => {
+  it("offers replacing only where the search sees the text that learners edit", () => {
+    for (const kind of ["blocks", "automata", "struktogramm"] as const) {
+      expect(replaceBlockedReasonDe(kind)).toContain("Ersetzen ausgeschaltet");
+    }
+    for (const kind of ["java", "python", "sql", "web"] as const) {
+      expect(replaceBlockedReasonDe(kind)).toBeNull();
+    }
+  });
+
   describe("buildSearchableProjectFiles", () => {
     it("extracts individual files from a serialized oide.web.v1 document", () => {
       const files = buildSearchableProjectFiles({
@@ -114,6 +124,7 @@ describe("ide-integration-helpers", () => {
         SAMPLE_WEB_DOC.replace('"entryHtml": "index.html"', '"entryHtml": "fehlt.html"'),
         SAMPLE_WEB_DOC.replaceAll('"index.html"', '"../index.html"'),
         SAMPLE_WEB_DOC.replace('"title": "Demo"', '"title": 42'),
+        JSON.stringify({ ...JSON.parse(SAMPLE_WEB_DOC), files: [] }),
       ];
       for (const damaged of damagedDocs) {
         const files = buildSearchableProjectFiles({

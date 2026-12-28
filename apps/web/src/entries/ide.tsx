@@ -168,6 +168,7 @@ import {
   collabSyncStatusLabelDe,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
+  replaceBlockedReasonDe,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
 import {
@@ -5913,7 +5914,7 @@ function IdeApp() {
       browserFamily: "web",
       viewportWidth: window.innerWidth,
       viewportHeight: viewport.viewportHeight,
-      appBuildSha: "dev",
+      appBuildSha: import.meta.env.VITE_APP_BUILD_SHA || "dev",
     }),
     [activeModule.kind, config.id, nativeHost, viewport.viewportHeight],
   );
@@ -5950,8 +5951,12 @@ function IdeApp() {
     ],
   );
 
+  const replaceBlockedReason = replaceBlockedReasonDe(moduleKind);
   const canReplaceInProjectSearch =
-    !isActiveEditorReadOnly && !isExamMode && activeWorkspace?.frozen !== true;
+    replaceBlockedReason === null &&
+    !isActiveEditorReadOnly &&
+    !isExamMode &&
+    activeWorkspace?.frozen !== true;
 
   const handleSelectProjectFile = useCallback(
     (targetPath: string) => {
@@ -8307,6 +8312,9 @@ function IdeApp() {
           files={searchableProjectFiles}
           activeFilePath={effectiveEditorFilePath}
           canReplace={canReplaceInProjectSearch}
+          {...(replaceBlockedReason !== null
+            ? { replaceDisabledReasonDe: replaceBlockedReason }
+            : {})}
           theme={theme}
           profileId={profile}
           motionMode={resolveShellMotionMode(isExamMode)}
