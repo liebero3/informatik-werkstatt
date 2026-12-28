@@ -147,7 +147,7 @@ export function buildHardenedWorkerArgs(
   args.push(
     "--disallow-code-generation-from-strings",
     "--no-experimental-sqlite",
-    "--max-semi-space-size=16",
+    "--max-semi-space-size=8",
     "--max-old-space-size=256",
     ...extraArgs,
     paths.workerEntryPath,
@@ -514,10 +514,13 @@ export class UnifiedGraderService {
         errorMessage: message,
       });
 
-      const timeoutTimer = setTimeout(() => {
-        killedReason = "timeout";
+      /** The first reason counts: a killed worker can take a while to end. */
+      const kill = (reason: "timeout" | "oom" | "output_limit"): void => {
+        killedReason ??= reason;
         child.kill("SIGKILL");
-      }, timeoutMs);
+      };
+
+      const timeoutTimer = setTimeout(() => kill("timeout"), timeoutMs);
 
       const rssTimer = setInterval(() => {
         if (child.pid === undefined) {
@@ -525,8 +528,7 @@ export class UnifiedGraderService {
         }
         const rssBytes = readLinuxProcessRssBytes(child.pid);
         if (rssBytes !== null && rssBytes > this.maxRssBytes) {
-          killedReason = "oom";
-          child.kill("SIGKILL");
+          kill("oom");
         }
       }, this.rssPollIntervalMs);
 
@@ -535,8 +537,7 @@ export class UnifiedGraderService {
           return;
         }
         if (stdoutBytes + chunk.length > this.maxStdoutBytes) {
-          killedReason = "output_limit";
-          child.kill("SIGKILL");
+          kill("output_limit");
           return;
         }
         stdoutBytes += chunk.length;
@@ -559,6 +560,17 @@ export class UnifiedGraderService {
 
       child.on("close", (code, signal) => {
         const durationMs = Math.max(0, Math.round(performance.now() - start));
+        const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+
+        // V8 reports the full heap first and then needs time to end, so the time limit may come second.
+        if (
+          (killedReason === null || killedReason === "timeout") &&
+          stdoutBytes === 0 &&
+          stderrText.includes("JavaScript heap out of memory")
+        ) {
+          finish(makeError("oom", "Grader worker reached the heap limit of V8 and ended itself."));
+          return;
+        }
 
         if (killedReason === "timeout") {
           finish(
@@ -592,11 +604,6 @@ export class UnifiedGraderService {
 
         const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
         if (stdoutText.length === 0) {
-          const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
-          if (stderrText.includes("JavaScript heap out of memory")) {
-            finish(makeError("oom", "Grader worker reached the heap limit of V8 and ended itself."));
-            return;
-          }
           finish(
             makeError(
               "crashed",

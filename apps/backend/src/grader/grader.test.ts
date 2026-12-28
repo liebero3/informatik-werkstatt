@@ -336,6 +336,29 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     }
   }, 30_000);
 
+  it("reports the memory limit even if the time runs out before V8 has ended the worker", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "oide-grader-heap-"));
+    try {
+      const workerEntryPath = path.join(dir, "slow-end.mjs");
+      writeFileSync(
+        workerEntryPath,
+        'process.stderr.write("FATAL ERROR: JavaScript heap out of memory\\n");\nsetInterval(() => {}, 1000);\n',
+      );
+      const patientGrader = new UnifiedGraderService({
+        workerEntryPath,
+        defaultTimeoutMs: 4_000,
+        maxTimeoutMs: 4_000,
+      });
+      const res = await patientGrader.grade({
+        engine: "java",
+        files: [{ path: "Main.java", content: "class Main {}" }],
+      });
+      expect(res).toMatchObject({ ok: false, errorCode: "oom" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("Java: keeps the server limit of 5 million steps per test (#185)", async () => {
     // Only the step limit may end these runs, not the 5 s that a request is allowed at most.
     const patientGrader = new UnifiedGraderService({
