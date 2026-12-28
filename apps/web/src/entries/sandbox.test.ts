@@ -154,6 +154,25 @@ describe("Zone-4 sandbox page (#123)", () => {
     expect(html.replace(/<script type="importmap">.*?<\/script><script src=.*?<\/script>/, "")).toBe(page);
   });
 
+  it("does not use a file whose name contains a colon for other addresses", () => {
+    const page = `<img src="https://example.org/a.png"><img src="data:image/svg+xml,x"><script src="https://example.org/a.js"></script>`;
+    const { html } = build({
+      "index.html": `${page}<img src="./teil1:bild.svg">`,
+      "Aufgabe: app.js": "f();",
+      "teil1:bild.svg": "<svg/>",
+    });
+    expect(html).toContain(page.replace("<script ", "<script crossorigin "));
+    expect(html).toContain('{"imports":{"https://projekt.invalid/Aufgabe:%20app.js":"data:');
+    expect(decodeAttribute(html.split("a.js")[1]!, '<img src="')).toBe("<svg/>");
+  });
+
+  it("stays fast for a long script with many addresses", () => {
+    const script = `x.href = 1; ${"y".repeat(100)}`.repeat(2200);
+    const start = performance.now();
+    build({ "index.html": "", "app.js": script });
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+
   it("resolves addresses relative to the page", () => {
     expect(resolveProjectPath("./a%20b.svg?v=1#x", "index.html")).toBe("a%20b.svg");
     expect(resolveProjectPath("../style.css", "seiten/a.html")).toBe("style.css");

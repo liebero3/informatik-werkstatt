@@ -86,6 +86,8 @@ export function buildSandboxSrcdoc(
   const urls = new Map<string | null, string>();
   // Messages show addresses within the project as plain paths.
   const urlMap: Record<string, string> = { [PROJECT_URL]: "" };
+  // Without "./", the start of "Aufgabe: app.js" would be a protocol like "https:".
+  const pathOf = (path: string) => resolveProjectPath("./" + path, "");
   const addUrl = (path: string, type: string, text: string): string => {
     const u = `data:${type};charset=utf-8,${encodeURIComponent(text).replace(/'/g, "%27")}`;
     urlMap[u] = path;
@@ -104,7 +106,8 @@ export function buildSandboxSrcdoc(
       )
       .replace(
         // Skips the `href` of links, which the bridge handles: in a single tag and within JavaScript.
-        /(\b(?:src|(?<!^<a(?:rea)?\s[^]*|<a(?:rea)?\s[^>]*)href)\s*=\s*)(?:(\\?["'`])(.*?)\2|([^\s"'`>]+))/gi,
+        // The limit keeps this fast in long scripts.
+        /(\b(?:src|(?<!^<a(?:rea)?\s[^]{0,999}|<a(?:rea)?\s[^>]{0,999})href)\s*=\s*)(?:(\\?["'`])(.*?)\2|([^\s"'`>]+))/gi,
         (all, start: string, quote = "", quoted?: string, bare?: string) => {
           const u = urls.get(resolveProjectPath(quoted ?? bare!, entryHtml));
           return u ? start + quote + u + quote : all;
@@ -120,15 +123,14 @@ export function buildSandboxSrcdoc(
     else if (/\.m?js$/i.test(p)) scripts.push([p, c]);
     // Links to pages are handled by the bridge.
     else if (!/\.html?$/i.test(p))
-      urls.set(resolveProjectPath(p, ""), addUrl(p, /\.css$/i.test(p) ? "text/css" : f.mimeType.replace(/;.*/, ""), c));
+      urls.set(pathOf(p), addUrl(p, /\.css$/i.test(p) ? "text/css" : f.mimeType, c));
   }
   // Scripts can name the files collected so far, wherever these are in the list. Therefore all of
   // them are converted before the first one is added.
-  for (const [p, u] of scripts.map(([p, c]) => [
-    p,
+  for (const [path, u] of scripts.map(([p, c]) => [
+    pathOf(p),
     addUrl(p, "text/javascript", `${embed(c, p)}\n//# sourceURL=${p}`),
   ]) as [string, string][]) {
-    const path = resolveProjectPath(p, "");
     imports[PROJECT_URL + path] = u;
     urls.set(path, u);
   }

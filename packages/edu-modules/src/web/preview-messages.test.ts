@@ -22,6 +22,7 @@ describe("messages about files, blocked content and links of the web preview", (
   it("does not claim that an existing file is missing", () => {
     expect(load("logo.svg")).toContain('gibt es im Projekt. Die Vorschau findet sie aber nur');
     expect(load("logo.svg")).toContain('zum Beispiel src="logo.svg".');
+    expect(load("logo.svg", "", "../logo.svg")).toContain('zum Beispiel src="../logo.svg".');
     expect(load("app.js")).toContain("gibt es im Projekt, aber");
   });
 

@@ -20,7 +20,7 @@ interface ZoneBundleBudget {
  * - ide.html     + refs: 414,927 B raw | 113,942 B gz
  * - control.html + refs: 279,758 B raw |  72,489 B gz
  * - embed.html   + refs: 128,875 B raw |  34,847 B gz
- * - sandbox.html + refs:   3,861 B raw |   2,184 B gz -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
+ * - sandbox.html + refs:   3,858 B raw |   2,190 B gz -> hard Zone-4 ceiling: <= 4 KiB (4,096 B) raw
  * - loader.js          :   5,042 B raw |   2,035 B gz -> keep embed loader ultra-lightweight (<= 5 KiB raw)
  *
  * The freed ~100 KB raw / ~30 KB gz are the headroom reserved for the blocks roadmap (#165).

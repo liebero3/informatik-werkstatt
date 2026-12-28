@@ -60,7 +60,7 @@ export function describeLoadProblem(
   }
   return /\.m?js$/i.test(path)
     ? `Die Datei „${path}“ gibt es im Projekt, aber die Vorschau kann sie an dieser Stelle nicht laden. Binde sie direkt in der HTML-Datei ein.`
-    : `Die Datei „${path}“ gibt es im Projekt. Die Vorschau findet sie aber nur, wenn ihr Name direkt hinter src= oder href= steht, zum Beispiel src="${path}".`;
+    : `Die Datei „${path}“ gibt es im Projekt. Die Vorschau findet sie aber nur, wenn ihr Name direkt hinter src= oder href= steht, zum Beispiel src="${address}".`;
 }
 
 /** Explains why a click on a link does not open anything. */

@@ -92,9 +92,17 @@ function previewBridge(runId: number): void {
   }
 
   const reportedAddresses = new Set<string>();
-  /** Blocked elements cause two events and `fetch` in a loop many: report every address once. */
+  /**
+   * Blocked elements cause two events and `fetch` in a loop many: report every address once.
+   * An empty one is common while typing.
+   */
   const reportLoadProblem = (url: unknown, address: string, directive?: string): void => {
-    if (typeof url === "string" && /^https?:/.test(url) && !reportedAddresses.has(address)) {
+    if (
+      typeof url === "string" &&
+      /^https?:/.test(url) &&
+      address.trim() !== "" &&
+      !reportedAddresses.has(address)
+    ) {
       reportedAddresses.add(address);
       postLimited("load", address, { directive });
     }
@@ -125,7 +133,7 @@ function previewBridge(runId: number): void {
     // Relative addresses are resolved against the address of the sandbox page.
     const sandboxFolder = new URL(".", document.baseURI).href;
     const url = event.blockedURI;
-    const el = [...document.querySelectorAll("[src],[href]")].find((e) => urlOf(e) === url);
+    const el = [...document.querySelectorAll("[src],link[href]")].find((e) => urlOf(e) === url);
     reportLoadProblem(
       url,
       el ? writtenAddress(el) : url.replace(sandboxFolder, ""),

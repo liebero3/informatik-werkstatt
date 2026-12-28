@@ -655,7 +655,7 @@ console.log(fehler, new KontoFehler("leer"));`,
     {
       "logo.svg": '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"></svg>',
       "seiten/info.html": `<!doctype html><html><head><link rel="stylesheet" href="/weg.css"></head><body><h1>Info</h1>
-<img src="../oben.png"><img src="oben.png"><img src="unten.png"><video src="../film.mp4"></video><a href="../">Start</a> <a href="https://example.org/a.pdf" download>PDF</a>
+<img src="../oben.png"><img src="oben.png"><img src="unten.png"><a href="film.mp4">Film</a><video src="../film.mp4"></video><img src=""><a href="../">Start</a> <a href="https://example.org/a.pdf" download>PDF</a>
 <script>const namen = ["../logo.svg"]; const bild = new Image(); bild.src = namen[0]; document.body.append(bild);</script></body></html>`,
     },
   );
@@ -671,12 +671,16 @@ console.log(fehler, new KontoFehler("leer"));`,
   await preview.getByRole("link", { name: "PDF" }).click();
   await showTab(page, "Konsole");
   await expect(output).toContainText("nicht öffnen: https://example.org/a.pdf");
-  for (const path of ["weg.css", "oben.png", "seiten/oben.png", "seiten/unten.png", "film.mp4"]) {
+  for (const path of ["weg.css", "oben.png", "seiten/oben.png", "seiten/unten.png"]) {
     await expect(output).toContainText(`Die Datei „${path}“ gibt es im Projekt nicht.`);
   }
   await expect(output).toContainText("Die Datei „logo.svg“ gibt es im Projekt.");
   await expect(output).not.toContainText("„seiten/logo.svg“");
+  await expect(output).toContainText("Die Datei „film.mp4“ gibt es im Projekt nicht.");
   await expect(output).not.toContainText("„seiten/film.mp4“");
+  // An empty address is common while typing.
+  await expect(output).not.toContainText("„seiten/info.html“");
+  await expect(output).not.toContainText("„seiten/“");
   await showTab(page, "Vorschau");
   await preview.getByRole("link", { name: "Start" }).click();
   await expect(preview.locator("h1")).toHaveText("Start CSS1Compat fr");
