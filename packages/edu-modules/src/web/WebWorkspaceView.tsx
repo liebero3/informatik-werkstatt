@@ -1876,6 +1876,7 @@ export function WebWorkspaceView({
           theme={theme}
           language={activeLanguage}
           filePath={effectiveActiveFile.path}
+          fileKey={effectiveActiveFile.path}
           readOnly={isActiveReadOnly}
           extraExtensions={sizeLimit}
           ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}

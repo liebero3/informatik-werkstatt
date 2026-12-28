@@ -375,8 +375,9 @@ export function prepareParsonsJavaDraft(
       : "QueueZaehler.java";
   const className = targetFilePath.replace(/\.java$/i, "");
   const wrappedCode = `public class ${className} {\n${parsonsCode}\n}\n`;
+  // Also new after "replace": the editor tells files apart by their id. The template file has id 1.
   const nextId =
-    existingFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+    (existingDraft?.files ?? []).reduce((max, item) => Math.max(max, item.id), 1) + 1;
   const nextFiles: readonly JavaProjectFile[] = [
     ...existingFiles,
     { id: nextId, path: targetFilePath, content: wrappedCode },
@@ -7168,6 +7169,8 @@ function IdeApp() {
         theme={theme}
         module={activeModule}
         activeFilePath={effectiveEditorFilePath}
+        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}`}
+        editorFileKey={activeFile?.id ?? String(guestJavaFiles.find((f) => f.path === activeFilePath)?.id ?? activeFilePath)}
         topBarActions={toolbarActions}
         commands={paletteCommands}
         overflowMenuFooter={overflowMenuFooter}

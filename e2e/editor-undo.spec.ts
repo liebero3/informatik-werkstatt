@@ -1,0 +1,232 @@
+import { expect, test, type Page } from "@playwright/test";
+import { trackPageErrors, VIEWPORTS } from "./helpers.js";
+
+/** Ctrl+Z takes back the last change of the shown file, and only of that file. */
+
+const MAIN = [
+  "public class Main {",
+  "  public static void main(String[] args) {",
+  "    new Hund();",
+  "  }",
+  "}",
+];
+const HUND = ["public class Hund {", "  String name;", "}"];
+
+const editor = (page: Page) => page.locator(".cm-editor .cm-content").first();
+const fileTab = (page: Page, name: string) =>
+  page.getByRole("tablist", { name: "Java-Projektdateien" }).getByRole("tab", { name });
+
+async function expectText(page: Page, lines: readonly string[]): Promise<void> {
+  await expect(page.locator(".cm-line")).toHaveText([...lines]);
+}
+
+async function openWorkshop(page: Page, kind: string): Promise<void> {
+  await page.setViewportSize(VIEWPORTS.laptop);
+  await page.goto(`/app/werkstatt/${kind}`, { waitUntil: "domcontentloaded" });
+  await expect(editor(page)).toBeVisible();
+}
+
+/** Repeats `fill` if the editor, still loading, dropped the selection before the text arrived. */
+async function setText(page: Page, lines: readonly string[]): Promise<void> {
+  await expect(async () => {
+    await editor(page).fill(lines.join("\n"));
+    await expect(page.locator(".cm-line")).toHaveText([...lines], { timeout: 1_000 });
+  }).toPass();
+}
+
+/** Signs in and opens a new Java project in "Meine Projekte". */
+async function openProject(page: Page, files: Readonly<Record<string, readonly string[]>>) {
+  await page.setViewportSize(VIEWPORTS.laptop);
+  await page.goto("/app", { waitUntil: "domcontentloaded" });
+  const loginResponse = page.waitForResponse(/\/api\/v2\/auth\/dev-login$/);
+  await page.getByRole("button", { name: "Dev: Schüler" }).click();
+  const { accessToken } = (await (await loginResponse).json()) as { accessToken: string };
+  const res = await page.request.post("/api/v2/workspaces", {
+    headers: { authorization: `Bearer ${accessToken}` },
+    data: {
+      title: "Hunde",
+      moduleKind: "java",
+      files: Object.entries(files).map(([path, lines]) => ({ path, content: lines.join("\n") })),
+    },
+  });
+  expect(res.ok()).toBe(true);
+  await page.goto(`/app/workspace/${((await res.json()) as { id: string }).id}`);
+  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+  await expect(fileTab(page, "Main.java")).toBeVisible();
+}
+
+const scrollTop = (page: Page) =>
+  page.locator(".cm-scroller").first().evaluate((el) => Math.round(el.scrollTop));
+
+async function renameFile(page: Page, from: string, to: string): Promise<void> {
+  await page.getByRole("button", { name: `${from} umbenennen` }).click();
+  const nameField = page.locator('input[aria-label*="ateiname"]').last();
+  await nameField.fill(to);
+  await nameField.press("Enter");
+  await expect(fileTab(page, to)).toBeVisible();
+}
+
+async function deleteLine(page: Page, text: string): Promise<void> {
+  await page.locator(".cm-line", { hasText: text }).click();
+  await page.keyboard.press("ControlOrMeta+Shift+K");
+}
+
+test.describe("Undo stays in its file", () => {
+  test("each Java file has its own undo steps and cursor, also after renaming", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openProject(page, { "Main.java": MAIN, "Hund.java": HUND });
+    await fileTab(page, "Main.java").click();
+    await deleteLine(page, "new Hund();");
+    const shortMain = MAIN.filter((line) => !line.includes("new Hund"));
+    await expectText(page, shortMain);
+
+    await fileTab(page, "Hund.java").click();
+    await expectText(page, HUND);
+    await editor(page).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expectText(page, HUND);
+    await deleteLine(page, "String name;");
+    await expectText(page, [HUND[0]!, "}"]);
+
+    // Back in Main.java: the line comes back, and typing goes on where the cursor stood.
+    await fileTab(page, "Main.java").click();
+    await expectText(page, shortMain);
+    await editor(page).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expectText(page, MAIN);
+    await page.keyboard.press("End");
+    await page.keyboard.type("//");
+    await expectText(page, MAIN.map((line) => (line.includes("new Hund") ? `${line}//` : line)));
+
+    await fileTab(page, "Hund.java").click();
+    await renameFile(page, "Hund.java", "Katze.java");
+    await editor(page).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expectText(page, HUND);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("renaming a file without an account keeps its undo steps and scroll position", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(page, "java");
+    await setText(page, [...MAIN, ...Array.from({ length: 60 }, () => "//")]);
+    await page.keyboard.press("ControlOrMeta+Home");
+    await deleteLine(page, "new Hund();");
+    await expect(editor(page)).not.toContainText("new Hund();");
+    await page.locator(".cm-scroller").first().evaluate((el) => el.scrollTo(0, 300));
+    await expect.poll(() => scrollTop(page)).toBe(300);
+
+    await renameFile(page, "Main.java", "Mein.java");
+    await expect.poll(() => scrollTop(page)).toBe(300);
+    await editor(page).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(editor(page)).toContainText("new Hund();");
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("a file with Windows line endings opens unchanged and with nothing to undo", async ({ page }) => {
+    await openProject(page, { "Main.java": [HUND.join("\r\n")] });
+    await expectText(page, HUND);
+    await editor(page).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expectText(page, HUND);
+  });
+
+  test("web files keep their undo steps and scroll position when the tab changes", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(page, "web");
+    const files = page.getByRole("tablist", { name: "Projektdateien" });
+    await files.getByRole("tab", { name: "style.css" }).click();
+    const css = page.getByRole("textbox", { name: "Quelltext von style.css" });
+    await css.click();
+    await page.keyboard.press("ControlOrMeta+Home");
+    await page.keyboard.insertText(`/* neu */${"\n".repeat(60)}`);
+    await expect(css).toContainText("/* neu */");
+    await page.locator(".cm-scroller").first().evaluate((el) => el.scrollTo(0, 300));
+    await expect.poll(() => scrollTop(page)).toBe(300);
+
+    await files.getByRole("tab", { name: "index.html" }).click();
+    const html = page.getByRole("textbox", { name: "Quelltext von index.html" });
+    const before = await html.innerText();
+    await html.focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    expect(await html.innerText()).toBe(before);
+
+    await files.getByRole("tab", { name: "style.css" }).click();
+    await expect.poll(() => scrollTop(page)).toBe(300);
+    await expect(css).toContainText("/* neu */");
+    await css.focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(css).not.toContainText("/* neu */");
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("leaving a task takes its undo steps along", async ({ page }) => {
+    await openProject(page, { "Main.java": MAIN });
+    const saved = page.waitForResponse((res) => res.request().method() === "PUT");
+    await deleteLine(page, "new Hund();");
+    await saved;
+    // The free workshop also calls its file Main.java.
+    await page.evaluate(() => {
+      window.history.pushState({}, "", "/app/werkstatt/java");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await expect(editor(page)).toContainText("Hallo");
+    const template = await editor(page).innerText();
+    await editor(page).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await page.keyboard.press("ControlOrMeta+z");
+    expect(await editor(page).innerText()).toBe(template);
+  });
+});
+
+test.describe("Quick fixes in the editor", () => {
+  /** Applies the fix offered at the line of the only gutter mark. */
+  async function applyFix(page: Page, title: RegExp): Promise<void> {
+    await page.locator(".oide-cm6-gutter-marker").first().click();
+    await page.locator(".oide-cm6-diag-quickfix-btn", { hasText: title }).first().click();
+  }
+
+  test("one Ctrl+Z takes back exactly the fix", async ({ page }) => {
+    const pageErrors = trackPageErrors(page);
+    await openWorkshop(page, "java");
+    const typed = [
+      "public class Main {",
+      "  public static void main(String[] args) {",
+      '    String s = "a";',
+      '    if (s == "b") s = "c";',
+      "  }",
+      "}",
+    ];
+    await setText(page, [...typed.slice(0, 3), ...typed.slice(4)]);
+    await page.locator(".cm-line", { hasText: "String s" }).click();
+    await page.keyboard.press("End");
+    await page.keyboard.insertText(`\n${typed[3]}`);
+    await expectText(page, typed);
+
+    await applyFix(page, /equals/);
+    const fixed = typed.map((line) => line.replace('s == "b"', 's.equals("b")'));
+    await expectText(page, fixed);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expectText(page, typed);
+    await page.keyboard.press("ControlOrMeta+Shift+Z");
+    await expectText(page, fixed);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("typing goes on behind the inserted semicolon", async ({ page }) => {
+    await openWorkshop(page, "java");
+    await setText(page, MAIN.filter((line) => !line.includes("new Hund")));
+    await page.locator(".cm-line", { hasText: "void main" }).click();
+    await page.keyboard.press("End");
+    await page.keyboard.insertText("\n    int x = 3");
+    await applyFix(page, /Semikolon|;/);
+    await expect(page.locator(".cm-line").nth(2)).toHaveText("    int x = 3;");
+    await expect(editor(page)).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("int y = 4;");
+    await expect(page.locator(".cm-line").nth(2)).toHaveText("    int x = 3;");
+    await expect(page.locator(".cm-line").nth(3)).toHaveText("    int y = 4;");
+  });
+});

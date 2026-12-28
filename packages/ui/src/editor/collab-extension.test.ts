@@ -11,6 +11,7 @@ import {
   syncAndReconfigureCollab,
   type CollabSyncViewLike,
 } from "./CodeEditorCm6.js";
+import { historyCompartment } from "./file-history.js";
 import {
   applySerializedRemoteUpdates,
   buildRemoteCursorDecorations,
@@ -539,13 +540,10 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(state.doc.toString()).toBe(server);
   });
 
-  it.each([
-    ["no session", undefined],
-    ["a disabled session", { enabled: false, startVersion: 1, clientId: "clientA", role: "driver" }],
-  ] as const)("does not let undo steps of the previous file delete text after a file switch with %s", (_name, detached) => {
+  it("undo after a resync leaves the partner's text alone", () => {
     let state = EditorState.create({
-      doc: "class Queue {}",
-      extensions: [history(), collabCompartment.of([])],
+      doc: "a = 1\nb = 2",
+      extensions: [historyCompartment.of(history()), collabCompartment.of([])],
     });
     const fakeView: CollabSyncViewLike = {
       get state() {
@@ -555,18 +553,30 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
         state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
       },
     };
-    // The typed "public " also starts the next file.
-    fakeView.dispatch({ changes: { from: 0, insert: "public " } });
+    const undoOnce = () => undo({ state, dispatch: (tr) => (state = tr.state) });
+    const session = { clientId: "clientA", role: "driver" } as const;
 
-    // The IDE detaches the session first and mounts the one of the next file later.
-    const nextFile = "public class Helper {}";
-    syncAndReconfigureCollab(fakeView, nextFile, [], detached);
-    syncAndReconfigureCollab(fakeView, nextFile, [], {
-      startVersion: 1,
-      clientId: "clientA",
-      role: "driver",
-    });
-    undo({ state, dispatch: (tr) => (state = tr.state) });
-    expect(state.doc.toString()).toBe(nextFile);
+    // Own deletion of "1", then the server answers with a text the partner has worked on.
+    fakeView.dispatch({ changes: { from: 4, to: 5 } });
+    const server = "a = 7  # Partner\nb = 2";
+    syncAndReconfigureCollab(fakeView, server, [], { ...session, startVersion: 5 });
+    undoOnce();
+    expect(state.doc.toString()).toBe(server);
+
+    // Later own steps are undone, partner edits in between stay.
+    fakeView.dispatch({ changes: { from: state.doc.length, insert: "0" } });
+    fakeView.dispatch(
+      receiveUpdates(state, [
+        { clientID: "clientA", changes: sendableUpdates(state)[0]!.changes },
+        {
+          clientID: "clientB",
+          changes: ChangeSet.of({ from: 0, insert: "# neu\n" }, state.doc.length),
+        },
+      ]),
+    );
+    undoOnce();
+    expect(state.doc.toString()).toBe(`# neu\n${server}`);
+    undoOnce();
+    expect(state.doc.toString()).toBe(`# neu\n${server}`);
   });
 });
