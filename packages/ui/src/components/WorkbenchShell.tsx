@@ -877,6 +877,10 @@ export function WorkbenchShell({
 
   const registerSecondarySlot = useCallback(
     (payload: WorkbenchSecondarySlotPayload | null) => {
+      if (payload === null) {
+        // The view is gone. The next one, e.g. for another file, numbers its focus requests from 1 again.
+        lastHandledFocusSeqRef.current = 0;
+      }
       setSecondarySlotState((prev) => {
         if (payload === null) {
           return prev === null ? prev : null;
@@ -928,6 +932,11 @@ export function WorkbenchShell({
   // Select the module's default secondary tab when its split-slot first registers.
   useEffect(() => {
     if (effectiveSecondarySlot === null) {
+      return;
+    }
+    // The shown file has no output, so there is nothing to see but the editor.
+    if (effectiveSecondarySlot.tabs.length === 0) {
+      setCompactTab("primary");
       return;
     }
     if (slotInitializedModuleRef.current !== module.id) {

@@ -1,3 +1,4 @@
+import { isBlankDocument } from "../meta/index.js";
 import {
   BLOCKS_SCHEMA_VERSION,
   BlockProgramValidationError,
@@ -33,26 +34,14 @@ export type OpenedBlockProgram =
       readonly detail: string;
     };
 
-/**
- * New block tasks start with an empty file or `{}`, and the beamer opt-out adds `meta` to that
- * before there is any program. All of these hold no blocks: they open as an empty program that
- * keeps its `meta`.
- */
+/** A blank file opens as an empty program that keeps its `meta`. */
 function completeBlankSource(source: string): unknown {
-  if (source.trim() === "") {
-    return EMPTY_PROGRAM;
-  }
-  try {
-    const raw = JSON.parse(source) as unknown;
-    const isBlank =
-      typeof raw === "object" &&
-      raw !== null &&
-      !Array.isArray(raw) &&
-      Object.keys(raw).every((key) => key === "meta");
-    return isBlank ? { ...EMPTY_PROGRAM, ...raw } : source;
-  } catch {
+  if (!isBlankDocument(source)) {
     return source;
   }
+  return source.trim() === ""
+    ? EMPTY_PROGRAM
+    : { ...EMPTY_PROGRAM, ...(JSON.parse(source) as object) };
 }
 
 export function openBlockProgram(source: string): OpenedBlockProgram {

@@ -4,6 +4,7 @@ import {
   continueJavaDebugSession,
   formatHeapValueDe,
   getJavaDebugStagePackets,
+  getJavaDebugStderr,
   getJavaDebugStdout,
   isJavaDebugSessionCurrent,
   resolveJavaBreakpoints,
@@ -13,6 +14,7 @@ import {
   type DebugStepRecord,
   type JavaDebugSession,
 } from "./java-debugger.js";
+import { computeHeapLayout } from "./heap-layout.js";
 import { moveJavaBreakpoints } from "./JavaWorkspaceView.js";
 import { executeJavaRequest } from "../workers/java-exec.worker.js";
 import { WORKER_PROTOCOL_VERSION } from "../workers/protocol.js";
@@ -62,6 +64,18 @@ function linesOf(body: string, members = ""): string {
   return runToEnd(session)
     .map((s) => s.replace("Main:", ""))
     .join(" ");
+}
+
+/** How often continuing the program stops at a breakpoint on each of the lines. */
+function hitsPerLine(source: string, lines: readonly number[]): Record<string, number> {
+  const hitsAt = (line: number): number => {
+    const session = start(source);
+    const breakpoints = new Map([[MAIN, new Set([line])]]);
+    let hits = 0;
+    while (!continueJavaDebugSession(session, { breakpoints }).step.halted) hits += 1;
+    return hits;
+  };
+  return Object.fromEntries(lines.map((line) => [line, hitsAt(line)]));
 }
 
 function variables(rec: DebugStepRecord): Record<string, string> {
@@ -326,7 +340,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["switch statement", "int a = 2;\nswitch (a) {\n  case 1 -> a = 10;\n  case 2 -> a = 20;\n  default -> a = 30;\n}", "3 4 6 9"],
       ["switch with fall through", "int a = 1;\nswitch (a) {\n  case 1:\n    a = 10;\n  case 2:\n    a = 20;\n    break;\n  default:\n    a = 30;\n}", "3 4 6 8 9 13"],
       ["switch expression", "int a = 2;\nint b = switch (a) {\n  case 1 -> 10;\n  case 2 -> {\n    int c = 4;\n    yield c;\n  }\n  default -> 30;\n};\nb = 1;", "3 4 7 8 12 13"],
-      ["try and finally", "int a = 1;\ntry {\n  a = 2;\n} catch (Exception e) {\n  a = 3;\n} finally {\n  a = 4;\n}", "3 5 9 11"],
+      ["try and finally", "int a = 1;\ntry {\n  a = 2;\n} catch (Exception e) {\n  a = 3;\n} finally {\n  a = 4;\n}", "3 5 9 10 11"],
       ["string concatenation across lines", 'int a = 1;\nString s = "a"\n  + a\n  + "b";\na = 2;', "3 4 7 8"],
       ["array initializer and multi-dimensional array", "int[][] m = new int[3][4];\nint[] a = {\n  1,\n  2\n};\na[0] = m[2][3];", "3 4 8 9"],
       ["comments and blank lines", "// eins\nint a = 1;\n\n/* zwei\n   drei */\na = 2;", "4 8 9"],
@@ -374,7 +388,7 @@ describe("Java debugger follows the executed source lines (#183)", () => {
       ["body of do", "do {\n  a++;\n  leer();\n} while (a < 2);", "4 5 R 6 4 5 R 6 7"],
       ["enhanced for", "for (int x : new int[2]) {\n  leer();\n}", "3 4 R 3 4 R 3 6"],
       ["update of a loop", "for (int i = 0; i < 2; leer()) {\n  i++;\n}", "3 4 3 R 3< 4 3 R 3< 6"],
-      ["try and finally", "try {\n  leer();\n} finally {\n  leer();\n}\na = 1;", "4 R 6 R 8 9"],
+      ["try and finally", "try {\n  leer();\n} finally {\n  leer();\n}\na = 1;", "4 R 6 R 7 8 9"],
       ["unused result", "f();\na = 1;", "3 F 4 5"],
       ["unused result in if with else", "if (a == 0) {\n  f();\n} else {\n  a = 9;\n}\na = 1;", "3 4 F 8 9"],
       ["unused result in a switch with arrows", "switch (a) {\n  case 0 -> f();\n  default -> a = 9;\n}\na = 1;", "3 4 F 7 8"],
@@ -1338,7 +1352,7 @@ describe("variable values", () => {
   it("goes from a switch over the enum itself to the case of the constant that is being created", () => {
     const values = valuesOf(`enum Ampel {
   ROT, GRUEN;
-  final int dauer;
+  int dauer;
   Ampel() {
     switch (this) {
       case ROT -> dauer = 30;
@@ -1924,9 +1938,9 @@ describe("Java debugger follows jumps, finally and initializers (#221)", () => {
 
   it.each([
     ["while across lines, left by continue", "int i = 0;\nwhile (i++\n< 2) {\ntry {\ncontinue;\n} finally {\ni = i + 0;\n}\n}", "3 4 7 9 4 7 9 4 12"],
-    ["while across lines, left by break", "int i = 0;\nwhile (\ni++ < 5\n) {\ntry {\nif (i == 2) break;\n} finally {\ni = i + 0;\n}\n}\ni = 9;", "3 4 8 10 4 8 10 13 14"],
+    ["while across lines, left by break", "int i = 0;\nwhile (\ni++ < 5\n) {\ntry {\nif (i == 2) break;\n} finally {\ni = i + 0;\n}\n}\ni = 9;", "3 4 8 10 11 4 8 10 13 14"],
     ["for across lines", "int s = 0;\nfor (int i = 0; i\n< 2; i++) {\ntry {\ncontinue;\n} finally {\ns = i;\n}\n}", "3 4 7 9 5 4 7 9 5 4 12"],
-    ["for each across lines", "int[] a = {1, 2};\nfor (int x :\na) {\ntry {\nif (x == 2) return;\n} finally {\na[0] = x;\n}\n}", "3 4 7 9 4 7 9 7"],
+    ["for each across lines", "int[] a = {1, 2};\nfor (int x :\na) {\ntry {\nif (x == 2) return;\n} finally {\na[0] = x;\n}\n}", "3 4 7 9 10 4 7 9 7"],
     ["loop without a body in a finally block", "int i = 0;\ntry {\nreturn;\n} finally {\nwhile (i++\n< 2);\n}", "3 5 7 7 7 5"],
   ])("stops at every pass and every jump in front of a finally block: %s", (_name, body, lines) => {
     expect(linesOf(body)).toBe(lines);
@@ -2171,4 +2185,313 @@ public class Main extends Base {
 `);
     expect(trace(session)).toEqual(["Base.main 6:", "Base.main 7: a=0", "Base.main 3: x=0", "Base.main 4: x=0", "Base.main 8: a=0"]);
   });
+});
+
+describe("Java debugger and exceptions (#222)", () => {
+  // The order of the lines was compared with the debugger of OpenJDK 25.
+  it("goes on in the catch and finally blocks that run", () => {
+    const session = start(`public class Main {
+  static int teile(int n) {
+    try {
+      if (n == 5) {
+        throw new IllegalStateException("fünf");
+      }
+      return 10 / n;
+    } catch (ArithmeticException e) {
+      System.out.println("null");
+      return -1;
+    } finally {
+      System.out.println("fertig");
+    }
+  }
+  static int tief(int n) {
+    int r = teile(n) + 1;
+    return r;
+  }
+  public static void main(String[] args) {
+    int a = teile(0);
+    try {
+      a = tief(5);
+    } catch (IllegalStateException e) {
+      a = 3;
+    }
+    a = tief(2);
+  }
+}
+`);
+    expect(runToEnd(session).map((s) => s.replace("Main:", "")).join(" ")).toBe(
+      "20 4 7 8 9 10 12 10 20< 22 16 4 5 12 13 23 24 26 16 4 7 12 7 16< 17 26< 27",
+    );
+  });
+
+  it("shows the caught exception as a variable of the catch block only", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    int n = 0;
+    try {
+      n = 1 / n;
+    } catch (ArithmeticException e) {
+      n = 2;
+    }
+    n = 3;
+  }
+}
+`);
+    const seen: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      seen.push(`${rec.line} ${Object.keys(variables(rec)).join(",")}`);
+    }
+    expect(seen).toEqual(["3 ", "5 n", "6 n", "7 n,e", "9 n", "10 n"]);
+  });
+
+  it("ends at the line that threw, although a finally block still ran", () => {
+    const source = `public class Main {
+  static void pruefe(int n) {
+    try {
+      if (n > 1) throw new IllegalArgumentException("zu groß");
+    } finally {
+      System.out.println("fertig");
+    }
+  }
+  public static void main(String[] args) {
+    pruefe(2);
+  }
+}
+`;
+    const session = start(source);
+    runToEnd(session);
+    const end = session.steps.at(-1)!;
+    expect(end.trap).toMatchObject({ kind: "IllegalArgumentException", message: "zu groß" });
+    expect(end.trapLocation).toEqual({ uri: MAIN, line: 4 });
+    expect(session.steps[0]!.trapLocation).toBeNull();
+
+    const res = executeJavaRequest({
+      version: WORKER_PROTOCOL_VERSION,
+      requestId: 1,
+      kind: "java:run",
+      source,
+      uri: MAIN,
+      compilationMode: "standard",
+    });
+    expect(res).toMatchObject({
+      result: {
+        trap: { kind: "IllegalArgumentException", message: "zu groß" },
+        trapLocation: { uri: MAIN, line: 4 },
+      },
+    });
+  });
+
+  it("shows an own getMessage() that Java calls at the end, step by step", () => {
+    const session = start(`public class Main {
+  static int zahl = 0;
+  static class Fehler extends RuntimeException {
+    public String getMessage() {
+      Main.zahl++;
+      System.out.println("gefragt " + Main.zahl);
+      return "Text " + Main.zahl;
+    }
+  }
+  public static void main(String[] args) {
+    throw new Fehler();
+  }
+}
+`);
+    runToEnd(session);
+    expect(session.steps.map((rec) => rec.line)).toEqual([11, 5, 6, 7, 11]);
+    expect(session.steps.map((rec) => rec.trap?.message)).toEqual([undefined, undefined, undefined, undefined, "Text 1"]);
+    expect(session.steps.map((rec) => getJavaDebugStdout(session, rec))).toEqual(["", "", "", "gefragt 1\n", "gefragt 1\n"]);
+    expect(session.steps.at(-1)!.trapLocation).toEqual({ uri: MAIN, line: 11 });
+  });
+
+  it("shows a printed stack trace from the step that prints it", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    Exception e = new Exception("a");
+    e.printStackTrace();
+    int n = 1;
+  }
+}
+`);
+    runToEnd(session);
+    const printed = session.steps.map((rec) => getJavaDebugStderr(session, rec) !== "");
+    expect(printed).toEqual([false, false, true, true, true]);
+    expect(getJavaDebugStderr(session, session.steps.at(-1)!)).toBe(
+      "java.lang.Exception: a\n\tat Main.main(Main.java:3)\n",
+    );
+  });
+
+  it("steps back over an exception", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    int n = 0;
+    try {
+      n = 1 / n;
+    } catch (ArithmeticException e) {
+      n = 2;
+    }
+  }
+}
+`);
+    runToEnd(session);
+    const lines = [];
+    while (session.currentIndex > 0) lines.push(stepJavaDebugBack(session)!.line);
+    expect(lines).toEqual([9, 7, 6, 5, 3]);
+  });
+});
+
+describe("breakpoints on the ways of an exception", () => {
+  it("stop once per pass in try, catch, finally and behind them", () => {
+    const source = `public class Main {
+  static void pruefe(int n) {
+    if (n % 2 == 1)
+      throw new IllegalArgumentException("ungerade " +
+        n);
+  }
+  public static void main(String[] args) {
+    int fehler = 0;
+    for (int i = 0; i < 4; i++) {
+      try {
+        pruefe(i);
+        continue;
+      } catch (IllegalArgumentException e) {
+        fehler = fehler + 1;
+      } finally {
+        System.out.println(i);
+      }
+      System.out.println(fehler);
+    }
+  }
+}
+`;
+    expect(hitsPerLine(source, [3, 4, 5, 11, 12, 13, 14, 16, 18])).toEqual({
+      3: 4, 4: 2, 5: 2, 11: 4, 12: 2, 13: 2, 14: 2, 16: 4, 18: 2,
+    });
+  });
+
+  it("stop once per pass of a loop with a broken head that is continued, caught in and left by exceptions", () => {
+    const source = `public class Main {
+  static int teile(int a, int b) {
+    return a / b;
+  }
+  static void suche(int[] werte) {
+    int summe = 0;
+    for (int i = 0;
+         teile(6, 3 - i) > 0;
+         i++) {
+      try {
+        if (i == 0)
+          continue;
+        summe += teile(
+          werte[i],
+          i - 1);
+      } catch (ArithmeticException e) {
+        summe += 100;
+      } finally {
+        summe += 1;
+      }
+    }
+  }
+  public static void main(String[] args) {
+    try {
+      suche(new int[] {4, 5, 6});
+    } catch (ArithmeticException |
+             IllegalStateException e) {
+      System.out.println(e.getMessage());
+    } finally {
+      System.out.println("fertig");
+    }
+  }
+}
+`;
+    // Passes 0, 1 and 2 are continued, caught and normal; the condition of pass 3 throws.
+    expect(hitsPerLine(source, [3, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 19, 26, 28, 30])).toEqual({
+      3: 6, 7: 1, 8: 4, 9: 3, 11: 3, 12: 1, 13: 2, 14: 2, 15: 2, 16: 1, 17: 1, 19: 3, 26: 1, 28: 1, 30: 1,
+    });
+    const session = start(source);
+    const lines: (number | null)[] = [];
+    for (let step = session.steps[0]!; !step.halted; step = stepJavaDebugForward(session)) {
+      if (step.returnedFrom === null) lines.push(step.line);
+    }
+    expect(lines).toEqual([
+      25, 6, 7, 8, 3, 11, 12, 19, 9, 8, 3, 11, 13, 3, 16, 17, 19, 20, 9, 8, 3, 11, 13, 3, 19, 20, 9, 8, 3, 26, 28, 30, 31, 32,
+    ]);
+  });
+});
+
+describe("the closing brace of a finally block", () => {
+  const inLoop = (body: string): string => `for (int i = 0; i < 2; i++) {\n${body}\n}`;
+  const caught = (body: string): string => `try {\n${body}\n} catch (RuntimeException e) {\n}`;
+  const divide = "a = 1 / a;";
+  // The program starts with `int a = 0;` in line 3. A debugger for real Java visits the same lines,
+  // but shows a jump only after the finally block. Here it also comes before, where it is written.
+  it.each([
+    ["the end of the block", "try {\na = 1;\n} finally {\na = 2;\n}\na = 3;", "3 5 7 8 9 10"],
+    ["an exception that goes on", caught(`try {\n${divide}\n} finally {\na = 2;\n}\na = 3;`), "3 6 8 9 11 13"],
+    ["a caught exception", `try {\n${divide}\n} catch (RuntimeException e) {\na = 1;\n} finally {\na = 2;\n}\na = 3;`, "3 5 6 7 9 10 11 12"],
+    ["return in the finally block", caught(`try {\n${divide}\n} finally {\nreturn;\n}`), "3 6 8"],
+    ["continue", inLoop("try {\nif (i == 0)\ncontinue;\na++;\n} finally {\na += 2;\n}"), "3 4 6 7 10 4 6 8 10 11 4 13"],
+    ["break", inLoop("try {\nif (i == 1)\nbreak;\na++;\n} finally {\na += 2;\n}"), "3 4 6 8 10 11 4 6 7 10 13"],
+    ["one block around another", "try {\ntry {\na = 1;\n} finally {\na = 2;\n}\n} finally {\na = 3;\n}", "3 6 8 9 11 12 13"],
+    ["an exception through both", caught(`try {\ntry {\n${divide}\n} finally {\na = 2;\n}\n} finally {\na = 3;\n}`), "3 7 9 10 12 13 14 16"],
+    ["one block in another", "try {\na = 1;\n} finally {\ntry {\na = 2;\n} finally {\na = 3;\n}\n}", "3 5 8 10 11 12 13"],
+    ["an empty block", "try {\na = 1;\n} finally {\n}\na = 3;", "3 5 8 9"],
+    ["an empty block and an exception", caught(`try {\n${divide}\n} finally {\n}\na = 3;`), "3 6 10 12"],
+    ["an empty block behind catch", "try {\na = 1;\n} catch (RuntimeException e) {\n} finally {\n}\na = 3;", "3 5 8 9 10"],
+  ])("is reached like in Java: %s", (_name, body, lines) => {
+    const code = `int a = 0;\n${body}`;
+    expect(linesOf(code)).toBe(lines);
+    const visited = lines.split(" ").slice(1).map(Number);
+    const source = `public class Main {\n  public static void main(String[] args) {\n${code}\n  }\n}\n`;
+    const visits = Object.fromEntries(visited.map((line) => [line, visited.filter((l) => l === line).length]));
+    expect(hitsPerLine(source, Object.keys(visits).map(Number))).toEqual(visits);
+  });
+
+  it("passes a breakpoint on when the block is empty", () => {
+    const session = start("public class Main {\n  public static void main(String[] args) {\n    int a = 0;\n    try {\n      a = 1;\n    } finally {\n    }\n    a = 2;\n  }\n}\n");
+    expect(continueJavaDebugSession(session, { breakpoints: new Map([[MAIN, new Set([7])]]) }).step.line).toBe(8);
+  });
+});
+
+describe("Java debugger with cycles and very many objects", () => {
+  it("draws objects that lead to each other", () => {
+    const session = start(`import java.util.ArrayList;
+public class Main {
+  public static void main(String[] args) {
+    ArrayList<Object> liste = new ArrayList<>();
+    liste.add(liste);
+    Object[] feld = { liste, null };
+    feld[1] = feld;
+    Exception a = new Exception("a"), b = new Exception("b", a);
+    a.initCause(b);
+    System.out.println(liste);
+  }
+}
+`);
+    let rec = session.steps[0]!;
+    while (!rec.halted) {
+      rec = stepJavaDebugForward(session);
+      expect(computeHeapLayout(rec.heapSnapshot, rec.pointerIncidents).boxes.length).toBeLessThan(20);
+    }
+    expect(rec.trap).toBeNull();
+    expect(getJavaDebugStdout(session, rec)).toBe("[(this Collection)]\n");
+  });
+
+  it("pauses early instead of blocking the page while it looks at 100,000 objects again and again", () => {
+    const session = start(`public class Main {
+  public static void main(String[] args) {
+    String[] teile = "a".repeat(100000).split("");
+    int summe = 0;
+    for (int i = 0; i < 100000; i++) {
+      summe = summe + i;
+    }
+  }
+}
+`);
+    const { step, paused } = continueJavaDebugSession(session);
+    expect(paused).toBe(true);
+    expect(step.heapSnapshot.totalLiveObjects).toBeGreaterThan(100_000);
+    expect(session.steps.length).toBeLessThan(200);
+    computeHeapLayout(step.heapSnapshot, step.pointerIncidents);
+    expect(stepJavaDebugForward(session).vmStepIndex).toBeGreaterThan(step.vmStepIndex);
+  }, 30_000);
 });

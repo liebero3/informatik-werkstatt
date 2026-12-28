@@ -32,6 +32,7 @@ export interface WorkbenchSecondaryTabFocusRequest {
 }
 
 export interface WorkbenchSecondarySlotPayload {
+  /** Empty if the shown file has no output: phones then show the editor. */
   readonly tabs: readonly WorkbenchInspectorTab[];
   readonly defaultTabId?: string;
   readonly focusTab?: WorkbenchSecondaryTabFocusRequest;

@@ -16,6 +16,7 @@ import {
   UnifiedGraderService,
   WorkerSlotQueue,
 } from "./index.js";
+import type { PythonGradeRequest } from "./types.js";
 
 function createTestBackend(
   overrides?: CreateAppOverrides,
@@ -249,6 +250,44 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     expect(loopRes.failedTests === 1 || loopRes.errorCode === "timeout").toBe(true);
   });
 
+  it("Java + JUnit 5: grades exceptions, and a submission cannot catch the step limit", async () => {
+    // Only the step limit may end these runs, not the clock on a busy machine.
+    const patientGrader = new UnifiedGraderService({ maxConcurrent: 3, defaultTimeoutMs: 20_000, maxTimeoutMs: 20_000 });
+    const grade = (loesung: string) =>
+      patientGrader.grade({
+        engine: "java",
+        maxSteps: 50_000,
+        files: [
+          { path: "Konto.java", content: `public class Konto { void abheben(int betrag) { ${loesung} } }` },
+          {
+            path: "KontoTest.java",
+            content: `
+              import org.junit.jupiter.api.function.Executable;
+              class ZuViel implements Executable {
+                public void execute() { new Konto().abheben(100); }
+              }
+              public class KontoTest {
+                @Test
+                public void lehntAb() {
+                  IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class, new ZuViel());
+                  Assertions.assertEquals("Zu viel", e.getMessage());
+                }
+              }
+            `,
+          },
+        ],
+      });
+
+    const [throwing, silent, stubborn] = await Promise.all([
+      grade('throw new IllegalArgumentException("Zu viel");'),
+      grade(""),
+      grade("while (true) { try { while (true) { } } catch (Throwable t) { } finally { continue; } }"),
+    ]);
+    expect(throwing).toMatchObject({ passed: true, passedTests: 1 });
+    expect(silent).toMatchObject({ passed: false, failedTests: 1 });
+    expect(stubborn).toMatchObject({ passed: false });
+  }, 30_000);
+
   it("Java: keeps the server limit of 5 million steps per test (#185)", async () => {
     // Only the step limit may end these runs, not the 5 s that a request is allowed at most.
     const patientGrader = new UnifiedGraderService({
@@ -315,31 +354,92 @@ print("HEXAGON_OK")
       defaultTimeoutMs: 20_000,
       maxTimeoutMs: 20_000,
     });
-    const run = (source: string) => patientGrader.grade({ engine: "python", source });
-
-    const [ordinary, drawing] = await Promise.all([
-      run(`
+    const run = (source: string, checks: Partial<PythonGradeRequest> = {}) =>
+      patientGrader.grade({ engine: "python", source, ...checks });
+    const ordinaryProgram = `
 def summe(n):
     if n == 0:
         return 0
     else:
         return n + summe(n - 1)
+n = int(input())
 s = 0
 for i in range(1000000):
     s += i
-print(summe(150), s)
-`),
+print(summe(n), s)
+`;
+
+    const [ordinary, drawing, untested] = await Promise.all([
+      run(ordinaryProgram, {
+        hiddenAssertions: [
+          { stdinLines: ["150"], expectedStdout: "11325 499999500000" },
+          { stdinLines: ["3"], expectedStdout: "6 499999500000" },
+        ],
+      }),
       run(`
 from werkstatt import Turtle
 t = Turtle()
 while True:
     t.forward(1)
+`, { stdoutContains: ["fertig"] }),
+      run(`
+def f(n):
+    return f(n + 1)
+f(0)
 `),
     ]);
-    expect(ordinary.stdout).toBe("11325 499999500000\n");
-    expect(ordinary.passed).toBe(true);
+    expect(ordinary).toMatchObject({ passed: true, totalTests: 3 });
     expect(drawing.passed).toBe(false);
     expect(drawing.tests[0]?.message).toContain("mehr als 250.000 Befehle für die Bühne");
+    // Without tests a stopped program is still an error and not merely unchecked.
+    expect(untested).toMatchObject({
+      passed: false,
+      totalTests: 0,
+      diagnostics: [{ message: expect.stringContaining("Zu viele Funktionsaufrufe") as string }],
+    });
+    expect(untested.unchecked).toBeUndefined();
+  }, 30_000);
+
+  it("Python: several hidden inputs share the limits, and a stopped program reveals none", async () => {
+    const patientGrader = new UnifiedGraderService({
+      maxConcurrent: 2,
+      defaultTimeoutMs: 20_000,
+      maxTimeoutMs: 20_000,
+      // Enough for this test to be steady, but not for all drawings of the first program together.
+      maxRssBytes: 400 * 1024 * 1024,
+    });
+    const run = (source: string, inputs: number) =>
+      patientGrader.grade({
+        engine: "python",
+        source,
+        hiddenAssertions: Array.from({ length: inputs }, (_, index) => ({
+          stdinLines: [`Uhu${index}`],
+          stdoutContains: `Uhu${index}`,
+        })),
+      });
+
+    const [drawing, endless] = await Promise.all([
+      run(`
+from werkstatt import Turtle
+t = Turtle()
+name = input()
+for i in range(10000):
+    t.forward(1)
+print(name)
+`, 40),
+      run(`
+name = input()
+print(name)
+while name != "Uhu0":
+    name = name + ""
+`, 2),
+    ]);
+    expect(drawing).toMatchObject({ passed: true, totalTests: 41 });
+    expect(endless.tests.map((test) => test.passed)).toEqual([false, true, false]);
+    expect(endless.diagnostics).toEqual([
+      { severity: "error", message: expect.stringContaining("Endlosschleife?") as string },
+    ]);
+    expect(JSON.stringify(endless)).not.toMatch(/Uhu/);
   }, 30_000);
 
   it("Blocks AST-VM: verifies buntes-sechseck JSON draws 6 segments & closed polygon via HeadlessStage", async () => {

@@ -378,18 +378,22 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
   });
 
   it("ArrayList and StringBuilder trap IndexOutOfBoundsException on invalid indices", () => {
-    const badCalls = [
-      `ArrayList<String> l = new ArrayList<>(); l.get(0);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.get(-1);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.set(1, "b");`,
-      `ArrayList<String> l = new ArrayList<>(); l.remove(0);`,
-      `ArrayList<String> l = new ArrayList<>(); l.add(1, "x");`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.charAt(2);`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.delete(2, 1);`,
-      `StringBuilder sb = new StringBuilder("hi"); sb.insert(5, "x");`,
-    ];
+    const badCalls: Record<string, readonly string[]> = {
+      IndexOutOfBoundsException: [
+        `ArrayList<String> l = new ArrayList<>(); l.get(0);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.get(-1);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add("a"); l.set(1, "b");`,
+        `ArrayList<String> l = new ArrayList<>(); l.remove(0);`,
+        `ArrayList<String> l = new ArrayList<>(); l.add(1, "x");`,
+      ],
+      StringIndexOutOfBoundsException: [
+        `StringBuilder sb = new StringBuilder("hi"); sb.charAt(2);`,
+        `StringBuilder sb = new StringBuilder("hi"); sb.delete(2, 1);`,
+        `StringBuilder sb = new StringBuilder("hi"); sb.insert(5, "x");`,
+      ],
+    };
 
-    for (const stmt of badCalls) {
+    for (const [kind, stmt] of Object.entries(badCalls).flatMap(([k, calls]) => calls.map((call) => [k, call]))) {
       const res = compileAndRunJavaWithStdlib(`
         public class Main {
           public static void main(String[] args) {
@@ -399,7 +403,7 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
       `);
       expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
       expect(res.exitStatus).toBe("trap");
-      expect(res.trap?.kind).toBe(VmTrapKind.IndexOutOfBoundsException);
+      expect(res.trap?.kind).toBe(kind);
     }
   });
 
@@ -787,6 +791,30 @@ describe("NRW Q2 Client & Server Deterministic In-Memory Network Simulation", ()
     expect(res.compiled, JSON.stringify(res.diagnostics)).toBe(true);
     expect(res.exitStatus, res.trap?.message).toBe("ok");
     expect(res.stdout).toBe("srvCount=200 cliReplies=199\n");
+  });
+
+  it("goes on after an exception in processMessage() that the program catches", () => {
+    const res = compileAndRunJavaWithStdlib(`
+      class S extends Server {
+        S() { super(80); }
+        public void processNewConnection(String ip, int port) { }
+        public void processMessage(String ip, int port, String m) { send(ip, port, "doppelt: " + 2 * Integer.parseInt(m)); }
+        public void processClosingConnection(String ip, int port) { }
+      }
+      class C extends Client {
+        C() { super("127.0.0.1", 80); }
+        public void processMessage(String m) { System.out.println(m); }
+      }
+      public class Main {
+        public static void main(String[] args) {
+          new S();
+          C c = new C();
+          try { c.send("x"); } catch (NumberFormatException e) { System.out.println("keine Zahl"); }
+          c.send("4");
+        }
+      }
+    `);
+    expect(res.stdout).toBe("keine Zahl\ndoppelt: 8\n");
   });
 
   it("clears leftover ping-pong events after maxEvents cap and skips delivery after closeConnection", () => {

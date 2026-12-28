@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import type { ThemeId } from "@oide/contracts";
+import { isProgramFile, type ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
   AdaptiveTabBar,
@@ -30,6 +30,8 @@ import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
 
 export interface BlocksWorkspaceViewProps {
   readonly source: string;
+  /** Name of the shown file; notes and other texts are not opened as blocks. */
+  readonly filePath?: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
   readonly onChange?: (nextSource: string) => void;
@@ -121,12 +123,51 @@ function WrapCard({
   );
 }
 
+/** A file next to the program, e.g. notes of the teacher. */
+function TextFilePane({
+  filePath,
+  text,
+  onSecondarySlotChange,
+}: {
+  readonly filePath: string;
+  readonly text: string;
+  readonly onSecondarySlotChange: BlocksWorkspaceViewProps["onSecondarySlotChange"];
+}) {
+  useEffect(() => {
+    onSecondarySlotChange?.({ tabs: [] });
+    return () => onSecondarySlotChange?.(null);
+  }, [onSecondarySlotChange]);
+  return (
+    <section class="oide-workspace-pane oide-blk-textfile" aria-label={`Textdatei ${filePath}`}>
+      <p>
+        „{filePath}“ enthält Text und keine Blöcke. Du kannst die Datei hier lesen. Dein Programm
+        findest du unter „Projektdateien“.
+      </p>
+      <pre tabIndex={0}>{text}</pre>
+    </section>
+  );
+}
+
+export function BlocksWorkspaceView(props: BlocksWorkspaceViewProps) {
+  const { filePath, source, onSecondarySlotChange } = props;
+  return filePath !== undefined && !isProgramFile("blocks", filePath) ? (
+    <TextFilePane
+      key={filePath}
+      filePath={filePath}
+      text={source}
+      onSecondarySlotChange={onSecondarySlotChange}
+    />
+  ) : (
+    <BlocksEditor {...props} />
+  );
+}
+
 /**
  * Kl. 6 touch-friendly blocks workspace: tap an insertion mark, tap a building block; or drag
  * blocks by their grip, or use the keyboard. This shell only connects editing
  * (`use-block-editor.ts`), dragging, tree, palette and the views next to them.
  */
-export function BlocksWorkspaceView({
+function BlocksEditor({
   source,
   readOnly = false,
   onChange,

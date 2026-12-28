@@ -7,7 +7,7 @@
  */
 
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
-import { findInnermostSourceFrame } from "@oide/java-engine/bytecode";
+import { findTrapLocation } from "@oide/java-engine/bytecode";
 import type {
   StageGridPort,
   StagePixelPort,
@@ -282,8 +282,8 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
 
     const trapLocation =
       res.trap !== undefined && res.vm !== undefined && res.artifact !== undefined
-        ? findInnermostSourceFrame(res.artifact.lineTable, res.vm.getCallStackSnapshot())?.location
-        : undefined;
+        ? findTrapLocation(res.artifact.lineTable, res.trap, res.vm.getCallStackSnapshot())
+        : null;
 
     const payload: JavaExecRunPayload = {
       compiled: res.compiled,
@@ -294,7 +294,7 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       ...(exitStatus === "awaiting_input" ? { awaitingInput: true } : {}),
       ...(res.inputPrompt !== undefined ? { inputPrompt: res.inputPrompt } : {}),
       ...(trap !== undefined ? { trap } : {}),
-      ...(trapLocation !== undefined ? { trapLocation } : {}),
+      ...(trapLocation !== null ? { trapLocation } : {}),
       stepsExecuted: res.stepsExecuted,
       stagePackets: allPackets,
       hasStageOutput,

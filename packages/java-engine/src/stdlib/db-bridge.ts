@@ -13,7 +13,6 @@ import type {
   JavaQueryExecutionResult,
 } from "../compiler/host-runtime.js";
 import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export type { JavaDatabasePort, JavaQueryExecutionResult };
 
@@ -141,19 +140,8 @@ export const NRW_DATABASE_CONNECTOR_SOURCE = `public class DatabaseConnector {
 
 export const NRW_DATABASE_JAVA_SOURCE = `${NRW_QUERY_RESULT_SOURCE}\n${NRW_DATABASE_CONNECTOR_SOURCE}`;
 
-/**
- * Returns `SourceFileInput[]` for `QueryResult` and `DatabaseConnector`,
- * omitting any class already declared by the user.
- */
-export function getDatabaseStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
-  // Coupled bundle: if the user declares QueryResult or DatabaseConnector,
-  // omit the entire db-bridge bundle to prevent partial-override collisions.
-  if (userDeclared.has("QueryResult") || userDeclared.has("DatabaseConnector")) {
-    return [];
-  }
+/** Returns `SourceFileInput[]` for `QueryResult` and `DatabaseConnector`. */
+export function getDatabaseStdlibSources(): readonly SourceFileInput[] {
   return [
     { uri: "stdlib:///nrw/QueryResult.java", source: NRW_QUERY_RESULT_SOURCE },
     { uri: "stdlib:///nrw/DatabaseConnector.java", source: NRW_DATABASE_CONNECTOR_SOURCE },
