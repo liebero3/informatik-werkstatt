@@ -9,6 +9,7 @@ import {
   FieldKind,
   type ClassDescriptor,
 } from "../bytecode/isa.js";
+import { formatJavaDouble } from "../syntax/index.js";
 import {
   buildClassLayouts,
   HeapRecordKind,
@@ -185,7 +186,8 @@ export const HostId = {
   CHAR_GET_NUMERIC_VALUE: 151,
   MATH_RANDOM: 152,
   CHAR_TO_STRING: 153,
-  HOST_COUNT: 154,
+  TRAP_ARRAY_STORE: 154,
+  HOST_COUNT: 155,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -377,32 +379,6 @@ const TEXT_COPY_CHARS = 32 * 1024 * 1024;
 /** Most characters a program may hold in strings at the same time. */
 const MAX_LIVE_TEXT_CHARS = 64 * 1024 * 1024;
 
-/**
- * Format a Java `double` matching `java.lang.Double.toString(double)` for
- * standard finite, zero, negative-zero, NaN, and Infinity values.
- */
-export function formatJavaDouble(value: number): string {
-  if (Number.isNaN(value)) return "NaN";
-  if (value === Number.POSITIVE_INFINITY) return "Infinity";
-  if (value === Number.NEGATIVE_INFINITY) return "-Infinity";
-  if (Object.is(value, -0)) return "-0.0";
-  if (value === 0) return "0.0";
-  const abs = Math.abs(value);
-  if (abs >= 1e-3 && abs < 1e7) {
-    const s = String(value);
-    if (!s.includes(".") && !s.includes("e") && !s.includes("E")) {
-      return `${s}.0`;
-    }
-    return s;
-  }
-  // Scientific notation matching Java's `E` uppercase exponent without `+`
-  const exp = value.toExponential();
-  const [mantissa, rawExp] = exp.split("e");
-  const cleanMantissa = mantissa!.includes(".") ? mantissa! : `${mantissa!}.0`;
-  const cleanExp = rawExp!.startsWith("+") ? rawExp!.slice(1) : rawExp!;
-  return `${cleanMantissa}E${cleanExp}`;
-}
-
 export function createJavaHostRuntime(
   initialStringLiterals: readonly string[],
   classNamesById: readonly string[],
@@ -455,15 +431,6 @@ export function createJavaHostRuntime(
   function markPromptConsumed(): void {
     lastPromptStdoutOffset = stdoutChunks.join("").length;
   }
-
-  const inputStreamClassIdx = classNamesById.indexOf("InputStream");
-  const systemInLayout: ClassLayout = buildClassLayouts([
-    {
-      id: inputStreamClassIdx >= 0 ? inputStreamClassIdx : STATICS_CLASS_ID,
-      name: "InputStream",
-      fieldKinds: [],
-    },
-  ])[0]!;
 
   // Default fallback no-op turtle state if no StageTurtlePort is injected
   const fallbackTurtle: StageTurtlePort = {
@@ -1175,6 +1142,10 @@ export function createJavaHostRuntime(
     return { kind: "trap", trapKind: VmTrapKind.ClassCastException, message: "ClassCastException" };
   };
 
+  hostFunctions[HostId.TRAP_ARRAY_STORE] = () => {
+    return { kind: "trap", trapKind: VmTrapKind.ArrayStoreException, message: "ArrayStoreException" };
+  };
+
   hostFunctions[HostId.TRAP_ASSERTION_FAILED] = (ctx) => {
     const msg = readStringOrNull(ctx.readRefArg(0), ctx.heap) ?? "Assertion failed";
     return { kind: "trap", trapKind: VmTrapKind.AssertionFailedError, message: msg };
@@ -1271,7 +1242,7 @@ export function createJavaHostRuntime(
   hostFunctions[HostId.OBJ_HASH_CODE] = (ctx) => {
     const ref = ctx.readRefArg(0);
     if (ref === NULL_OBJ_ID) {
-      return { kind: "int", value: 0 };
+      return { kind: "trap", trapKind: VmTrapKind.NullPointerException, message: "Cannot invoke Object.hashCode() on null" };
     }
     const rec = ctx.heap.get(ref);
     if (rec === null) {
@@ -1662,17 +1633,18 @@ export function createJavaHostRuntime(
   // --- Stdin / `System.in` / `Scanner` leaf host intrinsics ---
 
   hostFunctions[HostId.GET_SYSTEM_IN] = (ctx) => {
+    const classId = ctx.readIntArg(0);
     if (systemInObjId !== NULL_OBJ_ID) {
       const existing = ctx.heap.get(systemInObjId);
       if (
         existing !== null &&
         existing.kind === HeapRecordKind.OBJECT &&
-        existing.classId === systemInLayout.classId
+        existing.classId === classId
       ) {
         return { kind: "ref", value: systemInObjId };
       }
     }
-    const obj = ctx.heap.allocObject(systemInLayout);
+    const obj = ctx.heap.allocObject(buildClassLayouts([{ id: classId, name: "InputStream", fieldKinds: [] }])[0]!);
     if (obj === null) {
       return {
         kind: "trap",

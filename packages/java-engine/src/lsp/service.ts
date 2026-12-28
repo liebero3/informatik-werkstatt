@@ -20,8 +20,11 @@ import type {
   TextSpan,
 } from "../contracts/index.js";
 import {
+  allTypesOf,
   analyzeProgram,
+  isClassItself,
   substituteTypeParams,
+  typeWithMembersOf,
   type ClassSymbol,
   type FieldSymbol,
   type JavaType,
@@ -479,15 +482,21 @@ export function formatJavaType(t: JavaType): string {
       return "null";
     case "error":
       return "<error>";
-    case "array":
-      return `${formatJavaType(t.element)}[]`;
+    case "array": {
+      const element = formatJavaType(t.element);
+      return allTypesOf(t.element).length > 1 ? `(${element})[]` : `${element}[]`;
+    }
     case "class": {
-      if (t.typeArgs && t.typeArgs.length > 0) {
-        return `${t.name}<${t.typeArgs.map(formatJavaType).join(", ")}>`;
-      }
-      return t.name;
+      const typeArgs = t.typeArgs?.length ? `<${t.typeArgs.map(formatTypeArg).join(", ")}>` : "";
+      return [`${t.name}${typeArgs}`, ...(t.alsoIs ?? []).map(formatJavaType)].join(" & ");
     }
   }
+}
+
+function formatTypeArg(t: JavaType): string {
+  const name = formatJavaType(t);
+  if ((t.kind !== "class" && t.kind !== "array") || t.isUnknown !== true) return name;
+  return name === "Object" ? "?" : `? extends ${name}`;
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
@@ -575,6 +584,17 @@ function buildSubstMap(
     }
   }
   return subst;
+}
+
+/** The class and the interfaces with the members of a value of this type. */
+function classesOf(
+  model: SemanticModel,
+  type: JavaType,
+): readonly { readonly cls: ClassSymbol; readonly subst: ReadonlyMap<string, JavaType> }[] {
+  return allTypesOf(type).flatMap((t) => {
+    const cls = t.kind === "class" ? model.classes.get(t.name) : undefined;
+    return t.kind === "class" && cls ? [{ cls, subst: buildSubstMap(cls, t.typeArgs) }] : [];
+  });
 }
 
 function formatClassHeader(cls: ClassSymbol): string {
@@ -666,6 +686,24 @@ function findEnclosingNode(
     }
   });
   return best;
+}
+
+function findEnclosingClass(model: SemanticModel, root: SyntaxNode, offset: number): ClassSymbol | undefined {
+  const node = findEnclosingNode(
+    root,
+    offset,
+    (n) =>
+      n.kind === SyntaxKind.ClassDecl ||
+      n.kind === SyntaxKind.InterfaceDecl ||
+      n.kind === SyntaxKind.RecordDecl ||
+      n.kind === SyntaxKind.EnumDecl,
+  );
+  // Code outside of all classes belongs to the class of the file.
+  if (node === null) return [...model.classes.values()].find((c) => c.isCompactImplicit);
+  const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
+  const isRecordWord = node.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record";
+  const name = idents[isRecordWord ? 1 : 0]?.text;
+  return name !== undefined ? model.classes.get(name) : undefined;
 }
 
 function findDirectToken(node: SyntaxNode, kind: TokenKind): SyntaxToken | null {
@@ -934,6 +972,8 @@ export class JavaLanguageService {
       }
     };
 
+    const enclosingClass = findEnclosingClass(model, root, dotOffset);
+
     // Builtin static/special receivers
     if (recvSym?.kind === "system_out") {
       addBuiltinSpecs(SYSTEM_OUT_MEMBERS);
@@ -948,7 +988,7 @@ export class JavaLanguageService {
     if (recvSym?.kind === "class_ref") {
       const cls = model.classes.get(recvSym.className);
       if (cls) {
-        this.collectClassMembers(model, cls, undefined, true, addItem);
+        this.collectClassMembers(model, cls, enclosingClass, undefined, true, addItem);
       }
       return sortCompletions(rawItems);
     }
@@ -961,10 +1001,10 @@ export class JavaLanguageService {
 
     // Instance member access on a class type
     if (recvType?.kind === "class") {
-      const cls = model.classes.get(recvType.name);
-      if (cls) {
-        const subst = buildSubstMap(cls, recvType.typeArgs);
-        this.collectClassMembers(model, cls, subst, false, addItem);
+      const seenMethodKeys = new Set<string>();
+      const from = isClassItself(recvType) ? enclosingClass : undefined;
+      for (const { cls, subst } of classesOf(model, recvType)) {
+        this.collectClassMembers(model, cls, from, subst, false, addItem, seenMethodKeys);
       }
       addBuiltinSpecs(objectMembers(recvType.name));
     }
@@ -975,6 +1015,8 @@ export class JavaLanguageService {
   private collectClassMembers(
     model: SemanticModel,
     cls: ClassSymbol,
+    /** Class the completed code is part of. */
+    from: ClassSymbol | undefined,
     subst: ReadonlyMap<string, JavaType> | undefined,
     staticOnly: boolean,
     addItem: (
@@ -985,10 +1027,10 @@ export class JavaLanguageService {
       docKey?: string,
       boost?: number,
     ) => void,
+    seenMethodKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenMethodKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
@@ -997,9 +1039,11 @@ export class JavaLanguageService {
 
       const isDirect = cur.name === cls.name;
       const boost = isDirect ? 30 : 10;
+      const isHidden = (member: { readonly isPrivate?: boolean }): boolean =>
+        member.isPrivate === true && !(isDirect && from !== undefined && model.canAccessPrivate(from.name, cur.name));
 
       for (const field of cur.fields.values()) {
-        if (staticOnly !== field.isStatic) continue;
+        if (staticOnly !== field.isStatic || isHidden(field)) continue;
         if (field.name.startsWith("$")) continue;
         if (cur.isRecord && !field.isStatic) continue;
         const ft = subst ? substituteTypeParams(field.type, subst) : field.type;
@@ -1014,7 +1058,9 @@ export class JavaLanguageService {
       }
 
       for (const method of cur.methods) {
-        if (staticOnly !== method.isStatic) continue;
+        if (staticOnly !== method.isStatic || isHidden(method)) continue;
+        // Only the interface itself has its `static` methods.
+        if (method.isStatic && cur.isInterface && !isDirect) continue;
         if (method.name.startsWith("$")) continue;
         const sig = formatMethodSignature(method.name, method.returnType, method.params, subst);
         const key = `${method.name}(${method.params.map((p) => formatJavaType(p.type)).join(",")})`;
@@ -1079,11 +1125,14 @@ export class JavaLanguageService {
       });
     };
 
-    // 1. Collect local variables & parameters in enclosing method/constructor before offset
+    // 1. Collect local variables & parameters in enclosing method/constructor/initializer before offset
     const enclosingMethod = findEnclosingNode(
       root,
       offset,
-      (n) => n.kind === SyntaxKind.MethodDecl || n.kind === SyntaxKind.ConstructorDecl,
+      (n) =>
+        n.kind === SyntaxKind.MethodDecl ||
+        n.kind === SyntaxKind.ConstructorDecl ||
+        n.kind === SyntaxKind.InitializerBlock,
     );
     if (enclosingMethod !== null) {
       // Parameters
@@ -1123,26 +1172,10 @@ export class JavaLanguageService {
     }
 
     // 2. Enclosing class / record / enum fields & methods
-    const enclosingClassNode = findEnclosingNode(
-      root,
-      offset,
-      (n) =>
-        n.kind === SyntaxKind.ClassDecl ||
-        n.kind === SyntaxKind.InterfaceDecl ||
-        n.kind === SyntaxKind.RecordDecl ||
-        n.kind === SyntaxKind.EnumDecl,
-    );
-    if (enclosingClassNode !== null) {
-      const idents = enclosingClassNode.tokens().filter((t) => t.kind === TokenKind.Identifier);
-      const classNameTok =
-        enclosingClassNode.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record"
-          ? idents[1]!
-          : (idents[0] ?? null);
-      const cls = classNameTok ? model.classes.get(classNameTok.text) : undefined;
-      if (cls) {
-        this.collectClassMembers(model, cls, undefined, false, addItem);
-        this.collectClassMembers(model, cls, undefined, true, addItem);
-      }
+    const enclosingClass = findEnclosingClass(model, root, offset);
+    if (enclosingClass) {
+      this.collectClassMembers(model, enclosingClass, enclosingClass, undefined, false, addItem);
+      this.collectClassMembers(model, enclosingClass, enclosingClass, undefined, true, addItem);
     }
 
     // 3. Visible classes (user + NRW stdlib + Turtle + builtins)
@@ -1213,10 +1246,9 @@ export class JavaLanguageService {
           const recv = parent.children()[0];
           if (recv) {
             const rt = model.exprTypes.get(model.nodeKey(uri, recv.id));
-            if (rt?.kind === "class") {
-              const cls = model.classes.get(rt.name);
-              if (cls) subst = buildSubstMap(cls, rt.typeArgs);
-            }
+            const owner = rt && typeWithMembersOf(rt, sym.symbol.className, model.isSubtype);
+            const cls = owner && model.classes.get(owner.name);
+            if (cls) subst = buildSubstMap(cls, owner.typeArgs);
           }
         }
         const sig = formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params, subst);
@@ -1790,10 +1822,9 @@ export class JavaLanguageService {
               this.pushClassMethodSignatures(model, cls, methodName, undefined, true, signatures);
             }
           } else if (recvType?.kind === "class") {
-            const cls = model.classes.get(recvType.name);
-            if (cls) {
-              const subst = buildSubstMap(cls, recvType.typeArgs);
-              this.pushClassMethodSignatures(model, cls, methodName, subst, false, signatures);
+            const seenKeys = new Set<string>();
+            for (const { cls, subst } of classesOf(model, recvType)) {
+              this.pushClassMethodSignatures(model, cls, methodName, subst, false, signatures, seenKeys);
             }
             if (signatures.length === 0) {
               this.pushBuiltinSignatures(objectMembers(recvType.name), methodName, signatures);
@@ -1875,10 +1906,10 @@ export class JavaLanguageService {
     subst: ReadonlyMap<string, JavaType> | undefined,
     staticFilter: boolean | null,
     out: SignatureInformation[],
+    seenKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
@@ -1888,6 +1919,8 @@ export class JavaLanguageService {
       for (const m of cur.methods) {
         if (m.name !== methodName) continue;
         if (staticFilter !== null && m.isStatic !== staticFilter) continue;
+        // Only the interface itself has its `static` methods.
+        if (m.isStatic && cur.isInterface && cur !== cls) continue;
         const key = `${m.name}(${m.params.map((p) => formatJavaType(p.type)).join(",")})`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -1909,6 +1942,10 @@ export class JavaLanguageService {
       if (cur.superClassName) {
         const sup = model.classes.get(cur.superClassName);
         if (sup) queue.push(sup);
+      }
+      for (const ifaceName of cur.interfaceNames) {
+        const iface = model.classes.get(ifaceName);
+        if (iface) queue.push(iface);
       }
     }
   }

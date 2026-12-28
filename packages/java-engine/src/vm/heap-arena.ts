@@ -43,9 +43,24 @@ export interface HeapObjectRecord {
   tombstone: boolean;
 }
 
+/**
+ * What an `INT_ARRAY` or `REF_ARRAY` holds, so that `instanceof` can tell a `char[]` from an
+ * `int[]`. The compiler numbers further reference types from `FIRST_OTHER` up to 255.
+ */
+export const ArrayElementCode = {
+  /** `int` or not specified. */
+  PLAIN: 0,
+  CHAR: 1,
+  BOOLEAN: 2,
+  STRING: 3,
+  FIRST_OTHER: 4,
+} as const;
+
 export interface HeapIntArrayRecord {
   readonly kind: typeof HeapRecordKind.INT_ARRAY;
   readonly objId: ObjId;
+  /** See `ArrayElementCode`. */
+  readonly elementCode: number;
   readonly byteSize: number;
   readonly data: Int32Array;
   markEpoch: number;
@@ -64,6 +79,8 @@ export interface HeapDoubleArrayRecord {
 export interface HeapRefArrayRecord {
   readonly kind: typeof HeapRecordKind.REF_ARRAY;
   readonly objId: ObjId;
+  /** See `ArrayElementCode`. */
+  readonly elementCode: number;
   readonly byteSize: number;
   readonly data: Int32Array;
   markEpoch: number;
@@ -85,6 +102,26 @@ export type HeapRecord =
   | HeapDoubleArrayRecord
   | HeapRefArrayRecord
   | HeapLongArrayRecord;
+
+/** First tag of arrays with an element code; the tags of objects follow behind all of them. */
+export const CODED_ARRAY_TAG_BASE = 100;
+export const OBJECT_TAG_BASE = 1000;
+
+/** Result of `GET_HEAP_TAG`: `0` for null, below `OBJECT_TAG_BASE` for arrays. */
+export function heapTagOf(rec: HeapRecord | null): number {
+  if (rec === null) return 0;
+  switch (rec.kind) {
+    case HeapRecordKind.OBJECT:
+      return OBJECT_TAG_BASE + rec.classId;
+    case HeapRecordKind.LONG_ARRAY:
+      return 2;
+    case HeapRecordKind.DOUBLE_ARRAY:
+      return 3;
+    default:
+      if (rec.elementCode !== ArrayElementCode.PLAIN) return CODED_ARRAY_TAG_BASE + rec.elementCode;
+      return rec.kind === HeapRecordKind.INT_ARRAY ? 1 : 4;
+  }
+}
 
 export interface HeapArenaOptions {
   /**
@@ -280,7 +317,7 @@ export class HeapArena {
     return rec;
   }
 
-  allocIntArray(length: number): HeapIntArrayRecord | null {
+  allocIntArray(length: number, elementCode: number = ArrayElementCode.PLAIN): HeapIntArrayRecord | null {
     if (length < 0) {
       return null;
     }
@@ -300,6 +337,7 @@ export class HeapArena {
     const rec: HeapIntArrayRecord = {
       kind: HeapRecordKind.INT_ARRAY,
       objId: id,
+      elementCode,
       byteSize,
       data,
       markEpoch: this.markEpoch,
@@ -338,7 +376,7 @@ export class HeapArena {
     return rec;
   }
 
-  allocRefArray(length: number): HeapRefArrayRecord | null {
+  allocRefArray(length: number, elementCode: number = ArrayElementCode.PLAIN): HeapRefArrayRecord | null {
     if (length < 0) {
       return null;
     }
@@ -358,6 +396,7 @@ export class HeapArena {
     const rec: HeapRefArrayRecord = {
       kind: HeapRecordKind.REF_ARRAY,
       objId: id,
+      elementCode,
       byteSize,
       data,
       markEpoch: this.markEpoch,

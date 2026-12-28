@@ -58,6 +58,9 @@ function tryParseWebProjectDoc(source: string): RawWebProjectDoc | null {
       return null;
     }
     const rawFiles = (parsed as { files: unknown[] }).files;
+    if (rawFiles.length === 0) {
+      return null;
+    }
     const files: RawWebProjectFile[] = [];
     for (const entry of rawFiles) {
       if (
@@ -121,7 +124,7 @@ export function buildSearchableProjectFiles(
 
   if (moduleKind === "web") {
     const webDoc = tryParseWebProjectDoc(source);
-    if (webDoc !== null && webDoc.files.length > 0) {
+    if (webDoc !== null) {
       const isLocked = workspaceFiles.find((f) => f.id === activeFileId)?.readOnly === true;
       return webDoc.files.map((f) => ({
         path: f.path,
@@ -162,6 +165,28 @@ export function buildSearchableProjectFiles(
       ...(isWorkspaceFrozen ? { readOnly: true } : {}),
     },
   ];
+}
+
+/**
+ * Why replacing is off, else `null`. Drawings and blocks are stored as JSON and the search sees that
+ * JSON, so replacing text in it could make the document unreadable. In web projects only an
+ * `oide.web.v1` document can take the replaced files, see `applyUpdatedWebProjectFiles`.
+ */
+export function replaceBlockedReasonDe(moduleKind: ModuleKind, source: string): string | null {
+  switch (moduleKind) {
+    case "web":
+      return tryParseWebProjectDoc(source) === null
+        ? "Bei diesem Webprojekt ist Ersetzen ausgeschaltet. Suchen geht weiterhin."
+        : null;
+    case "blocks":
+      return "Bei Blöcken ist Ersetzen ausgeschaltet. Ändere Werte direkt in den Blöcken.";
+    case "automata":
+      return "Bei Automaten ist Ersetzen ausgeschaltet. Ändere den Automaten direkt in der Zeichnung.";
+    case "struktogramm":
+      return "Bei Struktogrammen ist Ersetzen ausgeschaltet. Ändere Texte direkt im Struktogramm.";
+    default:
+      return null;
+  }
 }
 
 /**
