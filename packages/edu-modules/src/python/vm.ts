@@ -22,6 +22,17 @@ import {
   textBytes,
   TOO_MUCH_ON_STAGE_MESSAGE,
 } from "../stage/stage-memory.js";
+import {
+  bindBuiltinArguments,
+  parsePythonFloat,
+  parsePythonInt,
+  searchRange,
+  splitForReplace,
+  splitText,
+  stripText,
+  takes,
+  type BuiltinSignature,
+} from "./builtins.js";
 import { PythonSyntaxError, type PythonDiagnostic } from "./lexer.js";
 import {
   parsePython,
@@ -52,6 +63,8 @@ const TOO_DEEP_MESSAGE =
   "Zu viele Funktionsaufrufe stecken ineinander. Vielleicht endet eine Rekursion nicht.";
 export const MAX_STDOUT_BYTES = 65_536;
 export const MAX_STRUCT_DEPTH = 32;
+/** Deepest nesting that can be turned into text; deeper lists could fill the JavaScript stack. */
+const MAX_TEXT_DEPTH = 1_000;
 
 export type PythonExitStatus =
   | "ok"
@@ -179,6 +192,8 @@ type PyValue =
       readonly kind: "builtin";
       readonly name: string;
       readonly call: PyBuiltinHandler;
+      /** Checked before `call`; without it, as on the stage, `call` gets the arguments as they are. */
+      readonly signature?: BuiltinSignature;
       /** Attributes on a native class, e.g. `GridWorld.load`. */
       readonly attrs?: ReadonlyMap<string, PyValue>;
     }
@@ -320,6 +335,22 @@ function toInt(v: PyValue, line: number, context = "Ganzzahl"): number {
   throw new PyRuntimeError(`${context} erwartet, aber Typ '${pyTypeName(v)}' erhalten.`, line);
 }
 
+/** Whole number where Python accepts no float, not even 2.0; `toInt` is for places on the stage. */
+function toIndex(v: PyValue, line: number, context: string): number {
+  if (v.kind === "float") {
+    throw new PyRuntimeError(
+      `${context} muss eine ganze Zahl sein, keine Kommazahl (${formatPyValue(v)}). Ganzzahlig teilst du mit //.`,
+      line,
+    );
+  }
+  return toInt(v, line, context);
+}
+
+/** A whole number that may be left out or `None`. */
+function toOptionalIndex(v: PyValue | undefined, line: number, context: string): number | undefined {
+  return v === undefined || v.kind === "none" ? undefined : toIndex(v, line, context);
+}
+
 function pyTypeName(v: PyValue): string {
   switch (v.kind) {
     case "none":
@@ -377,7 +408,27 @@ function isTruthy(v: PyValue): boolean {
   }
 }
 
-function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGTH): string {
+interface FormatLimits {
+  readonly items: number;
+  readonly entries: number;
+  readonly depth: number;
+}
+
+const COMPLETE: FormatLimits = { items: Infinity, entries: Infinity, depth: Infinity };
+/** Short form for the variables of the debugger and for messages. */
+const PREVIEW: FormatLimits = { items: 24, entries: 16, depth: 4 };
+const PREVIEW_CHARS = 256;
+
+/**
+ * A text that needs more than `maxChars` is cut off and is then longer than `maxChars`. The caller
+ * reports that as an error where the complete text matters.
+ */
+function formatPyValue(
+  v: PyValue,
+  reprMode = false,
+  maxChars = MAX_STRING_LENGTH,
+  limits = COMPLETE,
+): string {
   const chunks: string[] = [];
   const budget = { remaining: Math.max(0, maxChars), truncated: false };
   const seen = new Set<object>();
@@ -399,9 +450,12 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
 
   const visit = (val: PyValue, isRepr: boolean, depth: number): void => {
     if (budget.truncated) return;
-    if (depth > 4) {
+    if (depth > limits.depth) {
       append("...");
       return;
+    }
+    if (depth > MAX_TEXT_DEPTH) {
+      throw new Error("Hier stecken zu viele Listen oder Wörterbücher ineinander, um sie als Text zu zeigen.");
     }
     switch (val.kind) {
       case "none":
@@ -441,12 +495,12 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
         seen.add(val);
         try {
           append("[");
-          const limit = Math.min(val.items.length, 24);
+          const limit = Math.min(val.items.length, limits.items);
           for (let i = 0; i < limit && !budget.truncated; i++) {
             if (i > 0) append(", ");
             visit(val.items[i]!, true, depth + 1);
           }
-          if (!budget.truncated && val.items.length > 24) {
+          if (!budget.truncated && val.items.length > limits.items) {
             append(", ...");
           }
           if (!budget.truncated) append("]");
@@ -463,14 +517,14 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
         seen.add(val);
         try {
           append("(");
-          const limit = Math.min(val.items.length, 24);
+          const limit = Math.min(val.items.length, limits.items);
           for (let i = 0; i < limit && !budget.truncated; i++) {
             if (i > 0) append(", ");
             visit(val.items[i]!, true, depth + 1);
           }
           if (!budget.truncated) {
             if (val.items.length === 1) append(",");
-            else if (val.items.length > 24) append(", ...");
+            else if (val.items.length > limits.items) append(", ...");
             append(")");
           }
         } finally {
@@ -490,7 +544,7 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
           for (const entry of val.entries.values()) {
             if (budget.truncated) break;
             if (count > 0) append(", ");
-            if (count >= 16) {
+            if (count >= limits.entries) {
               append("...");
               break;
             }
@@ -735,7 +789,7 @@ function createRangeValue(start: number, stop: number, step: number, line: numbe
     typeName: "range",
     len: () => length,
     getItem: (idxVal, _vm, l) => {
-      let idx = toInt(idxVal, l, "Index");
+      let idx = toIndex(idxVal, l, "Index");
       if (idx < 0) idx += length;
       if (idx < 0 || idx >= length) {
         throw new PyRuntimeError("range-Index außerhalb des gültigen Bereichs.", l);
@@ -1021,7 +1075,7 @@ class PythonVm {
       if (v.kind === "module" || v.kind === "builtin" || v.kind === "function" || v.kind === "class") {
         continue;
       }
-      out[k] = formatPyValue(v, true, 256);
+      out[k] = formatPyValue(v, true, PREVIEW_CHARS, PREVIEW);
       count += 1;
     }
     return out;
@@ -1560,7 +1614,7 @@ class PythonVm {
     }
     if (op === "*" && ((left.kind === "str" && isNumeric(right)) || (isNumeric(left) && right.kind === "str"))) {
       const str = left.kind === "str" ? left.value : (right as { value: string }).value;
-      const count = toInt(left.kind === "str" ? right : left, line, "Wiederholungszahl");
+      const count = toIndex(left.kind === "str" ? right : left, line, "Wiederholungszahl");
       if (count <= 0) return { kind: "str", value: "" };
       if (str.length > 0 && count > Math.floor(MAX_STRING_LENGTH / str.length)) {
         throw new PyRuntimeLimitError(
@@ -1585,7 +1639,7 @@ class PythonVm {
     }
     if (op === "*" && ((left.kind === "list" && isNumeric(right)) || (isNumeric(left) && right.kind === "list"))) {
       const list = left.kind === "list" ? left.items : (right as { items: PyValue[] }).items;
-      const count = toInt(left.kind === "list" ? right : left, line, "Wiederholungszahl");
+      const count = toIndex(left.kind === "list" ? right : left, line, "Wiederholungszahl");
       if (count <= 0 || list.length === 0) return { kind: "list", items: [] };
       if (count > Math.floor(MAX_COLLECTION_SIZE / list.length)) {
         throw new PyRuntimeLimitError(
@@ -1664,7 +1718,7 @@ class PythonVm {
 
   private getItem(obj: PyValue, index: PyValue, line: number): PyValue {
     if (obj.kind === "list" || obj.kind === "tuple") {
-      let idx = toInt(index, line, "Index");
+      let idx = toIndex(index, line, "Index");
       if (idx < 0) idx += obj.items.length;
       if (idx < 0 || idx >= obj.items.length) {
         throw new PyRuntimeError(`Index ${idx} außerhalb des gültigen Bereichs.`, line);
@@ -1672,7 +1726,7 @@ class PythonVm {
       return obj.items[idx]!;
     }
     if (obj.kind === "str") {
-      let idx = toInt(index, line, "Index");
+      let idx = toIndex(index, line, "Index");
       if (idx < 0) idx += obj.value.length;
       if (idx < 0 || idx >= obj.value.length) {
         throw new PyRuntimeError(`Zeichenketten-Index ${idx} außerhalb des gültigen Bereichs.`, line);
@@ -1682,7 +1736,7 @@ class PythonVm {
     if (obj.kind === "dict") {
       const entry = obj.entries.get(dictKeyString(index, line));
       if (entry === undefined) {
-        throw new PyRuntimeError(`Schlüssel ${formatPyValue(index, true)} nicht im Wörterbuch gefunden.`, line);
+        throw new PyRuntimeError(`Schlüssel ${formatPyValue(index, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch gefunden.`, line);
       }
       return entry.value;
     }
@@ -1694,7 +1748,7 @@ class PythonVm {
 
   private setItem(obj: PyValue, index: PyValue, value: PyValue, line: number): void {
     if (obj.kind === "list") {
-      let idx = toInt(index, line, "Index");
+      let idx = toIndex(index, line, "Index");
       if (idx < 0) idx += obj.items.length;
       if (idx < 0 || idx >= obj.items.length) {
         throw new PyRuntimeError(`Listen-Index ${idx} außerhalb des gültigen Bereichs.`, line);
@@ -1728,7 +1782,7 @@ class PythonVm {
     stepVal: PyValue,
     line: number,
   ): PyValue {
-    const step = stepVal.kind === "none" ? 1 : toInt(stepVal, line, "Slice-Schrittweite");
+    const step = stepVal.kind === "none" ? 1 : toIndex(stepVal, line, "Slice-Schrittweite");
     if (step === 0) {
       throw new PyRuntimeError("Slice-Schrittweite darf nicht 0 sein.", line);
     }
@@ -1745,15 +1799,15 @@ class PythonVm {
     let start: number;
     let stop: number;
     if (step > 0) {
-      start = startVal.kind === "none" ? 0 : toInt(startVal, line, "Slice-Start");
-      stop = stopVal.kind === "none" ? len : toInt(stopVal, line, "Slice-Ende");
+      start = startVal.kind === "none" ? 0 : toIndex(startVal, line, "Slice-Start");
+      stop = stopVal.kind === "none" ? len : toIndex(stopVal, line, "Slice-Ende");
       if (start < 0) start += len;
       if (stop < 0) stop += len;
       start = Math.max(0, Math.min(len, start));
       stop = Math.max(0, Math.min(len, stop));
     } else {
-      start = startVal.kind === "none" ? len - 1 : toInt(startVal, line, "Slice-Start");
-      stop = stopVal.kind === "none" ? -1 : toInt(stopVal, line, "Slice-Ende");
+      start = startVal.kind === "none" ? len - 1 : toIndex(startVal, line, "Slice-Start");
+      stop = stopVal.kind === "none" ? -1 : toIndex(stopVal, line, "Slice-Ende");
       if (start < 0) start += len;
       if (stopVal.kind !== "none" && stop < 0) stop += len;
       start = Math.max(-1, Math.min(len - 1, start));
@@ -1787,7 +1841,7 @@ class PythonVm {
     line: number,
   ): PyValue {
     if (callee.kind === "builtin") {
-      return callee.call(args, kwargs, this, line);
+      return callee.call(this.checkArguments(callee, args, kwargs, line), kwargs, this, line);
     }
     if (callee.kind === "bound_method") {
       return this.invokeFunction(callee.fn, [callee.self, ...args], kwargs, line);
@@ -1813,6 +1867,68 @@ class PythonVm {
       return instance;
     }
     throw new PyRuntimeError(`Objekt vom Typ '${pyTypeName(callee)}' ist nicht aufrufbar.`, line);
+  }
+
+  private checkArguments(
+    callee: Extract<PyValue, { readonly kind: "builtin" }>,
+    args: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): readonly PyValue[] {
+    if (callee.signature === undefined) return args;
+    const bound = bindBuiltinArguments(callee.name, callee.signature, args, kwargs, PY_NONE);
+    if (typeof bound === "string") throw new PyRuntimeError(bound, line);
+    return bound;
+  }
+
+  /** Python values in order; `key` is called once for each value, as in Python. */
+  private sortValues(
+    values: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): PyValue[] {
+    const reverse = kwargs.get("reverse");
+    const direction = reverse !== undefined && isTruthy(reverse) ? -1 : 1;
+    return this.withKeys(values, kwargs, line)
+      .sort((a, b) => direction * pyCompareOrder(a.key, b.key, line))
+      .map((entry) => entry.value);
+  }
+
+  private withKeys(
+    values: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): { readonly key: PyValue; readonly value: PyValue }[] {
+    const keyFn = kwargs.get("key") ?? PY_NONE;
+    return values.map((value) => ({
+      key: keyFn.kind === "none" ? value : this.callValue(keyFn, [value], new Map(), line),
+      value,
+    }));
+  }
+
+  /** `min` (sign -1) and `max` (sign 1): the first of the smallest or largest values. */
+  private extremeValue(
+    name: string,
+    sign: 1 | -1,
+    args: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): PyValue {
+    const defaultValue = kwargs.get("default");
+    if (args.length > 1 && defaultValue !== undefined) {
+      throw new PyRuntimeError(`${name}() erlaubt 'default' nur zusammen mit einer einzigen Liste.`, line);
+    }
+    const values = args.length === 1 ? materializeIterable(args[0]!, line) : args;
+    const [first, ...others] = this.withKeys(values, kwargs, line);
+    if (first === undefined) {
+      if (defaultValue !== undefined) return defaultValue;
+      throw new PyRuntimeError(`${name}() auf leerer Sequenz.`, line);
+    }
+    let best = first;
+    for (const entry of others) {
+      if (sign * pyCompareOrder(entry.key, best.key, line) > 0) best = entry;
+    }
+    return best.value;
   }
 
   private invokeFunction(
@@ -1956,22 +2072,44 @@ class PythonVm {
   private getStringMethod(str: string, attr: string): PyValue | undefined {
     switch (attr) {
       case "upper":
-        return { kind: "builtin", name: "str.upper", call: (_a, _k, _v, l) => pyStr(str.toUpperCase(), l) };
+        return {
+          kind: "builtin",
+          name: "str.upper",
+          signature: takes(0),
+          call: (_a, _k, _v, l) => pyStr(str.toUpperCase(), l),
+        };
       case "lower":
-        return { kind: "builtin", name: "str.lower", call: (_a, _k, _v, l) => pyStr(str.toLowerCase(), l) };
+        return {
+          kind: "builtin",
+          name: "str.lower",
+          signature: takes(0),
+          call: (_a, _k, _v, l) => pyStr(str.toLowerCase(), l),
+        };
       case "strip":
-        return { kind: "builtin", name: "str.strip", call: (_a, _k, _v, l) => pyStr(str.trim(), l) };
+        return {
+          kind: "builtin",
+          name: "str.strip",
+          signature: takes(0, 1),
+          call: ([chars = PY_NONE], _k, _v, l) => {
+            if (chars.kind === "none") return pyStr(str.trim(), l);
+            if (chars.kind !== "str") throw new PyRuntimeError("strip() erwartet eine Zeichenkette.", l);
+            return pyStr(stripText(str, chars.value), l);
+          },
+        };
       case "split":
         return {
           kind: "builtin",
           name: "str.split",
-          call: (args, _k, _v, l) => {
-            const parts =
-              args.length === 0 || args[0]!.kind === "none"
-                ? str.trim().length === 0
-                  ? []
-                  : str.trim().split(/\s+/)
-                : str.split(args[0]!.kind === "str" ? args[0]!.value : formatPyValue(args[0]!));
+          signature: takes(0, 2, { sep: 0, maxsplit: 1 }),
+          call: ([separator = PY_NONE, limit = pyInt(-1)], _k, _v, l) => {
+            if (separator.kind !== "none" && (separator.kind !== "str" || separator.value === "")) {
+              throw new PyRuntimeError("split() erwartet ein Trennzeichen, das nicht leer ist.", l);
+            }
+            const parts = splitText(
+              str,
+              separator.kind === "none" ? null : separator.value,
+              toIndex(limit, l, "maxsplit"),
+            );
             if (parts.length > MAX_COLLECTION_SIZE) {
               throw new PyRuntimeLimitError("memory_limit", `Liste überschreitet ${MAX_COLLECTION_SIZE} Elemente.`, l);
             }
@@ -1982,6 +2120,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "str.join",
+          signature: takes(1),
           call: (args, _k, _v, l) => {
             const items = materializeIterable(args[0] ?? PY_NONE, l);
             const strs: string[] = [];
@@ -2015,90 +2154,59 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "str.replace",
-          call: (args, _k, _v, l) => {
-            if (args.length < 2 || args[0]!.kind !== "str" || args[1]!.kind !== "str") {
+          signature: takes(2, 3, { count: 2 }),
+          call: ([oldText, newText, count = pyInt(-1)], _k, _v, l) => {
+            if (oldText?.kind !== "str" || newText?.kind !== "str") {
               throw new PyRuntimeError("replace(alt, neu) erwartet zwei Zeichenketten.", l);
             }
-            const oldStr = args[0]!.value;
-            const newStr = args[1]!.value;
-            if (oldStr.length === 0) {
-              const projected = str.length + (str.length + 1) * newStr.length;
-              if (projected > MAX_STRING_LENGTH) {
-                throw new PyRuntimeLimitError(
-                  "memory_limit",
-                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-                  l,
-                );
-              }
-              let out = newStr;
-              for (let i = 0; i < str.length; i++) {
-                out += str[i]! + newStr;
-              }
-              return pyStr(out, l);
+            const parts = splitForReplace(str, oldText.value, toIndex(count, l, "Anzahl"));
+            const replaced = parts.length - 1;
+            if (str.length + replaced * (newText.value.length - oldText.value.length) > MAX_STRING_LENGTH) {
+              throw new PyRuntimeLimitError(
+                "memory_limit",
+                `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                l,
+              );
             }
-            const parts: string[] = [];
-            let resultLen = 0;
-            let pos = 0;
-            while (true) {
-              const idx = str.indexOf(oldStr, pos);
-              if (idx === -1) {
-                const tail = str.slice(pos);
-                resultLen += tail.length;
-                if (resultLen > MAX_STRING_LENGTH) {
-                  throw new PyRuntimeLimitError(
-                    "memory_limit",
-                    `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-                    l,
-                  );
-                }
-                parts.push(tail);
-                break;
-              }
-              const chunk = str.slice(pos, idx);
-              resultLen += chunk.length + newStr.length;
-              if (resultLen > MAX_STRING_LENGTH) {
-                throw new PyRuntimeLimitError(
-                  "memory_limit",
-                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-                  l,
-                );
-              }
-              parts.push(chunk, newStr);
-              pos = idx + oldStr.length;
-            }
-            return pyStr(parts.join(""), l);
+            return pyStr(parts.join(newText.value), l);
           },
         };
       case "startswith":
-        return {
-          kind: "builtin",
-          name: "str.startswith",
-          call: (args, _k, _v, l) => {
-            if (args[0]?.kind !== "str") throw new PyRuntimeError("startswith() erwartet eine Zeichenkette.", l);
-            return pyBool(str.startsWith(args[0].value));
-          },
-        };
+        return this.searchMethod(str, attr, (part, wanted) => pyBool(part?.startsWith(wanted) ?? false));
       case "endswith":
-        return {
-          kind: "builtin",
-          name: "str.endswith",
-          call: (args, _k, _v, l) => {
-            if (args[0]?.kind !== "str") throw new PyRuntimeError("endswith() erwartet eine Zeichenkette.", l);
-            return pyBool(str.endsWith(args[0].value));
-          },
-        };
+        return this.searchMethod(str, attr, (part, wanted) => pyBool(part?.endsWith(wanted) ?? false));
       case "find":
-        return {
-          kind: "builtin",
-          name: "str.find",
-          call: (args, _k, _v, l) => {
-            if (args[0]?.kind !== "str") throw new PyRuntimeError("find() erwartet eine Zeichenkette.", l);
-            return pyInt(str.indexOf(args[0].value));
-          },
-        };
+        return this.searchMethod(str, attr, (part, wanted, offset) => {
+          const found = part?.indexOf(wanted) ?? -1;
+          return pyInt(found === -1 ? -1 : offset + found);
+        });
       default:
         return undefined;
     }
+  }
+
+  /** `text.find(wanted, start, end)` and its relatives; `part` is `null` if the range is empty. */
+  private searchMethod(
+    str: string,
+    name: string,
+    search: (part: string | null, wanted: string, offset: number) => PyValue,
+  ): PyValue {
+    return {
+      kind: "builtin",
+      name: `str.${name}`,
+      signature: takes(1, 3),
+      call: ([wanted, start, end], _k, _v, l) => {
+        if (wanted?.kind !== "str") {
+          throw new PyRuntimeError(`${name}() erwartet eine Zeichenkette.`, l);
+        }
+        const range = searchRange(
+          str,
+          toOptionalIndex(start, l, "Start"),
+          toOptionalIndex(end, l, "Ende"),
+        );
+        return search(range?.part ?? null, wanted.value, range?.offset ?? 0);
+      },
+    };
   }
 
   private getListMethod(items: PyValue[], attr: string): PyValue | undefined {
@@ -2107,6 +2215,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.append",
+          signature: takes(1),
           call: (args, _k, _v, l) => {
             if (items.length >= MAX_COLLECTION_SIZE) {
               throw new PyRuntimeLimitError("memory_limit", `Liste überschreitet ${MAX_COLLECTION_SIZE} Elemente.`, l);
@@ -2119,10 +2228,11 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.pop",
+          signature: takes(0, 1),
           call: (args, _k, _v, l) => {
             if (items.length === 0) throw new PyRuntimeError("pop() auf leerer Liste.", l);
             if (args.length === 0) return items.pop()!;
-            let idx = toInt(args[0]!, l, "Index");
+            let idx = toIndex(args[0]!, l, "Index");
             if (idx < 0) idx += items.length;
             if (idx < 0 || idx >= items.length) throw new PyRuntimeError("Listen-Index außerhalb des Bereichs.", l);
             return items.splice(idx, 1)[0]!;
@@ -2132,6 +2242,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.extend",
+          signature: takes(1),
           call: (args, _k, _v, l) => {
             const extra = materializeIterable(args[0] ?? PY_NONE, l);
             if (items.length + extra.length > MAX_COLLECTION_SIZE) {
@@ -2145,6 +2256,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.clear",
+          signature: takes(0),
           call: () => {
             items.length = 0;
             return PY_NONE;
@@ -2154,12 +2266,14 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.copy",
+          signature: takes(0),
           call: () => ({ kind: "list", items: items.slice() }),
         };
       case "reverse":
         return {
           kind: "builtin",
           name: "list.reverse",
+          signature: takes(0),
           call: () => {
             items.reverse();
             return PY_NONE;
@@ -2169,10 +2283,11 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.sort",
-          call: (_args, kwargs, _v, l) => {
-            const rev = kwargs.get("reverse");
-            const desc = rev !== undefined && isTruthy(rev);
-            items.sort((a, b) => (desc ? -1 : 1) * pyCompareOrder(a, b, l));
+          signature: takes(0, 0, { key: null, reverse: null }),
+          call: (_args, kwargs, vm, l) => {
+            const sorted = vm.sortValues(items, kwargs, l);
+            items.length = 0;
+            for (const item of sorted) items.push(item);
             return PY_NONE;
           },
         };
@@ -2190,18 +2305,21 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "dict.keys",
+          signature: takes(0),
           call: () => ({ kind: "list", items: Array.from(entries.values(), (e) => e.key) }),
         };
       case "values":
         return {
           kind: "builtin",
           name: "dict.values",
+          signature: takes(0),
           call: () => ({ kind: "list", items: Array.from(entries.values(), (e) => e.value) }),
         };
       case "items":
         return {
           kind: "builtin",
           name: "dict.items",
+          signature: takes(0),
           call: () => ({
             kind: "list",
             items: Array.from(entries.values(), (e) => ({ kind: "tuple", items: [e.key, e.value] })),
@@ -2211,6 +2329,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "dict.get",
+          signature: takes(1, 2),
           call: (args, _k, _v, l) => {
             const key = args[0] ?? PY_NONE;
             const found = entries.get(dictKeyString(key, l));
@@ -2221,6 +2340,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "dict.pop",
+          signature: takes(1, 2),
           call: (args, _k, _v, l) => {
             const key = args[0] ?? PY_NONE;
             const k = dictKeyString(key, l);
@@ -2230,13 +2350,14 @@ class PythonVm {
               return found.value;
             }
             if (args.length >= 2) return args[1]!;
-            throw new PyRuntimeError(`Schlüssel ${formatPyValue(key, true)} nicht im Wörterbuch.`, l);
+            throw new PyRuntimeError(`Schlüssel ${formatPyValue(key, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch.`, l);
           },
         };
       case "clear":
         return {
           kind: "builtin",
           name: "dict.clear",
+          signature: takes(0),
           call: () => {
             entries.clear();
             return PY_NONE;
@@ -2249,57 +2370,62 @@ class PythonVm {
 
   private createBuiltins(): Map<string, PyValue> {
     const map = new Map<string, PyValue>();
-    const def = (name: string, call: PyBuiltinHandler) => {
-      map.set(name, { kind: "builtin", name, call });
+    const def = (name: string, signature: BuiltinSignature, call: PyBuiltinHandler) => {
+      map.set(name, { kind: "builtin", name, signature, call });
     };
 
-    def("print", (args, kwargs, vm, line) => {
-      const sepVal = kwargs.get("sep");
-      const endVal = kwargs.get("end");
-      const sep = sepVal !== undefined && sepVal.kind === "str" ? sepVal.value : " ";
-      const end = endVal !== undefined && endVal.kind === "str" ? endVal.value : "\n";
-      const text = args.map((a) => formatPyValue(a, false)).join(sep) + end;
-      vm.appendStdout(text, line);
+    // The output is always visible at once, so `flush` needs no work.
+    const printSignature = takes(0, Infinity, { sep: null, end: null, flush: null });
+    def("print", printSignature, (args, kwargs, vm, line) => {
+      const textOption = (name: string, standard: string): string => {
+        const value = kwargs.get(name) ?? PY_NONE;
+        if (value.kind === "none") return standard;
+        if (value.kind === "str") return value.value;
+        throw new PyRuntimeError(
+          `print() erwartet für '${name}' eine Zeichenkette, aber Typ '${pyTypeName(value)}' erhalten.`,
+          line,
+        );
+      };
+      const sep = textOption("sep", " ");
+      const end = textOption("end", "\n");
+      let text = "";
+      for (let i = 0; i < args.length && text.length <= MAX_STDOUT_BYTES; i++) {
+        text += (i > 0 ? sep : "") + formatPyValue(args[i]!, false, MAX_STDOUT_BYTES);
+      }
+      vm.appendStdout(text + end, line);
       return PY_NONE;
     });
 
-    def("input", (args, kwargs, vm, line) => {
-      if (args.length > 1 || kwargs.size > 0) {
-        throw new PyRuntimeError("input() erwartet höchstens 1 Argument.", line);
-      }
-      const prompt = args.length === 1 ? formatPyValue(args[0]!, false) : "";
+    def("input", takes(0, 1), (args, _k, vm, line) => {
+      const prompt = args.length === 1 ? formatPyValue(args[0]!, false, MAX_STDOUT_BYTES) : "";
       if (prompt.length > 0) {
         vm.appendStdout(prompt, line);
       }
       return vm.readStdinLine(prompt, line);
     });
 
-    def("range", (args, _k, _vm, line) => {
+    def("range", takes(1, 3), (args, _k, _vm, line) => {
       if (args.length === 1) {
-        return createRangeValue(0, toInt(args[0]!, line, "range-Ende"), 1, line);
+        return createRangeValue(0, toIndex(args[0]!, line, "range-Ende"), 1, line);
       }
       if (args.length === 2) {
         return createRangeValue(
-          toInt(args[0]!, line, "range-Start"),
-          toInt(args[1]!, line, "range-Ende"),
+          toIndex(args[0]!, line, "range-Start"),
+          toIndex(args[1]!, line, "range-Ende"),
           1,
           line,
         );
       }
-      if (args.length === 3) {
-        return createRangeValue(
-          toInt(args[0]!, line, "range-Start"),
-          toInt(args[1]!, line, "range-Ende"),
-          toInt(args[2]!, line, "range-Schrittweite"),
-          line,
-        );
-      }
-      throw new PyRuntimeError("range() erwartet 1 bis 3 Argumente.", line);
+      return createRangeValue(
+        toIndex(args[0]!, line, "range-Start"),
+        toIndex(args[1]!, line, "range-Ende"),
+        toIndex(args[2]!, line, "range-Schrittweite"),
+        line,
+      );
     });
 
-    def("len", (args, _k, _vm, line) => {
-      const obj = args[0];
-      if (!obj) throw new PyRuntimeError("len() erwartet genau 1 Argument.", line);
+    def("len", takes(1), (args, _k, _vm, line) => {
+      const obj = args[0]!;
       if (obj.kind === "list" || obj.kind === "tuple") return pyInt(obj.items.length);
       if (obj.kind === "str") return pyInt(obj.value.length);
       if (obj.kind === "dict") return pyInt(obj.entries.size);
@@ -2307,35 +2433,17 @@ class PythonVm {
       throw new PyRuntimeError(`Objekt vom Typ '${pyTypeName(obj)}' hat keine Länge.`, line);
     });
 
-    def("abs", (args, _k, _vm, line) => {
-      const v = args[0];
-      if (!v) throw new PyRuntimeError("abs() erwartet 1 Argument.", line);
+    def("abs", takes(1), (args, _k, _vm, line) => {
+      const v = args[0]!;
       const n = toNumber(v, line);
       return pyNum(Math.abs(n), v.kind === "float");
     });
 
-    def("min", (args, _k, _vm, line) => {
-      const items = args.length === 1 ? materializeIterable(args[0]!, line) : args;
-      if (items.length === 0) throw new PyRuntimeError("min() auf leerer Sequenz.", line);
-      let best = items[0]!;
-      for (let i = 1; i < items.length; i++) {
-        if (pyCompareOrder(items[i]!, best, line) < 0) best = items[i]!;
-      }
-      return best;
-    });
+    const extremeSignature = takes(1, Infinity, { key: null, default: null });
+    def("min", extremeSignature, (args, kwargs, vm, line) => vm.extremeValue("min", -1, args, kwargs, line));
+    def("max", extremeSignature, (args, kwargs, vm, line) => vm.extremeValue("max", 1, args, kwargs, line));
 
-    def("max", (args, _k, _vm, line) => {
-      const items = args.length === 1 ? materializeIterable(args[0]!, line) : args;
-      if (items.length === 0) throw new PyRuntimeError("max() auf leerer Sequenz.", line);
-      let best = items[0]!;
-      for (let i = 1; i < items.length; i++) {
-        if (pyCompareOrder(items[i]!, best, line) > 0) best = items[i]!;
-      }
-      return best;
-    });
-
-    def("sum", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("sum() erwartet mindestens 1 Argument.", line);
+    def("sum", takes(1, 2, { start: 1 }), (args, _k, _vm, line) => {
       const items = materializeIterable(args[0]!, line);
       let acc = args[1] !== undefined ? toNumber(args[1], line) : 0;
       let isFloat = args[1]?.kind === "float";
@@ -2346,27 +2454,32 @@ class PythonVm {
       return pyNum(acc, isFloat);
     });
 
-    def("round", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("round() erwartet mindestens 1 Argument.", line);
+    def("round", takes(1, 2, { number: 0, ndigits: 1 }), (args, _k, _vm, line) => {
       const n = toNumber(args[0]!, line);
       if (args.length === 1 || args[1]!.kind === "none") {
         return pyInt(Math.round(n));
       }
-      const digits = toInt(args[1]!, line, "Nachkommastellen");
+      const digits = toIndex(args[1]!, line, "Zahl der Nachkommastellen");
       const factor = 10 ** digits;
       return pyFloat(Math.round(n * factor) / factor);
     });
 
-    def("int", (args, _k, _vm, line) => {
+    def("int", takes(0, 2, { base: 1 }), (args, _k, _vm, line) => {
       if (args.length === 0) return pyInt(0);
       const v = args[0]!;
+      if (args.length === 2 && v.kind !== "str") {
+        throw new PyRuntimeError("int() mit Basis erwartet eine Zeichenkette.", line);
+      }
       if (v.kind === "int") return v;
       if (v.kind === "float") return pyInt(Math.trunc(v.value));
       if (v.kind === "bool") return pyInt(v.value ? 1 : 0);
       if (v.kind === "str") {
-        const base = args[1] !== undefined ? toInt(args[1], line, "Basis") : 10;
-        const parsed = Number.parseInt(v.value.trim(), base);
-        if (Number.isNaN(parsed)) {
+        const base = args[1] !== undefined ? toIndex(args[1], line, "Basis") : 10;
+        if (base < 2 || base > 36) {
+          throw new PyRuntimeError("Die Basis von int() muss zwischen 2 und 36 liegen.", line);
+        }
+        const parsed = parsePythonInt(v.value, base);
+        if (parsed === null) {
           throw new PyRuntimeError(`Kann '${v.value}' nicht in int umwandeln.`, line);
         }
         return pyInt(parsed);
@@ -2374,14 +2487,14 @@ class PythonVm {
       throw new PyRuntimeError(`int() unterstützt Typ '${pyTypeName(v)}' nicht.`, line);
     });
 
-    def("float", (args, _k, _vm, line) => {
+    def("float", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return pyFloat(0);
       const v = args[0]!;
       if (v.kind === "float" || v.kind === "int") return pyFloat(v.value);
       if (v.kind === "bool") return pyFloat(v.value ? 1 : 0);
       if (v.kind === "str") {
-        const parsed = Number(v.value.trim());
-        if (!Number.isFinite(parsed)) {
+        const parsed = parsePythonFloat(v.value);
+        if (parsed === null) {
           throw new PyRuntimeError(`Kann '${v.value}' nicht in float umwandeln.`, line);
         }
         return pyFloat(parsed);
@@ -2389,31 +2502,43 @@ class PythonVm {
       throw new PyRuntimeError(`float() unterstützt Typ '${pyTypeName(v)}' nicht.`, line);
     });
 
-    def("str", (args, _k, _vm, line) => {
+    def("str", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "str", value: "" };
       return pyStr(formatPyValue(args[0]!, false), line);
     });
 
-    def("bool", (args) => {
+    def("bool", takes(0, 1), (args) => {
       if (args.length === 0) return PY_FALSE;
       return pyBool(isTruthy(args[0]!));
     });
 
-    def("list", (args, _k, _vm, line) => {
+    def("list", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "list", items: [] };
       return { kind: "list", items: materializeIterable(args[0]!, line) };
     });
 
-    def("tuple", (args, _k, _vm, line) => {
+    def("tuple", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "tuple", items: [] };
       return { kind: "tuple", items: materializeIterable(args[0]!, line) };
     });
 
-    def("dict", (args, kwargs, _vm, line) => {
+    def("dict", takes(0, 1, "any"), (args, kwargs, _vm, line) => {
       const entries = new Map<string, { key: PyValue; value: PyValue }>();
-      if (args.length > 0 && args[0]!.kind === "dict") {
-        for (const [k, v] of args[0]!.entries) {
+      const source = args[0];
+      if (source?.kind === "dict") {
+        for (const [k, v] of source.entries) {
           entries.set(k, { key: v.key, value: v.value });
+        }
+      } else if (source !== undefined) {
+        for (const pair of materializeIterable(source, line)) {
+          const items = materializeIterable(pair, line);
+          if (items.length !== 2) {
+            throw new PyRuntimeError(
+              `dict() erwartet Paare aus Schlüssel und Wert, aber ein Eintrag hat die Länge ${items.length}.`,
+              line,
+            );
+          }
+          entries.set(dictKeyString(items[0]!, line), { key: items[0]!, value: items[1]! });
         }
       }
       for (const [k, v] of kwargs) {
@@ -2423,25 +2548,19 @@ class PythonVm {
       return { kind: "dict", entries };
     });
 
-    def("sorted", (args, kwargs, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("sorted() erwartet 1 Argument.", line);
-      const items = materializeIterable(args[0]!, line);
-      const rev = kwargs.get("reverse");
-      const desc = rev !== undefined && isTruthy(rev);
-      items.sort((a, b) => (desc ? -1 : 1) * pyCompareOrder(a, b, line));
-      return { kind: "list", items };
-    });
+    def("sorted", takes(1, 1, { key: null, reverse: null }), (args, kwargs, vm, line) => ({
+      kind: "list",
+      items: vm.sortValues(materializeIterable(args[0]!, line), kwargs, line),
+    }));
 
-    def("reversed", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("reversed() erwartet 1 Argument.", line);
+    def("reversed", takes(1), (args, _k, _vm, line) => {
       const items = materializeIterable(args[0]!, line);
       items.reverse();
       return { kind: "list", items };
     });
 
-    def("enumerate", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("enumerate() erwartet mindestens 1 Argument.", line);
-      const start = args[1] !== undefined ? toInt(args[1], line, "Startwert") : 0;
+    def("enumerate", takes(1, 2, { iterable: 0, start: 1 }), (args, _k, _vm, line) => {
+      const start = args[1] !== undefined ? toIndex(args[1], line, "Startwert") : 0;
       const items = materializeIterable(args[0]!, line);
       return {
         kind: "list",
@@ -2449,7 +2568,7 @@ class PythonVm {
       };
     });
 
-    def("zip", (args, _k, _vm, line) => {
+    def("zip", takes(0, Infinity), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "list", items: [] };
       const lists = args.map((a) => materializeIterable(a, line));
       const minLen = Math.min(...lists.map((l) => l.length));
@@ -2460,15 +2579,15 @@ class PythonVm {
       return { kind: "list", items: out };
     });
 
-    def("chr", (args, _k, _vm, line) => {
-      const code = toInt(args[0] ?? PY_NONE, line, "Zeichencode");
+    def("chr", takes(1), (args, _k, _vm, line) => {
+      const code = toIndex(args[0]!, line, "Zeichencode");
       if (code < 0 || code > 0x10ffff) {
         throw new PyRuntimeError(`chr() Argument ${code} außerhalb des Unicode-Bereichs.`, line);
       }
       return { kind: "str", value: String.fromCodePoint(code) };
     });
 
-    def("ord", (args, _k, _vm, line) => {
+    def("ord", takes(1), (args, _k, _vm, line) => {
       const s = args[0];
       if (s?.kind !== "str" || Array.from(s.value).length !== 1) {
         throw new PyRuntimeError("ord() erwartet genau ein Zeichen.", line);
@@ -2476,11 +2595,10 @@ class PythonVm {
       return pyInt(s.value.codePointAt(0)!);
     });
 
-    def("type", (args, _k, _vm, line) => {
-      const v = args[0];
-      if (!v) throw new PyRuntimeError("type() erwartet 1 Argument.", line);
-      return { kind: "str", value: `<class '${pyTypeName(v)}'>` };
-    });
+    def("type", takes(1), (args) => ({
+      kind: "str",
+      value: `<class '${pyTypeName(args[0]!)}'>`,
+    }));
 
     return map;
   }
@@ -2525,6 +2643,7 @@ class PythonVm {
       members.set(name, {
         kind: "builtin",
         name: `math.${name}`,
+        signature: takes(1),
         call: (args, _k, _vm, l) => {
           const x = toNumber(args[0] ?? PY_NONE, l, `Argument für math.${name}`);
           const res = fn(x);
@@ -2550,6 +2669,7 @@ class PythonVm {
     members.set("log", {
       kind: "builtin",
       name: "math.log",
+      signature: takes(1, 2),
       call: (args, _k, _vm, l) => {
         const x = toNumber(args[0] ?? PY_NONE, l);
         const res = args[1] !== undefined ? Math.log(x) / Math.log(toNumber(args[1], l)) : Math.log(x);
@@ -2560,11 +2680,13 @@ class PythonVm {
     members.set("atan2", {
       kind: "builtin",
       name: "math.atan2",
+      signature: takes(2),
       call: (args, _k, _vm, l) => pyFloat(Math.atan2(toNumber(args[0] ?? PY_NONE, l), toNumber(args[1] ?? PY_NONE, l))),
     });
     members.set("pow", {
       kind: "builtin",
       name: "math.pow",
+      signature: takes(2),
       call: (args, _k, _vm, l) => {
         const res = Math.pow(toNumber(args[0] ?? PY_NONE, l), toNumber(args[1] ?? PY_NONE, l));
         if (!Number.isFinite(res)) throw new PyRuntimeError("Überlauf in math.pow().", l);
@@ -2956,6 +3078,7 @@ class PythonVm {
             return m("write", (args, _k, _vm, line) => {
               anchor(line);
               const text = formatPyValue(args[0] ?? PY_NONE, false);
+              pyStr(text, line);
               const sz = args[1] !== undefined ? toNumber(args[1], line, "Schriftgröße") : 16;
               this.reserveStageMemory(textBytes(text), line);
               engine.write(text, sz);
@@ -3289,6 +3412,7 @@ class PythonVm {
               const x = toInt(args[0] ?? PY_NONE, line, "x");
               const y = toInt(args[1] ?? PY_NONE, line, "y");
               const label = args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, false);
+              if (label !== null) pyStr(label, line);
               this.reserveStageMemory(textBytes(label ?? undefined), line);
               engine.setLabel(x, y, label);
               return PY_NONE;
