@@ -909,6 +909,9 @@ export function PythonWorkspaceView({
     exitStatus !== "awaiting_input";
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const statusText =
+    exitStatusLabelDe(exitStatus) +
+    (showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : "");
   const handleRunFast = useCallback(() => {
     executePython(value, false);
   }, [executePython, value]);
@@ -2109,7 +2112,8 @@ export function PythonWorkspaceView({
         <span
           role={showRunningUi ? "status" : undefined}
           aria-live={showRunningUi ? "polite" : undefined}
-          class="oide-toolbar-meta"
+          class="oide-toolbar-meta oide-toolbar-meta--status"
+          title={showRunningUi ? undefined : statusText}
         >
           {showRunningUi ? (
             <>
@@ -2117,10 +2121,7 @@ export function PythonWorkspaceView({
               <span>Läuft… {formatElapsedDe(elapsedMs)}</span>
             </>
           ) : (
-            <>
-              {exitStatusLabelDe(exitStatus)}
-              {showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
-            </>
+            statusText
           )}
         </span>
       </div>
