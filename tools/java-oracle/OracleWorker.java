@@ -103,7 +103,8 @@ public final class OracleWorker {
       }
     }
 
-    List<String> options = List.of("--release", release, "-Xlint:none", "-Xmaxerrs", "100000");
+    // With debug information the text of a NullPointerException names the variable, as in a school IDE.
+    List<String> options = List.of("--release", release, "-Xlint:none", "-g", "-Xmaxerrs", "100000");
     JavaCompiler.CompilationTask task = compiler.getTask(null, memFm, diagnostics, options, null, sources);
     boolean compiled = Boolean.TRUE.equals(task.call());
 

@@ -129,7 +129,7 @@ describe("PR #29 Full-Stack Curriculum & Cross-Engine E2E Suite", () => {
 
     try {
       const userFiles = [{ uri: "ws:///InstaHubReport.java", source: javaSource }];
-      const allFiles = [...getDatabaseStdlibSources(userFiles), ...userFiles];
+      const allFiles = [...getDatabaseStdlibSources(), ...userFiles];
       const execResult = compileAndRunJava(allFiles, { databasePort: dbPort });
 
       expect(execResult.compiled).toBe(true);

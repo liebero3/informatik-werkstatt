@@ -70,6 +70,7 @@ import {
   extractSourcePreviewLines,
   formatJavaFileName,
   getJavaDebugStagePackets,
+  getJavaDebugStderr,
   getJavaDebugStdout,
   isJavaDebugSessionCurrent,
   resolveJavaBreakpointLine,
@@ -264,12 +265,6 @@ export function buildJavaExtraFiles(
     extras.push({ uri, source: file.content });
   }
   return extras;
-}
-
-function resolveStepLocation(rec: DebugStepRecord | undefined): SourceLocation | null {
-  return rec !== undefined && rec.uri !== null && rec.line !== null
-    ? { uri: rec.uri, line: rec.line }
-    : null;
 }
 
 const PROGRAM_CHANGED_NOTICE_DE = "Programm geändert. Bitte den Debugger neu starten.";
@@ -1030,7 +1025,7 @@ export function JavaWorkspaceView({
         setStdout(started.stdout);
         setStderr(started.stderr);
         setTrap(started.trap);
-        setTrapLocation(resolveStepLocation(started.session?.steps[0]));
+        setTrapLocation(started.session?.steps[0]?.trapLocation ?? null);
         setExitStatus(started.exitStatus);
         setLastSteps(started.session?.steps[0]?.vmStepIndex ?? 0);
 
@@ -1225,8 +1220,9 @@ export function JavaWorkspaceView({
     setDebugStepRev((r) => r + 1);
     setDebugNotice(null);
     setStdout(getJavaDebugStdout(session, rec));
+    setStderr(getJavaDebugStderr(session, rec));
     setTrap(rec.trap);
-    setTrapLocation(resolveStepLocation(rec));
+    setTrapLocation(rec.trapLocation);
     showDebugFile(rec);
     setLastSteps(rec.vmStepIndex);
     setExitStatus(rec.trap !== null ? "trap" : "ok");
@@ -1855,7 +1851,7 @@ export function JavaWorkspaceView({
               {trapLocation !== null
                 ? ` in ${formatJavaFileName(trapLocation.uri)}, Zeile ${trapLocation.line}`
                 : ""}{" "}
-              ({trap.kind}):
+              ({trap.kind}){trap.message !== "" ? ":" : ""}
             </strong>{" "}
             {trap.message}
           </div>
