@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { expect, test, type Page, type Request } from "@playwright/test";
+import { expect, test, type BrowserContext, type Page, type Request } from "@playwright/test";
 import { assertZeroBrowserStorage } from "./helpers";
 import {
   SAVE_URL,
@@ -31,6 +31,15 @@ async function endSession(page: Page, request: Request): Promise<string> {
 
 const nextSave = (page: Page) =>
   page.waitForRequest((request) => SAVE_URL.test(request.url()) && request.method() === "PUT");
+
+async function openSharedCockpit(context: BrowserContext): Promise<Page> {
+  const cockpit = await context.newPage();
+  await cockpit.goto("/cockpit");
+  await cockpit.getByLabel(/Gemeinsames Gerät/).check();
+  await cockpit.getByRole("button", { name: /Dev-Login/ }).first().click();
+  await expect(cockpit.locator(".oide-ctrl-user-name")).toBeVisible();
+  return cockpit;
+}
 
 /** Signs in on a shared device in this tab and empties the device. */
 async function wipeDevice(other: Page): Promise<void> {
@@ -156,11 +165,7 @@ test.describe("Signing out in one tab", () => {
   test("empties every tab of a shared device", async ({ page, context }) => {
     const { request } = await openAndSave(page, { sharedDevice: true });
     const { authorization = "" } = await request.allHeaders();
-    const cockpit = await context.newPage();
-    await cockpit.goto("/cockpit");
-    await cockpit.getByLabel(/Gemeinsames Gerät/).check();
-    await cockpit.getByRole("button", { name: /Dev-Login/ }).first().click();
-    await expect(cockpit.locator(".oide-ctrl-user-name")).toBeVisible();
+    const cockpit = await openSharedCockpit(context);
     await wipeDevice(await context.newPage());
 
     await expect(loginBox(page)).toBeVisible();
@@ -214,6 +219,8 @@ test.describe("Signing out in one tab", () => {
     context,
   }) => {
     await openAndSave(page, { sharedDevice: true });
+    const cockpit = await openSharedCockpit(context);
+    await cockpit.route("**/auth/logout", (route) => route.fulfill({ status: 500 }));
     let answerLogout = () => {};
     const answered = new Promise<void>((resolve) => (answerLogout = resolve));
     await page.route("**/auth/logout", async (route) => {
@@ -228,6 +235,8 @@ test.describe("Signing out in one tab", () => {
     await expect(page.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
     await expect(loginBox(page)).toBeVisible();
     await expect(page.getByText(CLEARED_DE)).toHaveCount(0);
+    await expect(cockpit.getByRole("alert")).toContainText("Abmelden hat nicht geklappt");
+    await expect(cockpit.getByRole("region", { name: "Anmeldung Lehrkraft" })).toBeVisible();
   });
 
   test("works where the browser refuses to connect the tabs", async ({ page }) => {

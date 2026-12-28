@@ -288,11 +288,13 @@ export class AuthClient {
     }
 
     const shownUserId = this.principal?.userId;
-    const response = await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      credentials: "include",
-    });
+    const response = await retryOutage(() =>
+      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        credentials: "include",
+      }),
+    );
     if (!response.ok) {
       throw new AuthClientError(
         `No session to sign in with (HTTP ${response.status})`,
@@ -328,10 +330,20 @@ export class AuthClient {
       return false;
     }
     if (sentAs === this.principal) {
-      this.setSessionEnd("expired");
+      this.setSessionEnd(this.sessionEnd ?? "expired");
       return false;
     }
     return sentAs.userId === this.principal?.userId;
+  }
+
+  /**
+   * To be called when somebody else may have signed in with the cookie that this page relies on.
+   * It sends nothing more until `signInAgain(null)` finds its own account there.
+   */
+  reportOtherAccount(): void {
+    if (this.principal !== null && this.accessToken === null) {
+      this.setSessionEnd("other_account");
+    }
   }
 
   /**
@@ -456,11 +468,12 @@ export class AuthClient {
 
   /**
    * Sends a request again once if it was refused because of an outdated CSRF token.
-   * `send` has to call `buildAuthHeaders` each time. While the cookie belongs to another account,
-   * nothing is sent: the answer would show here what is not for this one.
+   * `send` has to call `buildAuthHeaders` each time. After the session has ended, nothing is sent:
+   * the cookie may belong to another account, and the answer would show here what is not for this
+   * one.
    */
   async sendWithCurrentCsrfToken(send: () => Promise<Response>): Promise<Response> {
-    if (this.sessionEnd === "other_account") {
+    if (this.sessionEnd !== null) {
       return new Response(null, { status: 401 });
     }
     const { csrfToken } = this;

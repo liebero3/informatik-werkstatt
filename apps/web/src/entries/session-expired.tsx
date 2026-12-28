@@ -6,6 +6,7 @@ import {
   PAGE_ID,
   announceCookieLogin,
   canReachOtherTabs,
+  followCookieLogin,
   listenToOtherTabs,
   tellOtherTabs,
   type TabMessage,
@@ -148,18 +149,7 @@ export function useAccountTabs(options: AccountTabsOptions): SessionEnd | null {
         latest.current.onSignedOut(message.isWipe);
         return;
       }
-      const state = authClient.getState();
-      if (state.principal === null || state.hasBearerToken) {
-        return;
-      }
-      const mayHaveChangedCookie =
-        message.kind === "signed-in"
-          ? state.sessionEnd !== null || message.userId !== state.principal.userId
-          : // The login of another page may have put somebody else into the cookie.
-            message.kind === "login-finished" && message.code === null;
-      if (mayHaveChangedCookie) {
-        void authClient.signInAgain(null).catch(() => {});
-      }
+      followCookieLogin(authClient, message);
     });
     return () => {
       stopFollowing();

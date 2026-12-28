@@ -65,6 +65,25 @@ export function listenToOtherTabs(onMessage: (message: TabMessage) => void): () 
   return () => channel.close();
 }
 
+/** Notices when another tab signs somebody in with the cookie that this page relies on. */
+export function followCookieLogin(authClient: AuthClient, message: TabMessage): void {
+  const { principal, hasBearerToken, sessionEnd } = authClient.getState();
+  if (principal === null || hasBearerToken) {
+    return;
+  }
+  if (message.kind === "signed-in") {
+    if (message.userId !== principal.userId) {
+      authClient.reportOtherAccount();
+    } else if (sessionEnd === null) {
+      return;
+    }
+  } else if (message.kind !== "login-finished" || message.code !== null) {
+    return;
+  }
+  // If the server cannot be reached, everything stays as it is.
+  void authClient.signInAgain(null).catch(() => {});
+}
+
 /** Tells the other tabs whose session the cookie keeps as soon as this page learns it. */
 export function announceCookieLogin(authClient: AuthClient): () => void {
   let announced: string | null = null;

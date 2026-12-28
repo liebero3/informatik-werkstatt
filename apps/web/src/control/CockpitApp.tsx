@@ -65,7 +65,12 @@ import {
 import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
 import { formatIdeRoute } from "../entries/ide-router.js";
-import { announceCookieLogin, listenToOtherTabs, tellOtherTabs } from "../account-tabs.js";
+import {
+  announceCookieLogin,
+  followCookieLogin,
+  listenToOtherTabs,
+  tellOtherTabs,
+} from "../account-tabs.js";
 import {
   CONNECTION_LOST_DE,
   buildSchoolLoginHref,
@@ -185,6 +190,7 @@ function reportFailure(
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   /** Until the first answer about the session, the page does not ask to sign in. */
   const [authPending, setAuthPending] = useState<boolean>(true);
   const [signInMessage, setSignInMessage] = useState<SignInMessage | null>(null);
@@ -194,6 +200,7 @@ export function CockpitApp() {
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
       setPrincipal(state.principal);
+      setSessionExpired(state.sessionEnd !== null);
       if (state.principal !== null) {
         setSignInMessage(null);
         setSharedDeviceChecked(state.principal.sharedDevice);
@@ -241,13 +248,16 @@ export function CockpitApp() {
   useEffect(() => keepLinksSignedIn(authClient), [authClient]);
   useEffect(() => announceCookieLogin(authClient), [authClient]);
 
-  const handleLogout = () => {
-    // A reload may find a session in the cookie that is still to be ended.
-    window.history.replaceState(null, "");
-    tellOtherTabs({ kind: "signed-out", isWipe: false });
+  /** `isFollowing`: another tab has signed this browser out, only this page is left. */
+  const handleLogout = (isFollowing: boolean) => {
+    if (!isFollowing) {
+      // A reload may find a session in the cookie that is still to be ended.
+      window.history.replaceState(null, "");
+      tellOtherTabs({ kind: "signed-out", isWipe: false });
+    }
     // The iPad app still keeps the token of the IDE for saving in the background.
     new NativeHostAdapter().setAuthToken(null);
-    void authClient.logout().then(
+    void (isFollowing ? authClient.followLogout() : authClient.logout()).then(
       () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
       () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
     );
@@ -265,6 +275,7 @@ export function CockpitApp() {
       onClearSignInMessage={() => setSignInMessage(null)}
       sharedDeviceChecked={sharedDeviceChecked}
       onSharedDeviceChange={setSharedDeviceChecked}
+      sessionExpired={sessionExpired}
       onLogout={handleLogout}
     />
   );
@@ -287,7 +298,9 @@ interface AccountCockpitProps {
   /** While somebody is signed in: whether the session is one for a shared device. */
   readonly sharedDeviceChecked: boolean;
   readonly onSharedDeviceChange: (checked: boolean) => void;
-  readonly onLogout: () => void;
+  /** The page keeps its content, but nothing can be loaded or saved until signing in again. */
+  readonly sessionExpired: boolean;
+  readonly onLogout: (isFollowing: boolean) => void;
 }
 
 function AccountCockpit({
@@ -298,6 +311,7 @@ function AccountCockpit({
   onClearSignInMessage,
   sharedDeviceChecked,
   onSharedDeviceChange,
+  sessionExpired,
   onLogout,
 }: AccountCockpitProps) {
   const userId = principal?.userId ?? null;
@@ -330,7 +344,6 @@ function AccountCockpit({
     }
   };
   const grading = useGradingState();
-  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   const [openHelpCount, setOpenHelpCount] = useState<number>(0);
   // The open editor survives switching tabs or courses, so nothing typed gets lost.
   const [editing, setEditing] = useState<{
@@ -486,12 +499,8 @@ function AccountCockpit({
           credentials: authClient.getCredentialsMode(),
         });
       });
-      if (
-        (await isSignInOver(res)) &&
-        // A late answer to an earlier sign-in says nothing about the current one.
-        authClient.getPrincipal() === sentAs
-      ) {
-        setSessionExpired(true);
+      if (await isSignInOver(res)) {
+        authClient.reportUnauthorized(sentAs);
       }
       return res;
     },
@@ -763,8 +772,7 @@ function AccountCockpit({
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
   useEffect(() => {
-    // Signing in again brings another principal object. Nothing else ends an expired session.
-    setSessionExpired(false);
+    // Signing in again brings another principal object.
     setErrorMsg(null);
     if (principal === null) {
       return;
@@ -844,11 +852,10 @@ function AccountCockpit({
     if (principal === null) {
       return;
     }
-    void authClient.endOwnSession();
     if (isWipe || sharedDeviceChecked || !hasUnsavedInput()) {
-      authClient.clearSession();
+      onLogout(true);
     } else {
-      setSessionExpired(true);
+      void authClient.endOwnSession();
     }
   };
   useEffect(
@@ -856,9 +863,11 @@ function AccountCockpit({
       listenToOtherTabs((message) => {
         if (message.kind === "signed-out") {
           followSignOutRef.current(message.isWipe);
+        } else {
+          followCookieLogin(authClient, message);
         }
       }),
-    [],
+    [authClient],
   );
 
   const confirmAccount = (nextUserId: string) =>
@@ -1401,7 +1410,7 @@ function AccountCockpit({
                     resetBeamerState();
                     setErrorMsg(null);
                     setNotice(null);
-                    onLogout();
+                    onLogout(false);
                   }}
                 >
                   Abmelden

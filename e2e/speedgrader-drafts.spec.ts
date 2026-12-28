@@ -202,12 +202,13 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await page.route("**/api/v2/**", (route) =>
       route.fallback({ headers: { ...route.request().headers(), ...teacher } }),
     );
-    // An answer to the new session is no reason to go on: the account is not checked yet.
-    const reloaded = page.waitForResponse("**/submissions?*blind=0");
+    // Nothing is asked for in the new session before its account is checked.
+    const asked: string[] = [];
+    page.on("request", (request) => asked.push(request.url()));
     await page.getByRole("button", { name: "Aktualisieren" }).click();
-    expect((await reloaded).status()).toBe(200);
     await expect(page.getByText("Abgaben werden geladen…")).toHaveCount(0);
     await expect(expired).toBeVisible();
+    expect(asked).toEqual([]);
     await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
     await expect(expired).toHaveCount(0);
     await expect(comment(page)).toHaveValue("Leerfall fehlt");

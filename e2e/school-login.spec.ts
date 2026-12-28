@@ -360,7 +360,6 @@ test.describe("School login", () => {
     ]);
     await expect(cockpitUser(other)).toHaveText("Frau Muster");
     expect(other.url()).toBe(`${base}/cockpit`);
-    await expired.getByRole("button", { name: "Weiterarbeiten" }).click();
     await expect(expired).toHaveCount(0);
     await expect(comment(page)).toHaveValue("Leerfall fehlt");
     await page.getByRole("button", { name: "Feedback speichern" }).click();
@@ -393,6 +392,34 @@ test.describe("School login", () => {
     person = TEACHER;
     await schoolLogin(page).click();
     await expectNoDraft(page);
+  });
+
+  test("the cockpit asks for nothing while another account is signed in", async ({
+    page,
+    context,
+  }) => {
+    await logInToCockpit(page);
+    test.skip(!(await hasSessionCookie(page)), "This browser keeps no secure cookie from http.");
+    await expect(inIde(page)).toBeVisible();
+    const other = await context.newPage();
+    const signInAs = async (next: typeof TEACHER) => {
+      person = next;
+      await other.goto(`${base}/api/v2/auth/oidc/login?redirectTo=/cockpit`);
+      await expect(cockpitUser(other)).toHaveText(next === TEACHER ? "Frau Muster" : "Herr Beispiel");
+    };
+    await signInAs(OTHER_TEACHER);
+    const expired = page.getByRole("alert");
+    await expect(expired).toContainText("Deine Anmeldung ist abgelaufen");
+    const asked: string[] = [];
+    page.on("request", (request) => asked.push(request.url()));
+    for (const name of ["SpeedGrader", "Hilfe"]) {
+      await page.getByRole("tab", { name }).click();
+    }
+    await expect(cockpitUser(page)).toHaveText("Frau Muster");
+    expect(asked.filter((url) => url.includes("/api/v2/"))).toEqual([]);
+
+    await signInAs(TEACHER);
+    await expect(expired).toHaveCount(0);
   });
 
   test("signing out in another tab leaves unsaved feedback waiting for its account", async ({

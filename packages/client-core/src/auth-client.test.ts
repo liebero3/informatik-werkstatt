@@ -212,6 +212,22 @@ describe("AuthClient", () => {
       expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(200);
     });
 
+    it("sends nothing either after the session has expired, and a late answer hides no other account", async () => {
+      const { client } = makeBrowser();
+      await client.fetchMe();
+      const send = vi.fn(async () => new Response(null, { status: 200 }));
+      client.reportUnauthorized(client.getPrincipal());
+      expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(401);
+      expect(send).not.toHaveBeenCalled();
+
+      client.reportOtherAccount();
+      client.reportUnauthorized(client.getPrincipal());
+      expect(client.getState().sessionEnd).toBe("other_account");
+      // The cookie still belongs to this account after all.
+      expect(await client.signInAgain(null)).toBe(true);
+      expect(client.getState().sessionEnd).toBeNull();
+    });
+
     it("does not come back when somebody signed out here in the meantime", async () => {
       const { client } = makeBrowser();
       await client.fetchMe();
@@ -411,6 +427,14 @@ describe("AuthClient", () => {
       const asked = client.fetchMe();
       await vi.runAllTimersAsync();
       expect((await asked)?.principal.userId).toBe("usr_42");
+
+      client.reportUnauthorized(client.getPrincipal());
+      fetchMock
+        .mockRejectedValueOnce(new TypeError("network down"))
+        .mockResolvedValueOnce(Response.json(me));
+      const again = client.signInAgain(null).catch(() => false);
+      await vi.runAllTimersAsync();
+      expect(await again).toBe(true);
 
       fetchMock.mockRejectedValue(new TypeError("network down"));
       const code = client.redeemOneTimeCode("code_1234567890123456").catch((err: unknown) => err);
