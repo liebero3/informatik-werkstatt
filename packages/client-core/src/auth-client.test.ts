@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AuthMeResponse, Principal, TokenExchangeResponse } from "@oide/contracts";
-import { AuthClient, AuthClientError, type AuthState } from "./auth-client.js";
+import { AuthClient, AuthClientError, type AuthState, type FetchLike } from "./auth-client.js";
 
 const SAMPLE_PRINCIPAL: Principal = {
   userId: "usr_42",
@@ -112,6 +112,180 @@ describe("AuthClient", () => {
     // Even though network failed, RAM token must be cleared.
     expect(client.getAccessToken()).toBeNull();
     expect(client.getState().status).toBe("anonymous");
+  });
+
+  describe("when another tab signed in again", () => {
+    /** The cookie session of the browser; every tab reads its CSRF token once. */
+    const makeBrowser = () => {
+      const session = { userId: "usr_42", csrfToken: "first", isOpen: true };
+      const fetchSession = async (url: string | URL | Request, init?: RequestInit) => {
+        if (!session.isOpen) {
+          return new Response(null, { status: 401 });
+        }
+        if (String(url).endsWith("/auth/me")) {
+          return Response.json({
+            principal: { ...SAMPLE_PRINCIPAL, userId: session.userId, sharedDevice: false },
+            csrfToken: session.csrfToken,
+          });
+        }
+        if (new Headers(init?.headers).get("X-CSRF-Token") !== session.csrfToken) {
+          return new Response(null, { status: 403 });
+        }
+        session.isOpen = false;
+        return new Response(null, { status: 204 });
+      };
+      return { session, client: new AuthClient({ fetch: fetchSession }) };
+    };
+
+    it("renews the CSRF token only for the same account", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      expect(await client.renewCsrfToken("first")).toBe(false);
+
+      session.csrfToken = "second";
+      expect(await client.renewCsrfToken("first")).toBe(true);
+      expect(client.getState().csrfToken).toBe("second");
+      // For another request that was still refused with the first one.
+      expect(await client.renewCsrfToken("first")).toBe(true);
+
+      Object.assign(session, { userId: "usr_43", csrfToken: "third" });
+      expect(await client.renewCsrfToken("second")).toBe(false);
+      expect(client.getState().csrfToken).toBe("second");
+      expect(client.getPrincipal()?.userId).toBe("usr_42");
+    });
+
+    it("sends a refused request again once, and only if a newer token exists", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      const sent: Array<string | undefined> = [];
+      let isPermitted = true;
+      const save = () =>
+        client.sendWithCurrentCsrfToken(async () => {
+          const token = client.buildAuthHeaders()["X-CSRF-Token"];
+          sent.push(token);
+          return new Response(null, {
+            status: isPermitted && token === session.csrfToken ? 200 : 403,
+          });
+        });
+
+      session.csrfToken = "second";
+      expect((await save()).status).toBe(200);
+      expect(sent.splice(0)).toEqual(["first", "second"]);
+
+      // The account lacks the permission; the token is current.
+      isPermitted = false;
+      expect((await save()).status).toBe(403);
+      expect(sent.splice(0)).toEqual(["second"]);
+
+      // Never in the name of somebody else who took over the browser.
+      isPermitted = true;
+      Object.assign(session, { userId: "usr_43", csrfToken: "third" });
+      expect((await save()).status).toBe(403);
+      expect(sent).toEqual(["second"]);
+    });
+
+    it("still signs the browser out", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      session.csrfToken = "second";
+      await client.logout();
+      expect(session.isOpen).toBe(false);
+      expect(client.getState().status).toBe("anonymous");
+    });
+  });
+
+  it("reports a logout that leaves the session cookie valid", async () => {
+    let logoutStatus = 500;
+    const client = new AuthClient({
+      fetch: async (url) =>
+        String(url).endsWith("/auth/me")
+          ? Response.json({ principal: SAMPLE_PRINCIPAL, csrfToken: "csrf" })
+          : new Response(null, { status: logoutStatus }),
+    });
+    await client.fetchMe();
+    await expect(client.logout()).rejects.toMatchObject({ code: "logout_failed", status: 500 });
+    expect(client.getState().status).toBe("anonymous");
+
+    // The session is gone already.
+    logoutStatus = 401;
+    await client.fetchMe();
+    await expect(client.logout()).resolves.toBeUndefined();
+  });
+
+  it("signs out the browser's cookie session, too, when the own token has ended", async () => {
+    const cookie = { isOpen: true };
+    const client = new AuthClient({
+      initialAccessToken: "oides_ended_token_123456",
+      initialPrincipal: SAMPLE_PRINCIPAL,
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (headers.has("Authorization") || init?.credentials !== "include" || !cookie.isOpen) {
+          return new Response(null, { status: 401 });
+        }
+        if (String(url).endsWith("/auth/me")) {
+          return Response.json({ principal: SAMPLE_PRINCIPAL, csrfToken: "csrf" });
+        }
+        cookie.isOpen = headers.get("X-CSRF-Token") !== "csrf";
+        return new Response(null, { status: cookie.isOpen ? 403 : 204 });
+      },
+    });
+    await client.logout();
+    expect(cookie.isOpen).toBe(false);
+    expect(client.getState().status).toBe("anonymous");
+  });
+
+  it.each([
+    { logout: 401, me: 500, result: "logout_failed" },
+    { logout: 403, me: 401, result: "done" },
+  ])("judges a logout refused with $logout by the session left ($me)", async (status) => {
+    const client = new AuthClient({
+      initialAccessToken: "oides_ended_token_123456",
+      fetch: async (url) =>
+        new Response(null, { status: String(url).endsWith("/me") ? status.me : status.logout }),
+    });
+    const result = await client.logout().then(() => "done", (err: AuthClientError) => err.code);
+    expect(result).toBe(status.result);
+  });
+
+  it("hands over a Bearer session with a code of its own, and never a cookie session", async () => {
+    const fetchMock = vi.fn<FetchLike>(async () => new Response(null, { status: 204 }));
+    const client = new AuthClient({ fetch: fetchMock });
+    expect(client.handOffSession()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    client.setAccessToken("oides_token_1234567890");
+    const code = client.handOffSession();
+    expect(code).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(client.handOffSession()).not.toBe(code);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/v2/auth/handoff");
+    expect(init).toMatchObject({ method: "POST", keepalive: true });
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer oides_token_1234567890");
+    expect(JSON.parse(String(init?.body))).toEqual({ exchangeToken: code });
+  });
+
+  it("tries a code again that the opening page was still registering", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn<FetchLike>()
+        .mockResolvedValueOnce(new Response(null, { status: 401 }))
+        .mockResolvedValueOnce(
+          Response.json({
+            accessToken: "oides_token_1234567890",
+            tokenType: "Bearer",
+            expiresAt: "2026-12-28T20:00:00.000Z",
+            principal: SAMPLE_PRINCIPAL,
+          }),
+        );
+      const client = new AuthClient({ fetch: fetchMock });
+      const exchanged = client.exchangeOneTimeCode("code_1234567890123456");
+      await vi.runAllTimersAsync();
+      await exchanged;
+      expect(client.getState().status).toBe("authenticated");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("throws AuthClientError on failed code exchange", async () => {
