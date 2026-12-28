@@ -74,8 +74,8 @@ const GENERIC_WORDS = setOf(
    schuelerin schule student studentin teacher team test user vorname von van der den dem del und and
    boolean char double int integer string text`,
 );
-/** In front of the name in a display name: "Frau Klein". */
-const TITLES = setOf("dr frau herr herrn prof team");
+/** In front of the name in a display name: "Frau Klein", "Prof. Dr. Klein". */
+const TITLE_RE = /^\s*(?:(?:dr|frau|herrn?|prof|team)(?!\p{L})[\s.]*)+/iu;
 const NAME_PARTICLES = setOf("von van der den dem del de di da zu zur al el la le ter ten o d");
 
 /** Names that are also everyday words or part of a language: alone only replaced as `Max`. */
@@ -127,7 +127,9 @@ const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([
  * any string.
  */
 const WINDOWS_PATH_RE =
-  /(?:(?:(?<![\p{L}\p{N}.])(?:\p{L}:|\.{1,2}|~)|(?<![\p{L}\p{N}\\])\\(?:users|benutzer|home|\\[\p{L}\p{N}][\p{L}\p{N}._-]+))\\[^\n"'`<>|]*|\\\\)$/iu;
+  /(?:(?:(?<![\p{L}\p{N}.])(?:\.{1,2}|~)|(?<![\p{L}\p{N}\\])\\(?:users|benutzer|home|\\[\p{L}\p{N}][\p{L}\p{N}._-]+))\\[^\n"'`<>|]*|\\\\)$/iu;
+/** Not `x:\tim`, which is a variable and a tab. */
+const DRIVE_PATH_RE = /(?<![\p{L}\p{N}.])[A-Z]:\\[^\n"'`<>|]*$/u;
 /** The rest of a relative path: the `nina\a.py` of `src\nina\a.py`. */
 const PATH_REST_RE = new RegExp(
   String.raw`^(?:[\p{L}\p{M}\p{N}._-]{1,80}[\\/]{1,2}){0,6}[\p{L}\p{M}\p{N}._-]{1,80}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
@@ -135,14 +137,16 @@ const PATH_REST_RE = new RegExp(
 );
 /** Whether the n belongs to "\n". In `C:\nina` and `bilder\nina.png` it does not. */
 function isEscapeLetter(text: string, position: number): boolean {
-  return (
-    text.charAt(position - 1) === "\\" &&
-    /[abfnrtv]/.test(text.charAt(position)) &&
-    !WINDOWS_PATH_RE.test(text.slice(Math.max(0, position - 200), position)) &&
-    !(
-      /[\p{L}\p{M}\p{N}_-]/u.test(text.charAt(position - 2)) &&
-      PATH_REST_RE.test(text.slice(position, position + 600))
-    )
+  if (text.charAt(position - 1) !== "\\" || !/[abfnrtv]/.test(text.charAt(position))) {
+    return false;
+  }
+  const before = text.slice(Math.max(0, position - 200), position);
+  return !(
+    WINDOWS_PATH_RE.test(before) ||
+    DRIVE_PATH_RE.test(before) ||
+    // "bilder\nina.png", "c:\nina.png"
+    (/(?:[\p{L}\p{M}\p{N}_-]|(?<![\p{L}\p{N}])[a-z]:)\\$/u.test(before) &&
+      PATH_REST_RE.test(text.slice(position, position + 600)))
   );
 }
 /** In the form `readable` gives JSON. */
@@ -264,25 +268,22 @@ export class NameIndex {
   }
 
   private addPerson(person: PersonIdentity): void {
-    const [displayName = "", ...more] = person.display_name.replace(/\([^()]*\)/g, " ").split(",");
+    const [withTitle = "", ...more] = person.display_name.replace(/\([^()]*\)/g, " ").split(",");
+    const front = withTitle.replace(TITLE_RE, "");
+    const behindComma = more.join(" ");
     // "García López, Ana", but not "Ana López, Klasse 10b"
-    const firstNames = nameWordsIn(more.join(" "));
-    const isReversed = firstNames.some((word) => word.length > 1 && !isGeneric(word));
-    const words = [...(isReversed ? firstNames : []), ...nameWordsIn(displayName)];
+    const isReversed = !NO_FIRST_NAME_RE.test(behindComma) && lettersIn(behindComma).some((word) => !isGeneric(word));
+    const [givenPart, familyPart] = isReversed ? [behindComma, front] : splitDisplayName(front, front !== withTitle);
+    const words = lettersIn(`${givenPart} ${familyPart}`).filter((word) => !isAnd(word));
     let given = lettersIn(person.first_name);
     let family = lettersIn(person.last_name);
+    // Some logins only send a display name, others only one half of the name. The words may be
+    // ordinary ones, too: "Tim Schüler", "Dev Patel". Those are never replaced alone.
     const known = new Set([...given, ...family].map(fold));
-    // They may be ordinary words, too: "Tim Schüler", "Dev Patel". Those are never replaced alone.
     const others = words.filter((word) => !known.has(fold(word)));
-    // Some logins only send a display name, others only one half of the name.
-    if (given.length + family.length === 0 && isReversed) {
-      given = [...firstNames];
-      family = words.slice(firstNames.length);
-    } else if (given.length + family.length === 0) {
-      // "Frau Klein" only has a surname.
-      const hasFamily = words.length > 1 || TITLES.has(fold(lettersIn(displayName)[0] ?? ""));
-      given = hasFamily ? words.slice(0, -1) : words;
-      family = hasFamily ? words.slice(-1) : [];
+    if (given.length === 0 && family.length === 0) {
+      given = lettersIn(givenPart).filter((word) => !isAnd(word));
+      family = lettersIn(familyPart).filter((word) => !isAnd(word));
     } else if (given.length === 0) {
       given = others;
     } else if (family.length === 0) {
@@ -340,7 +341,12 @@ export class NameIndex {
       const umlauts = account
         .normalize("NFC")
         .replace(/(?<![aeq])ue|oe|ae/gi, (pair) => `${pair[0]!}\u0308`.normalize("NFC"));
-      for (const spelling of [account, umlauts, ...spellings(account)]) {
+      const withSharpS = [account, umlauts].flatMap((name) => [
+        name,
+        name.replace(/ss/gi, "ß"),
+        name.replace(/ß/g, "ss"),
+      ]);
+      for (const spelling of [...withSharpS, ...spellings(account)]) {
         this.accounts.set(spelling.normalize("NFC").toLowerCase(), person);
         this.accounts.set(spelling.normalize("NFD").toLowerCase(), person);
       }
@@ -364,11 +370,19 @@ export class NameIndex {
   }
 }
 
-/** The words of a display name without "und" and without a title in front. */
-function nameWordsIn(text: string): readonly string[] {
-  const words = lettersIn(text).filter((word) => !isAnd(word));
-  const start = words.findIndex((word) => !TITLES.has(fold(word)));
-  return start === -1 ? [] : words.slice(start);
+/** What stands behind the comma of "Anna Bauer, Klasse 10b", "…, EF" and "…, Grundkurs". */
+const NO_FIRST_NAME_RE = /\p{N}|(?:[Kk]urs|[Kk]lasse|[Ss]tufe|[Jj]ahrgang)(?!\p{L})|(?<!\p{L})\p{Lu}{2}(?!\p{L})/u;
+
+/** The surname is the last word, "Klein-Schmidt" and "von Berg" included. */
+function splitDisplayName(name: string, hasTitle: boolean): readonly [given: string, family: string] {
+  const words = name.split(/\s+/).filter((word) => lettersIn(word).length > 0);
+  // "Frau Klein" only has a surname, "Zeynep" only a first name.
+  const least = hasTitle ? 0 : 1;
+  let split = Math.max(least, words.length - 1);
+  while (split > least && NAME_PARTICLES.has(fold(words[split - 1]!))) {
+    split -= 1;
+  }
+  return [words.slice(0, split).join(" "), words.slice(split).join(" ")];
 }
 
 /** "zur Heide" is found by "Heide"; only a surname like "Le" is nothing but a particle. */
@@ -852,22 +866,9 @@ export class SubmissionPseudonymizer {
     ) {
       return undefined;
     }
-    let gap = textBetween(text, near, other);
-    if (step === 1 && entry.kind === "family" && gap.startsWith(",")) {
-      // In "Bauer, A. Schmidt" the A belongs to the next person.
-      const isOfNext = [2, 3, 4, 5].some((distance) =>
-        words[position + distance]?.entries.some(
-          (next) =>
-            next.kind === "family" &&
-            this.initialBeside(text, words, position + distance, -1, next) === other,
-        ),
-      );
-      if (isOfNext) {
-        return undefined;
-      }
-      gap = gap.slice(1);
-    }
-    return isInitialGap(gap, other) ? other : undefined;
+    const gap = textBetween(text, near, other);
+    const isReversed = step === 1 && entry.kind === "family";
+    return isInitialGap(isReversed ? gap.replace(",", "") : gap, other) ? other : undefined;
   }
 
   /** Whom the word means here, if it is a name at all. */
@@ -891,7 +892,7 @@ export class SubmissionPseudonymizer {
         .filter((initial) => initial !== undefined)
         .map((initial) => ({ person: entry.person, comma: textBetween(text, word, initial).includes(",") }));
     /** Two letters are too few on their own, but not in "Bo K.", "A. Li" and "Li, A.". */
-    const isShort = /^\p{Lu}\p{L}$/u.test(word.raw) && !EVERYDAY_WORDS.has(fold(word.raw));
+    const isShort = /^\p{Lu}\p{L}$/u.test(word.raw.normalize("NFC")) && !EVERYDAY_WORDS.has(fold(word.raw));
     const candidates = word.entries.filter(
       (entry) =>
         isBeside(entry) ||

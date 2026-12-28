@@ -775,6 +775,18 @@ describe("pseudonymising submissions", () => {
     }
   });
 
+  it("knows account names with ß and ss", () => {
+    for (const [username, content] of [
+      ["m.weiss", "m.weiss, m.weiß"],
+      ["j.muessig", "j.muessig, j.müßig, j.müssig"],
+      ["müßig_1", "müßig_1, müssig_1"],
+    ] as const) {
+      expect(redactAll([{ path: "a.py", content }], 1, [person(1, "Kim", "Lee", { username })])[0]!.content).toMatch(
+        /^person1(?:, person1)+$/,
+      );
+    }
+  });
+
   it("keeps escape sequences in front of a capital letter", () => {
     const people = [person(1, "Tim", "A"), person(2, "Nina", "B"), person(3, "Ina", "C")];
     expect(
@@ -935,6 +947,8 @@ describe("pseudonymising submissions", () => {
       ['r"C:\\nina.kern\\a.py"', 'r"C:\\person2\\a.py"'],
       ['"Wert:\\tim Bereich"', '"Wert:\\tim Bereich"'],
       ['"Warte...\\tim Bereich"', '"Warte...\\tim Bereich"'],
+      ['"x:\\tim Bereich" "a:\\nina"', '"x:\\tim Bereich" "a:\\nina"'],
+      ['r"c:\\tim\\a.py"', 'r"c:\\person1\\a.py"'],
       ['r"..\\tim\\a.py"', 'r"..\\person1\\a.py"'],
       ['"Hallo\\ntim@web.example"', '"Hallo\\nperson1@example.invalid"'],
       ['r"C:\\Users\\tim@web.example\\a.py"', 'r"C:\\Users\\person1@example.invalid\\a.py"'],
@@ -1021,27 +1035,28 @@ describe("pseudonymising submissions", () => {
     const show = (content: string, owner: number, ...names: readonly (readonly [string, string])[]) =>
       redactAll([{ path: "a.txt", content }], owner, names.map(([first, last], index) => person(index + 1, first, last)))[0]!.content;
     expect(show("B. Bauer, A. Bauer", 1, ["Anna", "Bauer"], ["Ben", "Bauer"])).toBe("Nachname2, Nachname1");
-    expect(show("A. Bauer, A. Bauer", 1, ["Anna", "Bauer"])).toBe("Nachname1, Nachname1");
-    expect(show("B. O'Neil, B. O'Neil; Al B., A. Bauer", 1, ["Ben", "O'Neil"], ["Al", "Bauer"])).toBe(
-      "Nachname1, Nachname1; Person2., Nachname2",
+    expect(show("A. Bauer, A. Bauer", 1, ["Anna", "Bauer"])).toBe("Nachname1. Nachname1");
+    expect(show("B. O'Neil; Al B., A. Bauer", 1, ["Ben", "O'Neil"], ["Al", "Bauer"])).toBe(
+      "Nachname1; Person2., Nachname2",
     );
     expect(show("B. Bauer, Anna Bauer", 1, ["Anna", "Bauer"], ["Ben", "Bauer"])).toBe("Nachname2, Person1 Nachname1");
     expect(show("Anna Albers, Anna Müller", 2, ["Anna", "Albers"], ["Anna", "Müller"])).toBe(
       "Person2 Nachname2, Person1 Nachname1",
     );
     expect(show("Bauer, A. Schmidt, Max Schmidt", 3, ["Anna", "Bauer"], ["Anton", "Schmidt"], ["Max", "Schmidt"])).toBe(
-      "Nachname2, Nachname3, Person1 Nachname1",
+      "Nachname2. Nachname3, Person1 Nachname1",
     );
   });
 
-  it("takes the initial behind a comma unless it belongs to the next surname", () => {
-    const people = [person(1, "Anna", "Bauer"), person(2, "Ben", "Schmidt"), person(3, "Bo", "Li"), person(4, "Alex", "von Berg")];
+  it("takes the initial behind a comma", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Ben", "Schmidt"), person(3, "Bo", "Li"), person(4, "Alex", "Klein"), person(5, "Bö", "Will")];
     for (const [content, shown] of [
       ["Bauer, A. von 10a", "Nachname1. von 10a"],
       ["Bauer, A. der Beste", "Nachname1. der Beste"],
       ["Bauer, A. Ben", "Nachname1. Person2"],
-      ["Bauer, A. von Berg", "Nachname1, Nachname2"],
+      ["Bauer, A. klein geschrieben", "Nachname1. klein geschrieben"],
       ["Li, B., Li, B", "Nachname2., Nachname2"],
+      ["Bo\u0308 W.", "Person2."],
     ] as const) {
       expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
     }
@@ -1051,7 +1066,7 @@ describe("pseudonymising submissions", () => {
     const people = [person(1, "Anna-Lena", "Bauer"), person(2, "Tom", "Müller-Schmidt")];
     for (const [content, shown] of [
       ["lenabauer annabauer annalenabauer bauerlena", "person1 person1 person1 person1"],
-      ["L. Bauer, A. Bauer", "Nachname1, Nachname1"],
+      ["L. Bauer; A. Bauer", "Nachname1; Nachname1"],
       ["tomschmidt tommueller MuellerSchmidtTom", "person2 person2 Person2"],
     ] as const) {
       expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
@@ -1065,7 +1080,16 @@ describe("pseudonymising submissions", () => {
     expect(show("Klein-Schmidt, Anna", `${code} A. Klein-Schmidt, anna`)).toBe(`${code} Nachname1-Nachname1, person1`);
     expect(show("García López, Tim", `${code} T. García López, Tim G.`)).toBe(`${code} Nachname1 Nachname1, Person1.`);
     expect(show("Dr. Klein, Tim", `${code} Dr. Klein, tim`)).toBe(`${code} Dr. Nachname1, person1`);
-    expect(show("Anna Bauer, Klasse 10b", "anna, Bauer, Klasse")).toBe("person1, Nachname1, Klasse");
+    for (const more of ["Klasse 10b", "Klasse EF", "Kurs GK1", "EF", "LK1", "Jg. 11", "10ab", "Grundkurs"]) {
+      expect(show(`Anna Bauer, ${more}`, `anna, annabauer, A. Bauer, bauer, ${more}`)).toBe(
+        `person1, person1, Nachname1, bauer, ${more}`,
+      );
+    }
+    expect(show("Bauer, A.", "A. Bauer, bauer")).toBe("Nachname1, bauer");
+    expect(show("Frau von Berg", "Lösung von Berg, berg")).toBe("Lösung von Nachname1, berg");
+    expect(show("Frau Klein-Schmidt", `${code} Klein-Schmidt`)).toBe(`${code} Nachname1-Nachname1`);
+    expect(show("Anna Klein-Schmidt", `${code} Klein, anna`)).toBe(`${code} Nachname1, person1`);
+    expect(show("Al So", "Al So, also")).toBe("Person1 Nachname1, also");
   });
 
   it("reads display names that start with the surname", () => {
