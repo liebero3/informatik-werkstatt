@@ -250,6 +250,12 @@ public class Main {
   });
 });
 
+describe("names in messages", () => {
+  it("are those of the type parameters as the library declares them", () => {
+    expect(inMain("Comparator.comparing(x -> x);")).toEqual([expect.stringContaining("'U extends Comparable<? super U>'")]);
+  });
+});
+
 describe("the parts of the library that work with functions", () => {
   // The workshop's own helpers, which programs cannot name, start with `$`.
   const names = functionInterfaceNames().filter((name) => !name.startsWith("$"));

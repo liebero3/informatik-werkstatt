@@ -52,6 +52,8 @@ describe("Attempts", () => {
     const analyzer = source.slice(source.indexOf("class SemanticAnalyzer {"));
     const plain = [...analyzer.matchAll(/^ {2}(?:private |readonly )+(\w+)(?:: [^=\n]+)? = new (?:Map|Set)</gm)].map(([, name]) => name);
     expect(plain.sort()).toEqual([
+      // Has to outlive an attempt: the same code gets the same numbers again.
+      "captureIds",
       "classes",
       "enclosingClassNames",
       "libraryClassNames",

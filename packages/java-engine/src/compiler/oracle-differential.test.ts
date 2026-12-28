@@ -4820,6 +4820,12 @@ const FUNCTION_COMPILE_ERRORS: readonly string[] = [
   'Pair<Number, ? super Object> p = n -> "x"; Number n = p.other(1);',
   "Pair<? extends Number, ? extends Integer> p = null;",
   'fixed((Integer a) -> "x");',
+  "sorted(Comparator.naturalOrder());",
+  "sorted(Comparator.nullsFirst(Comparator.reverseOrder()));",
+  "sorted(last(Comparator.naturalOrder(), Comparator.naturalOrder()));",
+  "Comparator<Integer> c = last(null, Comparator.comparing(ArrayList<String>::size));",
+  "Comparator<Integer> c = Comparator.nullsFirst(Comparator.comparing((ArrayList<String> l) -> l.size()));",
+  "Function<Integer, ?> f = wrap(wrap(Map.Entry<String, Integer>::getKey));",
   'fixed((Integer a, String b) -> "x");',
   "open((String a) -> a.length());",
   "BiFunction<int[], Integer, Integer> f = (int... a, Integer b) -> 1;",
@@ -5405,6 +5411,7 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
             static void order(TextOrder s) { }
             static <T> void change(ArrayList<T> l, UnaryOperator<T> f) { }
             static <T> void mix(ArrayList<T> a, ArrayList<T> b) { }
+            static <T> void sorted(Comparator<T> c) { }
             static <T> T last(T a, T b) { return b; }
             static <A, B> Function<A, B> wrap(Function<A, B> f) { return f; }
             static <A, B> B run(A a, Function<? super A, ? extends B> f) { return f.apply(a); }

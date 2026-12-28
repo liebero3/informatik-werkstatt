@@ -24,6 +24,7 @@ import {
   TYPE_NULL,
   TYPE_OBJECT,
   upperBound,
+  withoutCaptures,
   type ClassType,
   type FunctionType,
   type JavaType,
@@ -123,6 +124,12 @@ export interface InferredTypes {
   readonly guessed: ReadonlySet<string>;
   /** Only for a result `T` whose values come from calls that the place still changes: see `ClassType.call`. */
   readonly call?: OpenCallType | null;
+  /** Types that are partly guessed, with a `?` there. */
+  readonly partlyGuessed?: ReadonlyMap<string, JavaType>;
+  /** Only if the place asks for another type than the arguments and an object can have both: the types the arguments ask for. */
+  readonly forArguments?: ReadonlyMap<string, JavaType>;
+  /** Keys of the parameters with such an object. */
+  readonly mixed?: ReadonlySet<string>;
   /** Type parameters without a type that has a name: `T extends Comparable<T>` and nothing else is known. */
   readonly unnamed: ReadonlySet<string>;
   /**
@@ -175,6 +182,8 @@ class Inference {
   private readonly unsure = new Set<string>();
   /** Parameters whose values come from an inner call that cannot say yet what it gives, or gives back what it takes. */
   private readonly unclear = new Set<string>();
+  /** Parameters that have to be the same as a type that has no name. Without a value for them, Java finds no type. */
+  private readonly sameAsUnnamed = new Set<string>();
   /** Only what the arguments say by themselves counts, not what follows from the parameter types. */
   private readonly isForChoice: boolean;
 
@@ -232,6 +241,8 @@ class Inference {
     if (sub.call !== undefined) this.connect(sub.call, sup);
     if (sub.call?.typeFor !== undefined) this.addCall(sub.call.typeFor, sup);
     const seen = this.hierarchy.asSuper(sub, sup.name);
+    const alone = sub.call?.isUnnamed === true && sub.call.alone !== null ? this.hierarchy.asSuper(sub.call.alone, sup.name) : null;
+    const isNameless = (i: number): boolean => alone?.typeArgs?.[i]?.kind === "wildcard";
     sup.typeArgs.forEach((arg, i) => {
       const own = seen?.typeArgs?.[i];
       if (own === undefined) return;
@@ -245,13 +256,19 @@ class Inference {
           return;
         }
       }
-      if (openness === "unknown") return;
-      if (openness === "limited") {
-        // `nullsFirst(comparing(Person::name))`: it compares nothing but persons.
+      // Nothing is known, not even an `extends`.
+      if (openness === "unknown" && (sub.call?.alone != null || sameType(upperBound(own), TYPE_OBJECT))) return;
+      // A type without a name: see `connect`.
+      if (openness === "limited" && isNameless(i)) return;
+      if (openness === "limited" || openness === "unknown") {
+        // `nullsFirst(comparing(Person::name))`: it compares nothing but persons. `same(numbers())` with
+        // `<T extends Number> ArrayList<T> numbers()`: a list of nothing but numbers.
         const wanted = arg.kind === "wildcard" ? (arg.isLower ? arg.bound : null) : arg;
         if (wanted !== null) this.below(wanted, upperBound(own));
         return;
       }
+      // `same(pick(f, g))`: what `f` takes and what `g` takes have nothing in common yet.
+      if (openness === "adjustable" && own.kind === "wildcard" && own.bound === null) return;
       // `join(listOf(1), listOf(2.5))`: both lists may still become a `List<Number>`.
       if (openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
       else this.contained(own, arg);
@@ -259,7 +276,7 @@ class Inference {
   }
 
   /** What an inner call says although its types are still open. */
-  private connect({ declared, alone }: NonNullable<ClassType["call"]>, sup: ClassType): void {
+  private connect({ declared, alone, isUnnamed }: NonNullable<ClassType["call"]>, sup: ClassType): void {
     const [own, known] = [declared, alone].map((type) => (type === null ? undefined : this.hierarchy.asSuper(type, sup.name)?.typeArgs));
     const paramAt = (i: number): string | undefined => {
       const arg = own?.[i];
@@ -271,7 +288,10 @@ class Inference {
       const input = this.boundsOf(taken);
       // `nullsFirst(naturalOrder())` compares objects of a class without a name.
       const unnamed = known?.[i];
-      if (unnamed?.kind === "wildcard") input?.unnamed.push(upperBound(unnamed));
+      if (unnamed?.kind === "wildcard" && (isUnnamed === true || unnamed.bound !== null)) {
+        input?.unnamed.push(upperBound(unnamed));
+        if (isUnnamed === true && input !== undefined && arg.kind !== "wildcard") this.sameAsUnnamed.add((taken as ClassType).typeParam!);
+      }
       // `comparing(Function.identity(), order)`: the inner call gives the same type back that it takes.
       sup.typeArgs!.forEach((given, k) => {
         if (i === k || paramAt(i) === undefined || paramAt(i) !== paramAt(k)) return;
@@ -376,14 +396,16 @@ class Inference {
         });
       const next = this.functions.splice(Math.max(0, this.functions.findIndex(isReady)), 1)[0]!;
       const inputs = this.keysIn(next.shape.params);
-      const { types, guessed } = this.solve(TYPE_NULL);
+      const { types: solved, forArguments, mixed, guessed } = this.solve(TYPE_NULL);
+      const types = forArguments ?? solved;
       if (next.needsTypes) {
         for (const key of inputs) {
           const known = this.bounds.get(key)!;
           const united = [...this.bounds].flatMap(([k, bounds]) => (bounds === known ? [k] : []));
           if (known.equal.length === 0) for (const k of united) this.chosen.add(k);
           if (guessed.has(key)) for (const k of united) this.assumed.add(k);
-          known.equal.push(types.get(key)!);
+          // Both types of a mixed one still count.
+          if (mixed?.has(key) !== true) known.equal.push(types.get(key)!);
         }
       }
       if (next.shape.returnType.kind === "void") continue;
@@ -452,10 +474,31 @@ class Inference {
     );
   }
 
-  /** `run(person, pick(byName, same(x -> x)))`: a value whose type is settled, if the others can still become the same. */
-  private fittingAll(lower: readonly JavaType[]): JavaType | undefined {
+  /**
+   * `run(person, pick(byName, same(x -> x)))`: a value whose type is settled, if the others can still
+   * become the same.
+   */
+  private fittingAll(lower: readonly JavaType[]): { readonly type: ClassType; readonly place: JavaType } | undefined {
     const byCertainty = [...lower.filter((t) => !isOpenType(t)), ...lower.filter((t) => isOpenType(t) && t.openness !== "unknown")];
-    return byCertainty.map(settledType).find((t) => t.kind === "class" && lower.every((l) => isAssignableStrict(t, l, this.hierarchy)));
+    for (const given of byCertainty) {
+      const type = settledType(given);
+      if (given.kind !== "class" || type.kind !== "class") continue;
+      const place = this.withoutGuesses(type, [given]);
+      if (!lower.every((l) => isAssignableStrict(place, l, this.hierarchy))) continue;
+      // The place can still change the type of an open call, also from a type without a name.
+      const result = isOpenType(given) ? withoutCaptures(place) : place;
+      if (this.isForChoice || lower.every((l) => l.kind !== "class" || l.call?.gives?.(result) !== false)) return { type, place };
+    }
+    return undefined;
+  }
+
+  /** `type`, the type of these `values`, with a `?` where it is only a guess because nothing is known yet. */
+  private withoutGuesses(type: JavaType, values: readonly JavaType[]): JavaType {
+    if (type.kind !== "class" || type.typeArgs === undefined) return type;
+    const isGuess = (i: number): boolean =>
+      values.some((value) => value.kind === "class" && opennessAt(value, type.name, i, this.hierarchy) === "unknown");
+    if (!type.typeArgs.some((_, i) => isGuess(i))) return type;
+    return { ...type, typeArgs: type.typeArgs.map((arg, i) => (isGuess(i) ? { kind: "wildcard", bound: null, isLower: false } : arg)) };
   }
 
   /** What is known about a result `T` with these values. It gives an only one back as it is. */
@@ -469,7 +512,8 @@ class Inference {
       const types = waiting.flatMap((ask) => ask(target) ?? []);
       return types.length < waiting.length ? null : commonSuperType(types, this.hierarchy);
     };
-    return { declared, alone, openness: new Map(), vague: new Set(), ...(waiting.length === lower.length ? { typeFor } : {}) };
+    const isUnnamed = lower.every((t) => t.kind === "class" && t.call?.isUnnamed === true);
+    return { declared, alone, isUnnamed, openness: new Map(), vague: new Set(), ...(waiting.length === lower.length ? { typeFor } : {}) };
   }
 
   /**
@@ -514,6 +558,10 @@ class Inference {
     return isInterface(a.name) || isInterface(b.name);
   }
 
+  private canBeBoth(a: JavaType, b: JavaType): boolean {
+    return this.canMeet(a, b) || isAssignableStrict(a, b, this.hierarchy) || isAssignableStrict(b, a, this.hierarchy);
+  }
+
   /** `target`: whether the place of the result is known already. */
   solve(result: JavaType, hasTarget = false): InferredTypes {
     this.useDeclaredBounds();
@@ -523,6 +571,8 @@ class Inference {
     let openness: InferredTypes["openness"] = null;
     let call: OpenCallType | null = null;
     const openParams = new Map<string, Openness>();
+    const forArguments = new Map<string, JavaType>();
+    const partlyGuessed = new Map<string, JavaType>();
     const intersections = new Set<string>();
     const unsolved = new Set(this.notUnboxed);
     const unnamed = new Set<string>();
@@ -554,8 +604,10 @@ class Inference {
         const fitting = isResult ? this.fittingAll(lower) : undefined;
         const wanted = this.placeFor(lower, upper, keys);
         const isQuestion = wanted?.kind === "class" && wanted.typeArgs?.some((arg) => arg.kind === "wildcard" && arg.isQuestion === true) === true;
-        const isBetter = isQuestion && fitting !== undefined && isAssignableStrict(wanted, fitting, this.hierarchy);
-        const common = (isBetter ? fitting : wanted) ?? fitting ?? alone;
+        const isBetter = isQuestion && fitting !== undefined && isAssignableStrict(wanted, fitting.type, this.hierarchy);
+        const common = (isBetter ? fitting.type : wanted) ?? fitting?.type ?? alone;
+        const known = common === fitting?.type ? fitting.place : isResult && common === alone ? this.withoutGuesses(alone, lower) : common;
+        if (known !== common) partlyGuessed.set(key, known);
         if (isResult && lower.some(isOpenType)) call = this.callBehind(lower, result, alone);
         const place = isResult ? this.otherCommonType(common, lower, upper, keys) : undefined;
         if (place !== undefined && lower.every((l) => isAssignableStrict(bound, l, this.hierarchy))) intersections.add(key);
@@ -569,6 +621,7 @@ class Inference {
       } else {
         // `larger(number(), number())` with `<T extends Comparable<T>>`: nothing says what `T` compares with.
         if (mentionsTypeParam(bound, new Set([key])) && open.some((t) => !sameType(t, TYPE_OBJECT))) unsolved.add(key);
+        if (this.isForChoice && this.sameAsUnnamed.has(key)) unsolved.add(key);
         // The type would not have a name then, so it cannot be an interface with one method either.
         const isNamed = upper.some((t) => isAssignableStrict(erasedType(bound), t, this.hierarchy));
         if (this.functionPlaces.has(key) && !isNamed && this.isRecursive(key)) unsolved.add(key);
@@ -598,6 +651,12 @@ class Inference {
         const both = this.narrowest([least, ...classes, ...places]);
         const place = both === undefined ? this.narrowest(places) : undefined;
         if (place !== undefined && this.canMeet(least, place)) intersections.add(key);
+        // `Comparator<? extends Animal> c = comparing((Tag t) -> t.id())`: something that is both.
+        if (both === undefined && place === undefined && places.length > 1 && places.every((a, i) => places.slice(i + 1).every((b) => this.canBeBoth(a, b)))) {
+          types.set(key, upperBound(places.at(-1)!));
+          forArguments.set(key, upperBound(places[0]!));
+          continue;
+        }
         types.set(key, upperBound(both ?? place ?? least));
       }
     }
@@ -610,7 +669,8 @@ class Inference {
         if (equal.length === 0 && lower.length > 0 && lower.every(isGuess)) guessed.add(key);
       }
     }
-    return { types, openness, openParams, vague: this.vague, call, guessed, unnamed, intersections, unsolved };
+    const both = forArguments.size === 0 ? {} : { forArguments: new Map([...types, ...forArguments]), mixed: new Set(forArguments.keys()) };
+    return { types, openness, openParams, vague: this.vague, call, guessed, unnamed, intersections, unsolved, partlyGuessed, ...both };
   }
 }
 

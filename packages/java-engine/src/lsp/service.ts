@@ -1403,11 +1403,11 @@ export class JavaLanguageService {
     if (callNode !== null) {
       const sym = model.resolvedSymbols.get(model.nodeKey(callUri, callNode.id));
       const callType = model.exprTypes.get(model.nodeKey(callUri, callNode.id));
+      const callee = reference === null ? parent : callNode.children()[0]!;
       if (sym?.kind === "method") {
         // Compute generic substitution if called on a parameterized receiver
         let subst: ReadonlyMap<string, JavaType> | undefined;
-        const callee = reference === null ? parent : callNode.children()[0];
-        if (callee?.kind === SyntaxKind.MemberAccessExpr) {
+        if (callee.kind === SyntaxKind.MemberAccessExpr) {
           const recv = callee.children()[0];
           if (recv) {
             const rt = model.exprTypes.get(model.nodeKey(callUri, recv.id));
@@ -1435,12 +1435,12 @@ export class JavaLanguageService {
           .replace(/\d+$/, "")
           .replace(/^(String\.(?:indexOf|lastIndexOf|replace))Char$/, "$1");
         // All wrapper classes share these: the program says which class and which name is meant.
-        const receiver = parent.kind === SyntaxKind.MemberAccessExpr ? parent.children()[0] : undefined;
-        const receiverType = receiver && model.exprTypes.get(model.nodeKey(uri, receiver.id));
+        const receiver = callee.kind === SyntaxKind.MemberAccessExpr ? callee.children()[0] : undefined;
+        const receiverType = receiver && model.exprTypes.get(model.nodeKey(callUri, receiver.id));
         const isShared = builtin.startsWith("Wrapper.") && receiverType !== undefined;
-        const methodName = findDirectToken(parent, TokenKind.Identifier)?.text ?? "";
+        const methodName = findDirectToken(callee, TokenKind.Identifier)?.text ?? "";
         // `Integer.max` is the method of `Math` with another name.
-        const receiverSym = receiver && model.resolvedSymbols.get(model.nodeKey(uri, receiver.id));
+        const receiverSym = receiver && model.resolvedSymbols.get(model.nodeKey(callUri, receiver.id));
         const isRenamed = builtin.startsWith("Math.") && receiverSym?.kind === "builtin_class";
         const name = isShared ? `${typeToString(receiverType)}.${methodName}` : isRenamed ? `${receiverSym.className}.${methodName}` : builtin;
         const docKeys = [name, builtin, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];

@@ -68,10 +68,19 @@ export interface OpenCallType {
    * `Comparator<? extends Comparable>` for `Comparator.naturalOrder()` (JLS §18.4).
    */
   readonly alone: ClassType | null;
+  /** The `?` in `alone` stands for a type without a name, not for what several values have in common. */
+  readonly isUnnamed?: boolean;
   /** How far the place can still change the type parameters in `declared`, by their `key`. */
   readonly openness: ReadonlyMap<string, Openness>;
   /** Those of them that only the result of a lambda expression without types says something about. */
   readonly vague: ReadonlySet<string>;
+  /** Whether the call can also give a `target`. Missing only while the call itself is checked. */
+  readonly fits?: (target: JavaType) => boolean;
+  /**
+   * Next to `typeFor`: whether it still fits a `target` when all its lambda expressions and method
+   * references are looked at, which Java does not do yet when it chooses between methods.
+   */
+  readonly gives?: (target: JavaType) => boolean;
   /** Only if a lambda expression or method reference in it still waits for its types: the type in a place of type `target`. */
   readonly typeFor?: (target: JavaType) => JavaType | null;
 }
@@ -109,6 +118,7 @@ export type JavaType =
       readonly element: JavaType;
       /** See `ClassType`, e.g. `T[] make(T... values)` without values. */
       readonly openness?: "unknown";
+      readonly call?: Pick<OpenCallType, "fits">;
       readonly choices?: readonly JavaType[];
       readonly captured?: Capture;
     }
@@ -212,33 +222,26 @@ export function captureOf(type: JavaType): Capture | undefined {
   return type.kind === "class" || type.kind === "array" ? type.captured : undefined;
 }
 
-/**
- * `ArrayList<? extends A>` again for a list whose exact type is unknown, and `A` for its values
- * (JLS §4.10.5). `isMeant`: which of these unknown types to replace, by their `id`.
- */
-export function withoutCaptures(type: JavaType, isMeant: (id: number) => boolean = () => true): JavaType {
-  const meantIn = (t: JavaType): Capture | undefined => {
-    const captured = captureOf(t);
-    return captured !== undefined && isMeant(captured.id) ? captured : undefined;
-  };
-  const captured = meantIn(type);
-  if (captured !== undefined) return withoutCaptures(captured.upper, isMeant);
+/** `ArrayList<? extends A>` again for a list whose exact type is unknown, and `A` for its values (JLS §4.10.5). */
+export function withoutCaptures(type: JavaType): JavaType {
+  const captured = captureOf(type);
+  if (captured !== undefined) return withoutCaptures(captured.upper);
   if (type.kind === "array") {
-    const element = withoutCaptures(type.element, isMeant);
+    const element = withoutCaptures(type.element);
     return element === type.element ? type : makeArrayType(element);
   }
   if (type.kind !== "class" || type.typeArgs === undefined) return type;
   const typeArgs = type.typeArgs.map((arg): JavaType => {
     if (arg.kind === "wildcard") {
-      const bound = arg.bound === null ? null : withoutCaptures(arg.bound, isMeant);
+      const bound = arg.bound === null ? null : withoutCaptures(arg.bound);
       if (bound === arg.bound) return arg;
       if (!arg.isLower) return { ...arg, bound };
-      const lower = meantIn(arg.bound!)?.lower ?? null;
+      const lower = captureOf(arg.bound!)?.lower ?? null;
       return { kind: "wildcard", bound: lower, isLower: lower !== null };
     }
-    const own = meantIn(arg);
+    const own = captureOf(arg);
     if (own !== undefined) return own.wildcard;
-    const known = withoutCaptures(arg, isMeant);
+    const known = withoutCaptures(arg);
     return known === arg ? arg : { kind: "wildcard", bound: known, isLower: false };
   });
   return typeArgs.every((arg, i) => arg === type.typeArgs![i]) ? type : { ...type, typeArgs };
@@ -265,11 +268,7 @@ export function settledType(type: JavaType): JavaType {
   if (type.kind === "primitive") return type.choices === undefined ? type : PRIMITIVE_TYPES[type.name];
   if (type.kind !== "class" && type.kind !== "array") return type;
   if (type.openness === undefined && type.choices === undefined) return type;
-  const { openness: _openness, choices: _choices, ...settled } = type;
-  if (settled.kind === "class" && settled.call !== undefined) {
-    const { call: _call, ...known } = settled;
-    return known;
-  }
+  const { openness: _openness, choices: _choices, call: _call, ...settled } = type;
   return settled;
 }
 
@@ -404,9 +403,9 @@ export function typeToString(t: JavaType): string {
   }
 }
 
-/** The name of the type parameter with this `key`. */
+/** The name of the type parameter with this `key`. A `'` behind it only tells two of the same method apart. */
 export function typeParamName(key: string): string {
-  return key.slice(key.lastIndexOf(".") + 1);
+  return key.slice(key.lastIndexOf(".") + 1).replaceAll("'", "");
 }
 
 /** The type as learners write it: `ArrayList<String>`, `T`. */
@@ -506,8 +505,10 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
     return target.name === source.name || WIDER_TYPES[source.name].includes(target.name);
   }
   if (source.kind === "null") return isReferenceType(target);
-  // `take(nothing(null))`: the call can still give an object of any class.
-  if (source.kind === "class" && source.openness === "unknown" && source.typeArgs === undefined) return isReferenceType(target);
+  // `take(nothing(null))`: the call can still give an object of any class its bound allows.
+  if (source.kind === "class" && source.openness === "unknown" && source.typeArgs === undefined) {
+    return isReferenceType(target) && source.call?.fits?.(target) !== false;
+  }
   // A parameter of type `T` of something like `ArrayList<? extends A>`.
   const captured = captureOf(target);
   if (captured !== undefined) {
@@ -530,32 +531,15 @@ export function isAssignableStrict(target: JavaType, source: JavaType, rel: Type
     const seen = rel.asSuper(source, target.name);
     if (seen === null) return false;
     if (target.typeArgs === undefined || seen.typeArgs === undefined) return true;
-    return target.typeArgs.every((arg, i) => {
-      const given = seen.typeArgs![i];
-      if (given === undefined) return true;
-      const own = upperBound(given);
-      switch (opennessAt(source, target.name, i, rel)) {
-        case null:
-          return containsTypeArg(arg, given, rel);
-        case "unknown":
-          return true;
-        case "limited": {
-          // `comparing(Person::name)` can also become a `Comparator<Pupil>`, but no `Comparator<Object>`.
-          const wanted = arg.kind !== "wildcard" ? arg : arg.isLower ? arg.bound : null;
-          return wanted === null || (own.kind === "class" && own.typeArgs !== undefined) || isAssignableStrict(own, wanted, rel);
-        }
-        case "adjustable":
-          // `listOf(1)` can also become an `ArrayList<Number>`, but no `ArrayList<String>`.
-          if (arg.kind === "wildcard" || (own.kind === "class" && own.typeArgs !== undefined)) return true;
-          return isAssignableStrict(arg, own, rel);
-      }
-    });
+    // `listOf(1)` can also become an `ArrayList<Number>`, but no `ArrayList<String>`.
+    if (source.call?.fits !== undefined) return source.call.fits(target);
+    return target.typeArgs.every((arg, i) => containsTypeArg(arg, seen.typeArgs![i] ?? arg, rel));
   }
   if (target.kind === "array" && source.kind === "array") {
     if (target.element.kind === "primitive" || source.element.kind === "primitive") {
       return typesEqual(target.element, source.element);
     }
-    if (source.openness === "unknown") return true;
+    if (source.openness === "unknown") return source.call?.fits?.(target) !== false;
     return isAssignableStrict(target.element, source.element, rel);
   }
   return target.kind === source.kind;
@@ -577,7 +561,7 @@ export function isAssignable(target: JavaType, source: JavaType, rel: TypeRelati
   if (choices !== undefined) return choices.every((choice) => isAssignable(target, choice, rel));
   if (source.kind === "primitive") return isReferenceType(target) && isAssignableStrict(target, boxedType(source), rel);
   if (target.kind !== "primitive" || source.kind !== "class") return false;
-  if (source.openness === "unknown" && source.typeArgs === undefined) return true;
+  if (source.openness === "unknown" && source.typeArgs === undefined) return source.call?.fits?.(target) !== false;
   return isWrapperType(source) && isAssignableStrict(target, unboxedType(source), rel);
 }
 

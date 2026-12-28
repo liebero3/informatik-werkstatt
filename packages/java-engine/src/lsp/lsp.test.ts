@@ -512,6 +512,47 @@ public class Main {
       expect(hover?.documentationDe).toBeTruthy();
     });
 
+    it.each([
+      ["Integer", "sum", "BinaryOperator<Integer>", "int Integer.sum(int, int)"],
+      ["Integer", "max", "BinaryOperator<Integer>", "int Integer.max(int, int)"],
+      ["Double", "min", "DoubleBinaryOperator", "double Double.min(double, double)"],
+      ["Integer", "compare", "Comparator<Integer>", "int Integer.compare(int, int)"],
+      ["Long", "compareTo", "Comparator<Long>", "int Long.compareTo(Long)"],
+      ["Integer", "valueOf", "Function<String, Integer>", "Integer Integer.valueOf(String)"],
+      ["Integer", "parseInt", "Function<String, Integer>", "int Integer.parseInt(String)"],
+      ["Integer", "intValue", "Function<Integer, Integer>", "int Number.intValue()"],
+      ["Double", "toString", "DoubleFunction<String>", "String Double.toString(double)"],
+      ["Math", "max", "BinaryOperator<Integer>", "int Math.max(int, int)"],
+      ["String", "indexOf", "BiFunction<String, String, Integer>", "int String.indexOf(String)"],
+    ])("explains `%s::%s` for a %s with the names of Java", (cls, name, type, signature) => {
+      const source = `import java.util.*; import java.util.function.*; public class Main { void f() { ${type} f = ${cls}::${name}; } }`;
+      const hover = lsp.getHover(URI, source, source.indexOf("::") + 3);
+      expect(hover?.signature).toBe(signature);
+      expect(hover?.documentationDe !== undefined).toBe(name !== "toString");
+    });
+
+    // Every method the editor offers behind `Name::`, looked at in code that really calls it.
+    it.each(["Byte", "Short", "Integer", "Long", "Double", "Boolean", "Character", "String", "Math"])("shows no internal name for a method of %s", (cls) => {
+      const imports = "import java.util.*; import java.util.function.*;";
+      const open = `${imports} public class Main { void f() { Object f = ${cls}::; } }`;
+      const offered = lsp.getCompletions(URI, open, open.indexOf("::") + 2).filter((item) => item.kind === "method");
+      expect(offered.length).toBeGreaterThan(5);
+      let found = 0;
+      for (const { label, detail } of offered) {
+        const [, returnType, list] = /^(\S+) \w+\((.*)\)$/.exec(detail)!;
+        const params = list === "" ? [] : list!.split(", ").map((param) => param.split(" ")[0]);
+        for (const types of [params, [cls, ...params]]) {
+          const wanted = types.map((type, i) => `${type!.replace("...", "[]")} p${i}`).join(", ");
+          const source = `${imports} interface Use { ${returnType} go(${wanted}); } public class Main { void f() { Use f = ${cls}::${label}; } }`;
+          const hover = lsp.getHover(URI, source, source.indexOf("::") + 3);
+          if (hover === null) continue;
+          found++;
+          expect(hover.signature).toMatch(new RegExp(`^\\S+ (?:${cls}|Number|Object|Comparable)\\.${label}\\(`));
+        }
+      }
+      expect(found).toBeGreaterThanOrEqual(offered.length / 2);
+    }, 120_000);
+
     it("does not describe own classes with the texts of the library", () => {
       for (const name of ["Long", "Number", "Scanner"]) {
         const source = `public class Main { void f() { ${name} x = null; new ${name}(); } } class ${name} { }`;
