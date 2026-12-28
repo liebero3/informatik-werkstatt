@@ -974,8 +974,10 @@ export function WebWorkspaceView({
       setFileError(`Datei „${normalized}“ existiert bereits.`);
       return;
     }
-    // A deleted file with this name may have left its undo steps.
-    editorDocument?.leftFiles.delete(normalized);
+    // A deleted file with this name may have left its undo steps. Separate files have ids as keys.
+    if (stored !== null) {
+      editorDocument?.leftFiles.delete(normalized);
+    }
     const added = await addFile({
       path: normalized,
       mimeType: inferMimeTypeFromPath(normalized),
@@ -984,7 +986,7 @@ export function WebWorkspaceView({
     if (added) {
       setNewFileName("");
     }
-  }, [addFile, canAddFiles, doc.files, editorDocument, newFileName]);
+  }, [addFile, canAddFiles, doc.files, editorDocument, newFileName, stored]);
 
   const executeDeleteFile = async (pathToDelete: string) => {
     setPendingConfirm(null);

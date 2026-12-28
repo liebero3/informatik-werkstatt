@@ -345,6 +345,29 @@ test("Web: undo, question and input of one project do not reach the next", async
   await expect(page.getByLabel("Neuer Dateiname")).toHaveValue("");
 });
 
+test("Web: a new file whose name is the number of another file leaves the undo steps of that one alone", async ({
+  page,
+}) => {
+  const opened = page.waitForResponse(/\/api\/v2\/workspaces\/\d+$/);
+  await openWorkspace(page, [
+    { path: "index.html", content: PAGE },
+    { path: "style.css", content: STYLE },
+  ]);
+  const { files } = (await (await opened).json()) as { files: { id: string; path: string }[] };
+  await tabs(page).filter({ hasText: "style.css" }).click();
+  await replaceText(page, "style.css", "h1 {}");
+  await expect(editor(page, "style.css")).toHaveText("h1 {}");
+  await tabs(page).filter({ hasText: "index.html" }).click();
+
+  const name = String(files.find((file) => file.path === "style.css")!.id);
+  await page.getByLabel("Neuer Dateiname").fill(name);
+  await page.getByRole("button", { name: "+ Datei" }).click();
+  await expect(editor(page, name)).toBeVisible();
+  await tabs(page).filter({ hasText: "style.css" }).click();
+  await editor(page, "style.css").press("ControlOrMeta+z");
+  await expect(editor(page, "style.css")).toHaveText(STYLE);
+});
+
 test("Web: a damaged project is shown as text and never replaced", async ({ page }) => {
   await installVirtualKeyboardMock(page);
   const damaged = storedProject([{ path: "index.html", content: PAGE }]).slice(0, -20);
