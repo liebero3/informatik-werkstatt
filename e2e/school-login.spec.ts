@@ -191,6 +191,8 @@ async function pretendIpadApp(
         protocolVersion: 1,
         getEnvironment: async () => {
           await new Promise((resolve) => setTimeout(resolve, answersAfterMs));
+          const isBlank = document.querySelector("#app")?.childElementCount === 0;
+          Object.assign(window, { wasBlankUntilAnswer: isBlank });
           return { sharedDevice };
         },
         getDiagnostics: none,
@@ -548,20 +550,36 @@ test.describe("School login", () => {
     await assertZeroBrowserStorage(page);
   });
 
-  test("the iPad app saves what is typed even if it answers late", async ({ page }) => {
-    await pretendIpadApp(page, { sharedDevice: false, answersAfterMs: 1500 });
-    const openTask = async () => {
-      const code = (await logInWithoutCookies()).split("#")[1];
-      await page.goto(`${base}/app/dock-handoff#${code}&next=${encodeURIComponent(TASK_PATH)}`);
-      await expect(page.locator(".cm-content").first()).toBeVisible();
-    };
-    await openTask();
-    const saved = page.waitForResponse((response) => response.request().method() === "PUT");
-    await page.locator(".cm-content").first().fill("class TypedEarly {}");
-    expect((await saved).status()).toBe(200);
-    await openTask();
-    await expect(page.locator(".cm-content").first()).toContainText("class TypedEarly {}");
-  });
+  for (const sharedDevice of [false, true]) {
+    test(`the iPad app shows nothing before it answers sharedDevice=${sharedDevice}, then saves`, async ({
+      page,
+    }) => {
+      await pretendIpadApp(page, { sharedDevice, answersAfterMs: 1500 });
+      const expectBlankUntilAnswer = async () =>
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { wasBlankUntilAnswer: boolean }).wasBlankUntilAnswer,
+          ),
+        ).toBe(true);
+      await page.goto(`${base}/cockpit`);
+      await expect(schoolLogin(page)).toBeVisible();
+      await expectBlankUntilAnswer();
+
+      const openTask = async () => {
+        const code = (await logInWithoutCookies()).split("#")[1];
+        await page.goto(`${base}/app/dock-handoff#${code}&next=${encodeURIComponent(TASK_PATH)}`);
+        await expect(page.locator(".cm-content").first()).toBeVisible();
+        await expectBlankUntilAnswer();
+      };
+      await openTask();
+      const typed = `class TypedEarly${sharedDevice ? "Shared" : "Personal"} {}`;
+      const saved = page.waitForResponse((response) => response.request().method() === "PUT");
+      await page.locator(".cm-content").first().fill(typed);
+      expect((await saved).status()).toBe(200);
+      await openTask();
+      await expect(page.locator(".cm-content").first()).toContainText(typed);
+    });
+  }
 
   test("an IDE inside the LMS opens the cockpit signed in, in a tab of its own", async ({ page }) => {
     const openCockpitFrom = async (lms: string, src: string) => {
