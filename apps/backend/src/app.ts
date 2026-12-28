@@ -20,6 +20,7 @@ import {
   registerSecurityLayer,
   type RegisterSecurityOptions,
 } from "./http/security.js";
+import { LOG_SERIALIZERS } from "./http/log-serializers.js";
 import { registerStaticZoneRoutes } from "./http/static-zones.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerCollabRoutes } from "./routes/collab.js";
@@ -50,6 +51,8 @@ export interface CreateAppOverrides {
   readonly oidcTokenExchanger?: OidcTokenExchanger;
   readonly lti13JwksResolver?: Lti13JwksResolver;
   readonly onZoneCookieViolation?: RegisterSecurityOptions["onZoneCookieViolation"];
+  /** Receives the log lines instead of stdout. */
+  readonly logStream?: { write(line: string): void };
   readonly sqlRoutes?: RegisterSqlRoutesOptions;
   readonly graderRoutes?: Omit<RegisterGraderRoutesOptions, "dbManager">;
   readonly registerExtraRoutes?: (app: FastifyInstance) => void;
@@ -129,6 +132,8 @@ export function createApp(
         ? false
         : {
             level: config.logLevel,
+            serializers: LOG_SERIALIZERS,
+            ...(overrides?.logStream !== undefined ? { stream: overrides.logStream } : {}),
           },
     ajv: {
       customOptions: {

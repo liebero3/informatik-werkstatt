@@ -665,6 +665,7 @@ class JavaParser {
         next === TokenKind.MinusMinus ||
         next === TokenKind.Bang ||
         next === TokenKind.Tilde ||
+        next === TokenKind.SwitchKeyword ||
         isLiteralKind(next)
       ) {
         return this.memoSet(startIndex, PROD_CAST, i);
@@ -1429,7 +1430,7 @@ class JavaParser {
     } finally {
       this.genericDepth--;
       if (this.genericDepth === 0) {
-        this.pendingGtCount = 0;
+        this.reportSpareGt();
       }
       this.exitNesting();
     }
@@ -1483,6 +1484,14 @@ class JavaParser {
     }
   }
 
+  /** `Box<String>>`: of the `>>`, only one closes something. */
+  private reportSpareGt(): void {
+    if (this.pendingGtCount === 0) return;
+    this.pendingGtCount = 0;
+    const end = this.previousTokenEndOffset();
+    this.pushDiag(diagExpectedSyntax(this.uri, { from: end - 1, to: end }, this.lineIndex, "weniger `>`"));
+  }
+
   private parseTypeArgumentList(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `<`
@@ -1509,7 +1518,7 @@ class JavaParser {
     } finally {
       this.genericDepth--;
       if (this.genericDepth === 0) {
-        this.pendingGtCount = 0;
+        this.reportSpareGt();
       }
       this.exitNesting();
     }
@@ -1695,13 +1704,13 @@ class JavaParser {
 
   private isYieldStatementStart(): boolean {
     const next = this.peekKind(1);
+    // `yield ++x;` gives a value, `yield++;` changes a variable.
+    if (next === TokenKind.PlusPlus || next === TokenKind.MinusMinus) return this.peekKind(2) !== TokenKind.Semicolon;
     return (
       next !== TokenKind.Semicolon &&
       next !== TokenKind.Assign &&
       next !== TokenKind.Dot &&
       next !== TokenKind.Colon &&
-      next !== TokenKind.PlusPlus &&
-      next !== TokenKind.MinusMinus &&
       next !== TokenKind.LBracket &&
       !isAssignmentOperator(next) &&
       next !== TokenKind.Eof

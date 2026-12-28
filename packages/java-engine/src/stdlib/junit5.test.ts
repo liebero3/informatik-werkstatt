@@ -427,6 +427,15 @@ describe("Silent-Pass-Immune JUnit 5 Runner (@oide/java-engine/stdlib)", () => {
     expect(names(new Set())).toEqual([]);
   });
 
+  it("runs tests whose annotations name their package", () => {
+    const report = runJUnitTests(`class ATest {
+  int n;
+  @org.junit.jupiter.api.BeforeEach void init() { n = 1; }
+  @org.junit.jupiter.api.Test void one() { Assertions.assertEquals(1, n); }
+}`);
+    expect(report.cases.map((c) => `${c.methodName}:${c.status}`)).toEqual(["one:passed"]);
+  });
+
   it("does not offer a time limit, which tests do not have", () => {
     const source = `import org.junit.jupiter.api.*;
 class T { @Test void ok() { Assertions.assertTrue(true); } }`;

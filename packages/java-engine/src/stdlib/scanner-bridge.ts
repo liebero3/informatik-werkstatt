@@ -17,7 +17,7 @@ export const INPUT_STREAM_JAVA_SOURCE = `public class InputStream {
 }
 `;
 
-export const SCANNER_JAVA_SOURCE = `public class Scanner {
+export const SCANNER_JAVA_SOURCE = `public final class Scanner {
   private String buf;
   private int pos;
   private boolean isStream;
@@ -26,7 +26,7 @@ export const SCANNER_JAVA_SOURCE = `public class Scanner {
   private int tokenStart;
   private int tokenEnd;
 
-  public Scanner(InputStream source) {
+  public Scanner(java.io.InputStream source) {
     if (source == null) {
       OideInput.throwNullPointer("source");
     }
