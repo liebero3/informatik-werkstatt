@@ -15,7 +15,7 @@ import {
   hasPythonOptOut,
   setPythonOptOut,
 } from "./examples.js";
-import { runPython } from "./vm.js";
+import { MAX_STEPS, MAX_TRACE_FRAMES, runPython } from "./vm.js";
 
 describe("Clean-Room Python 3 Engine (lexer + parser + VM)", () => {
   it("evaluates arithmetic, operator precedence, and Python floor division accurately", () => {
@@ -378,7 +378,10 @@ while True:
 `);
     expect(res.exitStatus).toBe("step_limit");
     expect(res.diagnostics.length).toBe(1);
-    expect(res.diagnostics[0]!.messageDe).toContain("Schrittzahl");
+    expect(res.stepsExecuted).toBe(MAX_STEPS + 1);
+    expect(res.diagnostics[0]!.messageDe).toBe(
+      "Das Programm wurde nach 5.000.000 Schritten angehalten. Vielleicht enthält es eine Endlosschleife.",
+    );
   });
 
   it("terminates infinite recursion cleanly with exitStatus === 'call_depth_exceeded'", () => {
@@ -390,6 +393,200 @@ boom(0)
 `);
     expect(res.exitStatus).toBe("call_depth_exceeded");
     expect(res.diagnostics.length).toBe(1);
+  });
+
+  it.each([
+    [
+      "sum of a loop",
+      `
+s = 0
+for i in range(60000):
+    s += i
+print(s)
+`,
+      "1799970000",
+    ],
+    [
+      "prime numbers",
+      `
+count = 0
+for n in range(2, 1001):
+    prime = True
+    for t in range(2, n):
+        if n % t == 0:
+            prime = False
+            break
+    if prime:
+        count += 1
+print(count)
+`,
+      "168",
+    ],
+    [
+      "bubble sort",
+      `
+xs = [(i * 7919) % 1000 for i in range(200)]
+for i in range(len(xs)):
+    for j in range(len(xs) - 1 - i):
+        if xs[j] > xs[j + 1]:
+            h = xs[j]
+            xs[j] = xs[j + 1]
+            xs[j + 1] = h
+print(xs == sorted(xs))
+`,
+      "True",
+    ],
+    [
+      "towers of Hanoi",
+      `
+def hanoi(n):
+    if n == 0:
+        return 0
+    return hanoi(n - 1) + 1 + hanoi(n - 1)
+print(hanoi(14))
+`,
+      "16383",
+    ],
+    [
+      "recursive sum",
+      `
+def summe(n):
+    if n == 0:
+        return 0
+    else:
+        return n + summe(n - 1)
+print(summe(100))
+`,
+      "5050",
+    ],
+  ])("runs ordinary lesson programs to the end: %s", (_name, source, expected) => {
+    for (const trace of [false, true]) {
+      const res = runPython(source, { trace });
+      expect(res.diagnostics).toEqual([]);
+      expect(res.exitStatus).toBe("ok");
+      expect(res.stdout.trim()).toBe(expected);
+      expect(res.trace.length).toBeLessThanOrEqual(MAX_TRACE_FRAMES);
+    }
+  });
+
+  it("reports a full JavaScript stack like a recursion that is too deep", () => {
+    // Every Python call needs so many nested expressions that the stack is full before the limit.
+    const res = runPython(`
+def f(n):
+    return ${"max(0, ".repeat(40)}f(n + 1)${")".repeat(40)}
+
+f(0)
+`);
+    expect(res.exitStatus).toBe("call_depth_exceeded");
+    expect(res.diagnostics).toEqual([
+      {
+        severity: "error",
+        line: 3,
+        col: 1,
+        messageDe:
+          "Zu viele Funktionsaufrufe stecken ineinander. Vielleicht endet eine Rekursion nicht.",
+      },
+    ]);
+  });
+
+  it("does not hide endless recursion or missing input inside a plotted function", () => {
+    const plot = (body: string): string => `
+from werkstatt import Plot
+def f(x):
+    return ${body}
+Plot().function(f, 0, 1)
+`;
+    expect(runPython(plot("f(x)")).exitStatus).toBe("call_depth_exceeded");
+    expect(runPython(plot("float(input())"), { interactiveInput: true }).terminatedReason).toBe(
+      "awaiting_input",
+    );
+  });
+
+  it("names too much output as the reason", () => {
+    const res = runPython(`
+while True:
+    print("Hallo")
+`);
+    expect(res.exitStatus).toBe("output_limit");
+    expect(res.stdout.length).toBeGreaterThan(65_000);
+    expect(res.diagnostics[0]).toMatchObject({
+      line: 3,
+      messageDe:
+        "Das Programm hat mehr als 65.536 Zeichen ausgegeben. Vielleicht enthält es eine Endlosschleife.",
+    });
+  });
+
+  it("names too many stage commands as the reason and keeps what was drawn", () => {
+    const res = runPython(`
+from werkstatt import Turtle
+t = Turtle()
+while True:
+    t.forward(1)
+`);
+    expect(res.exitStatus).toBe("stage_limit");
+    expect(res.stagePackets.at(-1)?.endSeq).toBe(250_000);
+    expect(res.diagnostics[0]).toMatchObject({
+      line: 5,
+      messageDe:
+        "Das Programm hat mehr als 250.000 Befehle für die Bühne ausgeführt. Vielleicht enthält es eine Endlosschleife.",
+    });
+  });
+
+  it.each([
+    ["new canvases", "PixelCanvas(1000, 1000)"],
+    ["images of one canvas", "c.fill(1, 2, 3)\n    c.flush()"],
+    ["grid worlds", "GridWorld(32, 32)"],
+    ["points of a plot", "p.line(xs, xs)"],
+  ])("stops a program before the stages fill the memory: %s", (_name, body) => {
+    const res = runPython(`
+from werkstatt import GridWorld, PixelCanvas, Plot
+c = PixelCanvas(1000, 1000)
+p = Plot()
+xs = list(range(5000))
+while True:
+    ${body}
+`);
+    expect(res.exitStatus).toBe("stage_limit");
+    expect(res.diagnostics[0]!.messageDe).toContain("zu viele Bilder, Diagramme");
+  });
+
+  it("rejects break, continue and return in the wrong place", () => {
+    expect(runPython("print(1)\nreturn 2").diagnostics[0]!.messageDe).toBe(
+      "'return' ist nur in einer Funktion erlaubt.",
+    );
+    const res = runPython(`
+def f():
+    break
+for i in range(3):
+    f()
+`);
+    expect(res.exitStatus).toBe("runtime_error");
+    expect(res.diagnostics[0]).toMatchObject({
+      line: 3,
+      messageDe: "'break' ist nur in einer Schleife erlaubt.",
+    });
+  });
+
+  it("leaves loops, with blocks and functions through return, break and continue", () => {
+    const res = runPython(`
+class Kontext:
+    def __enter__(self):
+        return self
+    def __exit__(self, a, b, c):
+        print("zu")
+def suche(xs, ziel):
+    for i in range(len(xs)):
+        while True:
+            with Kontext():
+                if xs[i] == ziel:
+                    return i
+                break
+        continue
+    return -1
+print(suche([4, 5, 6], 5), suche([4], 9))
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("zu\nzu\nzu\n1 -1\n");
   });
 
   it("caps string doubling cleanly at MAX_STRING_LENGTH without OOM", () => {
