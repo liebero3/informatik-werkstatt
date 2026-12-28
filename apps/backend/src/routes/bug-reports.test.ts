@@ -269,7 +269,7 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     expect(bundle.diagnostics[0]!.targetRef).toMatchObject({ filePath: "Person2.java" });
     expect(bundle.schemaVersion).toBe(1);
 
-    // Names nobody in the course has, next to the reporter, whose name is replaced first.
+    // Names of people outside the course stay, those of the course next to them do not.
     const labelled = await backend.app.inject({
       method: "POST",
       url: "/api/v2/bug-reports",
@@ -299,11 +299,10 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
         )
         .get(),
     ) as { sha: string; title: string };
-    expect(report.title).toMatch(/^Autor: Person\d, /);
-    expect(report.title).not.toMatch(/zoe|fremd/i);
+    expect(report.title).toBe("Autor: Zoe Fremd, Fehler in Zeile 1");
     const labelledBundle = (await backend.casStore.get(report.sha)).data.toString("utf8");
-    expect(labelledBundle).toContain("@author Person1. ([REDACTED_EMAIL])");
-    expect(labelledBundle).not.toMatch(/zoe|fremd|kim|quast/i);
+    expect(labelledBundle).toContain("@author Person1. ([REDACTED_EMAIL]), Zoe Fremd");
+    expect(labelledBundle).toContain("Autor: Person1. und Kim Quast");
 
     // Names that are too short on their own, next to those of the reporter.
     backend.dbManager.writeTx((db) => {

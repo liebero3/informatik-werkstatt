@@ -190,43 +190,80 @@ describe("pseudonymising submissions", () => {
     expect(redact(path, before)).toBe(after);
   });
 
-  it("replaces unknown names behind an author label", () => {
-    expect(redact("A.java", "/**\n * @author Zoe Fremd, Klasse 10b\n * @version 1\n */")).toBe(
-      "/**\n * @author Person2, Klasse 10b\n * @version 1\n */",
-    );
-    expect(redact("A.java", "// Name: Zoe Fremd und Ben")).toBe("// Name: Person3 und Person2");
-    expect(redact("a.py", "# autor: zoe\n# Partnerin: Lia-Marie K.\n# Erstellt von Kim am 3.4.")).toBe(
-      "# autor: Person2\n# Partnerin: Person3.\n# Erstellt von Person4 am 3.4.",
-    );
-    for (const [before, after] of [
-      ["// Schüler: Zoe Quast", "// Schüler: Person2"],
-      ["// Schuelerin: Zoe", "// Schuelerin: Person2"],
-      ["// Vorname: Zoe, Nachname: Quast", "// Vorname: Person2, Nachname: Person3"],
-      ["// Von: Zoe Quast", "// Von: Person2"],
-      ["// Gruppe: Zoe Quast, Ben und Tim", "// Gruppe: Person3, Person2 und Person4"],
-      ["// by Zoe Quast", "// by Person2"],
-    ] as const) {
-      expect(redact("A.java", before)).toBe(after);
+  it("replaces course members behind a label and keeps people outside the course", () => {
+    const authors: readonly (readonly [path: string, content: string])[] = [
+      ["A.java", "/**\n * @author Zoe Fremd, Klasse 10b\n * @version 1\n */"],
+      ["A.java", "// @author Zoe"],
+      ["A.java", "// @author zoe fremd, kim quast"],
+      ["A.java", "// @author Zoe von Quast"],
+      ["A.java", "// @author Zoe Fremd hat das geschrieben"],
+      ["A.java", "// Name: Zoe Fremd und Kim"],
+      ["A.java", "// Autor: \"Zoe Fremd\", 'Kim'"],
+      ["A.java", "// Autor: 'Zoe Fremd' und \"Kim\", 'Lea'"],
+      ["A.java", "// Autor:in: Zoe, Autor/in: Kim"],
+      ["A.java", "// Autor: Frau Zoe Fremd, Erstellt von Herrn Dr. Kim Quast"],
+      ["A.java", "// Schüler: Zoe Quast\n// Vorname: Zoe, Nachname: Quast\n// by Zoe Quast"],
+      ["A.java", "// Gruppe: Team Lea Muster, Zoe Quast und Kim"],
+      ["A.java", "/*\n * Autor: zoe\n*/"],
+      ["A.java", "/*\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\n*/\nautor: str"],
+      ["A.java", `assertEquals("@author 'Zoe'", "Hallo");`],
+      ["A.java", `assertEquals("// Autor: 'Zoe'", expected);`],
+      ["a.py", "# autor: zoe\n# Partnerin: Lea-Kim\n# Erstellt von Kim am 3.4."],
+      ["a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: Zoe Fremd\n"""\ndef f(autor: str):'],
+      ["a.py", `x = """Autor: 'Zoe'"""; y = 2`],
+      ["a.py", 'print(\'He said "Hi"\', "Autor: Zoe Fremd, Kim")'],
+      ["a.py", "#Autor: Zoe\n/*Autor: Kim*/"],
+      ["a.js", `const h = "// Autor: 'Zoe'"; const greeting = "Hallo";`],
+      ["a.js", `log("// Autor: 'Zoe' " + "Hallo", '// Autor: "Zoe"' + titel);`],
+      ["a.js", "let x = 'a'; // it's by \"me\", autor: Zoe Fremd"],
+      ["a.css", "/* Schüler: Kim Quast */\nbody {}"],
+      ["a.sql", `SELECT '/* Autor: "Zoe"', titel FROM buecher; -- Autor: zoe`],
+      ["a.html", "<!-- Name: Lea Muster -->\n<p>Autor: Zoe</p>"],
+      ["a.html", '<meta name="author" content="zoe" lang="de">'],
+      ["a.html", "<meta content='Zoe Quast' id=\"a\" name='author'>"],
+      ["a.txt", "Autor: Zoe Fremd\nPartner: Kim"],
+    ];
+    const members = [
+      ...PEOPLE,
+      person(7, "Zoe", "Fremd"),
+      person(8, "Kim", "Quast"),
+      person(9, "Lea", "Muster"),
+    ];
+    for (const [path, content] of authors) {
+      // As a single file and inside of a web project, without line breaks and the path last.
+      for (const file of [
+        { path, content },
+        { path: "project.web.json", content: JSON.stringify({ files: [{ content, path }] }) },
+      ]) {
+        expect(redactAll([file])[0]!.content).toBe(file.content);
+        const numbers = new Map<string, number>();
+        const shown = redactAll([file], 1, members)[0]!.content;
+        expect(shown).not.toMatch(/zoe|fremd|kim|quast|lea|muster/i);
+        // Nothing but the names has changed, and everybody has one number.
+        const names = [
+          ["zoe", "person"], ["kim", "person"], ["lea", "person"],
+          ["fremd", "nachname"], ["quast", "nachname"], ["muster", "nachname"],
+        ] as const;
+        const pattern = new RegExp(`(?:${names.map(([name]) => name).join("|")})`, "gi");
+        const placeholders = shown.match(/(?:person|nachname)\d/gi) ?? [];
+        const written = file.content.match(pattern) ?? [];
+        expect(placeholders).toHaveLength(written.length);
+        let next = 0;
+        expect(shown).toBe(file.content.replace(pattern, () => placeholders[next++]!));
+        for (const [index, name] of written.entries()) {
+          const [, label] = names.find(([own]) => own === name.toLowerCase())!;
+          const placeholder = placeholders[index]!;
+          expect(placeholder.toLowerCase().startsWith(label)).toBe(true);
+          expect(/^\p{Lu}/u.test(placeholder)).toBe(/^\p{Lu}/u.test(name));
+          const number = Number(placeholder.at(-1));
+          expect(numbers.get(name.toLowerCase()) ?? number).toBe(number);
+          numbers.set(name.toLowerCase(), number);
+        }
+      }
     }
-    expect(redact("a.html", '<meta name="author" content="Zoe Quast"><p>Zoe')).toBe(
-      '<meta name="author" content="Person2"><p>Zoe',
+    expect(redact("A.java", "// @author Anna A., Zoe Fremd (zoe@web.example), Partner: Ben")).toBe(
+      "// @author Person1., Zoe Fremd (person2@example.invalid), Partner: Person3",
     );
-    expect(redact("a.html", "<meta content='Zoe Quast' name='author'>")).toBe(
-      "<meta content='Person2' name='author'>",
-    );
-    for (const harmless of [
-      "// Schüler: wird ausgegeben",
-      "// Von: Montag",
-      "// Gruppe: Rot",
-      "// by default",
-      '"<meta name=\'description\' content=\'Zoe Quast\'>"',
-      "// Name: Name des Tieres",
-      "// name: wird ausgegeben",
-      "// der Vorname: String",
-      "String name = \"Name: Hund\";",
-    ]) {
-      expect(redact("A.java", harmless)).toBe(harmless);
-    }
   });
 
   it("renames files together with the class they declare", () => {
@@ -491,8 +528,8 @@ describe("pseudonymising submissions", () => {
     expect(show("A.java", 'a = "Anna\\nBauer"; b = "Anna\\"Bauer"; c = "Anna Bauer";')).toBe(
       'a = "Person1\\nNachname1"; b = "Person1\\"Nachname1"; c = "Person1 Nachname1";',
     );
-    expect(show("a.js", 's = "<meta name=\\"author\\" content=\\"Zoe Quast\\">"')).toBe(
-      's = "<meta name=\\"author\\" content=\\"Person2\\">"',
+    expect(show("a.js", 's = "<meta name=\\"author\\" content=\\"Anna Bauer\\">"')).toBe(
+      's = "<meta name=\\"author\\" content=\\"Person1 Nachname1\\">"',
     );
   });
 
@@ -503,9 +540,9 @@ describe("pseudonymising submissions", () => {
     const before = project([
       inner(
         "index.html",
-        '<meta name="author" content="Zoe Quast">\n<!-- @author Zoe Fremd -->\n<img src="ben.svg">',
+        '<meta name="author" content="Zoe Quast">\n<!-- @author Ben B. -->\n<img src="ben.svg">',
       ),
-      inner("app.js", '// @author Kim Quast\nlet Ben = 1; alert("Hallo\\nAnna"); log("Partner:\\tBen");'),
+      inner("app.js", '// @author Max Bauer\nlet Ben = 1; alert("Hallo\\nAnna"); log("Partner:\\tBen");'),
       inner("style.css", ".Ben { background: url(ben.svg) } /* C:\\ben */"),
       inner("ben.svg", "<svg></svg>"),
     ]);
@@ -513,11 +550,11 @@ describe("pseudonymising submissions", () => {
     expect((JSON.parse(file!.content) as { files: unknown }).files).toEqual([
       inner(
         "index.html",
-        '<meta name="author" content="Person3">\n<!-- @author Person4 -->\n<img src="person2.svg">',
+        '<meta name="author" content="Zoe Quast">\n<!-- @author Person2. -->\n<img src="person2.svg">',
       ),
       inner(
         "app.js",
-        '// @author Person5\nlet Person2 = 1; alert("Hallo\\nPerson1"); log("Partner:\\tPerson2");',
+        '// @author Person3 Nachname3\nlet Person2 = 1; alert("Hallo\\nPerson1"); log("Partner:\\tPerson2");',
       ),
       inner("style.css", ".Person2 { background: url(person2.svg) } /* C:\\person2 */"),
       inner("person2.svg", "<svg></svg>"),
@@ -605,7 +642,7 @@ describe("pseudonymising submissions", () => {
       "// Person3 person2@example.invalid",
     );
     expect(redact("A.java", "// @author Max bauer@schule.example, Zoe Fremd")).toBe(
-      "// @author Person3 person2@example.invalid, Person4",
+      "// @author Person3 person2@example.invalid, Zoe Fremd",
     );
     expect(redactAll([{ path: "Max.txt", content: "Bauer Max.txt" }])[0]!.content).toBe(
       "Nachname2 Person2.txt",
@@ -632,47 +669,6 @@ describe("pseudonymising submissions", () => {
       );
       expect(shown!.content).toBe("Person2 Nachname2; Person1 Nachname1; Nachname1");
     }
-  });
-
-  it("recognises authors in every usual way to write them", () => {
-    for (const [before, after] of [
-      ["// @author anna und zoe fremd", "// @author person1 und Person2"],
-      ["// @author anna@preview.local, zoe fremd", "// @author person1@example.invalid, Person2"],
-      ["// @author zoe fremd, kim quast", "// @author Person2, Person3"],
-      ['// Autor: "Zoe Fremd", \'Kim\'', '// Autor: "Person2", \'Person3\''],
-      ["// @author Zoe von Berg", "// @author Person3 von Nachname2"],
-      ["// @author Zoe van Dam", "// @author Person2"],
-      ["// Autor:in: Zoe", "// Autor:in: Person2"],
-      ["// Autor/in: Zoe", "// Autor/in: Person2"],
-      ["// Autor: Lang", "// Autor: Person2"],
-      ["/*\n * Autor: zoe\n*/", "/*\n * Autor: Person2\n*/"],
-      ["// @author Zoe Fremd hat das geschrieben", "// @author Person2 hat das geschrieben"],
-    ] as const) {
-      expect(redact("A.java", before)).toBe(after);
-    }
-  });
-
-  it("recognises labels in the first line of files in a web project and in HTML comments", () => {
-    for (const [path, content, shown] of [
-      ["app.js", "// Name: Zoe Fremd\nlet x = 1;", "// Name: Person2\nlet x = 1;"],
-      ["style.css", "/* Schüler: Kim Quast */\nbody {}", "/* Schüler: Person2 */\nbody {}"],
-      ["index.html", "<!-- Name: Lea Muster -->\n<p>Hi</p>", "<!-- Name: Person2 -->\n<p>Hi</p>"],
-      ["index.html", "<!-- Von: Lea Muster -->", "<!-- Von: Person2 -->"],
-      ["a.js", "// @author Zoe", "// @author Person2"],
-    ] as const) {
-      expect(redact(path, content)).toBe(shown);
-      // Without any line breaks, and the path behind the content.
-      const project = JSON.stringify({ files: [{ content, path }] });
-      expect(redact("project.web.json", project)).toBe(
-        JSON.stringify({ files: [{ content: shown, path }] }),
-      );
-    }
-    expect(redact("a.js", 'const h = "// Autor: Zoe"; const greeting = "Hallo";')).toBe(
-      'const h = "// Autor: Person2"; const greeting = "Hallo";',
-    );
-    expect(redact("a.js", "let a = \"x\"; // autor: 'zoe'")).toBe(
-      "let a = \"x\"; // autor: 'Person2'",
-    );
   });
 
   it("replaces account names that are also the surname or a second name", () => {
@@ -786,18 +782,6 @@ describe("pseudonymising submissions", () => {
     ).toBe('"Wert\\tIm Mittel\\nPerson2"');
   });
 
-  it("recognises authors behind a title and behind quotes", () => {
-    for (const [before, after] of [
-      ["// Autor: Frau Zoe Fremd", "// Autor: Frau Person2"],
-      ["// Erstellt von Herrn Dr. Kim Quast", "// Erstellt von Herrn Dr. Person2"],
-      ["// Gruppe: Team Lea Muster", "// Gruppe: Team Person2"],
-      ['// Datei "a.java", Autor: "Zoe Fremd"', '// Datei "a.java", Autor: "Person2"'],
-      ['// Don\'t touch! Autor: "Zoe Fremd"', '// Don\'t touch! Autor: "Person2"'],
-    ] as const) {
-      expect(redact("A.java", before)).toBe(after);
-    }
-  });
-
   it("tells people with the same first name or surname apart by the initial", () => {
     const people = [
       person(1, "Anna", "Albers"),
@@ -844,52 +828,6 @@ describe("pseudonymising submissions", () => {
     expect(redact("a.html", "<p>Max&NBSP;Bauer</p>")).toBe("<p>Person2&NBSP;Nachname2</p>");
   });
 
-  it("recognises labels inside of long comments", () => {
-    for (const [path, open, close] of [
-      ["A.java", "/*", "*/"],
-      ["a.py", '"""', '"""'],
-      ["a.html", "<!--", "-->"],
-    ] as const) {
-      expect(
-        redact(
-          path,
-          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nAutor: Ada M.\nautor: Tim Quast\n${close}\nautor: str\nname: Hund`,
-        ),
-      ).toBe(
-        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nAutor: Person5.\nautor: Person6\n${close}\nautor: str\nname: Hund`,
-      );
-    }
-  });
-
-  it("recognises authors in the texts of a program", () => {
-    for (const [content, shown] of [
-      ['print("Autor: Zoe")', 'print("Autor: Person2")'],
-      ['print(\'He said "Hi"\', "Autor: Zoe Fremd, Kim")', 'print(\'He said "Hi"\', "Autor: Person2, Person3")'],
-      ["<p>Autor: Zoe</p>", "<p>Autor: Person2</p>"],
-      ["let x = 'a'; // it's by \"me\", autor: Zoe Fremd", "let x = 'a'; // it's by \"me\", autor: Person2"],
-      ['x = "a" # Autor: zoe, Partner: kim', 'x = "a" # Autor: Person2, Partner: Person3'],
-      ["#Autor: Zoe\n/*Autor: Kim*/", "#Autor: Person2\n/*Autor: Person3*/"],
-      ['x = "@author Zoe" and y', 'x = "@author Person2" and y'],
-      ['x = "// Autor: Zoe" & y', 'x = "// Autor: Person2" & y'],
-      ["SELECT 'It''s' -- Autor: zoe", "SELECT 'It''s' -- Autor: Person2"],
-    ] as const) {
-      expect(redact("a.py", content)).toBe(shown);
-    }
-  });
-
-  it("keeps the attributes next to an author in HTML", () => {
-    for (const [content, shown] of [
-      ['<meta name="author" content="zoe" lang="de">', '<meta name="author" content="Person2" lang="de">'],
-      ['<meta content="zoe" id="a" name="author">', '<meta content="Person2" id="a" name="author">'],
-      ["<meta name=author content='zoe fremd, Kim' lang=de>", "<meta name=author content='Person2, Person3' lang=de>"],
-    ] as const) {
-      expect(redact("a.html", content)).toBe(shown);
-      expect(redact("project.web.json", JSON.stringify([{ path: "a.html", content }]))).toBe(
-        JSON.stringify([{ path: "a.html", content: shown }]),
-      );
-    }
-  });
-
   it("knows people whose name is an ordinary word next to the other half of the name", () => {
     const people = [
       person(1, "Tim", "Schüler"),
@@ -912,28 +850,6 @@ describe("pseudonymising submissions", () => {
     expect(file!.path).toBe("Person1_Nachname1.java");
     expect(file!.content).toBe(
       "class Person1_Nachname1 {} // Person1 Nachname1, Person2 Nachname2, Nachname3, Person3; Person4 Nachname4\n// Autor: Person2 Nachname2 und Person1 Nachname1\n// Ein Schüler, Herr Gast: dev, schueler1",
-    );
-  });
-
-  it("never leaves the string around an author", () => {
-    for (const [path, content] of [
-      ["a.js", `const h = "// Autor: 'Zoe'"; const greeting = "Hallo";`],
-      ["a.js", `const s = "// Autor: 'Zoe'", msg = "Hallo";`],
-      ["a.js", `if ("// Autor: 'Zoe'" == Expected) {}`],
-      ["A.java", `assertEquals("// Autor: 'Zoe'", expected);`],
-      ["A.java", `assertEquals("@author 'Zoe'", "Hallo");`],
-      ["a.js", `log("// Autor: 'Zoe' " + "Hallo", '// Autor: "Zoe"' + titel);`],
-      ["a.py", `x = """Autor: 'Zoe'"""; y = 2`],
-      ["a.sql", `SELECT '/* Autor: "Zoe"', titel FROM buecher;`],
-    ] as const) {
-      const shown = content.replaceAll("Zoe", "Person2");
-      expect(redact(path, content)).toBe(shown);
-      expect(redact("project.web.json", JSON.stringify([{ path, content }]))).toBe(
-        JSON.stringify([{ path, content: shown }]),
-      );
-    }
-    expect(redact("A.java", "// Autor: 'Zoe Fremd' und \"Kim\", 'Lia'")).toBe(
-      "// Autor: 'Person2' und \"Person3\", 'Person4'",
     );
   });
 
@@ -1036,12 +952,6 @@ describe("pseudonymising submissions", () => {
     }
   });
 
-  it("finds authors in a docstring below a comment that mentions docstrings", () => {
-    expect(
-      redact("a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: Zoe Fremd\n"""\ndef f(autor: str):'),
-    ).toBe('# Hinweis: """ hier\n"""\nVon: Person2\nAutor: Person3\n"""\ndef f(autor: str):');
-  });
-
   it("finds names of two parts behind an escape sequence", () => {
     const people = [person(1, "Anna", "Schmidt"), person(2, "Ben", "Bauer"), person(3, "Nina", "Kern")];
     for (const [content, shown] of [
@@ -1070,8 +980,12 @@ describe("pseudonymising submissions", () => {
     ).toBe("// Zur Aufgabe von Person2 nachname2 Nachname2\nclass Zur {}");
   });
 
-  it("does not take code for the name of an author", () => {
+  it("keeps code that looks like the label of an author", () => {
     for (const [path, code] of [
+      ["a.py", "@author.setter\ndef author(self, wert):\n    self.x = a@author.shape"],
+      ["a.py", "if x // autor: return 1"],
+      ["a.css", "#Autor:hover { color: red } #Partner:Focus {}"],
+      ["A.java", "return x > autor : Buch;"],
       ["a.py", "def f(autor: str, partner: Person = None):\n    autor: Autor"],
       ["a.js", 'const buch = {\n  autor: buch.autor,\n  name: Hund,\n  "partner": player\n};'],
       ["A.java", 'System.out.println("Autor: " + buch.autor);'],
@@ -1125,7 +1039,7 @@ describe("pseudonymising submissions", () => {
     ]);
     expect(files.map((file) => file.content)).toEqual([
       "class Bauer { }",
-      "new Bauer(); // Person2 Nachname2, @author Person2",
+      "new Bauer(); // Person2 Nachname2, @author Bauer",
     ]);
   });
 
@@ -1187,14 +1101,13 @@ describe("pseudonymising submissions", () => {
         const content = JSON.stringify({ entryHtml: `${name}/index.html`, files: [file] }, null, 2);
         const shown = redactAll([{ path: "project.web.json", content }], 1, people)[0]!.content;
         expect(shown).not.toMatch(leak);
-        expect(shown).not.toContain("Zoe");
         const project = JSON.parse(shown) as { entryHtml: string; files: [{ path: string }] };
         if (file.path.endsWith("index.html")) {
           expect(project.files[0].path).toBe(project.entryHtml);
         }
       }
     }
-  });
+  }, 30_000);
 
   it("stays fast on hostile input", () => {
     const people = Array.from({ length: 200 }, (_, index) =>

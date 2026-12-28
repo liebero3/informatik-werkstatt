@@ -1,10 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /**
- * Replaces the names and e-mail addresses of a course in student files before an AI agent reads
- * them. This is pseudonymisation, not anonymisation: nicknames, typos, first names with less than
- * three letters, lower-case names that are everyday words (`max`), lower-case surnames (`klein`)
- * and surnames inside of longer identifiers stay readable.
+ * Replaces the names of the people in a course, and every e-mail address, in student files before
+ * an AI agent reads them. This is pseudonymisation, not anonymisation. Names of people outside the
+ * course stay readable wherever they stand, also in "Autor: …": nobody knows that they are names.
+ * So do nicknames, typos, names with less than three letters, lower-case names that are everyday
+ * words (`max`), lower-case surnames (`klein`) and surnames inside of longer identifiers.
  *
  * One rule for everything: a word is replaced the same way wherever it stands, be it a comment, a
  * string, code, a link or a file name. So `class Anna`, `Anna.java`, `import anna` and "// Anna"
@@ -73,6 +74,8 @@ const GENERIC_WORDS = setOf(
    schuelerin schule student studentin teacher team test user vorname von van der den dem del und and
    boolean char double int integer string text`,
 );
+/** In front of the name in a display name: "Frau Klein". */
+const TITLES = setOf("dr frau herr herrn prof team");
 const NAME_PARTICLES = setOf("von van der den dem del de di da zu zur al el la le ter ten o d");
 
 /** Names that are also everyday words or part of a language: alone only replaced as `Max`. */
@@ -501,64 +504,6 @@ function readable(stored: string, path: string): DecodedText {
   return decode(outer, LETTER_ESCAPE_RE, readLetterEscape);
 }
 
-/**
- * "Autor: …", "@author …", "// Name: …": what follows is a name even if nobody knows it.
- * `field` labels also describe data ("Name: wird ausgegeben") and need a capital letter, `loose`
- * ones ("Von: Montag") additionally a first and a last name.
- */
-const AUTHOR_LABEL_RE =
-  /@author\b|(?<!\p{L})(?:(?:autor(?:[:/*_]?in(?:nen)?|en)?|author|verfasser(?:in)?|partner(?:in)?)[ \t]{0,9}:|(?:erstellt|bearbeitet|geschrieben|programmiert|entwickelt)[ \t]{1,9}von\b)|^[ \t]{0,40}(?:<!--+|\/\/+|\/\*+|\*+|#+|--+|"""|''')?[ \t]{0,40}(?:(?<field>(?:name|namen|vorname|nachname|sch(?:ü|ue)ler(?:in)?)[ \t]{0,9}:)|(?<loose>(?:gruppe|von)[ \t]{0,9}:|by\b:?))|[,;][ \t]{0,9}(?<nextField>(?:vorname|nachname)[ \t]{0,9}:)/gimu;
-/** `<meta name="author" content="…">`, attributes in any order. */
-const AUTHOR_META_RE =
-  /<meta\b(?=[^<>]{0,300}\bname=[\\"']{0,2}author\b)[^<>]{0,300}?\bcontent=\\?["']/gi;
-/** The label opens a comment. `x--`, `10//2`, `--farbe`, `*args` and `#feld` do not. */
-const COMMENT_BEFORE_RE =
-  /(?:(?:(?<!:)\/\/+|\/\*+!?|<!--+|"""|''')[ \t]*|(?:(?:^|\s)(?:#+|--)|^\s*\*+)[ \t]+)$/;
-/** "#Autor:" without a space, but not the field `#autor: Buch`. */
-const HASH_BEFORE_RE = /(?:^|\s)#+$/;
-/** The label opens a string or an element: `"Autor: Zoe"`, `<p>Autor: Zoe</p>`. */
-const TEXT_BEFORE_RE = /["'`>][ \t]*$/;
-/** Names after a label, or a place where one has been replaced already. */
-const LABELLED_RE = /\0+|[\p{L}\p{M}]+/gu;
-
-/** Where a label stands, and how names after it look like there. */
-interface LabelPlace {
-  /** What may stand between the label and the first name, and between the words after that. */
-  readonly first: RegExp;
-  readonly next: RegExp;
-  /** What follows a name. */
-  readonly behind: RegExp;
-  readonly allowLowerCase: boolean;
-  readonly minWords: number;
-}
-/** `"Zoe", "Kim"` and `"Zoe" und "Kim"`, but not `'", "` where the string around the label ends. */
-const NEXT_QUOTED_RE = /^["'“”‘’»][ \t]{0,3}[,;&+/][ \t]{0,3}["'„“‚‘«]$/;
-const QUOTED_BEFORE_AND_RE = /^["'“”‘’»][ \t]{1,3}$/;
-const QUOTED_AFTER_AND_RE = /^[ \t]{1,3}["'„“‚‘«]$/;
-/** Nothing breaks here, so many ways to write a list of names are accepted. */
-const IN_COMMENT: LabelPlace = {
-  first: /^[ \t.,;:=&+/()@_[\]-]{0,6}["'„“‚‘«]?$/,
-  next: /^[ \t.,;:=&+/()@_[\]-]{0,6}$/,
-  behind: /^/,
-  allowLowerCase: true,
-  minWords: 1,
-};
-const IN_CODE: LabelPlace = {
-  first: /^[ \t]{0,6}["'„“‚‘«]?$/,
-  next: /^(?:[ \t]{1,3}|-|\.[ \t]{1,3}|[ \t]{0,3}[,&][ \t]{0,3})$/,
-  behind: /^(?![\p{N}_$([{]|\.\p{L}|[ \t]{0,9}[=;])/u,
-  allowLowerCase: false,
-  minWords: 2,
-};
-/** The names fill the string or the element, so the closing mark shows that this is no code. */
-const IN_TEXT: LabelPlace = { ...IN_CODE, behind: /^[.!]?[ \t]{0,3}(?:["'`\\]|<\/|,[ \t])/, minWords: 1 };
-const IN_ATTRIBUTE: LabelPlace = { ...IN_TEXT, behind: /^/, allowLowerCase: true };
-const TITLES = setOf("dr frau herr herrn prof team");
-const NOT_IN_A_NAME = setOf(
-  `abgabe am an auf aufgabe aus bearbeitet das datum date die ein eine erstellt fuer fur hat ich im in
-   ist mit programmiert seite stand version vom war wird wir`,
-);
-
 interface Edit {
   readonly start: number;
   readonly end: number;
@@ -745,7 +690,7 @@ export class SubmissionPseudonymizer {
     const normalized = path.normalize("NFC");
     const name = readable(normalized, "");
     addRuns(this.pathRuns, name.text);
-    const result = applyEdits(normalized, toStored(this.findKnownNames(name.text, ""), name));
+    const result = applyEdits(normalized, toStored(this.findEdits(name.text, ""), name));
     return result === normalized ? path : result;
   }
 
@@ -764,14 +709,8 @@ export class SubmissionPseudonymizer {
   private findEdits(text: string, path: string): readonly Edit[] {
     // Placeholders of the bug report filter stay; the names next to them must still be found.
     const own = text.replace(/\[REDACTED_[A-Z]+\]/g, (found) => "\0".repeat(found.length));
-    const known = this.findKnownNames(own, path);
-    const isProse = !/\.[a-z]+$/i.test(path) || /\.(?:txt|md|csv)$/i.test(path);
-    return byPosition([...known, ...this.findLabelledNames(blankOut(own, known), isProse)]);
-  }
-
-  private findKnownNames(text: string, path: string): readonly Edit[] {
-    const emails = this.findEmails(text, /\.py$/i.test(path));
-    const rest = blankOut(text, emails);
+    const emails = this.findEmails(own, /\.py$/i.test(path));
+    const rest = blankOut(own, emails);
     const accounts = this.index.findAccounts(rest).map(({ start, end, person }) => ({
       start,
       end,
@@ -908,28 +847,6 @@ export class SubmissionPseudonymizer {
     );
   }
 
-  /** Names nobody in the course has, recognised by the label in front of them. */
-  private findLabelledNames(text: string, isProse: boolean): readonly Edit[] {
-    const edits: Edit[] = [];
-    let position = 0;
-    for (const label of labelsIn(text, isProse)) {
-      for (const { start, end, words } of label.end >= position ? namesAfter(text, label) : []) {
-        edits.push({ start, end, text: this.labelledPlaceholder(words) });
-        position = end;
-      }
-    }
-    return edits;
-  }
-
-  private labelledPlaceholder(words: readonly string[]): string {
-    const people = words.map((word) => this.index.lookup(word)?.entries ?? []);
-    const person = people[0]!.find((entry) =>
-      people.every((entries) => entries.some((other) => other.person === entry.person)),
-    )?.person;
-    const key = person === undefined ? `unknown:${words.map(fold).join(" ")}` : String(person);
-    return `${this.labels.given}${this.numberOf(key)}`;
-  }
-
   private numberOf(key: string): number {
     const known = this.numbers.get(key);
     if (known !== undefined) {
@@ -951,142 +868,6 @@ export class SubmissionPseudonymizer {
     // "Anna2" must not turn into "Person12".
     return `${styled}${this.numberOf(String(entry.person))}${/\p{N}/u.test(nextChar) ? "_" : ""}`;
   }
-}
-
-interface AuthorLabel {
-  readonly end: number;
-  readonly place: LabelPlace;
-  /** Only a first and a last name: "Von: Lea Muster". */
-  readonly isLoose: boolean;
-}
-
-/**
- * A word behind a label is replaced there and nowhere else, which would break code. No language is
- * parsed to find out: only what stands directly before the label and behind the names decides. Where
- * that leaves a doubt, a first and a last name in a row are needed; code hardly ever has them.
- */
-function labelsIn(text: string, isProse: boolean): readonly AuthorLabel[] {
-  const labels: AuthorLabel[] = Array.from(text.matchAll(AUTHOR_META_RE), (match) => ({
-    end: match.index + match[0].length,
-    place: IN_ATTRIBUTE,
-    isLoose: false,
-  }));
-  /** End of the last label in a comment: "// Autor: Zoe, Partner: Kim". */
-  let commentEnd = -1;
-  for (const match of text.matchAll(AUTHOR_LABEL_RE)) {
-    const { field, nextField, loose } = match.groups ?? {};
-    const end = match.index + match[0].length;
-    // Labels at the start of a line are matched together with the comment mark.
-    const start = end - (field ?? nextField ?? loose ?? match[0]).length;
-    const before = text.slice(Math.max(0, start - 100), start);
-    const line = before.slice(before.lastIndexOf("\n") + 1);
-    const inComment =
-      isProse ||
-      match[0].startsWith("@") ||
-      COMMENT_BEFORE_RE.test(line) ||
-      (HASH_BEFORE_RE.test(line) && isCapitalized(text.slice(start, end))) ||
-      (commentEnd !== -1 && /^[^\n*<>"'`]*$/.test(text.slice(commentEnd, start)));
-    const isStrict = (field ?? nextField ?? loose) === undefined;
-    // Not `name: "Rote Kugel"` and "ORDER\nBY Titel DESC".
-    if (isStrict || inComment || /^\p{Lu}.*:$/u.test(text.slice(start, end))) {
-      labels.push({
-        end,
-        place: inComment
-          ? isStrict
-            ? IN_COMMENT
-            : { ...IN_COMMENT, allowLowerCase: false }
-          : TEXT_BEFORE_RE.test(line)
-            ? IN_TEXT
-            : IN_CODE,
-        isLoose: loose !== undefined,
-      });
-    }
-    commentEnd = inComment ? end : -1;
-  }
-  return labels.sort((a, b) => a.end - b.end);
-}
-
-interface LabelledName {
-  readonly start: number;
-  readonly end: number;
-  readonly words: readonly string[];
-}
-
-/** The names behind a label, up to the first word that is none. Known ones are blanked out. */
-function namesAfter(text: string, label: AuthorLabel): readonly LabelledName[] {
-  const rest = /^[^\n]{0,400}/.exec(text.slice(label.end, label.end + 400))![0];
-  const names: LabelledName[] = [];
-  const { place } = label;
-  let minWords = label.isLoose ? 2 : place.minWords;
-  /** Quotation marks only separate names if there is one in front of the first. */
-  let isQuoted = false;
-  let wasAnd = false;
-  let name: { start: number; end: number; words: string[]; count: number } | undefined;
-  let previousEnd = 0;
-  /** At the start of a name; only there and in a lower-case name lower case is accepted. */
-  let isStart = true;
-  const finishName = () => {
-    if (
-      name !== undefined &&
-      name.count >= minWords &&
-      place.behind.test(text.slice(name.end, name.end + 10))
-    ) {
-      names.push(name);
-      minWords = 1;
-    }
-    name = undefined;
-  };
-  for (const match of rest.matchAll(LABELLED_RE)) {
-    const raw = match[0];
-    const folded = fold(raw);
-    const gap = rest.slice(previousEnd, match.index);
-    const isAndWord = isAnd(raw);
-    const isNext =
-      previousEnd === 0
-        ? place.first.test(gap)
-        : place.next.test(gap) ||
-          (isQuoted &&
-            (NEXT_QUOTED_RE.test(gap) ||
-              (isAndWord && QUOTED_BEFORE_AND_RE.test(gap)) ||
-              (wasAnd && QUOTED_AFTER_AND_RE.test(gap))));
-    if (!isNext) {
-      break;
-    }
-    isQuoted ||= previousEnd === 0 && /["'„“‚‘«]$/.test(gap);
-    wasAnd = isAndWord;
-    previousEnd = match.index + raw.length;
-    if (/[,;&+/]/.test(gap)) {
-      finishName();
-      isStart = true;
-    }
-    if (raw.startsWith("\0")) {
-      finishName();
-      minWords = place === IN_CODE ? minWords : 1;
-      isStart = false;
-    } else if (isAndWord || folded === "mit") {
-      finishName();
-      isStart = folded !== "mit";
-    } else if (!(isStart && TITLES.has(folded)) && (!NAME_PARTICLES.has(folded) || isCapitalized(raw))) {
-      const isLowerCaseName =
-        place.allowLowerCase &&
-        (isStart || (name?.words.length === 1 && !isCapitalized(name.words[0]!)));
-      if (
-        !(isCapitalized(raw) || isLowerCaseName) ||
-        isGeneric(raw) ||
-        NOT_IN_A_NAME.has(folded)
-      ) {
-        break;
-      }
-      name ??= { start: label.end + match.index, end: 0, words: [], count: 0 };
-      // `Breite-Hoehe` is one word.
-      name.count += name.count === 0 || /[ \t]/.test(gap) ? 1 : 0;
-      name.end = label.end + previousEnd;
-      name.words.push(raw);
-      isStart = false;
-    }
-  }
-  finishName();
-  return names;
 }
 
 function addRuns(runs: Set<string>, path: string): void {
