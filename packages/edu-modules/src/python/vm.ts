@@ -18,6 +18,7 @@ import {
   PLOT_POINT_BYTES,
   RECORD_BYTES,
   STAGE_OBJECT_BYTES,
+  textBytes,
   TOO_MUCH_ON_STAGE_MESSAGE,
 } from "../stage/stage-memory.js";
 import { PythonSyntaxError, type PythonDiagnostic } from "./lexer.js";
@@ -184,6 +185,8 @@ type PyValue =
 
 /** Rough cost of one cell that a grid world keeps. */
 const GRID_CELL_BYTES = 128;
+/** `show()` writes some characters of a label with up to six, for example `\u0001` or `&quot;`. */
+const PLOT_ESCAPE_FACTOR = 6;
 
 const PY_NONE: PyValue = { kind: "none" };
 const PY_TRUE: PyValue = { kind: "bool", value: true };
@@ -914,12 +917,23 @@ class PythonVm {
     throw new PyRuntimeError("EOFError: EOF when reading a line", line);
   }
 
-  /** Call before a stage stores something; the number of commands is limited by the stages. */
-  private reserveStageMemory(bytes: number, line: number): void {
-    this.stageBytes += bytes;
-    if (this.stageBytes > MAX_STAGE_BYTES) {
+  private requireStageMemory(bytes: number, line: number): void {
+    if (this.stageBytes + bytes > MAX_STAGE_BYTES) {
       throw new PyRuntimeLimitError("stage_limit", TOO_MUCH_ON_STAGE_MESSAGE, line);
     }
+  }
+
+  /** Call before a stage stores something; the number of commands is limited by the stages. */
+  private reserveStageMemory(bytes: number, line: number): void {
+    this.requireStageMemory(bytes, line);
+    this.stageBytes += bytes;
+  }
+
+  private flushPixels(engine: PixelCanvasEngine): void {
+    const changed = engine.getDirtyRect();
+    if (changed === null) return;
+    this.requireStageMemory(changed.w * changed.h * 4, this.currentLine);
+    engine.flush();
   }
 
   recordStagePacket(packet: CommandBatchPacket): void {
@@ -2647,11 +2661,7 @@ class PythonVm {
           );
         }
         vm.reserveStageMemory(STAGE_OBJECT_BYTES + engine.data.byteLength, line);
-        vm.registerFlushHook(() => {
-          if (engine.hasDirtyRect) {
-            engine.flush();
-          }
-        });
+        vm.registerFlushHook(() => vm.flushPixels(engine));
         return vm.wrapPixelCanvas(engine);
       },
     };
@@ -2665,16 +2675,20 @@ class PythonVm {
         const titleVal = kwargs.get("title") ?? args[0];
         const xLabelVal = kwargs.get("x_label") ?? args[1];
         const yLabelVal = kwargs.get("y_label") ?? args[2];
-        vm.reserveStageMemory(STAGE_OBJECT_BYTES, line);
+        const title = titleVal?.kind === "str" ? titleVal.value : undefined;
+        const xLabel = xLabelVal?.kind === "str" ? xLabelVal.value : undefined;
+        const yLabel = yLabelVal?.kind === "str" ? yLabelVal.value : undefined;
+        const bytes = STAGE_OBJECT_BYTES + textBytes(title, xLabel, yLabel) * PLOT_ESCAPE_FACTOR;
+        vm.reserveStageMemory(bytes, line);
         const engine = new PlotEngine({
-          ...(titleVal !== undefined && titleVal.kind === "str" ? { title: titleVal.value } : {}),
-          ...(xLabelVal !== undefined && xLabelVal.kind === "str" ? { xLabel: xLabelVal.value } : {}),
-          ...(yLabelVal !== undefined && yLabelVal.kind === "str" ? { yLabel: yLabelVal.value } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(xLabel !== undefined ? { xLabel } : {}),
+          ...(yLabel !== undefined ? { yLabel } : {}),
           ...(kwargs.has("width") ? { width: toNumber(kwargs.get("width")!, line) } : {}),
           ...(kwargs.has("height") ? { height: toNumber(kwargs.get("height")!, line) } : {}),
           onBatch: (pkt) => vm.recordStagePacket(pkt),
         });
-        return vm.wrapPlot(engine);
+        return vm.wrapPlot(engine, bytes);
       },
     };
     members.set("Plot", plotCtor);
@@ -2937,6 +2951,7 @@ class PythonVm {
               anchor(line);
               const text = formatPyValue(args[0] ?? PY_NONE, false);
               const sz = args[1] !== undefined ? toNumber(args[1], line, "Schriftgröße") : 16;
+              this.reserveStageMemory(textBytes(text), line);
               engine.write(text, sz);
               return selfObj;
             });
@@ -3072,7 +3087,7 @@ class PythonVm {
             });
           case "flush":
             return m("flush", () => {
-              engine.flush();
+              this.flushPixels(engine);
               return PY_NONE;
             });
           default:
@@ -3082,12 +3097,18 @@ class PythonVm {
     };
   }
 
-  private wrapPlot(engine: PlotEngine): PyNativeVal {
-    const toNumberArray = (val: PyValue, line: number): number[] => {
-      const items = materializeIterable(val, line);
-      this.reserveStageMemory(RECORD_BYTES + (items.length * PLOT_POINT_BYTES) / 2, line);
-      return items.map((item) => toNumber(item, line, "Datenwert"));
+  /** `plotBytes` is the memory the plot keeps; every picture of it contains all of that. */
+  private wrapPlot(engine: PlotEngine, plotBytes: number): PyNativeVal {
+    const reserveSeries = (points: number, label: PyValue | undefined, line: number): void => {
+      const text = label?.kind === "str" ? label.value : undefined;
+      const bytes = RECORD_BYTES + points * PLOT_POINT_BYTES + textBytes(text) * PLOT_ESCAPE_FACTOR;
+      this.reserveStageMemory(bytes, line);
+      plotBytes += bytes;
     };
+    /** Room for the scene and the SVG; it also keeps both shorter than the longest possible text. */
+    const requirePicture = (line: number): void => this.requireStageMemory(2 * plotBytes, line);
+    const toNumberArray = (val: PyValue, line: number): number[] =>
+      materializeIterable(val, line).map((item) => toNumber(item, line, "Datenwert"));
 
     const m = (name: string, fn: PyBuiltinHandler): PyValue => ({
       kind: "builtin",
@@ -3107,6 +3128,7 @@ class PythonVm {
               const ys = toNumberArray(args[1] ?? PY_NONE, line);
               const labelVal = kwargs.get("label") ?? args[2];
               const colorVal = kwargs.get("color") ?? args[3];
+              reserveSeries(Math.max(xs.length, ys.length), labelVal, line);
               engine.line(xs, ys, {
                 ...(labelVal !== undefined && labelVal.kind === "str" ? { label: labelVal.value } : {}),
                 ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
@@ -3119,6 +3141,7 @@ class PythonVm {
               const ys = toNumberArray(args[1] ?? PY_NONE, line);
               const labelVal = kwargs.get("label") ?? args[2];
               const colorVal = kwargs.get("color") ?? args[3];
+              reserveSeries(Math.max(xs.length, ys.length), labelVal, line);
               engine.scatter(xs, ys, {
                 ...(labelVal !== undefined && labelVal.kind === "str" ? { label: labelVal.value } : {}),
                 ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
@@ -3131,6 +3154,7 @@ class PythonVm {
               const ys = toNumberArray(args[1] ?? PY_NONE, line);
               const labelVal = kwargs.get("label") ?? args[2];
               const colorVal = kwargs.get("color") ?? args[3];
+              reserveSeries(Math.max(xs.length, ys.length), labelVal, line);
               engine.bar(xs, ys, {
                 ...(labelVal !== undefined && labelVal.kind === "str" ? { label: labelVal.value } : {}),
                 ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
@@ -3152,7 +3176,7 @@ class PythonVm {
               const samples =
                 samplesVal !== undefined ? Math.max(2, Math.min(512, toInt(samplesVal, line, "samples"))) : 120;
 
-              this.reserveStageMemory(RECORD_BYTES + samples * PLOT_POINT_BYTES, line);
+              reserveSeries(samples, labelVal, line);
               // An ordinary error leaves a gap in the curve; everything else ends the program.
               const fatal: unknown[] = [];
               engine.plotFunction(
@@ -3180,14 +3204,18 @@ class PythonVm {
               return selfObj;
             });
           case "show":
-            return m("show", (_a, _k, vm) => {
+            return m("show", (_a, _k, vm, line) => {
+              requirePicture(line);
               engine.commit();
               const svg = engine.toSvg();
               vm.plotSvg = svg;
               return { kind: "str", value: svg };
             });
           case "to_svg":
-            return m("to_svg", () => ({ kind: "str", value: engine.toSvg() }));
+            return m("to_svg", (_a, _k, _vm, line) => {
+              requirePicture(line);
+              return { kind: "str", value: engine.toSvg() };
+            });
           default:
             return undefined;
         }
@@ -3246,11 +3274,11 @@ class PythonVm {
             });
           case "set_label":
             return m("set_label", (args, _k, _vm, line) => {
-              engine.setLabel(
-                toInt(args[0] ?? PY_NONE, line, "x"),
-                toInt(args[1] ?? PY_NONE, line, "y"),
-                args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, false),
-              );
+              const x = toInt(args[0] ?? PY_NONE, line, "x");
+              const y = toInt(args[1] ?? PY_NONE, line, "y");
+              const label = args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, false);
+              this.reserveStageMemory(textBytes(label ?? undefined), line);
+              engine.setLabel(x, y, label);
               return PY_NONE;
             });
           case "flush":

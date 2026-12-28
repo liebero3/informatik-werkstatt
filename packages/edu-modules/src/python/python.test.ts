@@ -537,17 +537,57 @@ while True:
     ["images of one canvas", "c.fill(1, 2, 3)\n    c.flush()"],
     ["grid worlds", "GridWorld(32, 32)"],
     ["points of a plot", "p.line(xs, xs)"],
+    ["labels of plot series", "p.line([], [], label=big)"],
+    ["titles and axis labels", "Plot(big, big, big)"],
+    ["showing long labels again", "p.line([], [], label=big)\n    p.show()"],
+    ["labels of many grid worlds", "w = GridWorld(2, 2)\n    for i in range(2000):\n        w.set_label(0, 0, big + str(i))"],
   ])("stops a program before the stages fill the memory: %s", (_name, body) => {
     const res = runPython(`
 from werkstatt import GridWorld, PixelCanvas, Plot
 c = PixelCanvas(1000, 1000)
 p = Plot()
 xs = list(range(5000))
+big = chr(1) * 16000
 while True:
     ${body}
 `);
     expect(res.exitStatus).toBe("stage_limit");
     expect(res.diagnostics[0]!.messageDe).toContain("zu viele Bilder, Diagramme");
+    // The size counts, not only the number of things.
+    expect(res.stepsExecuted).toBeLessThan(50_000);
+  });
+
+  it("does not copy the images of a stopped program beyond the limit and keeps the small drawings", () => {
+    const imageBytes = (source: string): number => {
+      const res = runPython(source);
+      expect(res.exitStatus).toBe("stage_limit");
+      expect(res.stagePackets.some((packet) => packet.mode === StageMode.Turtle)).toBe(true);
+      return res.stagePackets
+        .flatMap((packet) => packet.rasters ?? [])
+        .reduce((sum, raster) => sum + raster.byteLength, 0);
+    };
+    const endless = `
+from werkstatt import PixelCanvas, Turtle
+while True:
+    PixelCanvas(1000, 1000)
+    Turtle().forward(10)
+`;
+    expect(imageBytes(endless)).toBeLessThan(8 * 1024 * 1024);
+    expect(imageBytes(endless.replace("while True", "for i in range(100)"))).toBeLessThan(
+      150 * 1024 * 1024,
+    );
+  });
+
+  it("stops before a plot becomes longer than a JavaScript text can be", () => {
+    const res = runPython(`
+from werkstatt import Plot
+p = Plot()
+for i in range(1500):
+    p.line([], [], label=chr(1) * 16000)
+p.show()
+`);
+    expect(res.exitStatus).toBe("stage_limit");
+    expect(res.stagePackets).toEqual([]);
   });
 
   it("rejects break, continue and return in the wrong place", () => {
