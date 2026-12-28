@@ -22,6 +22,7 @@ import {
 import {
   countFailedCheck,
   isFailedCheck,
+  isGraderProblem,
   readWorkspaceHelp,
 } from "../courses/assignment-hints.js";
 import { getAssignment } from "../courses/assignment-store.js";
@@ -734,10 +735,9 @@ export function registerGraderRoutes(
 
       // Expectations from the browser say nothing about the assignment; hidden tests replace them.
       const { entryFile: _entryFile, profile: _profile, ...expectations } = learnerBody;
-      if (
-        Object.keys(expectations).length === 0 ||
-        files.some((f) => f.is_hidden_test === 1)
-      ) {
+      const checksAssignment =
+        Object.keys(expectations).length === 0 || files.some((f) => f.is_hidden_test === 1);
+      if (checksAssignment && !isGraderProblem(result)) {
         try {
           recordVerificationRun(dbManager, {
             workspaceId: ws.id,

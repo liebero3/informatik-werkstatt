@@ -13,10 +13,6 @@
       "types": "./dist/struktogramm/index.d.ts",
       "import": "./dist/struktogramm/index.js"
     },
-    "./struktogramm/doc": {
-      "types": "./dist/struktogramm/struktogramm-doc.d.ts",
-      "import": "./dist/struktogramm/struktogramm-doc.js"
-    },
     "./struktogramm/renderer": {
       "types": "./dist/struktogramm/StruktogrammRenderer.d.ts",
       "import": "./dist/struktogramm/StruktogrammRenderer.js"

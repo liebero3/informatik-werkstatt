@@ -2,7 +2,6 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import {
   AgentMeResponseSchema,
-  CANONICAL_SLUG_PATTERN,
   Value,
   type AgentMeResponse,
   type AgentScope,
@@ -248,8 +247,6 @@ class InvalidParamsError extends Error {
   }
 }
 
-const SLUG_RE = new RegExp(CANONICAL_SLUG_PATTERN);
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -261,7 +258,11 @@ function assignmentRoute(
   queryNames: readonly string[] = [],
 ): string {
   const reference = args["assignmentId"];
-  if (typeof reference !== "string" || (!/^\d+$/.test(reference) && !SLUG_RE.test(reference))) {
+  // Imported assignments may have slugs without a slash. Dots alone would change the path.
+  if (
+    typeof reference !== "string" ||
+    reference.split("/").some((segment) => ["", ".", ".."].includes(segment))
+  ) {
     throw new InvalidParamsError(
       "Parameter 'assignmentId' must be the slug or the number of an assignment",
     );

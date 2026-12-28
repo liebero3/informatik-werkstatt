@@ -323,8 +323,8 @@ export function checkAssignmentAccess(
 }
 
 /**
- * Resolves `:assignmentId`, a number or a canonical slug (which always contains a slash). A slug
- * is only ambiguous if the key may see several assignments with it.
+ * Resolves `:assignmentId`, a number or a slug. A slug is only ambiguous if the key may see several
+ * assignments with it.
  */
 export function resolveAccessibleAssignment(
   dbManager: DatabaseManager,
