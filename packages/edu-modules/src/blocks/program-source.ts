@@ -1,6 +1,5 @@
-import { isBlankDocument } from "../meta/index.js";
+import { completeBlankDocument, EMPTY_BLOCK_PROGRAM } from "../meta/index.js";
 import {
-  BLOCKS_SCHEMA_VERSION,
   BlockProgramValidationError,
   MAX_DEPTH,
   MAX_NODES,
@@ -16,12 +15,6 @@ import { ensureUniqueBlockIds } from "./operations.js";
  * may be overwritten lives here, free of UI, so it can be tested directly.
  */
 
-const EMPTY_PROGRAM: BlockProgramDocument = {
-  schema: BLOCKS_SCHEMA_VERSION,
-  mode: "turtle",
-  fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
-};
-
 export type OpenedBlockProgram =
   | { readonly status: "ready"; readonly doc: BlockProgramDocument }
   /**
@@ -34,28 +27,18 @@ export type OpenedBlockProgram =
       readonly detail: string;
     };
 
-/** A blank file opens as an empty program that keeps its `meta`. */
-function completeBlankSource(source: string): unknown {
-  if (!isBlankDocument(source)) {
-    return source;
-  }
-  return source.trim() === ""
-    ? EMPTY_PROGRAM
-    : { ...EMPTY_PROGRAM, ...(JSON.parse(source) as object) };
-}
-
 export function openBlockProgram(source: string): OpenedBlockProgram {
   try {
-    const doc = ensureUniqueBlockIds(parseBlockProgram(completeBlankSource(source)));
+    const doc = ensureUniqueBlockIds(parseBlockProgram(completeBlankDocument("blocks", source)));
     return {
       status: "ready",
-      doc: doc.fibers.length > 0 ? doc : { ...doc, fibers: EMPTY_PROGRAM.fibers },
+      doc: doc.fibers.length > 0 ? doc : { ...doc, fibers: EMPTY_BLOCK_PROGRAM.fibers },
     };
   } catch (err) {
     const issue = err instanceof BlockProgramValidationError ? err.issues[0] : undefined;
     return {
       status: "unreadable",
-      doc: EMPTY_PROGRAM,
+      doc: EMPTY_BLOCK_PROGRAM,
       detail:
         issue !== undefined
           ? `${issue.path}: ${issue.message}`
