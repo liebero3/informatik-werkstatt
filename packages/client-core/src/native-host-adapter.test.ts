@@ -447,7 +447,7 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     expect(retryableSnapshots.map((s) => s.fileId)).toEqual(["f3"]);
     expect(saveEngine.hasRetryableDirtyChanges("ws1")).toBe(true);
 
-    // Foreground reconciliation with skipConflictAndFrozen MUST NOT re-upload f1 (conflict) or f2 (frozen)
+    // Foreground reconciliation MUST NOT re-upload f1 (conflict) or f2 (frozen)
     const retryFetch = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -499,7 +499,7 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     expect(engineReconcile.hasRetryableDirtyChanges("ws1")).toBe(false);
     // The server has the late exam text; the conflict still needs a decision.
     expect((await reconcileJournal.listAll()).map((entry) => entry.fileId)).toEqual(["f1"]);
-    await engineReconcile.flushAll("ws1", { skipConflictAndFrozen: true });
+    await engineReconcile.flushAll("ws1");
     expect(retryFetch).not.toHaveBeenCalled();
 
     // After resolving conflict (clientSeq advances to 2), late 409 ack for seq=1 MUST be ignored!

@@ -681,6 +681,7 @@ describe("SaveEngine recovery", () => {
     engine.markDirty("ws", "f", "v1");
     await engine.flushFile("ws", "f");
     pageEvents.dispatchEvent(new Event("online"));
+    expect((await engine.flushAll("ws")).ok).toBe(false);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(requests).toHaveLength(1);
     engine.dispose();
@@ -1358,7 +1359,8 @@ describe("SaveEngine recovery", () => {
     expect(requests).toHaveLength(1);
 
     isOnline = false;
-    expect((await engine.flushAll("ws")).conflictFileIds).toEqual(["f"]);
+    const result = await engine.flushAll("ws", { retryConflicts: true });
+    expect(result.conflictFileIds).toEqual(["f"]);
     expect(engine.getFileState("ws", "f")).toMatchObject({
       content: "v2",
       lastFailureKind: "conflict",

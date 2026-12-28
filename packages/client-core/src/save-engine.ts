@@ -514,7 +514,7 @@ export class SaveEngine {
         state.workspaceId === workspaceId ? [state.lastFailureKind] : [],
       ),
     );
-    return (["conflict", "frozen", "error"] as const).find((kind) => kinds.has(kind)) ?? null;
+    return (["conflict", "error", "frozen"] as const).find((kind) => kinds.has(kind)) ?? null;
   }
 
   /**
@@ -642,21 +642,21 @@ export class SaveEngine {
   /**
    * Flushes all currently dirty (or in-flight) files in parallel and returns an
    * authoritative structured summary indicating whether every tracked file is confirmed
-   * saved on the server.
+   * saved on the server. The server has answered for files in conflict and for late exam text,
+   * so those are not sent again; `retryConflicts` fetches the latest version of the server.
    */
   async flushAll(
     workspaceId?: string,
-    options?: { readonly skipConflictAndFrozen?: boolean },
+    options?: { readonly retryConflicts?: boolean },
   ): Promise<FlushAllResult> {
-    const skipHalted = options?.skipConflictAndFrozen === true;
     const flushPromises: Array<Promise<FileSaveResponse | null>> = [];
     for (const [key, state] of this.files.entries()) {
       if (workspaceId !== undefined && state.workspaceId !== workspaceId) {
         continue;
       }
       if (
-        skipHalted &&
-        (state.lastFailureKind === "conflict" || state.lastFailureKind === "frozen")
+        isHalted(state) &&
+        !(options?.retryConflicts === true && state.lastFailureKind === "conflict")
       ) {
         continue;
       }

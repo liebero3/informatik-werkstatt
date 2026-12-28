@@ -175,6 +175,7 @@ import {
   useSaveConflicts,
   type SaveConflict,
 } from "./save-conflicts.js";
+import { readSaveState, type SaveIndicatorState } from "./save-status.js";
 import {
   createCopyStore,
   findOwnFile,
@@ -540,14 +541,6 @@ const COLLAB_UNSAVED_MESSAGE =
 /** How long leaving a workspace waits for its last changes to be saved before it asks. */
 const LEAVE_SAVE_TIMEOUT_MS = 3_000;
 
-type SaveIndicatorState =
-  | "idle"
-  | "saving"
-  | "saved"
-  | "conflict"
-  | "exam_frozen"
-  | "error";
-
 function saveIndicatorLabel(state: SaveIndicatorState): string {
   switch (state) {
     case "idle":
@@ -672,7 +665,11 @@ function IdeApp() {
   const [guestJavaFiles, setGuestJavaFiles] = useState<readonly JavaProjectFile[]>(() => [
     { id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE },
   ]);
-  const [saveState, setSaveState] = useState<SaveIndicatorState>("idle");
+  // A new object each time: the save engine may have changed although the report is the same.
+  const [saveReport, setSaveReport] = useState<{ readonly state: SaveIndicatorState }>({
+    state: "idle",
+  });
+  const setSaveState = useCallback((state: SaveIndicatorState) => setSaveReport({ state }), []);
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
 
   // Lazy-loaded workshop state (#57)
@@ -815,8 +812,6 @@ function IdeApp() {
   /** Leaving `workspaceId` waits for a decision because its last changes are not saved. */
   const [blockedLeave, setBlockedLeave] = useState<{
     readonly workspaceId: string;
-    /** The task was changed elsewhere, so trying again cannot help. */
-    readonly isConflict: boolean;
     readonly proceed: () => void;
   } | null>(null);
   const leaveSeqRef = useRef<number>(0);
@@ -1086,14 +1081,7 @@ function IdeApp() {
             return;
           }
           setBeamerOptOut(evt.showcaseOptOut);
-          const engine = saveEngineRef.current;
-          const failure = engine?.getFailureKind(evt.workspaceId) ?? null;
-          if (failure !== null) {
-            // Another file is still not saved, which „Speichert…“ would hide.
-            setSaveState(failure === "frozen" ? "exam_frozen" : failure);
-          } else if (engine?.hasPendingOrFailedChanges(evt.workspaceId) !== true) {
-            setSaveState("saved");
-          }
+          setSaveState("saved");
         },
         onConflict: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
@@ -1146,21 +1134,11 @@ function IdeApp() {
           }
           const wsId = activeWorkspaceIdRef.current;
           if (wsId !== null && saveEngine.hasRetryableDirtyChanges(wsId)) {
-            const result = await saveEngine.flushAll(wsId, {
-              skipConflictAndFrozen: true,
-            });
+            await saveEngine.flushAll(wsId);
             if (activeWorkspaceIdRef.current !== wsId) {
               return;
             }
-            if (result.conflictFileIds.length > 0) {
-              setSaveState("conflict");
-            } else if (result.frozenFileIds.length > 0) {
-              setSaveState("exam_frozen");
-            } else if (!result.ok) {
-              setSaveState("error");
-            } else {
-              setSaveState("saved");
-            }
+            setSaveState("saved");
           }
           await refreshTaskFilesRef.current();
         })();
@@ -1933,10 +1911,6 @@ function IdeApp() {
     if (notice !== null) {
       setTaskFileNotice(notice);
     }
-    if (!saveEngine.hasPendingOrFailedChanges(wsId)) {
-      // No save is left that could report back.
-      setSaveState((state) => (state === "error" || state === "saving" ? "saved" : state));
-    }
   }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine, showWorkspaceFiles]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
@@ -2065,9 +2039,7 @@ function IdeApp() {
       const timeout = new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), LEAVE_SAVE_TIMEOUT_MS);
       });
-      const saved = saveEngine
-        .flushAll(workspaceId, { skipConflictAndFrozen: true })
-        .catch(() => null);
+      const saved = saveEngine.flushAll(workspaceId).catch(() => null);
       void Promise.race([saved, timeout]).then((result) => {
         clearTimeout(timer);
         if (leaveSeqRef.current !== seq || activeWorkspaceIdRef.current !== workspaceId) {
@@ -2080,7 +2052,7 @@ function IdeApp() {
           return;
         }
         restoreAddress();
-        setBlockedLeave({ workspaceId, isConflict: !isUnsaved, proceed });
+        setBlockedLeave({ workspaceId, proceed });
       });
     },
     [restoreAddress, saveEngine],
@@ -2130,7 +2102,7 @@ function IdeApp() {
     }
     // `leaveWorkspace` has saved everything; this is only for a key pressed since then.
     void saveEngine
-      .flushAll(workspaceId, { skipConflictAndFrozen: true })
+      .flushAll(workspaceId)
       .catch(() => {})
       .finally(() => {
         if (activeWorkspaceIdRef.current !== workspaceId) {
@@ -4568,11 +4540,10 @@ function IdeApp() {
     activeWorkspace?.frozen === true ||
     activeFile?.readOnly === true ||
     editorCollabConfig?.role === "navigator";
-  // Neither typing nor the save of another file may hide a conflict that is still open.
-  const shownSaveState =
-    activeWorkspace !== null && saveEngine.getFailureKind(activeWorkspace.id) === "conflict"
-      ? "conflict"
-      : saveState;
+  const saveState =
+    activeWorkspace !== null
+      ? readSaveState(saveEngine, activeWorkspace, saveReport.state)
+      : saveReport.state;
   const hasOtherModal =
     bugModalOpen ||
     historyModalOpen ||
@@ -4632,19 +4603,13 @@ function IdeApp() {
       return;
     }
     setSaveState("saving");
-    const result = await saveEngine.flushAll(activeWorkspace.id);
+    const result = await saveEngine.flushAll(activeWorkspace.id, { retryConflicts: true });
     if (activeWorkspaceIdRef.current !== activeWorkspace.id) {
       return;
     }
+    setSaveState("saved");
     if (result.conflictFileIds.length > 0) {
-      setSaveState("conflict");
       openSaveConflicts();
-    } else if (result.frozenFileIds.length > 0) {
-      setSaveState("exam_frozen");
-    } else if (!result.ok) {
-      setSaveState("error");
-    } else {
-      setSaveState("saved");
     }
   }, [activeWorkspace, openSaveConflicts, saveEngine]);
 
@@ -4652,15 +4617,9 @@ function IdeApp() {
   const handleConflictSettled = useCallback(
     (conflict: SaveConflict) => {
       settleSaveConflict(conflict);
-      const failure = saveEngine.getFailureKind(conflict.workspaceId);
-      if (failure !== null) {
-        setSaveState(failure === "frozen" ? "exam_frozen" : failure);
-      } else {
-        const isSaving = saveEngine.hasPendingOrFailedChanges(conflict.workspaceId);
-        setSaveState(isSaving ? "saving" : "saved");
-      }
+      setSaveState("saved");
     },
-    [saveEngine, settleSaveConflict],
+    [settleSaveConflict],
   );
 
   // Clear stale editorApiRef when leaving a text code workbench (#103, #111).
@@ -6906,6 +6865,11 @@ function IdeApp() {
   ) : null;
 
   const isLeaveBlocked = blockedLeave !== null && blockedLeave.workspaceId === activeWorkspace?.id;
+  // The task was changed elsewhere, so trying again cannot help.
+  const isLeaveConflict =
+    isLeaveBlocked &&
+    saveState === "conflict" &&
+    !saveEngine.hasRetryableDirtyChanges(blockedLeave.workspaceId);
   const isTaskFileReadOnly =
     activeWorkspace !== null && !activeWorkspace.frozen && activeFile?.readOnly === true;
   const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
@@ -7214,12 +7178,12 @@ function IdeApp() {
                   }}
                 >
                   <span>
-                    {blockedLeave.isConflict
+                    {isLeaveConflict
                       ? "Die Aufgabe wurde an anderer Stelle geändert. Dein Text hier ist nicht gespeichert: Entscheide, welche Fassung gelten soll."
                       : "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die Aufgabe geöffnet."}
                   </span>
                   <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "6px" }}>
-                    {!blockedLeave.isConflict ? (
+                    {!isLeaveConflict ? (
                       <button
                         type="button"
                         class="oide-btn oide-btn--primary oide-btn--compact"
@@ -8237,7 +8201,7 @@ function IdeApp() {
                 Nur in dieser Sitzung
               </span>
             ) : (
-              <span>{saveIndicatorLabel(shownSaveState)}</span>
+              <span>{saveIndicatorLabel(saveState)}</span>
             )}
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
@@ -8247,10 +8211,10 @@ function IdeApp() {
             ) : null}
           </>
         }
-        {...(activeWorkspace !== null && (shownSaveState === "error" || shownSaveState === "conflict")
+        {...(activeWorkspace !== null && (saveState === "error" || saveState === "conflict")
           ? {
               statusAction: {
-                labelDe: shownSaveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern",
+                labelDe: saveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern",
                 onSelect: () => void handleManualSave(),
               },
             }
@@ -8380,7 +8344,7 @@ function IdeApp() {
               ? saveEngine.hasPendingOrFailedChanges(activeWorkspace.id)
               : false
           }
-          hasConflict={shownSaveState === "conflict"}
+          hasConflict={saveState === "conflict"}
           listState={historyListState}
           listError={historyListError}
           hasMore={historyHasMore}

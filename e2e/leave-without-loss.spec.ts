@@ -213,6 +213,25 @@ test.describe("No way out of a task loses text", () => {
     expect(contents.sort()).toEqual(["MEHRHIERstart = 1\n", "WEITERANDERS\n"]);
   });
 
+  test("the question before leaving follows a decision about the conflict", async ({ page }) => {
+    const title = await openNewAssignment(page, "start = 1\n");
+    await (await otherDevice(page, title)).save("ANDERS\n");
+    await typeAtStart(page, "HIER");
+    await conflictDialog(page).getByRole("button", { name: "Später entscheiden" }).last().click();
+    await page.getByRole("button", { name: "Startseite", exact: true }).click();
+    const question = page.getByRole("alert", { name: "Noch nicht gespeichert" });
+    await expect(question).toContainText("an anderer Stelle geändert");
+
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 403 }));
+    await question.getByRole("button", { name: "Fassungen vergleichen" }).click();
+    await conflictDialog(page).getByRole("button", { name: "Meine Fassung behalten" }).click();
+    await expect(saveState(page, "Speicherfehler")).toBeVisible();
+    await expect(question).toContainText("noch nicht gespeichert");
+    await page.unroute(SAVE_URL);
+    await question.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(page).toHaveURL(/\/app$/);
+  });
+
   test("a snapshot is refused while the text on the screen is not saved", async ({ page }) => {
     const title = await openNewAssignment(page, "start = 1\n");
     await page.route(SAVE_URL, (route) => route.fulfill({ status: 503 }));
