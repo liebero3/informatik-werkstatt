@@ -4,6 +4,7 @@ import {
   assertZeroBrowserStorage,
   trackPageErrors,
   VIEWPORTS,
+  waitForLayoutSettle,
 } from "./helpers.js";
 
 const SHARED_COURSE_SLUG = "2026-27/q1-q2-informatik";
@@ -85,6 +86,8 @@ async function openAsStudent(
 }
 
 const editorText = (page: Page) => page.locator(".cm-content").first();
+/** The line that a click on an error has jumped to. */
+const jumpLine = (page: Page) => page.locator(".oide-cm6-jump-line");
 
 /** Types into the editor and checks whether the text took it. */
 async function expectReadOnly(page: Page, readOnly: boolean): Promise<void> {
@@ -571,7 +574,8 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await check.click();
     await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
     await result.getByRole("button", { name: "main.py:1" }).click();
-    await expect(editorText(page)).toContainText("print(1 / 0)");
+    await expect(jumpLine(page)).toHaveText("print(1 / 0)");
+    await expect(editorText(page)).toBeFocused();
 
     await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
     await check.click();
@@ -583,6 +587,64 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(result).toContainText("Hier sind keine Tests hinterlegt.");
     await expect(result).not.toContainText(/bestanden/i);
   });
+
+  for (const action of ["types", "clicks"] as const) {
+    test(`the jump to an error leaves the cursor alone once someone ${action}`, async ({ page }) => {
+      const { slug } = await createAssignment(
+        page.request,
+        [
+          { path: "main.py", content: "print(1)\nprint(2)\nprint(1 / 0)\nprint(4)\n" },
+          { path: "notiz.py", content: "# Notiz" },
+        ],
+        "python",
+      );
+      await page.setViewportSize(VIEWPORTS.laptop);
+      await openAsStudent(page, slug);
+      await expect(editorText(page)).toContainText("print(1 / 0)");
+      await page.getByRole("button", { name: /^Prüfen/ }).first().click();
+      const link = page
+        .getByRole("region", { name: "Prüfergebnis" })
+        .getByRole("button", { name: "main.py:3" });
+      await expect(link).toBeVisible();
+      await page.getByRole("tab", { name: "Projektdateien" }).click();
+      await page.getByRole("button", { name: "notiz.py" }).click();
+      await expect(editorText(page)).toHaveText("# Notiz");
+
+      if (action === "types") {
+        // A slow device: the next picture takes a while.
+        await page.evaluate(() => {
+          const nextFrame = window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame = (callback) =>
+            window.setTimeout(() => nextFrame(callback), 400);
+        });
+        await link.click();
+        await expect(editorText(page)).toContainText("print(1 / 0)");
+        await editorText(page).press("ControlOrMeta+End");
+        await page.keyboard.type("fertig = True", { delay: 60 });
+        await expect(editorText(page)).toHaveText(
+          "print(1)print(2)print(1 / 0)print(4)fertig = True",
+        );
+      } else {
+        // The click comes together with the other file, before the browser paints it.
+        await page.evaluate(() => {
+          new MutationObserver((_changes, observer) => {
+            const shown = document.querySelector('button[aria-current="page"]');
+            if (shown?.textContent?.includes("main.py") === true) {
+              observer.disconnect();
+              document
+                .querySelector(".cm-content")!
+                .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+            }
+          }).observe(document.body, { attributes: true, childList: true, subtree: true });
+        });
+        await link.click();
+        await expect(editorText(page)).toContainText("print(1 / 0)");
+        await waitForLayoutSettle(page);
+        await expect(editorText(page)).not.toBeFocused();
+      }
+      await expect(jumpLine(page)).toHaveCount(0);
+    });
+  }
 
   test("a text next to the blocks replaces the stage on a phone", async ({ page }) => {
     const { slug } = await createAssignment(
