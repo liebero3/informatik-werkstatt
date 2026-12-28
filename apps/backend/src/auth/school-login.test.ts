@@ -208,6 +208,80 @@ describe("school login", () => {
     expect(other.jar.size).toBe(0);
   });
 
+  it("ends the cookie session when the app signs in with a token of its own or signs out", async () => {
+    const browser = (await open()).makeBrowser();
+    const signIn = async () => {
+      await browser.logIn("redirectTo=/cockpit", "window");
+      return browser.jar.get(SESSION_COOKIE_NAME)!;
+    };
+    const isValid = async (cookie: string) =>
+      (await browser.send("/api/v2/auth/me", { headers: { cookie: `${SESSION_COOKIE_NAME}=${cookie}` } }))
+        .status === 200;
+
+    const first = await signIn();
+    const done = await browser.logIn("redirectTo=/cockpit&mode=bearer", "app");
+    expect(browser.jar.size).toBe(0);
+    expect(await isValid(first)).toBe(false);
+
+    const exchanged = await browser.send("/api/v2/auth/exchange", {
+      method: "POST",
+      payload: { exchangeToken: fragmentOf(done.location).get("code")! },
+    });
+    const { accessToken } = JSON.parse(exchanged.body) as { accessToken: string };
+    const second = await signIn();
+    const logout = await browser.send("/api/v2/auth/logout", {
+      method: "POST",
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(logout.status).toBe(204);
+    expect(browser.jar.size).toBe(0);
+    expect(await isValid(second)).toBe(false);
+  });
+
+  it("hands a Bearer session to the next page, which shares it until one of them signs out", async () => {
+    const school = await open();
+    const browser = school.makeBrowser();
+    const done = await browser.logIn("redirectTo=/cockpit&sharedDevice=true");
+    const exchange = (exchangeToken: string) =>
+      browser.send("/api/v2/auth/exchange", { method: "POST", payload: { exchangeToken } });
+    const first = JSON.parse((await exchange(fragmentOf(done.location).get("code")!)).body) as {
+      accessToken: string;
+      expiresAt: string;
+    };
+    const authorization = `Bearer ${first.accessToken}`;
+    const handOff = (exchangeToken: string, headers: Record<string, string> = { authorization }) =>
+      browser.send("/api/v2/auth/handoff", { method: "POST", headers, payload: { exchangeToken } });
+
+    const code = "handoff-code_".padEnd(32, "x");
+    expect((await handOff(code)).status).toBe(204);
+    expect((await handOff(code)).status).toBe(409);
+    expect((await handOff("guessable")).status).toBe(400);
+    const stored = school.backend.dbManager.read((db) =>
+      JSON.stringify(db.prepare("SELECT * FROM ephemeral_tokens").all()),
+    );
+    expect(stored).not.toContain(first.accessToken);
+    expect(stored).not.toContain(code);
+
+    expect(JSON.parse((await exchange(code)).body)).toMatchObject({
+      accessToken: first.accessToken,
+      expiresAt: first.expiresAt,
+      principal: { username: "teacher", sharedDevice: true },
+    });
+    expect((await exchange(code)).status).toBe(401);
+
+    // Signing out also ends what was not used yet.
+    const unused = "unused-code_".padEnd(32, "x");
+    expect((await handOff(unused)).status).toBe(204);
+    await browser.send("/api/v2/auth/logout", { method: "POST", headers: { authorization } });
+    expect((await exchange(unused)).status).toBe(401);
+    expect((await handOff(unused)).status).toBe(401);
+
+    // The cookie stays out of reach for scripts.
+    await browser.logIn("redirectTo=/cockpit");
+    const { csrfToken } = (await browser.me())!;
+    expect((await handOff(unused, { "x-csrf-token": csrfToken })).status).toBe(400);
+  });
+
   it("returns only to the IDE or the cockpit and never keeps a foreign fragment", async () => {
     const browser = (await open()).makeBrowser();
     for (const target of [

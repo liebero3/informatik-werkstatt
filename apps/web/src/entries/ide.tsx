@@ -128,7 +128,14 @@ import {
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
 import { canManageCourse } from "../course-permissions.js";
-import { buildSchoolLoginHref, describeLoginError, LOGOUT_FAILED_DE } from "../school-login.js";
+import {
+  buildSchoolLoginHref,
+  describeLoginError,
+  LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
+} from "../school-login.js";
+import { keepLinksSignedIn } from "../signed-in-links.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -191,7 +198,7 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
 const MISSING_ASSIGNMENT_NOTICE_DE = "Diese Aufgabe steht noch nicht bereit.";
 
 /** Marks the history entry of an LMS launch; survives a reload without any browser storage. */
-interface LaunchHistoryState {
+interface LaunchHistoryState extends SignInHistoryState {
   readonly oideLmsLaunch?: boolean;
 }
 
@@ -1344,10 +1351,11 @@ function IdeApp() {
     if (handoff !== null) {
       const { params } = handoff;
       const { pathname, search } = handoff.target;
-      // Only LTI launches carry the course; the OIDC callback uses the same handoff.
-      const launchState: LaunchHistoryState | null = params.has("course")
-        ? { oideLmsLaunch: true }
-        : null;
+      // Only LTI launches carry the course; school logins and links use the same handoff.
+      const launchState: LaunchHistoryState = {
+        oideCodeLogin: true,
+        ...(params.has("course") ? { oideLmsLaunch: true } : {}),
+      };
       window.history.replaceState(launchState, "", `${pathname}${search}`);
       const nextRoute = parseIdeRoute(pathname, search);
       routeRef.current = nextRoute;
@@ -1373,9 +1381,9 @@ function IdeApp() {
     if (loginError !== null) {
       window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
     }
-    if (isLmsLaunch() || nativeHost.isAvailable()) {
-      // The cookie can belong to another account that signed in with the school login before.
+    if (wasSignedInByCode() || nativeHost.isAvailable()) {
       // The iPad app needs a token; a window it opened may have left a cookie.
+      setAuthError(loginError);
       setAuthPending(false);
       return unsubscribe;
     }
@@ -1405,6 +1413,8 @@ function IdeApp() {
     resetMissingAssignment,
     resetUiPreferences,
   ]);
+
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
 
   const apiFetch = useCallback(
     (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {
@@ -6116,15 +6126,6 @@ function IdeApp() {
 
       <section aria-label="Anmeldung">
         <h3 class="oide-section-heading">Konto</h3>
-        {authError !== null ? (
-          <p
-            role="alert"
-            style={{ color: "var(--oide-danger)", margin: "0 0 8px 0", fontSize: "0.85rem" }}
-          >
-            {authError}
-          </p>
-        ) : null}
-
         {principal !== null ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <div style={{ fontSize: "13px" }}>
@@ -6805,6 +6806,7 @@ function IdeApp() {
     collabNotice !== null ||
     taskFileNotice !== null ||
     isTaskFileReadOnly ||
+    authError !== null ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
     helpPanelOpen ||
@@ -7652,6 +7654,39 @@ function IdeApp() {
                     Zu meiner Datei
                   </button>
                 ) : null}
+              </div>
+            ) : null}
+            {authError !== null ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  borderLeft: "3px solid var(--oide-danger)",
+                  background: "var(--oide-danger-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "13px",
+                }}
+              >
+                <span role="alert">{authError}</span>
+                <div style={{ display: "inline-flex", gap: "6px" }}>
+                  {principal === null ? (
+                    <a href={schoolLoginHref} class="oide-btn oide-btn--primary oide-btn--compact">
+                      Erneut anmelden
+                    </a>
+                  ) : null}
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={() => setAuthError(null)}
+                  >
+                    Schließen
+                  </button>
+                </div>
               </div>
             ) : null}
             {routeStatusNotice !== null ? (

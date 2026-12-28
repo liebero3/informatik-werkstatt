@@ -65,7 +65,10 @@ import {
   describeLoginError,
   isInNativeApp,
   LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
 } from "../school-login.js";
+import { keepLinksSignedIn } from "../signed-in-links.js";
 import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
@@ -295,16 +298,17 @@ export function CockpitApp() {
       setPrincipal(state.principal);
     });
     const { hash, pathname, search } = window.location;
-    if (hash.length > 0) {
-      window.history.replaceState(null, "", `${pathname}${search}`);
-    }
     const code = new URLSearchParams(hash.slice(1)).get("code");
+    if (hash.length > 0) {
+      const state: SignInHistoryState | null = code !== null ? { oideCodeLogin: true } : null;
+      window.history.replaceState(state, "", `${pathname}${search}`);
+    }
     const loginError = describeLoginError(hash);
     const findSession = async () => {
       if (code !== null) {
         return authClient.exchangeOneTimeCode(code);
       }
-      return isInNativeApp() ? null : authClient.fetchMe();
+      return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
     };
     void findSession()
       .then((session) => {
@@ -318,6 +322,8 @@ export function CockpitApp() {
       .finally(() => setAuthPending(false));
     return unsubscribe;
   }, [authClient]);
+
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
 
   const apiFetch = useCallback(
     (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {

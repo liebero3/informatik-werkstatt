@@ -10,7 +10,7 @@ import { assertZeroBrowserStorage } from "./helpers";
 
 /**
  * The real production server (dev auth off) with a stand-in for the school's sign-on server, which
- * is on another site as in production. WebKit keeps no `Secure` cookies from plain http, so there
+ * is on another site as in production and also serves a page that frames the IDE like an LMS. WebKit keeps no `Secure` cookies from plain http, so there
  * the same steps cover browsers that hand over the one-time code.
  */
 const COURSE = { slug: "2026-27/if-q1", title: "Informatik Q1", schoolYear: "2026/27" };
@@ -60,6 +60,11 @@ const signOnServer = http.createServer((req, res) => {
     res.writeHead(302, { Location: target.href }).end();
     return;
   }
+  if (url.pathname === "/lms") {
+    res.setHeader("Content-Type", "text/html");
+    res.end('<!doctype html><iframe style="width: 1100px; height: 650px"></iframe>');
+    return;
+  }
   res.setHeader("Content-Type", "application/json");
   if (url.pathname === "/certs") {
     res.end(
@@ -84,8 +89,8 @@ async function listenOnFreePort(target: Server): Promise<number> {
   return (target.address() as AddressInfo).port;
 }
 
-/** Creates the course the way a browser without cookies would sign in. */
-async function createCourse(): Promise<void> {
+/** Signs in the way a browser without cookies would; returns the address with the one-time code. */
+async function logInWithoutCookies(): Promise<string> {
   const login = await fetch(`${base}/api/v2/auth/oidc/login?redirectTo=/cockpit&mode=bearer`, {
     redirect: "manual",
   });
@@ -93,6 +98,10 @@ async function createCourse(): Promise<void> {
   atSignOn.hostname = "127.0.0.1";
   const back = await fetch(atSignOn, { redirect: "manual" });
   const callback = await fetch(back.headers.get("location")!, { redirect: "manual" });
+  return callback.headers.get("location")!;
+}
+
+async function createCourse(): Promise<void> {
   const post = async <T>(url: string, body: object, token?: string): Promise<T> => {
     const res = await fetch(`${base}/api/v2${url}`, {
       method: "POST",
@@ -106,7 +115,7 @@ async function createCourse(): Promise<void> {
     return (await res.json()) as T;
   };
   const { accessToken } = await post<{ accessToken: string }>("/auth/exchange", {
-    exchangeToken: new URLSearchParams(callback.headers.get("location")!.split("#")[1]).get("code"),
+    exchangeToken: new URLSearchParams((await logInWithoutCookies()).split("#")[1]).get("code"),
   });
   const course = await post<{ id: string }>("/courses", COURSE, accessToken);
   for (const task of TASKS) {
@@ -120,6 +129,22 @@ const inIde = (page: Page) => page.getByRole("link", { name: "In IDE öffnen" })
 
 async function hasSessionCookie(page: Page): Promise<boolean> {
   return (await page.context().cookies(base)).some((cookie) => cookie.name === "__Host-oide_sid");
+}
+
+/** Opens the task from the cockpit; the new tab must not ask to sign in. */
+async function openTaskFromCockpit(page: Page): Promise<void> {
+  await page.getByRole("combobox", { name: "Aktuelle Aufgabe" }).selectOption({
+    label: "Verkettete Listen",
+  });
+  await expect(inIde(page)).toHaveAttribute("href", TASK_PATH);
+  const [task] = await Promise.all([page.waitForEvent("popup"), inIde(page).click()]);
+  await expect(task).toHaveURL(`${base}${TASK_PATH}`);
+  await expect(task.getByText("Verkettete Listen").first()).toBeVisible();
+  await expect(task.locator(".cm-content").first()).toBeVisible();
+  await assertZeroBrowserStorage(task);
+  await task.close();
+  // The link itself carries no code.
+  await expect(inIde(page)).toHaveAttribute("href", TASK_PATH);
 }
 
 async function logInToCockpit(page: Page): Promise<void> {
@@ -154,6 +179,7 @@ test.describe("School login", () => {
         OIDE_LOG_LEVEL: "silent",
         OIDE_IDE_HOST: "127.0.0.1",
         OIDE_IDE_ORIGIN: base,
+        OIDE_LMS_ORIGINS: issuer,
         OIDE_OIDC_ISSUER: issuer,
         OIDE_OIDC_CLIENT_ID: "werkstatt",
         OIDE_OIDC_REDIRECT_URI: `${base}/api/v2/auth/oidc/callback`,
@@ -190,20 +216,11 @@ test.describe("School login", () => {
   test("teachers reach the cockpit and stay signed in there and in the IDE", async ({ page }) => {
     await logInToCockpit(page);
     await expect(inIde(page)).toBeVisible();
-    await page.getByRole("combobox", { name: "Aktuelle Aufgabe" }).selectOption({
-      label: "Verkettete Listen",
-    });
-    await expect(inIde(page)).toHaveAttribute("href", TASK_PATH);
+    await openTaskFromCockpit(page);
     await assertZeroBrowserStorage(page);
 
-    // Without the cookie only this page is signed in.
+    // Without the cookie a reload signs out.
     test.skip(!(await hasSessionCookie(page)), "This browser keeps no secure cookie from http.");
-
-    const [task] = await Promise.all([page.waitForEvent("popup"), inIde(page).click()]);
-    await expect(task).toHaveURL(`${base}${TASK_PATH}`);
-    await expect(task.getByText("Verkettete Listen").first()).toBeVisible();
-    await expect(task.locator(".cm-content").first()).toBeVisible();
-    await task.close();
 
     await page.reload();
     await expect(cockpitUser(page)).toHaveText("Frau Muster");
@@ -264,9 +281,11 @@ test.describe("School login", () => {
     await expect(ide.locator(".cm-content").first()).toBeVisible();
   });
 
-  test("the iPad app does not take over a cookie from a window it opened", async ({ page }) => {
+  test("the iPad app ignores cookies and hands its own login to the windows it opens", async ({
+    page,
+  }) => {
     await logInToCockpit(page);
-    test.skip(!(await hasSessionCookie(page)), "This browser keeps no secure cookie from http.");
+    // Like the windows of the app, new tabs do not get this bridge.
     await page.addInitScript(() => {
       const none = async () => null;
       Object.assign(window, {
@@ -296,6 +315,36 @@ test.describe("School login", () => {
     expect(
       await page.evaluate(() => (window as unknown as { nativeTokens: unknown[] }).nativeTokens.at(-1)),
     ).toMatch(/^oides_/);
+
+    await page.getByRole("link", { name: "Lehrer-Cockpit" }).click();
+    await expect(cockpitUser(page)).toHaveText("Frau Muster");
+    await openTaskFromCockpit(page);
+
+    // Somebody signs in once more in such a window, which leaves a cookie.
+    const other = await page.context().newPage();
+    await logInToCockpit(other);
+    await other.close();
+    await page.getByRole("button", { name: "Abmelden" }).click();
+    await expect(page.getByText("Abgemeldet.")).toBeVisible();
+    expect(await hasSessionCookie(page)).toBe(false);
+
+    isCancelling = true;
+    await page.goto(`${base}/app`);
+    await schoolLogin(page).click();
+    await expect(page.getByRole("alert")).toContainText("Die Anmeldung wurde abgebrochen.");
+  });
+
+  test("an IDE inside the LMS opens the cockpit signed in, in a tab of its own", async ({ page }) => {
+    await page.goto(`${issuer}/lms`);
+    const code = (await logInWithoutCookies()).split("#")[1];
+    await page.evaluate((src) => {
+      document.querySelector("iframe")!.src = src;
+    }, `${base}/app/dock-handoff#${code}&next=/app`);
+    const [cockpit] = await Promise.all([
+      page.waitForEvent("popup"),
+      page.frameLocator("iframe").getByRole("link", { name: "Lehrer-Cockpit" }).click(),
+    ]);
+    await expect(cockpitUser(cockpit)).toHaveText("Frau Muster");
   });
 
   test("the IDE returns to the task, and a shared device forgets the login on reload", async ({
@@ -316,6 +365,12 @@ test.describe("School login", () => {
     await schoolLogin(page).click();
     await expect(cockpitUser(page)).toHaveText("Frau Muster");
     expect(page.url()).toBe(`${base}/cockpit`);
+    await openTaskFromCockpit(page);
+    await page.getByRole("link", { name: "IDE", exact: true }).first().click();
+    await expect(page.getByText("Frau Muster").first()).toBeVisible();
+    await page.getByRole("link", { name: "Lehrer-Cockpit" }).click();
+    await expect(cockpitUser(page)).toHaveText("Frau Muster");
+    expect(page.url()).toBe(`${base}/cockpit`);
     expect(await page.context().cookies()).toEqual([]);
     await assertZeroBrowserStorage(page);
     await page.reload();
@@ -324,14 +379,22 @@ test.describe("School login", () => {
 
   test("a cancelled or outdated login is explained in German", async ({ page }) => {
     isCancelling = true;
-    for (const start of ["/cockpit", "/app", TASK_PATH]) {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    for (const start of ["/cockpit", "/app", TASK_PATH, "/app/werkstatt/java"]) {
       await page.goto(`${base}${start}`);
+      if (start === "/app/werkstatt/java") {
+        await page.getByRole("button", { name: /Seitenleiste/ }).first().click();
+      }
       await schoolLogin(page).click();
       await expect(page.getByRole("alert")).toHaveText(
         "Die Anmeldung wurde abgebrochen. Du kannst dich jederzeit neu anmelden.",
       );
       expect(page.url()).toBe(`${base}${start}`);
-      await expect(schoolLogin(page)).toBeVisible();
+      await expect(
+        start === "/app/werkstatt/java"
+          ? page.getByRole("link", { name: "Erneut anmelden" })
+          : schoolLogin(page),
+      ).toBeVisible();
     }
 
     await page.goto(`${base}/api/v2/auth/oidc/callback?code=c&state=outdated`);

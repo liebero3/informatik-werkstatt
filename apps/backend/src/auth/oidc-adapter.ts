@@ -30,6 +30,8 @@ export interface OidcAdapterOptions {
 export interface OidcCallbackResult {
   readonly redirectTo: string;
   readonly sharedDevice: boolean;
+  /** Whether the page asked for a token of its own instead of the session cookie. */
+  readonly bearerOnly: boolean;
   readonly userId: number;
   readonly schoolRole: SchoolRole;
 }
@@ -165,7 +167,10 @@ export class OidcAdapter {
     this.tokenExchanger = options.tokenExchanger ?? defaultTokenExchanger;
   }
 
-  startLogin(redirectTo = "/", sharedDevice = false): {
+  startLogin(
+    redirectTo = "/",
+    { sharedDevice, bearerOnly } = { sharedDevice: false, bearerOnly: false },
+  ): {
     readonly authorizationUrl: string;
     readonly state: string;
   } {
@@ -191,6 +196,7 @@ export class OidcAdapter {
           nonce,
           redirectTo: safeRedirect,
           sharedDevice,
+          bearerOnly,
         }),
         expiresAt,
       );
@@ -274,6 +280,7 @@ export class OidcAdapter {
         nonce?: string;
         redirectTo?: string;
         sharedDevice?: boolean;
+        bearerOnly?: boolean;
       };
       if (
         parsed.kind !== "oidc_pkce" ||
@@ -287,6 +294,7 @@ export class OidcAdapter {
         nonce: parsed.nonce,
         redirectTo: parsed.redirectTo ?? "/",
         sharedDevice: parsed.sharedDevice === true,
+        bearerOnly: parsed.bearerOnly === true,
       };
     }, "oidc:consume-state");
 
@@ -510,6 +518,7 @@ export class OidcAdapter {
     return {
       redirectTo: pkceState.redirectTo,
       sharedDevice: pkceState.sharedDevice,
+      bearerOnly: pkceState.bearerOnly,
       userId,
       schoolRole,
     };

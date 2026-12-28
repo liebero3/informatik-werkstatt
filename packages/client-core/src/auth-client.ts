@@ -5,6 +5,7 @@ import {
   type Principal,
   type TokenExchangeRequest,
   type TokenExchangeResponse,
+  type TokenHandoffRequest,
 } from "@oide/contracts";
 
 /**
@@ -44,6 +45,9 @@ export interface BuildAuthHeadersOptions {
   readonly includeCsrf?: boolean;
   readonly extra?: Readonly<Record<string, string>>;
 }
+
+const HANDOFF_CODE_BYTES = 24;
+const EXCHANGE_RETRY_DELAY_MS = 1000;
 
 /**
  * Typed error raised when an authentication HTTP call fails.
@@ -182,9 +186,8 @@ export class AuthClient {
         ? { exchangeToken: code, deviceKind }
         : { exchangeToken: code };
 
-    const response = await this.fetchImpl(
-      `${this.baseUrl}${OIDE_API_PREFIX}/auth/exchange`,
-      {
+    const requestExchange = () =>
+      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/exchange`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -192,8 +195,14 @@ export class AuthClient {
         },
         credentials: "omit",
         body: JSON.stringify(payload),
-      },
-    );
+      });
+
+    let response = await requestExchange();
+    if (response.status === 401) {
+      // The page that opened this one may still be registering the code (`handOffSession`).
+      await new Promise((resolve) => setTimeout(resolve, EXCHANGE_RETRY_DELAY_MS));
+      response = await requestExchange();
+    }
 
     if (!response.ok) {
       throw new AuthClientError(
@@ -291,12 +300,37 @@ export class AuthClient {
   }
 
   /**
-   * Logs out on the server (`POST /api/v2/auth/logout`) and unconditionally wipes
-   * all in-RAM credentials and session metadata. Throws if the session cookie is still valid
-   * afterwards, because a reload would then sign in again.
+   * Returns a one-time code that signs the next page in to this session, or `null` if none is needed,
+   * because all pages share the session cookie. The code is there at once, so that a click can open
+   * the page right away; browsers block windows that open later.
+   */
+  handOffSession(): string | null {
+    if (this.accessToken === null) {
+      return null;
+    }
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(HANDOFF_CODE_BYTES));
+    const exchangeToken = btoa(String.fromCharCode(...bytes))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_");
+    const payload: TokenHandoffRequest = { exchangeToken };
+    // If this fails, the next page asks to sign in.
+    void this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/handoff`, {
+      method: "POST",
+      headers: this.buildAuthHeaders({ extra: { "Content-Type": "application/json" } }),
+      credentials: "omit",
+      // The click may replace this page.
+      keepalive: true,
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+    return exchangeToken;
+  }
+
+  /**
+   * Signs this browser out: ends the own session and one that the cookie keeps
+   * (`POST /api/v2/auth/logout`), and unconditionally wipes all in-RAM credentials and session
+   * metadata. Throws if a session may still be valid, because a reload could then sign in again.
    */
   async logout(): Promise<void> {
-    const usesCookie = this.accessToken === null;
     const requestLogout = () =>
       this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
         method: "POST",
@@ -304,20 +338,22 @@ export class AuthClient {
           includeCsrf: true,
           extra: { Accept: "application/json" },
         }),
-        credentials: this.getCredentialsMode(),
+        credentials: "include",
       });
 
     try {
       let response = await requestLogout();
-      if (usesCookie && response.status === 403) {
-        // Another tab signed in again. Whoever it was, this browser is to be signed out.
+      if (response.status === 401 || response.status === 403) {
+        // The own session has ended or another tab signed in again. Whoever it was, this browser is
+        // to be signed out.
+        this.accessToken = null;
         const me = await this.requestMe();
         if (me.ok) {
           this.csrfToken = ((await me.json()) as AuthMeResponse).csrfToken ?? null;
           response = await requestLogout();
         }
       }
-      if (usesCookie && !response.ok && response.status !== 401) {
+      if (!response.ok && response.status !== 401) {
         throw new AuthClientError(
           `Logout failed with HTTP ${response.status}`,
           response.status,

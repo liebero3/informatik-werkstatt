@@ -6,6 +6,20 @@ export function isInNativeApp(): boolean {
   return new NativeHostAdapter().isAvailable();
 }
 
+/** What a page keeps in its history entry about how it was signed in. */
+export interface SignInHistoryState {
+  /** Signed in with a one-time code, for this page only. */
+  readonly oideCodeLogin?: boolean;
+}
+
+/**
+ * Whether this page was signed in with a one-time code before a reload. It then does not take over
+ * the session cookie, which can belong to another account.
+ */
+export function wasSignedInByCode(): boolean {
+  return (window.history.state as SignInHistoryState | null)?.oideCodeLogin === true;
+}
+
 export interface SchoolLoginOptions {
   /** Path in the IDE or the cockpit where the login returns to. */
   readonly returnTo: string;

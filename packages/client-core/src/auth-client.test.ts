@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AuthMeResponse, Principal, TokenExchangeResponse } from "@oide/contracts";
-import { AuthClient, AuthClientError, type AuthState } from "./auth-client.js";
+import { AuthClient, AuthClientError, type AuthState, type FetchLike } from "./auth-client.js";
 
 const SAMPLE_PRINCIPAL: Principal = {
   userId: "usr_42",
@@ -210,6 +210,69 @@ describe("AuthClient", () => {
     logoutStatus = 401;
     await client.fetchMe();
     await expect(client.logout()).resolves.toBeUndefined();
+  });
+
+  it("signs out the browser's cookie session, too, when the own token has ended", async () => {
+    const cookie = { isOpen: true };
+    const client = new AuthClient({
+      initialAccessToken: "oides_ended_token_123456",
+      initialPrincipal: SAMPLE_PRINCIPAL,
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        if (headers.has("Authorization") || init?.credentials !== "include" || !cookie.isOpen) {
+          return new Response(null, { status: 401 });
+        }
+        if (String(url).endsWith("/auth/me")) {
+          return Response.json({ principal: SAMPLE_PRINCIPAL, csrfToken: "csrf" });
+        }
+        cookie.isOpen = headers.get("X-CSRF-Token") !== "csrf";
+        return new Response(null, { status: cookie.isOpen ? 403 : 204 });
+      },
+    });
+    await client.logout();
+    expect(cookie.isOpen).toBe(false);
+    expect(client.getState().status).toBe("anonymous");
+  });
+
+  it("hands over a Bearer session with a code of its own, and never a cookie session", async () => {
+    const fetchMock = vi.fn<FetchLike>(async () => new Response(null, { status: 204 }));
+    const client = new AuthClient({ fetch: fetchMock });
+    expect(client.handOffSession()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    client.setAccessToken("oides_token_1234567890");
+    const code = client.handOffSession();
+    expect(code).toMatch(/^[A-Za-z0-9_-]{32}$/);
+    expect(client.handOffSession()).not.toBe(code);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/v2/auth/handoff");
+    expect(init).toMatchObject({ method: "POST", keepalive: true });
+    expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer oides_token_1234567890");
+    expect(JSON.parse(String(init?.body))).toEqual({ exchangeToken: code });
+  });
+
+  it("tries a code again that the opening page was still registering", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi
+        .fn<FetchLike>()
+        .mockResolvedValueOnce(new Response(null, { status: 401 }))
+        .mockResolvedValueOnce(
+          Response.json({
+            accessToken: "oides_token_1234567890",
+            tokenType: "Bearer",
+            expiresAt: "2026-12-28T20:00:00.000Z",
+            principal: SAMPLE_PRINCIPAL,
+          }),
+        );
+      const client = new AuthClient({ fetch: fetchMock });
+      const exchanged = client.exchangeOneTimeCode("code_1234567890123456");
+      await vi.runAllTimersAsync();
+      await exchanged;
+      expect(client.getState().status).toBe("authenticated");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("throws AuthClientError on failed code exchange", async () => {

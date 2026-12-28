@@ -10,6 +10,7 @@ import {
   SchoolRoleSchema,
   TokenExchangeRequestSchema,
   TokenExchangeResponseSchema,
+  TokenHandoffRequestSchema,
   UserUiPreferencesSchema,
   type ThemeId,
   type UiProfileId,
@@ -225,6 +226,49 @@ export function registerAuthRoutes(
     },
   );
 
+  // POST /api/v2/auth/handoff — one-time code for a page that shares this Bearer session.
+  app.post(
+    `${OIDE_API_PREFIX}/auth/handoff`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+          csrfRequired: true,
+        },
+      },
+      schema: {
+        body: TokenHandoffRequestSchema,
+        response: {
+          204: Type.Null(),
+          400: ApiErrorSchema,
+          409: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { authKind, principal } = request.authContext!;
+      const { exchangeToken } = request.body as Static<typeof TokenHandoffRequestSchema>;
+      const rawToken = /^bearer\s+(\S+)$/i.exec(request.headers.authorization?.trim() ?? "")?.[1];
+      if (authKind !== "bearer" || rawToken === undefined) {
+        // Pages share the cookie anyway, and scripts must not get at what it holds.
+        return reply.code(400).send({
+          code: "bearer_session_required",
+          message: "Only a Bearer session can be handed over",
+        });
+      }
+      if (
+        !sessionService.registerHandoffCode(exchangeToken, rawToken, Number(principal.userId))
+      ) {
+        return reply.code(409).send({
+          code: "exchange_token_taken",
+          message: "Exchange token is already in use",
+        });
+      }
+      return reply.code(204).send();
+    },
+  );
+
   // GET /api/v2/auth/me
   app.get(
     `${OIDE_API_PREFIX}/auth/me`,
@@ -395,7 +439,9 @@ export function registerAuthRoutes(
     async (request, reply) => {
       const authCtx = request.authContext!;
       sessionService.revokeSession(authCtx.sessionIdHash);
-      if (authCtx.authKind === "cookie") {
+      // A page with a Bearer token may share the browser with one that signed in with the cookie.
+      endCookieSession(request);
+      if (parseCookieHeader(request.headers.cookie, SESSION_COOKIE_NAME) !== null) {
         reply.header("Set-Cookie", buildClearSessionCookieHeader());
       }
       return reply.code(204).send();
@@ -425,8 +471,12 @@ export function registerAuthRoutes(
       }
       const query = request.query as OidcLoginQuery;
       const sharedDevice = query.sharedDevice === "true";
-      const { authorizationUrl, state } = oidcAdapter.startLogin(query.redirectTo, sharedDevice);
-      if (!sharedDevice && query.mode !== "bearer") {
+      const bearerOnly = sharedDevice || query.mode === "bearer";
+      const { authorizationUrl, state } = oidcAdapter.startLogin(query.redirectTo, {
+        sharedDevice,
+        bearerOnly,
+      });
+      if (!bearerOnly) {
         reply.header(
           "Set-Cookie",
           `${LOGIN_STATE_COOKIE_NAME}=${state}; ${LOGIN_STATE_COOKIE_ATTRIBUTES}; Max-Age=${PKCE_TTL_SECONDS}`,
@@ -477,7 +527,10 @@ export function registerAuthRoutes(
       }
 
       try {
-        const { userId, sharedDevice, redirectTo } = await oidcAdapter.handleCallback(code, state);
+        const { userId, sharedDevice, bearerOnly, redirectTo } = await oidcAdapter.handleCallback(
+          code,
+          state,
+        );
         const returnPath = toLoginReturnPath(redirectTo);
 
         if (loginState === state) {
@@ -487,8 +540,8 @@ export function registerAuthRoutes(
           return reply.redirect(returnPath, 303);
         }
 
-        if (sharedDevice) {
-          // Otherwise a reload would bring back whoever used the device before.
+        if (bearerOnly) {
+          // Otherwise a reload or a new window would bring back whoever signed in before.
           endCookieSession(request);
           reply.header("Set-Cookie", buildClearSessionCookieHeader());
         }
