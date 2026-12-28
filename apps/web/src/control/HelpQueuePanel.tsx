@@ -60,6 +60,13 @@ export interface UseHelpQueueOptions {
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
 }
 
+/** A queue that was empty may have filled up since; nobody can tell while it cannot be loaded. */
+function forgetEmptyQueue(
+  last: Loaded<HelpQueueResponseDto> | null,
+): Loaded<HelpQueueResponseDto> | null {
+  return last?.data.requests.length === 0 ? null : last;
+}
+
 /** The help requests of a course, kept up to date in every tab of the cockpit. */
 export function useHelpQueue({ courseId, sessionExpired, apiFetch }: UseHelpQueueOptions) {
   const [loaded, setLoaded] = useState<Loaded<HelpQueueResponseDto> | null>(null);
@@ -69,7 +76,7 @@ export function useHelpQueue({ courseId, sessionExpired, apiFetch }: UseHelpQueu
     courseId.length > 0
       ? `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`
       : null;
-  const { data, loading, reload, refresh } = useLoaded({
+  const { data: queue, loading, reload, refresh } = useLoaded({
     loaded,
     setLoaded: useCallback((next: Loaded<HelpQueueResponseDto>) => {
       setLoaded(next);
@@ -87,6 +94,7 @@ export function useHelpQueue({ courseId, sessionExpired, apiFetch }: UseHelpQueu
       (message: string | null) => {
         if (message !== null) {
           setFailedUrl(url);
+          setLoaded(forgetEmptyQueue);
         }
       },
       [url],
@@ -95,8 +103,12 @@ export function useHelpQueue({ courseId, sessionExpired, apiFetch }: UseHelpQueu
   const hasFailed = url !== null && failedUrl === url;
   usePolling(refresh, courseId.length > 0 && !sessionExpired);
 
-  // Nobody can tell whether a queue is still empty while it cannot be loaded.
-  const queue = (sessionExpired || hasFailed) && data?.requests.length === 0 ? null : data;
+  useEffect(() => {
+    if (sessionExpired) {
+      setLoaded(forgetEmptyQueue);
+    }
+  }, [sessionExpired]);
+
   const count = courseId.length === 0 ? 0 : (queue?.requests.length ?? null);
 
   // Also visible while another browser tab is in front.

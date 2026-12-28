@@ -9,11 +9,15 @@ type Answer = { readonly status: number; readonly body?: unknown } | "offline";
 /** Answers in turn and records what was asked. */
 function createHand(...answers: Answer[]) {
   const asked: string[] = [];
+  const sent: unknown[] = [];
   const hand = new HelpHand({
     courseId: "7",
     onChange: () => {},
     apiFetch: async (path, init) => {
       asked.push(`${init?.method} ${path.replace("/api/v2/courses/7/help-requests", "")}`.trim());
+      if (typeof init?.body === "string") {
+        sent.push(JSON.parse(init.body));
+      }
       const answer = answers.shift();
       if (answer === undefined) {
         throw new Error("unexpected request");
@@ -24,7 +28,7 @@ function createHand(...answers: Answer[]) {
       return Response.json(answer.body ?? {}, { status: answer.status });
     },
   });
-  return { hand, asked, answerNext: (...more: Answer[]) => answers.push(...more) };
+  return { hand, asked, sent, answerNext: (...more: Answer[]) => answers.push(...more) };
 }
 
 const open = (position: number, id = "a") => ({
@@ -39,7 +43,7 @@ describe("HelpHand", () => {
   it("shows the place in line, that somebody comes, and lowers the hand when it is settled", async () => {
     const { hand, asked } = createHand(accepted, open(3), open(1), claimed, gone);
     await hand.raise(REPORT);
-    expect(hand.state).toMatchObject({ status: "open", report: REPORT });
+    expect(hand.state.status).toBe("open");
     expect(hand.state.messageDe).toContain("Nr. 3");
     await hand.sync();
     expect(hand.state.messageDe).toContain("als Nächstes dran");
@@ -47,7 +51,7 @@ describe("HelpHand", () => {
     expect(hand.state.status).toBe("claimed");
     expect(hand.state.messageDe).toContain("Übernommen");
     await hand.sync();
-    expect(hand.state).toMatchObject({ status: "lowered", report: null });
+    expect(hand.state.status).toBe("lowered");
     expect(hand.state.messageDe).toContain("Erledigt");
     expect(asked).toEqual(["POST", "GET /mine", "GET /mine", "GET /mine", "GET /mine"]);
   });
@@ -55,9 +59,9 @@ describe("HelpHand", () => {
   it.each<Answer>(["offline", { status: 503 }, { status: 429 }, { status: 401 }])(
     "does not count as raised after %o and is sent later",
     async (failure) => {
-      const { hand, asked, answerNext } = createHand(failure);
+      const { hand, asked, sent, answerNext } = createHand(failure);
       await hand.raise(REPORT);
-      expect(hand.state).toMatchObject({ status: "unsent", report: REPORT });
+      expect(hand.state.status).toBe("unsent");
       expect(hand.state.messageDe).toContain("Noch nicht gesendet");
       answerNext("offline");
       await hand.sync();
@@ -66,23 +70,45 @@ describe("HelpHand", () => {
       await hand.sync();
       expect(hand.state.status).toBe("open");
       expect(asked).toEqual(["POST", "POST", "POST", "GET /mine"]);
+      expect(sent).toEqual([REPORT, REPORT, REPORT]);
     },
   );
 
   it("does not repeat what the server refuses", async () => {
-    const { hand } = createHand({ status: 403 });
+    const { hand, asked } = createHand({ status: 403 }, gone);
     await hand.raise(REPORT);
+    await hand.sync();
+    expect(asked).toEqual(["POST", "GET /mine"]);
     expect(hand.state).toMatchObject({
       status: "lowered",
       messageDe: "Meldung fehlgeschlagen (HTTP 403).",
-      report: REPORT,
     });
+  });
+
+  it("keeps the request as it was if the server refuses a change", async () => {
+    const { hand, answerNext } = createHand(accepted, claimed, { status: 403 }, claimed);
+    await hand.raise(REPORT);
+    hand.setDraft({ note: "Noch etwas" });
+    await hand.raise({ topicTag: "logic", note: "Noch etwas" });
+    await hand.sync();
+    expect(hand.state).toMatchObject({
+      status: "claimed",
+      messageDe: "Meldung fehlgeschlagen (HTTP 403).",
+    });
+    answerNext("offline", { status: 403 });
+    await hand.raise({ topicTag: "logic", note: "Noch etwas" });
+    expect(hand.state.status).toBe("unsent");
+    await hand.sync();
+    expect(hand.state.status).toBe("claimed");
+    answerNext(gone);
+    await hand.sync();
+    expect(hand.state).toMatchObject({ status: "lowered", draft: { note: "Noch etwas" } });
   });
 
   it("finds the request again after a reload", async () => {
     const { hand } = createHand(open(2));
     await hand.sync();
-    expect(hand.state).toMatchObject({ status: "open", report: REPORT, draft: DRAFT });
+    expect(hand.state).toMatchObject({ status: "open", draft: DRAFT });
   });
 
   it.each<Answer>(["offline", { status: 500 }, { status: 401 }])(
@@ -92,7 +118,7 @@ describe("HelpHand", () => {
       await hand.raise(REPORT);
       await hand.lower();
       await hand.sync();
-      expect(hand.state).toMatchObject({ status: "open", report: REPORT });
+      expect(hand.state.status).toBe("open");
       expect(hand.state.messageDe).toContain("Noch nicht zurückgezogen");
       await hand.sync();
       expect(hand.state).toEqual({ ...LOWERED_HAND, messageDe: "Meldung zurückgezogen." });
@@ -162,7 +188,8 @@ describe("HelpHand", () => {
       draft: { topicTag: "logic", note: "Schleife und Liste" },
     });
 
-    answerNext(accepted, open(1), gone);
+    const request = { id: "b", status: "open", topicTag: "logic", note: "Schleife und Liste" };
+    answerNext({ status: 201, body: request }, { status: 200, body: { request } }, gone);
     await hand.raise({ topicTag: "logic", note: "Schleife und Liste" });
     await hand.sync();
     expect(hand.state.draft).toEqual(LOWERED_HAND.draft);
@@ -173,7 +200,7 @@ describe("HelpHand", () => {
     const loading = hand.sync();
     hand.setDraft({ note: "Neu" });
     await loading;
-    expect(hand.state).toMatchObject({ status: "open", report: REPORT, draft: { note: "Neu" } });
+    expect(hand.state).toMatchObject({ status: "open", draft: { note: "Neu" } });
   });
 
   it("sends nothing more after signing out", async () => {

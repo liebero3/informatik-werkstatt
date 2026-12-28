@@ -69,6 +69,7 @@ async function setUp(page: Page, moduleKind: "python" | "blocks") {
     ).requests;
   return {
     course,
+    otherCourse: courses.find(({ id }) => id !== course.id)!,
     workspaceId,
     readQueue,
     raiseByApi: () =>
@@ -193,7 +194,7 @@ for (const wayOut of ["Abmelden", "iPad leeren"]) {
 }
 
 test("the cockpit counts requests in every tab and in the window title", async ({ page }) => {
-  const { course, raiseByApi, lowerByApi } = await setUp(page, "python");
+  const { course, otherCourse, raiseByApi, lowerByApi } = await setUp(page, "python");
   await page.goto("/cockpit", { waitUntil: "domcontentloaded" });
   await page.getByRole("button", { name: /Dev-Login/i }).first().click();
   await page.getByRole("button", { name: course.title }).click();
@@ -210,13 +211,31 @@ test("the cockpit counts requests in every tab and in the window title", async (
 
   // While the queue cannot be reached, nobody can tell whether it is still empty.
   await page.route("**/help-requests", (route) => route.abort("internetdisconnected"));
-  await expect(page.getByText("Hilferufe gerade nicht bekannt")).toBeVisible();
-  await expect(page.getByText("Keine offenen Hilferufe")).toHaveCount(0);
+  const unknown = page.getByText("Hilferufe gerade nicht bekannt");
+  await expect(unknown).toBeVisible();
+  // That the queue was empty some time ago does not count when coming back from another course,
+  // even before the next answer.
+  await Promise.all([
+    page.waitForEvent("requestfailed", (request) =>
+      request.url().endsWith(`/courses/${otherCourse.id}/help-requests`),
+    ),
+    page.getByRole("button", { name: otherCourse.title }).click(),
+  ]);
+  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  await page.route("**/help-requests", async (route) => {
+    await held;
+    await route.abort("internetdisconnected");
+  });
+  const courseButton = page.getByRole("button", { name: course.title });
+  await courseButton.click();
+  await expect(courseButton).toHaveAttribute("aria-current", "true");
+  await expect(unknown).toBeVisible({ timeout: 3_000 });
+  release();
   await page.getByRole("tab", { name: "Hilfe" }).click();
   const failure = page.getByText("Live-Hilfe-Queue konnte nicht geladen werden");
   await expect(failure).toBeVisible();
   await page.getByRole("tab", { name: "Unterricht" }).click();
-  await expect(page.getByText("Hilferufe gerade nicht bekannt")).toBeVisible();
+  await expect(unknown).toBeVisible();
   await expect(failure).toHaveCount(0);
   await page.getByRole("tab", { name: "Hilfe" }).click();
   await expect(failure).toBeVisible();

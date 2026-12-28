@@ -21,8 +21,6 @@ export type HelpHandStatus = "lowered" | "unsent" | "open" | "claimed";
 export interface HelpHandState {
   readonly status: HelpHandStatus;
   readonly messageDe: string | null;
-  /** What the learner reported, also before the page was reloaded. */
-  readonly report: HelpReport | null;
   /** Belongs to the hand, so that it is gone together with the account. */
   readonly draft: HelpDraft;
 }
@@ -45,7 +43,6 @@ const EMPTY_DRAFT: HelpDraft = { topicTag: "understanding", note: "" };
 export const LOWERED_HAND: HelpHandState = {
   status: "lowered",
   messageDe: null,
-  report: null,
   draft: EMPTY_DRAFT,
 };
 
@@ -90,8 +87,10 @@ function describeRequest({ status, position }: OwnHelpRequest): string {
 export class HelpHand {
   state: HelpHandState = LOWERED_HAND;
   private readonly options: HelpHandOptions;
-  /** The request the server has confirmed. */
-  private requestId: string | null = null;
+  /** The open request as the server knows it. */
+  private request: OwnHelpRequest | null = null;
+  /** What the server does not know about yet. */
+  private unsentReport: HelpReport | null = null;
   private shownRequest: string | null = null;
   private isWithdrawing = false;
   /** Whether the server has said if a request is open, for example one from before a reload. */
@@ -126,8 +125,7 @@ export class HelpHand {
       if (this.isWithdrawing) {
         return this.withdraw();
       }
-      const { status, report } = this.state;
-      return status === "unsent" && report !== null ? this.send(report) : this.load();
+      return this.unsentReport !== null ? this.send(this.unsentReport) : this.load();
     });
   }
 
@@ -144,10 +142,11 @@ export class HelpHand {
 
   /** Also asks for a request without an answer: it may have reached the server nevertheless. */
   private async withdraw(): Promise<void> {
-    const answer = await this.request("DELETE", "/mine");
+    const answer = await this.ask("DELETE", "/mine");
     if (answer?.status === 200 || answer?.status === 404) {
       this.isWithdrawing = false;
-      this.requestId = null;
+      this.unsentReport = null;
+      this.request = null;
       this.show({ ...LOWERED_HAND, messageDe: "Meldung zurückgezogen." });
       return;
     }
@@ -164,39 +163,38 @@ export class HelpHand {
 
   private async send(report: HelpReport): Promise<void> {
     this.isWithdrawing = false;
-    const answer = await this.request("POST", "", report);
-    this.shownRequest = null;
+    const answer = await this.ask("POST", "", report);
     if (answer !== null && (answer.status === 200 || answer.status === 201)) {
-      const request = answer.body as OwnHelpRequest;
-      this.requestId = request.id;
+      this.unsentReport = null;
+      this.request = answer.body as OwnHelpRequest;
+      this.shownRequest = null;
       this.show({
         ...this.state,
-        status: request.status,
-        messageDe: describeRequest(request),
-        report,
+        status: this.request.status,
+        messageDe: describeRequest(this.request),
       });
       await this.load();
       return;
     }
     if (isRefused(answer)) {
+      this.unsentReport = null;
       this.show({
         ...this.state,
-        status: this.requestId === null ? "lowered" : "open",
+        status: this.request?.status ?? "lowered",
         messageDe: `Meldung fehlgeschlagen (HTTP ${answer?.status}).`,
-        report,
       });
       return;
     }
+    this.unsentReport = report;
     this.show({
       ...this.state,
       status: "unsent",
       messageDe: answer?.status === 401 ? `Noch nicht gesendet. ${SIGNED_OUT_DE}` : UNSENT_DE,
-      report,
     });
   }
 
   private async load(): Promise<void> {
-    const answer = await this.request("GET", "/mine");
+    const answer = await this.ask("GET", "/mine");
     if (!this.hasAnswer && (answer?.status === 200 || isRefused(answer))) {
       this.hasAnswer = true;
       this.show(this.state);
@@ -206,12 +204,12 @@ export class HelpHand {
     }
     const { request } = answer.body as { readonly request: OwnHelpRequest | null };
     if (request === null) {
-      if (this.requestId !== null) {
-        this.requestId = null;
+      if (this.request !== null) {
+        const { topicTag, note = "" } = this.request;
+        this.request = null;
         this.shownRequest = null;
-        const { draft, report } = this.state;
-        const isDraftSent =
-          draft.topicTag === report?.topicTag && draft.note.trim() === (report.note ?? "");
+        const { draft } = this.state;
+        const isDraftSent = draft.topicTag === topicTag && draft.note.trim() === note;
         this.show({
           ...LOWERED_HAND,
           draft: isDraftSent ? EMPTY_DRAFT : draft,
@@ -221,27 +219,25 @@ export class HelpHand {
       }
       return;
     }
+    this.request = request;
     // Without news the last message stays, for example that lowering the hand has failed.
     const shownRequest = `${request.id}:${request.status}:${request.position}`;
     if (shownRequest === this.shownRequest) {
       return;
     }
     this.shownRequest = shownRequest;
-    const isKnown = request.id === this.requestId;
-    this.requestId = request.id;
-    const { topicTag, note } = request;
+    const { topicTag, note = "" } = request;
     this.show({
       ...this.state,
       status: request.status,
       messageDe: describeRequest(request),
-      ...(isKnown ? {} : { report: { topicTag, ...(note !== undefined ? { note } : {}) } }),
       // Never replaces what the learner has typed.
-      ...(this.state.draft === EMPTY_DRAFT ? { draft: { topicTag, note: note ?? "" } } : {}),
+      ...(this.state.draft === EMPTY_DRAFT ? { draft: { topicTag, note } } : {}),
     });
   }
 
   /** `null`: no answer. */
-  private async request(
+  private async ask(
     method: "GET" | "POST" | "DELETE",
     path: "" | "/mine",
     body?: object,
