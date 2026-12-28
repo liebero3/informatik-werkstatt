@@ -363,8 +363,8 @@ export function resolveNonCollidingJavaFileName(
 let lastFreeJavaFileId = 1;
 
 /** Never the id of a deleted file, because the editor tells files apart by it. The template file has id 1. */
-function newFreeJavaFileId(): number {
-  lastFreeJavaFileId += 1;
+function newFreeJavaFileId(files: readonly JavaProjectFile[]): number {
+  lastFreeJavaFileId = Math.max(lastFreeJavaFileId, ...files.map((file) => file.id)) + 1;
   return lastFreeJavaFileId;
 }
 
@@ -386,7 +386,7 @@ export function prepareParsonsJavaDraft(
   const wrappedCode = `public class ${className} {\n${parsonsCode}\n}\n`;
   const nextFiles: readonly JavaProjectFile[] = [
     ...existingFiles,
-    { id: newFreeJavaFileId(), path: targetFilePath, content: wrappedCode },
+    { id: newFreeJavaFileId(existingFiles), path: targetFilePath, content: wrappedCode },
   ];
   return {
     source: wrappedCode,
@@ -3643,7 +3643,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       const nextFiles: readonly JavaProjectFile[] = [
         ...prevFiles,
-        { id: newFreeJavaFileId(), path: newPath, content: initialContent },
+        { id: newFreeJavaFileId(prevFiles), path: newPath, content: initialContent },
       ];
       setGuestJavaFiles(nextFiles);
       setActiveFilePath(newPath);

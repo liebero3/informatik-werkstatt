@@ -107,5 +107,6 @@ describe("ide Parsons-to-editor safe handoff (#98)", () => {
     expect(next.files[0]?.path).toBe("Main.java");
     expect(next.files[1]?.path).toBe("QueueZaehler.java");
     expect(next.files[2]?.path).toBe("QueueZaehler2.java");
+    expect(new Set(next.files.map((file) => file.id)).size).toBe(3);
   });
 });
