@@ -478,6 +478,19 @@ describe("Markdown emphasis", () => {
   });
 
   it.each([
+    ["Siehe [Hinweis](nutze `f(x)` hier).", [text("Siehe Hinweis.")]],
+    ["[a](x und `)` ist Text)", [text("a")]],
+    ["[a](`` ` ) `` und `)`) b", [text("a b")]],
+    ["[a](x `b) c` d", [text("[a](x "), code("b) c"), text(" d")]],
+    ["[a](x `b) c", [text("a c")]],
+    ["[a](https://example.org/`) b", [
+      { type: "link", href: "https://example.org/%60", children: [text("a")] }, text(" b"),
+    ]],
+  ])("does not end the address of a link inside a code span: %s", (source, expected) => {
+    expect(parseInlineMarkdown(source)).toEqual(expected);
+  });
+
+  it.each([
     "a * b * c",
     "a*b*c",
     "2 ** 3 ** 2",
@@ -686,7 +699,7 @@ describe("Markdown emphasis", () => {
     expect(inlineMarkdownToText(source)).toBe(source);
     const longPassage = 'Ein 5" Display (a) '.repeat(10_000);
     expect(inlineMarkdownToText(`*${longPassage}Ende*`)).toBe(`${longPassage}Ende`);
-    for (const part of ["a \\\" ", "*a* **b ", "a** ", "(*) ", "[", "[a](", "`a``b", "]("]) {
+    for (const part of ["a \\\" ", "*a* **b ", "a** ", "(*) ", "[", "[a](", "`a``b", "](", "[a](`)`", "[a](`)` b) "]) {
       const start = performance.now();
       inlineMarkdownToText(part.repeat(25_000));
       expect(performance.now() - start).toBeLessThan(2_000);

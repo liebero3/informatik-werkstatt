@@ -5,6 +5,7 @@ import type {
   WorkbenchInspectorTab,
   WorkbenchModule,
   WorkbenchSecondarySlotPayload,
+  WorkbenchSecondaryTabFocusRequest,
   WorkbenchToolbarAction,
 } from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
@@ -864,7 +865,8 @@ export function WorkbenchShell({
     module.InspectorTabs[0]?.id ?? "",
   );
   const slotInitializedModuleRef = useRef<string | null>(null);
-  const lastHandledFocusSeqRef = useRef<number>(0);
+  // The request itself, not its `seq`: a view that is mounted again for another file counts from 1 again.
+  const lastHandledFocusRef = useRef<WorkbenchSecondaryTabFocusRequest | null>(null);
   const lastOutputTabIdRef = useRef<string | null>(null);
   const lastOutputTabByModuleRef = useRef<Map<string, string>>(new Map());
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState<string>("");
@@ -918,7 +920,7 @@ export function WorkbenchShell({
   // Reset slot focus tracking whenever the active module switches, restoring per-workshop output tab memory (#102).
   useEffect(() => {
     slotInitializedModuleRef.current = null;
-    lastHandledFocusSeqRef.current = 0;
+    lastHandledFocusRef.current = null;
     const remembered = lastOutputTabByModuleRef.current.get(module.id) ?? null;
     lastOutputTabIdRef.current = remembered;
     const fallbackId = module.InspectorTabs[0]?.id ?? "";
@@ -952,10 +954,10 @@ export function WorkbenchShell({
   // Honor explicit focus requests (e.g. after Run, JUnit, Debug) without overriding manual tab clicks (#102).
   useEffect(() => {
     const req = effectiveSecondarySlot?.focusTab;
-    if (req === undefined || req.seq <= lastHandledFocusSeqRef.current) {
+    if (req === undefined || req === lastHandledFocusRef.current) {
       return;
     }
-    lastHandledFocusSeqRef.current = req.seq;
+    lastHandledFocusRef.current = req;
     setActiveInspectorId(req.tabId);
     if (isOutputInspectorTabId(req.tabId)) {
       lastOutputTabIdRef.current = req.tabId;

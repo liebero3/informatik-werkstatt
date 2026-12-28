@@ -6,7 +6,8 @@
  *
  * Inline
  * 1. Code spans are recognised first and nothing inside them is formatted. A run of backticks ends
- *    at the next run of the same length. One space at both ends belongs to the markers.
+ *    at the next run of the same length. One space at both ends belongs to the markers. This holds in
+ *    the address of a link as well, so a `)` in a code span does not end it.
  * 2. `\*` is a literal asterisk. Every other backslash is ordinary text.
  * 3. `[label](url)` is a link if the address is allowed, otherwise only the label is shown.
  * 4. `*` and `**` follow the delimiter-run rules of CommonMark: left- and right-flanking runs, an
@@ -118,19 +119,15 @@ function readDelimiterRun(input: string, start: number, length: number): Delimit
   };
 }
 
-/** Returns the start of the backtick run that closes a code span, or -1. */
-function findClosingBackticks(input: string, from: number, length: number): number {
-  for (const match of input.slice(from).matchAll(/`+/g)) {
-    if (match[0].length === length) {
-      return from + match.index;
-    }
-  }
-  return -1;
-}
+/** A run of backticks, the code, and the next run of the same length. */
+const CODE_SPAN_RE = /(?<!`)(`+)(?!`)([^]*?)(?<!`)\1(?!`)/g;
 
 /** Splits the input into text, code, links and runs of asterisks. */
 function tokenizeInline(input: string): InlineToken[] {
   const tokens: InlineToken[] = [];
+  const codeSpans = new Map([...input.matchAll(CODE_SPAN_RE)].map((span) => [span.index, span]));
+  /** The input with blanks instead of code spans, to find the end of an address. */
+  const withoutCode = input.replace(CODE_SPAN_RE, (span) => " ".repeat(span.length));
   /** Positions of the `[` tokens that may still start a link. */
   let openBrackets: number[] = [];
   const pattern = /\\\*|`+|\*+|[[\]]|[^\\`*[\]]+|\\/g;
@@ -145,19 +142,17 @@ function tokenizeInline(input: string): InlineToken[] {
       tokens.push(readDelimiterRun(input, match.index, value.length));
       continue;
     }
-    if (value.startsWith("`")) {
-      const close = findClosingBackticks(input, end, value.length);
-      if (close !== -1) {
-        const code = input.slice(end, close);
-        const isPadded = code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code);
-        tokens.push({ type: "code", value: isPadded ? code.slice(1, -1) : code });
-        pattern.lastIndex = close + value.length;
-        continue;
-      }
+    const codeSpan = codeSpans.get(match.index);
+    if (codeSpan !== undefined) {
+      const [span, , code = ""] = codeSpan;
+      const isPadded = code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code);
+      tokens.push({ type: "code", value: isPadded ? code.slice(1, -1) : code });
+      pattern.lastIndex = match.index + span.length;
+      continue;
     }
     if (value === "]") {
       const open = openBrackets.pop();
-      const close = open !== undefined && input[end] === "(" ? input.indexOf(")", end) : -1;
+      const close = open !== undefined && input[end] === "(" ? withoutCode.indexOf(")", end) : -1;
       if (open !== undefined && close !== -1) {
         const children = resolveEmphasis(tokens.splice(open).slice(1));
         const href = sanitizeLinkUrl(input.slice(end + 1, close));
