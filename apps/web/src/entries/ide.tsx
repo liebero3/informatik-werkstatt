@@ -1,5 +1,5 @@
 import { render, type ComponentType } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
@@ -1221,7 +1221,8 @@ function IdeApp() {
     }
   }, [isPracticeHidden]);
 
-  useEffect(() => {
+  // The keys of all dialogs work before the browser paints: whoever sees one can already close it.
+  useLayoutEffect(() => {
     if (!resetDraftConfirmOpen || typeof document === "undefined") {
       return;
     }
@@ -1238,7 +1239,7 @@ function IdeApp() {
     };
   }, [resetDraftConfirmOpen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (pendingParsonsHandoff === null || typeof document === "undefined") {
       return;
     }
@@ -1255,7 +1256,7 @@ function IdeApp() {
     };
   }, [pendingParsonsHandoff]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!practiceOpen || pendingParsonsHandoff !== null || typeof document === "undefined") {
       return;
     }
@@ -1270,20 +1271,61 @@ function IdeApp() {
     };
   }, [pendingParsonsHandoff, practiceOpen]);
 
+  // History and search as long as their code is still being loaded.
+  const isDialogLoading =
+    (historyModalOpen && HistoryModalComp === null) ||
+    (projectSearchOpen && ProjectSearchModalComp === null);
+  useLayoutEffect(() => {
+    if (!isDialogLoading || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setHistoryModalOpen(false);
+        setProjectSearchOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isDialogLoading]);
+
   // Execute deferred diagnostic jump after switching to another Java file (#115).
   useEffect(() => {
     const pending = pendingDiagnosticJumpRef.current;
     if (pending === null || pending.path !== activeFilePath) {
+      pendingDiagnosticJumpRef.current = null;
       return;
     }
-    pendingDiagnosticJumpRef.current = null;
+    // The editor shows the file only after its own effects.
     const rafId = requestAnimationFrame(() => {
-      editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
+      if (pendingDiagnosticJumpRef.current === pending) {
+        pendingDiagnosticJumpRef.current = null;
+        editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
+      }
     });
     return () => {
       cancelAnimationFrame(rafId);
     };
   }, [activeFilePath]);
+
+  // On a slow device that takes a while. Whoever types or clicks until then is not moved any more.
+  useEffect(() => {
+    const dropPendingJump = () => {
+      pendingDiagnosticJumpRef.current = null;
+    };
+    const inputEvents = ["pointerdown", "keydown", "beforeinput"] as const;
+    for (const type of inputEvents) {
+      document.addEventListener(type, dropPendingJump, true);
+    }
+    return () => {
+      for (const type of inputEvents) {
+        document.removeEventListener(type, dropPendingJump, true);
+      }
+    };
+  }, []);
 
   // Clear wipe handover notice once the user leaves the Startseite (#101).
   useEffect(() => {
@@ -2125,8 +2167,9 @@ function IdeApp() {
     [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
   );
 
-  // Sync browser Back/Forward navigation cleanly via popstate.
-  useEffect(() => {
+  // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
+  // sees the exam can no longer leave it, and no step back gets lost while the page starts.
+  useLayoutEffect(() => {
     const handlePopState = () => navigateToRoute(readLocationRoute());
     window.addEventListener("popstate", handlePopState);
     return () => {

@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   type AssignmentSummary,
   type CourseSummary,
@@ -306,7 +306,7 @@ export function HomeStartView({
     }
   }, [principal, sharedDevice]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!wipeConfirmOpen) {
       return;
     }

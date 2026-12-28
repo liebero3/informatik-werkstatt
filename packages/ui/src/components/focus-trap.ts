@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 
 /**
  * Selector covering all natively keyboard-focusable elements inside a modal dialog.
@@ -139,6 +139,9 @@ export interface UseDialogFocusTrapOptions {
   readonly onEscape?: () => void;
 }
 
+/** Dialogs that are open now, the one opened last at the end. Only that one gets the keys. */
+const openDialogs: object[] = [];
+
 /**
  * Zero-dependency Preact hook enforcing modal keyboard focus trapping (`Tab`/`Shift+Tab`),
  * `focusin` containment, `Escape` dismissal, and previous-focus restoration (#113).
@@ -151,10 +154,12 @@ export function useDialogFocusTrap(
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  useEffect(() => {
+  // Before the browser paints: whoever sees the dialog can already close it with Escape.
+  useLayoutEffect(() => {
     if (!open || typeof document === "undefined") {
       return;
     }
+    openDialogs.push(dialogRef);
 
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -184,7 +189,7 @@ export function useDialogFocusTrap(
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const dialogEl = dialogRef.current;
-      if (dialogEl === null) {
+      if (dialogEl === null || openDialogs.at(-1) !== dialogRef) {
         return;
       }
       if (event.key === "Escape" && optionsRef.current.onEscape !== undefined) {
@@ -226,6 +231,7 @@ export function useDialogFocusTrap(
     document.addEventListener("focusin", handleFocusIn);
 
     return () => {
+      openDialogs.splice(openDialogs.lastIndexOf(dialogRef), 1);
       if (frame !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(frame);
       }
