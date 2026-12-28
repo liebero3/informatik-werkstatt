@@ -82,6 +82,22 @@ describe("Hexagonal LMS Docks (LTI 1.3 Advantage & Isolated LTI 1.1 Compat)", ()
           jwksUri: "https://moodle.school.local/mod/lti/certs.php",
         }),
       );
+      // The course and its assignment exist beforehand; a launch never creates assignments (#182).
+      const course = db
+        .prepare(
+          `INSERT INTO courses (school_id, slug, title, school_year)
+           VALUES (?, 'lti/if-q1-gk1', 'Informatik Q1 GK1', '2026/27')`,
+        )
+        .run(schoolId);
+      db.prepare(
+        `INSERT INTO dock_bindings (
+           school_id, platform_id, dock_kind, target_type, target_id, external_context
+         ) SELECT ?, id, 'lti13', 'course', ?, 'moodle-ctx-99' FROM dock_platforms`,
+      ).run(schoolId, course.lastInsertRowid);
+      db.prepare(
+        `INSERT INTO assignments (school_id, course_id, slug, title, kind)
+         VALUES (?, ?, 'q1-db/instahub-u1', 'Instahub Join Übung', 'sql')`,
+      ).run(schoolId, course.lastInsertRowid);
     }, "test:seed-lti13-platform");
 
     // 2. OIDC third-party initiated login saves single-use state + nonce.

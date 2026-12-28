@@ -57,6 +57,8 @@ export interface ExceptionHost {
   readonly captureTrace: HostFunction;
   readonly className: HostFunction;
   readonly printTrace: HostFunction;
+  /** Name of the class of an object as in Java, e.g. `java.lang.Integer`. */
+  classNameOf(objId: ObjId, heap: HostCallContext["heap"]): string;
   /** Message of a failed cast to the class `target`. */
   describeCast(objId: ObjId, target: string, heap: HostCallContext["heap"]): string;
 }
@@ -190,6 +192,8 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
 
   return {
     support,
+
+    classNameOf: runtimeClassOf,
 
     describeCast: (objId, target, heap) => {
       const source = runtimeClassOf(objId, heap);

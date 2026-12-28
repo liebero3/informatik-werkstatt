@@ -368,6 +368,98 @@ const INCOMPLETE_PROGRAMS: Record<string, Program> = {
     declarations: "abstract class A { abstract int f(); }\nclass B extends A {\nint f() { return super.f(); } // !\n}",
     rejected: "Die Methode 'f()' hat in 'A' keinen Inhalt.",
   },
+  "too few types in angle brackets": {
+    statements: "var a = args.length > 0 ? new HashMap<String, Integer>() :\nnew HashMap<String>(); // !",
+    rejected: "'HashMap' braucht 2 Typen in spitzen Klammern, hier steht einer.",
+  },
+  "types for a class that has none": { statements: "String<Integer> s = null; // !", rejected: "'String' hat keine Typen in spitzen Klammern." },
+  "a list of int": {
+    statements: "ArrayList<int> l = new ArrayList<>(); // !",
+    rejected: "Typfehler: In spitzen Klammern muss 'Integer' statt 'int' stehen.",
+  },
+  "a box of double": {
+    declarations: "class A extends\nBox<double> { } // !\nclass Box<T> { }",
+    rejected: "Typfehler: In spitzen Klammern muss 'Double' statt 'double' stehen.",
+  },
+  "instanceof int": { statements: "Object o = 5;\nif (o instanceof int n) System.out.println(n); // !", rejected: notSupported("'instanceof int'") },
+  "a condition behind a fixed case": {
+    statements: "switch (2) {\ncase 1 when 2: System.out.println(1); // !\n}",
+    rejected: "'when' passt nicht zu einem festen Wert.",
+  },
+  "a value for the constructor of Object": {
+    declarations: "class A {\nA() { super(1); } // !\n}",
+    rejected: "Typfehler: '(int)' passt nicht zu erwartetem Typ '()'.",
+  },
+  "two bounds for a type parameter": {
+    declarations: "interface I { }\nclass A { }\nclass Box<T extends A & I> { } // !",
+    rejected: notSupported("mehrere Schranken für einen Typparameter (&)"),
+  },
+  "a second superclass": { declarations: "class A { }\nclass B { }\nclass C extends A, B { } // !", rejected: "Eine Klasse kann nur eine Oberklasse haben." },
+  "implements for an interface": {
+    declarations: "interface I { }\ninterface J implements I { } // !",
+    rejected: "Ein Interface erweitert andere mit 'extends'.",
+  },
+  "a private class outside of all classes": {
+    declarations: "private class A { } // !",
+    rejected: "'private' ist vor 'class' außerhalb anderer Klassen nicht erlaubt.",
+  },
+  "the same word twice": { statements: "switch (1) { case 1:\nfinal final int x = 1; // !\n}", rejected: "'final' steht hier doppelt." },
+  "two words for who can see a method": {
+    declarations: "class A {\npublic private void f() { } // !\n}",
+    rejected: "'public' und 'private' passen nicht zusammen.",
+  },
+  "an abstract method with body": {
+    declarations: "abstract class A {\nabstract void f() { } // !\n}",
+    rejected: "Eine Methode mit 'abstract' hat keinen Inhalt.",
+  },
+  "a method with body in an interface": {
+    declarations: "interface I {\nint f() { return 1; } // !\n}",
+    rejected: "In einem Interface braucht eine Methode mit Inhalt das Wort 'default'.",
+  },
+  "a constructor without parentheses": { declarations: "class A {\nA { } // !\n}", rejected: "Hinter dem Namen des Konstruktors fehlen runde Klammern." },
+  "an attribute of type void": { declarations: "class A {\nvoid x; // !\n}", rejected: "Ein Attribut kann nicht den Typ 'void' haben." },
+  "an unknown annotation": {
+    declarations: "class A {\n@Overide public String toString() { return \"\"; } // !\n}",
+    rejected: "Die Werkstatt unterstützt '@Overide' nicht.",
+  },
+  "an annotation of JUnit that is missing here": {
+    declarations: "class A {\n@BeforeAll static void f() { } // !\n}",
+    rejected: "Die Werkstatt unterstützt '@BeforeAll' nicht.",
+  },
+  "a class that no `permits` names": {
+    declarations: "sealed class A permits B { }\nfinal class B extends A { }\nfinal class C extends A { } // !",
+    rejected: "'C' darf 'A' nicht erweitern.",
+  },
+  "a subclass of a sealed class that does not say if it is open": {
+    declarations: "sealed class A { }\nclass B extends A { } // !",
+    rejected: "Vor 'B' fehlt 'final', 'sealed' oder 'non-sealed'.",
+  },
+  "two methods in a functional interface": {
+    declarations: "@FunctionalInterface\ninterface I { int f(); int g(); } // !",
+    rejected: "'I' passt nicht zu '@FunctionalInterface'.",
+  },
+  "an import that Java does not have": { declarations: "import java.util.Arraylist; // !", rejected: "'java.util.Arraylist' gibt es in Java nicht." },
+  "an import below a class": { declarations: "class A { }\nimport java.util.*; // !", rejected: "'import' steht vor allen Klassen." },
+  "a list for a single value": { statements: "int x = {1}; // !", rejected: "Eine Liste in geschweiften Klammern passt nur zu einem Array." },
+  "a variable as the only statement of if": {
+    statements: "if (args.length == 0)\nint x = 1; // !",
+    rejected: "An dieser Stelle kann keine Variable angelegt werden.",
+  },
+  "an array without size": { statements: "int[] a = new int[]; // !", rejected: "Hier fehlt die Größe des Arrays." },
+  "an array with size and values": {
+    statements: "int[] a = new int[2] {1, 2}; // !",
+    rejected: "Vor einer Liste in geschweiften Klammern steht keine Größe.",
+  },
+  "a comma behind the last value": { statements: "System.out.println(Math.max(1, 2, )); // !", rejected: "Hinter dem Komma fehlt etwas." },
+  "one > too many": {
+    declarations: "class Box<T> { }",
+    statements: "Box<String> b = new Box<String>>(); // !",
+    rejected: "Syntaxfehler: weniger `>` erwartet.",
+  },
+  "another value for a final variable behind instanceof": {
+    statements: "Object o = 5;\nif (o instanceof final Integer n) n = 4; // !",
+    rejected: "Konstante 'n' (final) darf nicht neu zugewiesen werden.",
+  },
 };
 
 /** Forms that share their kind of node with another program but once gave a wrong result. */
@@ -472,6 +564,60 @@ describe("every kind of syntax runs like Java or is rejected", () => {
     expect(res.exitStatus).toBe("ok");
     expect(res.diagnostics.map((d) => `${d.severity} ${d.lineCol.start.line}: ${d.headline}`)).toEqual([
       "warning 4: 'assert' wird beim Ausführen übersprungen.",
+    ]);
+  });
+});
+
+// Expected values from the launcher of OpenJDK 25 (JLS §12.1.4)
+describe("the start of the program", () => {
+  const print = (text: string): string => `System.out.print(${text});`;
+  const NO_MAIN = "Es gibt keine main-Methode, mit der das Programm beginnen kann.";
+  const NO_OBJECT = "Java kann die main-Methode von 'Main' nicht starten:";
+
+  it.each([
+    ["main(int) next to it", `class Main { static void main(int x) { ${print("x")} } public static void main(String[] a) { ${print('"start"')} } }`, "start"],
+    ["main(String) next to it", `class Main { static void main(String x) { ${print("x")} } public static void main(String[] a) { ${print('"start"')} } }`, "start"],
+    ["main() next to it", `class Main { static void main() { ${print('"none"')} } public static void main(String... a) { ${print("a.length")} } }`, "0"],
+    ["main(java.lang.String...)", `class Main { static void main() { ${print('"none"')} } public static void main(final java.lang.String... a) { ${print("a.length")} } }`, "0"],
+    ["main(String[]) of an object next to a static main()", `class Main { static void main() { ${print('"none"')} } void main(String[] a) { ${print('"object"')} } }`, "object"],
+    ["main(String[]) that gives a value", `class Main { static int main(String[] a) { return 1; } static void main() { ${print('"none"')} } }`, "none"],
+    ["a private main(String[])", `class Main { private static void main(String[] a) { ${print('"private"')} } static void main() { ${print('"none"')} } }`, "none"],
+    [
+      "an inherited main",
+      `class Base { static { ${print('"Base "')} } public static void main(String[] a) { ${print('"start"')} } } class Main extends Base { static { ${print('"Main "')} } static void main() { } }`,
+      "Base Main start",
+    ],
+    [
+      "an inherited main that calls a method of the class",
+      `abstract class Base { void main() { ${print("number()")} } abstract int number(); } class Other extends Base { int number() { return 1; } } class Main extends Base { int k; Main() { k = 7; } int number() { return k; } }`,
+      "7",
+    ],
+    ["a default method", `interface Start { default void main() { ${print('"default"')} } } class Main implements Start { }`, "default"],
+    ["another class if Main has no main", `class Main { static void main(int x) { } } class Other { public static void main(String[] a) { ${print('"other"')} } }`, "other"],
+  ])("finds the right method: %s", (_name, source, stdout) => {
+    const res = compileAndRunJavaWithStdlib(source, { compilationMode: "standard" });
+    expect(res).toMatchObject({ exitStatus: "ok", stdout, diagnostics: [] });
+  });
+
+  it.each([
+    ["only main(int)", `class Main { static void main(int x) { } }`, NO_MAIN],
+    ["only main(String)", `class Main { static void main(String x) { } }`, NO_MAIN],
+    ["only main(Object[])", `class Main { static void main(Object[] x) { } }`, NO_MAIN],
+    ["only main(String[][])", `class Main { static void main(String[][] x) { } }`, NO_MAIN],
+    ["only a private main", `class Main { private static void main(String[] a) { } }`, NO_MAIN],
+    ["no constructor without parameters", `class Main { Main(int x) { } void main() { } }`, NO_OBJECT],
+    ["a private constructor", `class Main { private Main() { } void main() { } }`, NO_OBJECT],
+    ["an abstract class", `abstract class Main { void main() { } }`, NO_OBJECT],
+  ])("starts nothing: %s", (_name, source, message) => {
+    const res = compileAndRunJavaWithStdlib(source, { compilationMode: "standard" });
+    expect(res.exitStatus).toBe("compile_error");
+    expect(res.stderr).toContain(message);
+  });
+
+  it.each(["int... x", "int x, String... a", "String x, String... a", "String[]... a", "String... a[]"])("rejects main(%s)", (params) => {
+    const res = compileAndRunJavaWithStdlib(`class Main { static void main(${params}) { } }`, { compilationMode: "standard" });
+    expect(res.diagnostics.map((d) => d.headline)).toEqual([
+      "Die Werkstatt unterstützt Parameter mit beliebig vielen Werten (...) nicht.",
     ]);
   });
 });

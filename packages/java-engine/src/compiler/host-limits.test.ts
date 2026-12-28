@@ -47,6 +47,7 @@ const MISTAKES: readonly (readonly [name: string, body: string])[] = [
   ["number that is no character", "Character.toString(-1);"],
   ["negative capacity", "new java.util.ArrayList<String>(-1);"],
   ["closed Scanner", 'java.util.Scanner s = new java.util.Scanner("a"); s.close(); s.next();'],
+  ["number in a String[]", "Object[] all = new String[1]; all[0] = 1;"],
 ];
 
 const STAGE_CLASSES = ["Turtle", "GridRobot", "GridWorld", "PixelCanvas", "Plot"];
@@ -108,7 +109,7 @@ describe("limits of what a program calls outside the VM", { timeout: 30_000 }, (
 
     // The name says that the program made a mistake, or that it is a limit in any case.
     const CLEAR =
-      /^(?:NullPointer|\w*IndexOutOfBounds|ClassCast|NumberFormat|InputMismatch|NoSuchElement|AssertionFailed|\w*Format\w*|PatternSyntax|OutOfMemory|UnsupportedOperation)(?:Exception|Error)$/;
+      /^(?:NullPointer|\w*IndexOutOfBounds|ArrayStore|ClassCast|NumberFormat|InputMismatch|NoSuchElement|AssertionFailed|\w*Format\w*|PatternSyntax|OutOfMemory|UnsupportedOperation)(?:Exception|Error)$/;
     // A new one also belongs to `LIMITS` or `MISTAKES` above.
     expect(found.filter(({ kind }) => !CLEAR.test(kind)).map(({ text }) => text).sort()).toEqual([
       "IllegalArgumentException `Die Anzahl bei repeat darf nicht negativ sein: ${count}`",

@@ -33,8 +33,9 @@ export function createStruktogrammModule(
   options: CreateStruktogrammModuleOptions,
 ): WorkbenchModule {
   const parsed = parseStruktogrammDocument(options.value);
-  const doc = parsed.ok ? parsed.doc : parsed.fallback;
-  const pseudocode = extractStruktogrammPseudocode(doc);
+  const pseudocode = parsed.ok
+    ? extractStruktogrammPseudocode(parsed.doc) || "(Leeres Struktogramm)"
+    : "(Kein lesbares Struktogramm)";
 
   return {
     id: "struktogramm",
@@ -64,7 +65,7 @@ export function createStruktogrammModule(
               class: "oide-code",
               style: { margin: 0, padding: "12px", whiteSpace: "pre-wrap" },
             },
-            pseudocode.length > 0 ? pseudocode : "(Leeres Struktogramm)",
+            pseudocode,
           ),
       },
       ...(options.extraInspectorTabs ?? []),

@@ -16,7 +16,7 @@ import type {
   ResolvedSymbol,
 } from "./analyzer.js";
 import type { ExceptionProblem } from "./diagnostics.js";
-import { typeToString, type JavaType, type SubtypePredicate } from "./types.js";
+import { classNamesOf, typeToString, type JavaType, type SubtypePredicate } from "./types.js";
 
 /** Where a message points to; every `SyntaxNode` is one. */
 export interface SourcePlace {
@@ -205,8 +205,8 @@ export class CheckedExceptionRules {
     const callee = call.children()[0]!;
     const receiver = callee.kind === SyntaxKind.MemberAccessExpr ? this.context.typeOf(this.uri, callee.children()[0]!) : null;
     const isInherited = this.context.isSubtype(this.className, target.className);
-    const className = receiver?.kind === "class" ? receiver.name : isInherited ? this.className : target.className;
-    const clauses = this.context.declarationsOf(className, target).map((m) => m.throws ?? []);
+    const classNames = receiver?.kind === "class" ? classNamesOf(receiver) : [isInherited ? this.className : target.className];
+    const clauses = classNames.flatMap((name) => this.context.declarationsOf(name, target)).map((m) => m.throws ?? []);
     return commonThrows(clauses, this.context.isSubtype);
   }
 

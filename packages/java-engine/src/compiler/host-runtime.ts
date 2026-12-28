@@ -194,7 +194,8 @@ export const HostId = {
   EXCEPTION_CAPTURE_TRACE: 155,
   EXCEPTION_CLASS_NAME: 156,
   EXCEPTION_PRINT_TRACE: 157,
-  HOST_COUNT: 158,
+  TRAP_ARRAY_STORE: 158,
+  HOST_COUNT: 159,
 } as const;
 
 export type HostIdValue = (typeof HostId)[keyof typeof HostId];
@@ -1163,6 +1164,15 @@ export function createJavaHostRuntime(
       ...(exceptionHost !== null && target !== null
         ? { javaMessage: exceptionHost.describeCast(ctx.readRefArg(0), target, ctx.heap) }
         : {}),
+    };
+  };
+
+  hostFunctions[HostId.TRAP_ARRAY_STORE] = (ctx) => {
+    return {
+      kind: "trap",
+      trapKind: VmTrapKind.ArrayStoreException,
+      message: "ArrayStoreException",
+      ...(exceptionHost !== null ? { javaMessage: exceptionHost.classNameOf(ctx.readRefArg(0), ctx.heap) } : {}),
     };
   };
 

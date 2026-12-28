@@ -20,12 +20,13 @@ import {
   parseAutomatonDocument,
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
-import { runBlocksProgram } from "@oide/edu-modules/blocks";
+import { runBlocksProgram } from "@oide/edu-modules/blocks/core";
 import { runPython } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
   JUNIT_RUNNER_CLASS_NAME,
   runJUnitTests,
+  type RunJUnitOptions,
   type SourceFileInput,
 } from "@oide/java-engine";
 import { HeadlessStage } from "@oide/stage/headless";
@@ -51,29 +52,27 @@ const RESERVED_JAVA_HARNESS_TYPES: ReadonlySet<string> = new Set([
   JUNIT_RUNNER_CLASS_NAME,
 ]);
 
-function escapeRegExp(literal: string): string {
-  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function redactHiddenIdentifiers(
-  text: string,
-  hiddenClassNames: ReadonlySet<string>,
-  hiddenPaths: readonly string[],
-): string {
-  let sanitized = text;
-  for (const name of hiddenClassNames) {
-    if (name.length === 0) continue;
-    sanitized = sanitized.replace(
-      new RegExp(`\\b${escapeRegExp(name)}\\b`, "g"),
-      "[versteckter Test]",
-    );
-  }
-  for (const p of hiddenPaths) {
-    if (p.length === 0) continue;
-    sanitized = sanitized.replace(new RegExp(escapeRegExp(p), "g"), "[versteckter Test]");
-  }
-  return sanitized;
-}
+/** `Assertions` works with these; a class of the same name would decide what counts as equal. */
+const JAVA_TYPES_BEHIND_ASSERTIONS: ReadonlySet<string> = new Set([
+  "Object",
+  "String",
+  "Math",
+  "System",
+  "Number",
+  "Integer",
+  "Long",
+  "Double",
+  "Float",
+  "Short",
+  "Byte",
+  "Boolean",
+  "Character",
+  "Throwable",
+  "Error",
+  "Exception",
+  "RuntimeException",
+  "AssertionError",
+]);
 
 /**
  * Ring-3 defense-in-depth: seal `process.getBuiltinModule` before reading untrusted stdin.
@@ -212,77 +211,96 @@ function evaluateTurtleAssertions(
   return results;
 }
 
+function javaRejection(
+  summary: string,
+  message: string,
+  startedAt: number,
+): UnifiedGradeResponse {
+  return {
+    ok: true,
+    engine: "java",
+    passed: false,
+    summary,
+    totalTests: 1,
+    passedTests: 0,
+    failedTests: 1,
+    tests: [
+      {
+        name: "Sicherheitsprüfung (Reservierte Klassen)",
+        hidden: false,
+        passed: false,
+        status: "error",
+        message,
+      },
+    ],
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+  };
+}
+
 function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeResponse {
-  const hiddenUris = new Set<string>();
-  const hiddenPaths: string[] = [];
+  const ownFiles: SourceFileInput[] = [];
+  const lockedFiles: SourceFileInput[] = [];
   const hiddenFiles: SourceFileInput[] = [];
   const visibleFiles: SourceFileInput[] = [];
-  const allFiles: SourceFileInput[] = [];
-
   for (const f of request.files) {
-    const uri = f.path.startsWith("ws:///") ? f.path : `ws:///${f.path}`;
-    const src: SourceFileInput = { uri, source: f.content };
-    allFiles.push(src);
+    const src: SourceFileInput = {
+      uri: f.path.startsWith("ws:///") ? f.path : `ws:///${f.path}`,
+      source: f.content,
+    };
     if (f.hidden === true) {
-      hiddenUris.add(uri);
-      hiddenPaths.push(f.path, uri);
       hiddenFiles.push(src);
-    } else {
-      visibleFiles.push(src);
+      continue;
     }
+    visibleFiles.push(src);
+    (f.locked === true ? lockedFiles : ownFiles).push(src);
   }
-
-  const hiddenClassNames = extractDeclaredTypeNames(hiddenFiles);
-  const visibleClassNames = extractDeclaredTypeNames(visibleFiles);
 
   // SECURITY INVARIANT: Block student shadowing of JUnit harness types (`Assertions`,
-  // `OideInternal`, `$OideJUnitRunner`) or any class declared in hidden test files!
-  for (const declared of visibleClassNames) {
+  // `OideInternal`, `$OideJUnitRunner`) or any class declared in protected files!
+  for (const declared of extractDeclaredTypeNames(visibleFiles)) {
     if (RESERVED_JAVA_HARNESS_TYPES.has(declared)) {
-      return {
-        ok: true,
-        engine: "java",
-        passed: false,
-        summary: `Unzulässige Klassendeklaration: '${declared}' ist für das Test-Framework reserviert.`,
-        totalTests: 1,
-        passedTests: 0,
-        failedTests: 1,
-        tests: [
-          {
-            name: "Sicherheitsprüfung (Reservierte Klassen)",
-            hidden: false,
-            passed: false,
-            status: "error",
-            message: `Die Klasse '${declared}' darf nicht im Schülercode neu deklariert werden.`,
-          },
-        ],
-        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-      };
+      return javaRejection(
+        `Unzulässige Klassendeklaration: '${declared}' ist für das Test-Framework reserviert.`,
+        `Die Klasse '${declared}' darf nicht im Schülercode neu deklariert werden.`,
+        startedAt,
+      );
     }
-    if (hiddenClassNames.has(declared)) {
-      return {
-        ok: true,
-        engine: "java",
-        passed: false,
-        summary: "Unzulässige Klassendeklaration kollidiert mit einem geschützten Test.",
-        totalTests: 1,
-        passedTests: 0,
-        failedTests: 1,
-        tests: [
-          {
-            name: "Sicherheitsprüfung (Reservierte Klassen)",
-            hidden: false,
-            passed: false,
-            status: "error",
-            message: "Eine Klassendeklaration kollidiert mit einem geschützten Test.",
-          },
-        ],
-        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
-      };
+  }
+  const ownClassNames = extractDeclaredTypeNames(ownFiles);
+  if (hiddenFiles.length > 0 || lockedFiles.length > 0) {
+    for (const declared of ownClassNames) {
+      if (JAVA_TYPES_BEHIND_ASSERTIONS.has(declared)) {
+        return javaRejection(
+          `Die Klasse '${declared}' gehört zu Java.`,
+          `Die Klasse '${declared}' gibt es in Java schon, und die Tests brauchen sie. Gib deiner Klasse einen anderen Namen.`,
+          startedAt,
+        );
+      }
+    }
+  }
+  for (const lockedFile of lockedFiles) {
+    for (const declared of extractDeclaredTypeNames([lockedFile])) {
+      if (ownClassNames.has(declared)) {
+        const lockedPath = lockedFile.uri.replace(/^ws:\/\/\//, "");
+        return javaRejection(
+          `Die Klasse '${declared}' gibt es doppelt.`,
+          `Die Klasse '${declared}' steht schon in der schreibgeschützten Datei „${lockedPath}“. Benenne deine Klasse um oder lösche deine Datei.`,
+          startedAt,
+        );
+      }
+    }
+  }
+  for (const declared of extractDeclaredTypeNames(hiddenFiles)) {
+    if (ownClassNames.has(declared)) {
+      return javaRejection(
+        "Unzulässige Klassendeklaration kollidiert mit einem geschützten Test.",
+        "Eine Klassendeklaration kollidiert mit einem geschützten Test.",
+        startedAt,
+      );
     }
   }
 
-  const report = runJUnitTests(allFiles, {
+  const options: RunJUnitOptions = {
     ...(request.maxSteps !== undefined ? { stepBudget: request.maxSteps } : {}),
     ...(request.includeNrwStdlib !== undefined
       ? { includeNrwStdlib: request.includeNrwStdlib }
@@ -299,35 +317,22 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
     ...(request.includeTurtle !== undefined
       ? { includeTurtle: request.includeTurtle }
       : {}),
-  });
+  };
 
-  const diagnostics: UnifiedGraderDiagnostic[] = [];
-  for (const d of report.diagnostics) {
-    const uri = d.uri;
-    const severity: UnifiedGraderDiagnostic["severity"] =
+  // First without hidden tests: nothing in this report can refer to them.
+  const report = runJUnitTests(visibleFiles, options);
+  const diagnostics: UnifiedGraderDiagnostic[] = report.diagnostics.map((d) => ({
+    severity:
       d.severity === "warning"
         ? "warning"
         : d.severity === "info" || d.severity === "hint"
           ? "info"
-          : "error";
-    if (hiddenUris.has(uri)) {
-      // Never leak hidden test file names, line numbers, or source diagnostics
-      diagnostics.push({
-        severity,
-        message: "Kompilierungsfehler im Zusammenhang mit einem versteckten Test.",
-      });
-    } else {
-      diagnostics.push({
-        severity,
-        message: redactHiddenIdentifiers(d.headline, hiddenClassNames, hiddenPaths),
-        file: uri.replace(/^ws:\/\/\//, ""),
-        line: d.lineCol.start.line,
-        column: d.lineCol.start.column,
-      });
-    }
-  }
-
-  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+          : "error",
+    message: d.headline,
+    file: d.uri.replace(/^ws:\/\/\//, ""),
+    line: d.lineCol.start.line,
+    column: d.lineCol.start.column,
+  }));
 
   if (!report.compiled) {
     return {
@@ -340,43 +345,65 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
       failedTests: 0,
       tests: [],
       diagnostics,
-      durationMs,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
     };
   }
 
-  const rawTests: UnifiedGraderTestResult[] = report.cases.map((tc) => {
-    const isHidden = hiddenClassNames.has(tc.className);
-    if (isHidden) {
+  const rawTests: UnifiedGraderTestResult[] = report.cases.map((tc) => ({
+    name: `${tc.className}.${tc.methodName}`,
+    hidden: false,
+    passed: tc.status === "passed",
+    status: tc.status,
+    ...(tc.message !== undefined ? { message: tc.message } : {}),
+    durationMs: tc.durationMs,
+  }));
+
+  if (hiddenFiles.length > 0) {
+    const hiddenReport = runJUnitTests([...visibleFiles, ...hiddenFiles], {
+      ...options,
+      testFileUris: new Set(hiddenFiles.map((f) => f.uri)),
+    });
+    if (hiddenReport.compiled && hiddenReport.cases.length === 0) {
       return {
-        name: "Versteckter Test",
-        hidden: true,
-        passed: tc.status === "passed",
+        ok: false,
+        engine: "java",
+        passed: false,
+        summary: "Ungültiger versteckter Test.",
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        errorCode: "hidden_tests_invalid",
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
       };
     }
-    const sanitizedMsg =
-      tc.message !== undefined
-        ? redactHiddenIdentifiers(tc.message, hiddenClassNames, hiddenPaths)
-        : undefined;
-    return {
-      name: `${tc.className}.${tc.methodName}`,
-      hidden: false,
-      passed: tc.status === "passed",
-      status: tc.status,
-      ...(sanitizedMsg !== undefined ? { message: sanitizedMsg } : {}),
-      durationMs: tc.durationMs,
-    };
-  });
+    if (hiddenReport.compiled) {
+      for (const tc of hiddenReport.cases) {
+        rawTests.push({
+          name: "Versteckter Test",
+          hidden: true,
+          passed: tc.status === "passed",
+        });
+      }
+    } else {
+      rawTests.push({ name: "Versteckter Test", hidden: true, passed: false });
+      diagnostics.push({
+        severity: "error",
+        message:
+          "Die versteckten Tests passen nicht zu deinem Programm. Prüfe, ob Klassen, Methoden und Parameter genau so heißen wie in der Aufgabe.",
+      });
+    }
+  }
 
   const tests = redactHiddenTestResults(rawTests);
   const totalTests = tests.length;
   const passedTests = tests.filter((t) => t.passed).length;
   const failedTests = totalTests - passedTests;
-  const passed = totalTests > 0 && failedTests === 0;
 
   return {
     ok: true,
     engine: "java",
-    passed,
+    passed: totalTests > 0 && failedTests === 0,
     summary:
       totalTests === 0
         ? "Keine JUnit-5-@Test-Methoden gefunden."
@@ -386,13 +413,14 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
     failedTests,
     tests,
     ...(diagnostics.length > 0 ? { diagnostics } : {}),
-    durationMs,
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
   };
 }
 
 function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
   const run = runPython(request.source, {
     trace: false,
+    ...(request.files !== undefined ? { files: request.files } : {}),
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
   });
 
@@ -489,7 +517,7 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
         rawTests.push({
           name: "Versteckter Test",
           hidden: true,
-          passed: sub.every((s) => s.passed),
+          passed: sub.length > 0 && sub.every((s) => s.passed),
         });
       }
     }
@@ -545,13 +573,14 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
         }),
   });
 
+  const hidden = request.hiddenExpectations === true;
   if (request.turtleAssertions !== undefined) {
     if (execPassed) {
-      rawTests.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, false));
+      rawTests.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, hidden));
     } else {
       rawTests.push({
         name: "Turtle-Prüfung",
-        hidden: false,
+        hidden,
         passed: false,
         status: "failed",
         message: "Block-Programm wurde nicht fehlerfrei beendet.",
@@ -563,7 +592,7 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     const onGoal = execPassed && run.gridState?.isOnGoal === true;
     rawTests.push({
       name: "Labyrinth: Ziel erreicht",
-      hidden: false,
+      hidden,
       passed: onGoal,
       status: onGoal ? "passed" : "failed",
       ...(onGoal ? {} : { message: "Der Roboter hat das Zielfeld noch nicht erreicht." }),
@@ -572,10 +601,12 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
 
   if (request.forbidCollisions === true) {
     const collisions = run.gridState?.collisions ?? stage.collisions;
-    const passed = execPassed && collisions === 0;
+    // Without a robot nothing can collide, which does not solve a hidden maze.
+    const hasRobot = !hidden || run.gridState !== undefined;
+    const passed = execPassed && hasRobot && collisions === 0;
     rawTests.push({
       name: "Labyrinth: Keine Wandkollisionen",
-      hidden: false,
+      hidden,
       passed,
       status: passed ? "passed" : "failed",
       ...(passed ? {} : { message: `${collisions} Kollision(en) erkannt.` }),
@@ -587,7 +618,7 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     const passed = execPassed && actualOut === request.expectedStdout.trim();
     rawTests.push({
       name: "Ausgabe (Sage-Blöcke)",
-      hidden: false,
+      hidden,
       passed,
       status: passed ? "passed" : "failed",
       ...(passed ? {} : { message: `Erwartete Ausgabe stimmt nicht überein.` }),
@@ -678,7 +709,9 @@ function gradeAutomata(request: AutomataGradeRequest, startedAt: number): Unifie
       request.maxStates !== undefined ? { maxStates: request.maxStates } : undefined,
     );
 
-    if (eq.equivalent) {
+    if (request.hiddenReference === true) {
+      rawTests.push({ name: "Versteckter Test", hidden: true, passed: eq.equivalent });
+    } else if (eq.equivalent) {
       rawTests.push({
         name: "Sprachäquivalenz (L(Schüler) = L(Referenz))",
         hidden: false,

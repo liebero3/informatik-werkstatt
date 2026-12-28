@@ -437,7 +437,7 @@ export const Q2_HASH_MAP_SOURCE = `public class HashMap<K, V> {
 }
 `;
 
-export const Q2_STRING_BUILDER_SOURCE = `public class StringBuilder {
+export const Q2_STRING_BUILDER_SOURCE = `public final class StringBuilder {
   private char[] buf;
   private int count;
 

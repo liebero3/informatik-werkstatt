@@ -196,6 +196,15 @@ const PRESET_LABELS_DE: Readonly<Record<PedagogicalPreset, string>> = {
   exam: "Klausur",
 };
 
+function toOptions<K extends string>(
+  labels: Readonly<Record<K, string>>,
+): readonly { readonly id: K; readonly label: string }[] {
+  return (Object.keys(labels) as K[]).map((id) => ({ id, label: labels[id] }));
+}
+
+export const MODULE_KIND_OPTIONS = toOptions(MODULE_KIND_LABELS_DE);
+export const PRESET_OPTIONS = toOptions(PRESET_LABELS_DE);
+
 export function getModuleKindLabelDe(kind: ModuleKind): string {
   return MODULE_KIND_LABELS_DE[kind];
 }

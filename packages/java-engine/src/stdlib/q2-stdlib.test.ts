@@ -365,6 +365,18 @@ describe("Q2 Collections & StringBuilder — OpenJDK 25.0.5 Differential Oracle"
     expect(res.stdout).toBe("count=3 hasA=true hasB=true hasC=true\n");
   });
 
+  it("knows that nothing can extend StringBuilder and Scanner, like in Java", () => {
+    const headlines = (type: string): readonly string[] =>
+      compileAndRunJavaWithStdlib(`
+        import java.util.*;
+        interface I { }
+        public class Main { public static void main(String[] args) { ${type} value = null; System.out.println(value instanceof I); } }
+      `).diagnostics.map((d) => d.headline);
+    expect(headlines("StringBuilder")).toEqual(["Typfehler: 'StringBuilder' passt nicht zu erwartetem Typ 'I'."]);
+    expect(headlines("Scanner")).toEqual(["Typfehler: 'Scanner' passt nicht zu erwartetem Typ 'I'."]);
+    expect(headlines("ArrayList<String>")).toEqual([]);
+  });
+
   it("ArrayList and StringBuilder trap IndexOutOfBoundsException on invalid indices", () => {
     const badCalls: Record<string, readonly string[]> = {
       IndexOutOfBoundsException: [

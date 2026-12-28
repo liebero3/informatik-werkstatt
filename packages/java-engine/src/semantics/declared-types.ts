@@ -12,6 +12,9 @@ export interface DeclaredType {
   readonly name: string;
   /** Names of the types around it, outermost first. */
   readonly enclosing: readonly string[];
+  readonly typeParamCount: number;
+  /** Its objects belong to an object of the class around it: a nested class without `static`. */
+  readonly isInner: boolean;
 }
 
 const TYPE_DECLARATIONS: ReadonlySet<SyntaxKind> = new Set([
@@ -37,6 +40,18 @@ export function findDeclaredTypes(node: SyntaxNode, enclosing: readonly string[]
   return node.children().flatMap((child) => {
     if (child.kind === SyntaxKind.ClassBody || child.kind === SyntaxKind.EnumBody) return findDeclaredTypes(child, enclosing);
     const name = TYPE_DECLARATIONS.has(child.kind) ? findDeclaredTypeName(child)?.text : undefined;
-    return name === undefined ? [] : [{ name, enclosing }, ...findDeclaredTypes(child, [...enclosing, name])];
+    if (name === undefined) return [];
+    const part = (kind: SyntaxKind): SyntaxNode | undefined => child.children().find((c) => c.kind === kind);
+    const isStatic =
+      child.kind !== SyntaxKind.ClassDecl ||
+      node.parent?.kind === SyntaxKind.InterfaceDecl ||
+      part(SyntaxKind.ModifierList)?.tokens().some((t) => t.kind === TokenKind.StaticKeyword) === true;
+    const type: DeclaredType = {
+      name,
+      enclosing,
+      typeParamCount: part(SyntaxKind.TypeParameterList)?.children().length ?? 0,
+      isInner: enclosing.length > 0 && !isStatic,
+    };
+    return [type, ...findDeclaredTypes(child, [...enclosing, name])];
   });
 }

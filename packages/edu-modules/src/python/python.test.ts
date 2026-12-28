@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { StageMode, StageOpCode } from "@oide/contracts/stage-protocol";
-import { decodeCommandBatch } from "@oide/stage/core";
+import {
+  decodeCommandBatch,
+  exportTurtleSvg,
+  parseColor,
+  turtleItemsInDrawOrder,
+} from "@oide/stage/core";
 import { HeadlessStage } from "@oide/stage/headless";
+import { TimelineHistory } from "@oide/stage/renderer";
+import { DEFAULT_PYTHON_SOURCE } from "../meta/index.js";
+import { STAGE_API_SPEC_V1 } from "@oide/stage/spec";
 import {
   PYTHON_STARTER_EXAMPLES,
   hasPythonOptOut,
@@ -128,6 +136,103 @@ print(t.get_x(), t.get_y(), t.get_heading())
     expect(aliasRes.stdout.trim()).toBe("50.0 0.0 0.0");
   });
 
+  describe("with several turtles", () => {
+    const BLUE = parseColor("#0000FF");
+    const YELLOW = parseColor("#FFFF00");
+    const BLACK = parseColor("#000000");
+
+    function paintedColors(packets: Parameters<typeof exportTurtleSvg>[0]): string[] {
+      return [...exportTurtleSvg(packets).matchAll(/^ {2}<(?!rect)(\w+).* (?:fill|stroke)="(#\w+)"/gm)].map(
+        (m) => `${m[1]} ${m[2]!.toUpperCase()}`,
+      );
+    }
+
+    it("keeps a line of the first turtle on top of a later created turtle's fill", () => {
+      const res = runPython(`
+from werkstatt import Turtle
+stift = Turtle()
+hintergrund = Turtle()
+hintergrund.set_color("#FFFF00")
+hintergrund.begin_fill()
+hintergrund.move_to(200, 0)
+hintergrund.move_to(200, 150)
+hintergrund.end_fill()
+stift.move_to(100, 100)
+hintergrund.dot(5)
+stift.set_color("#000000")
+stift.dot(5)
+`);
+      expect(res.exitStatus).toBe("ok");
+      expect(paintedColors(res.stagePackets)).toEqual([
+        "polygon #FFFF00",
+        "polyline #FFFF00",
+        "line #0072B2",
+        "circle #FFFF00",
+        "circle #000000",
+      ]);
+    });
+
+    it("does not mix up two fills that are open at the same time", () => {
+      const res = runPython(`
+from werkstatt import Turtle
+a = Turtle()
+b = Turtle()
+c = Turtle()
+a.set_color("#0000FF")
+b.set_color("#FFFF00")
+c.set_color("#000000")
+a.begin_fill()
+c.forward(100)
+b.begin_fill()
+for t in [a, b]:
+    t.pen_up()
+    t.move_to(100, 0)
+    t.move_to(100, 100)
+b.end_fill()
+a.end_fill()
+`);
+      expect(res.exitStatus).toBe("ok");
+      const history = new TimelineHistory(1);
+      for (const pkt of res.stagePackets) history.appendBatch(pkt);
+      const order = turtleItemsInDrawOrder(history.currentLatestState).map((item) => item.rgba);
+      expect(order).toEqual([BLUE, BLACK, YELLOW]);
+    });
+
+    it("scrubs through alternating turtles step by step, with the right source lines", () => {
+      const res = runPython(`
+from werkstatt import Turtle
+a = Turtle()
+b = Turtle()
+b.left(90)
+for i in range(1500):
+    a.forward(1)
+    b.forward(1)
+`);
+      expect(res.exitStatus).toBe("ok");
+      expect(res.stagePackets.length).toBeGreaterThan(1);
+
+      const history = new TimelineHistory(7);
+      for (const pkt of res.stagePackets) history.appendBatch(pkt);
+      expect(history.maxSeq).toBe(history.commandCount);
+      const total = history.currentLatestState.segments.length;
+      expect(total).toBe(3000);
+      for (const missing of [0, 1, 2, 999, 2999]) {
+        const state = history.seekToSeq(history.maxSeq - missing);
+        expect(state.segments).toHaveLength(total - missing);
+        expect(state.segments.at(-1)?.anchor?.line).toBe(missing % 2 === 0 ? 8 : 7);
+        expect(state.turtles.get(0)).toMatchObject({ x: 1500 - Math.floor(missing / 2), y: 0 });
+        expect(state.turtles.get(1)?.y).toBeCloseTo(1500 - Math.ceil(missing / 2));
+      }
+    });
+
+    it("shows the stage that was created last when turtles and pixels are mixed", () => {
+      const lastMode = (code: string) => runPython(code).stagePackets.at(-1)?.mode;
+      const head = "from werkstatt import Turtle, PixelCanvas\nt = Turtle()\nt.forward(5)\nimg = PixelCanvas(4, 4)\n";
+      expect(lastMode(head)).toBe(StageMode.PixelCanvas);
+      expect(lastMode(`${head}u = Turtle()\nu.forward(5)\n`)).toBe(StageMode.Turtle);
+    });
+  });
+
   it("bridges werkstatt.PixelCanvas with img[x, y] = (r, g, b), grayscale loop, and PixelBlitRect batch", () => {
     const res = runPython(`
 from werkstatt import PixelCanvas
@@ -245,6 +350,14 @@ for i in range(3):
       expect(traceRes.trace.length).toBeGreaterThan(0);
       expect(traceRes.stagePackets.length).toBeGreaterThan(0);
     }
+  });
+
+  it("prints the turtle flower's end position without a negative zero", () => {
+    const rosette = PYTHON_STARTER_EXAMPLES.find((ex) => ex.id === "turtle-rosette");
+    expect(rosette?.source).toBe(DEFAULT_PYTHON_SOURCE);
+    expect(runPython(DEFAULT_PYTHON_SOURCE).stdout.trim()).toBe(
+      "Fertig! Position: (0, 0), Richtung: 0°",
+    );
   });
 
   it("detects and toggles # nicht zeigen Beamer-Opt-Out in lines 1–3", () => {
@@ -479,5 +592,272 @@ y = input("Mehr: ")
       expect(res.stdout).toBe("Zahl: ok 42\nMehr: ");
       expect(res.diagnostics[0]?.messageDe).toContain("EOFError");
     });
+  });
+
+  describe("GridWorld.load & GridRobot", () => {
+    const level = JSON.stringify({
+      schema: "oide.gridworld.v1",
+      cols: 3,
+      rows: 2,
+      cells: ["S.G", "#*#"],
+      actors: [{ id: "bot", x: 1, y: 0, dir: "east" }],
+    });
+    const load = (files: Readonly<Record<string, string>> | undefined, name = '"level.grid.json"') =>
+      runPython(`from werkstatt import GridWorld\nworld = GridWorld.load(${name})\nprint(world.cols, world.rows)`, {
+        ...(files !== undefined ? { files } : {}),
+      });
+
+    it("loads a level from the in-memory project files", () => {
+      const res = load({ "level.grid.json": level });
+      expect(res.diagnostics).toEqual([]);
+      expect(res.stdout).toBe("3 2\n");
+      expect(res.stagePackets.length).toBeGreaterThan(0);
+    });
+
+    it("explains missing and invalid level files in German", () => {
+      const messageOf = (res: ReturnType<typeof runPython>) => {
+        expect(res.exitStatus).toBe("runtime_error");
+        expect(res.diagnostics[0]?.line).toBe(2);
+        return res.diagnostics[0]?.messageDe;
+      };
+      expect(messageOf(load(undefined))).toBe(
+        "Die Datei „level.grid.json“ wurde nicht gefunden. Zu diesem Programm gehören keine weiteren Dateien.",
+      );
+      expect(messageOf(load({ "welt.grid.json": level }))).toBe(
+        "Die Datei „level.grid.json“ wurde nicht gefunden. Vorhanden: welt.grid.json.",
+      );
+      // Names from Object.prototype are not files, and nothing is read from disk.
+      expect(messageOf(load({}, '"constructor"'))).toContain("wurde nicht gefunden");
+      expect(messageOf(load({}, '"/etc/hostname"'))).toContain("wurde nicht gefunden");
+      for (const broken of ["{", "[]", level.replace("S.G", "S.")]) {
+        expect(messageOf(load({ "level.grid.json": broken }))).toBe(
+          "Die Datei „level.grid.json“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.",
+        );
+      }
+      expect(messageOf(load({}, ""))).toContain("erwartet einen Dateinamen");
+    });
+
+    it("explains a level without a robot", () => {
+      const res = runPython(
+        'from werkstatt import GridWorld\nbot = GridWorld.load("a.json").robot()',
+        { files: { "a.json": level.replace(/"actors".*/, '"actors":[]}') } },
+      );
+      expect(res.diagnostics[0]?.messageDe).toBe("In dieser Gitterwelt steht kein Roboter.");
+    });
+
+    it("offers every robot method of the stage API spec with the specified return type", () => {
+      for (const method of STAGE_API_SPEC_V1.layers.gridWorld.actorMethods) {
+        const res = runPython(
+          `from werkstatt import GridWorld\nbot = GridWorld(3, 3).robot()\nprint(bot.${method.pythonName}() in [True, False])`,
+        );
+        expect(res.diagnostics, method.pythonName).toEqual([]);
+        expect(res.stdout, method.pythonName).toBe(method.returns === "boolean" ? "True\n" : "False\n");
+      }
+    });
+
+    it("senses walls on both sides and sets and clears markers", () => {
+      const res = runPython(
+        `
+from werkstatt import GridWorld
+bot = GridWorld.load("level.grid.json").robot()
+print(bot.is_left_clear(), bot.is_right_clear(), bot.is_marked())
+bot.mark()
+print(bot.is_marked())
+bot.unmark()
+print(bot.is_marked())
+`,
+        { files: { "level.grid.json": level } },
+      );
+      expect(res.diagnostics).toEqual([]);
+      expect(res.stdout).toBe("False True False\nTrue\nFalse\n");
+    });
+  });
+
+  it("fills in a given colour and restores the pen colour, also with t.fill() unchanged", () => {
+    const res = runPython(`
+from werkstatt import Turtle
+t = Turtle()
+t.set_color("#D55E00")
+with t.fill("#56B4E9"):
+    t.forward(10)
+    t.left(90)
+    t.forward(10)
+t.forward(10)
+with t.fill():
+    t.set_color("#009E73")
+    t.forward(10)
+t.forward(10)
+`);
+    expect(res.diagnostics).toEqual([]);
+    const stage = new HeadlessStage();
+    for (const packet of res.stagePackets) stage.applyBatch(packet);
+    const colors = stage.drawnSegments.map((segment) => (segment.rgba >>> 8).toString(16).padStart(6, "0"));
+    expect(colors).toEqual(["56b4e9", "56b4e9", "d55e00", "009e73", "009e73"]);
+
+    const colorOf = (call: string) => {
+      const run = runPython(`from werkstatt import Turtle\nt = Turtle()\nwith ${call}:\n    t.forward(10)`);
+      expect(run.diagnostics).toEqual([]);
+      const single = new HeadlessStage();
+      for (const packet of run.stagePackets) single.applyBatch(packet);
+      return single.drawnSegments[0]!.rgba;
+    };
+    expect(colorOf('t.fill(color="#56B4E9")')).toBe(colorOf('t.fill("#56B4E9")'));
+  });
+
+  it("explains a wrong use of t.fill()", () => {
+    const failureOf = (code: string) => {
+      const res = runPython(`from werkstatt import Turtle\nt = Turtle()\n${code}\n`);
+      expect(res.exitStatus, code).toBe("runtime_error");
+      expect(res.diagnostics[0]?.line).toBe(3);
+      return res.diagnostics[0]?.messageDe;
+    };
+    expect(failureOf("t.fill(3)")).toBe("fill() erwartet einen Farbnamen oder Hex-Wert.");
+    expect(failureOf("with t.fill(color=3):\n    pass")).toBe("fill() erwartet einen Farbnamen oder Hex-Wert.");
+    expect(failureOf('with t.fill(farbe="blue"):\n    pass')).toBe(
+      "fill() kennt das Argument 'farbe' nicht. Erlaubt ist nur 'color'.",
+    );
+    for (const call of ['t.fill("blue", "red")', 't.fill("blue", color="red")']) {
+      expect(failureOf(`with ${call}:\n    pass`)).toBe("fill() erwartet höchstens eine Farbe.");
+    }
+    for (const call of ['t.fill("blue")', "t.fill()"]) {
+      expect(failureOf(call)).toBe(
+        "fill() füllt nur zusammen mit 'with': with t.fill(\"blue\"): und darunter eingerückt die Fläche zeichnen.",
+      );
+    }
+  });
+
+  it("lets functions change module variables with global", () => {
+    const res = runPython(`
+punkte = 1
+def plus():
+    global punkte, neu
+    punkte += 1
+    neu = "da"
+def lokal():
+    punkte = 99
+    return punkte
+def aussen():
+    punkte = 50
+    def innen():
+        global punkte
+        punkte += 1
+    innen()
+    return punkte
+plus()
+print(punkte, neu, lokal(), aussen(), punkte)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("2 da 99 50 3\n");
+
+    // A class body has its own `global`; it does not extend to the function around it.
+    expect(runPython("x = 1\nclass C:\n    global x\n    x = 2\nprint(x)").stdout).toBe("2\n");
+    expect(
+      runPython("x = 1\ndef f():\n    class C:\n        global x\n        x = 2\n    x = 3\nf()\nprint(x)").stdout,
+    ).toBe("2\n");
+    expect(
+      runPython("x = 1\ndef f():\n    global x\n    class C:\n        x = 2\n    x = x + 2\nf()\nprint(x)").stdout,
+    ).toBe("3\n");
+    expect(runPython("global x\nx = 1\nclass C:\n    def f(self):\n        global x\n        x = 2\nC().f()\nprint(x)").stdout).toBe("2\n");
+
+    const clash = runPython("def f(a):\n    global a\n    a = 1\n");
+    expect(clash.exitStatus).toBe("syntax_error");
+    expect(clash.diagnostics[0]?.messageDe).toBe("'a' kann nicht zugleich Parameter und 'global' sein.");
+  });
+
+  it("reads Unicode escapes like CPython", () => {
+    const res = runPython('print("\\u00e4\\x41\\U0001F422|")');
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("äA🐢|\n");
+  });
+
+  // CPython reports a syntax error here; the learner sees the typo in the output instead.
+  it("keeps an incomplete Unicode escape as it was typed", () => {
+    expect(runPython('print("\\u12|", f"\\u12|")').stdout).toBe("\\u12| \\u12|\n");
+  });
+
+  it("resolves escapes in f-strings only after finding the {expressions}", () => {
+    const outputOf = (source: string): string => {
+      const res = runPython(source);
+      expect(res.diagnostics, source).toEqual([]);
+      return res.stdout;
+    };
+    // Expected values from CPython 3.14.
+    expect(outputOf(String.raw`print(f'\x7b1+1\x7d')`)).toBe("{1+1}\n");
+    expect(outputOf(String.raw`print(f"\u007b{1+1}\u007d\t{{\x41}}")`)).toBe("{2}\t{A}\n");
+    expect(outputOf(String.raw`print(f"{'\n'.join(['a', 'b'])}\\{1}\"{2}\"")`)).toBe('a\nb\\1"2"\n');
+    expect(outputOf(String.raw`print(rf"\x41{'\x41'}\n", f"{7:\x2e2f}")`)).toBe("\\x41A\\n 7.00\n");
+    expect(outputOf('print(f"""a\\\nb\n{1}\\x41""")\nprint(2)')).toBe("ab\n1A\n2\n");
+    // Not allowed in CPython, but it always worked here.
+    expect(outputOf(String.raw`d = {"k": 3}
+print(f"{d[\"k\"]}")`)).toBe("3\n");
+  });
+
+  it("computes // and % from the same remainder, like CPython", () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ["1 // 0.1", "9.0"],
+      ["1 % 0.1", "0.09999999999999995"],
+      ["5.5 // 0.1", "54.0"],
+      ["5.5 % 0.1", "0.0999999999999997"],
+      ["-1 // 0.1", "-10.0"],
+      ["0.3 // -0.1", "-3.0"],
+      ["-7 // 2", "-4"],
+      ["-7 % 3", "2"],
+      ["7 // -3", "-3"],
+      ["7 % -3", "-2"],
+      ["-7.5 // 2", "-4.0"],
+      ["-7.5 % 2", "0.5"],
+      ["-6 // 3", "-2"],
+      ["-6 % 3", "0"],
+      ["5 // (1e308 * 10)", "0.0"],
+      ["-5 // (1e308 * 10)", "-1.0"],
+      ["0.0 % (1e308 * 10)", "0.0"],
+      ["9007199254740991 // 2", "4503599627370495"],
+      ["1e16 // 3", "3333333333333333.0"],
+      ["-1e16 // 3", "-3333333333333335.0"],
+      // The sign of a zero shows in the direction it points to.
+      ["round(math.atan2(-0.0 // 2, -1), 3)", "-3.142"],
+      ["round(math.atan2(-5.0 // -7, -1), 3)", "3.142"],
+      ["round(math.atan2(6.0 % -3, -1), 3)", "-3.142"],
+      ["round(math.atan2(6 % -3, -1), 3)", "3.142"],
+    ];
+    for (const [expression, expected] of cases) {
+      expect(runPython(`import math\nprint(${expression})`).stdout, expression).toBe(`${expected}\n`);
+    }
+    expect(runPython("x = 1\nx //= 0.1\ny = 5.5\ny %= 0.1\nprint(x, y)").stdout).toBe(
+      "9.0 0.0999999999999997\n",
+    );
+  });
+
+  it("offers the conversions of the plus, arithmetic and condition blocks", () => {
+    const res = runPython(`
+from werkstatt import add, to_number, is_true
+print(add(1, 2), add("1", 2), add(1.5, "a"), add(True, " x"))
+print(to_number(" 5 "), to_number("-2.5"), to_number("abc"), to_number(""), to_number("Infinity"), to_number(3.5), to_number(True))
+print(is_true("0"), is_true("false"), is_true(""), is_true("nein"), is_true(0), is_true(2))
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout).toBe("3 12 1.5a True x\n5 -2.5 0 0 0 3.5 1\nFalse False False True False True\n");
+
+    const messageOf = (code: string) =>
+      runPython(`from werkstatt import add, to_number\n${code}`).diagnostics[0]?.messageDe;
+    expect(messageOf("add(1)")).toBe("add() erwartet 2 Argumente, aber 1 erhalten.");
+    expect(messageOf("to_number([1])")).toBe("to_number() kann den Typ 'list' nicht in eine Zahl umwandeln.");
+  });
+
+  it("names the end of the line in syntax errors instead of printing a line break", () => {
+    const messageOf = (source: string) => runPython(source).diagnostics[0]?.messageDe;
+    expect(messageOf("def f():\n    global\n    x = 1\n")).toBe(
+      "Erwartet: Variablenname nach 'global', gefunden: Zeilenende.",
+    );
+    expect(messageOf("x =\n")).toBe("Unerwartetes Zeilenende im Ausdruck.");
+    expect(messageOf("x = )\n")).toBe("Unerwartetes Token ')' im Ausdruck.");
+  });
+
+  it("names the class or function when an attribute does not exist", () => {
+    const messageOf = (code: string) =>
+      runPython(`from werkstatt import GridWorld, Turtle\n${code}`).diagnostics[0]?.messageDe;
+    expect(messageOf("GridWorld.lade('x')")).toBe("'GridWorld' hat kein Attribut 'lade'. Vorhanden: load.");
+    expect(messageOf("Turtle.forward(10)")).toBe("'Turtle' hat kein Attribut 'forward'.");
+    expect(messageOf("print.laut")).toBe("'print' hat kein Attribut 'laut'.");
   });
 });

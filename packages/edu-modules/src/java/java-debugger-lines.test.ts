@@ -1307,6 +1307,71 @@ describe("variable values", () => {
     ]);
   });
 
+  it("shows the pattern variable of a loop behind the loop", () => {
+    const values = valuesOf(`public class Main {
+  static int f(Object o) {
+    while (!(o instanceof String s)) {
+      o = "ab";
+    }
+    int a = s.length();
+    for (int i = 0; !(o instanceof String t); i++) {
+      o = "abc";
+    }
+    do {
+      o = "abcd";
+    } while (!(o instanceof String u));
+    return a + t.length() + u.length();
+  }
+  public static void main(String[] args) {
+    f("x");
+    f(1);
+  }
+}
+`).map((v) => v.replace(/ o=(Objekt )?\S+/, ""));
+    expect(values).toEqual([
+      "16:",
+      "3:",
+      '6: s="x"',
+      '7: s="x" a=1',
+      '11: s="x" a=1 t="x"',
+      '12: s="x" a=1 t="x"',
+      '13: s="x" a=1 t="x" u="abcd"',
+      "17:",
+      "3:",
+      "4:",
+      "3:",
+      '6: s="ab"',
+      '7: s="ab" a=2',
+      '11: s="ab" a=2 t="ab"',
+      '12: s="ab" a=2 t="ab"',
+      '13: s="ab" a=2 t="ab" u="abcd"',
+      "18:",
+    ]);
+  });
+
+  it("goes from a switch over the enum itself to the case of the constant that is being created", () => {
+    const values = valuesOf(`enum Ampel {
+  ROT, GRUEN;
+  int dauer;
+  Ampel() {
+    switch (this) {
+      case ROT -> dauer = 30;
+      case GRUEN -> dauer = 20;
+    }
+  }
+}
+public class Main {
+  public static void main(String[] args) {
+    int d = Ampel.GRUEN.dauer;
+    System.out.println(d);
+  }
+}
+`);
+    expect(values.map((v) => v.replace(/ this=Objekt \S+/, ""))).toEqual([
+      "13:", "5:", "6:", "9:", "5:", "7:", "9:", "13:", "14: d=20", "15: d=20",
+    ]);
+  });
+
   it("ends every pattern variable of a condition that uses the name twice", () => {
     const values = valuesOf(`public class Main {
   static void f(Object o) {
@@ -1349,6 +1414,94 @@ describe("variable values", () => {
       "10:",
       "11: c=Objekt",
       "21:",
+    ]);
+  });
+
+  /** The expected lines are those of the Java 25 debugger. */
+  it("ends a pattern variable whose name is used again in a block, operand, case or loop", () => {
+    const session = start(`public class Main {
+  static int behindBlock(Object a, Object b) {
+    if (a instanceof Integer s || !(b instanceof String t)) return 0;
+    {
+      if (!(a instanceof String s)) return 1;
+      int m = s.length();
+    }
+    int n = t.length();
+    return n;
+  }
+  static int behindOperators(Object a, Object b) {
+    if (a instanceof Integer s || !(b instanceof String t)) return 0;
+    boolean and = a instanceof String s && s.length() > 1;
+    boolean or = !(a instanceof String s) || s.length() > 1;
+    int which = a instanceof String s ? s.length() : 0;
+    return which;
+  }
+  static void behindCase(Object o, int k) {
+    switch (k) {
+      case 1:
+        if (!(o instanceof String s)) return;
+        break;
+      case 2: {
+        if (!(o instanceof Integer s)) return;
+        int v = s;
+      }
+      int after = 1;
+    }
+  }
+  static int behindDo(Object a, Object b) {
+    do {
+    } while (!(b instanceof String t) || (a instanceof Integer s && false));
+    int n = t.length();
+    return n;
+  }
+  static int behindLoops(Object a, Object b) {
+    for (int i = 0; !(b instanceof String t) || (a instanceof String s && s.length() + i < 3); i++) {
+      int m = i;
+    }
+    while (!(b instanceof String u) || (a instanceof String s && s.isEmpty())) {
+    }
+    int n = t.length() + u.length();
+    return n;
+  }
+  public static void main(String[] args) {
+    behindBlock("hi", "ok");
+    behindOperators("hi", "ok");
+    behindCase(7, 2);
+    behindDo(42, "ok");
+    behindLoops("hi", "ok");
+  }
+}
+`);
+    const shown: string[] = [];
+    for (let rec = session.steps[0]!; !rec.halted; rec = stepJavaDebugForward(session)) {
+      const patterns = Object.keys(variables(rec)).filter((name) => ["s", "t", "u"].includes(name));
+      if (rec.frameDepth > session.steps[0]!.frameDepth) shown.push([`${rec.line}:`, ...patterns.sort()].join(" "));
+    }
+    expect(shown).toEqual([
+      "3:",
+      "5: t",
+      "6: s t",
+      "8: t",
+      "9: t",
+      "12:",
+      "13: t",
+      "14: t",
+      "15: t",
+      "16: t",
+      "19:",
+      "24:",
+      "25: s",
+      "27:",
+      "29:",
+      "32:",
+      "33: t",
+      "34: t",
+      "37:",
+      "38:",
+      "37:",
+      "40: t",
+      "42: t u",
+      "43: t u",
     ]);
   });
 
@@ -2012,6 +2165,25 @@ public class Main {
     while (back.line !== 5) back = stepJavaDebugBack(session)!;
     expect(variables(back)).toEqual({ half: "2" });
     expect(variables(stepJavaDebugBack(session)!)).toEqual({});
+  });
+
+  it("starts in main(String[]) and not in another method called main, also in a superclass", () => {
+    const session = start(`class Base {
+  static void main(int x) {
+    System.out.println(x);
+  }
+  public static void main(String[] args) {
+    int a = args.length;
+    main(a);
+  }
+}
+public class Main extends Base {
+  static void main() {
+    System.out.println("no");
+  }
+}
+`);
+    expect(trace(session)).toEqual(["Base.main 6:", "Base.main 7: a=0", "Base.main 3: x=0", "Base.main 4: x=0", "Base.main 8: a=0"]);
   });
 });
 

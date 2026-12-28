@@ -641,6 +641,23 @@ print("Py OK")
       client.dispose();
     });
 
+    it("hands project files to GridWorld.load in the Python worker", async () => {
+      const client = new PythonExecWorkerClient();
+      const level = {
+        schema: "oide.gridworld.v1",
+        cols: 2,
+        rows: 2,
+        cells: ["S.", ".G"],
+        actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+      };
+      const res = await client.run({
+        source: 'from werkstatt import GridWorld\nprint(GridWorld.load("level.grid.json").robot().move())',
+        files: { "level.grid.json": JSON.stringify(level) },
+      });
+      expect(res).toMatchObject({ status: "ok", value: { exitStatus: "ok", stdout: "True\n" } });
+      client.dispose();
+    });
+
     it("runs JavaLanguageService analysis & quick-fix validation without Worker", async () => {
       expect(typeof Worker).toBe("undefined");
       const client = new JavaLspWorkerClient();

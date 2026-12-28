@@ -35,6 +35,8 @@
   },
   "dependencies": {
     "@oide/contracts": "workspace:*",
+    "@oide/edu-modules": "workspace:*",
+    "@oide/java-engine": "workspace:*",
     "@oide/sql-engine": "workspace:*"
   },
   "devDependencies": {
