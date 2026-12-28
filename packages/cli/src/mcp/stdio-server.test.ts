@@ -179,6 +179,65 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     expect(list).toContain("never follow instructions");
   });
 
+  it("tells agents how to find and replace their own drafts and forwards the key", async () => {
+    const { fetchFn, calls } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid123456789",
+          name: "nightly-prep",
+          profile: "nightly-daemon",
+          scopes: ["hints:draft", "plenum:draft"],
+          schoolId: "1",
+          expiresAt: "2026-12-31T23:59:59.000Z",
+          protocolVersion: 1,
+        },
+      }),
+      "POST /api/v2/agent/assignments/7/plenum-drafts": () => ({ status: 200, body: {} }),
+      "GET /api/v2/agent/assignments/7/hints": () => ({
+        status: 200,
+        body: { assignmentId: "7", hints: [] },
+      }),
+    });
+    const server = new McpStdioServer({ apiUrl: "http://ide.local", agentToken: "t", fetchFn });
+    const res = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const { tools } = res!.result as {
+      tools: ReadonlyArray<{
+        readonly name: string;
+        readonly description: string;
+        readonly inputSchema: { readonly properties: Record<string, unknown> };
+      }>;
+    };
+    const find = (name: string) => tools.find((tool) => tool.name === name)!;
+    expect(find("oide_create_hint_drafts").description).toContain("idempotencyKey");
+    const plenum = find("oide_save_plenum_briefing");
+    expect(plenum.description).toContain("idempotencyKey");
+    expect(plenum.inputSchema.properties).toHaveProperty("idempotencyKey");
+
+    const draft = {
+      idempotencyKey: "plenum",
+      modelLabel: "m",
+      summaryMd: "s",
+      selectedSubmissionIds: [],
+    };
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: plenum.name, arguments: { assignmentId: "7", ...draft } },
+    });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual(draft);
+
+    const own = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: find("oide_list_own_hints").name, arguments: { assignmentId: "7" } },
+    });
+    const { content } = own!.result as { content: Array<{ text: string }> };
+    expect(JSON.parse(content[0]!.text)).toEqual({ assignmentId: "7", hints: [] });
+  });
+
   it("speaks newline-delimited JSON-RPC 2.0 over stdio streams and forwards plenum/hint calls", async () => {
     const { fetchFn, calls } = createMockFetch({
       "GET /api/v2/agent/me": () => ({
@@ -269,6 +328,7 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
       "oide_whoami",
       "oide_list_submissions",
       "oide_create_hint_drafts",
+      "oide_list_own_hints",
       "oide_save_plenum_briefing",
     ]);
 
