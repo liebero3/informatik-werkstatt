@@ -366,10 +366,36 @@ describe("pseudonymising submissions", () => {
     const people = [person(1, "Ada", "Quer"), person(2, "Tim", "Roth")];
     const show = (content: string) =>
       redactAll([{ path: "a.txt", content }], 1, people)[0]!.content;
-    for (const id of ["7f1ada20c9", "ada20c9f", "#ada5b0", "#5ADA", "Qx7Tim3k"]) {
+    for (const id of ["7f1ada20c9", "ada20c9f", "#ada5b0", "#5ADA"]) {
       expect(show(id)).toBe(id);
     }
-    expect(show("Ada2 ada2008 2Tim Ada20c")).toBe("Person1_2 person1_2008 2Person2 Ada20c");
+    expect(show("Ada2 ada2008 2Tim Ada10b, Aufgabe1Tim2")).toBe(
+      "Person1_2 person1_2008 2Person2 Person1_10b, Aufgabe1Person2_2",
+    );
+    // Nor is every word with the letters from a to f a hash.
+    expect(show("addAda(), defAda, AdaB, AdaTim")).toBe("addPerson1(), defPerson1, Person1B, Person1Person2");
+  });
+
+  it("finds the other half of a name behind a comma, a dot or some blanks", () => {
+    const people = [person(1, "Max", "Lang"), person(2, "Bo", "Li"), person(3, "Tim", "Klein")];
+    const show = (content: string) => redactAll([{ path: "a.csv", content }], 1, people)[0]!.content;
+    for (const gap of [" ", ",", ", ", " , ", ",   ", ".", ". ", "_", "-", "\t"]) {
+      expect(show(`MAX${gap}LANG;Li${gap}Bo`)).toBe(`PERSON1${gap}NACHNAME1;Nachname2${gap}Person2`);
+    }
+    for (const gap of [" ", ",", ", ", " , ", ",   ", "_", "-", "\t"]) {
+      expect(show(`Klein${gap}T. ist A.${gap}Klein`)).toBe("Nachname2. ist Nachname2");
+    }
+    // Variables
+    expect(show("max,lang = klein, tim")).toBe("max,lang = klein, person2");
+  });
+
+  it("leaves words of the languages alone next to an initial, too", () => {
+    const people = [person(1, "Anna", "In"), person(2, "Tim", "Or"), person(3, "Max", "Lang")];
+    const show = (content: string) => redactAll([{ path: "a.sql", content }], 1, people)[0]!.content;
+    for (const code of ["SELECT A. IN (1, 2)", "Option A. OR Option B.", "A. MAX, MAX B."]) {
+      expect(show(code)).toBe(code);
+    }
+    expect(show("A. In; In, A.; ANNA IN; M. Lang")).toBe("Nachname1; Nachname1.; PERSON1 NACHNAME1; Nachname2");
   });
 
   it("keeps the names of assignment files", () => {

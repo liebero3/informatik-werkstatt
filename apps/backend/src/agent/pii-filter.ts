@@ -154,11 +154,11 @@ const ACCOUNT_PART_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 const WORD_AT_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/uy;
 /** Between the words of one name: `Anna Bauer`, `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `Lia D'Angelo`. */
 const NAME_GAP_RE =
-  /^(?:[ \t\u00a0]{0,3}|[._-]|[,.][ \t\u00a0]{1,2}|[ \u00a0_-](?:(?:von|van|der|den|dem|de|di|da|la|zu|zur|zum)[ \u00a0_-]){1,2}|[ \u00a0][a-z]['’])$/i;
+  /^(?:[ \t\u00a0]{0,3}[,.]?[ \t\u00a0]{0,3}|[_-]|[ \u00a0_-](?:(?:von|van|der|den|dem|de|di|da|la|zu|zur|zum)[ \u00a0_-]){1,2}|[ \u00a0][a-z]['’])$/i;
 /** "A. Bauer", "A., Bauer" */
-const INITIAL_BEFORE_RE = /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.,?[ \t\u00a0_-]{0,2}$/u;
+const INITIAL_BEFORE_RE = /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.[ \t\u00a0]{0,3},?[ \t\u00a0_-]{0,3}$/u;
 /** "Anna B.", "Bauer, A."; the dot stays. */
-const INITIAL_BEHIND_RE = /^(?:,?[ \t\u00a0_-]{1,2}|,)\p{Lu}\p{M}*(?=\.)/u;
+const INITIAL_BEHIND_RE = /^(?=[^\p{L}])[ \t\u00a0]{0,3},?[ \t\u00a0_-]{0,3}\p{Lu}\p{M}*(?=\.)/u;
 /** Begins with a letter or digit: `--` and `<!--` in front of an address are comment marks. */
 const EMAIL_RE =
   /[\p{L}\p{N}_][\p{L}\p{M}\p{N}._%+-]{0,63}@(?:[\p{L}\p{M}\p{N}-]{1,63}\.)+[\p{L}\p{M}]{2,63}(?![\p{L}\p{M}\p{N}])/gu;
@@ -846,14 +846,14 @@ function addRuns(runs: Set<string>, path: string): void {
 /** Whether the word is a name without another one next to it. */
 function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boolean): boolean {
   const raw = name.raw.slice(0, name.nameEnd - name.start);
+  if (isEveryday(raw) && !/^\p{Lu}[^\p{Lu}]+$/u.test(raw)) {
+    return false;
+  }
   if (raw.length < 3) {
     return (
       isCapitalized(raw) &&
       initialBefore(text, name.start) + initialBehind(text, name.end) > 0
     );
-  }
-  if (isEveryday(raw) && !/^\p{Lu}[^\p{Lu}]+$/u.test(raw)) {
-    return false;
   }
   // "deVries" is written with capitals, too.
   if (!isCapitalized(raw) && (name.isPart || raw === raw.toLowerCase())) {
@@ -864,12 +864,12 @@ function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boole
 
 /** Length of the "A. " in front of a name. */
 function initialBefore(text: string, start: number): number {
-  return INITIAL_BEFORE_RE.exec(text.slice(Math.max(0, start - 12), start))?.[0].length ?? 0;
+  return INITIAL_BEFORE_RE.exec(text.slice(Math.max(0, start - 14), start))?.[0].length ?? 0;
 }
 
 /** Length of the " A" of "Anna A." */
 function initialBehind(text: string, end: number): number {
-  return INITIAL_BEHIND_RE.exec(text.slice(end, end + 8))?.[0].length ?? 0;
+  return INITIAL_BEHIND_RE.exec(text.slice(end, end + 12))?.[0].length ?? 0;
 }
 
 const NEXT_TO_EACH_OTHER = 4;
@@ -902,20 +902,17 @@ function personsBeside(
   return people;
 }
 
-/** True inside hashes and colours: the "ada" of `7f1ada20c9`, but not that of `ada2008`. */
+/** True inside of hashes and colours: the "ada" of `7f1ada20c9`, but not that of `Ada10b`. */
 function isPartOfId(text: string, word: NameWord): boolean {
   const before = /[\p{L}\p{N}]{0,64}$/u.exec(text.slice(Math.max(0, word.start - 64), word.start))![0];
   const after = /^[\p{L}\p{N}]{0,64}/u.exec(text.slice(word.end, word.end + 64))![0];
-  if (before === "" && after === "") {
+  const run = before + word.raw + after;
+  if (before + after === "" || !/^[0-9a-f]+$/i.test(run)) {
     return false;
   }
-  if (/\p{N}$/u.test(before) && /^\p{N}/u.test(after)) {
-    return true;
-  }
-  const run = before + word.raw + after;
   const isColour =
-    text.charAt(word.start - before.length - 1) === "#" && /^(?:.{3,4}|.{6}|.{8})$/.test(run);
-  return /^[0-9a-f]+$/i.test(run) && (isColour || /[a-f]/i.test(before + after));
+    text.charAt(word.start - before.length - 1) === "#" && [3, 4, 6, 8].includes(run.length);
+  return isColour || (run.length >= 7 && /\d/.test(run) && /[a-f]/i.test(before + after));
 }
 
 /** In the order of the text, and at the places of the stored one. */
