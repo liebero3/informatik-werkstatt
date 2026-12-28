@@ -1929,7 +1929,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     if (notice !== null && !isWatching) {
       setTaskFileNotice(notice);
     }
-<<<<<<< 8aa6026b5142028dcfff6a2c047ebe0320eaf803
   }, [
     activeWorkspace?.assignmentId,
     apiFetch,
@@ -1938,9 +1937,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     saveEngine,
     showWorkspaceFiles,
   ]);
-=======
-  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine, showWorkspaceFiles]);
->>>>>>> c817ddf7e00763493ef680e0a396f2c76203d15b
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
   const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -6925,10 +6921,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     collabNotice !== null ||
     taskFileNotice !== null ||
     isTaskFileReadOnly ||
-<<<<<<< 8aa6026b5142028dcfff6a2c047ebe0320eaf803
     isWatching ||
-=======
->>>>>>> c817ddf7e00763493ef680e0a396f2c76203d15b
     authError !== null ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
