@@ -253,7 +253,10 @@ test.describe("Struktogramm storage safety", () => {
       const teacherPage = await teacherContext.newPage();
       const teacherWrites = trackWrites(teacherPage);
       await openAs(teacherPage, `/app/workspace/${id}?collab=help`, "Dev: Lehrkraft");
-      await expect(teacherPage.locator("struktolab-editor .cm-content")).toContainText("falls n >= 0");
+      await expect(teacherPage.getByRole("note", { name: "Ansehen, nicht mitschreiben" })).toBeVisible();
+      await expect(teacherPage.locator("pre.oide-code")).toContainText("falls n >= 0");
+      await expect(teacherPage.locator("struktolab-renderer")).toBeVisible();
+      await expect(teacherPage.locator("struktolab-editor")).toHaveCount(0);
       await teacherPage.waitForTimeout(AUTOSAVE_SETTLE_MS);
       expect(teacherWrites).toEqual([]);
     } finally {
@@ -268,6 +271,21 @@ test.describe("Struktogramm storage safety", () => {
     await expect
       .poll(async () => (await readStoredWorkspace(request, task)).files[0]?.content)
       .toContain("schritt = 99");
+  });
+
+  test("a helper who only watches sees the code as typed, with its mistake", async ({
+    page,
+    request,
+  }) => {
+    const content = diagramJson({ type: "TaskNode", text: "int x = 1" }, "java", {
+      code: { lang: "java", text: "int x = 1;\nint y = " },
+    });
+    const task = await createDiagramTask(request, "tippfehler", [{ path: "diagram.json", content }]);
+    await openAs(page, task.path, "Dev: Schüler");
+    await expect(page.locator("struktolab-editor")).toBeVisible();
+    const { id } = await readStoredWorkspace(request, task);
+    await openAs(page, `/app/workspace/${id}?collab=help`, "Dev: Lehrkraft");
+    await expect(page.locator("pre.oide-code")).toContainText("int y = ");
   });
 
   test("Java code with a syntax error survives a reload", async ({ page, request }) => {
@@ -329,7 +347,7 @@ test.describe("Struktogramm storage safety", () => {
         await openAs(studentPage, task.path, "Dev: Schüler");
         await expect(studentPage.locator("struktolab-editor")).toBeVisible();
         await studentContext.close();
-        path = `/app/workspace/${(await readStoredWorkspace(request, task)).id}?collab=help`;
+        path = `/app/workspace/${(await readStoredWorkspace(request, task)).id}`;
       }
 
       const writes = trackWrites(page);

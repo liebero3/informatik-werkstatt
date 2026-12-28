@@ -1,4 +1,5 @@
 import { gradeSqlEquivalence, type SqlEquivalenceRequest } from "../equivalence/grader.js";
+import { signalStart } from "./signal-start.js";
 
 function safeJsonStringify(value: unknown): string {
   return JSON.stringify(value, (_key, val: unknown) =>
@@ -18,6 +19,7 @@ async function main(): Promise<void> {
   try {
     const rawInput = await readAllStdin();
     const request = JSON.parse(rawInput) as SqlEquivalenceRequest;
+    await signalStart();
     const report = gradeSqlEquivalence(request);
     process.stdout.write(`${safeJsonStringify({ ok: true, report })}\n`);
   } catch (err: unknown) {
