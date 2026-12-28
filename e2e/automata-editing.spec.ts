@@ -115,6 +115,31 @@ test.describe("Automata editor — drawing and editing", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  for (const [name, key] of [
+    ["undo", "ControlOrMeta+z"],
+    ["delete", "Delete"],
+  ] as const) {
+    test(`a state that ${name} takes away during a drag comes back where it was`, async ({ page }) => {
+      const viewport = await openAutomata(page, VIEWPORTS.laptop);
+      await page.getByRole("button", { name: "+ Zustand" }).click();
+      const q2 = viewport.locator(stateNamed("q2"));
+      const { x, y } = await settled(viewport, "q2");
+      const position = await documentPosition(viewport, "q2");
+
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x - 40, y + 30, { steps: 4 });
+      await expect.poll(() => documentPosition(viewport, "q2")).not.toEqual(position);
+      await q2.focus();
+      await page.keyboard.press(key);
+      await expect(q2).toHaveCount(0);
+      await page.mouse.up();
+      await (name === "undo" ? redoButton(page) : undoButton(page)).click();
+      await expect(q2).toHaveCount(1);
+      expect(await documentPosition(viewport, "q2")).toEqual(position);
+    });
+  }
+
   test("the mouse selects an arrow next to its line, deselects it and deletes it", async ({
     page,
   }) => {

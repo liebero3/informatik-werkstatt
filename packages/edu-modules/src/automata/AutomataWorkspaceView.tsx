@@ -248,6 +248,11 @@ export function AutomataWorkspaceView({
     readonly stateId: string;
     readonly position: Point;
   } | null>(null);
+  // Undo or delete can take the state away below the pointer, which then never reports its release.
+  useLayoutEffect(() => {
+    dragStateRef.current = null;
+    setDragged(null);
+  }, [doc]);
 
   useEffect(() => {
     setAlphabetInput(doc.alphabet.join(", "));
