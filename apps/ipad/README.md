@@ -30,7 +30,7 @@ open OideIpad.xcodeproj
 | `oidcIssuerUrl` | `String` (HTTPS URL) | *(optional)* | OIDC issuer of the school login, same value as `OIDE_OIDC_ISSUER` on the server. **Required for "Schul-Login":** without it (or a matching `allowedHostSuffixes` entry) the app blocks the redirect to the login server and names the blocked host |
 | `allowedHostSuffixes` | `[String]` | `[]` | Additional allowed HTTPS host suffixes for `WKNavigationDelegate`, e.g. an identity provider that the OIDC issuer forwards to |
 | `deviceMode` | `String` | `"one_to_one"` | `"shared_cart"`, `"one_to_one"`, or `"teacher"` |
-| `sharedDevice` | `Bool` | `false` (`true` for `shared_cart`) | Forces `.nonPersistent()` `WKWebsiteDataStore` and 0-byte local persistence |
+| `sharedDevice` | `Bool` | `false` (`true` for `shared_cart`) | Forces `.nonPersistent()` `WKWebsiteDataStore` and 0-byte local persistence. The web app asks for this value (`getEnvironment`): "Gemeinsames Gerät" is always ticked, the school login always asks again, and "Abmelden" wipes like "iPad leeren" |
 | `schoolEmergencyPubKeyB64` | `String` (Base64) | *(optional)* | 32-byte raw Ed25519 public key for Tier-2 daily emergency unlock QR |
 | `examModeEnabled` | `Bool` | `true` | Enables `DualExamContainerVC` + AAC/ASAM exam locking |
 | `examAsamFallbackEnabled` | `Bool` | `true` | Enables Day-1 Jamf ASAM (`UIAccessibility.requestGuidedAccessSession`) fallback |
@@ -76,6 +76,7 @@ There is no Swift toolchain in CI, so check these points before every release:
 7. Hardware keyboard: Tab indents in the editor, moves on from "Ausführen", and leaves the editor after `Esc`, also after waiting a few seconds.
 8. Shared device: open a project, sleep the iPad for longer than `wipeOnBackgroundSeconds`, wake it: the start page appears without a glimpse of the old session, and the last change was saved. Repeat with a link page, a dialog, and the share sheet open, with a shorter pause (no wipe), and with Wi-Fi switched on only a few seconds after waking (the change must still be saved). Type on a hardware keyboard while "Änderungen werden gespeichert" is shown: nothing of it may reach the old project.
 9. The app offers no second window (App Exposé, Split View with itself).
+10. Shared device: "Gemeinsames Gerät" is ticked and cannot be changed. Sign in with "Schul-Login", tap "Abmelden", then "Schul-Login" again: the login server asks for name and password. Repeat in the cockpit. On a personal iPad, the box can be changed and "Abmelden" does not wipe.
 
 ## Release Cadence (`ipad/v*` Tags)
 
