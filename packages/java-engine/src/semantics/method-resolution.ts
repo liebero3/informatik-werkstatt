@@ -168,6 +168,18 @@ export class MethodResolver {
     return isErasureOf(ownSeen, otherSeen) ? "erased" : null;
   }
 
+  /** Whether one of them can take the place of the other (JLS §8.4.2). */
+  isEquivalent(className: string, a: MethodSymbol, b: MethodSymbol): boolean {
+    return this.canReplace(className, a, b) !== null || this.canReplace(className, b, a) !== null;
+  }
+
+  /** Whether the class or a superclass has a method that is equivalent to `method`: it comes before those of interfaces (JLS §8.4.8.4). */
+  isInClasses(className: string, method: MethodSymbol): boolean {
+    return [...this.classChain(className)].some((cls) =>
+      cls.methods.some((m) => !m.isStatic && m.isPrivate !== true && this.isEquivalent(className, m, method)),
+    );
+  }
+
   /** Whether Java could not tell the two methods apart at run time although `own` does not replace `other`. */
   isNameClash(className: string, own: MethodSymbol, other: MethodSymbol): boolean {
     const erasure = (m: MethodSymbol): string => signature(m.name, m.params.map((p) => p.type));

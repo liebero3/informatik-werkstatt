@@ -58,7 +58,8 @@ export type JavaType =
   | ClassType
   /**
    * Only as a type argument: `?`, `? extends Bound` or `? super Bound`. `limit`: what stands
-   * behind `extends` of the type parameter itself, where `?` and `? super Bound` need it.
+   * behind `extends` of the type parameter itself, where `?` and `? super Bound` need it; a function,
+   * because a `Box<?>` for `class Box<T extends ArrayList<T>>` never ends.
    * `fixed`: stands for one certain type nobody knows, as in what `box.list = ...` takes for a
    * `Box<?>` with an `ArrayList<T> list` (JLS §5.1.10); here the key of `T`. `origin`: the same for
    * a value read from the box, both `?` in the `Pair<T, T>` of a `Box<?>` stand for one type.
@@ -67,7 +68,7 @@ export type JavaType =
       readonly kind: "wildcard";
       readonly bound: JavaType | null;
       readonly isLower: boolean;
-      readonly limit?: JavaType;
+      readonly limit?: () => JavaType;
       readonly fixed?: string;
       readonly origin?: string;
     }
@@ -79,6 +80,8 @@ export type JavaType =
       readonly choices?: readonly JavaType[];
     }
   | { readonly kind: "error" };
+
+export type Wildcard = Extract<JavaType, { readonly kind: "wildcard" }>;
 
 export const TYPE_BYTE: JavaType = { kind: "primitive", name: "byte" };
 export const TYPE_SHORT: JavaType = { kind: "primitive", name: "short" };
@@ -196,7 +199,7 @@ export function substituteTypeParams(
       if (bound.fixed === undefined) {
         // What fits `extends` of the `T` says something about `? extends T`, but nothing about `? super T`.
         if (type.isLower) return { ...type, bound: bound.isLower ? bound.bound : null };
-        return bound.isLower ? { ...type, bound: bound.limit ?? null } : bound;
+        return bound.isLower ? { ...type, bound: bound.limit?.() ?? null } : bound;
       }
       // An `ArrayList<? super T>` for a `Box<? extends Number>` has to take every `Number` to be sure.
       if (type.isLower) return { ...type, bound: upperBound(bound) };
@@ -412,7 +415,7 @@ const WIDER_TYPES: Readonly<Record<PrimitiveName, readonly PrimitiveName[]>> = {
 /** What can be read from something of this type argument: `A` for `? extends A`, `Object` for `?`. */
 export function upperBound(arg: JavaType): JavaType {
   if (arg.kind !== "wildcard") return arg;
-  return arg.bound === null || arg.isLower ? (arg.limit ?? TYPE_OBJECT) : arg.bound;
+  return arg.limit?.() ?? (arg.bound === null || arg.isLower ? TYPE_OBJECT : arg.bound);
 }
 
 /** `Stall<?>` and `Stall<? extends Tier>` are the same for a `class Stall<T extends Tier>` (JLS §4.5.1). */

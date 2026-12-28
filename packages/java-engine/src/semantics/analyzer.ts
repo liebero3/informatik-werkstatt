@@ -188,6 +188,7 @@ import {
   type JavaType,
   type OuterClass,
   type TypeRelations,
+  type Wildcard,
 } from "./types.js";
 import { findDeclaredTypeName, findDeclaredTypes, isTypeDeclaration } from "./declared-types.js";
 import { findUnsupportedSyntax, RESERVED_CLASS_NAMES } from "./unsupported-syntax.js";
@@ -3039,20 +3040,35 @@ class SemanticAnalyzer {
   private withLimits(type: ClassType): ClassType {
     if (type.typeArgs?.some((arg) => arg.kind === "wildcard") !== true) return type;
     const params = this.classes.get(type.name)?.allTypeParams ?? [];
-    const args = new Map(params.map((tp, i) => [tp.key, type.typeArgs![i] ?? erasedType(tp.bound)]));
-    const hasLimit = (arg: JavaType): boolean => arg.kind === "wildcard" && (arg.isLower || arg.bound === null);
-    const limitOf = ({ bound }: TypeParamSymbol): JavaType => {
-      // `<A extends Number, B extends A>`: what is known about `A` is also known about `B`.
-      const other = bound.kind === "class" ? params.find((tp) => tp.key === bound.typeParam) : undefined;
-      if (other === undefined) return substituteTypeParams(bound, args);
-      const arg = args.get(other.key)!;
-      return hasLimit(arg) ? limitOf(other) : upperBound(arg);
+    const args = new Map<string, JavaType>();
+    const open = new Set<string>();
+    // With the limits of the others in it: `Box<?, ?>` for `<A extends ArrayList<B>, B extends Number>` holds lists of numbers.
+    const limitOf = (arg: Wildcard, { key, bound }: TypeParamSymbol) => {
+      const own = arg.isLower || arg.bound === null ? TYPE_OBJECT : arg.bound;
+      let known: JavaType | undefined;
+      return (): JavaType => {
+        if (known !== undefined) return known;
+        if (open.has(key)) return own;
+        open.add(key);
+        const declared = upperBound(substituteTypeParams(bound, args));
+        // Of `? extends ArrayList<?>` and `extends ArrayList<Integer>` the second one says more.
+        const limit = isSubtypeOf(own, declared, this.hierarchy) ? declared : own;
+        open.delete(key);
+        if (open.size === 0) known = limit;
+        return limit;
+      };
     };
-    const limited = (arg: JavaType, param: TypeParamSymbol | undefined): JavaType =>
-      arg.kind === "wildcard" && hasLimit(arg) && param !== undefined && param.boundName !== "Object"
-        ? { ...arg, limit: arg.limit ?? limitOf(param) }
-        : arg;
-    return { ...type, typeArgs: type.typeArgs.map((arg, i) => limited(arg, params[i])) };
+    const typeArgs = type.typeArgs.map((arg, i) => {
+      const param = params[i];
+      if (param === undefined || arg.kind !== "wildcard" || arg.limit !== undefined || sameType(param.bound, TYPE_OBJECT)) return arg;
+      return { ...arg, limit: limitOf(arg, param) };
+    });
+    params.forEach((param, i) => {
+      const arg = typeArgs[i] ?? erasedType(param.bound);
+      // Both `B` in `<A extends Pair<B, B>, B>` are the same type.
+      args.set(param.key, arg.kind === "wildcard" ? { ...arg, origin: arg.origin ?? param.key } : arg);
+    });
+    return { ...type, typeArgs };
   }
 
   private isFinalClass(name: string): boolean {
@@ -3092,6 +3108,11 @@ class SemanticAnalyzer {
   /** Name of a library interface in this program, even if the learner has a class of that name. */
   private interfaceName(name: JavaInterfaceName): string {
     return throwableClassName(name, this.ownClassNames);
+  }
+
+  /** Name of the type of `System.in`, even if the learner has a class `InputStream`. */
+  private inputStreamName(): string {
+    return this.ownClassNames.has("InputStream") ? "java.io.InputStream" : "InputStream";
   }
 
   private extractTypeReferenceName(node: SyntaxNode, uri = this.currentUri): string {
@@ -3468,7 +3489,7 @@ class SemanticAnalyzer {
         const isMissing = isConcrete && !hasTarget;
         const isConflict =
           hasTarget &&
-          this.methodResolver.resolveInClasses(cls.name, m) === null &&
+          !this.methodResolver.isInClasses(cls.name, m) &&
           this.methodResolver.interfaceMethods(cls.name, m).length > 1;
         if (!isMissing && !isConflict) continue;
         reported.add(sig);
@@ -3526,12 +3547,29 @@ class SemanticAnalyzer {
         const method =
           this.methodResolver.findInClasses(cls.name, m) ??
           (m.isStatic ? null : this.methodResolver.resolve(cls.name, m));
-        if (method === m) {
+        // Of two interfaces that do not know each other, both methods are there.
+        const isInherited =
+          method === m ||
+          (superCls.isInterface &&
+            method !== null &&
+            this.classes.get(method.className)?.isInterface === true &&
+            !this.isSubtype(method.className, m.className));
+        if (isInherited) {
           // Two superclasses or interfaces can clash as well.
           const other = inherited.find(
             (o) => this.methodResolver.isNameClash(cls.name, o, m) && this.methodResolver.isNameClash(cls.name, m, o),
           );
           if (other !== undefined && other.className !== m.className) report(other, m.className, problem);
+          // `int f(ArrayList<String>)` and `String f(ArrayList)`: no method can take the place of both.
+          // Java lets it pass if the direct superclass has one of them with a body.
+          const isChecked = (o: MethodSymbol): boolean => !o.isStatic && !(hasBody(o) && o.className === cls.superClassName);
+          const misfit = isChecked(m)
+            ? inherited.find((o) => isChecked(o) && this.methodResolver.isEquivalent(cls.name, o, m) && !this.fitTogether(cls, [o, m]))
+            : undefined;
+          if (misfit !== undefined) {
+            const [own, wanted] = this.returnTypesSeenFrom(cls, [misfit, m]).map(describeType) as [string, string];
+            report(misfit, m.className, { kind: "returnType", own, wanted });
+          }
           inherited.push(m);
         }
         if (method !== null && superCls.isInterface) {
@@ -3542,11 +3580,10 @@ class SemanticAnalyzer {
         if (method === null || method.className === m.className) continue;
         // Classes of the library fit among themselves.
         if (method.uri.startsWith("stdlib:")) continue;
-        if (!hasBody(method) && !hasBody(m) && this.fitTogether(cls, [method, ...this.methodResolver.interfaceMethods(cls.name, m)])) {
-          continue;
-        }
+        const isOpen = method.className !== cls.name && !hasBody(method);
+        if (isOpen && this.fitTogether(cls, [method, ...this.methodResolver.interfaceMethods(cls.name, m)])) continue;
         // A class that only inherits the method does not always find it in place of the other one.
-        const mayErase = method.className === cls.name || (hasBody(m) && this.methodResolver.isFoundAtRunTime(cls.name, method, m));
+        const mayErase = method.className === cls.name || (hasBody(method) && hasBody(m) && this.methodResolver.isFoundAtRunTime(cls.name, method, m));
         check(
           method,
           { ...m, returnType: this.methodResolver.typeSeenFrom(cls.name, m, m.returnType) },
@@ -3565,10 +3602,15 @@ class SemanticAnalyzer {
     return displayFullSignature(method, this.methodResolver.seenFrom(className, method));
   }
 
-  /** Of methods without a body that a class only inherits, one has to fit all others (JLS §8.4.8.3). */
+  /** What the methods, which mean the same one in `cls`, return there. */
+  private returnTypesSeenFrom(cls: ClassSymbol, methods: readonly MethodSymbol[]): readonly JavaType[] {
+    const names = methods[0]!.typeParams ?? [];
+    return methods.map((m) => withTypeParamsOf(this.methodResolver.typeSeenFrom(cls.name, m, m.returnType), m.typeParams ?? [], names));
+  }
+
+  /** Of methods that a class only inherits, one has to fit all others if none replaces them (JLS §8.4.8.3). */
   private fitTogether(cls: ClassSymbol, inherited: readonly MethodSymbol[]): boolean {
-    if (inherited.some((m) => m.className === cls.name || hasBody(m))) return false;
-    const types = inherited.map((m) => this.methodResolver.typeSeenFrom(cls.name, m, m.returnType));
+    const types = this.returnTypesSeenFrom(cls, inherited);
     const isSub = this.hierarchy;
     return types.some((own) => types.every((other) => canReplaceReturnType(own, other, isSub)));
   }
@@ -4923,7 +4965,7 @@ class SemanticAnalyzer {
       }
       if (targetSym.className === "System" && memberName === "in") {
         this.setResolvedSymbol(node.id, { kind: "system_in" });
-        return makeClassType(this.ownClassNames.has("InputStream") ? "java.io.InputStream" : "InputStream");
+        return makeClassType(this.inputStreamName());
       }
       const constant = findLibraryConstant(targetSym.className, memberName);
       if (constant !== undefined) {
@@ -5606,8 +5648,19 @@ class SemanticAnalyzer {
     return TYPE_ERROR;
   }
 
+  /** Parameter lists of `name` that the workshop lacks; next to own classes of the same names, too. */
+  private javaOnlyOverloads(name: string): readonly (readonly JavaType[])[] {
+    const names = new Map([
+      ["Executable", throwableClassName("Executable", this.ownClassNames)],
+      ["InputStream", this.inputStreamName()],
+    ]);
+    return (JAVA_ONLY_OVERLOADS.get(name) ?? []).map((params) =>
+      params.map((param) => (param.kind === "class" && names.has(param.name) ? makeClassType(names.get(param.name)!) : param)),
+    );
+  }
+
   private isJavaOnlyOverload(name: string, argNodes: readonly SyntaxNode[], argTypes: readonly JavaType[]): boolean {
-    return (JAVA_ONLY_OVERLOADS.get(name) ?? []).some((params) => this.canGiveAll(argNodes, argTypes, params, isAssignable));
+    return this.javaOnlyOverloads(name).some((params) => this.canGiveAll(argNodes, argTypes, params, isAssignable));
   }
 
   /**
@@ -5622,7 +5675,7 @@ class SemanticAnalyzer {
     argTypes: readonly JavaType[],
     span: TextSpan,
   ): boolean {
-    const others = JAVA_ONLY_OVERLOADS.get(name) ?? [];
+    const others = this.javaOnlyOverloads(name);
     if (others.length === 0 || !argTypes.some((type) => type.kind === "null" || isOpenEverywhere(type))) return false;
     for (const fits of [isAssignableStrict, isAssignable]) {
       const fitting = [...implemented, ...others].filter((params) => this.canGiveAll(argNodes, argTypes, params, fits));
@@ -5652,7 +5705,7 @@ class SemanticAnalyzer {
     const implemented = candidates.map(({ params }) => params.map((p) => erasedType(p.type)));
     if (this.reportHiddenOverload(node, name, implemented, argNodes, argTypes, span)) return true;
     // `append(Object)` would take a `char[]`, too, but print it differently.
-    const isExact = JAVA_ONLY_OVERLOADS.get(name)?.some(
+    const isExact = this.javaOnlyOverloads(name).some(
       (params) => params.length === argTypes.length && params.every((param, i) => typesEqual(param, argTypes[i]!)),
     );
     const isImplemented = implemented.some((params) => this.canGiveAll(argNodes, argTypes, params, isAssignable));

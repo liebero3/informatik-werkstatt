@@ -3294,7 +3294,7 @@ class JavaBytecodeCompiler {
     const saved = regs.currentTop;
     const [, code, message] = argNodes;
     const codeReg = regs.allocTemp();
-    this.compileExpression(fb, regs, code!, codeReg, makeClassType("Executable"));
+    this.compileExpression(fb, regs, code!, codeReg, sym.run.params[0]!.type);
     const messageReg = regs.allocTemp();
     if (message !== undefined) this.compileExpression(fb, regs, message, messageReg, TYPE_STRING);
     else fb.emitABC(OpCode.LOAD_NULL, messageReg, 0, 0);

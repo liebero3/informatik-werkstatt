@@ -227,8 +227,9 @@ class JavaParser {
     return this.tokens[idx]!;
   }
 
+  /** The kind of a token ahead; each `>` that is left of a `>>` or `>>>` comes first as one of its own. */
   private peekKind(offset = 0): TokenKind {
-    return this.peek(offset).kind;
+    return offset < this.pendingGtCount ? TokenKind.Gt : this.peek(offset - this.pendingGtCount).kind;
   }
 
   private isContextual(word: string, offset = 0): boolean {
@@ -1459,7 +1460,6 @@ class JavaParser {
   }
 
   private isAtClosingGt(): boolean {
-    if (this.pendingGtCount > 0) return true;
     const k = this.peekKind();
     return k === TokenKind.Gt || k === TokenKind.GtGt || k === TokenKind.GtGtGt;
   }
@@ -1545,9 +1545,7 @@ class JavaParser {
       if (this.peekKind() === TokenKind.Lt) {
         children.push(this.parseTypeArgumentList());
       }
-      // Behind the `>>` of `Chain<Chain<String>>.Node` the outer type goes on, not the inner one.
       while (
-        this.pendingGtCount === 0 &&
         this.peekKind() === TokenKind.Dot &&
         this.peekKind(1) === TokenKind.Identifier &&
         this.step()
@@ -1567,7 +1565,6 @@ class JavaParser {
 
     // Array dimensions `[]`
     while (
-      this.pendingGtCount === 0 &&
       this.peekKind() === TokenKind.LBracket &&
       this.peekKind(1) === TokenKind.RBracket &&
       this.step()

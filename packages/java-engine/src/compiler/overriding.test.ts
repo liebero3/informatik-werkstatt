@@ -196,7 +196,59 @@ function callLine({ face, base }: Calls, inherited: string, own: string, receive
   };
 }
 
-/** Name of a group -> for each row a letter per column: `x` if Java refuses it, otherwise `o` for the own, `i` for the inherited method, `d` and `u` for default ones. */
+/** What two methods look like that a class inherits, without the return type. */
+const INHERITED_PAIRS: readonly (readonly [string, string])[] = [
+  ["f(ArrayList<String> x)", "f(ArrayList x)"], ["<A> f(A x)", "f(Object x)"],
+  ["<A> f(ArrayList<A> x)", "f(ArrayList x)"], ["f(Comparable<String> x)", "f(Comparable x)"], ["<A extends Number> f(A x)", "f(Number x)"],
+  ["f(String x)", "f(String x)"], ["<A> f(A x)", "<B> f(B x)"], ["<A> f(A x)", "f(String x)"], ["f(T x)", "f(String x)"],
+  ["f(ArrayList<T> x)", "f(ArrayList x)"], ["f(ArrayList<T> x)", "f(ArrayList<String> x)"],
+  ["f(ArrayList<String> x, ArrayList<String> y)", "f(ArrayList x, ArrayList y)"],
+];
+/** Neither can take the place of the other. Next to a method with a body in the superclass itself, javac lets them pass (JLS §8.4.8.3 does not). */
+const CLASHING_PAIRS: typeof INHERITED_PAIRS = [
+  ["f(ArrayList<Integer> x)", "f(ArrayList<String> x)"], ["f(ArrayList<String> x, ArrayList y)", "f(ArrayList x, ArrayList<String> y)"],
+];
+/** Not here: `ArrayList<String>` with `ArrayList<Integer>`, which javac lets pass in some places (JLS §8.4.8.3 does not). */
+const INHERITED_TYPES: readonly (readonly [string, string])[] = [
+  ["void", "void"], ["int", "String"], ["void", "int"], ["Object", "String"], ["String", "Object"], ["Integer", "String"],
+  ["ArrayList<String>", "ArrayList"], ["ArrayList", "ArrayList<String>"], ["int", "long"], ["int", "Integer"], ["Object", "int"],
+  ["Comparable<String>", "String"], ["Object[]", "String[]"],
+];
+/** Whether the two have a body, and whether the first one is in a class. */
+const INHERITED_KINDS = {
+  "abstract class, interface": { isInClass: true, hasBody: [false, false] },
+  "abstract class, default": { isInClass: true, hasBody: [false, true] },
+  "class, interface": { isInClass: true, hasBody: [true, false] },
+  "class, default": { isInClass: true, hasBody: [true, true] },
+  "interface, interface": { isInClass: false, hasBody: [false, false] },
+  "interface, default": { isInClass: false, hasBody: [false, true] },
+  "default, interface": { isInClass: false, hasBody: [true, false] },
+  "default, default": { isInClass: false, hasBody: [true, true] },
+} as const;
+
+/** `Sub` inherits both methods and declares none; `between` puts a class between it and the first one. */
+function inheritedLine(kind: keyof typeof INHERITED_KINDS, between: boolean, pair: readonly [string, string], types: readonly [string, string], i: number): Line {
+  const { isInClass, hasBody } = INHERITED_KINDS[kind];
+  const [first, second] = pair.map((signature, k) => {
+    const text = signature.replace("f(", `${types[k]} f(`);
+    const value = types[k] === "void" ? "" : /^(int|long)$/.test(types[k]!) ? "return 0; " : "return null; ";
+    const modifier = k === 0 && isInClass ? `public ${hasBody[k] ? "" : "abstract "}` : hasBody[k] ? "default " : "";
+    return `{ ${modifier}${text}${hasBody[k] ? ` { ${value}}` : ";"} }`;
+  });
+  const [params, args] = pair[0].includes("T") ? ["<T>", "<String>"] : ["", ""];
+  const face = `interface Face${i} ${second}`;
+  if (!isInClass) {
+    const sub = between ? `abstract class Sub${i} implements Face${i}, Base${i}${args}` : `interface Sub${i} extends Base${i}${args}, Face${i}`;
+    return { declaration: `interface Base${i}${params} ${first} ${face} ${sub} { }`, call: 'System.out.println("ok");' };
+  }
+  const middle = between ? `abstract class Middle${i} extends Base${i}${args} { } ` : "";
+  return {
+    declaration: `${hasBody[0] ? "" : "abstract "}class Base${i}${params} ${first} ${face} ${middle}abstract class Sub${i} extends ${between ? `Middle${i}` : `Base${i}${args}`} implements Face${i} { }`,
+    call: 'System.out.println("ok");',
+  };
+}
+
+/** Name of a group -> for each row a letter per column: `x` if Java refuses it, otherwise `o` for the own (or if there is no call), `i` for the inherited method, `d` and `u` for default ones. */
 type Expected = Record<string, Record<string, string>>;
 const EXPECTED_FILE = join(dirname(fileURLToPath(import.meta.url)), "overriding.expected.json");
 const IS_UPDATE = process.env.OIDE_UPDATE_JAVA_ORACLE === "1";
@@ -292,6 +344,21 @@ describe("generic methods and types in subclasses are accepted or refused like i
           ]),
         );
         await check(`calls on ${receiver}: ${group}`, rows, calls.defaults);
+      });
+    }
+  }
+
+  for (const kind of Object.keys(INHERITED_KINDS) as (keyof typeof INHERITED_KINDS)[]) {
+    for (const between of [false, true]) {
+      const group = `two inherited methods: ${kind}${between ? ", one class further up" : ""}`;
+      it(group, async () => {
+        let count = 0;
+        const isPassedByJavac = kind.startsWith("class") && !between;
+        const pairs = [...INHERITED_PAIRS, ...(isPassedByJavac ? [] : CLASHING_PAIRS)].flatMap((pair) => [pair, ...(pair[0].includes("T") || pair[0] === pair[1] ? [] : [[pair[1], pair[0]] as const])]);
+        const rows = new Map(
+          pairs.map((pair) => [pair.join(" and "), INHERITED_TYPES.map((types) => inheritedLine(kind, between, pair, types, count++))]),
+        );
+        await check(group, rows, INHERITED_TYPES.map((types) => types.join(" and ")));
       });
     }
   }

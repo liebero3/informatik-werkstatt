@@ -222,6 +222,22 @@ describe("own classes instead of or next to those of the library", { timeout: 60
     );
   });
 
+  it("checks for the Executable of the library what a generic method gives assertThrows", () => {
+    const own = "class Executable { int x = 1; }";
+    for (const [value, name] of [["new Executable()", "class Executable"], ['"hello"', "class java.lang.String"]] as const) {
+      for (const method of ["assertThrows", "assertThrowsExactly"]) {
+        const body = `try { Assertions.${method}(RuntimeException.class, Giver.give(${value})); } catch (ClassCastException e) { System.out.print(e.getMessage()); }`;
+        expect(run(own, [{ classes: "class Giver { static <T> T give(Object o) { return (T) o; } }", body }])).toContain(
+          `${name} cannot be cast to class org.junit.jupiter.api.function.Executable`,
+        );
+      }
+    }
+  });
+
+  it("says that the workshop lacks a variant next to an own class of the same name", () => {
+    expect(run("class InputStream { int x = 1; }", [{ body: `Scanner s = new Scanner(System.in, "UTF-8");` }])).toContain("unterstützt 'new Scanner' nicht mit diesen Angaben");
+  });
+
   it("names a class of the library with its package next to an own class of the same name", () => {
     const own = "class ArrayList { int x = 1; }";
     const keys = `HashMap<String, Integer> map = new HashMap<>(); Object keys = map.keys();`;

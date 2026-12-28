@@ -27,6 +27,7 @@ import {
   type ClassType,
   type JavaType,
   type TypeRelations,
+  type Wildcard,
 } from "./types.js";
 
 /** Relations that also know the names of all superclasses and interfaces, the nearest ones first. */
@@ -158,7 +159,7 @@ interface Bounds {
 }
 
 interface CapturedType {
-  readonly type: Extract<JavaType, { kind: "wildcard" }>;
+  readonly type: Wildcard;
   /** What the class of the parameter asks for. */
   readonly limit: JavaType;
   /** How often the argument mentions it. */
@@ -213,8 +214,19 @@ class Inference {
     // An `ArrayList<? super Integer>` takes every `Integer`.
     if (!lower.every((t) => isAssignableStrict(type, t, this.hierarchy))) return undefined;
     // `<T extends Comparable<T>> void show(Sorted<T> s)` asks for nothing the class does not ask for itself.
-    if (mentionsTypeParam(bound, keys)) return isAssignableStrict(bound, limit, this.hierarchy) ? type : undefined;
+    if (mentionsTypeParam(bound, keys)) return isAssignableStrict(bound, limit, this.hierarchy) || this.isLimitOf(type, key, bound) ? type : undefined;
     return isAssignableStrict(bound, upperBound(type), this.hierarchy) ? type : undefined;
+  }
+
+  /** Whether the unknown type is a `Comparable` of itself, as `<T extends Comparable<T>>` asks for. */
+  private isLimitOf(type: Wildcard, key: string, bound: JavaType): boolean {
+    const limit = upperBound(type);
+    if (bound.kind !== "class" || limit.kind !== "class" || type.origin === undefined) return false;
+    const seen = this.hierarchy.asSuper(limit, bound.name)?.typeArgs;
+    return bound.typeArgs?.every((arg, i) => {
+      const own = seen?.[i];
+      return arg.kind === "class" && arg.typeParam === key && own?.kind === "wildcard" && own.origin === type.origin;
+    }) === true;
   }
 
   /** Notes what follows from `sub` having to fit into `sup`. */
