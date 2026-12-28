@@ -3948,8 +3948,9 @@ class JavaBytecodeCompiler {
     if (only !== null && (only.type.kind === "array" || !isStringType(only.type))) {
       count = JOIN_ARRAY_COUNT;
       if (only.type.kind === "class") {
+        // The type can also be an own subclass, which only inherits the method.
         const toArray = this.model.classes
-          .get(only.type.name)!
+          .get("ArrayList")!
           .methods.find((method) => method.name === "$toStringArray")!;
         const win = regs.allocWindow(1);
         fb.emitABC(OpCode.MOV, win, only.reg, 0);
