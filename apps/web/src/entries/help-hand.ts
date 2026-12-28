@@ -150,14 +150,15 @@ export class HelpHand {
       this.show({ ...LOWERED_HAND, messageDe: "Meldung zurückgezogen." });
       return;
     }
-    this.isWithdrawing = !isRefused(answer);
+    if (isRefused(answer)) {
+      this.giveUp(`Zurückziehen fehlgeschlagen (HTTP ${answer?.status}).`);
+      return;
+    }
+    this.isWithdrawing = true;
     this.show({
       ...this.state,
-      messageDe: isRefused(answer)
-        ? `Zurückziehen fehlgeschlagen (HTTP ${answer?.status}).`
-        : answer?.status === 401
-          ? `Noch nicht zurückgezogen. ${SIGNED_OUT_DE}`
-          : NOT_WITHDRAWN_DE,
+      messageDe:
+        answer?.status === 401 ? `Noch nicht zurückgezogen. ${SIGNED_OUT_DE}` : NOT_WITHDRAWN_DE,
     });
   }
 
@@ -177,12 +178,7 @@ export class HelpHand {
       return;
     }
     if (isRefused(answer)) {
-      this.unsentReport = null;
-      this.show({
-        ...this.state,
-        status: this.request?.status ?? "lowered",
-        messageDe: `Meldung fehlgeschlagen (HTTP ${answer?.status}).`,
-      });
+      this.giveUp(`Meldung fehlgeschlagen (HTTP ${answer?.status}).`);
       return;
     }
     this.unsentReport = report;
@@ -191,6 +187,13 @@ export class HelpHand {
       status: "unsent",
       messageDe: answer?.status === 401 ? `Noch nicht gesendet. ${SIGNED_OUT_DE}` : UNSENT_DE,
     });
+  }
+
+  /** The server has refused: nothing is left to repeat, and its own request counts again. */
+  private giveUp(messageDe: string): void {
+    this.isWithdrawing = false;
+    this.unsentReport = null;
+    this.show({ ...this.state, status: this.request?.status ?? "lowered", messageDe });
   }
 
   private async load(): Promise<void> {

@@ -157,6 +157,18 @@ describe("HelpHand", () => {
     expect(asked.at(-1)).toBe("GET /mine");
   });
 
+  it("does not send any more what the learner wanted to withdraw", async () => {
+    const { hand, asked } = createHand("offline", { status: 403 }, gone);
+    await hand.raise(REPORT);
+    await hand.lower();
+    await hand.sync();
+    expect(asked).toEqual(["POST", "DELETE /mine", "GET /mine"]);
+    expect(hand.state).toMatchObject({
+      status: "lowered",
+      messageDe: "Zurückziehen fehlgeschlagen (HTTP 403).",
+    });
+  });
+
   it("asks until it knows whether a request from before a reload is open", async () => {
     const { hand } = createHand("offline", { status: 503 }, open(1), gone);
     await hand.sync();
