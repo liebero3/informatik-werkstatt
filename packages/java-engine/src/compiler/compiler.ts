@@ -83,6 +83,12 @@ import {
   type HostIdValue,
 } from "./host-runtime.js";
 import { INT_ARRAY_CODES, WRAPPER_CLASSES } from "./host-wrappers.js";
+import {
+  collectFunctionClasses,
+  withFunctionClasses,
+  type FunctionClass,
+  type FunctionClasses,
+} from "./function-classes.js";
 import { arrayKindText, NullMessages, type NullCheck } from "./null-messages.js";
 import { qualifiedClassNames, runtimeClassName, type RuntimeClassNames } from "./qualified-names.js";
 import { needsInitializer } from "./start-values.js";
@@ -223,6 +229,7 @@ const INTERNAL_HOST_IDS: Partial<Record<BuiltinCallKind, HostIdValue>> = {
   "OideInternal.throwConcurrentModification": HostId.TRAP_CONCURRENT_MODIFICATION,
   "OideInternal.throwNoSuchElement": HostId.TRAP_MISSING_ELEMENT,
   "OideInternal.throwIllegalState": HostId.TRAP_WRONG_STATE,
+  "OideInternal.requireNonNull": HostId.REQUIRE_NON_NULL,
   "OideInternal.captureTrace": HostId.EXCEPTION_CAPTURE_TRACE,
   "OideInternal.className": HostId.EXCEPTION_CLASS_NAME,
   "OideInternal.printTrace": HostId.EXCEPTION_PRINT_TRACE,
@@ -326,7 +333,7 @@ class RegAllocator {
 
   bindParameter(name: string, reg: number, type?: JavaType): void {
     this.bindLocal(name, reg);
-    this.debugLocals.push({ name, reg, ...this.scopeFromHere(type) });
+    this.debugLocals.push({ name, reg, ...this.scopeFromHere(type), fromPc: 0 });
   }
 
   /** The variable in `reg` is in scope from here on, but has no value yet (see `markStored`). */
@@ -497,6 +504,7 @@ function isStatementKind(kind: SyntaxKind): boolean {
 
 class JavaBytecodeCompiler {
   private readonly model: SemanticModel;
+  private readonly functions: FunctionClasses;
   private readonly pb = new ProgramBuilder();
   private readonly stringLiterals: string[] = [];
   private readonly stringLiteralMap = new Map<string, number>();
@@ -541,6 +549,8 @@ class JavaBytecodeCompiler {
   private currentNode: SyntaxNode | null = null;
   private mainMethod: MethodSymbol | null = null;
   private jumpScopes: readonly JumpScope[] = [];
+  /** Line shown for the code behind `::` in stack traces, `0` for none; `null` in all other code. */
+  private methodReferenceLine: number | null = null;
 
   /** Names of the classes as Java shows them at run time. */
   private readonly qualifiedNames: ReadonlyMap<string, string>;
@@ -553,6 +563,8 @@ class JavaBytecodeCompiler {
   private mainClass: ClassSymbol | null = null;
 
   constructor(model: SemanticModel) {
+    this.functions = collectFunctionClasses(model);
+    model = withFunctionClasses(model, this.functions);
     this.model = model;
     this.methods = new MethodResolver(model.classes, model.isSubtype);
     this.qualifiedNames = qualifiedClassNames(model);
@@ -718,7 +730,9 @@ class JavaBytecodeCompiler {
       for (const ctor of cls.constructors) {
         this.compileConstructor(ctorBuilders.get(ctor.id)!, cls, ctor);
       }
-      for (const method of cls.methods) {
+      const functionClass = this.functions.byClassName.get(cls.name);
+      if (functionClass !== undefined) this.compileFunctionBody(methodBuilders.get(functionClass.method.id)!, functionClass);
+      for (const method of functionClass === undefined ? cls.methods : []) {
         this.compileMethod(methodBuilders.get(method.id)!, cls, method);
       }
       if (this.lazyClasses.has(cls.name)) {
@@ -780,9 +794,15 @@ class JavaBytecodeCompiler {
     const { fieldIndices } = this.classLayouts.get(this.model.throwableClassName("Throwable"))!;
     const traceNames: Record<number, string> = {};
     const libraryClassIds = new Map<string, number>();
+    for (const { owner, method, traceName } of this.functions.byClassName.values()) {
+      if (traceName !== null && !owner.uri.startsWith("stdlib:")) {
+        traceNames[this.methodFnIds.get(method.id)!] = `${names.get(owner.name)!}.${traceName}`;
+      }
+    }
     const assertionClassIds = new Set<number>();
     const assertionError = this.model.throwableClassName("AssertionError");
     for (const cls of this.model.classes.values()) {
+      if (this.functions.byClassName.has(cls.name)) continue;
       const name = names.get(cls.name)!;
       if (this.model.isSubtype(cls.name, assertionError)) assertionClassIds.add(this.classLayouts.get(cls.name)!.classId);
       if (cls.uri.startsWith("stdlib:")) {
@@ -960,7 +980,7 @@ class JavaBytecodeCompiler {
 
   /** 1-based source line at `offset`, or `0` inside the standard library. */
   private lineAt(offset: number): number {
-    return this.currentLineIndex?.offsetToLineCol(offset).line ?? 0;
+    return this.currentLineIndex?.offsetToLineCol(offset).line ?? this.methodReferenceLine ?? 0;
   }
 
   /** Line named in error messages for `node`: that of the operator or method name, as in `javac`. */
@@ -1798,6 +1818,95 @@ class JavaBytecodeCompiler {
       this.emitDefaultValue(fb, r, method.returnType);
       fb.emitABC(OpCode.RET, r, 0, 0);
     }
+  }
+
+  /** The method of the object a lambda expression or method reference creates. */
+  private compileFunctionBody(fb: FunctionBuilder, functionClass: FunctionClass): void {
+    const { cls, method, fn, node, owner, uri, variables, thisField } = functionClass;
+    this.enterFile(uri);
+    this.currentClass = owner;
+    this.currentReturnType = fn.returnType;
+    this.jumpScopes = [];
+    fb.setSourceLine(this.currentFile, 0);
+    if (fn.isLambda && this.currentLineIndex !== null) fb.markFromSource();
+
+    const regs = new RegAllocator(fb, 1 + fn.params.length);
+    const { fieldIndices } = this.classLayouts.get(cls.name)!;
+    const captured = variables.map(({ variable, field }) => {
+      const reg = regs.allocTemp();
+      fb.emitABC(OpCode.GET_FIELD, reg, 0, fieldIndices.get(field.name)!);
+      return { variable, reg };
+    });
+    // From here on, `this` is the object around the function.
+    if (thisField !== null) {
+      fb.emitABC(OpCode.GET_FIELD, 0, 0, fieldIndices.get(thisField.name)!);
+      regs.bindParameter("this", 0);
+    }
+    for (const { variable, reg } of captured) regs.bindParameter(variable.name, reg, variable.type);
+    fn.params.forEach(({ name, type }, i) => regs.bindParameter(name, 1 + i, type));
+
+    const { body, returnType } = fn;
+    if (!fn.isLambda) {
+      this.methodReferenceLine = functionClass.traceName !== null ? this.lineAt(node.span.from) : 0;
+      this.enterFile(fn.uri);
+    }
+    if (body.kind === SyntaxKind.Block) {
+      this.compileBlock(fb, regs, body, true);
+      if (isVoidType(returnType)) {
+        this.emitFinalReturn(fb, body);
+      } else {
+        fb.setSourceLine(this.currentFile, 0);
+        const reg = regs.allocTemp();
+        this.emitDefaultValue(fb, reg, returnType);
+        fb.emitABC(OpCode.RET, reg, 0, 0);
+      }
+    } else {
+      if (fn.isLambda) this.beginStep(fb, this.lineAt(body.span.from));
+      if (isVoidType(returnType)) {
+        this.compileUnusedExpression(fb, regs, body);
+        fb.emitABC(OpCode.RET_VOID, 0, 0, 0);
+      } else {
+        const reg = regs.allocTemp();
+        this.compileValue(fb, regs, body, reg, returnType);
+        fb.emitABC(OpCode.RET, reg, 0, 0);
+      }
+    }
+    this.methodReferenceLine = null;
+    if (fn.isLambda) this.functionLocalSlotsById[this.methodFnIds.get(method.id)!] = regs.debugLocals;
+  }
+
+  /** `dst` gets the object for a lambda expression or method reference. */
+  private compileFunctionObject(fb: FunctionBuilder, regs: RegAllocator, node: SyntaxNode, dst: number): void {
+    const functionClass = this.functions.byNode.get(this.model.nodeKey(this.currentUri, node.id));
+    if (functionClass === undefined) throw this.untranslated(node);
+    const { cls, fn, variables, thisField, sharedField } = functionClass;
+    const { classId, fieldIndices } = this.classLayouts.get(cls.name)!;
+    const saved = regs.currentTop;
+    const receiverReg = regs.allocWindow(1);
+    if (fn.receiver !== undefined) {
+      this.compileExpression(fb, regs, fn.receiver.node, receiverReg);
+      const win = regs.allocWindow(1);
+      fb.emitABC(OpCode.MOV, win, receiverReg, 0);
+      fb.emitABC(OpCode.CALL_HOST, win, 1, HostId.REQUIRE_NON_NULL);
+    }
+    this.emitClassInitialization(fb, regs, cls.name);
+    const objReg = regs.allocTemp();
+    const doneLabel = fb.createLabel();
+    if (sharedField !== null) {
+      this.emitFieldRead(fb, regs, sharedField, null, objReg);
+      fb.emitJmpIfNz(objReg, doneLabel);
+    }
+    fb.emitABx(OpCode.NEW_OBJ, objReg, classId);
+    if (sharedField !== null) this.emitFieldWrite(fb, regs, sharedField, null, objReg);
+    if (thisField !== null) fb.emitABC(OpCode.SET_FIELD, objReg, fieldIndices.get(thisField.name)!, 0);
+    for (const { variable, field } of variables) {
+      const isReceiver = variable === fn.receiver?.symbol;
+      const reg = isReceiver ? receiverReg : regs.registerOf(variable);
+      fb.emitABC(OpCode.SET_FIELD, objReg, fieldIndices.get(field.name)!, reg);
+    }
+    fb.bindLabel(doneLabel);
+    fb.emitABC(OpCode.MOV, dst, objReg, 0);
+    regs.restoreTop(saved);
   }
 
   private emitDefaultValue(fb: FunctionBuilder, dst: number, t: JavaType): void {
@@ -2886,8 +2995,10 @@ class JavaBytecodeCompiler {
 
   /** The instruction emitted last fails if the object in `reg` is `null`. `action`: see `NullMessages`. */
   private noteNullCheck(fb: FunctionBuilder, regs: RegAllocator, reg: number, action: string): void {
-    if (this.nullMessages === null || this.currentLineIndex === null) return;
-    const message = this.nullMessages.message(action, this.currentUri, regs.expressionIn(reg));
+    if (this.nullMessages === null) return;
+    // Java has no messages for the code behind `::`.
+    const message =
+      this.methodReferenceLine !== null ? null : this.nullMessages.message(action, this.currentUri, regs.expressionIn(reg));
     (this.nullChecks[fb.id] ??= []).push({ pc: fb.currentPc - 1, reg, message });
   }
 
@@ -3038,6 +3149,11 @@ class JavaBytecodeCompiler {
 
       case SyntaxKind.SwitchExpr:
         this.compileSwitch(fb, regs, node, { dst, exprType });
+        return exprType;
+
+      case SyntaxKind.LambdaExpr:
+      case SyntaxKind.MethodRefExpr:
+        this.compileFunctionObject(fb, regs, node, dst);
         return exprType;
 
       default:
@@ -3832,6 +3948,13 @@ class JavaBytecodeCompiler {
       case "Wrapper.toString":
         this.emitToString(fb, regs, dst, argument(0), argTypes[0]!);
         return true;
+
+      case "Wrapper.sum": {
+        const first = argument(0);
+        const add = { double: OpCode.DADD, long: OpCode.LADD, int: OpCode.IADD }[typeToString(returnType)]!;
+        fb.emitABC(add, dst, first, argument(1));
+        return true;
+      }
 
       case "Wrapper.compare": {
         const first = argument(0);

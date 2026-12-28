@@ -34,6 +34,18 @@ const OBJECTS_AND_CALLS: readonly string[] = [
   "switch (x) { case 1 -> someChar(); default -> nothingYet(); }",
 ];
 
+/** Lambda expressions and method references; they only mean something where a function is expected. */
+const FUNCTIONS: readonly string[] = [
+  "() -> 1", "() -> { }", "() -> x", "() -> { return w; }", "() -> { throw new IllegalStateException(); }", "() -> v -> v", "() -> same(5)",
+  "v -> v", "v -> 1", "v -> { }", "v -> x", "v -> v.toString()", "v -> v.length()", "(Object v) -> v", "(String v) -> v.length()", "(var v) -> v",
+  "(int v) -> v + 1", "v -> v + 1", "(v, u) -> 0", "(v, u) -> u.compareTo(v)", "x -> x",
+  "String::length", "Object::toString", "String::valueOf", "Item::new", "Box::new", "Box<Object>::new", "int[]::new", "this::m", "super::name",
+  "s::length", "Place::show", "Place::same", "Place::<Object>same", "Place::nothingYet", "Integer::compareTo", "Integer::sum", "System.out::println",
+  "(Supplier<Object>) () -> 1", "(Function<Object, Object>) v -> v", "(Runnable) this::m", "supplier", "function", "function.apply(4)", "supplier.get()",
+  "b ? () -> 1 : null", "b ? v -> v : String::valueOf", "switch (x) { case 1 -> v -> v; default -> Place::same; }",
+  "Comparator.naturalOrder()", "Comparator.comparing(String::valueOf)", "Comparator.comparing(v -> -v)", "Function.identity()",
+];
+
 /** The rest of the class behind a method, for places that are not inside of one. */
 const outside = (code: string): string => `} ${code} int last() { return 0;`;
 
@@ -94,6 +106,31 @@ const POSITIONS: Record<string, readonly string[]> = {
     "try { return show(1 / a[2]); } catch (ArithmeticException q) { return show(@); }",
     "try { x /= 0; } catch (ArithmeticException q) { throw @; } finally { return STATE; }",
   ],
+  "a value for a function": [
+    "Runnable q = @; q.run(); return STATE;", "Supplier<Object> q = @; return show(q.get());", "Supplier<Integer> q = @; return show(q.get());",
+    'Function<Object, Object> q = @; return show(q.apply("in"));', 'Function<String, Integer> q = @; return show(q.apply("in"));',
+    "Function<Integer, ?> q = @; return show(q.apply(3));", "IntFunction<Object> q = @; return show(q.apply(2));",
+    "UnaryOperator<Integer> q = @; return show(q.apply(4));", 'Consumer<String> q = @; q.accept("in"); return STATE;',
+    "Comparator<Integer> q = @; return show(q.compare(1, 2));", "o.any = (Supplier<Object>) @; return STATE;",
+    'return show(((Function<Object, Object>) @).apply("in"));', "return show(((Supplier<?>) (@)).get());", "Runnable[] q = {@}; q[0].run(); return STATE;",
+    "Supplier<Object> q = b ? @ : null; return show(q.get());", 'Function<Object, Object> q = switch (x) { case 1 -> @; default -> null; }; return show(q.apply("in"));',
+    "Supplier<Object> q; q = @; return show(q.get());",
+  ],
+  "an argument for a function": [
+    "return called(@);", "return calledWith(@);", "return show(resultOf(@));", 'return show(resultFor("in", @));', "return show(resultFor(4, @));",
+    "return show(new Box<Supplier<Object>>(@).v.get());", "return show(same((Supplier<Object>) @).get());",
+    'objects.forEach(@); return "" + objects;', 'list.forEach(@); return "" + list;', 'list.replaceAll(@); return "" + list;', 'list.sort(@); return "" + list;',
+    'list.sort(Comparator.comparing(@)); return "" + list;', 'list.sort(Comparator.comparing(@).reversed()); return "" + list;',
+    "return show(function.andThen(@).apply(6));",
+  ],
+  "the body of a lambda expression": [
+    "Runnable q = () -> @; q.run(); return STATE;", "Supplier<Object> q = () -> @; return show(q.get());", "Supplier<Object> q = () -> { return @; }; return show(q.get());",
+    "Supplier<Integer> q = () -> @; return show(q.get());", "IntSupplier q = () -> @; return show(q.getAsInt());", "Supplier<String> q = () -> @; return show(q.get());",
+    'Function<Object, Object> q = u -> @; return show(q.apply("in"));', "Supplier<Supplier<Object>> q = () -> @; return show(q.get().get());",
+    "Runnable q = () -> { @; }; q.run(); return STATE;", "Runnable q = () -> { if (@) S++; }; q.run(); return show(S);", "return called(() -> @);",
+    "return show(resultOf(() -> @));", "Supplier<Object> q = () -> { throw @; }; return show(q.get());", "Supplier<Object> q = () -> { var u = @; return u; }; return show(q.get());",
+    "Supplier<Object> q = () -> b ? @ : null; return show(q.get());",
+  ],
   "a switch": [
     'switch (@) { default: return "d"; }', 'switch (@) { case 1: return "one"; default: return "d"; }',
     'switch (@) { case "text": return "t"; default: return "d"; }', 'switch (@) { case RED: return "r"; default: return "d"; }',
@@ -146,6 +183,8 @@ Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED 
 const STATE = `x + " " + l + d + c + b + s + a[0] + a[1] + aa[1][0] + o.v + ob + w + f + S + super.g + Item.T + by + BY + W[0]`;
 
 const DECLARATIONS = `import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.function.*;
 class Box<T> { T v; Box(T v) { this.v = v; } }
 enum Color { RED, BLUE }
 class Item { int v = 6; static int T; Object any; public String toString() { return "item" + v; } }
@@ -155,6 +194,7 @@ class Place extends Super {
   static int S;
   byte by = 11; short sh = 12; Byte BY = 13; Long L = 15L; Character C = 'C'; Boolean B = true; Integer[] W = {16, 1000};
   ArrayList<Integer> list = arrayListOf(4, 9); ArrayList<Object> objects = arrayListOf(9, "z");
+  Supplier<Object> supplier = () -> "supplied"; Function<Object, Object> function = v -> "for " + v;
   Place() { S = 2; Item.T = 8; }
   int m() { return 1; }
   void nothing() { }
@@ -181,6 +221,12 @@ class Place extends Super {
   static <T> T[] arrayOf(T... v) { return v; }
   static <T> ArrayList<T> arrayListOf(T... v) { ArrayList<T> r = new ArrayList<>(); for (T one : v) r.add(one); return r; }
   static int sumOf(int... v) { int r = 0; for (int one : v) r += one; return r; }
+  static String called(Runnable r) { r.run(); return "Runnable"; }
+  static String called(Supplier<Object> r) { return "Supplier " + show(r.get()); }
+  static String calledWith(Consumer<String> r) { r.accept("in"); return "Consumer"; }
+  static String calledWith(Function<String, Object> r) { return "Function " + show(r.apply("in")); }
+  static <T> T resultOf(Supplier<T> r) { return r.get(); }
+  static <T, R> R resultFor(T v, Function<? super T, ? extends R> r) { return r.apply(v); }
   String run() { return ""; }
 }
 `;
@@ -191,7 +237,7 @@ interface Combination {
 }
 
 const expressionsFor = (kind: string): readonly string[] =>
-  kind === COMPOUND_ASSIGNMENT ? OPERANDS : kind === KNOWN_TYPE ? OBJECTS_AND_CALLS : [...EXPRESSIONS, ...OBJECTS_AND_CALLS];
+  kind === COMPOUND_ASSIGNMENT ? OPERANDS : kind === KNOWN_TYPE ? OBJECTS_AND_CALLS : [...EXPRESSIONS, ...OBJECTS_AND_CALLS, ...FUNCTIONS];
 
 const combinationsAt = (position: string, expressions: readonly string[]): readonly Combination[] =>
   expressions
@@ -223,7 +269,7 @@ ${combinations.map((_, i) => `    try { run(new Place${i}()); } catch (Throwable
 }
 
 const outputsIn = (stdout: string): string[] =>
-  stdout.split("\u0001\n").slice(0, -1).map((text) => text.replace(/[[\w$.;]+@[0-9a-f]+\]?/g, "an object"));
+  stdout.split("\u0001\n").slice(0, -1).map((text) => text.replace(/[[\w$.;/]+@[0-9a-f]+\]?/g, "an object"));
 
 /**
  * What Java prints for each position and expression; a combination that is missing is one Java
@@ -321,8 +367,11 @@ describe("every expression in every position runs like in Java or is reported", 
       if (oracle !== null && !IS_UPDATE) {
         // Checks the file itself, but not again what Java refuses to compile.
         const valid = all.filter((c) => expectedOutput(c) !== null);
-        const inJava = await runWhatCompiles(valid, runInJava);
-        expect(valid.filter((c) => inJava.get(c) !== expectedOutput(c))).toEqual([]);
+        // The method `main` of one program would get too large for Java.
+        for (const chunk of chunksOf(valid, 2000)) {
+          const inJava = await runWhatCompiles(chunk, runInJava);
+          expect(chunk.filter((c) => inJava.get(c) !== expectedOutput(c))).toEqual([]);
+        }
       }
 
       // The analyzer reports only one `System.out` or `System.in` per program, so these need many short programs.

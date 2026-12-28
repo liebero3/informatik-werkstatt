@@ -868,6 +868,23 @@ test.describe("Assignments in exam mode (#212)", () => {
     expect(await page.evaluate(async () => (await indexedDB.databases()).length)).toBe(0);
   });
 
+  test("the browser's buttons work as soon as the start page is there", async ({ page }) => {
+    const task = await createTask(page, "exam");
+    await logInPage(page, "demo-student");
+    await page.addInitScript((target) => {
+      new MutationObserver((_changes, observer) => {
+        if (document.querySelector('header[aria-label="Startseite"]') !== null) {
+          observer.disconnect();
+          window.history.pushState(null, "", target);
+          window.dispatchEvent(new PopStateEvent("popstate"));
+        }
+      }).observe(document, { childList: true, subtree: true });
+    }, task.url);
+    await page.goto("/app");
+    await expect(banner(page)).toContainText("Klausuraufgabe");
+    await expect(page).toHaveURL(task.url);
+  });
+
   test("a running exam locks navigation for the learner until it is handed in", async ({
     page,
   }) => {
@@ -904,6 +921,24 @@ test.describe("Assignments in exam mode (#212)", () => {
     await page.goBack();
     await expect(page).toHaveURL(url);
     await expect(banner(page)).toBeVisible();
+
+    // Not even in the moment in which the exam gets into the page, before it is painted.
+    await page.addInitScript(() => {
+      new MutationObserver((_changes, observer) => {
+        const shown = document.querySelector('[aria-label="Prüfungsmodus"]');
+        if (shown?.textContent?.includes("Prüfungsmodus aktiv") === true) {
+          observer.disconnect();
+          window.history.pushState(null, "", "/app");
+          window.dispatchEvent(new PopStateEvent("popstate"));
+          Object.assign(window, { wentBackAt: window.location.pathname });
+        }
+      }).observe(document, { childList: true, subtree: true });
+    });
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => Reflect.get(window, "wentBackAt"))).toBe(url);
+    await expect(editor(page)).toBeVisible();
+    await expect(banner(page)).toBeVisible();
+    await expect(page).toHaveURL(url);
 
     await learner.send("POST", `/exams/${exam.id}/submit`);
     await page.reload();
