@@ -9,6 +9,7 @@ import {
   type ModuleKind,
   type PedagogicalPreset,
 } from "@oide/contracts";
+import { completeBlankDocument } from "@oide/edu-modules/meta";
 import { sha256Hex } from "../auth/session-service.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
@@ -73,9 +74,12 @@ const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {
   sql: "-- SQL starter\nSELECT 1;\n",
   web: "<!DOCTYPE html>\n<html>\n<body>\n</body>\n</html>\n",
   struktogramm: "{}\n",
-  automata: "{}\n",
-  blocks: "{}\n",
+  automata: completeBlankDocument("automata", ""),
+  blocks: completeBlankDocument("blocks", ""),
 };
+
+/** What new automata and blocks files contained in older versions. */
+const FORMER_EMPTY_DOCUMENT_SHA256 = sha256Hex("{}\n");
 
 /** Own files that do not take the place of a protected file; `protectedPaths` as stored. */
 export function withoutProtectedPaths<T extends { readonly path: string }>(
@@ -426,6 +430,13 @@ export function syncProtectedFiles(
       const live = input.readLiveContent?.(workspace.id, row.id);
       return live === undefined ? row.content_sha256 : sha256Hex(live);
     };
+    const isUntouched = (row: SyncFileRow): boolean => {
+      const sha = currentSha(row);
+      return (
+        sha === starterSha.get(row.path) ||
+        ((kind === "automata" || kind === "blocks") && sha === FORMER_EMPTY_DOCUMENT_SHA256)
+      );
+    };
     const moveAside = (row: SyncFileRow): void => {
       const path = backupPathFor(
         row.path,
@@ -478,7 +489,7 @@ export function syncProtectedFiles(
       if (row === undefined) {
         continue;
       }
-      if (currentSha(row) === starterSha.get(path)) {
+      if (isUntouched(row)) {
         drop(row);
       } else {
         moveAside(row);
@@ -491,7 +502,7 @@ export function syncProtectedFiles(
       const untouched =
         isOwn &&
         entry.isHidden === 0 &&
-        [entry.sha256, starterSha.get(entry.path)].includes(currentSha(existing));
+        (currentSha(existing) === entry.sha256 || isUntouched(existing));
       const keepsRow = existing !== undefined && (!isOwn || untouched);
       if (keepsRow && (isOwn || existing.content_sha256 !== entry.sha256)) {
         replaceFile.run(
