@@ -1248,7 +1248,6 @@ describe("pseudonymising submissions", () => {
       ["\\\\server\\mueller\\t_tim\\a.py", "\\\\server\\nachname1\\t_person1\\a.py"],
       ["C:\\Users\\mueller\\Meine Dateien\\tim\\a.py", "C:\\Users\\nachname1\\Meine Dateien\\person1\\a.py"],
       ["C:\\Meine Dateien\\mueller\\a.py", "C:\\Meine Dateien\\nachname1\\a.py"],
-      ["C:\\Meine Dateien\\mueller", "C:\\Meine Dateien\\nachname1"],
       ["C:\\Daten\\a.txt ist klein", "C:\\Daten\\a.txt ist klein"],
       ["C:\\Daten\\a.txt \\n@app.route", "C:\\Daten\\a.txt \\n@app.route"],
       ["C:\\Ordner\\demo.py und \\t@media.print", "C:\\Ordner\\demo.py und \\t@media.print"],
@@ -1260,6 +1259,45 @@ describe("pseudonymising submissions", () => {
     ] as const) {
       expect(redactAll([{ path: "a.py", content: `s = "${content}"` }], 1, people)[0]!.content).toBe(`s = "${shown}"`);
     }
+  });
+
+  it("knows where a Windows path ends", () => {
+    const people = [person(1, "Tim", "Müller"), person(2, "Anna", "Klein"), person(3, "Nina", "Kern")];
+    for (const [content, shown] of [
+      // More than one path in a line.
+      ["// C:\\Daten\\a.txt und C:\\Users\\a@web.example\\a.py", "// C:\\Daten\\a.txt und C:\\Users\\person2@example.invalid\\a.py"],
+      ["// Team A:\\nText mit C:\\Users\\a@web.example\\a.py", "// Team A:\\nText mit C:\\Users\\person2@example.invalid\\a.py"],
+      ["// C:\\Daten\\a.txt und \\\\server\\t_mueller\\a.py", "// C:\\Daten\\a.txt und \\\\server\\t_nachname1\\a.py"],
+      ["// C:\\Daten\\a.txt C:\\Users\\tSmith@web.example\\a.py", "// C:\\Daten\\a.txt C:\\Users\\person2@example.invalid\\a.py"],
+      // Folders with a space, and folders that begin like an escape sequence.
+      ["\\\\server\\Meine Dateien\\a@web.example\\a.py", "\\\\server\\Meine Dateien\\person2@example.invalid\\a.py"],
+      ["C:\\temp\\a@web.example\\a.py", "C:\\temp\\person2@example.invalid\\a.py"],
+      ["\\\\server\\Klasse 8\\nina@web.example\\a.py", "\\\\server\\Klasse 8\\person2@example.invalid\\a.py"],
+      ["C:\\Users\\Meine Dateien\\t_mueller\\a.py", "C:\\Users\\Meine Dateien\\t_nachname1\\a.py"],
+      ["C:\\temp\\t_mueller\\a.py", "C:\\temp\\t_nachname1\\a.py"],
+      // The text behind a file, or without any path, is code like any other.
+      ['f"C:\\Daten\\a.txt\\n{klein}"\nklein = 1', 'f"C:\\Daten\\a.txt\\n{klein}"\nklein = 1'],
+      ['"C:\\Daten\\a.txt\\n(klein)"\nklein = 1', '"C:\\Daten\\a.txt\\n(klein)"\nklein = 1'],
+      ['f"Team A:\\n{klein}"\nklein = 1', 'f"Team A:\\n{klein}"\nklein = 1'],
+      ['"Team A:\\n(klein)"\nklein = 1', '"Team A:\\n(klein)"\nklein = 1'],
+      ["C:\\Daten\\a.txt \\tim Bereich", "C:\\Daten\\a.txt \\tim Bereich"],
+      ["C:\\Daten\\a.txt\\r\\tim Bereich", "C:\\Daten\\a.txt\\r\\tim Bereich"],
+      ["\\\\server\\share\\a.txt \\tim Bereich", "\\\\server\\share\\a.txt \\tim Bereich"],
+      ["C:\\Daten ist der Ordner\\n@app.route", "C:\\Daten ist der Ordner\\n@app.route"],
+      ["C:\\Daten \\n@app.route\\nMain.java", "C:\\Daten \\n@app.route\\nMain.java"],
+      ["C:\\Daten\\a.txt\\n@app.route\\nMain.java", "C:\\Daten\\a.txt\\n@app.route\\nMain.java"],
+      // Whether this is a folder or a new line, the name is hidden.
+      ["C:\\Daten\\ntim", "C:\\Daten\\nperson1"],
+    ] as const) {
+      expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("finds surnames in one word that begin with a small letter", () => {
+    const people = [person(1, "Ina", "de Vries"), person(2, "Max", "von Berg")];
+    expect(redactAll([{ path: "a.txt", content: "deVries, vonBerg, devries, istVonberg = max_von_berg" }], 1, people)[0]!.content).toBe(
+      "Nachname1, Nachname2, devries, istVonberg = person2_von_nachname2",
+    );
   });
 
   it("finds a name without capitals in front of a Latin word", () => {
@@ -1337,6 +1375,8 @@ describe("pseudonymising submissions", () => {
       ["a.py", "Autor: "],
       ["a.txt", "a."],
       ["a.txt", "Vorak von von von "],
+      ["a.txt", "C:\\x a a a "],
+      ["a.txt", "\\\\s\\a "],
       ["a.txt", "Vorak "],
       ["a.json", '"Vorak",', "["],
       ["a.json", '"\\\\'],

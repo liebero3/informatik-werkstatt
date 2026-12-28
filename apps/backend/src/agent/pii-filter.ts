@@ -150,7 +150,7 @@ const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 const ACCOUNT_PART_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 /** Between the words of one name: `Anna Bauer`, `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `Lia D'Angelo`. */
 const NAME_GAP_RE =
-  /^(?:[ \t\u00a0]{0,3}|[._-]|[,.][ \t\u00a0]{1,2}|[ \u00a0](?:(?:von|van|der|den|dem|de|di|da|la|zu|zur|zum)[ \u00a0]){1,2}|[ \u00a0][a-z]['’])$/i;
+  /^(?:[ \t\u00a0]{0,3}|[._-]|[,.][ \t\u00a0]{1,2}|[ \u00a0_-](?:(?:von|van|der|den|dem|de|di|da|la|zu|zur|zum)[ \u00a0_-]){1,2}|[ \u00a0][a-z]['’])$/i;
 /** "A. Bauer", "A., Bauer" */
 const INITIAL_BEFORE_RE = /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.,?[ \t\u00a0_-]{0,2}$/u;
 /** "Anna B.", "Bauer, A."; the dot stays. */
@@ -170,15 +170,22 @@ const FILE_PATH_RE = new RegExp(
   String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}(?:\/|\\{1,2})){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
   "giu",
 );
+const FOLDER_CHAR = String.raw`(?!(?i:${FILE_EXTENSION})(?![\p{L}\p{N}_]))[^\\/:*?"'\u0060<>|\n{}=;$]`;
+const FOLDER_CHAR_NO_SPACE = String.raw`(?!\s)${FOLDER_CHAR}`;
 /**
- * `C:\Users\…` and `\\server\…`, but maybe also "Team A:\n…". Not `C:\\Users\\…`: where a string
- * doubles its backslashes, a single one begins an escape sequence.
+ * `C:\Users\…` and `\\server\…`: folders up to a file, or up to the first space. A folder is never
+ * named like a file and never ends in a space, so the text behind a path does not belong to it.
+ * Not `C:\\Users\\…`: where a string doubles its backslashes, a single one begins an escape sequence.
  */
-const WINDOWS_PATH_RE =
-  /(?<![\p{L}\p{N}\\])(?:[A-Z]:|\\\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63})\\(?!\\)[^\n"'`<>|]{0,260}/gu;
-/** Up to a folder in such a path; behind a space or a file, the path may have ended. */
-const CERTAIN_PATH_RE = new RegExp(
-  String.raw`^(?:\\\\|[A-Z]:\\[^abfnrtv])(?:(?!(?i:${FILE_EXTENSION})\\)\S)*$`,
+const WINDOWS_PATH_RE = new RegExp(
+  String.raw`(?<![\p{L}\p{N}\\])(?:[A-Z]:|\\\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63})\\(?!\\)` +
+    String.raw`(?:(?:(?:${FOLDER_CHAR}){1,80}(?<![\s.])\\){0,20}(?:${FOLDER_CHAR_NO_SPACE}){1,120}(?i:${FILE_EXTENSION})(?![\p{L}\p{N}_])` +
+    String.raw`|(?:(?:${FOLDER_CHAR_NO_SPACE}){1,80}\\){0,20}(?:${FOLDER_CHAR_NO_SPACE}){0,120})`,
+  "gu",
+);
+/** "Team A:\nBen" looks like a path, too, but does not lead to a file like `C:\temp\ben\a.py`. */
+const UNCERTAIN_PATH_RE = new RegExp(
+  String.raw`^[A-Z]:\\[abfnrtv](?![^\s@\\]*\\\S*(?i:${FILE_EXTENSION})$)`,
   "u",
 );
 const ADDRESS_START_RE = /^[\p{L}\p{M}\p{N}._%+-]{0,63}@/u;
@@ -675,35 +682,37 @@ export class SubmissionPseudonymizer {
     if (!text.includes("\\")) {
       return text;
     }
-    const paths = matchesOf(WINDOWS_PATH_RE, text);
-    for (const { start, end } of paths) {
-      // Not the text behind the path: "C:\Daten\a.txt ist klein".
-      for (const part of text.slice(start, end).split(/\s+/)) {
-        if (part.includes("\\")) {
-          addRuns(this.pathRuns, part);
-        }
+    const paths = matchesOf(WINDOWS_PATH_RE, text).map(({ start, end }) => {
+      const path = text.slice(start, end);
+      const isCertain = !UNCERTAIN_PATH_RE.test(path);
+      if (isCertain) {
+        addRuns(this.pathRuns, path);
       }
-    }
+      return { start, end, isCertain };
+    });
     let next = 0;
     return text.replace(/\\[\\abfnrtv]/g, (sequence, position: number) => {
       while (next < paths.length && paths[next]!.end <= position) {
         next += 1;
       }
-      const start = paths[next]?.start ?? position + 1;
+      const path = paths[next];
       const isKept =
         // A backslash itself: the t of `daten\\tim` belongs to the name.
         sequence === "\\\\" ||
-        (start <= position &&
-          (CERTAIN_PATH_RE.test(text.slice(start, position + 2)) || this.isFolder(text, position + 1)));
+        (path !== undefined && path.start <= position && this.isFolder(text, position + 1, path.isCertain));
       return isKept ? sequence : "\0\0";
     });
   }
 
-  /** In "Team A:\nBen" the n is no folder, in `C:\tim` the t belongs to one. */
-  private isFolder(text: string, position: number): boolean {
+  /** Whether the letter behind a backslash begins the name of a folder. */
+  private isFolder(text: string, position: number, isCertain: boolean): boolean {
+    if (ADDRESS_START_RE.test(text.slice(position + 1, position + 65))) {
+      return isCertain;
+    }
+    // Either way a name is found: `C:\tim`, "Team A:\nTim", "C:\Daten\nTim".
     return (
-      !ADDRESS_START_RE.test(text.slice(position + 1, position + 65)) &&
-      this.index.hasNameAt(text, position)
+      this.index.hasNameAt(text, position) ||
+      (isCertain && !(/\p{L}/u.test(text.charAt(position + 1)) && this.index.hasNameAt(text, position + 1)))
     );
   }
 
@@ -854,7 +863,8 @@ function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boole
       initialBefore(text, name.start) + initialBehind(text, name.end) > 0
     );
   }
-  if (!isCapitalized(raw)) {
+  // "deVries" is written with capitals, too.
+  if (!isCapitalized(raw) && (name.isPart || raw === raw.toLowerCase())) {
     return !isEveryday(raw) && (kind === "given" || inPath);
   }
   return kind === "given" || inPath || !name.isPart;
