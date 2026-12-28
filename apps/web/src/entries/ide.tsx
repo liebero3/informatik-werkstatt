@@ -5901,7 +5901,7 @@ function IdeApp() {
       browserFamily: "web",
       viewportWidth: window.innerWidth,
       viewportHeight: viewport.viewportHeight,
-      appBuildSha: "dev",
+      appBuildSha: import.meta.env.VITE_APP_BUILD_SHA || "dev",
     }),
     [activeModule.kind, config.id, nativeHost, viewport.viewportHeight],
   );
