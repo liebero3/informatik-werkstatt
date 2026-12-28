@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -686,8 +686,12 @@ describe("Workers do not outlive the server", () => {
     expect(service.activeWorkers).toBe(0);
   }, 20_000);
 
-  it.skipIf(process.platform === "win32")("lets the operating system end endless checks after the server was killed", async () => {
-    // The server kills itself as soon as its worker reports that it begins with the program.
+  it.skipIf(process.platform === "win32").each([
+    { engine: "python", source: ENDLESS_PYTHON },
+    { engine: "sql", studentSql: ENDLESS_SQL },
+  ])("lets the operating system end an endless $engine check after the server was killed", async (request) => {
+    // The server kills itself as soon as its worker reports that it begins with the program. Its
+    // own time limits are switched off, so a slow start of the worker does not matter.
     const program = `
       import childProcess from "node:child_process";
       import { syncBuiltinESMExports } from "node:module";
@@ -703,46 +707,42 @@ describe("Workers do not outlive the server", () => {
       syncBuiltinESMExports();
       const [grader, request] = process.argv.slice(1);
       const { UnifiedGraderService } = await import(grader);
-      const service = new UnifiedGraderService({ defaultTimeoutMs: 1_000, startTimeoutMs: 3_000 });
+      globalThis.setTimeout = () => 0;
+      const service = new UnifiedGraderService({ defaultTimeoutMs: 1_000, startTimeoutMs: 1_000 });
       void service.grade(JSON.parse(request));
     `;
-    const requests = [
-      { engine: "python", source: ENDLESS_PYTHON },
-      { engine: "sql", studentSql: ENDLESS_SQL },
-    ];
-    const workers = await Promise.all(
-      requests.map(async (request) => {
-        const grader = new URL("../../dist/grader/index.js", import.meta.url).href;
-        const server = spawn(
-          process.execPath,
-          ["--input-type=module", "-e", program, grader, JSON.stringify(request)],
-          { stdio: ["ignore", "pipe", "inherit"] },
-        );
-        let output = "";
-        server.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
-        const signal = await new Promise((resolve) => server.on("close", (_code, sig) => resolve(sig)));
-        expect(signal).toBe("SIGKILL");
-        return Number(output);
-      }),
+    const grader = new URL("../../dist/grader/index.js", import.meta.url).href;
+    const server = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", program, grader, JSON.stringify(request)],
+      { stdio: ["ignore", "pipe", "inherit"] },
     );
-    const isRunning = (pid: number): boolean => {
+    let output = "";
+    server.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    const signal = await new Promise((resolve) => server.on("close", (_code, sig) => resolve(sig)));
+    const worker = Number(output);
+    const isRunning = (): boolean => {
       try {
-        return process.kill(pid, 0);
+        process.kill(worker, 0);
+        // In a container nobody may collect the ended process; it then stays listed as a zombie.
+        return (
+          process.platform !== "linux" ||
+          !/^State:\s+Z/m.test(readFileSync(`/proc/${worker}/status`, "utf8"))
+        );
       } catch {
         return false;
       }
     };
+    expect(worker, `server ended with ${String(signal)}`).toBeGreaterThan(0);
     try {
-      // Longer than the time limit of the parent, which would have killed them by now.
+      expect(signal).toBe("SIGKILL");
+      // Longer than the time limit of the parent, which would have killed it by now.
       await new Promise((resolve) => setTimeout(resolve, 1_500));
-      expect(workers.filter(isRunning), "both must have been left behind").toEqual(workers);
-      await vi.waitFor(() => expect(workers.filter(isRunning)).toEqual([]), {
-        timeout: 90_000,
-        interval: 100,
-      });
+      expect(isRunning(), "the worker must have been left behind").toBe(true);
+      await vi.waitFor(() => expect(isRunning()).toBe(false), { timeout: 90_000, interval: 100 });
     } finally {
-      for (const pid of workers.filter(isRunning)) {
-        process.kill(pid, "SIGKILL");
+      if (isRunning()) {
+        process.kill(worker, "SIGKILL");
       }
     }
   }, 120_000);
