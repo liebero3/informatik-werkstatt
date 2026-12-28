@@ -5768,6 +5768,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     keepsPageOpen: principal !== null || hasAnyPendingFreeDraft,
     asksWho: principal !== null,
   });
+  /** Until it is known whether somebody is signed in, a login would lose the one-time code. */
+  const signInStatus =
+    principal !== null
+      ? null
+      : authPending
+        ? "Anmeldung wird geprüft…"
+        : retrySignIn !== null
+          ? "Ohne Verbindung kannst du dich nicht anmelden."
+          : null;
   const accountBanner =
     principal !== null && sessionEnd !== null ? (
       <SessionExpiredBanner
@@ -6440,6 +6449,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               </button>
             </div>
           </div>
+        ) : signInStatus !== null ? (
+          <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+            {signInStatus}
+          </p>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <a
@@ -7230,7 +7243,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           devSharedDeviceChecked={devSharedDeviceChecked}
           authError={authError}
           schoolLogin={schoolLogin}
-          isConnectionLost={retrySignIn !== null}
+          signInStatus={signInStatus}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
           pendingRoutePanel={accountBanner ?? missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}
@@ -7974,7 +7987,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               >
                 <span role="alert">{authError}</span>
                 <div style={{ display: "inline-flex", gap: "6px" }}>
-                  {principal === null ? (
+                  {principal === null && signInStatus === null ? (
                     <a {...schoolLogin} class="oide-btn oide-btn--primary oide-btn--compact">
                       Erneut anmelden
                     </a>

@@ -54,24 +54,24 @@ describe("SaveEngine", () => {
       expiresAt: "2026-12-29T08:00:00.000Z",
       principal: { ...principal },
     } as const;
-    const setup = (refuse: () => Promise<Response>) => {
+    const setup = (refuse: () => Promise<Response>, options: Partial<SaveEngineOptions> = {}) => {
       const authClient = new AuthClient({
         initialAccessToken: "oides_ended_token_123456",
         initialPrincipal: principal,
       });
-      const { engine, pageEvents } = setupEngine(
+      const { engine, requests, pageEvents } = setupEngine(
         async (request, init) =>
           new Headers(init.headers).get("Authorization") === `Bearer ${newSession.accessToken}`
             ? savedResponse(request)
             : refuse(),
-        { authClient },
+        { authClient, ...options },
       );
       const leave = () => {
         const event = new Event("beforeunload", { cancelable: true });
         pageEvents.dispatchEvent(event);
         return event.defaultPrevented;
       };
-      return { authClient, engine, leave };
+      return { authClient, engine, requests, leave };
     };
     const refuse = async () => new Response(null, { status: 401 });
 
@@ -116,6 +116,21 @@ describe("SaveEngine", () => {
       engine.markDirty("ws", "f", "typed after signing out elsewhere");
       expect(leave()).toBe(true);
       engine.dispose();
+    });
+
+    it("asks before leaving in the iPad app as well, and sends nothing in vain", async () => {
+      const nativeAdapter = { isAvailable: () => true, flushOnPagehide: async () => {} };
+      for (const options of [
+        {},
+        { keepaliveScheduler: new KeepaliveBudgetScheduler({ nativeAdapter }) },
+      ]) {
+        const { authClient, engine, requests, leave } = setup(refuse, options);
+        engine.markDirty("ws", "f", "typed");
+        authClient.reportUnauthorized(authClient.getPrincipal());
+        expect(leave()).toBe(true);
+        expect(requests).toEqual([]);
+        engine.dispose();
+      }
     });
   });
 

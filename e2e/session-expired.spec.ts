@@ -332,6 +332,26 @@ test.describe("When the connection fails while signing in", () => {
     await expect(editorText(page)).toContainText("start");
   });
 
+  for (const [name, path, request] of [
+    ["the start page", "/app", "**/auth/me"],
+    ["the start page with a one-time code", `/app#code=${"x".repeat(32)}&next=/app`, "**/auth/exchange"],
+    ["a free workshop", "/app/werkstatt/python", "**/auth/me"],
+  ] as const) {
+    test(`${name} offers no login before it is known who is signed in`, async ({ page }) => {
+      await page.route(request, (route) => route.abort());
+      await page.goto(path);
+      const login = page.getByRole("link", { name: /Schul-Login/ });
+      await expect(page.getByText("Anmeldung wird geprüft…")).toBeVisible();
+      await expect(login).toHaveCount(0);
+      await expect(connectionLost(page)).toBeVisible({ timeout: 20_000 });
+      await expect(login).toHaveCount(0);
+      await expect(devStudent(page)).toHaveCount(0);
+      await page.unroute(request);
+      await connectionLost(page).getByRole("button", { name: "Erneut versuchen" }).click();
+      await expect(login.first()).toBeVisible();
+    });
+  }
+
   test("missing courses do not look like a missing enrolment", async ({ page, browserName }) => {
     test.skip(browserName === "webkit", NO_COOKIE_DE);
     await openNewAssignment(page, "start = 1\n", { keepSignedIn: "student" });

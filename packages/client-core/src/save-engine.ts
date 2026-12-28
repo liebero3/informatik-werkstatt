@@ -957,25 +957,30 @@ export class SaveEngine {
 
   /**
    * Closing the tab would lose large files and files whose saves are failing, so the browser
-   * asks first while they are being saved. It also asks while a conflict waits for a decision.
+   * asks first while they are being saved. It also asks while a conflict waits for a decision, and
+   * after the session has ended, when nothing can be saved, not even by the iPad app.
    */
   private readonly handleBeforeUnload = (event: Event): void => {
+    const isSignedOut = this.authClient.getState().sessionEnd !== null;
     const plan = this.keepaliveScheduler.planPagehide(this.buildKeepaliveItems());
-    const cannotSave =
-      globalThis.navigator?.onLine === false || this.authClient.getState().sessionEnd !== null;
+    const isOffline = globalThis.navigator?.onLine === false;
     const failing = plan.usedNativeBypass
       ? []
       : plan.sent.filter((item) => {
           const state = this.files.get(item.id);
           return (
             state !== undefined &&
-            (cannotSave || state.retryCount > 0 || state.lastFailureKind === "error")
+            (isOffline || state.retryCount > 0 || state.lastFailureKind === "error")
           );
         });
-    const hasConflict = [...this.files.values()].some(
-      (state) => state.dirty && state.lastFailureKind === "conflict",
+    const isWaiting = [...this.files.values()].some(
+      (state) =>
+        state.dirty &&
+        (state.lastFailureKind === "conflict" ||
+          (isSignedOut && state.lastFailureKind !== "frozen")),
     );
-    if (this.saveNormally([...plan.droppedByBudget, ...failing]) || hasConflict) {
+    const isSaving = !isSignedOut && this.saveNormally([...plan.droppedByBudget, ...failing]);
+    if (isSaving || isWaiting) {
       event.preventDefault();
       // Chrome and Edge before version 119 only ask when returnValue is set.
       (event as BeforeUnloadEvent).returnValue = "unsaved";

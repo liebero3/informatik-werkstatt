@@ -44,8 +44,8 @@ export interface HomeStartViewProps {
   readonly devAuthEnabled?: boolean;
   readonly authError: string | null;
   readonly schoolLogin: SchoolLoginLink;
-  /** Nobody can sign in for now, and it is not known whether somebody still is. */
-  readonly isConnectionLost: boolean;
+  /** Shown instead of the login while it is not known whether somebody is signed in. */
+  readonly signInStatus: string | null;
   readonly pendingRouteNotice: string | null;
   /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
   readonly pendingRoutePanel?: ComponentChildren;
@@ -239,7 +239,7 @@ export function HomeStartView({
   devAuthEnabled = true,
   authError,
   schoolLogin,
-  isConnectionLost,
+  signInStatus,
   pendingRouteNotice,
   pendingRoutePanel = null,
   hasPendingDrafts = false,
@@ -771,7 +771,11 @@ export function HomeStartView({
           ))}
         </nav>
 
-        {principal === null && isConnectionLost ? null : principal === null ? (
+        {signInStatus !== null ? (
+          <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+            {signInStatus}
+          </p>
+        ) : principal === null ? (
           <section
             aria-label="Anmeldung"
             style={{
