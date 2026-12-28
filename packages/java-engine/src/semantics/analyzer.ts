@@ -21,7 +21,6 @@ import type {
 import {
   diagInvalidLiteral,
   findNumberProblem,
-  parseJava,
   readTextLiteral,
   SyntaxKind,
   SyntaxNode,
@@ -120,6 +119,7 @@ import {
   throwableClassName,
   usesExceptions,
 } from "./java-throwables.js";
+import { parseFile } from "./library-files.js";
 import { ConstantExpressions, type ConstantValue } from "./constant-expressions.js";
 import { CONSTANT_RANGES, findLibraryConstant } from "./constants.js";
 import { commonSuperType, inferTypeArgs, type InferredTypes, type ThrownTypeParams, type TypeHierarchy } from "./inference.js";
@@ -1564,16 +1564,6 @@ function qualifiedSelfKeyword(node: SyntaxNode): SyntaxToken | null {
   return findDirectToken(node, TokenKind.ThisKeyword) ?? findDirectToken(node, TokenKind.SuperKeyword);
 }
 
-let lastThrowables: { readonly source: string; readonly mode: CompilationUnitMode; readonly parseResult: ParseResult } | null = null;
-
-/** The exception classes are the same for nearly all programs; while typing, every change needs them again. */
-function parseThrowables(source: string, mode: CompilationUnitMode): ParseResult {
-  if (lastThrowables?.source !== source || lastThrowables.mode !== mode) {
-    lastThrowables = { source, mode, parseResult: parseJava(source, { uri: THROWABLES_URI, compilationMode: mode }) };
-  }
-  return lastThrowables.parseResult;
-}
-
 class SemanticAnalyzer {
   private readonly files: ParsedFileUnit[] = [];
   private readonly lineIndices = new Map<FileUri, LineIndex>();
@@ -1703,17 +1693,14 @@ class SemanticAnalyzer {
     for (const input of inputs) this.addFile(input);
     this.hasExceptions = inputs.some(({ uri, source }) => !uri.startsWith("stdlib:") && usesExceptions(source));
     if (this.hasExceptions) {
-      const source = getThrowablesSource(this.ownClassNames);
-      this.addFile({ uri: THROWABLES_URI, source }, parseThrowables(source, this.compilationMode));
+      this.addFile({ uri: THROWABLES_URI, source: getThrowablesSource(this.ownClassNames) });
     }
     this.hasInterfaces = inputs.some(({ source }) => usesInterfaces(source));
     if (this.hasInterfaces) this.addFile({ uri: INTERFACES_URI, source: getInterfacesSource(this.ownClassNames) });
   }
 
-  private addFile(
-    { uri, source }: SourceFileInput,
-    parseResult = parseJava(source, { uri, compilationMode: this.compilationMode }),
-  ): void {
+  private addFile({ uri, source }: SourceFileInput): void {
+    const parseResult = parseFile(uri, source, this.compilationMode);
     this.files.push({ uri, parseResult });
     this.lineIndices.set(uri, parseResult.lineIndex);
     this.diagnostics.push(...parseResult.diagnostics);

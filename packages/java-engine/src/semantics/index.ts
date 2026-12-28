@@ -122,3 +122,4 @@ export {
   type SyntheticMethodKind,
   type TypeParamSymbol,
 } from "./analyzer.js";
+export { JUNIT_RUNNER_URI } from "./library-files.js";

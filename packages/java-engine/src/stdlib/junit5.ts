@@ -17,7 +17,7 @@ import {
   JUNIT_RUNNER_CLASS_NAME,
   type CompileAndRunOptions,
 } from "../compiler/index.js";
-import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
+import { analyzeProgram, JUNIT_RUNNER_URI, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind, type VmTrap } from "../vm/index.js";
 import { getStdlibSources, type StdlibInclusionOptions } from "./stdlib-sources.js";
 
@@ -63,49 +63,27 @@ function normalizeInputs(files: string | readonly SourceFileInput[]): readonly S
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
 }
 
-/**
- * Discover and execute all JUnit 5 `@Test` methods across `files` with strict `PER_METHOD`
- * isolation (`@BeforeEach` / `@AfterEach` lifecycle, fresh VM & instance per test).
- */
-export function runJUnitTests(
-  files: string | readonly SourceFileInput[],
-  options: RunJUnitOptions = {},
-): JUnitRunReport {
-  const totalStart = Date.now();
-  const userFiles = normalizeInputs(files);
-  const stdlibFiles = getStdlibSources(userFiles, { ...options, includeAssertions: true });
-  const combinedFiles: readonly SourceFileInput[] = [...stdlibFiles, ...userFiles];
+interface DiscoveredTest {
+  readonly className: string;
+  readonly methodName: string;
+  readonly isStatic: boolean;
+  readonly paramCount: number;
+  readonly beforeEach: readonly { readonly name: string; readonly isStatic: boolean }[];
+  readonly afterEach: readonly { readonly name: string; readonly isStatic: boolean }[];
+}
 
-  const model = analyzeProgram(
-    combinedFiles,
-    options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {},
-  );
-
-  if (model.hasErrors) {
-    return {
-      compiled: false,
-      diagnostics: model.diagnostics,
-      total: 0,
-      passed: 0,
-      failed: 0,
-      durationMs: Date.now() - totalStart,
-      cases: [],
-    };
-  }
-
-  interface DiscoveredTest {
-    readonly className: string;
-    readonly methodName: string;
-    readonly isStatic: boolean;
-    readonly paramCount: number;
-    readonly beforeEach: readonly { readonly name: string; readonly isStatic: boolean }[];
-    readonly afterEach: readonly { readonly name: string; readonly isStatic: boolean }[];
-  }
+/** A function of its own, so that the large analysis of the program is gone while the tests run. */
+function discoverTests(
+  files: readonly SourceFileInput[],
+  { compilationMode, testFileUris }: RunJUnitOptions,
+): { readonly discovered: readonly DiscoveredTest[] | null; readonly diagnostics: readonly Diagnostic[] } {
+  const { classes, diagnostics, hasErrors } = analyzeProgram(files, compilationMode !== undefined ? { compilationMode } : {});
+  if (hasErrors) return { discovered: null, diagnostics };
 
   const discovered: DiscoveredTest[] = [];
-  for (const cls of model.classes.values()) {
+  for (const cls of classes.values()) {
     if (cls.uri.startsWith("stdlib:///") || cls.isInterface) continue;
-    if (options.testFileUris?.has(cls.uri) === false) continue;
+    if (testFileUris?.has(cls.uri) === false) continue;
     const beforeEach = cls.methods
       .filter((m) => m.annotations.includes("BeforeEach") && m.params.length === 0)
       .map((m) => ({ name: m.name, isStatic: m.isStatic }));
@@ -125,6 +103,34 @@ export function runJUnitTests(
         });
       }
     }
+  }
+  return { discovered, diagnostics };
+}
+
+/**
+ * Discover and execute all JUnit 5 `@Test` methods across `files` with strict `PER_METHOD`
+ * isolation (`@BeforeEach` / `@AfterEach` lifecycle, fresh VM & instance per test).
+ */
+export function runJUnitTests(
+  files: string | readonly SourceFileInput[],
+  options: RunJUnitOptions = {},
+): JUnitRunReport {
+  const totalStart = Date.now();
+  const userFiles = normalizeInputs(files);
+  const stdlibFiles = getStdlibSources(userFiles, { ...options, includeAssertions: true });
+  const combinedFiles: readonly SourceFileInput[] = [...stdlibFiles, ...userFiles];
+
+  const { discovered, diagnostics } = discoverTests(combinedFiles, options);
+  if (discovered === null) {
+    return {
+      compiled: false,
+      diagnostics,
+      total: 0,
+      passed: 0,
+      failed: 0,
+      durationMs: Date.now() - totalStart,
+      cases: [],
+    };
   }
 
   const cases: JUnitTestCaseResult[] = [];
@@ -159,7 +165,7 @@ export function runJUnitTests(
     lines.push("}");
 
     const runnerFile: SourceFileInput = {
-      uri: `stdlib:///junit/${JUNIT_RUNNER_CLASS_NAME}.java`,
+      uri: JUNIT_RUNNER_URI,
       source: lines.join("\n"),
     };
 
@@ -232,7 +238,7 @@ export function runJUnitTests(
 
   return {
     compiled: true,
-    diagnostics: model.diagnostics,
+    diagnostics,
     total: cases.length,
     passed,
     failed,

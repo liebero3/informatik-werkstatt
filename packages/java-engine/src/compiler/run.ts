@@ -123,6 +123,29 @@ function runWithTimeLimit(
   }
 }
 
+interface Translation {
+  /** `null` if the program cannot run. */
+  readonly artifact: CompiledJavaArtifact | null;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly stderr: string;
+}
+
+/** A function of its own, so that the large analysis of the program is gone while the program runs. */
+function translate(inputs: readonly SourceFileInput[], compilationMode: CompilationUnitMode | undefined): Translation {
+  const model = analyzeProgram(inputs, compilationMode !== undefined ? { compilationMode } : {});
+  const { diagnostics } = model;
+  if (model.hasErrors) return { artifact: null, diagnostics, stderr: "" };
+  try {
+    return { artifact: compileToBytecode(model), diagnostics, stderr: "" };
+  } catch (err: unknown) {
+    return {
+      artifact: null,
+      diagnostics: err instanceof UntranslatableProgramError ? [...diagnostics, err.diagnostic] : diagnostics,
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 /**
  * Parse, semantically analyze, compile to verified 32-bit register bytecode,
  * and execute one or more Java source files on `RegisterVm`.
@@ -143,33 +166,13 @@ export function compileAndRunJava(
   const inputs: readonly SourceFileInput[] =
     typeof files === "string" ? [{ uri: "ws:///Main.java", source: files }] : files;
 
-  const model = analyzeProgram(
-    inputs,
-    options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {},
-  );
-
-  if (model.hasErrors) {
+  const { artifact, diagnostics, stderr: failure } = translate(inputs, options.compilationMode);
+  if (artifact === null) {
     return {
       compiled: false,
-      diagnostics: model.diagnostics,
+      diagnostics,
       stdout: "",
-      stderr: "",
-      exitStatus: "compile_error",
-      stepsExecuted: 0,
-    };
-  }
-
-  let artifact: CompiledJavaArtifact;
-  try {
-    artifact = compileToBytecode(model);
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      compiled: false,
-      diagnostics:
-        err instanceof UntranslatableProgramError ? [...model.diagnostics, err.diagnostic] : model.diagnostics,
-      stdout: "",
-      stderr: msg,
+      stderr: failure,
       exitStatus: "compile_error",
       stepsExecuted: 0,
     };
@@ -218,7 +221,7 @@ export function compileAndRunJava(
   if (limit === undefined && runResult.yield === VmYield.WaitingForInput) {
     return {
       compiled: true,
-      diagnostics: model.diagnostics,
+      diagnostics,
       stdout: runtime.getStdout(),
       stderr: runtime.getStderr(),
       exitStatus: "awaiting_input",
@@ -234,7 +237,7 @@ export function compileAndRunJava(
   if (limit === undefined && runResult.yield === VmYield.Trapped) {
     return {
       compiled: true,
-      diagnostics: model.diagnostics,
+      diagnostics,
       stdout: runtime.getStdout(),
       stderr: runtime.getStderr(),
       exitStatus: "trap",
@@ -250,7 +253,7 @@ export function compileAndRunJava(
   if (limit !== undefined || runResult.yield === VmYield.StepLimit) {
     return {
       compiled: true,
-      diagnostics: model.diagnostics,
+      diagnostics,
       stdout: runtime.getStdout(),
       stderr: runtime.getStderr(),
       exitStatus: limit ?? "step_limit",
@@ -264,7 +267,7 @@ export function compileAndRunJava(
 
   return {
     compiled: true,
-    diagnostics: model.diagnostics,
+    diagnostics,
     stdout: runtime.getStdout(),
     stderr: runtime.getStderr(),
     exitStatus: "ok",
