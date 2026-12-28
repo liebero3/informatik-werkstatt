@@ -131,6 +131,7 @@ function surrounded(text: string): string {
     `// ${text}`, `"${text}"`, `x = '${text}'; y = 1`, `"Hallo\\n${text}\\n"`, `"\\t${text}"`,
     `/* Autor: ${text} */`, `<p>${text}</p>`, `(${text})`, `C:\\Users\\${text}\\Desktop`,
     `\\\\server\\${text}\\a.txt`, `bilder/${text}.png`, `[REDACTED_USER] ${text}`, `"Team A:\\n${text}"`, `"\u0308${text}"`,
+    `"C:\\\\Users\\\\a.txt\\n${text}"`, `C:\\Users\\Desktop\\${text}`, `"\\\\${text}"`,
   ]);
 }
 

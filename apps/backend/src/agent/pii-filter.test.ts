@@ -1223,6 +1223,11 @@ describe("pseudonymising submissions", () => {
       ['r"C:\\Users\\tSmith@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
       ['r"C:\\Users\\aBauer@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
       ['r"\\\\server\\tSmith@web.example\\a.py"', 'r"\\\\server\\person2@example.invalid\\a.py"'],
+      ['r"C:\\Users\\a@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
+      ['r"\\\\server\\n@schule.example\\x.py"', 'r"\\\\server\\person2@example.invalid\\x.py"'],
+      // Doubled backslashes separate the folders here, so a single one begins an escape sequence.
+      ['"C:\\\\Users\\\\a.txt\\nzoe@web.example"', '"C:\\\\Users\\\\a.txt\\nperson2@example.invalid"'],
+      ['"C:\\\\Users\\\\ben\\\\a.txt\\tim Ordner\\nA. Bauer"', '"C:\\\\Users\\\\person2\\\\a.txt\\tim Ordner\\nNachname3"'],
     ] as const) {
       expect(redact("a.py", content)).toBe(shown);
     }
@@ -1242,6 +1247,26 @@ describe("pseudonymising submissions", () => {
     expect(show("A. anna.bauer; Anna.Bauer B.", "Anna", "Bauer", { username: "anna.bauer" })).toBe("person1; Person1.");
   });
 
+  it("only takes a single letter for an initial", () => {
+    const people = [person(1, "Anna", "Bauer")];
+    for (const [content, shown] of [
+      ["objAnnaX.Bauer; AnnaB. Bauer; AnnaA.Bauer", "objPerson1X.Nachname1; Person1B. Nachname1; Person1A.Nachname1"],
+      ["Annas B., B. Annas", "Person1s., Person1s"],
+      ["Anna B. Bauer", "Person1. Nachname1"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("does not take a letter or an ordinary word for an account", () => {
+    const code = "z. B. A und B. A.; int x = Math.max(a, b); List<String> list; // ab";
+    for (const account of [{ email: "a@schule.example" }, { username: "max_" }, { username: "_list" }, { username: "..." }, { username: "" }]) {
+      const people = [person(1, "Kim", "Quast", account)];
+      const [file] = redactAll([{ path: "a.txt", content: code.replace("List", "Set") }], 1, people);
+      expect(file!.content).toBe(code.replace("List", "Set"));
+    }
+  });
+
   it("knows names written together whose second part begins with an umlaut", () => {
     for (const last of ["Ünal", "Uenal"]) {
       const people = [person(1, "Anna", last), person(2, "Lea", "Ülger")];
@@ -1254,7 +1279,7 @@ describe("pseudonymising submissions", () => {
     const people = Array.from({ length: 200 }, (_, index) =>
       person(index + 1, `Vor${"abcdefghij"[index % 10]}${"klmnopqrst"[index % 7]}`, `Nach${index}`),
     );
-    people.push(person(201, "Ben", "B.", { username: "a.".repeat(30) + "ben" }));
+    people.push(person(201, "Ben", "B.", { username: "a.".repeat(30) + "ben", email: "a.ben@schule.example" }));
     const size = 400_000;
     for (const [path, unit, start = ""] of [
       ["a.html", '"",', "<script>"],
@@ -1288,6 +1313,7 @@ describe("pseudonymising submissions", () => {
       ["a.txt", "\u0308", "Vorak"],
       ["a.txt", "o\u0308"],
       ["a.txt", "Vorak A. "],
+      ["a.txt", "a.ben "],
     ] as const satisfies readonly (readonly [string, string, string?])[]) {
       const content = start + unit.repeat(size / unit.length);
       // Files that get another name are searched for in the content.

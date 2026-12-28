@@ -23,7 +23,7 @@ import type { DatabaseSync } from "node:sqlite";
  *    words of everyday life and of the languages (`max`), lower-case surnames outside of file names,
  *    surnames inside of longer identifiers (`istKlein`), names that do not begin where an identifier
  *    does (`loesunganna`), names of assignment files, and accounts that only consist of ordinary
- *    words and digits (`schueler1`).
+ *    words and digits (`schueler1`) or of less than four characters (`k7`).
  *
  * What rule 8 leaves alone is still replaced directly next to another name of the same person
  * ("anna schmidt", "Bo Kern"). Placeholders are numbered per submission: 1 is always its owner,
@@ -170,9 +170,12 @@ const FILE_PATH_RE = new RegExp(
   String.raw`(?<!${PATH_PART})(?:${PATH_PART}{1,80}(?:\/|\\{1,2})){0,6}${PATH_PART}{1,120}(?:\.${PATH_PART}{1,40}){0,3}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
   "giu",
 );
-/** `C:\Users\…` and `\\server\…`, but maybe also "Team A:\n…". */
+/**
+ * `C:\Users\…` and `\\server\…`, but maybe also "Team A:\n…". Not `C:\\Users\\…`: where a string
+ * doubles its backslashes, a single one begins an escape sequence.
+ */
 const WINDOWS_PATH_RE =
-  /(?<![\p{L}\p{N}\\])(?:[A-Z]:|\\\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63})\\[^\n"'`<>|]{0,260}/gu;
+  /(?<![\p{L}\p{N}\\])(?:[A-Z]:|\\\\[\p{L}\p{N}][\p{L}\p{N}._-]{0,63})\\(?!\\)[^\n"'`<>|]{0,260}/gu;
 const CERTAIN_PATH_RE = /^(?:\\|[A-Z]:\\[^abfnrtv])/u;
 const ADDRESS_START_RE = /^[\p{L}\p{M}\p{N}._%+-]{0,63}@/u;
 /** In the form `readable` gives JSON. */
@@ -284,22 +287,24 @@ export class NameIndex {
   }
 
   private addAccount(person: number, account: string): void {
-    const words = lettersIn(account.normalize("NFC"));
-    if (words.length === 1 && words[0] === account.normalize("NFC")) {
-      if (!ACCOUNT_WORDS.has(canonical(account))) {
-        this.addName(person, account, "given");
+    const parts = matchesOf(ACCOUNT_PART_RE, account);
+    if (parts.length === 0) {
+      return;
+    }
+    const { start, end } = parts[0]!;
+    const name = account.slice(start, parts.at(-1)!.end).normalize("NFC");
+    const words = lettersIn(name);
+    if (words[0] === name) {
+      if (name.length > 1 && !ACCOUNT_WORDS.has(canonical(name))) {
+        this.addName(person, name, "given");
       }
       return;
     }
     // Neither `schueler1` nor `max1` names anybody: programs use them, too.
-    const ordinary = /[._-]/.test(account) ? ACCOUNT_WORDS : EVERYDAY_WORDS;
+    const ordinary = parts.length > 1 ? ACCOUNT_WORDS : EVERYDAY_WORDS;
     const isPersonal = words.some((word) => word.length > 1 && !ordinary.has(canonical(word)));
-    if (account.length >= 4 && (isPersonal || /\p{N}{4}/u.test(account))) {
-      const parts = matchesOf(ACCOUNT_PART_RE, account);
-      const { start, end } = parts[0]!;
-      for (const name of spellings(account.slice(start, parts.at(-1)!.end))) {
-        this.accounts.set(name, person);
-      }
+    if (name.length >= 4 && (isPersonal || /\p{N}{4}/u.test(name))) {
+      spellings(name).forEach((spelling) => this.accounts.set(spelling, person));
       for (const first of spellings(account.slice(start, end))) {
         const counts = new Set([...(this.accountParts.get(first) ?? []), parts.length]);
         this.accountParts.set(first, [...counts].sort((a, b) => b - a));
@@ -366,11 +371,7 @@ function namesIn(text: string, index: NameIndex): readonly NameWord[] {
     const entries = [{ person, kind: "given" }] as const;
     names.push({ start, end, raw, key: canonical(raw), isPart: false, run: raw, entries, nameEnd: end, isAccount: true });
   }
-  const rest = accounts.reduceRight(
-    (left, { start, end }) => left.slice(0, start) + "\0".repeat(end - start) + left.slice(end),
-    text,
-  );
-  for (const { 0: run, index: runStart } of rest.matchAll(RUN_RE)) {
+  for (const { 0: run, index: runStart } of blankOut(text, accounts).matchAll(RUN_RE)) {
     for (const { 0: letters, index: offset } of run.matchAll(LETTERS_RE)) {
       if (!add(runStart + offset, letters, run, false)) {
         for (const part of letters.matchAll(CAMEL_RE)) {
@@ -689,12 +690,11 @@ export class SubmissionPseudonymizer {
 
   /** "Team A:\nBen" looks like a path, too, so a name is found in either reading. */
   private isFolder(text: string, position: number, isCertain: boolean): boolean {
-    const isAddress = ADDRESS_START_RE.test(text.slice(position + 1, position + 65));
     if (this.index.hasNameAt(text, position)) {
       return true;
     }
-    if (isAddress) {
-      return isCertain && text.charAt(position + 1) !== "@";
+    if (ADDRESS_START_RE.test(text.slice(position + 1, position + 65))) {
+      return isCertain;
     }
     return !this.index.hasNameAt(text, position + 1) && (isCertain || !isCapitalized(text.charAt(position + 1)));
   }
@@ -757,15 +757,18 @@ export class SubmissionPseudonymizer {
         continue;
       }
       const taken = edits.at(-1)?.end ?? 0;
-      const start = name.start - initialBefore(text, Math.max(taken, name.start - 8), name.start);
+      const before = name.start - initialBefore(text, name.start);
       // The J in "Anna, J.Mueller" belongs to the next name.
-      const next = names[position + 1]?.start ?? text.length;
-      const initial = name.nameEnd === name.end ? initialBehind(text, name.end) : 0;
-      const end = name.nameEnd + (name.end + initial > next ? 0 : initial);
+      const behind = name.end + initialBehind(text, name.end);
+      const hasInitial = behind > name.end && behind <= (names[position + 1]?.start ?? text.length);
+      const end = hasInitial ? behind : name.nameEnd;
       edits.push({
-        start,
+        start: before < taken ? name.start : before,
         end,
-        text: this.placeholder(entry, text.slice(name.start, name.nameEnd), text.charAt(end)),
+        text:
+          this.placeholder(entry, text.slice(name.start, name.nameEnd), text.charAt(end)) +
+          // "Annas B."
+          (hasInitial ? text.slice(name.nameEnd, name.end) : ""),
       });
     }
     return edits;
@@ -840,7 +843,7 @@ function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boole
   if (raw.length < 3) {
     return (
       isCapitalized(raw) &&
-      initialBefore(text, Math.max(0, name.start - 8), name.start) + initialBehind(text, name.end) > 0
+      initialBefore(text, name.start) + initialBehind(text, name.end) > 0
     );
   }
   if (!isCapitalized(raw)) {
@@ -849,9 +852,9 @@ function isNameAlone(text: string, name: NameWord, kind: NameKind, inPath: boole
   return kind === "given" || inPath || !name.isPart;
 }
 
-/** Length of the "A. " in front of a name, searched from `from` on. */
-function initialBefore(text: string, from: number, start: number): number {
-  return INITIAL_BEFORE_RE.exec(text.slice(from, start))?.[0].length ?? 0;
+/** Length of the "A. " in front of a name. */
+function initialBefore(text: string, start: number): number {
+  return INITIAL_BEFORE_RE.exec(text.slice(Math.max(0, start - 12), start))?.[0].length ?? 0;
 }
 
 /** Length of the " A" of "Anna A." */
@@ -914,9 +917,9 @@ function toStored(edits: readonly Edit[], { offsets }: DecodedText): readonly Ed
 }
 
 /** Same length, but nothing in the replaced places looks like a word or a gap between words. */
-function blankOut(text: string, edits: readonly Edit[]): string {
+function blankOut(text: string, places: readonly { start: number; end: number }[]): string {
   return applyEdits(
     text,
-    edits.map((edit) => ({ ...edit, text: "\0".repeat(edit.end - edit.start) })),
+    places.map(({ start, end }) => ({ start, end, text: "\0".repeat(end - start) })),
   );
 }
