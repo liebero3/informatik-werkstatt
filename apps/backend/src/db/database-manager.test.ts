@@ -112,15 +112,15 @@ describe("DatabaseManager & 001_init.sql", () => {
     }
   });
 
-  it("applies 001_init.sql and 002_collab.sql idempotently with exactly 40 application tables, 8 triggers, and clean FK check", () => {
+  it("applies all migrations idempotently with exactly 40 application tables, 8 triggers, and clean FK check", () => {
     const dbm = createDb();
     const first = dbm.migrate();
-    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql"]);
+    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql"]);
     expect(first.alreadyApplied).toEqual([]);
 
     const second = dbm.migrate();
     expect(second.applied).toEqual([]);
-    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql"]);
+    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql"]);
 
     const tables = dbm.read((db) => {
       return db
@@ -154,6 +154,48 @@ describe("DatabaseManager & 001_init.sql", () => {
       db.prepare("PRAGMA foreign_key_check").all(),
     );
     expect(fkViolations).toEqual([]);
+  });
+
+  it("keeps the hints and plenum drafts of an existing database", () => {
+    const migrationsDir = mkdtempSync(path.join(os.tmpdir(), "oide-migrations-"));
+    tempDirs.push(migrationsDir);
+    const source = new URL("./migrations/", import.meta.url);
+    for (const file of ["001_init.sql", "002_collab.sql"]) {
+      copyFileSync(new URL(file, source), path.join(migrationsDir, file));
+    }
+    const dbPath = path.join(migrationsDir, "old.db");
+    const before = new DatabaseManager({ dbPath, migrationsDir });
+    managers.push(before);
+    before.migrate();
+    before.getWriteDb().exec(`
+      INSERT INTO schools (id, slug, name) VALUES (1, 's', 'S');
+      INSERT INTO users (id, school_id, username, display_name, first_name, last_name, school_role)
+        VALUES (1, 1, 'u', 'U', 'U', 'U', 'student');
+      INSERT INTO courses (id, school_id, slug, title, school_year, grade_band)
+        VALUES (1, 1, 'c', 'C', '2026/27', 'sek2');
+      INSERT INTO assignments (id, school_id, course_id, slug, title, kind)
+        VALUES (1, 1, 1, 'a', 'A', 'java');
+      INSERT INTO workspaces (id, owner_id, course_id, assignment_id, kind, name)
+        VALUES (1, 1, 1, 1, 'java', 'W');
+      INSERT INTO workspace_issues (workspace_id, number, target_ref_json, orig_target_ref_json,
+                                    category, body, author_kind, author_name, author_key_id)
+        VALUES (1, 1, '{}', '{}', 'hint', 'gleich', 'agent', 'KI', 1),
+               (1, 2, '{}', '{}', 'hint', 'gleich', 'agent', 'KI', 1);
+      INSERT INTO assignment_briefings (assignment_id, author_key_id, model_label, briefing_json)
+        VALUES (1, 1, 'm', '{}'), (1, 1, 'm', '{}');
+    `);
+    before.close();
+
+    const after = new DatabaseManager({ dbPath });
+    managers.push(after);
+    expect(after.migrate().applied).toEqual(["003_agent_hints.sql"]);
+    const read = (sql: string) => after.read((db) => db.prepare(sql).all());
+    expect(
+      read("SELECT number, body, idempotency_key, base_sha256 FROM workspace_issues"),
+    ).toEqual(
+      [1, 2].map((number) => ({ number, body: "gleich", idempotency_key: null, base_sha256: null })),
+    );
+    expect(read("SELECT id FROM assignment_briefings")).toHaveLength(2);
   });
 
   it("waits while another process holds the database lock instead of failing to open", async () => {

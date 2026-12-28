@@ -60,6 +60,7 @@ const EXCHANGE_RETRY_DELAY_MS = 1000;
 const LOGOUT_TIMEOUT_MS = 5000;
 /** Waits between the attempts to sign in; each gets up to twice as long. */
 const OUTAGE_RETRY_DELAYS_MS = [1000, 2500] as const;
+const CSRF_RENEWAL_TIMEOUT_MS = 10_000;
 
 /**
  * Typed error raised when an authentication HTTP call fails.
@@ -462,7 +463,7 @@ export class AuthClient {
     }
     const { revision } = this;
     const askedFor = this.principal?.userId;
-    const response = await this.requestMe();
+    const response = await this.requestMe(AbortSignal.timeout(CSRF_RENEWAL_TIMEOUT_MS));
     const me = response.ok ? ((await response.json()) as AuthMeResponse) : null;
     if (this.revision !== revision) {
       return (
