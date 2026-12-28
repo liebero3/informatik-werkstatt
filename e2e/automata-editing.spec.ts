@@ -115,6 +115,18 @@ test.describe("Automata editor — drawing and editing", () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test("only the left mouse button moves a state", async ({ page }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.laptop);
+    const { x, y } = await settled(viewport, "q1");
+    const position = await documentPosition(viewport, "q1");
+    await page.mouse.move(x, y);
+    await page.mouse.down({ button: "right" });
+    await page.mouse.move(x - 40, y + 30, { steps: 4 });
+    await page.mouse.up({ button: "right" });
+    await expect(undoButton(page)).toHaveAttribute("aria-disabled", "true");
+    expect(await documentPosition(viewport, "q1")).toEqual(position);
+  });
+
   for (const [name, key] of [
     ["undo", "ControlOrMeta+z"],
     ["delete", "Delete"],

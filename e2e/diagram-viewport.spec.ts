@@ -256,6 +256,26 @@ test.describe("Diagram viewport — fit, zoom and pan", () => {
     await expect.poll(async () => (await readPosition())[0]).toBeLessThan(position[0]! - 20);
   });
 
+  test("a mouse button released outside does not stop the diagram from fitting", async ({ page }) => {
+    const viewport = await openAutomata(page, VIEWPORTS.phonePortrait);
+    await expect.poll(() => findFitProblems(viewport)).toEqual([]);
+    const box = (await viewport.boundingBox())!;
+    await page.mouse.move(box.x + 20, box.y + 1);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 20, box.y - 2);
+    await page.mouse.up();
+
+    // The other example has different dimensions
+    await page.getByLabel("Beispiel-Automat laden").selectOption("ends-with-ab-nfa");
+    await expect(viewport.locator(STATE)).toHaveCount(3);
+    const canvas = viewport.locator(".oide-diagram-canvas");
+    await page.waitForTimeout(200);
+    const shown = await canvas.getAttribute("style");
+    await viewport.getByRole("button", { name: "Diagramm einpassen" }).click();
+    await page.waitForTimeout(200);
+    expect(await canvas.getAttribute("style")).toBe(shown);
+  });
+
   test.describe("Touch", () => {
     test.use({ hasTouch: true });
 

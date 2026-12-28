@@ -637,12 +637,6 @@ export function DiagramViewport({
         return;
       }
       if (pressedPointerRef.current === event.pointerId) {
-        if (event.buttons === 0) {
-          // The button was released outside of the viewport.
-          pointers.delete(event.pointerId);
-          isMovingViewRef.current = false;
-          return;
-        }
         if (
           Math.hypot(event.clientX - position.x, event.clientY - position.y) < PAN_THRESHOLD_PX
         ) {
@@ -701,6 +695,8 @@ export function DiagramViewport({
       onPointerUpCapture={handlePointerEndCapture}
       onPointerCancelCapture={handlePointerEndCapture}
       onLostPointerCaptureCapture={handlePointerEndCapture}
+      // Without capture the release outside of the viewport would never be seen
+      onPointerLeave={handlePointerEndCapture}
     >
       <div
         ref={controlsRef}

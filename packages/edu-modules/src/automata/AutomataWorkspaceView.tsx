@@ -621,7 +621,7 @@ export function AutomataWorkspaceView({
     (state: AutomatonState, event: PointerEvent) => {
       event.stopPropagation();
       const pointer = toDiagramPoint(event);
-      if (readOnly || pointer === null) {
+      if (readOnly || pointer === null || event.button !== 0) {
         return;
       }
       dragStateRef.current = {
