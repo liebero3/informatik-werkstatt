@@ -120,4 +120,84 @@ test.describe("Escape right after a dialog has opened", () => {
     await page.keyboard.press("Escape");
     await expect(leaveFullscreen).toHaveCount(0);
   });
+
+  test("closes the dialog and leaves the side bar below it open", async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await openNewAssignment(page, "start = 1\n");
+    await page.getByRole("button", { name: "Seitenleiste öffnen" }).first().click();
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    const trigger = page.getByRole("button", { name: /Im Projekt suchen/ });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(anyDialog(page).getByLabel("Suchbegriff")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(anyDialog(page)).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toBeInViewport();
+  });
+
+  test("belongs to the dialog that is still there after going back", async ({ page }) => {
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await page.goto("/app");
+    await page.getByRole("button", { name: "Python", exact: true }).first().click();
+    await page.locator(".cm-content").first().click();
+    await page.keyboard.type("# neu");
+    await chooseCommand(page, "Üben (PRIMM & Parsons) öffnen");
+    const practiceDialog = page.getByRole("dialog", { name: practice.name });
+    await expect(practiceDialog).toBeVisible();
+    await chooseCommand(page, "Freie Werkstatt auf Vorlage zurücksetzen");
+    const question = page.getByRole("alertdialog", { name: /Vorlage zurücksetzen/ });
+    await expect(question.getByRole("button", { name: "Abbrechen" })).toBeFocused();
+    await page.goBack();
+    await expect(page.locator('header[aria-label="Startseite"]')).toBeVisible();
+    await expect(question).toHaveCount(0);
+    await expect(practiceDialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(practiceDialog).toHaveCount(0);
+  });
+
+  test("gives the focus back although the dialog could not be loaded at first", async ({
+    page,
+  }) => {
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await openNewAssignment(page, "start = 1\n");
+    const chunk = /\/ProjectSearchModal[^/]*\.js$/;
+    const answer = Promise.withResolvers<void>();
+    await page.route(chunk, async (route) => {
+      await answer.promise;
+      await route.abort();
+    });
+    const trigger = page.getByRole("button", { name: "Suchen öffnen" });
+    await trigger.focus();
+    await page.keyboard.press("ControlOrMeta+Shift+f");
+    await expect(anyDialog(page)).toContainText("wird geladen");
+    await expect(anyDialog(page)).toBeFocused();
+    answer.resolve();
+    const tryAgain = anyDialog(page).getByRole("button", { name: "Erneut versuchen" });
+    await tryAgain.focus();
+    await page.unroute(chunk);
+    await page.keyboard.press("Enter");
+    await expect(anyDialog(page).getByLabel("Suchbegriff")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(anyDialog(page)).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  });
+
+  test("keeps Tab in the question before a shared device is wiped", async ({ page }) => {
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await page.goto("/app");
+    await page.getByLabel(/Gemeinsames Gerät/).first().check();
+    await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+    const trigger = page.getByRole("button", { name: /iPad.*leeren/ }).first();
+    await trigger.click();
+    const question = page.getByRole("alertdialog", { name: "iPad-Sitzung wirklich leeren?" });
+    await expect(question.getByRole("button", { name: "Abbrechen" })).toBeFocused();
+    for (let i = 0; i < 4; i += 1) {
+      await page.keyboard.press("Tab");
+      await expect(question.locator(":focus")).toHaveCount(1);
+    }
+    await page.keyboard.press("Escape");
+    await expect(question).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  });
 });

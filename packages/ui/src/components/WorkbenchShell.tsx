@@ -1118,7 +1118,7 @@ export function WorkbenchShell({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !hasOpenDialog()) {
         setDrawerState((prev) => reduceDrawerState(prev, { type: "close" }, canPinDrawer));
         drawerTriggerRef.current?.focus();
       }
@@ -1135,7 +1135,7 @@ export function WorkbenchShell({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !hasOpenDialog()) {
         setOverflowOpen(false);
         overflowTriggerRef.current?.focus();
       }

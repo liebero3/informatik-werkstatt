@@ -43,6 +43,7 @@ import {
   CloseIcon,
   LockIcon,
   CodeSymbolBar,
+  DialogBox,
   DEFAULT_EDITOR_FONT_SIZE_PX,
   DEFAULT_EDITOR_TAB_SIZE,
   DEFAULT_EDITOR_WORD_WRAP,
@@ -66,7 +67,6 @@ import {
   normalizeEditorTabSize,
   resolveEffectiveUiConfig,
   resolveShellMotionMode,
-  useDialogFocusTrap,
   useVisualViewport,
   type CodeEditorApi,
   type CollabEditorReceiver,
@@ -718,8 +718,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   // Project-wide Search & Replace modal state (#120, lazy-loaded chunk to protect Zone-1 budget)
   const [projectSearchOpen, setProjectSearchOpen] = useState<boolean>(false);
-  const historyLoadingRef = useRef<HTMLDivElement | null>(null);
-  const searchLoadingRef = useRef<HTMLDivElement | null>(null);
   const [ProjectSearchModalComp, setProjectSearchModalComp] = useState<
     ComponentType<ProjectSearchModalProps> | null
   >(() => cachedProjectSearchModal);
@@ -808,7 +806,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
   const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
-  const resetDraftDialogRef = useRef<HTMLDivElement | null>(null);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
 
   // Safe Parsons-to-editor handoff state (#98, strictly ephemeral in RAM)
@@ -820,8 +817,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     readonly code: string;
     readonly hasCollision: boolean;
   } | null>(null);
-  const practiceDialogRef = useRef<HTMLDivElement | null>(null);
-  const parsonsDialogRef = useRef<HTMLDivElement | null>(null);
   const parsonsCancelRef = useRef<HTMLButtonElement | null>(null);
   const parsonsHandoffInFlightRef = useRef<boolean>(false);
   const pendingDiagnosticJumpRef = useRef<{
@@ -1230,25 +1225,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setPendingParsonsHandoff(null);
     }
   }, [isPracticeHidden]);
-
-  useDialogFocusTrap(resetDraftConfirmOpen, resetDraftDialogRef, {
-    initialFocusRef: resetDraftCancelRef,
-    onEscape: () => setResetDraftConfirmOpen(false),
-  });
-  useDialogFocusTrap(practiceOpen && !isPracticeHidden, practiceDialogRef, {
-    onEscape: () => setPracticeOpen(false),
-  });
-  useDialogFocusTrap(pendingParsonsHandoff !== null && !isExamMode, parsonsDialogRef, {
-    initialFocusRef: parsonsCancelRef,
-    onEscape: () => setPendingParsonsHandoff(null),
-  });
-  // History and search as long as their code is still being loaded.
-  useDialogFocusTrap(historyModalOpen && HistoryModalComp === null, historyLoadingRef, {
-    onEscape: () => setHistoryModalOpen(false),
-  });
-  useDialogFocusTrap(projectSearchOpen && ProjectSearchModalComp === null, searchLoadingRef, {
-    onEscape: () => setProjectSearchOpen(false),
-  });
 
   // Execute deferred diagnostic jump after switching to another Java file (#115).
   useEffect(() => {
@@ -6911,11 +6887,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [activeWorkspace, freeDraftRevision, moduleKind]);
 
   const practiceModal = practiceOpen && !isPracticeHidden ? (
-    <div
-      ref={practiceDialogRef}
+    <DialogBox
+      onEscape={() => setPracticeOpen(false)}
       class="oide-modal-backdrop"
       role="dialog"
-      aria-modal="true"
       aria-label="Üben (PRIMM & Parsons)"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
@@ -6946,7 +6921,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         </div>
         {practiceInspectorTab.render()}
       </div>
-    </div>
+    </DialogBox>
   ) : null;
 
   const isLeaveBlocked = blockedLeave !== null && blockedLeave.workspaceId === activeWorkspace?.id;
@@ -7016,11 +6991,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }
         }}
       >
-        <div
-          ref={parsonsDialogRef}
+        <DialogBox
+          initialFocusRef={parsonsCancelRef}
+          onEscape={() => setPendingParsonsHandoff(null)}
           class="oide-modal"
           role="alertdialog"
-          aria-modal="true"
           aria-labelledby="oide-parsons-handoff-title"
           aria-describedby="oide-parsons-handoff-desc"
         >
@@ -7065,7 +7040,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               Freien Entwurf ersetzen
             </button>
           </div>
-        </div>
+        </DialogBox>
       </div>
     ) : null;
 
@@ -8361,11 +8336,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }
           }}
         >
-          <div
-            ref={resetDraftDialogRef}
+          <DialogBox
+            initialFocusRef={resetDraftCancelRef}
+            onEscape={() => setResetDraftConfirmOpen(false)}
             class="oide-modal"
             role="alertdialog"
-            aria-modal="true"
             aria-labelledby="oide-reset-draft-title"
             aria-describedby="oide-reset-draft-desc"
           >
@@ -8395,7 +8370,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 Auf Vorlage zurücksetzen
               </button>
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
 
@@ -8499,11 +8474,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }
           }}
         >
-          <div
-            ref={historyLoadingRef}
+          <DialogBox
+            onEscape={() => setHistoryModalOpen(false)}
             class="oide-modal oide-history-modal"
             role="dialog"
-            aria-modal="true"
             aria-label="Verlauf & Vergleich"
           >
             <div class="oide-empty-state" role={historyChunkError !== null ? "alert" : "status"}>
@@ -8531,7 +8505,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 "Verlaufsansicht wird geladen…"
               )}
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
       {projectSearchOpen && ProjectSearchModalComp !== null ? (
@@ -8563,11 +8537,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }
           }}
         >
-          <div
-            ref={searchLoadingRef}
+          <DialogBox
+            onEscape={() => setProjectSearchOpen(false)}
             class="oide-modal oide-search-modal"
             role="dialog"
-            aria-modal="true"
             aria-label="Suchen & Ersetzen"
           >
             <div
@@ -8598,7 +8571,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 "Suchdialog wird geladen…"
               )}
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
     </>

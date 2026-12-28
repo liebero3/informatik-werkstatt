@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   type AssignmentSummary,
   type CourseSummary,
@@ -11,6 +11,7 @@ import {
 } from "@oide/contracts";
 import {
   BookIcon,
+  DialogBox,
   EyeIcon,
   FlaskIcon,
   HistoryIcon,
@@ -305,24 +306,6 @@ export function HomeStartView({
       setWipeConfirmOpen(false);
     }
   }, [principal, sharedDevice]);
-
-  useLayoutEffect(() => {
-    if (!wipeConfirmOpen) {
-      return;
-    }
-    wipeCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setWipeConfirmOpen(false);
-        wipeTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [wipeConfirmOpen]);
 
   const filteredCourses = useMemo(
     () => filterCoursesByQuery(courses, filterQuery),
@@ -1901,10 +1884,12 @@ export function HomeStartView({
             }
           }}
         >
-          <div
+          <DialogBox
+            initialFocusRef={wipeCancelRef}
+            restoreFocusRef={wipeTriggerRef}
+            onEscape={() => setWipeConfirmOpen(false)}
             class="oide-modal"
             role="alertdialog"
-            aria-modal="true"
             aria-labelledby="oide-home-wipe-confirm-title"
             aria-describedby="oide-home-wipe-confirm-desc"
           >
@@ -1966,7 +1951,7 @@ export function HomeStartView({
                 Ja, iPad leeren
               </button>
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
     </div>
