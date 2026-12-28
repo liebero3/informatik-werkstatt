@@ -4686,8 +4686,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (isWipe) {
         handleSharedWipe(true);
       } else {
-        // Nothing to clear, but a sign-in may be under way.
+        // The program stays, but a sign-in that is under way or could be tried again does not count.
         void authClient.endOwnSession();
+        setRetrySignIn(null);
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
       }
       return;
     }

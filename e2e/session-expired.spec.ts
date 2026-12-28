@@ -32,6 +32,20 @@ async function endSession(page: Page, request: Request): Promise<string> {
 const nextSave = (page: Page) =>
   page.waitForRequest((request) => SAVE_URL.test(request.url()) && request.method() === "PUT");
 
+async function createLoginCode(page: Page): Promise<string> {
+  const login = await page.request.post("/api/v2/auth/dev-login", {
+    data: { username: "demo-student", role: "student", mode: "bearer" },
+  });
+  const { accessToken } = (await login.json()) as { accessToken: string };
+  const code = randomBytes(24).toString("base64url");
+  const handoff = await page.request.post("/api/v2/auth/handoff", {
+    headers: { authorization: `Bearer ${accessToken}` },
+    data: { exchangeToken: code },
+  });
+  expect(handoff.status()).toBe(204);
+  return code;
+}
+
 async function openSharedCockpit(context: BrowserContext): Promise<Page> {
   const cockpit = await context.newPage();
   await cockpit.goto("/cockpit");
@@ -191,15 +205,7 @@ test.describe("Signing out in one tab", () => {
     page,
     context,
   }) => {
-    const login = await page.request.post("/api/v2/auth/dev-login", {
-      data: { username: "demo-student", role: "student", mode: "bearer" },
-    });
-    const { accessToken } = (await login.json()) as { accessToken: string };
-    const code = randomBytes(24).toString("base64url");
-    await page.request.post("/api/v2/auth/handoff", {
-      headers: { authorization: `Bearer ${accessToken}` },
-      data: { exchangeToken: code },
-    });
+    const code = await createLoginCode(page);
     let answer = () => {};
     const answered = new Promise<void>((resolve) => (answer = resolve));
     await page.route("**/auth/exchange", async (route) => {
@@ -223,6 +229,49 @@ test.describe("Signing out in one tab", () => {
     await expect(loginBox(page)).toBeVisible();
     await expect(signOut(page)).toHaveCount(0);
   });
+
+  for (const { path, name, isRetrying } of [
+    { path: "/app", name: "IDE", isRetrying: false },
+    { path: "/app", name: "IDE", isRetrying: true },
+    { path: "/cockpit", name: "cockpit", isRetrying: false },
+    { path: "/cockpit", name: "cockpit", isRetrying: true },
+  ]) {
+    test(`the ${name} forgets a one-time code that ${isRetrying ? "is being" : "could still be"} tried again`, async ({
+      page,
+      context,
+    }) => {
+      await page.route("**/auth/exchange", (route) => route.abort());
+      const fragment = new URLSearchParams({ code: await createLoginCode(page), next: path });
+      await page.goto(`${path}#${fragment}`);
+      const retry = page.getByRole("button", { name: "Erneut versuchen" });
+      await expect(retry).toBeVisible({ timeout: 20_000 });
+      const other = await context.newPage();
+      await other.goto("/app");
+      await devStudent(other).click();
+
+      let answer = () => {};
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      await page.unroute("**/auth/exchange");
+      await page.route("**/auth/exchange", async (route) => {
+        await answered;
+        await route.continue();
+      });
+      const exchanged = isRetrying ? page.waitForResponse("**/auth/exchange") : null;
+      if (isRetrying) {
+        await Promise.all([page.waitForRequest("**/auth/exchange"), retry.click()]);
+      }
+      await signOut(other).click();
+      await expect(loginBox(other)).toBeVisible();
+      if (!isRetrying) {
+        await expect(retry).toHaveCount(0);
+      }
+      answer();
+      await exchanged;
+      await expect(page.getByRole("region", { name: /^Anmeldung/ })).toBeVisible();
+      await expect(retry).toHaveCount(0);
+      await expect(signOut(page)).toHaveCount(0);
+    });
+  }
 
   test("clears a guest's program only when the device is wiped", async ({ page, context }) => {
     await page.goto("/app/werkstatt/python");

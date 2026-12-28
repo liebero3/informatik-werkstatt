@@ -826,7 +826,8 @@ function AccountCockpit({
   // for everybody or is to be ready for the next person.
   const followSignOutRef = useRef<(isWipe: boolean) => void>(() => {});
   followSignOutRef.current = (isWipe) => {
-    if (isWipe || (principal !== null && (sharedDeviceChecked || !hasUnsavedInput()))) {
+    // Without an account, this only ends a sign-in that is under way or could be tried again.
+    if (principal === null || isWipe || sharedDeviceChecked || !hasUnsavedInput()) {
       onLogout(true);
     } else {
       void authClient.endOwnSession();
