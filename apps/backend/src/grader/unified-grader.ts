@@ -133,6 +133,8 @@ export function resolveGraderDistPaths(workerEntryOverride?: string): GraderDist
  * - `--allow-fs-read=<path>` (read-only built `dist/` & package metadata; ZERO `--allow-fs-write`)
  * - `--disallow-code-generation-from-strings` (blocks `eval` & `new Function` at V8 level)
  * - `--no-experimental-sqlite` (physically removes `node:sqlite`)
+ * - `--max-semi-space-size`, `--max-old-space-size` (MiB): without them V8 rather grows than cleans up,
+ *   and a correct solution can reach the limit for `VmRSS`. A program that keeps on allocating still does.
  */
 export function buildHardenedWorkerArgs(
   paths: Pick<GraderDistPaths, "readAllowList" | "workerEntryPath">,
@@ -145,6 +147,8 @@ export function buildHardenedWorkerArgs(
   args.push(
     "--disallow-code-generation-from-strings",
     "--no-experimental-sqlite",
+    "--max-semi-space-size=16",
+    "--max-old-space-size=256",
     ...extraArgs,
     paths.workerEntryPath,
   );
@@ -589,6 +593,10 @@ export class UnifiedGraderService {
         const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
         if (stdoutText.length === 0) {
           const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+          if (stderrText.includes("JavaScript heap out of memory")) {
+            finish(makeError("oom", "Grader worker reached the heap limit of V8 and ended itself."));
+            return;
+          }
           finish(
             makeError(
               "crashed",
