@@ -109,6 +109,52 @@ export function diagWrongValueCount(
   });
 }
 
+export function diagPrimitiveTypeArgument(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  primitive: string,
+  wrapper: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Typfehler: In spitzen Klammern muss '${wrapper}' statt '${primitive}' stehen.`,
+    message: `Listen und andere generische Klassen speichern nur Objekte. Schreibe '${wrapper}'; Werte vom Typ '${primitive}' wandelt Java dann von selbst um.`,
+    jlsRef: "JLS §4.5.1",
+  });
+}
+
+export function diagTypeArgumentCount(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  expected: number,
+  actual: number,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J201",
+    category: "TYPE_MISMATCH",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline:
+      expected === 0
+        ? `'${className}' hat keine Typen in spitzen Klammern.`
+        : `'${className}' braucht ${expected === 1 ? "einen Typ" : `${expected} Typen`} in spitzen Klammern, hier ${actual === 0 ? "steht keiner" : actual === 1 ? "steht einer" : `stehen ${actual}`}.`,
+    message: expected === 0 ? `Lass <...> hinter '${className}' weg.` : `Passe die Angabe hinter '${className}' an.`,
+    jlsRef: "JLS §4.5",
+  });
+}
+
 export function diagUnresolvedSymbol(
   uri: FileUri,
   span: TextSpan,
@@ -470,5 +516,611 @@ export function diagStringEqualityWarning(
     explanationMarkdown:
       "Zwei verschiedene `String`-Objekte mit identischem Text liefern bei `==` oft `false`. Mit `.equals(...)` werden die Zeichen verglichen.",
     examVisible: false,
+  });
+}
+
+/** Valid Java the workshop cannot run. `feature` completes "Die Werkstatt unterstützt … nicht." */
+export function diagUnsupportedSyntax(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  feature: string,
+  advice: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J205",
+    category: "UNSUPPORTED_FEATURE",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Werkstatt unterstützt ${feature} nicht.`,
+    message: advice,
+    explanationMarkdown:
+      "Die Werkstatt führt Java im Browser aus und kennt nur einen Teil der Sprache. In anderen Java-Umgebungen kann diese Stelle funktionieren.",
+  });
+}
+
+/** Without `-ea`, Java skips `assert`; the learner should know that nothing is checked here. */
+export function diagAssertIgnoredWarning(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J006",
+    category: "DIDACTIC_HINT",
+    severity: "warning",
+    phase: "didactic",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "'assert' wird beim Ausführen übersprungen.",
+    message:
+      "Java prüft die Bedingung hinter 'assert' nur, wenn das Programm mit der Option -ea gestartet wird. Die Werkstatt startet wie üblich ohne diese Option. Prüfe die Bedingung mit 'if', wenn sie immer gelten soll.",
+    jlsRef: "JLS §14.10",
+  });
+}
+
+export function diagUnknownLabel(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  keyword: "break" | "continue",
+  label: string,
+  /** The label exists, but does not belong to a loop. */
+  isNotALoop: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J404",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: isNotALoop
+      ? `'continue ${label}' geht nicht, weil '${label}' nicht vor einer Schleife steht.`
+      : `Die Sprungmarke '${label}' gibt es hier nicht.`,
+    message: isNotALoop
+      ? "'continue' beginnt den nächsten Durchlauf einer Schleife. Setze die Sprungmarke direkt vor 'for', 'while' oder 'do'."
+      : `Schreibe '${label}:' vor die Schleife, die '${keyword} ${label}' meint. Die Anweisung muss innerhalb dieser Schleife stehen.`,
+    jlsRef: keyword === "break" ? "JLS §14.15" : "JLS §14.16",
+  });
+}
+
+/** `keyword` stands where Java does not allow it, e.g. `return` in a `static { ... }` block. */
+export function diagMisplacedStatement(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  keyword: "break" | "continue" | "return" | "yield",
+  place: "switchExpression" | "outsideSwitchExpression" | "initializer" | "recordConstructor",
+  nodeId?: number,
+): Diagnostic {
+  const texts = {
+    switchExpression: [
+      `'${keyword}' darf nicht aus einem 'switch' herausspringen, der einen Wert liefert.`,
+      "Dieser 'switch' muss immer einen Wert liefern. Gib ihn mit 'yield' an.",
+    ],
+    outsideSwitchExpression: [
+      "'yield' ist nur in einem 'switch' erlaubt, der einen Wert liefert.",
+      "Mit 'return' gibst du einen Wert aus einer Methode zurück.",
+    ],
+    initializer: [
+      `'${keyword}' ist in einem Initialisierungsblock nicht erlaubt.`,
+      "Der Block gehört zu keiner Methode. Er läuft immer bis zum Ende.",
+    ],
+    recordConstructor: [
+      `'${keyword}' ist in einem Record-Konstruktor ohne Parameterliste nicht erlaubt.`,
+      "Er läuft immer bis zum Ende und speichert dort die Werte. Schreibe die übrigen Anweisungen in ein 'if'.",
+    ],
+  } as const;
+  const [headline, message] = texts[place];
+  return createSemanticDiagnostic({
+    code: "J405",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline,
+    message,
+  });
+}
+
+export function diagMisplacedInitializerBlock(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  place: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J406",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Ein Block in geschweiften Klammern darf nicht direkt ${place} stehen.`,
+    message: "Schreibe die Anweisungen in eine Methode.",
+    jlsRef: "JLS §8.6",
+  });
+}
+
+/** `problem`: a `switch` that should give a value, but does not always. */
+export function diagIncompleteSwitch(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  problem: "missingDefault" | "missingYield",
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J407",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline:
+      problem === "missingDefault"
+        ? "Dieser 'switch' liefert nicht für jeden Fall einen Wert."
+        : "In diesem Fall liefert der 'switch' keinen Wert.",
+    message:
+      problem === "missingDefault"
+        ? "Ergänze 'default', damit der 'switch' auch in allen übrigen Fällen einen Wert liefert."
+        : "Gib den Wert am Ende mit 'yield' an, zum Beispiel yield 0;",
+    jlsRef: "JLS §15.28.1",
+  });
+}
+
+export function diagAbstractInstantiation(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  kindLabel: "Die abstrakte Klasse" | "Das Interface" | "Das Enum",
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J212",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Von '${name}' kann kein Objekt mit 'new' erzeugt werden.`,
+    message:
+      kindLabel === "Das Enum"
+        ? `Das Enum '${name}' hat nur die Konstanten, die in ihm aufgezählt sind. Verwende eine davon.`
+        : `${kindLabel} '${name}' ist unvollständig. Erzeuge ein Objekt einer Klasse, die '${name}' ${kindLabel === "Das Interface" ? "implementiert" : "erweitert"}.`,
+    jlsRef: "JLS §15.9.1",
+  });
+}
+
+export function diagMissingImplementation(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  method: string,
+  declaredIn: string,
+  /** Two interfaces bring a body for the method, so Java cannot choose. */
+  isConflict: boolean,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J213",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: isConflict
+      ? `'${className}' erbt die Methode '${method}' aus mehreren Interfaces und muss sie selbst festlegen.`
+      : `In der Klasse '${className}' fehlt die Methode '${method}' aus '${declaredIn}'.`,
+    message: isConflict
+      ? `Schreibe die Methode '${method}' in '${className}'. Mit ${declaredIn}.super.${method.replace(/\(.*/, "(...)")} rufst du darin die Fassung aus '${declaredIn}' auf.`
+      : `Schreibe die Methode '${method}' in die Klasse '${className}' oder mache die Klasse 'abstract'.`,
+    jlsRef: "JLS §8.1.1.1",
+  });
+}
+
+export function diagMissingMethodBody(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  methodName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J214",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${methodName}' hat keinen Inhalt.`,
+    message:
+      "Schreibe die Anweisungen in geschweiften Klammern hinter den Kopf der Methode. Nur Methoden mit 'abstract' und Methoden in Interfaces enden mit einem Semikolon.",
+    jlsRef: "JLS §8.4.7",
+  });
+}
+
+export function diagSuperWithoutBody(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  method: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J214",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${method}' hat in '${className}' keinen Inhalt.`,
+    message: "Mit 'super' kannst du nur Methoden aufrufen, die dort schon Anweisungen haben. Lass den Aufruf weg.",
+    jlsRef: "JLS §15.12.3",
+  });
+}
+
+export function diagOverridesNothing(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  method: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J215",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${method}' überschreibt keine andere Methode.`,
+    message: `Keine Oberklasse und kein Interface von '${className}' hat eine Methode '${method}'. Prüfe den Namen und die Parameter oder lass '@Override' weg.`,
+    jlsRef: "JLS §9.6.4.4",
+  });
+}
+
+/** The superclass has no constructor without parameters Java could call by itself. */
+export function diagMissingSuperCall(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  superClassName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J220",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Im Konstruktor von '${className}' fehlt der Aufruf 'super(...)'.`,
+    message: `Die Oberklasse '${superClassName}' hat keinen Konstruktor ohne Parameter. Schreibe 'super(...)' mit passenden Werten als erste Anweisung in den Konstruktor von '${className}'.`,
+    jlsRef: "JLS §8.8.7",
+  });
+}
+
+/** `extends` with an interface or `implements` with a class. */
+export function diagWrongInheritance(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  className: string,
+  superName: string,
+  /** What to write instead; `null` if there is nothing. */
+  keyword: "extends" | "implements" | null,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J211",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${superName}' ist ${keyword === "implements" ? "ein Interface" : "eine Klasse"}, kein${keyword === "implements" ? "e Klasse" : " Interface"}.`,
+    message:
+      keyword === null
+        ? `Ein Interface kann nur andere Interfaces erweitern. Lass '${superName}' hinter 'extends' weg.`
+        : `Schreibe '${className} ${keyword} ${superName}'.`,
+    jlsRef: "JLS §8.1.4",
+  });
+}
+
+export type OverridingProblem =
+  | { readonly kind: "static"; readonly isStatic: boolean }
+  | { readonly kind: "final" }
+  | { readonly kind: "default" }
+  | { readonly kind: "visibility"; readonly needed: string }
+  | { readonly kind: "returnType"; readonly own: string; readonly wanted: string };
+
+function explainOverridingProblem(problem: OverridingProblem, inheritedFrom: string): string {
+  switch (problem.kind) {
+    case "static":
+      return problem.isStatic
+        ? `Hier ist sie 'static', in '${inheritedFrom}' nicht. Lass 'static' weg oder gib ihr einen anderen Namen.`
+        : `In '${inheritedFrom}' ist sie 'static', hier nicht. Gib ihr einen anderen Namen.`;
+    case "final":
+      return `In '${inheritedFrom}' ist sie 'final' und darf nicht ersetzt werden. Gib ihr einen anderen Namen.`;
+    case "default":
+      return "Diese Methode hat jede Klasse schon. Schreibe sie in die Klassen, die das Interface implementieren.";
+    case "visibility":
+      return problem.needed === "package"
+        ? `In '${inheritedFrom}' ist sie nicht 'private'. Lass 'private' weg.`
+        : `In '${inheritedFrom}' ist sie '${problem.needed}'. Schreibe auch hier '${problem.needed}' davor.`;
+    case "returnType":
+      return `In '${inheritedFrom}' liefert sie '${problem.wanted}', hier '${problem.own}'. Beide müssen zusammenpassen.`;
+  }
+}
+
+/** The method stands where an inherited one is expected but does not fit there. */
+export function diagInvalidOverride(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  method: string,
+  className: string,
+  inheritedFrom: string,
+  problem: OverridingProblem,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J216",
+    category: "OVERRIDE_CONTRACT",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Methode '${method}' in '${className}' passt nicht zu der aus '${inheritedFrom}'.`,
+    message: explainOverridingProblem(problem, inheritedFrom),
+    jlsRef: "JLS §8.4.8.3",
+  });
+}
+
+/** `member` like "Das Attribut 'name'". */
+export function diagPrivateMember(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  member: string,
+  className: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J217",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `${member} ist in '${className}' 'private'.`,
+    message: `Nur '${className}' selbst darf darauf zugreifen. Verwende eine Methode von '${className}', die nicht 'private' ist.`,
+    jlsRef: "JLS §6.6.1",
+  });
+}
+
+export function diagAmbiguousField(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  firstClass: string,
+  secondClass: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J218",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' gibt es sowohl in '${firstClass}' als auch in '${secondClass}'.`,
+    message: `Schreibe den Namen davor, den du meinst, zum Beispiel ${secondClass}.${name}.`,
+    jlsRef: "JLS §6.5.6.1",
+  });
+}
+
+export function diagConstantWithoutValue(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  name: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J219",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Der Konstanten '${name}' fehlt ein Wert.`,
+    message: `Felder in einem Interface sind immer Konstanten. Gib gleich einen Wert an, zum Beispiel int ${name} = 10;`,
+    jlsRef: "JLS §9.3.1",
+  });
+}
+
+export function diagInterfaceMethodOnObject(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  interfaceName: string,
+  methodName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J202",
+    category: "UNRESOLVED_SYMBOL",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${methodName}' ist eine statische Methode des Interfaces '${interfaceName}'.`,
+    message: `Rufe sie über das Interface auf: ${interfaceName}.${methodName}(...)`,
+    jlsRef: "JLS §15.12.3",
+  });
+}
+
+/** The left side of an assignment, or the operand of `++` and `--`, cannot store a value. */
+export function diagNotAVariable(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J221",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Diese Stelle kann keinen neuen Wert bekommen.",
+    message:
+      "Nur Variablen, Attribute und Elemente eines Arrays lassen sich ändern. Die Länge eines Arrays und Konstanten wie Math.PI stehen fest.",
+    jlsRef: "JLS §15.26",
+  });
+}
+
+export function diagNotAStatement(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J222",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Das ist ein Wert, aber keine Anweisung.",
+    message: "Speichere den Wert in einer Variablen, gib ihn aus oder lass die Zeile weg.",
+    jlsRef: "JLS §14.8",
+  });
+}
+
+/** `case x` with a value that is only known when the program runs. */
+export function diagFieldTooEarly(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J224",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat hier noch keinen Wert.`,
+    message: `Java setzt die Startwerte einer Klasse von oben nach unten. Schreibe '${name}' weiter nach oben.`,
+    jlsRef: "JLS §8.3.3",
+  });
+}
+
+export function diagStaticFieldInEnum(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J225",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' hat hier noch keinen Wert.`,
+    message: `Java erzeugt die Objekte eines Enums, bevor '${name}' seinen Startwert bekommt. Benutze '${name}' erst in einer Methode.`,
+    jlsRef: "JLS §8.9.2",
+  });
+}
+
+/** A rule of Java about where something may stand, see `structure-rules.ts` and `syntax-rules.ts`. */
+export function diagNotAllowed(
+  uri: FileUri,
+  lineIndex: LineIndex,
+  problem: { readonly span: TextSpan; readonly nodeId: number; readonly headline: string; readonly message: string; readonly jlsRef: string },
+): Diagnostic {
+  return createSemanticDiagnostic({ code: "J226", category: "OTHER", uri, lineIndex, ...problem });
+}
+
+/** `name` belongs to an object that does not exist yet inside of `super(...)` and `this(...)`. */
+export function diagBeforeObjectExists(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J227",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' kannst du hier noch nicht benutzen.`,
+    message:
+      "Java rechnet die Werte in den Klammern von 'super(...)' und 'this(...)' aus, bevor das Objekt fertig ist. Benutze dort nur Parameter, feste Werte und statische Methoden.",
+    jlsRef: "JLS §8.8.7.1",
+  });
+}
+
+export function diagRecursiveConstructor(uri: FileUri, span: TextSpan, lineIndex: LineIndex, className: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J228",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Die Konstruktoren von '${className}' rufen sich endlos gegenseitig auf.`,
+    message: "Mindestens ein Konstruktor muss ohne 'this(...)' auskommen.",
+    jlsRef: "JLS §8.8.7",
+  });
+}
+
+export function diagFinalWithoutValue(uri: FileUri, span: TextSpan, lineIndex: LineIndex, name: string, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J229",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `'${name}' bekommt keinen Wert.`,
+    message: `Ein Feld mit 'final' braucht einen Startwert, oder jeder Konstruktor setzt es, zum Beispiel mit 'this.${name} = ...'.`,
+    jlsRef: "JLS §8.3.1.2",
+  });
+}
+
+export function diagNotEnumConstant(
+  uri: FileUri,
+  span: TextSpan,
+  lineIndex: LineIndex,
+  enumName: string,
+  nodeId?: number,
+): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J223",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: `Hinter 'case' muss eine Konstante von '${enumName}' stehen.`,
+    message: `Erlaubt sind nur die Namen, die in '${enumName}' ganz oben aufgezählt sind. Vergleiche andere Werte mit 'if'.`,
+    jlsRef: "JLS §14.11.1",
+  });
+}
+
+export function diagNotConstant(uri: FileUri, span: TextSpan, lineIndex: LineIndex, nodeId?: number): Diagnostic {
+  return createSemanticDiagnostic({
+    code: "J223",
+    category: "OTHER",
+    uri,
+    span,
+    lineIndex,
+    nodeId,
+    headline: "Hinter 'case' muss ein fester Wert stehen.",
+    message:
+      "Erlaubt sind Zahlen, Zeichen, Texte und Konstanten, zum Beispiel final int GRENZE = 10; Vergleiche veränderliche Werte mit 'if'.",
+    jlsRef: "JLS §14.11.1",
   });
 }
