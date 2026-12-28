@@ -2,6 +2,7 @@ import { pathToFileURL } from "node:url";
 import { loadConfigFromEnv, type BackendConfig } from "./config.js";
 import { createApp } from "./app.js";
 import { assertSeparateBackupDir, startMaintenance } from "./lifecycle/maintenance.js";
+import type { ShutdownReport } from "./lifecycle/shutdown-coordinator.js";
 
 /** Starts the production server; the returned function shuts it down gracefully. */
 export async function startServer(config: BackendConfig): Promise<() => Promise<void>> {
@@ -15,16 +16,16 @@ export async function startServer(config: BackendConfig): Promise<() => Promise<
     log: backend.app.log,
   });
 
-  const close = async (): Promise<void> => {
+  const shutdown = async (): Promise<ShutdownReport> => {
     await maintenance.stop();
-    await backend.close();
+    return backend.shutdownCoordinator.shutdown();
   };
 
   const handleSignal = (signal: NodeJS.Signals) => {
     backend.app.log.info({ signal }, "Received shutdown signal; draining...");
-    void close().then(
-      () => {
-        process.exit(0);
+    void shutdown().then(
+      (report) => {
+        process.exit(report.phases.every((phase) => phase.status === "ok") ? 0 : 1);
       },
       (err: unknown) => {
         backend.app.log.error({ err }, "Error during graceful shutdown");
@@ -40,15 +41,19 @@ export async function startServer(config: BackendConfig): Promise<() => Promise<
     host: config.host,
     port: config.port,
   });
-  return close;
+  return async () => {
+    await shutdown();
+  };
 }
 
 if (
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  void startServer(loadConfigFromEnv(process.env)).catch((err: unknown) => {
+  try {
+    await startServer(loadConfigFromEnv(process.env));
+  } catch (err: unknown) {
     console.error("[backend] Fatal startup error:", err);
     process.exit(1);
-  });
+  }
 }

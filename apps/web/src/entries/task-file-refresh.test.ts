@@ -335,9 +335,25 @@ describe("pickInitialFile", () => {
     ["automata", ["daten.json", "a.automata.json"], "a.automata.json"],
     // All Java files belong together, so the order of the teacher counts.
     ["java", ["Queue.java", "Main.java"], "Queue.java"],
-  ] as const)("starts in the program that „Prüfen“ takes: %s %j", (kind, paths, expected) => {
+    // „Prüfen“ does not exist for web projects: learners start in the page of the preview.
+    ["web", ["style.css", "about.html", "index.html"], "index.html"],
+    ["web", ["level.grid.json", "style.css"], "style.css"],
+  ] as const)("starts in the main program: %s %j", (kind, paths, expected) => {
     const files = paths.map((path) => file(path, path, ""));
     expect(pickInitialFile(files, kind)?.path).toBe(expected);
+  });
+
+  it("continues in a stored web project, which holds all files of the learner, else in a page", () => {
+    const style = file("1", "style.css", "h1 {}");
+    const page = file("2", "index.html", "<h1></h1>");
+    const stored = file("3", "project.web.json", '{ "schema": "oide.web.v1", "files": []');
+    expect(pickInitialFile([style], "web")?.id).toBe("1");
+    expect(pickInitialFile([style, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, page, stored], "web")?.id).toBe("3");
+    // The page the preview starts with.
+    const about = file("4", "about.html", "<h1></h1>");
+    expect(pickInitialFile([about, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, about], "web")?.id).toBe("4");
   });
 });
 

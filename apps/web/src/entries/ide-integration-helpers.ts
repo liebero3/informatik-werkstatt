@@ -1,5 +1,11 @@
 import {
+  hasModuleOptOut,
+  parseWebProjectDocument,
+  serializeWebProjectDocument,
+} from "@oide/edu-modules/meta";
+import {
   isPythonDataFile,
+  isStoredWebProject,
   type CollabParticipant,
   type ModuleKind,
   type WorkspaceFile,
@@ -28,64 +34,17 @@ export function buildPythonDataFiles(
   );
 }
 
-interface RawWebProjectFile {
-  readonly path: string;
-  readonly mimeType: string;
-  readonly content: string;
+/**
+ * Whether the Beamer opt-out is on after an edit led to `source`. HTML, CSS and JavaScript
+ * files carry no mark for it, so the setting of the workspace stays.
+ */
+export function beamerOptOutAfterEdit(kind: ModuleKind, source: string, current: boolean): boolean {
+  return kind === "web" && !isStoredWebProject(source) ? current : hasModuleOptOut(kind, source);
 }
 
-interface RawWebProjectDoc {
-  readonly schema: "oide.web.v1";
-  readonly files: readonly RawWebProjectFile[];
-  readonly entryHtml: string;
-  readonly meta?: Record<string, unknown>;
-}
-
-function tryParseWebProjectDoc(source: string): RawWebProjectDoc | null {
-  const trimmed = source.trim();
-  if (!trimmed.startsWith("{")) {
-    return null;
-  }
+function readWebProject(source: string): ReturnType<typeof parseWebProjectDocument> | null {
   try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      (parsed as { schema?: unknown }).schema !== "oide.web.v1" ||
-      !Array.isArray((parsed as { files?: unknown }).files) ||
-      typeof (parsed as { entryHtml?: unknown }).entryHtml !== "string"
-    ) {
-      return null;
-    }
-    const rawFiles = (parsed as { files: unknown[] }).files;
-    const files: RawWebProjectFile[] = [];
-    for (const entry of rawFiles) {
-      if (
-        typeof entry !== "object" ||
-        entry === null ||
-        typeof (entry as { path?: unknown }).path !== "string" ||
-        typeof (entry as { content?: unknown }).content !== "string"
-      ) {
-        return null;
-      }
-      files.push({
-        path: (entry as { path: string }).path,
-        mimeType:
-          typeof (entry as { mimeType?: unknown }).mimeType === "string"
-            ? (entry as { mimeType: string }).mimeType
-            : "text/plain",
-        content: (entry as { content: string }).content,
-      });
-    }
-    const meta = (parsed as { meta?: unknown }).meta;
-    return {
-      schema: "oide.web.v1",
-      files,
-      entryHtml: (parsed as { entryHtml: string }).entryHtml,
-      ...(typeof meta === "object" && meta !== null
-        ? { meta: meta as Record<string, unknown> }
-        : {}),
-    };
+    return parseWebProjectDocument(source);
   } catch {
     return null;
   }
@@ -120,8 +79,8 @@ export function buildSearchableProjectFiles(
   } = input;
 
   if (moduleKind === "web") {
-    const webDoc = tryParseWebProjectDoc(source);
-    if (webDoc !== null && webDoc.files.length > 0) {
+    const webDoc = readWebProject(source);
+    if (webDoc !== null) {
       const isLocked = workspaceFiles.find((f) => f.id === activeFileId)?.readOnly === true;
       return webDoc.files.map((f) => ({
         path: f.path,
@@ -132,6 +91,16 @@ export function buildSearchableProjectFiles(
     }
   }
 
+  const withLock = (path: string, content: string, readOnly: boolean): SearchableProjectFile => ({
+    path,
+    content,
+    // The web view shows a damaged project, or one next to separate files, read-only.
+    ...(readOnly || (moduleKind === "web" && isStoredWebProject(content))
+      ? { isLocked: true, readOnly: true }
+      : {}),
+    ...(isWorkspaceFrozen ? { readOnly: true } : {}),
+  });
+
   if (workspaceFiles.length > 0) {
     return workspaceFiles
       .filter(
@@ -139,12 +108,9 @@ export function buildSearchableProjectFiles(
           f.hiddenFromStudents !== true &&
           (f as { readonly isHiddenTest?: boolean }).isHiddenTest !== true,
       )
-      .map((f) => ({
-        path: f.path,
-        content: f.id === activeFileId ? source : f.content,
-        ...(f.readOnly === true ? { isLocked: true, readOnly: true } : {}),
-        ...(isWorkspaceFrozen ? { readOnly: true } : {}),
-      }));
+      .map((f) =>
+        withLock(f.path, f.id === activeFileId ? source : f.content, f.readOnly === true),
+      );
   }
 
   if (moduleKind === "java") {
@@ -155,13 +121,25 @@ export function buildSearchableProjectFiles(
     }));
   }
 
-  return [
-    {
-      path: activeFilePath,
-      content: source,
-      ...(isWorkspaceFrozen ? { readOnly: true } : {}),
-    },
-  ];
+  return [withLock(activeFilePath, source, false)];
+}
+
+/**
+ * Why replacing is off, else `null`. Drawings and blocks are stored as JSON and the search sees that
+ * JSON, so replacing text in it could make the document unreadable. Damaged web projects are locked
+ * one by one, see `buildSearchableProjectFiles`.
+ */
+export function replaceBlockedReasonDe(moduleKind: ModuleKind): string | null {
+  switch (moduleKind) {
+    case "blocks":
+      return "Bei Blöcken ist Ersetzen ausgeschaltet. Ändere Werte direkt in den Blöcken.";
+    case "automata":
+      return "Bei Automaten ist Ersetzen ausgeschaltet. Ändere den Automaten direkt in der Zeichnung.";
+    case "struktogramm":
+      return "Bei Struktogrammen ist Ersetzen ausgeschaltet. Ändere Texte direkt im Struktogramm.";
+    default:
+      return null;
+  }
 }
 
 /**
@@ -172,7 +150,7 @@ export function applyUpdatedWebProjectFiles(
   rawSource: string,
   nextFiles: readonly SearchableProjectFile[],
 ): string | null {
-  const doc = tryParseWebProjectDoc(rawSource);
+  const doc = readWebProject(rawSource);
   if (doc === null) {
     return null;
   }
@@ -180,17 +158,10 @@ export function applyUpdatedWebProjectFiles(
   for (const f of nextFiles) {
     contentByPath.set(f.path, f.content);
   }
-  const updatedDoc: RawWebProjectDoc = {
-    schema: doc.schema,
-    entryHtml: doc.entryHtml,
-    ...(doc.meta !== undefined ? { meta: doc.meta } : {}),
-    files: doc.files.map((f) => ({
-      path: f.path,
-      mimeType: f.mimeType,
-      content: contentByPath.get(f.path) ?? f.content,
-    })),
-  };
-  return JSON.stringify(updatedDoc, null, 2);
+  return serializeWebProjectDocument({
+    ...doc,
+    files: doc.files.map((f) => ({ ...f, content: contentByPath.get(f.path) ?? f.content })),
+  });
 }
 
 /**

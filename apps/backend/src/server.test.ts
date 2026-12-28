@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -73,4 +75,36 @@ describe("production server startup", () => {
       await close();
     }
   });
+
+  it("logs failed shutdown phases, saves the other sessions and exits with code 1", async () => {
+    const program = `
+      const [server, config, authority, dataDir] = process.argv.slice(1);
+      const { CollabAuthority } = await import(authority);
+      const flushed = [];
+      CollabAuthority.prototype.flushWorkspace = async (id) => {
+        flushed.push(id);
+        if (id !== 2) throw new Error("ENOSPC: no space left on device");
+      };
+      const drainAll = CollabAuthority.prototype.drainAll;
+      CollabAuthority.prototype.drainAll = function () {
+        for (const id of [1, 2, 3]) this.sessions.set(id, { flushTimer: null });
+        return drainAll.call(this).finally(() => console.log("flushed " + flushed));
+      };
+      const { startServer } = await import(server);
+      const { loadConfigFromEnv } = await import(config);
+      await startServer({ ...loadConfigFromEnv({ OIDE_DATA_DIR: dataDir, OIDE_LOG_LEVEL: "error" }), port: 0 });
+      process.kill(process.pid, "SIGTERM");
+    `;
+    const dist = (file: string) => new URL(`../dist/${file}`, import.meta.url).href;
+    const child = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", program, dist("server.js"), dist("config.js"), dist("realtime/collab-authority.js"), dataDir],
+      { stdio: ["ignore", "pipe", "inherit"], timeout: 25_000, killSignal: "SIGKILL" },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    expect(await once(child, "close")).toEqual([1, null]);
+    expect(output).toContain("flushed 1,2,3");
+    expect(output).toMatch(/"level":50.*flush_dirty_workspaces.*1, 3/);
+  }, 30_000);
 });

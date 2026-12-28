@@ -6,7 +6,7 @@
  * zero `node:*` imports.
  */
 
-import { LineTableBuilder, type FunctionLineTable } from "./line-table.js";
+import { LineTableBuilder, type FunctionLineTable, type SourceStepPoint } from "./line-table.js";
 
 export const ValueTag = {
   UNINIT: 0,
@@ -270,8 +270,8 @@ export class FunctionBuilder {
   }
 
   /** Marks the next instruction as a place where the debugger can stop; see `SourceStepPoint`. */
-  markStep(file: number, line: number, isNextPass: boolean): void {
-    this.lineTable.addStep(this.code.length, file, line, isNextPass);
+  markStep(file: number, line: number, kind: SourceStepPoint["kind"]): void {
+    this.lineTable.addStep(this.code.length, file, line, kind);
   }
 
   /**

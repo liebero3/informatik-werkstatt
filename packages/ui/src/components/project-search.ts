@@ -1,3 +1,9 @@
+import {
+  isEditIntersectingLockedRegions,
+  parseLockedRegions,
+  type LockedRegionRange,
+} from "../editor/locked-regions.js";
+
 export interface SearchableProjectFile {
   readonly path: string;
   readonly content: string;
@@ -28,6 +34,7 @@ export interface ProjectSearchMatch {
   readonly previewBefore: string;
   readonly previewMatch: string;
   readonly previewAfter: string;
+  /** In a locked or read-only file, or in a locked region of an editable file. */
   readonly isLocked: boolean;
 }
 
@@ -84,30 +91,28 @@ const DEFAULT_MAX_REPLACE_PREVIEW_MATCHES = 5000;
 const PREVIEW_BEFORE_CHARS = 36;
 const PREVIEW_AFTER_CHARS = 56;
 
-function isWordChar(ch: string | undefined): boolean {
-  if (ch === undefined || ch.length === 0) {
-    return false;
-  }
-  const code = ch.charCodeAt(0);
-  if (
-    (code >= 48 && code <= 57) || // 0-9
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    code === 95 || // _
-    code === 36 // $
-  ) {
-    return true;
-  }
-  // German umlauts & eszett
-  return (
-    ch === "ä" ||
-    ch === "ö" ||
-    ch === "ü" ||
-    ch === "Ä" ||
-    ch === "Ö" ||
-    ch === "Ü" ||
-    ch === "ß"
-  );
+// Marks belong to words too: "ä" can be stored as "a" plus a combining diaeresis.
+const WORD_CHAR = /[\p{L}\p{N}\p{M}_$]/u;
+
+function isWholeWord(content: string, start: number, end: number): boolean {
+  // Two UTF-16 units contain the whole neighbour, spread splits them into characters.
+  const before = [...content.slice(Math.max(0, start - 2), start)].at(-1) ?? "";
+  const after = [...content.slice(end, end + 2)][0] ?? "";
+  return !WORD_CHAR.test(before) && !WORD_CHAR.test(after);
+}
+
+/**
+ * Lower case with unchanged offsets. "İ" is the only letter that would get longer, so it stays.
+ */
+function toLowerCaseSameLength(text: string): string {
+  return text
+    .split("İ")
+    .map((part) => part.toLowerCase())
+    .join("İ");
+}
+
+function isWholeFileLocked(file: SearchableProjectFile): boolean {
+  return file.isLocked === true || file.readOnly === true;
 }
 
 function selectTargetFiles(
@@ -199,7 +204,7 @@ export function searchProjectFiles(
   const caseSensitive = options.caseSensitive === true;
   const wholeWord = options.wholeWord === true;
   const maxMatches = Math.max(1, options.maxMatches ?? DEFAULT_MAX_MATCHES);
-  const needle = caseSensitive ? query : query.toLowerCase();
+  const needle = caseSensitive ? query : toLowerCaseSameLength(query);
   const targets = selectTargetFiles(files, options);
 
   const matches: ProjectSearchMatch[] = [];
@@ -211,10 +216,11 @@ export function searchProjectFiles(
     if (content.length === 0) {
       continue;
     }
-    const haystack = caseSensitive ? content : content.toLowerCase();
-    const isLocked = file.isLocked === true || file.readOnly === true;
+    const haystack = caseSensitive ? content : toLowerCaseSameLength(content);
+    const isFileLocked = isWholeFileLocked(file);
 
     let lineStarts: number[] | null = null;
+    let lockedRegions: readonly LockedRegionRange[] = [];
     let searchFrom = 0;
 
     while (searchFrom <= haystack.length - needle.length) {
@@ -225,12 +231,8 @@ export function searchProjectFiles(
       const endOffset = idx + needle.length;
       searchFrom = idx + Math.max(1, needle.length);
 
-      if (wholeWord) {
-        const prevChar = idx > 0 ? content[idx - 1] : undefined;
-        const nextChar = endOffset < content.length ? content[endOffset] : undefined;
-        if (isWordChar(prevChar) || isWordChar(nextChar)) {
-          continue;
-        }
+      if (wholeWord && !isWholeWord(content, idx, endOffset)) {
+        continue;
       }
 
       if (matches.length >= maxMatches) {
@@ -240,6 +242,7 @@ export function searchProjectFiles(
 
       if (lineStarts === null) {
         lineStarts = buildLineStarts(content);
+        lockedRegions = parseLockedRegions(content);
       }
 
       const lineIdx = findLineIndex(lineStarts, idx);
@@ -262,7 +265,8 @@ export function searchProjectFiles(
         previewBefore: preview.previewBefore,
         previewMatch: preview.previewMatch,
         previewAfter: preview.previewAfter,
-        isLocked,
+        isLocked:
+          isFileLocked || isEditIntersectingLockedRegions(lockedRegions, idx, endOffset),
       });
     }
 
@@ -283,12 +287,12 @@ function getSkipReasonDe(file: SearchableProjectFile): string {
   if (file.isLocked === true) {
     return "Gesperrte Datei";
   }
-  return "Schreibgeschützt";
+  return file.readOnly === true ? "Schreibgeschützt" : "Gesperrter Bereich";
 }
 
 /**
  * Computes a safe pre-flight replace preview showing exactly which files will change
- * and which locked/read-only files will be skipped (#120).
+ * and which locked/read-only files or locked regions will be skipped (#120).
  */
 export function previewProjectReplace(
   files: readonly SearchableProjectFile[],
@@ -317,9 +321,11 @@ export function previewProjectReplace(
     fileMap.set(file.path, file);
   }
 
-  const countsByPath = new Map<string, number>();
+  const countsByPath = new Map<string, { editable: number; locked: number }>();
   for (const match of searchResult.matches) {
-    countsByPath.set(match.path, (countsByPath.get(match.path) ?? 0) + 1);
+    const counts = countsByPath.get(match.path) ?? { editable: 0, locked: 0 };
+    counts[match.isLocked ? "locked" : "editable"] += 1;
+    countsByPath.set(match.path, counts);
   }
 
   const affectedFiles: ProjectReplaceAffectedFile[] = [];
@@ -327,21 +333,18 @@ export function previewProjectReplace(
   let replaceableMatches = 0;
   let skippedMatches = 0;
 
-  for (const [path, count] of countsByPath.entries()) {
+  for (const [path, { editable, locked }] of countsByPath.entries()) {
     const file = fileMap.get(path);
     if (file === undefined) {
       continue;
     }
-    if (file.isLocked === true || file.readOnly === true) {
-      skippedMatches += count;
-      skippedFiles.push({
-        path,
-        matchCount: count,
-        reasonDe: getSkipReasonDe(file),
-      });
-    } else {
-      replaceableMatches += count;
-      affectedFiles.push({ path, matchCount: count });
+    if (locked > 0) {
+      skippedMatches += locked;
+      skippedFiles.push({ path, matchCount: locked, reasonDe: getSkipReasonDe(file) });
+    }
+    if (editable > 0) {
+      replaceableMatches += editable;
+      affectedFiles.push({ path, matchCount: editable });
     }
   }
 
@@ -362,7 +365,7 @@ export interface ProjectReplaceOptions extends ProjectSearchOptions {
 
 /**
  * Executes project-wide or single-file literal replacement while strictly skipping
- * locked/read-only files and returning a complete one-click undo snapshot (#120).
+ * locked/read-only files and locked regions and returning a complete one-click undo snapshot (#120).
  */
 export function applyProjectReplace(
   files: readonly SearchableProjectFile[],
@@ -401,19 +404,15 @@ export function applyProjectReplace(
   let replacedCount = 0;
 
   for (const file of files) {
-    const fileMatches = matchesByPath.get(file.path);
-    if (fileMatches === undefined || fileMatches.length === 0) {
-      updatedFiles.push(file);
-      continue;
-    }
-    if (file.isLocked === true || file.readOnly === true) {
+    const allMatches = matchesByPath.get(file.path) ?? [];
+    const fileMatches = allMatches.filter((match) => !match.isLocked);
+    const lockedCount = allMatches.length - fileMatches.length;
+    if (lockedCount > 0) {
       skippedFiles.push({
         path: file.path,
-        matchCount: fileMatches.length,
+        matchCount: lockedCount,
         reasonDe: getSkipReasonDe(file),
       });
-      updatedFiles.push(file);
-      continue;
     }
 
     let nextContent = "";
@@ -451,7 +450,7 @@ export function applyProjectReplace(
 /**
  * Restores files from an `undoSnapshot` produced by `applyProjectReplace` (#120),
  * strictly guarding against `canReplace === false` and skipping files that became
- * locked or read-only in the meantime.
+ * locked or read-only or were edited in the meantime, for example by a partner.
  */
 export function applyProjectReplaceUndo(
   files: readonly SearchableProjectFile[],
@@ -479,11 +478,12 @@ export function applyProjectReplaceUndo(
       updatedFiles.push(file);
       continue;
     }
-    if (file.isLocked === true || file.readOnly === true) {
+    const isLocked = isWholeFileLocked(file);
+    if (isLocked || file.content !== entry.nextContent) {
       skippedFiles.push({
         path: file.path,
         matchCount: entry.replacements,
-        reasonDe: getSkipReasonDe(file),
+        reasonDe: isLocked ? getSkipReasonDe(file) : "Inzwischen geändert",
       });
       updatedFiles.push(file);
       continue;

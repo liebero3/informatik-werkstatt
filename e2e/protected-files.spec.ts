@@ -450,6 +450,10 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await result.getByRole("button", { name: "main.py:1" }).click();
     await expect(editorText(page)).toContainText("print(1 / 0)");
 
+    await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
+    await check.click();
+    await expect(result).toContainText("Zu viele Funktionsaufrufe stecken ineinander.");
+
     await typeAndSave(page, "print(1)");
     await check.click();
     await expect(result).toContainText("Nicht bewertet");

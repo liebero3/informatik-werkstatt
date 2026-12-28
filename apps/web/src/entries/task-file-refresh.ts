@@ -1,5 +1,5 @@
 import type { SaveEngine } from "@oide/client-core";
-import { pickMainProgram, type ModuleKind, type WorkspaceFile } from "@oide/contracts";
+import { isStoredWebProject, pickMainProgram, type ModuleKind, type WorkspaceFile } from "@oide/contracts";
 
 /**
  * Brings the open files in line with the server after the teacher changed read-only files of the
@@ -226,7 +226,10 @@ export function findOwnFile(
   const own = files.filter(
     (file) => file.readOnly !== true && file.hiddenFromStudents !== true,
   );
-  return pickMainProgram(moduleKind, own) ?? own[0];
+  // Learners who worked on a stored web project have all their files in there.
+  const storedWebProject =
+    moduleKind === "web" ? own.find((file) => isStoredWebProject(file.content)) : undefined;
+  return storedWebProject ?? pickMainProgram(moduleKind, own) ?? own[0];
 }
 
 /** The file learners start in: read-only files are for reference. */
@@ -253,7 +256,7 @@ export function describeTaskFileChanges(changes: {
   readonly unrescuedPaths: readonly string[];
 }): string | null {
   if (changes.unrescuedPaths.length > 0) {
-    return `${quoteList(changes.unrescuedPaths)} ist jetzt schreibgeschützt. Dein letzter Text ist noch nicht gespeichert. Lass diese Seite offen und wähle unten „Erneut speichern“.`;
+    return `${quoteList(changes.unrescuedPaths)} ist jetzt schreibgeschützt. Dein letzter Text ist noch nicht gespeichert. Lass diese Seite offen und wähle „Erneut speichern“.`;
   }
   const kept = changes.movedAside.map(
     ({ from, to }) => `Dein Text aus „${from}“ liegt jetzt in „${to}“.`,

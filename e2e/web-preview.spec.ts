@@ -64,8 +64,8 @@ async function createProjects(page: Page, scripts: readonly string[]): Promise<s
 
 /**
  * Presses buttons, replaces the text of the open file (steps starting with "type:") and opens
- * projects (steps starting with "/") the way the browser's back button does. The web view stays
- * mounted on the way from a project to the free workshop; between projects it is replaced. Works inside the page because Playwright's own input would wait for a sandbox
+ * projects (steps starting with "/") the way the browser's back button does. The web view is
+ * replaced on the way. Works inside the page because Playwright's own input would wait for a sandbox
  * that an endless loop is blocking.
  */
 async function act(page: Page, ...steps: readonly string[]): Promise<void> {
@@ -253,7 +253,7 @@ test("Web: opening another project or template ends the running page", async ({ 
   await expect(body).toHaveText("Seite");
   await expect(page.getByText(RUN_HINT)).toBeVisible();
 
-  // And for the free workshop with these files, although the web view stays mounted.
+  // And for the free workshop with these files.
   await act(page, FREE_WORKSHOP);
   await replaceFile(page, "index.html", PROJECT_HTML);
   await replaceFile(page, "style.css", "");
@@ -387,8 +387,8 @@ test("Web: an endless loop is not blamed on the project or template opened next"
       ["Vorschau startet neu…", LOOP_HINT],
     );
 
-    // 1. A run that is still pending must not start the JavaScript of the next project, whose
-    // preview works at once because it gets a new iframe.
+    // 1. A run that is still pending must not start the JavaScript of the next project. The free
+    // workshop counts as one too. Their preview works at once because it gets a new iframe.
     await act(page, loopRoute!);
     await expect(body).toHaveText("Seite");
     await act(page, "Ausführen", "Ausführen", betaRoute!);
@@ -396,29 +396,27 @@ test("Web: an endless loop is not blamed on the project or template opened next"
     await expect(body).toHaveText("Seite");
     await page.waitForTimeout(600);
     await expect(body).toHaveText("Seite");
-    expect(await restarts.jsonValue()).toEqual([]);
-
-    // The free workshop keeps the blocked iframe, so its preview has to be restarted.
     await act(page, loopRoute!);
     await expect(body).toHaveText("Seite");
     await act(page, "Ausführen", "Ausführen", FREE_WORKSHOP);
-    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false]);
     await expect(page.getByText("Sandbox bereit")).toBeVisible();
     await expect(innerPreview(page).locator("#toggle-btn")).toBeVisible();
     await expect(page.getByText(RUN_HINT)).toBeVisible();
+    await page.waitForTimeout(600);
+    expect(await restarts.jsonValue()).toEqual([]);
 
-    // 2. The same holds for a template loaded while the loop is blocking.
+    // 2. A template keeps the blocked iframe, so its preview has to be restarted.
     await act(page, loopRoute!);
     await expect(body).toHaveText("Seite");
     await act(page, "Ausführen", "preset", "Vorlage laden");
-    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false, false]);
+    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false]);
     await expect(page.getByText("Sandbox bereit")).toBeVisible();
     await expect(page.getByText(LOOP_HINT)).toHaveCount(0);
 
     // 3. Clicking twice on „Ausführen“ still reports the loop at the first stop.
     await replaceFile(page, "app.js", "while (true) {}");
     await act(page, "Ausführen", "Ausführen");
-    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false, false, true]);
+    await expect.poll(() => restarts.jsonValue(), { timeout: 15_000 }).toEqual([false, true]);
     await expect(page.getByText(LOOP_HINT)).toBeVisible();
   } finally {
     await browser.close();

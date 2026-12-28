@@ -430,12 +430,15 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
 const RUNS_WITHOUT_TESTS_DE = `Dein Programm läuft ohne Fehler. ${NO_TESTS_DE}`;
 const STOPS_WITH_ERROR_DE = "Dein Programm bricht mit einem Fehler ab.";
 
-interface PythonExecution {
-  readonly run: PythonRunResult;
-  readonly stage: HeadlessStage;
+interface PythonOutcome {
+  readonly run: Omit<PythonRunResult, "stagePackets">;
   readonly passed: boolean;
   /** The program stopped after asking for more input than there is. */
   readonly lacksInput: boolean;
+}
+
+interface PythonExecution extends PythonOutcome {
+  readonly stage: HeadlessStage;
 }
 
 function executePython(
@@ -443,7 +446,7 @@ function executePython(
   stdinLines: readonly string[],
 ): PythonExecution {
   let askedForMore = false;
-  const run = runPython(request.source, {
+  const { stagePackets, ...run } = runPython(request.source, {
     trace: false,
     stdinLines,
     onReadLine: () => {
@@ -453,17 +456,20 @@ function executePython(
     ...(request.files !== undefined ? { files: request.files } : {}),
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
   });
-  const stage = new HeadlessStage();
-  for (const pkt of run.stagePackets) {
-    stage.applyBatch(pkt);
-  }
   const passed = run.exitStatus === "ok";
+  const stage = new HeadlessStage();
+  if (passed) {
+    // The drawing of an endless loop is not graded and would only fill the memory of the worker.
+    for (const pkt of stagePackets) {
+      stage.applyBatch(pkt);
+    }
+  }
   return { run, stage, passed, lacksInput: askedForMore && !passed };
 }
 
 function describePythonErrors(
   { filePath }: PythonGradeRequest,
-  run: PythonRunResult,
+  run: PythonOutcome["run"],
 ): UnifiedGraderDiagnostic[] {
   return run.diagnostics.map((d) => ({
     severity: d.severity === "warning" ? "warning" : "error",
@@ -480,9 +486,9 @@ function describePythonErrors(
  */
 function describeErrorsWithHiddenInput(
   request: PythonGradeRequest,
-  executions: readonly PythonExecution[],
+  outcomes: readonly PythonOutcome[],
 ): UnifiedGraderDiagnostic[] {
-  const failed = executions.filter((execution) => !execution.passed);
+  const failed = outcomes.filter((outcome) => !outcome.passed);
   const syntaxError = failed.find(({ run }) => run.exitStatus === "syntax_error");
   if (syntaxError !== undefined) {
     return describePythonErrors(request, syntaxError.run);
@@ -492,9 +498,9 @@ function describeErrorsWithHiddenInput(
     : [
         {
           severity: "error",
-          message: failed.some((execution) => execution.lacksInput)
+          message: failed.some((outcome) => outcome.lacksInput)
             ? "Dein Programm fragt nach mehr Eingaben, als der versteckte Test vorsieht."
-            : "Dein Programm bricht bei einer versteckten Testeingabe ab. Probiere es mit „Ausführen“ und verschiedenen Eingaben aus.",
+            : "Dein Programm bricht bei einer versteckten Testeingabe mit einem Fehler ab oder hört nicht auf (Endlosschleife?). Probiere es mit „Ausführen“ und verschiedenen Eingaben aus.",
         },
       ];
 }
@@ -572,20 +578,21 @@ function checkHiddenAssertion(
 function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
   const assertions = request.hiddenAssertions ?? [];
   const hasHiddenInput = assertions.some((assertion) => assertion.stdinLines !== undefined);
-  // One run for each input, however many assertions share it.
-  const executions = new Map<string, PythonExecution>();
-  const executeWith = (stdinLines: readonly string[] = []): PythonExecution => {
-    const key = JSON.stringify(stdinLines);
-    const execution = executions.get(key) ?? executePython(request, stdinLines);
-    executions.set(key, execution);
-    return execution;
-  };
-
-  const hiddenResults = assertions.flatMap((assertion) =>
-    checkHiddenAssertion(assertion, executeWith(assertion.stdinLines)),
-  );
   // Hidden tests replace visible expectations, so those never meet hidden input.
-  const visible = hasHiddenInput ? undefined : executeWith();
+  const visible = hasHiddenInput ? undefined : executePython(request, []);
+  // One run for each input, however many assertions share it. Its drawing may be large, so it is
+  // checked at once and not kept: together the drawings would fill the memory of the worker.
+  const outcomes: PythonOutcome[] = [];
+  const resultsByAssertion = new Map<PythonHiddenAssertion, UnifiedGraderTestResult[]>();
+  const byInput = Map.groupBy(assertions, ({ stdinLines = [] }) => JSON.stringify(stdinLines));
+  for (const sameInput of byInput.values()) {
+    const { stage, ...outcome } =
+      visible ?? executePython(request, sameInput[0]?.stdinLines ?? []);
+    for (const assertion of sameInput) {
+      resultsByAssertion.set(assertion, checkHiddenAssertion(assertion, { ...outcome, stage }));
+    }
+    outcomes.push(outcome);
+  }
   const elapsedMs = () => Math.max(0, Math.round(performance.now() - startedAt));
   const stdoutField = visible !== undefined ? { stdout: visible.run.stdout } : {};
 
@@ -603,8 +610,8 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
   const diagnostics =
     visible !== undefined
       ? describePythonErrors(request, visible.run)
-      : describeErrorsWithHiddenInput(request, [...executions.values()]);
-  const execPassed = [...executions.values()].every((execution) => execution.passed);
+      : describeErrorsWithHiddenInput(request, outcomes);
+  const execPassed = visible?.passed ?? outcomes.every((outcome) => outcome.passed);
   const rawTests: UnifiedGraderTestResult[] = [
     {
       name: "Python-Ausführung ohne Fehler",
@@ -624,7 +631,7 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
   if (visible !== undefined) {
     rawTests.push(...checkVisibleExpectations(request, visible));
   }
-  rawTests.push(...hiddenResults);
+  rawTests.push(...assertions.flatMap((assertion) => resultsByAssertion.get(assertion) ?? []));
 
   if (rawTests.length === 1) {
     return {
