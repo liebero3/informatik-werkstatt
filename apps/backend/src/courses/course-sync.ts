@@ -21,7 +21,6 @@ import { canManageCourse, hasUnarchivedExam, isCourseStaffRole } from "./assignm
 import {
   parseAssignmentConfig,
   readStarterFiles,
-  type ProtectedFileSyncInput,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
 import { readAssignmentHints } from "./assignment-hints.js";
@@ -196,7 +195,6 @@ interface SyncRun {
   readonly dbManager: DatabaseManager;
   readonly actor: CourseSyncActor;
   readonly request: CourseSyncRequest;
-  readonly readLiveContent: ProtectedFileSyncInput["readLiveContent"];
 }
 
 interface CourseRow {
@@ -381,7 +379,7 @@ function collectProblems<T>(
 }
 
 function runSync(run: SyncRun): CourseSyncResult {
-  const { db, actor, request, readLiveContent } = run;
+  const { db, actor, request } = run;
   assertUsableSlugs(run);
   const { course, action } = syncCourseRow(run);
 
@@ -437,7 +435,6 @@ function runSync(run: SyncRun): CourseSyncResult {
         db,
         existing,
         Object.fromEntries(changes.map((field) => [field, wanted[field]])) as AssignmentPatch,
-        { readLiveContent },
       );
       row = updated.assignment;
       fileChanges.push(...updated.fileChanges);
@@ -523,7 +520,6 @@ export function syncCourse(
   dbManager: DatabaseManager,
   actor: CourseSyncActor,
   request: CourseSyncRequest,
-  options: Pick<ProtectedFileSyncInput, "readLiveContent">,
 ): CourseSyncResult {
   try {
     return dbManager.writeTx((db) => {
@@ -532,7 +528,6 @@ export function syncCourse(
         dbManager,
         actor,
         request,
-        readLiveContent: options.readLiveContent,
       });
       if (request.dryRun) {
         throw new TrialRunRollback(result);

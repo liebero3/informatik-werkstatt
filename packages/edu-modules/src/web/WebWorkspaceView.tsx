@@ -14,6 +14,7 @@ import {
   TerminalIcon,
   TrashIcon,
   type CodeEditorApi,
+  type EditorCollabConfig,
   type WorkbenchInspectorTab,
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
@@ -55,6 +56,8 @@ export interface WebWorkspaceViewProps {
   readonly tabSize?: number;
   /** Optional Zone-4 sandbox bootstrap URL or relative path. @default `resolveSandboxUrl()` */
   readonly sandboxUrl?: string;
+  /** Pair session of the open file; only for separate files, not for a whole project. */
+  readonly collab?: EditorCollabConfig;
   readonly onChange?: (nextSource: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Sandbox Preview & Console into Zone D. */
@@ -447,6 +450,7 @@ export function WebWorkspaceView({
   wordWrap,
   tabSize,
   sandboxUrl = resolveSandboxUrl(),
+  collab,
   onChange,
   onEditorReady,
   onSecondarySlotChange,
@@ -1878,6 +1882,7 @@ export function WebWorkspaceView({
           filePath={effectiveActiveFile.path}
           readOnly={isActiveReadOnly}
           extraExtensions={sizeLimit}
+          {...(collab !== undefined && stored === null ? { collab } : {})}
           ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
           {...(fontSizePx !== undefined ? { fontSizePx } : {})}
           {...(wordWrap !== undefined ? { wordWrap } : {})}

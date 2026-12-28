@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
-import { checkBeamerOptOut } from "./workspaces.js";
+import { checkBeamerOptOut } from "../realtime/beamer-opt-out.js";
 
 function createTestBackend(): { readonly backend: BackendApp; readonly dir: string } {
   const dir = mkdtempSync(path.join(os.tmpdir(), "oide-ws-test-"));

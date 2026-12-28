@@ -199,6 +199,8 @@ export function collabSyncStatusLabelDe(status: CollabSyncStatus): string {
       return "Verbinde neu…";
     case "resyncing":
       return "Gleiche ab…";
+    case "refused":
+      return "Nicht gespeichert";
     case "disconnected":
       return "Getrennt";
   }

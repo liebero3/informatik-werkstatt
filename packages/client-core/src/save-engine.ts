@@ -15,6 +15,7 @@ import type {
   KeepaliveFlushResult,
   KeepaliveItem,
 } from "./keepalive-scheduler.js";
+import type { SharedFiles } from "./shared-files.js";
 
 export const SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS = 1_000 as const;
 export const PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS = 2_500 as const;
@@ -50,6 +51,8 @@ export interface SaveSuccessEvent {
   readonly version: number;
   readonly contentSha256: string;
   readonly showcaseOptOut: boolean;
+  /** Others are working in this workspace right now. */
+  readonly collabActive: boolean;
 }
 
 export interface SaveConflictEvent {
@@ -59,6 +62,8 @@ export interface SaveConflictEvent {
   readonly serverContent: string | undefined;
   readonly serverVersion: number;
   readonly conflictBackupArtifactId: string | undefined;
+  /** Others are working in this workspace right now; joining them merges both texts. */
+  readonly collabActive: boolean;
 }
 
 export interface ExamLateSaveEvent {
@@ -124,6 +129,8 @@ export interface TrackedFileSnapshot {
   readonly workspaceId: string;
   readonly fileId: string;
   readonly content: string;
+  /** The last text the server has confirmed. */
+  readonly savedContent: string;
   readonly expectedVersion: number;
   readonly clientSeq: number;
   readonly dirty: boolean;
@@ -136,6 +143,7 @@ interface InternalFileState {
   readonly workspaceId: string;
   readonly fileId: string;
   content: string;
+  savedContent: string;
   expectedVersion: number;
   clientSeq: number;
   lastCollectedNativeSeq: number | null;
@@ -269,6 +277,7 @@ export class SaveEngine {
   private readonly activeFlushes = new Map<string, Promise<FileSaveResponse | null>>();
   /** Where a dropped file goes on counting, so that late answers to its old saves stay outdated. */
   private readonly droppedSeqs = new Map<string, FileSeqs>();
+  private sharedFiles: SharedFiles | null = null;
   private disposed = false;
 
   constructor(options: SaveEngineOptions) {
@@ -302,6 +311,7 @@ export class SaveEngine {
    * marks late answers of the native app as outdated.
    */
   registerFile(input: RegisterFileInput): void {
+    this.sharedIn(input.workspaceId)?.remove(input.fileId);
     const key = makeFileKey(input.workspaceId, input.fileId);
     const existing = this.files.get(key);
     if (existing !== undefined) {
@@ -312,6 +322,7 @@ export class SaveEngine {
       workspaceId: input.workspaceId,
       fileId: input.fileId,
       content: input.content,
+      savedContent: input.content,
       expectedVersion: input.version,
       ...this.firstSeqs(key),
       dirty: false,
@@ -336,6 +347,7 @@ export class SaveEngine {
   unregisterFile(workspaceIdOrFileId: string, maybeFileId?: string): void {
     const keysToRemove: string[] = [];
     if (maybeFileId !== undefined) {
+      this.sharedIn(workspaceIdOrFileId)?.remove(maybeFileId);
       const key = makeFileKey(workspaceIdOrFileId, maybeFileId);
       if (this.files.has(key)) {
         keysToRemove.push(key);
@@ -378,6 +390,10 @@ export class SaveEngine {
    * switch or snapshot restore.
    */
   resetFiles(workspaceId?: string): void {
+    const shared = this.sharedIn(workspaceId);
+    for (const { fileId } of shared?.list() ?? []) {
+      shared!.remove(fileId);
+    }
     const keysToRemove: string[] = [];
     for (const [key, state] of this.files.entries()) {
       if (workspaceId === undefined || state.workspaceId === workspaceId) {
@@ -406,6 +422,29 @@ export class SaveEngine {
       this.files.delete(key);
       this.activeFlushes.delete(key);
     }
+  }
+
+  /**
+   * Hands the files of `shared` over to a pair session, which must start from their current state
+   * (`getFileState()`); `null` ends that. No save of these files may be running.
+   */
+  setSharedFiles(shared: SharedFiles | null): void {
+    this.sharedFiles = shared;
+    for (const { fileId } of shared?.list() ?? []) {
+      const state = this.files.get(makeFileKey(shared!.workspaceId, fileId));
+      if (state !== undefined) {
+        this.cancelPlannedSave(state);
+        state.dirty = false;
+        state.retryCount = 0;
+        state.lastFailureKind = null;
+      }
+    }
+  }
+
+  private sharedIn(workspaceId: string | undefined): SharedFiles | null {
+    return workspaceId === undefined || this.sharedFiles?.workspaceId === workspaceId
+      ? this.sharedFiles
+      : null;
   }
 
   /**
@@ -452,13 +491,31 @@ export class SaveEngine {
       workspaceId: state.workspaceId,
       fileId: state.fileId,
       content: state.content,
+      savedContent: state.savedContent,
       expectedVersion: state.expectedVersion,
       clientSeq: state.clientSeq,
       dirty: state.dirty,
       inFlight: state.inFlight,
       priority: state.priority,
       lastFailureKind: state.lastFailureKind,
+      ...this.readSharedState(workspaceId, fileId),
     };
+  }
+
+  private readSharedState(
+    workspaceId: string,
+    fileId: string,
+  ): Pick<TrackedFileSnapshot, "content" | "savedContent" | "expectedVersion" | "dirty" | "lastFailureKind"> | null {
+    const file = this.sharedIn(workspaceId)?.get(fileId);
+    return file === undefined
+      ? null
+      : {
+          content: file.content,
+          savedContent: file.savedContent,
+          expectedVersion: file.version,
+          dirty: file.unsent,
+          lastFailureKind: file.failed ? "error" : null,
+        };
   }
 
   /**
@@ -478,7 +535,11 @@ export class SaveEngine {
         return true;
       }
     }
-    return false;
+    return this.hasUnsentSharedText(workspaceId);
+  }
+
+  private hasUnsentSharedText(workspaceId: string | undefined): boolean {
+    return this.sharedIn(workspaceId)?.list().some((file) => file.unsent) ?? false;
   }
 
   /**
@@ -504,7 +565,7 @@ export class SaveEngine {
         return true;
       }
     }
-    return false;
+    return this.hasUnsentSharedText(workspaceId);
   }
 
   /** The most serious failure among the files of a workspace; `null` while none has failed. */
@@ -514,6 +575,9 @@ export class SaveEngine {
         state.workspaceId === workspaceId ? [state.lastFailureKind] : [],
       ),
     );
+    if (this.sharedIn(workspaceId)?.list().some((file) => file.failed)) {
+      kinds.add("error");
+    }
     return (["conflict", "error", "frozen"] as const).find((kind) => kinds.has(kind)) ?? null;
   }
 
@@ -527,6 +591,12 @@ export class SaveEngine {
       return;
     }
 
+    const shared = this.sharedIn(workspaceId);
+    if (shared?.get(fileId) !== undefined) {
+      shared.setText(fileId, content);
+      return;
+    }
+
     const key = makeFileKey(workspaceId, fileId);
     let state = this.files.get(key);
     if (state === undefined) {
@@ -534,6 +604,7 @@ export class SaveEngine {
         workspaceId,
         fileId,
         content,
+        savedContent: "",
         expectedVersion: 0,
         ...this.firstSeqs(key),
         dirty: false,
@@ -649,7 +720,9 @@ export class SaveEngine {
     workspaceId?: string,
     options?: { readonly retryConflicts?: boolean },
   ): Promise<FlushAllResult> {
-    const flushPromises: Array<Promise<FileSaveResponse | null>> = [];
+    const flushPromises: Array<Promise<unknown>> = [
+      Promise.resolve(this.sharedIn(workspaceId)?.flush()),
+    ];
     for (const [key, state] of this.files.entries()) {
       if (workspaceId !== undefined && state.workspaceId !== workspaceId) {
         continue;
@@ -671,7 +744,9 @@ export class SaveEngine {
     }
     await Promise.all(flushPromises);
 
-    const failedFileIds: string[] = [];
+    const failedFileIds: string[] = (this.sharedIn(workspaceId)?.list() ?? [])
+      .filter((file) => file.unsent)
+      .map((file) => file.fileId);
     const conflictFileIds: string[] = [];
     const frozenFileIds: string[] = [];
 
@@ -846,6 +921,7 @@ export class SaveEngine {
       if (matchesLatestLocalEdit && !state.inFlight) {
         this.cancelPlannedSave(state);
         state.dirty = false;
+        state.savedContent = state.content;
         state.staleSeqRetries = 0;
         state.retryCount = 0;
         state.lastFailureKind = null;
@@ -860,6 +936,7 @@ export class SaveEngine {
           version: ack.version,
           contentSha256: ack.contentSha256 ?? "",
           showcaseOptOut: ack.showcaseOptOut ?? false,
+          collabActive: false,
         });
       }
       return;
@@ -879,6 +956,7 @@ export class SaveEngine {
         serverContent: ack.serverContent,
         serverVersion: ack.serverVersion ?? ack.version,
         conflictBackupArtifactId: ack.conflictBackupArtifactId,
+        collabActive: false,
       });
       return;
     }
@@ -974,7 +1052,15 @@ export class SaveEngine {
     const hasConflict = [...this.files.values()].some(
       (state) => state.dirty && state.lastFailureKind === "conflict",
     );
-    if (this.saveNormally([...plan.droppedByBudget, ...failing]) || hasConflict) {
+    const hasUnsentText = this.hasUnsentSharedText(undefined);
+    if (hasUnsentText) {
+      void this.sharedFiles?.flush();
+    }
+    if (
+      this.saveNormally([...plan.droppedByBudget, ...failing]) ||
+      hasConflict ||
+      hasUnsentText
+    ) {
       event.preventDefault();
       // Chrome and Edge before version 119 only ask when returnValue is set.
       (event as BeforeUnloadEvent).returnValue = "unsaved";
@@ -1173,6 +1259,7 @@ export class SaveEngine {
         const outcome = data.outcome;
         if (isSuccessOutcome(outcome)) {
           state.expectedVersion = data.version;
+          state.savedContent = sentContent;
           state.staleSeqRetries = 0;
           state.retryCount = 0;
           state.lastFailureKind = null;
@@ -1193,6 +1280,7 @@ export class SaveEngine {
               version: data.version,
               contentSha256: data.contentSha256,
               showcaseOptOut: data.showcaseOptOut,
+              collabActive: data.collabActive === true,
             });
           if (state.dirty) {
             // Typed since the request was sent, perhaps while the journal was being cleared.
@@ -1242,6 +1330,7 @@ export class SaveEngine {
               serverContent: data.serverContent,
               serverVersion: data.serverVersion ?? data.version,
               conflictBackupArtifactId: data.conflictBackupArtifactId,
+              collabActive: data.collabActive === true,
             });
           break;
         }

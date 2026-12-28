@@ -9,6 +9,7 @@ export * from "./editor/language-extensions.js";
 export * from "./editor/diagnostics-extension.js";
 export * from "./editor/lsp-extension.js";
 export * from "./editor/collab-extension.js";
+export * from "./editor/shared-document.js";
 export * from "./editor/CodeEditorCm6.js";
 export * from "./editor/size-limit.js";
 export * from "./components/Icons.js";

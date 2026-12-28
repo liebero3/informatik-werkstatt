@@ -10,7 +10,6 @@ import {
   type PedagogicalPreset,
 } from "@oide/contracts";
 import { sha256Hex } from "../auth/session-service.js";
-import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
 
 /**
@@ -173,16 +172,12 @@ export interface WorkspaceFileChange {
   readonly workspaceId: number;
   /** False when only hidden tests changed; learners must not be told. */
   readonly visible: boolean;
-  /** Rows whose content or lock changed underneath an open editor. */
-  readonly replacedFileIds: readonly number[];
 }
 
 export interface ProtectedFileSyncInput {
   readonly previousFiles: readonly AssignmentStarterFile[];
   readonly nextFiles: readonly AssignmentStarterFile[];
   readonly assignment: AssignmentFileOwner;
-  /** Text of a file that is being edited together and not saved yet. */
-  readonly readLiveContent?: ((workspaceId: number, fileId: number) => string | undefined) | undefined;
 }
 
 export interface AssignmentFileOwner {
@@ -406,12 +401,10 @@ export function syncProtectedFiles(
     let rows = listFiles.all(workspace.id) as unknown as SyncFileRow[];
     let changed = false;
     let visible = false;
-    const replacedFileIds: number[] = [];
 
     const drop = (row: SyncFileRow): void => {
       deleteFile.run(row.id);
       rows = rows.filter((other) => other !== row);
-      replacedFileIds.push(row.id);
       changed = true;
       visible ||= row.is_hidden_test === 0;
     };
@@ -421,10 +414,6 @@ export function syncProtectedFiles(
       rows = listFiles.all(workspace.id) as unknown as SyncFileRow[];
       changed = true;
       visible ||= fileModeOf(file) !== "hidden";
-    };
-    const currentSha = (row: SyncFileRow): string => {
-      const live = input.readLiveContent?.(workspace.id, row.id);
-      return live === undefined ? row.content_sha256 : sha256Hex(live);
     };
     const moveAside = (row: SyncFileRow): void => {
       const path = backupPathFor(
@@ -465,7 +454,6 @@ export function syncProtectedFiles(
           row.id,
         );
         rows = rows.map((other) => (other === row ? { ...row, is_locked: 0 } : other));
-        replacedFileIds.push(row.id);
         changed = true;
         visible = true;
       } else {
@@ -478,7 +466,7 @@ export function syncProtectedFiles(
       if (row === undefined) {
         continue;
       }
-      if (currentSha(row) === starterSha.get(path)) {
+      if (row.content_sha256 === starterSha.get(path)) {
         drop(row);
       } else {
         moveAside(row);
@@ -491,7 +479,7 @@ export function syncProtectedFiles(
       const untouched =
         isOwn &&
         entry.isHidden === 0 &&
-        [entry.sha256, starterSha.get(entry.path)].includes(currentSha(existing));
+        [entry.sha256, starterSha.get(entry.path)].includes(existing.content_sha256);
       const keepsRow = existing !== undefined && (!isOwn || untouched);
       if (keepsRow && (isOwn || existing.content_sha256 !== entry.sha256)) {
         replaceFile.run(
@@ -503,7 +491,6 @@ export function syncProtectedFiles(
           existing.id,
         );
         rows = rows.map((row) => (row === existing ? { ...existing, is_locked: 1 } : row));
-        replacedFileIds.push(existing.id);
         changed = true;
         visible ||= entry.isHidden === 0;
       }
@@ -520,7 +507,7 @@ export function syncProtectedFiles(
     missingEditableFiles(kind, nextFiles, rows).forEach(insert);
     if (changed) {
       restoreTimestamp.run(workspace.updated_at, workspace.id);
-      changes.push({ workspaceId: workspace.id, visible, replacedFileIds });
+      changes.push({ workspaceId: workspace.id, visible });
     }
   }
   return changes;
@@ -529,15 +516,9 @@ export function syncProtectedFiles(
 /** Tells open editors about replaced files. Call it right after the transaction. */
 export function announceWorkspaceFileChanges(
   changes: readonly WorkspaceFileChange[],
-  targets: { readonly collabAuthority: CollabAuthority; readonly broker: RealtimeBroker },
+  collabAuthority: CollabAuthority,
 ): void {
   for (const change of changes) {
-    targets.collabAuthority.forgetFiles(change.workspaceId, change.replacedFileIds);
-    if (change.visible) {
-      targets.broker.publish(`workspace:${change.workspaceId}`, {
-        type: "workspace.files_changed",
-        workspaceId: String(change.workspaceId),
-      });
-    }
+    collabAuthority.followWorkspace(change.workspaceId, { fileListChanged: change.visible });
   }
 }

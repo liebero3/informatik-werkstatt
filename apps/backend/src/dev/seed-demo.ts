@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ModuleKind, SchoolRole } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
-import { checkBeamerOptOut } from "../routes/workspaces.js";
+import { checkBeamerOptOut } from "../realtime/beamer-opt-out.js";
 
 export interface DevSeedOptions {
   readonly allowDevSeed?: boolean;

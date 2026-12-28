@@ -99,7 +99,7 @@ test("typing still reaches the partner after a resync while the partner's cursor
     await teacher.keyboard.press("ControlOrMeta+End");
     await expect(partnerCursor).toHaveCount(1);
 
-    // One rejected push makes the student's editor load the server state again.
+    // One rejected push makes the student's editor ask the server what it has missed.
     const updatesUrl = `**${API}/workspaces/${workspaceId}/collab/files/*/updates`;
     await student.route(
       updatesUrl,
@@ -111,11 +111,12 @@ test("typing still reaches the partner after a resync while the partner's cursor
         }),
       { times: 1 },
     );
-    const reloaded = student.waitForResponse((res) => res.url().endsWith("/state"));
+    const reloaded = student.waitForResponse((res) => res.url().includes("/state?since="));
     await typeAtEnd(student, "§");
     await reloaded;
-    // The rejected character disappears once the editor shows the server text.
-    await expect.poll(() => editorText(student)).not.toContain("§");
+    // The rejected character stays and is sent again.
+    await expect.poll(() => editorText(teacher)).toContain("§");
+    expect(await editorText(student)).toContain("§");
     await expect(partnerPanel(student)).toContainText("Synchron");
     await expect(partnerCursor).toHaveCount(1);
 

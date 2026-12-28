@@ -10,6 +10,9 @@ import {
   Sha256HexSchema,
 } from "./common.js";
 
+/** Largest file that can be edited together. */
+export const COLLAB_DOC_MAX_BYTES = 262_144 as const;
+
 /**
  * Allowed `fetch`-SSE 2.0 subscription topic patterns.
  */
@@ -80,9 +83,10 @@ export const CollabChangeSetJsonSchema = Type.Array(
     Type.Array(
       Type.Union([
         Type.Integer({ minimum: 0 }),
-        Type.String({ maxLength: 65_536 }),
+        Type.String({ maxLength: COLLAB_DOC_MAX_BYTES }),
       ]),
-      { minItems: 1, maxItems: 512 },
+      // The deleted length and as many lines as the largest document can have.
+      { minItems: 1, maxItems: COLLAB_DOC_MAX_BYTES + 2 },
     ),
   ]),
   { maxItems: 512 },
@@ -102,6 +106,9 @@ export const CollabSerializedUpdateSchema = Type.Object(
 export type CollabSerializedUpdate = Static<typeof CollabSerializedUpdateSchema>;
 
 export const COLLAB_SESSION_NOTE_MAX_LENGTH = 160 as const;
+
+/** One request may carry this many updates; somebody who typed offline sends several requests. */
+export const COLLAB_MAX_UPDATES_PER_PUSH = 256 as const;
 
 /**
  * Active pending keyboard-handover request inside a collaborative session.
@@ -231,6 +238,11 @@ export const CollabFileStateResponseSchema = Type.Object({
   version: Type.Integer({ minimum: 0 }),
   content: Type.String(),
   contentSha256: Sha256HexSchema,
+  /**
+   * Only for `?since=<version>`: everything that changed after that version. Missing if the server
+   * no longer knows all of it; then the client compares its text with `content`.
+   */
+  updates: Type.Optional(Type.Array(CollabSerializedUpdateSchema)),
   participants: Type.Array(CollabParticipantSchema),
   pendingHandover: Type.Optional(CollabHandoverRequestStateSchema),
   sessionNote: Type.Optional(
@@ -246,7 +258,7 @@ export const CollabPushUpdatesRequestSchema = Type.Object(
     version: Type.Integer({ minimum: 0 }),
     updates: Type.Array(CollabSerializedUpdateSchema, {
       minItems: 1,
-      maxItems: 64,
+      maxItems: COLLAB_MAX_UPDATES_PER_PUSH,
     }),
   },
   { additionalProperties: false },
@@ -290,7 +302,10 @@ export const RealtimeEventSchema = Type.Union([
     contentSha256: Sha256HexSchema,
     clientSessionId: Type.Optional(Type.String({ minLength: 1 })),
   }),
-  /** The teacher changed protected files of the assignment; clients reload the workspace. */
+  /**
+   * Files were added, renamed, removed, locked or replaced by the teacher or a partner; clients
+   * reload the workspace.
+   */
   Type.Object(
     {
       type: Type.Literal("workspace.files_changed"),
@@ -304,7 +319,8 @@ export const RealtimeEventSchema = Type.Union([
       workspaceId: Type.String({ minLength: 1 }),
       fileId: Type.String({ minLength: 1 }),
       version: Type.Integer({ minimum: 0 }),
-      updates: Type.Array(CollabSerializedUpdateSchema, { minItems: 1 }),
+      /** Empty if they are too large for an event; then the client asks for them. */
+      updates: Type.Array(CollabSerializedUpdateSchema),
     },
     { additionalProperties: false },
   ),

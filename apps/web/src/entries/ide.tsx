@@ -5,10 +5,7 @@ import {
   OIDE_API_PREFIX,
   isStoredWebProject,
   type AssignmentSummary,
-  type CollabHandoverRequestState,
-  type CollabParticipant,
   type CollabRole,
-  type CollabSerializedUpdate,
   type CourseSummary,
   type EnvSummary,
   type ModuleKind,
@@ -77,7 +74,6 @@ import {
   type ProjectReplaceExecution,
   type ProjectSearchMatch,
   type ProjectSearchModalProps,
-  type RemoteCollaboratorCursor,
   type SearchableProjectFile,
   type TaskStep,
   type WorkbenchDrawerView,
@@ -163,10 +159,16 @@ import type {
   CollabClient,
   CollabEditorLocation,
   CollabPresenceEvent,
-  CollabSyncStatus,
   FollowState,
-  filterIncomingCollabUpdates,
 } from "./collab-client.js";
+import {
+  canShareFiles,
+  describeSharedSaveState,
+  handBackFiles,
+  isFinalRefusal,
+  takeOverFiles,
+  type ActiveCollabSession,
+} from "./collab-session.js";
 import {
   applyUpdatedWebProjectFiles,
   beamerOptOutAfterEdit,
@@ -237,12 +239,6 @@ interface MissingAssignment {
   readonly recheckedAt: Date | null;
 }
 
-const COLLAB_SUPPORTED_MODULES: ReadonlySet<ModuleKind> = new Set([
-  "java",
-  "python",
-  "sql",
-]);
-
 /** Okabe-Ito colorblind-safe 8-slot stroke palette for collaborator dots (keeps collab-extension lazy). */
 const COLLAB_DOT_COLORS: readonly string[] = [
   "#0072B2",
@@ -272,21 +268,6 @@ function collabRoleLabelDe(role: CollabRole): string {
     case "teacher_guest":
       return "Lehrkraft";
   }
-}
-
-interface ActiveCollabSession {
-  readonly workspaceId: string;
-  readonly fileId: string;
-  readonly clientId: string;
-  readonly startVersion: number;
-  readonly latestVersion: number;
-  readonly resyncNonce: number;
-  readonly role: CollabRole;
-  readonly participants: readonly CollabParticipant[];
-  readonly hasTeacherGuest: boolean;
-  readonly pendingHandover: CollabHandoverRequestState | null;
-  readonly sessionNote: string;
-  readonly syncStatus: CollabSyncStatus;
 }
 
 /** Why an assignment could not be opened, in words for learners. */
@@ -548,8 +529,10 @@ const HELP_TOPICS: readonly { readonly id: HelpTopicTag; readonly label: string 
 
 const COLLAB_UNSAVED_MESSAGE =
   "Es ist noch nicht alles gespeichert. Versuche es noch einmal, sobald „Gespeichert“ angezeigt wird.";
+const COLLAB_UNSUPPORTED_MESSAGE =
+  "Diese Aufgabe kann nur eine Person zur selben Zeit bearbeiten. Das gilt für Blöcke, Automaten, Struktogramme und ältere Web-Projekte. Arbeitet an einem Bildschirm oder wechselt euch ab.";
 
-/** How long leaving a workspace waits for its last changes to be saved before it asks. */
+/** How long leaving a workspace or a pair session waits for the last changes to be saved. */
 const LEAVE_SAVE_TIMEOUT_MS = 3_000;
 
 function saveIndicatorLabel(state: SaveIndicatorState): string {
@@ -891,12 +874,17 @@ function IdeApp() {
   const collabClientRef = useRef<CollabClient | null>(null);
   const collabClientModuleRef = useRef<typeof CollabClientModule | null>(null);
   const collabReceiverRef = useRef<CollabEditorReceiver | null>(null);
-  const collabFilterUpdatesRef = useRef<typeof filterIncomingCollabUpdates | null>(null);
   const collabSessionRef = useRef<ActiveCollabSession | null>(null);
   collabSessionRef.current = collabSession;
-  const remoteCursorsMapRef = useRef<Map<string, RemoteCollaboratorCursor>>(new Map());
+  /** The last known position of everybody else, in whichever file. */
+  const remotePresenceRef = useRef<Map<string, CollabPresenceEvent>>(new Map());
   const collabLifecycleGenRef = useRef<number>(0);
-  const collabTransitioningFileIdRef = useRef<string | null>(null);
+  const collabJoinRef = useRef<Promise<boolean> | null>(null);
+  /** Joins if others are at work here. Resolves to `false` if this person works alone. */
+  const joinRunningCollabRef = useRef<() => Promise<boolean>>(async () => false);
+  /** Workspace in which the session was ended here on purpose, or could not be joined by itself. */
+  const soloWorkspaceIdRef = useRef<string | null>(null);
+  const missingFollowFileIdRef = useRef<string | null>(null);
   const autoJoinedCollabKeyRef = useRef<string | null>(null);
   const collabCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sourceRef = useRef<string>(source);
@@ -1093,13 +1081,23 @@ function IdeApp() {
           }
           setBeamerOptOut(evt.showcaseOptOut);
           setSaveState("saved");
+          if (evt.collabActive) {
+            void joinRunningCollabRef.current();
+          }
         },
         onConflict: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
             return;
           }
           setSaveState("conflict");
-          reportSaveConflict(evt);
+          // The session merges both texts, so nobody has to choose.
+          void (evt.collabActive ? joinRunningCollabRef.current() : Promise.resolve(false)).then(
+            (isJoined) => {
+              if (!isJoined && evt.workspaceId === activeWorkspaceIdRef.current) {
+                reportSaveConflict(evt);
+              }
+            },
+          );
         },
         onExamLateSave: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
@@ -1854,6 +1852,12 @@ function IdeApp() {
       const active =
         files.find((f) => f.id === activeId) ?? pickInitialFile(files, moduleKindRef.current);
       const isAdopted = adopted.some((f) => f.id === active?.id);
+      const gone = workspaceFilesRef.current.find((f) => f.id === activeId);
+      if (gone !== undefined && active !== null && active.id !== activeId) {
+        // Whoever is typing must not go on in the other file without noticing.
+        document.activeElement?.closest<HTMLElement>(".cm-content")?.blur();
+        setTaskFileNotice(`„${gone.path}“ wurde gelöscht. Jetzt ist „${active.path}“ geöffnet.`);
+      }
       workspaceFilesRef.current = files;
       setWorkspaceFiles(files);
       if (active !== null) {
@@ -1863,19 +1867,6 @@ function IdeApp() {
           sourceRef.current = active.content;
           setSource(active.content);
         }
-      }
-      const sharedFile = adopted.find((f) => f.id === collabSessionRef.current?.fileId);
-      if (sharedFile !== undefined) {
-        setCollabSession((prev) =>
-          prev !== null && prev.fileId === sharedFile.id
-            ? {
-                ...prev,
-                startVersion: sharedFile.version,
-                latestVersion: sharedFile.version,
-                resyncNonce: prev.resyncNonce + 1,
-              }
-            : prev,
-        );
       }
     },
     [],
@@ -1904,10 +1895,33 @@ function IdeApp() {
     [showWorkspaceFiles],
   );
 
-  // Fetches read-only files the teacher changed while this workspace was open (#186).
+  /** Brings files that are new, or were changed by others, into the running pair session. */
+  const shareFiles = useCallback(
+    async (files: readonly WorkspaceFile[]): Promise<void> => {
+      const client = collabClientRef.current;
+      if (client === null || collabSessionRef.current === null) {
+        return;
+      }
+      const held = files.some((file) => client.files.isMissing(file))
+        ? await takeOverFiles(saveEngine, client.workspaceId, () => workspaceFilesRef.current)
+        : [];
+      if (collabClientRef.current !== client) {
+        return;
+      }
+      client.files.update(files, held, activeFileIdRef.current);
+      saveEngine.setSharedFiles(client.files);
+      // The open file may only now have a shared document.
+      setCollabSession((prev) => (prev === null ? prev : { ...prev }));
+    },
+    [saveEngine],
+  );
+
+  // Fetches files the teacher or a partner changed while this workspace was open (#186).
   const refreshTaskFiles = useCallback(async (): Promise<void> => {
     const wsId = activeWorkspaceIdRef.current;
-    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
+    const canChange =
+      activeWorkspace?.assignmentId !== undefined || collabClientRef.current !== null;
+    if (wsId === null || !canChange || hasActiveExamSession) {
       return;
     }
     const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
@@ -1940,7 +1954,8 @@ function IdeApp() {
     if (notice !== null) {
       setTaskFileNotice(notice);
     }
-  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine, showWorkspaceFiles]);
+    await shareFiles(detail.files);
+  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine, shareFiles, showWorkspaceFiles]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
   const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -2459,16 +2474,8 @@ function IdeApp() {
         setWorkspaceFiles((prev) =>
           prev.map((f) => (f.id === activeFile.id ? { ...f, content: nextValue } : f)),
         );
-        const activeCollab = collabSessionRef.current;
-        const isCollabActiveForFile =
-          activeCollab !== null &&
-          activeCollab.workspaceId === activeWorkspace.id &&
-          (activeCollab.fileId === activeFile.id ||
-            collabTransitioningFileIdRef.current === activeFile.id);
-        if (!isCollabActiveForFile) {
-          setSaveState("saving");
-          saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
-        }
+        setSaveState("saving");
+        saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
       } else if (moduleKind === "java") {
         const nextFiles = guestJavaFilesRef.current.map((f) =>
           f.path === activeFilePath ? { ...f, content: nextValue } : f,
@@ -2497,13 +2504,7 @@ function IdeApp() {
       setWorkspaceFiles((prev) =>
         prev.map((f) => (f.id === activeFile.id ? { ...f, content: updated } : f)),
       );
-      const activeCollab = collabSessionRef.current;
-      const isCollabActiveForFile =
-        activeCollab !== null &&
-        activeCollab.workspaceId === activeWorkspace.id &&
-        (activeCollab.fileId === activeFile.id ||
-          collabTransitioningFileIdRef.current === activeFile.id);
-      if (!isCollabActiveForFile && updated !== source) {
+      if (updated !== source) {
         setSaveState("saving");
         saveEngine.markDirty(activeWorkspace.id, activeFile.id, updated);
       }
@@ -2529,47 +2530,36 @@ function IdeApp() {
   }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, moduleKind, saveEngine, saveFreeDraft, source]);
 
   // Realtime Pair Programming eligibility & lifecycle (#75)
-  const canUseCollab =
+  const isCollabAllowed =
     principal !== null &&
     activeWorkspace !== null &&
     activeFile !== null &&
     !hasActiveExamSession &&
     !isExamMode &&
-    !activeWorkspace.frozen &&
-    COLLAB_SUPPORTED_MODULES.has(moduleKind);
+    !activeWorkspace.frozen;
+  const hasShareableFiles = canShareFiles(moduleKind, workspaceFiles);
+  const canUseCollab = isCollabAllowed && hasShareableFiles;
 
   const teardownCollabSession = useCallback(
     async (notice: string | null = null): Promise<void> => {
       collabLifecycleGenRef.current += 1;
-      collabTransitioningFileIdRef.current = null;
       if (collabCopyTimerRef.current !== null) {
         clearTimeout(collabCopyTimerRef.current);
         collabCopyTimerRef.current = null;
       }
-      const prevSession = collabSessionRef.current;
       const client = collabClientRef.current;
       collabClientRef.current = null;
       collabSessionRef.current = null;
       collabLocalLocationRef.current = null;
-      remoteCursorsMapRef.current.clear();
+      remotePresenceRef.current.clear();
       collabReceiverRef.current?.setRemoteCursors([]);
 
-      if (
-        prevSession !== null &&
-        activeWorkspaceIdRef.current === prevSession.workspaceId
-      ) {
-        // Re-baseline SaveEngine ONLY if the same workspace is still active,
-        // so subsequent solo edits never hit an OCC 409 conflict.
-        const latestContent =
-          workspaceFilesRef.current.find((f) => f.id === prevSession.fileId)
-            ?.content ?? sourceRef.current;
-        saveEngine.registerFile({
-          workspaceId: prevSession.workspaceId,
-          fileId: prevSession.fileId,
-          content: latestContent,
-          version: prevSession.latestVersion,
-          priority: "practice_code",
-        });
+      if (client !== null) {
+        if (activeWorkspaceIdRef.current === client.workspaceId) {
+          handBackFiles(saveEngine, client.files);
+        } else {
+          saveEngine.setSharedFiles(null);
+        }
       }
 
       setCollabSession(null);
@@ -2594,87 +2584,123 @@ function IdeApp() {
     [saveEngine],
   );
 
-  const handleJoinCollab = useCallback(async () => {
+  /** Shows the cursors of those who are in the open file. */
+  const showRemoteCursors = useCallback(() => {
+    collabReceiverRef.current?.setRemoteCursors(
+      [...remotePresenceRef.current.values()].filter(
+        (presence) => presence.fileId === activeFileIdRef.current,
+      ),
+    );
+  }, []);
+
+  const navigateToCollabLocation = useCallback(
+    (target: {
+      readonly fileId: string;
+      readonly line?: number;
+      readonly column?: number;
+    }) => {
+      const targetFile = workspaceFilesRef.current.find((f) => f.id === target.fileId);
+      if (targetFile === undefined) {
+        // The partner has just created it, or it is not meant for this person: ask only once.
+        if (missingFollowFileIdRef.current !== target.fileId) {
+          missingFollowFileIdRef.current = target.fileId;
+          void refreshTaskFilesRef.current().then(() => {
+            if (workspaceFilesRef.current.some((f) => f.id === target.fileId)) {
+              missingFollowFileIdRef.current = null;
+              navigateToCollabLocation(target);
+            }
+          });
+        }
+        return;
+      }
+      collabProgrammaticJumpUntilRef.current = Date.now() + 300;
+      const targetLine = target.line ?? 1;
+      const targetCol = target.column ?? 1;
+      if (targetFile.id !== activeFileIdRef.current) {
+        pendingDiagnosticJumpRef.current = {
+          path: targetFile.path,
+          line: targetLine,
+          column: targetCol,
+        };
+        setActiveFileId(targetFile.id);
+        setActiveFilePath(targetFile.path);
+        setSource(targetFile.content);
+        return;
+      }
+      editorApiRef.current?.jumpToPosition(targetLine, targetCol, { focus: false });
+    },
+    [],
+  );
+
+  const startCollab = async (isAutomatic: boolean): Promise<boolean> => {
     if (
       !canUseCollab ||
       principal === null ||
       activeWorkspace === null ||
-      activeFile === null ||
       collabClientRef.current !== null
     ) {
-      return;
+      return false;
     }
 
     const targetWsId = activeWorkspace.id;
-    const targetFileId = activeFile.id;
     const gen = ++collabLifecycleGenRef.current;
+    /** The session was ended, or another task was opened, since this attempt began. */
+    const isOutdated = () =>
+      collabLifecycleGenRef.current !== gen || activeWorkspaceIdRef.current !== targetWsId;
+    const updateSession = (changes: Partial<ActiveCollabSession>) => {
+      if (!isOutdated()) {
+        setCollabSession((prev) => (prev !== null ? { ...prev, ...changes } : prev));
+      }
+    };
     setCollabBusy(true);
     setCollabNotice(null);
 
-    try {
-      // Flush any pending solo SaveEngine edits before handing authority to CollabAuthority.
-      const saved = await saveEngine.flushAll(targetWsId).catch(() => null);
-      if (
-        collabLifecycleGenRef.current !== gen ||
-        activeWorkspaceIdRef.current !== targetWsId
-      ) {
-        return;
-      }
-      // A solo save that is still due would later overwrite the shared text.
-      if (saved?.ok !== true) {
-        throw new Error(COLLAB_UNSAVED_MESSAGE);
-      }
-      const savedSeq = saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq;
-
+    const begin = async (): Promise<boolean> => {
       // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
       const collabMod = await import("./collab-client.js");
-      const { CollabClient, filterIncomingCollabUpdates } = collabMod;
       collabClientModuleRef.current = collabMod;
-      collabFilterUpdatesRef.current = filterIncomingCollabUpdates;
-      if (
-        collabLifecycleGenRef.current !== gen ||
-        activeWorkspaceIdRef.current !== targetWsId
-      ) {
-        return;
+      const heldFiles = await takeOverFiles(
+        saveEngine,
+        targetWsId,
+        () => workspaceFilesRef.current,
+      );
+      if (isOutdated()) {
+        return false;
+      }
+      if (saveEngine.getFailureKind(targetWsId) === "error") {
+        throw new Error(COLLAB_UNSAVED_MESSAGE);
       }
 
-      const client = new CollabClient({
+      const client = new collabMod.CollabClient({
         workspaceId: targetWsId,
         selfUserId: principal.userId,
         apiFetch,
         authClient,
+        heldFiles,
+        journal: dirtyJournal,
+        onFileTextChange: (fileId, content) => {
+          if (isOutdated()) {
+            return;
+          }
+          setWorkspaceFiles((prev) =>
+            prev.map((f) => (f.id === fileId ? { ...f, content } : f)),
+          );
+          if (fileId === activeFileIdRef.current) {
+            setSource(content);
+          }
+        },
         onParticipantsChange: (participants, hasTeacherGuest) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
+          if (isOutdated()) {
             return;
           }
           const participantIds = new Set(participants.map((p) => p.userId));
-          let cursorsChanged = false;
-          for (const uid of Array.from(remoteCursorsMapRef.current.keys())) {
+          for (const uid of Array.from(remotePresenceRef.current.keys())) {
             if (!participantIds.has(uid)) {
-              remoteCursorsMapRef.current.delete(uid);
-              cursorsChanged = true;
+              remotePresenceRef.current.delete(uid);
             }
           }
-          if (cursorsChanged) {
-            collabReceiverRef.current?.setRemoteCursors(
-              Array.from(remoteCursorsMapRef.current.values()),
-            );
-          }
-          setCollabPartnerLocations((prev) => {
-            let changed = false;
-            const next: Record<string, CollabPresenceEvent> = {};
-            for (const [uid, loc] of Object.entries(prev)) {
-              if (participantIds.has(uid)) {
-                next[uid] = loc;
-              } else {
-                changed = true;
-              }
-            }
-            return changed ? next : prev;
-          });
+          showRemoteCursors();
+          setCollabPartnerLocations(Object.fromEntries(remotePresenceRef.current));
           setCollabFollowState((prev) => {
             if (prev.targetUserId !== null && !participantIds.has(prev.targetUserId)) {
               return collabMod.stopFollowing(prev);
@@ -2684,341 +2710,145 @@ function IdeApp() {
           const selfEntry = participants.find(
             (p) => p.userId === principal.userId,
           );
-          setCollabSession((prev) =>
-            prev !== null && prev.workspaceId === targetWsId
-              ? {
-                  ...prev,
-                  role: selfEntry?.role ?? prev.role,
-                  participants,
-                  hasTeacherGuest,
-                }
-              : prev,
-          );
-        },
-        onRemoteUpdates: (evt) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
-            return;
-          }
-          const current = collabSessionRef.current;
-          if (current === null || current.fileId !== evt.fileId) {
-            return;
-          }
-          const receiver = collabReceiverRef.current;
-          if (receiver === null) {
-            return;
-          }
-          const syncedVersion = receiver.getSyncedVersion();
-          const decision = filterIncomingCollabUpdates(
-            syncedVersion,
-            evt.version,
-            evt.updates,
-          );
-          if (decision.kind === "already_applied") {
-            return;
-          }
-
-          const triggerResync = () => {
-            void client
-              .fetchFileState(evt.fileId)
-              .then((state) => {
-                if (
-                  collabLifecycleGenRef.current !== gen ||
-                  collabClientRef.current !== client ||
-                  activeWorkspaceIdRef.current !== targetWsId
-                ) {
-                  return;
-                }
-                setSource(state.content);
-                setWorkspaceFiles((prev) =>
-                  prev.map((f) =>
-                    f.id === state.fileId
-                      ? { ...f, content: state.content, version: state.version }
-                      : f,
-                  ),
-                );
-                setCollabSession((prev) =>
-                  prev !== null && prev.fileId === state.fileId
-                    ? {
-                        ...prev,
-                        startVersion: state.version,
-                        latestVersion: state.version,
-                        resyncNonce: prev.resyncNonce + 1,
-                        participants: state.participants,
-                        hasTeacherGuest: state.participants.some(
-                          (p) => p.role === "teacher_guest",
-                        ),
-                      }
-                    : prev,
-                );
-              })
-              .catch(() => {});
-          };
-
-          if (decision.kind === "gap") {
-            triggerResync();
-            return;
-          }
-
-          const applied = receiver.applyRemoteUpdates(decision.updates);
-          if (!applied) {
-            triggerResync();
-            return;
-          }
-          setCollabSession((prev) =>
-            prev !== null && prev.fileId === evt.fileId
-              ? {
-                  ...prev,
-                  latestVersion: Math.max(prev.latestVersion, evt.version),
-                }
-              : prev,
-          );
+          updateSession({
+            ...(selfEntry !== undefined ? { role: selfEntry.role } : {}),
+            participants,
+            hasTeacherGuest,
+          });
         },
         onPresence: (evt) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
+          if (isOutdated() || evt.userId === principal.userId) {
             return;
           }
-          if (evt.userId === principal.userId) {
-            return;
-          }
-          setCollabPartnerLocations((prev) => ({
-            ...prev,
-            [evt.userId]: evt,
-          }));
-          const current = collabSessionRef.current;
-          if (current !== null && current.fileId === evt.fileId) {
-            remoteCursorsMapRef.current.set(evt.userId, {
-              userId: evt.userId,
-              displayName: evt.displayName,
-              role: evt.role,
-              colorSlot: evt.colorSlot,
-              anchor: evt.anchor,
-              head: evt.head,
-            });
-            collabReceiverRef.current?.setRemoteCursors(
-              Array.from(remoteCursorsMapRef.current.values()),
-            );
-          }
+          remotePresenceRef.current.set(evt.userId, evt);
+          showRemoteCursors();
+          setCollabPartnerLocations(Object.fromEntries(remotePresenceRef.current));
           // Voluntary follow (#128): NEVER jump on mere presence unless explicitly following this user.
           const followTarget = collabMod.resolveFollowTargetOnPresence(
             collabFollowStateRef.current,
             evt,
           );
           if (followTarget !== null) {
-            collabProgrammaticJumpUntilRef.current = Date.now() + 300;
-            const targetFile = workspaceFilesRef.current.find(
-              (f) =>
-                f.id === followTarget.fileId ||
-                (followTarget.filePath !== undefined && f.path === followTarget.filePath),
-            );
-            const targetLine = followTarget.line ?? 1;
-            const targetCol = followTarget.column ?? 1;
-            if (targetFile !== undefined && targetFile.id !== activeFileIdRef.current) {
-              pendingDiagnosticJumpRef.current = {
-                path: targetFile.path,
-                line: targetLine,
-                column: targetCol,
-              };
-              setActiveFileId(targetFile.id);
-              setActiveFilePath(targetFile.path);
-              setSource(targetFile.content);
-            } else {
-              editorApiRef.current?.jumpToPosition(targetLine, targetCol, { focus: false });
-            }
+            navigateToCollabLocation(followTarget);
           }
         },
-        onHandoverChange: (pendingHandover) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
-            return;
+        onHandoverChange: (pendingHandover) => updateSession({ pendingHandover }),
+        onSessionNoteChange: (sessionNote) => {
+          updateSession({ sessionNote });
+          if (!isOutdated()) {
+            setCollabSessionNoteDraft(sessionNote);
           }
-          setCollabSession((prev) =>
-            prev !== null && prev.workspaceId === targetWsId
-              ? { ...prev, pendingHandover }
-              : prev,
-          );
         },
-        onSessionNoteChange: (note) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
-            return;
-          }
-          setCollabSession((prev) =>
-            prev !== null && prev.workspaceId === targetWsId
-              ? { ...prev, sessionNote: note }
-              : prev,
-          );
-          setCollabSessionNoteDraft(note);
-        },
-        onSyncStatusChange: (syncStatus) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
-            return;
-          }
-          setCollabSession((prev) =>
-            prev !== null && prev.workspaceId === targetWsId
-              ? { ...prev, syncStatus }
-              : prev,
-          );
-        },
-        onResync: (state) => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client ||
-            activeWorkspaceIdRef.current !== targetWsId
-          ) {
-            return;
-          }
-          setSource(state.content);
-          setWorkspaceFiles((prev) =>
-            prev.map((f) =>
-              f.id === state.fileId
-                ? { ...f, content: state.content, version: state.version }
-                : f,
-            ),
-          );
-          setCollabSession((prev) =>
-            prev !== null && prev.workspaceId === state.workspaceId
-              ? {
-                  ...prev,
-                  fileId: state.fileId,
-                  startVersion: state.version,
-                  latestVersion: state.version,
-                  resyncNonce: prev.resyncNonce + 1,
-                  participants: state.participants,
-                  hasTeacherGuest: state.participants.some(
-                    (p) => p.role === "teacher_guest",
-                  ),
-                }
-              : prev,
-          );
-        },
+        onSyncStatusChange: (syncStatus, filesState) => updateSession({ syncStatus, filesState }),
         onFilesChanged: () => {
-          if (collabLifecycleGenRef.current === gen) {
+          if (!isOutdated()) {
             void refreshTaskFilesRef.current();
           }
         },
-        onEvicted: () => {
-          if (
-            collabLifecycleGenRef.current !== gen ||
-            collabClientRef.current !== client
-          ) {
-            return;
+        onBeamerOptOut: (optedOut) => {
+          if (!isOutdated()) {
+            setBeamerOptOut(optedOut);
           }
-          void teardownCollabSession(
-            "Partnerarbeit wurde beendet (Verbindung getrennt).",
-          );
+        },
+        onEvicted: () => {
+          if (!isOutdated()) {
+            void teardownCollabSession(
+              "Partnerarbeit wurde beendet (Verbindung getrennt).",
+            );
+          }
         },
       });
 
+      // From here on the session keeps what is typed and merges it with the text of the others.
       collabClientRef.current = client;
+      saveEngine.setSharedFiles(client.files);
       const joined = await client.join();
-      if (
-        collabLifecycleGenRef.current !== gen ||
-        collabClientRef.current !== client ||
-        activeWorkspaceIdRef.current !== targetWsId
-      ) {
-        void client.destroy().catch(() => {});
-        return;
-      }
-
-      const fileState = await client.fetchFileState(targetFileId);
-      if (
-        collabLifecycleGenRef.current !== gen ||
-        collabClientRef.current !== client ||
-        activeWorkspaceIdRef.current !== targetWsId
-      ) {
-        void client.destroy().catch(() => {});
-        return;
-      }
-
-      // Something was typed while joining; even if it is saved by now, fileState may lack it.
-      if (
-        saveEngine.hasPendingOrFailedChanges(targetWsId) ||
-        saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq !== savedSeq
-      ) {
-        throw new Error(COLLAB_UNSAVED_MESSAGE);
-      }
-
-      setSource(fileState.content);
-      setWorkspaceFiles((prev) =>
-        prev.map((f) =>
-          f.id === targetFileId
-            ? { ...f, content: fileState.content, version: fileState.version }
-            : f,
-        ),
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}`,
       );
-      setSaveState("saved");
+      if (!res.ok) {
+        throw new Error(`Die Dateien konnten nicht geladen werden (HTTP ${res.status}).`);
+      }
+      const detail = (await res.json()) as WorkspaceDetail;
+      if (isOutdated()) {
+        return false;
+      }
+      client.files.start(detail.files, activeFileIdRef.current);
 
-      const clientId = `${principal.userId}-${saveEngine.clientSessionId.slice(0, 8)}`;
       const nextSession: ActiveCollabSession = {
         workspaceId: targetWsId,
-        fileId: targetFileId,
-        clientId,
-        startVersion: fileState.version,
-        latestVersion: fileState.version,
-        resyncNonce: 0,
-        role: joined.role,
-        participants: fileState.participants,
-        hasTeacherGuest:
-          joined.hasTeacherGuest ||
-          fileState.participants.some((p) => p.role === "teacher_guest"),
-        pendingHandover: fileState.pendingHandover ?? joined.pendingHandover ?? null,
-        sessionNote: fileState.sessionNote ?? joined.sessionNote ?? "",
+        role: client.getRole(),
+        participants: client.getParticipants(),
+        hasTeacherGuest: joined.hasTeacherGuest || client.getHasTeacherGuest(),
+        pendingHandover: client.getPendingHandover(),
+        sessionNote: client.getSessionNote(),
         syncStatus: client.getSyncStatus(),
+        filesState: client.files.state,
       };
       collabSessionRef.current = nextSession;
       setCollabSession(nextSession);
       setCollabSessionNoteDraft(nextSession.sessionNote);
-    } catch (err: unknown) {
-      if (collabLifecycleGenRef.current === gen) {
-        const failedClient = collabClientRef.current;
-        collabClientRef.current = null;
-        if (failedClient !== null) {
-          // A new attempt has to wait: until the server has ended this session, it answers with the
-          // old text, and leaving late would end the new session.
-          await failedClient.destroy().catch(() => {});
-          if (collabLifecycleGenRef.current !== gen) {
-            return;
-          }
-        }
-        const message =
-          err instanceof Error && err.message.length > 0
-            ? err.message
-            : "Partnerarbeit konnte nicht gestartet werden.";
-        setCollabNotice(`Partnerarbeit nicht verfügbar: ${message}`);
+      soloWorkspaceIdRef.current = null;
+      // Files may have been added or removed since this page was opened.
+      void refreshTaskFilesRef.current();
+      return true;
+    };
+
+    let notice: string | null = null;
+    const isJoined = await begin().catch((err: unknown) => {
+      const message =
+        err instanceof Error && err.message.length > 0
+          ? err.message
+          : "Partnerarbeit konnte nicht gestartet werden.";
+      notice = isAutomatic ? null : `Partnerarbeit nicht verfügbar: ${message}`;
+      if (isFinalRefusal(err)) {
+        soloWorkspaceIdRef.current = targetWsId;
       }
-    } finally {
-      if (collabLifecycleGenRef.current === gen) {
+      return false;
+    });
+    if (collabLifecycleGenRef.current === gen) {
+      if (isJoined) {
         setCollabBusy(false);
+      } else {
+        // Waits for the server: leaving late would end the next session.
+        await teardownCollabSession(notice);
       }
     }
-  }, [
-    activeFile,
-    activeWorkspace,
-    apiFetch,
-    authClient,
-    canUseCollab,
-    principal,
-    saveEngine,
-    teardownCollabSession,
-  ]);
+    return isJoined;
+  };
+  const startCollabRef = useRef(startCollab);
+  startCollabRef.current = startCollab;
 
-  const handleLeaveCollab = useCallback(() => {
+  /** Only one attempt at a time; everybody who asks meanwhile gets its result. */
+  const handleJoinCollab = useCallback((isAutomatic = false): Promise<boolean> => {
+    collabJoinRef.current ??= startCollabRef.current(isAutomatic).finally(() => {
+      collabJoinRef.current = null;
+    });
+    return collabJoinRef.current;
+  }, []);
+  joinRunningCollabRef.current = async () => {
+    if (collabSessionRef.current !== null) {
+      return true;
+    }
+    return soloWorkspaceIdRef.current === activeWorkspaceIdRef.current
+      ? false
+      : handleJoinCollab(true);
+  };
+
+  const handleLeaveCollab = useCallback(async () => {
     setCollabNotice(null);
-    void teardownCollabSession(null);
-  }, [teardownCollabSession]);
+    setCollabBusy(true);
+    soloWorkspaceIdRef.current = activeWorkspaceIdRef.current;
+    const gen = collabLifecycleGenRef.current;
+    // What is typed last still belongs to everybody; later it could only be saved alone.
+    await Promise.race([
+      saveEngine.flushAll(activeWorkspaceIdRef.current ?? undefined).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS)),
+    ]);
+    if (collabLifecycleGenRef.current === gen) {
+      await teardownCollabSession(null);
+    }
+  }, [saveEngine, teardownCollabSession]);
 
   const handleSwitchCollabRole = useCallback(
     async (targetUserId: string, nextRole: "driver" | "navigator") => {
@@ -3087,37 +2917,6 @@ function IdeApp() {
       setCollabNotice("Sitzungsnotiz konnte nicht aktualisiert werden.");
     }
   }, []);
-
-  const navigateToCollabLocation = useCallback(
-    (target: {
-      readonly fileId: string;
-      readonly filePath?: string;
-      readonly line?: number;
-      readonly column?: number;
-    }) => {
-      collabProgrammaticJumpUntilRef.current = Date.now() + 300;
-      const targetLine = target.line ?? 1;
-      const targetCol = target.column ?? 1;
-      const targetFile = workspaceFilesRef.current.find(
-        (f) =>
-          f.id === target.fileId ||
-          (target.filePath !== undefined && f.path === target.filePath),
-      );
-      if (targetFile !== undefined && targetFile.id !== activeFileIdRef.current) {
-        pendingDiagnosticJumpRef.current = {
-          path: targetFile.path,
-          line: targetLine,
-          column: targetCol,
-        };
-        setActiveFileId(targetFile.id);
-        setActiveFilePath(targetFile.path);
-        setSource(targetFile.content);
-        return;
-      }
-      editorApiRef.current?.jumpToPosition(targetLine, targetCol, { focus: false });
-    },
-    [],
-  );
 
   const getCurrentLocalCollabLocation = useCallback((): CollabEditorLocation | null => {
     if (collabLocalLocationRef.current !== null) {
@@ -3259,7 +3058,7 @@ function IdeApp() {
       activeWorkspace === null ||
       activeWorkspace.frozen ||
       activeWorkspace.id !== collabSession.workspaceId ||
-      !COLLAB_SUPPORTED_MODULES.has(moduleKind)
+      !hasShareableFiles
     ) {
       void teardownCollabSession(
         hasActiveExamSession || isExamMode
@@ -3271,8 +3070,8 @@ function IdeApp() {
     activeWorkspace,
     collabSession,
     hasActiveExamSession,
+    hasShareableFiles,
     isExamMode,
-    moduleKind,
     principal,
     teardownCollabSession,
   ]);
@@ -3291,10 +3090,8 @@ function IdeApp() {
       return;
     }
     if (
-      !canUseCollab ||
-      activeWorkspace === null ||
+      !isCollabAllowed ||
       activeWorkspace.id !== route.workspaceId ||
-      activeFile === null ||
       collabSession !== null ||
       collabBusy
     ) {
@@ -3305,204 +3102,53 @@ function IdeApp() {
       return;
     }
     autoJoinedCollabKeyRef.current = autoKey;
-    void handleJoinCollab();
+    if (canUseCollab) {
+      void handleJoinCollab();
+    } else {
+      setCollabNotice(COLLAB_UNSUPPORTED_MESSAGE);
+    }
   }, [
-    activeFile,
     activeWorkspace,
     canUseCollab,
     collabBusy,
     collabSession,
     handleJoinCollab,
+    isCollabAllowed,
     route,
   ]);
 
-  // Sync collab state when switching active files inside a multi-file workspace (e.g. Java tabs).
-  useEffect(() => {
-    const client = collabClientRef.current;
-    if (
-      client === null ||
-      collabSession === null ||
-      activeWorkspace === null ||
-      activeFile === null ||
-      activeWorkspace.id !== collabSession.workspaceId ||
-      activeFile.id === collabSession.fileId
-    ) {
-      return;
-    }
-    const targetWsId = activeWorkspace.id;
-    const departedFileId = collabSession.fileId;
-    const departedVersion = collabSession.latestVersion;
-    const nextFileId = activeFile.id;
-    const gen = collabLifecycleGenRef.current;
-    let cancelled = false;
-
-    // Re-baseline the departed file in SaveEngine so its version stays consistent.
-    const departedContent =
-      workspaceFilesRef.current.find((f) => f.id === departedFileId)?.content;
-    if (departedContent !== undefined) {
-      saveEngine.registerFile({
-        workspaceId: targetWsId,
-        fileId: departedFileId,
-        content: departedContent,
-        version: departedVersion,
-        priority: "practice_code",
-      });
-    }
-
-    // Pause SaveEngine markDirty for the incoming file while fetchFileState is in-flight.
-    collabTransitioningFileIdRef.current = nextFileId;
-    remoteCursorsMapRef.current.clear();
-    collabReceiverRef.current?.setRemoteCursors([]);
-
-    void client
-      .fetchFileState(nextFileId)
-      .then((state) => {
-        if (collabTransitioningFileIdRef.current === nextFileId) {
-          collabTransitioningFileIdRef.current = null;
-        }
-        if (
-          cancelled ||
-          collabLifecycleGenRef.current !== gen ||
-          collabClientRef.current !== client ||
-          activeWorkspaceIdRef.current !== targetWsId ||
-          activeFileIdRef.current !== nextFileId
-        ) {
-          return;
-        }
-        setSource(state.content);
-        setWorkspaceFiles((prev) =>
-          prev.map((f) =>
-            f.id === nextFileId
-              ? { ...f, content: state.content, version: state.version }
-              : f,
-          ),
-        );
-        setCollabSession((prev) =>
-          prev !== null && prev.workspaceId === state.workspaceId
-            ? {
-                ...prev,
-                fileId: nextFileId,
-                startVersion: state.version,
-                latestVersion: state.version,
-                resyncNonce: prev.resyncNonce + 1,
-                participants: state.participants,
-                hasTeacherGuest: state.participants.some(
-                  (p) => p.role === "teacher_guest",
-                ),
-              }
-            : prev,
-        );
-      })
-      .catch(() => {
-        if (collabTransitioningFileIdRef.current === nextFileId) {
-          collabTransitioningFileIdRef.current = null;
-        }
-      });
-    return () => {
-      cancelled = true;
-      if (collabTransitioningFileIdRef.current === nextFileId) {
-        collabTransitioningFileIdRef.current = null;
-      }
-    };
-  }, [activeFile, activeWorkspace, collabSession, saveEngine]);
-
+  const openFileId = activeFile?.id;
   const editorCollabConfig: EditorCollabConfig | undefined = useMemo(() => {
-    if (
-      collabSession === null ||
-      activeWorkspace === null ||
-      activeFile === null ||
-      collabSession.workspaceId !== activeWorkspace.id ||
-      collabSession.fileId !== activeFile.id
-    ) {
+    const document =
+      collabSession !== null && openFileId !== undefined
+        ? collabClientRef.current?.files.getDocument(openFileId)
+        : null;
+    // Read-only files are not part of the session.
+    if (collabSession === null || openFileId === undefined || document == null) {
       return undefined;
     }
-    const targetFileId = collabSession.fileId;
     return {
       enabled: true,
-      sessionKey: `${collabSession.workspaceId}:${targetFileId}:${collabSession.resyncNonce}`,
-      startVersion: collabSession.startVersion,
-      clientId: collabSession.clientId,
+      document,
       role: collabSession.role,
-      presenceThrottleMs: 250,
-      onPushUpdates: async (payload: {
-        readonly version: number;
-        readonly updates: readonly CollabSerializedUpdate[];
-      }) => {
-        const client = collabClientRef.current;
-        if (client === null) {
-          return;
-        }
-        const gen = collabLifecycleGenRef.current;
-        const result = await client.pushUpdates(
-          targetFileId,
-          payload.version,
-          payload.updates,
-        );
-        if (
-          collabLifecycleGenRef.current !== gen ||
-          collabClientRef.current !== client
-        ) {
-          return;
-        }
-        if (result.ok) {
-          // Immediately ACK our own server-confirmed updates into CM6 so
-          // getSyncedVersion() advances synchronously before any trailing
-          // follow-up push fires (eliminating self-inflicted HTTP 409 resyncs).
-          const receiver = collabReceiverRef.current;
-          const filterFn = collabFilterUpdatesRef.current;
-          if (receiver !== null && filterFn !== null) {
-            const decision = filterFn(
-              receiver.getSyncedVersion(),
-              result.response.version,
-              payload.updates,
-            );
-            if (decision.kind === "apply") {
-              receiver.applyRemoteUpdates(decision.updates);
-            }
-          }
-          setCollabSession((prev) =>
-            prev !== null && prev.fileId === targetFileId
-              ? {
-                  ...prev,
-                  latestVersion: Math.max(
-                    prev.latestVersion,
-                    result.response.version,
-                  ),
-                }
-              : prev,
-          );
-        }
-      },
       onPresenceChange: (selection) => {
-        const pos = offsetToLineColumn(sourceRef.current, selection.head);
-        const currentFilePath = activeFilePathRef.current;
-        collabLocalLocationRef.current = {
-          fileId: targetFileId,
-          filePath: currentFilePath,
-          line: pos.line,
-          column: pos.column,
-          anchor: selection.anchor,
-          head: selection.head,
+        const { line, column } = offsetToLineColumn(document.text, selection.head);
+        const location = {
+          fileId: openFileId,
+          filePath: activeFilePathRef.current,
+          line,
+          column,
+          ...selection,
         };
-        collabClientRef.current?.updatePresence({
-          fileId: targetFileId,
-          anchor: selection.anchor,
-          head: selection.head,
-          filePath: currentFilePath,
-          line: pos.line,
-          column: pos.column,
-        });
+        collabLocalLocationRef.current = location;
+        collabClientRef.current?.updatePresence(location);
       },
       onRegisterReceiver: (receiver) => {
         collabReceiverRef.current = receiver;
-        if (receiver !== null && remoteCursorsMapRef.current.size > 0) {
-          receiver.setRemoteCursors(
-            Array.from(remoteCursorsMapRef.current.values()),
-          );
-        }
+        showRemoteCursors();
       },
     };
-  }, [activeFile, activeWorkspace, collabSession]);
+  }, [openFileId, collabSession, showRemoteCursors]);
 
   // Multi-file Java workspace wiring (#69)
   const javaProjectFiles: readonly JavaProjectFile[] = useMemo(() => {
@@ -3572,12 +3218,14 @@ function IdeApp() {
         version: file.version,
         priority,
       });
-      setWorkspaceFiles((prev) => [...prev, file]);
+      // In a pair session the server announces the file to everybody, perhaps before it answers here.
+      setWorkspaceFiles((prev) => [...prev.filter((f) => f.id !== file.id), file]);
       setActiveFileId(file.id);
       setActiveFilePath(file.path);
       setSource(file.content);
+      void shareFiles([file]);
     },
-    [saveEngine],
+    [saveEngine, shareFiles],
   );
 
   const handleCreateJavaFile = useCallback(
@@ -3936,6 +3584,26 @@ function IdeApp() {
     [apiFetch],
   );
 
+  const showRestoredWorkspace = useCallback(
+    async (restored: WorkspaceDetail, message: string, path: string): Promise<void> => {
+      if (collabSessionRef.current === null) {
+        applyLoadedWorkspace(restored, message, path, collectNewerText(saveEngine, restored));
+        return;
+      }
+      // The session brings the restored text to everybody like any other change.
+      resetHistoryState();
+      setConsoleOutput(message);
+      await refreshTaskFilesRef.current();
+      const target = workspaceFilesRef.current.find((file) => file.path === path);
+      if (target !== undefined && target.id !== activeFileIdRef.current) {
+        setActiveFileId(target.id);
+        setActiveFilePath(target.path);
+        setSource(target.content);
+      }
+    },
+    [applyLoadedWorkspace, resetHistoryState, saveEngine],
+  );
+
   const handleRestoreSnapshot = useCallback(
     async (snapshotIdOrOid: string) => {
       if (activeWorkspace === null || historyRestoring) {
@@ -3974,11 +3642,10 @@ function IdeApp() {
         if (activeWorkspaceIdRef.current !== targetWsId) {
           return;
         }
-        applyLoadedWorkspace(
+        await showRestoredWorkspace(
           data.workspace,
           `Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`,
           activeFilePath,
-          collectNewerText(saveEngine, data.workspace),
         );
         setSnapshotStatus(`Wiederhergestellt (${data.restoredSnapshotId.slice(0, 7)})`);
       } catch {
@@ -4072,12 +3739,7 @@ function IdeApp() {
           addWorkspaceFile(targetWsId, copy, "practice_code");
           setConsoleOutput(actionMsg);
         } else {
-          applyLoadedWorkspace(
-            data.workspace,
-            actionMsg,
-            nextFocusPath,
-            collectNewerText(saveEngine, data.workspace),
-          );
+          await showRestoredWorkspace(data.workspace, actionMsg, nextFocusPath);
         }
         setSnapshotStatus(
           mode === "copy"
@@ -4597,9 +4259,11 @@ function IdeApp() {
     activeFile?.readOnly === true ||
     editorCollabConfig?.role === "navigator";
   const saveState =
-    activeWorkspace !== null
-      ? readSaveState(saveEngine, activeWorkspace, saveReport.state)
-      : saveReport.state;
+    collabSession !== null
+      ? describeSharedSaveState(collabSession.filesState)
+      : activeWorkspace !== null
+        ? readSaveState(saveEngine, activeWorkspace, saveReport.state)
+        : saveReport.state;
   const hasOtherModal =
     bugModalOpen ||
     historyModalOpen ||
@@ -5937,6 +5601,7 @@ function IdeApp() {
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
+            {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
             onChange={handleContentChange}
             onEditorReady={handleWebEditorReady}
             {...(ctx.registerSecondarySlot !== undefined

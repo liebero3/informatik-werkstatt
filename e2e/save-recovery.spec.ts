@@ -55,7 +55,7 @@ test.describe("Saving recovers on its own", () => {
     await expect(banner).toHaveCount(0);
   });
 
-  test("pair programming does not start while solo text is unsaved", async ({ page }) => {
+  test("pair programming waits for a failed save and keeps what is typed while it starts", async ({ page }) => {
     await openNewAssignment(page, "start = 1\n");
     await typeAtStart(page, "a");
     await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
@@ -85,41 +85,30 @@ test.describe("Saving recovers on its own", () => {
     await page.unroute(SAVE_URL);
     await expect(statusBar(page).getByText("Gespeichert")).toBeVisible({ timeout: 20_000 });
 
-    // Text typed while the join is still running must not be replaced or saved over shared text.
+    // Text typed while the join is still running becomes part of the session.
     await page.route(/\/collab\/join$/, async (route) => {
       await typeAtStart(page, "MORE");
       await route.continue();
     });
-    await startPairProgramming();
-    await expect(hint).toContainText("noch nicht alles gespeichert");
-    await expect(editorText(page)).toContainText("MORESOLO");
-    await page.unroute(/\/collab\/join$/);
-    await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
-
-    // The same holds if that text is already saved, but the shared text was read before.
-    await page.route(/\/files\/\d+\/state$/, async (route) => {
+    // The same holds if the server has already answered with the text from before.
+    await page.route(/\/api\/v2\/workspaces\/\d+$/, async (route) => {
       const response = await route.fetch();
-      const saved = page.waitForResponse((res) => res.request().method() === "PUT" && res.ok());
       await typeAtStart(page, "LATE");
-      await saved;
-      await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
       await route.fulfill({ response });
+    }, { times: 1 });
+    const sent: string[] = [];
+    page.on("response", (res) => {
+      if (res.ok() && /\/collab\/files\/\d+\/updates$/.test(res.url())) {
+        sent.push(res.request().postData() ?? "");
+      }
     });
-    // Until the server has ended the first session, it would hand out the old text again.
-    await page.route(/\/collab\/leave$/, async (route) => {
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-      await route.continue();
-    });
-    await startPairProgramming();
-    await expect(hint).toContainText("noch nicht alles gespeichert");
-    await expect(editorText(page)).toContainText("LATEMORESOLO");
-    await page.unroute(/\/files\/\d+\/state$/);
-
     await startPairProgramming();
     await expect(page.getByRole("button", { name: "Link kopieren" })).toBeVisible();
-    expect(joins).toHaveLength(3);
+    expect(joins).toHaveLength(1);
     await expect(hint).toHaveCount(0);
     await expect(editorText(page)).toContainText("LATEMORESOLO");
+    await expect.poll(() => sent.join()).toContain("LATEMORE");
+    await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
   });
 
   test("closing the tab asks first while a large file is unsaved", async ({ page }) => {

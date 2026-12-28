@@ -256,7 +256,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await openAsStudent(page, slug);
     await expect(editorText(page)).toContainText("doppelt");
     await page.getByRole("button", { name: "Weitere Aktionen" }).click();
-    const joined = page.waitForResponse((res) => /\/files\/\d+\/state$/.test(res.url()));
+    const joined = page.waitForResponse((res) => /\/files\/\d+\/state\?/.test(res.url()));
     await page.getByText("Partnerarbeit starten / beitreten").click();
     await joined;
     await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
@@ -286,14 +286,20 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await openAsStudent(page, slug);
     await expect(editorText(page)).toContainText("doppelt");
     await page.getByRole("button", { name: "Weitere Aktionen" }).click();
-    const joined = page.waitForResponse((res) => /\/files\/\d+\/state$/.test(res.url()));
+    const joined = page.waitForResponse((res) => /\/files\/\d+\/state\?/.test(res.url()));
     await page.getByText("Partnerarbeit starten / beitreten").click();
     await joined;
     await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
 
     const statusBar = page.getByRole("contentinfo", { name: "Statusleiste" });
 
-    // Changes a file that is not open; it is saved a few seconds later.
+    // Changes a file that is not open; the lock reaches the server before the new text.
+    let release: () => void = () => {};
+    const isLocked = new Promise<void>((resolve) => (release = resolve));
+    await page.route(/\/collab\/files\/\d+\/updates$/, async (route) => {
+      await isLocked;
+      await route.continue();
+    });
     await editorText(page).press("ControlOrMeta+Shift+f");
     await page.getByRole("button", { name: /^Ganzes Projekt/ }).click();
     await page.getByLabel("Suchbegriff").fill("wert");
@@ -301,6 +307,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await page.getByRole("button", { name: /^Alle ersetzen/ }).click();
     await expect(statusBar.getByText("Speichert…")).toBeVisible();
     await change([main, { ...counter, mode: "readonly" }]);
+    release();
 
     await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
       "Dein Text aus „Zahl.java“ liegt jetzt in „Zahl.java.eigene-fassung.txt“.",

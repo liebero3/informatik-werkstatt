@@ -124,6 +124,11 @@ export class RealtimeBroker {
     return envelope;
   }
 
+  /** True while at least one stream is open for this topic. */
+  hasSubscribers(topic: string): boolean {
+    return (this.streamsByTopic.get(topic)?.size ?? 0) > 0;
+  }
+
   /**
    * Publishes an event to every active `beamer:*` topic associated with `courseId`.
    */

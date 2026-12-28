@@ -284,6 +284,7 @@ describe("SaveEngine", () => {
       serverContent: "// edited on iPad",
       serverVersion: 9,
       conflictBackupArtifactId: "art_backup_77",
+      collabActive: false,
     });
 
     // Local draft MUST NOT be lost!

@@ -1,28 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  CollabFileStateResponse,
   CollabJoinResponse,
   CollabParticipant,
-  CollabPushUpdatesResponse,
+  CollabSerializedUpdate,
+  WorkspaceFile,
 } from "@oide/contracts";
+import { SharedDocument } from "@oide/ui";
 import type { VisibilitySource } from "@oide/client-core";
 import {
   CollabClient,
   CollabClientError,
   consumeReturnLocation,
   createInitialFollowState,
-  filterIncomingCollabUpdates,
   jumpOnceToPartner,
   MIN_PRESENCE_THROTTLE_MS,
   pauseFollowOnManualScroll,
   resolveFollowTargetOnPresence,
   startFollowing,
   stopFollowing,
-  UNCONFIRMED_PUSH_GRACE_MS,
   type CollabPresenceEvent,
-  type CollabRemoteUpdateEvent,
   type CollabSyncStatus,
 } from "./collab-client.js";
+import { UNCONFIRMED_GRACE_MS } from "./shared-file-set.js";
 
 function createJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -108,6 +107,88 @@ const SAMPLE_PARTICIPANTS: readonly CollabParticipant[] = [
   },
 ];
 
+/** A server for the files 7 and 8; `answer` replaces its answer to an update. */
+function createFakeServer(texts: Readonly<Record<string, string>> = { "7": "", "8": "" }) {
+  const files = new Map(
+    Object.entries(texts).map(([id, content]) => [
+      id,
+      { document: new SharedDocument({ clientId: "server", version: 1, content }), log: [] as CollabSerializedUpdate[] },
+    ]),
+  );
+  const server = {
+    joins: 0,
+    keepsLog: true,
+    pushes: [] as { fileId: string; version: number; updates: CollabSerializedUpdate[] }[],
+    answer: null as ((fileId: string) => Response | Promise<Response> | null) | null,
+    text: (id: string) => files.get(id)!.document.text,
+    version: (id: string) => files.get(id)!.document.version,
+    /** Somebody else has typed. */
+    accept: (id: string, updates: readonly CollabSerializedUpdate[]) => {
+      const { document, log } = files.get(id)!;
+      log.push(...updates);
+      document.receive(document.version + updates.length, updates);
+      return { type: "collab.update", workspaceId: "42", fileId: id, version: document.version, updates };
+    },
+    workspaceFiles: (): WorkspaceFile[] =>
+      [...files].map(
+        ([id, { document }]) =>
+          ({ id, path: `${id}.py`, content: document.text, version: document.version }) as WorkspaceFile,
+      ),
+    fetch: vi.fn(async (path: string, init?: RequestInit) => {
+      const request = /\/collab\/files\/(\d+)\/(updates|state\?since=(\d+))$/.exec(path);
+      if (request === null) {
+        server.joins += path.endsWith("/join") ? 1 : 0;
+        return createJsonResponse({
+          workspaceId: "42",
+          role: "driver",
+          colorSlot: 0,
+          participants: [...SAMPLE_PARTICIPANTS],
+          hasTeacherGuest: false,
+          left: true,
+        });
+      }
+      const [, fileId, , since] = request as unknown as [string, string, string, string?];
+      const { document, log } = files.get(fileId)!;
+      if (since !== undefined) {
+        return createJsonResponse({
+          workspaceId: "42",
+          fileId,
+          version: document.version,
+          content: document.text,
+          participants: [...SAMPLE_PARTICIPANTS],
+          ...(server.keepsLog ? { updates: log.slice(Number(since) - 1) } : {}),
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as { version: number; updates: CollabSerializedUpdate[] };
+      server.pushes.push({ fileId, ...body });
+      const replaced = server.answer?.(fileId) ?? null;
+      if (replaced !== null) {
+        return replaced;
+      }
+      if (body.version !== document.version) {
+        return createJsonResponse(
+          {
+            code: "collab_version_conflict",
+            message: "old",
+            details: { serverVersion: document.version, missedUpdates: log.slice(body.version - 1) },
+          },
+          409,
+        );
+      }
+      server.accept(fileId, body.updates);
+      return createJsonResponse({
+        workspaceId: "42",
+        fileId,
+        version: document.version,
+        acceptedCount: body.updates.length,
+      });
+    }),
+  };
+  return server;
+}
+
+const refusal = () => createJsonResponse({ code: "validation_error", message: "bad" }, 400);
+
 describe("CollabClient", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -184,98 +265,42 @@ describe("CollabClient", () => {
     ]);
   });
 
-  it("pushes updates and automatically resyncs file state on HTTP 409 version mismatch", async () => {
-    const sse = createMockSseStream();
-    const resyncStates: CollabFileStateResponse[] = [];
-    let pushAttempt = 0;
+  it.each([true, false])(
+    "merges what was missed after HTTP 409 and sends again (server knows single updates: %s)",
+    async (keepsLog) => {
+      const server = createFakeServer({ "7": "eins\nzwei\n" });
+      server.keepsLog = keepsLog;
+      const client = new CollabClient({
+        workspaceId: "42",
+        selfUserId: "10",
+        apiFetch: server.fetch,
+        sseFetch: vi.fn(async () => createMockSseStream().response),
+        visibilitySource: createMockVisibilitySource(false),
+      });
+      await client.join();
+      client.files.start(server.workspaceFiles(), null);
 
-    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
-      if (path.endsWith("/collab/join")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          role: "driver",
-          colorSlot: 0,
-          participants: [...SAMPLE_PARTICIPANTS],
-          hasTeacherGuest: false,
-        });
-      }
-      if (path.endsWith("/collab/files/7/updates")) {
-        pushAttempt += 1;
-        if (pushAttempt === 1) {
-          const okBody: CollabPushUpdatesResponse = {
-            workspaceId: "42",
-            fileId: "7",
-            version: 3,
-            acceptedCount: 1,
-          };
-          return createJsonResponse(okBody, 200);
-        }
-        return createJsonResponse(
-          { code: "version_mismatch", message: "Stale client version" },
-          409,
-        );
-      }
-      if (path.endsWith("/collab/files/7/state")) {
-        const stateBody: CollabFileStateResponse = {
-          workspaceId: "42",
-          fileId: "7",
-          version: 9,
-          content: "public class Main { // resynced }",
-          contentSha256: "a".repeat(64),
-          participants: [...SAMPLE_PARTICIPANTS],
+      client.files.setText("7", "eins!\nzwei\n");
+      await client.files.flush();
+      expect(server.text("7")).toBe("eins!\nzwei\n");
+
+      server.accept("7", [{ clientId: "peer", changes: [6, [0, "neu", ""], 5] }]);
+      if (!keepsLog) {
+        server.answer = () => {
+          server.answer = null;
+          return createJsonResponse({ code: "collab_version_conflict", message: "old" }, 409);
         };
-        return createJsonResponse(stateBody, 200);
       }
-      if (path.endsWith("/collab/leave")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          left: true,
-          participants: [],
-        });
-      }
-      throw new Error(`Unexpected request: ${init?.method ?? "GET"} ${path}`);
-    });
+      client.files.setText("7", "eins!\nzwei?\n");
+      await client.files.flush();
+      expect(server.text("7")).toBe("eins!\nneu\nzwei?\n");
+      expect(client.files.getDocument("7")!.text).toBe(server.text("7"));
+      expect(client.files.getDocument("7")!.version).toBe(server.version("7"));
+      expect(client.files.state).toBe("synced");
 
-    const client = new CollabClient({
-      workspaceId: "42",
-      selfUserId: "10",
-      apiFetch,
-      sseFetch: vi.fn(async () => sse.response),
-      visibilitySource: createMockVisibilitySource(false),
-      onResync: (state) => {
-        resyncStates.push(state);
-      },
-    });
-
-    await client.join();
-
-    // First push succeeds (200)
-    const okResult = await client.pushUpdates("7", 2, [
-      { clientId: "c1", changes: [[0, "x"]] },
-    ]);
-    expect(okResult.ok).toBe(true);
-    if (okResult.ok) {
-      expect(okResult.response.version).toBe(3);
-    }
-    expect(resyncStates).toHaveLength(0);
-
-    // Second push gets 409 -> automatic GET /state + onResync
-    const conflictResult = await client.pushUpdates("7", 3, [
-      { clientId: "c1", changes: [[0, "y"]] },
-    ]);
-    expect(conflictResult.ok).toBe(false);
-    if (!conflictResult.ok) {
-      expect(conflictResult.resynced).toBe(true);
-      expect(conflictResult.state.version).toBe(9);
-      expect(conflictResult.state.content).toBe(
-        "public class Main { // resynced }",
-      );
-    }
-    expect(resyncStates).toHaveLength(1);
-    expect(resyncStates[0]?.version).toBe(9);
-
-    await client.destroy();
-  });
+      await client.destroy();
+    },
+  );
 
   it("throttles presence updates to <= 4 Hz (>= 250ms) and flushes the final cursor position", async () => {
     vi.useFakeTimers();
@@ -354,7 +379,8 @@ describe("CollabClient", () => {
 
   it("dispatches SSE collab.update, collab.presence, and collab.participants events", async () => {
     const sse = createMockSseStream();
-    const remoteUpdates: CollabRemoteUpdateEvent[] = [];
+    const remoteTexts: string[] = [];
+    let changedFiles = 0;
     const presences: CollabPresenceEvent[] = [];
     let latestTeacherGuest = false;
 
@@ -384,7 +410,8 @@ describe("CollabClient", () => {
       apiFetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
-      onRemoteUpdates: (evt) => remoteUpdates.push(evt),
+      onFileTextChange: (fileId, content) => remoteTexts.push(`${fileId}: ${content}`),
+      onFilesChanged: () => (changedFiles += 1),
       onPresence: (evt) => presences.push(evt),
       onParticipantsChange: (_participants, hasTeacherGuest) => {
         latestTeacherGuest = hasTeacherGuest;
@@ -392,7 +419,15 @@ describe("CollabClient", () => {
     });
 
     await client.join();
+    client.files.start([{ id: "7", content: "12345", version: 3 } as WorkspaceFile], null);
     await Promise.resolve();
+
+    // An update of a file that is not known here yet: the list of files has to be loaded again.
+    sse.emit(
+      "collab.update",
+      { type: "collab.update", workspaceId: "42", fileId: "9", version: 2, updates: [] },
+      "100",
+    );
 
     // Emit collab.update
     sse.emit(
@@ -454,8 +489,9 @@ describe("CollabClient", () => {
     // Allow stream reader microtasks to flush
     await new Promise((r) => setTimeout(r, 20));
 
-    expect(remoteUpdates).toHaveLength(1);
-    expect(remoteUpdates[0]?.version).toBe(4);
+    expect(changedFiles).toBe(1);
+    expect(remoteTexts).toEqual(["7: 12345abc"]);
+    expect(client.files.getDocument("7")!.version).toBe(4);
     expect(presences).toHaveLength(1);
     expect(presences[0]?.displayName).toBe("Alan Turing");
     expect(presences[0]?.anchor).toBe(4);
@@ -579,106 +615,74 @@ describe("CollabClient", () => {
     await client.destroy();
   });
 
-  it("resyncs active file state when SSE reconnects after hidden teardown", async () => {
+  it("catches up on missed updates when SSE reconnects after hidden teardown", async () => {
     vi.useFakeTimers();
     const visibility = createMockVisibilitySource(false);
-    const firstStream = createMockSseStream();
-    const secondStream = createMockSseStream();
+    const streams = [createMockSseStream(), createMockSseStream()];
     let streamCalls = 0;
-    const resyncs: CollabFileStateResponse[] = [];
-
-    const apiFetch = vi.fn(async (path: string) => {
-      if (path.endsWith("/collab/join")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          role: "driver",
-          colorSlot: 0,
-          participants: [...SAMPLE_PARTICIPANTS],
-          hasTeacherGuest: false,
-        });
-      }
-      if (path.endsWith("/collab/files/7/state")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          fileId: "7",
-          version: 12,
-          content: "// after reconnect",
-          contentSha256: "b".repeat(64),
-          participants: [...SAMPLE_PARTICIPANTS],
-        });
-      }
-      if (path.endsWith("/collab/leave")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          left: true,
-          participants: [],
-        });
-      }
-      return createJsonResponse({}, 404);
-    });
-
+    let changedFiles = 0;
+    const server = createFakeServer({ "7": "a", "8": "b" });
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
-      apiFetch,
-      sseFetch: vi.fn(async () => {
-        streamCalls += 1;
-        return streamCalls === 1 ? firstStream.response : secondStream.response;
-      }),
+      apiFetch: server.fetch,
+      sseFetch: vi.fn(async () => streams[streamCalls++]!.response),
       visibilitySource: visibility,
-      onResync: (state) => resyncs.push(state),
+      onFilesChanged: () => (changedFiles += 1),
     });
-
     await client.join();
-    client.setActiveFileId("7");
+    client.files.start(server.workspaceFiles(), null);
     await vi.advanceTimersByTimeAsync(10);
 
     // Hide tab for > 9s so FetchSSEClient transitions to paused_hidden
     visibility.setHidden(true);
     await vi.advanceTimersByTimeAsync(9_500);
-    expect(firstStream.isCancelled()).toBe(true);
+    expect(streams[0]!.isCancelled()).toBe(true);
+    server.accept("7", [{ clientId: "peer", changes: [1, [0, "1"]] }]);
+    server.accept("8", [{ clientId: "peer", changes: [1, [0, "2"]] }]);
 
-    // Return to foreground -> reconnects -> triggers automatic file state resync
+    // Return to foreground -> reconnects -> every file is up to date, not only the open one
     visibility.setHidden(false);
     await vi.advanceTimersByTimeAsync(20);
-
     expect(streamCalls).toBe(2);
-    expect(resyncs).toHaveLength(1);
-    expect(resyncs[0]?.version).toBe(12);
-    expect(resyncs[0]?.content).toBe("// after reconnect");
+    expect(client.files.getDocument("7")!.text).toBe("a1");
+    expect(client.files.getDocument("8")!.text).toBe("b2");
+    expect(changedFiles).toBe(1);
 
     await client.destroy();
   });
 
-  it("gates incoming updates by syncedVersion (drops own-ACK/replays, slices overlaps, flags genuine gaps)", () => {
-    const u1 = { clientId: "c1", changes: [[0, "a"]] };
-    const u2 = { clientId: "c1", changes: [1, [0, "b"]] };
-    const u3 = { clientId: "c2", changes: [2, [0, "c"]] };
+  it("joins again if the server has ended the participation", async () => {
+    const sse = createMockSseStream();
+    const server = createFakeServer();
+    const client = new CollabClient({
+      workspaceId: "42",
+      selfUserId: "10",
+      apiFetch: server.fetch,
+      sseFetch: vi.fn(async () => sse.response),
+      visibilitySource: createMockVisibilitySource(false),
+    });
+    await client.join();
+    client.files.start(server.workspaceFiles(), null);
 
-    // Already applied (e.g. own-ACK applied synchronously on HTTP 200, then SSE echo arrives)
-    expect(filterIncomingCollabUpdates(5, 5, [u1, u2])).toEqual({
-      kind: "already_applied",
-    });
-    expect(filterIncomingCollabUpdates(7, 5, [u1])).toEqual({
-      kind: "already_applied",
-    });
+    server.answer = () => {
+      server.answer = null;
+      return createJsonResponse({ code: "collab_not_joined", message: "gone" }, 403);
+    };
+    client.files.setText("7", "x");
+    await client.files.flush();
+    expect(server.joins).toBe(2);
+    expect(server.text("7")).toBe("x");
 
-    // Contiguous next batch (synced=3, batch covers versions 4..5)
-    expect(filterIncomingCollabUpdates(3, 5, [u1, u2])).toEqual({
-      kind: "apply",
-      updates: [u1, u2],
+    sse.emit("collab.participants", {
+      type: "collab.participants",
+      workspaceId: "42",
+      participants: [SAMPLE_PARTICIPANTS[1]],
+      hasTeacherGuest: false,
     });
+    await vi.waitFor(() => expect(server.joins).toBe(3));
 
-    // Partial overlap (synced=4, batch covers versions 4..6 -> only v5 and v6 unseen)
-    expect(filterIncomingCollabUpdates(4, 6, [u1, u2, u3])).toEqual({
-      kind: "apply",
-      updates: [u2, u3],
-    });
-
-    // Genuine gap (synced=3, batch covers versions 5..6 -> v4 missing)
-    expect(filterIncomingCollabUpdates(3, 6, [u1, u2])).toEqual({
-      kind: "gap",
-    });
+    await client.destroy();
   });
 
   it("supports handover request/respond, ephemeral sessionNote, and enriched presence via REST and SSE (#128)", async () => {
@@ -842,90 +846,54 @@ describe("CollabClient", () => {
     expect(client.getPendingHandover()).toBeNull();
   });
 
-  it("tracks sync status transitions and protects unsent local edits across transient disconnects (#128)", async () => {
+  it("tracks sync status transitions and sends offline text after transient disconnects (#128)", async () => {
     vi.useFakeTimers();
-    const firstStream = createMockSseStream();
-    const secondStream = createMockSseStream();
     const visibility = createMockVisibilitySource(false);
     const syncStatuses: CollabSyncStatus[] = [];
-    let streamCalls = 0;
-    let failPushOnce = true;
-
-    const apiFetch = vi.fn(async (path: string) => {
-      if (path.endsWith("/collab/join")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          role: "driver",
-          colorSlot: 0,
-          participants: [...SAMPLE_PARTICIPANTS],
-          hasTeacherGuest: false,
-        });
-      }
-      if (path.endsWith("/collab/files/7/updates")) {
-        if (failPushOnce) {
-          failPushOnce = false;
-          throw new TypeError("Network offline");
-        }
-        return createJsonResponse({
-          workspaceId: "42",
-          fileId: "7",
-          version: 2,
-          acceptedCount: 1,
-        });
-      }
-      if (path.endsWith("/collab/files/7/state")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          fileId: "7",
-          version: 1,
-          content: "// server",
-          contentSha256: "b".repeat(64),
-          participants: [...SAMPLE_PARTICIPANTS],
-        });
-      }
-      return createJsonResponse({ workspaceId: "42", left: true, participants: [] });
-    });
-
+    const server = createFakeServer();
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
-      apiFetch,
-      sseFetch: vi.fn(async () => {
-        streamCalls += 1;
-        return streamCalls === 1 ? firstStream.response : secondStream.response;
-      }),
+      apiFetch: server.fetch,
+      sseFetch: vi.fn(async () => createMockSseStream().response),
       visibilitySource: visibility,
       onSyncStatusChange: (status) => syncStatuses.push(status),
     });
 
     expect(client.getSyncStatus()).toBe("disconnected");
     await client.join();
-    client.setActiveFileId("7");
+    client.files.start(server.workspaceFiles(), null);
     await vi.advanceTimersByTimeAsync(10);
     expect(client.getSyncStatus()).toBe("synced");
 
-    // Push fails offline -> local unsent edit is buffered in RAM, status moves to reconnecting
-    const localUpdate = { clientId: "c1", changes: [[0, "x"]] };
-    await expect(client.pushUpdates("7", 1, [localUpdate])).rejects.toThrow(
-      "Network offline",
-    );
-    expect(client.hasPendingLocalEdits("7")).toBe(true);
-    expect(client.getBufferedLocalUpdates("7")).toEqual([localUpdate]);
+    // Push fails offline -> the edit is kept, status moves to reconnecting
+    server.answer = () => Promise.reject(new TypeError("Network offline"));
+    client.files.setText("7", "x");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(client.files.get("7")).toMatchObject({ content: "x", unsent: true, failed: true });
     expect(client.getSyncStatus()).toBe("reconnecting");
 
-    // Reconnect triggers resyncing while preserving buffered local edits
+    // The connection of the events is back before the server takes updates again.
     visibility.setHidden(true);
     await vi.advanceTimersByTimeAsync(9_500);
     visibility.setHidden(false);
     await vi.advanceTimersByTimeAsync(20);
-    expect(syncStatuses).toContain("resyncing");
-    expect(client.hasPendingLocalEdits("7")).toBe(true);
+    expect(client.files.get("7")).toMatchObject({ content: "x", unsent: true });
+    expect(client.getSyncStatus()).toBe("reconnecting");
 
-    // Retry push succeeds -> buffered edits cleared and status returns to synced
-    const res = await client.pushUpdates("7", 1, [localUpdate]);
-    expect(res.ok).toBe(true);
-    expect(client.hasPendingLocalEdits("7")).toBe(false);
+    // Nobody has to type again: the text is sent by itself.
+    server.answer = null;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(server.text("7")).toBe("x");
+    expect(client.files.get("7")).toMatchObject({ unsent: false, failed: false });
     expect(client.getSyncStatus()).toBe("synced");
+
+    syncStatuses.length = 0;
+    visibility.setHidden(true);
+    await vi.advanceTimersByTimeAsync(9_500);
+    visibility.setHidden(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(syncStatuses).toEqual(["reconnecting", "resyncing", "synced"]);
 
     await client.destroy();
     expect(client.getSyncStatus()).toBe("disconnected");
@@ -933,91 +901,66 @@ describe("CollabClient", () => {
 
   it("reports synced only while no pushed edit is waiting for confirmation", async () => {
     vi.useFakeTimers();
-    const sse = createMockSseStream();
     const syncStatuses: CollabSyncStatus[] = [];
-    let answerPush: (res: Response) => void = () => {};
-
-    const apiFetch = vi.fn(async (path: string) => {
-      if (path.endsWith("/collab/join")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          role: "driver",
-          colorSlot: 0,
-          participants: [...SAMPLE_PARTICIPANTS],
-          hasTeacherGuest: false,
-        });
-      }
-      if (path.endsWith("/collab/files/7/updates")) {
-        return new Promise<Response>((resolve) => {
-          answerPush = resolve;
-        });
-      }
-      if (path.endsWith("/collab/files/7/state")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          fileId: "7",
-          version: 2,
-          content: "x",
-          participants: [...SAMPLE_PARTICIPANTS],
-        });
-      }
-      return createJsonResponse({ workspaceId: "42", left: true, participants: [] });
-    });
-    const accepted = () =>
-      createJsonResponse({ workspaceId: "42", fileId: "7", version: 2, acceptedCount: 1 });
-
+    const server = createFakeServer();
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
-      apiFetch,
-      sseFetch: vi.fn(async () => sse.response),
+      apiFetch: server.fetch,
+      sseFetch: vi.fn(async () => createMockSseStream().response),
       visibilitySource: createMockVisibilitySource(false),
       onSyncStatusChange: (status) => syncStatuses.push(status),
     });
     await client.join();
+    client.files.start(server.workspaceFiles(), null);
     await vi.advanceTimersByTimeAsync(10);
     expect(client.getSyncStatus()).toBe("synced");
-    const update = { clientId: "c1", changes: [[0, "x"]] };
+    const type = () => client.files.setText("7", `${client.files.get("7")!.content}x`);
+    const holdAnswer = () => {
+      const held = Promise.withResolvers<Response>();
+      server.answer = () => held.promise;
+      return () => {
+        server.answer = null;
+        const { updates } = server.pushes.at(-1)!;
+        server.accept("7", updates);
+        held.resolve(createJsonResponse({ version: server.version("7"), acceptedCount: updates.length }));
+      };
+    };
 
     // Quick confirmations keep the status calm, however long somebody types.
     syncStatuses.length = 0;
     for (let i = 0; i < 4; i += 1) {
-      const quick = client.pushUpdates("7", 1, [update]);
-      await vi.advanceTimersByTimeAsync(UNCONFIRMED_PUSH_GRACE_MS - 100);
-      answerPush(accepted());
-      await quick;
+      const accept = holdAnswer();
+      type();
+      await vi.advanceTimersByTimeAsync(UNCONFIRMED_GRACE_MS - 100);
+      accept();
+      await vi.advanceTimersByTimeAsync(0);
     }
     expect(syncStatuses).toEqual([]);
 
     // A slow push leaves "synced" until the server confirms it.
-    const slow = client.pushUpdates("7", 1, [update]);
-    await vi.advanceTimersByTimeAsync(UNCONFIRMED_PUSH_GRACE_MS);
+    const accept = holdAnswer();
+    type();
+    await vi.advanceTimersByTimeAsync(UNCONFIRMED_GRACE_MS);
     expect(client.getSyncStatus()).toBe("connected");
-    answerPush(accepted());
-    await slow;
+    accept();
+    await vi.advanceTimersByTimeAsync(0);
     expect(client.getSyncStatus()).toBe("synced");
 
     // A rejected push never reached the server, so the status must not claim it did.
-    const rejected = client.pushUpdates("7", 2, [update]);
-    answerPush(createJsonResponse({ code: "validation_error", message: "bad" }, 400));
-    await expect(rejected).rejects.toThrow("bad");
-    expect(client.getSyncStatus()).toBe("connected");
+    server.answer = refusal;
+    type();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.getSyncStatus()).toBe("refused");
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(client.getSyncStatus()).toBe("connected");
+    expect(client.getSyncStatus()).toBe("refused");
 
     // The next push carries all open edits again.
-    const retry = client.pushUpdates("7", 2, [update, update]);
-    answerPush(accepted());
-    await retry;
+    server.answer = null;
+    type();
+    await vi.advanceTimersByTimeAsync(0);
     expect(client.getSyncStatus()).toBe("synced");
-
-    // Loading the server text replaces the rejected edit, so nothing is open anymore.
-    const replaced = client.pushUpdates("7", 2, [update]);
-    answerPush(createJsonResponse({ code: "validation_error", message: "bad" }, 400));
-    await expect(replaced).rejects.toThrow("bad");
-    expect(client.getSyncStatus()).toBe("connected");
-    await client.fetchFileState("7");
-    expect(client.getSyncStatus()).toBe("synced");
+    expect(server.text("7")).toBe("xxxxxxx");
 
     await client.destroy();
   });
@@ -1025,69 +968,37 @@ describe("CollabClient", () => {
   it("does not report synced after a resync while another file still has an open edit", async () => {
     vi.useFakeTimers();
     const visibility = createMockVisibilitySource(false);
-    let answerHelperPush = () => createJsonResponse({ code: "conflict", message: "old" }, 409);
-    const apiFetch = vi.fn(async (path: string) => {
-      if (path.endsWith("/collab/join")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          role: "driver",
-          colorSlot: 0,
-          participants: [...SAMPLE_PARTICIPANTS],
-          hasTeacherGuest: false,
-        });
-      }
-      if (path.endsWith("/collab/files/7/updates")) {
-        return createJsonResponse({ code: "validation_error", message: "bad" }, 400);
-      }
-      if (path.endsWith("/collab/files/8/updates")) {
-        return answerHelperPush();
-      }
-      if (path.endsWith("/state")) {
-        return createJsonResponse({
-          workspaceId: "42",
-          fileId: path.includes("/files/7/") ? "7" : "8",
-          version: 2,
-          content: "x",
-          participants: [...SAMPLE_PARTICIPANTS],
-        });
-      }
-      return createJsonResponse({ workspaceId: "42", left: true, participants: [] });
-    });
+    const server = createFakeServer();
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
-      apiFetch,
+      apiFetch: server.fetch,
       sseFetch: vi.fn(async () => createMockSseStream().response),
       visibilitySource: visibility,
     });
     await client.join();
+    client.files.start(server.workspaceFiles(), null);
     await vi.advanceTimersByTimeAsync(10);
-    const update = { clientId: "c1", changes: [[0, "x"]] };
 
     // File 7 keeps an edit the server refused; the person goes on in file 8.
-    await expect(client.pushUpdates("7", 1, [update])).rejects.toThrow("bad");
-    await client.fetchFileState("8");
-    expect(client.getSyncStatus()).toBe("connected");
+    server.answer = (fileId) => (fileId === "7" ? refusal() : null);
+    client.files.setText("7", "x");
+    client.files.setText("8", "y");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.text("8")).toBe("y");
+    expect(client.getSyncStatus()).toBe("refused");
 
-    // A version conflict reloads file 8 only.
-    expect((await client.pushUpdates("8", 1, [update])).ok).toBe(false);
-    expect(client.getSyncStatus()).toBe("connected");
-
-    // So does a reconnect.
+    // A reconnect changes nothing about that.
     visibility.setHidden(true);
     await vi.advanceTimersByTimeAsync(9_500);
     visibility.setHidden(false);
     await vi.advanceTimersByTimeAsync(20);
-    expect(client.getSyncStatus()).toBe("connected");
+    expect(client.getSyncStatus()).toBe("refused");
 
-    // A confirmed push in file 8 says nothing about file 7.
-    answerHelperPush = () =>
-      createJsonResponse({ workspaceId: "42", fileId: "8", version: 3, acceptedCount: 1 });
-    expect((await client.pushUpdates("8", 2, [update])).ok).toBe(true);
-    expect(client.getSyncStatus()).toBe("connected");
-
-    // Opening file 7 again shows the server text, so nothing is open anymore.
-    await client.fetchFileState("7");
+    // Once the server takes it, nothing is open anymore.
+    server.answer = null;
+    await client.files.flush();
+    expect(server.text("7")).toBe("x");
     expect(client.getSyncStatus()).toBe("synced");
 
     await client.destroy();

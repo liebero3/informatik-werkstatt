@@ -40,7 +40,6 @@ import {
 import { hasUnarchivedExam, isCourseStaffRole } from "../courses/assignment-access.js";
 import { announceWorkspaceFileChanges } from "../courses/assignment-files.js";
 import { CourseSyncError, syncCourse } from "../courses/course-sync.js";
-import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
 
 const K_ANONYMITY_MIN_COHORT = 5;
@@ -344,7 +343,6 @@ export interface RegisterAgentRoutesOptions {
   readonly dbManager: DatabaseManager;
   readonly casStore: CasBlobStore;
   readonly agentAuthService: AgentAuthService;
-  readonly broker: RealtimeBroker;
   readonly collabAuthority: CollabAuthority;
 }
 
@@ -352,7 +350,7 @@ export function registerAgentRoutes(
   app: FastifyInstance,
   options: RegisterAgentRoutesOptions,
 ): void {
-  const { config, dbManager, casStore, agentAuthService, broker, collabAuthority } = options;
+  const { config, dbManager, casStore, agentAuthService, collabAuthority } = options;
 
   // Automatic zero-PII audit logging for every /api/v2/agent/* request.
   app.addHook("onRequest", async (request: FastifyRequest) => {
@@ -715,12 +713,8 @@ export function registerAgentRoutes(
           dbManager,
           request.agentContext!,
           request.body as CourseSyncRequest,
-          {
-            readLiveContent: (workspaceId, fileId) =>
-              collabAuthority.readUnsavedContent(workspaceId, fileId),
-          },
         );
-        announceWorkspaceFileChanges(fileChanges, { collabAuthority, broker });
+        announceWorkspaceFileChanges(fileChanges, collabAuthority);
         setAuditMeta(request, { itemCount: response.tasks.length });
         return reply.code(200).send(response);
       } catch (err: unknown) {

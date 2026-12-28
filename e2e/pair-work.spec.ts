@@ -1,0 +1,487 @@
+import { expect, test, type Browser, type Locator, type Page } from "@playwright/test";
+
+const API = "/api/v2";
+const START = "start = 1\nmitte = 2\nende = 3\n";
+
+interface TaskFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+interface Task {
+  readonly id: string;
+  /** What the server has stored, by path. */
+  readonly readFiles: () => Promise<Readonly<Record<string, string>>>;
+  readonly savedText: () => Promise<string | undefined>;
+  readonly isHiddenFromBeamer: () => Promise<boolean>;
+  readonly deleteFile: (path: string) => Promise<void>;
+  readonly send: (method: "POST" | "PUT", path: string, data?: object) => Promise<unknown>;
+}
+
+const editor = (page: Page): Locator => page.locator(".cm-editor .cm-content").first();
+const panel = (page: Page): Locator =>
+  page.getByRole("region", { name: "Partnerarbeit", exact: true });
+const statusBar = (page: Page): Locator =>
+  page.getByRole("contentinfo", { name: "Statusleiste" });
+
+/** The text in the editor without the names of the others, which stand between the letters. */
+function editorText(page: Page): Promise<string> {
+  return editor(page).evaluate((content) => {
+    const copy = content.cloneNode(true) as HTMLElement;
+    copy.querySelectorAll(".oide-collab-cursor").forEach((cursor) => cursor.remove());
+    return [...copy.querySelectorAll(".cm-line")].map((line) => line.textContent).join("\n");
+  });
+}
+
+/** Creates a task of its own, so that parallel tests never share a workspace, for the learner. */
+async function createTask(
+  page: Page,
+  moduleKind: string,
+  starterFiles: readonly TaskFile[],
+): Promise<Task> {
+  const signIn = async (role: "student" | "teacher") => {
+    const login = await page.request.post(`${API}/auth/dev-login`, {
+      data: { role, username: `demo-${role}`, mode: "bearer" },
+    });
+    const { accessToken } = (await login.json()) as { accessToken: string };
+    return { authorization: `Bearer ${accessToken}` };
+  };
+  const teacher = await signIn("teacher");
+  const student = await signIn("student");
+  const courses = (await (
+    await page.request.get(`${API}/courses`, { headers: teacher })
+  ).json()) as { id: string; slug: string }[];
+  const courseId = courses.find((course) => course.slug === "2026-27/q1-q2-informatik")!.id;
+  const slug = `e2e/partner-${Date.now()}-${test.info().workerIndex}`;
+  const created = await page.request.post(`${API}/courses/${courseId}/assignments`, {
+    headers: teacher,
+    data: { slug, title: slug, moduleKind, starterFiles },
+  });
+  expect(created.status()).toBe(201);
+  const { id: assignmentId } = (await created.json()) as { id: string };
+  const opened = await page.request.post(`${API}/assignments/${assignmentId}/open`, {
+    headers: student,
+  });
+  const { id } = (await opened.json()) as { id: string };
+  const url = `${API}/workspaces/${id}`;
+  const readWorkspace = async () =>
+    (await (await page.request.get(url, { headers: student })).json()) as {
+      files: (TaskFile & { readonly id: string })[];
+      showcaseOptOut: boolean;
+    };
+  const readFiles = async () => {
+    const { files } = await readWorkspace();
+    return Object.fromEntries(files.map((file) => [file.path, file.content]));
+  };
+  return {
+    id,
+    readFiles,
+    savedText: async () => Object.values(await readFiles())[0],
+    isHiddenFromBeamer: async () => (await readWorkspace()).showcaseOptOut,
+    deleteFile: async (path) => {
+      const file = (await readWorkspace()).files.find((candidate) => candidate.path === path)!;
+      const response = await page.request.delete(`${url}/files/${file.id}`, { headers: student });
+      expect(response.ok(), await response.text()).toBe(true);
+    },
+    send: async (method, path, data) => {
+      const response = await page.request.fetch(`${url}${path}`, {
+        method,
+        headers: student,
+        ...(data !== undefined ? { data } : {}),
+      });
+      expect(response.ok(), await response.text()).toBe(true);
+      return response.json();
+    },
+  };
+}
+
+async function open(page: Page, task: Task, account: "Schüler" | "Lehrkraft", query = "") {
+  await page.goto(`/app/workspace/${task.id}${query}`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: `Dev: ${account}`, exact: true }).first().click();
+}
+
+const expectSynced = (page: Page) =>
+  expect(panel(page).getByText("Synchron", { exact: true })).toBeVisible({ timeout: 20_000 });
+
+async function goToLine(page: Page, line: number): Promise<void> {
+  await editor(page).press("ControlOrMeta+Home");
+  for (let i = 1; i < line; i += 1) {
+    await page.keyboard.press("ArrowDown");
+  }
+  await page.keyboard.press("End");
+}
+
+/** Pastes like the keyboard does; typing hundreds of lines would take too long. */
+async function paste(page: Page, text: string): Promise<void> {
+  await editor(page).evaluate((element, data) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", data);
+    element.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
+  }, text);
+}
+
+/** Runs `check` with a teacher in a second browser window. */
+async function withTeacher(
+  browser: Browser,
+  check: (teacher: Page) => Promise<void>,
+): Promise<void> {
+  const context = await browser.newContext();
+  try {
+    await check(await context.newPage());
+  } finally {
+    await context.close();
+  }
+}
+
+test.describe("Pair work", () => {
+  test.setTimeout(90_000);
+
+  test("help from the teacher and the child's own work end up in one text", async ({
+    page: child,
+    browser,
+  }) => {
+    const task = await createTask(child, "python", [{ path: "main.py", content: START }]);
+    await open(child, task, "Schüler");
+    await expect(editor(child)).toContainText("mitte = 2");
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+
+      // The child is not in the session and has not saved yet when the tip arrives.
+      await child.route(/\/files\/\d+$/, async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        await route.continue();
+      });
+      await goToLine(child, 1);
+      await child.keyboard.type(" # vom Kind");
+      await goToLine(teacher, 3);
+      await teacher.keyboard.type(" # Tipp");
+      const text = "start = 1 # vom Kind\nmitte = 2\nende = 3 # Tipp\n";
+      await expect.poll(task.savedText, { timeout: 20_000 }).toBe(text);
+      for (const page of [child, teacher]) {
+        await expect.poll(() => editorText(page)).toBe(text);
+        await expectSynced(page);
+      }
+      await expect(panel(child)).toContainText("Lehrkraft");
+      await expect(child.getByRole("dialog")).toHaveCount(0);
+
+      // Both type at once.
+      await goToLine(child, 2);
+      await goToLine(teacher, 1);
+      await Promise.all([
+        child.keyboard.type(" + 40 # gleichzeitig getippt", { delay: 35 }),
+        teacher.keyboard.type(", und noch ein Hinweis", { delay: 40 }),
+      ]);
+      const both =
+        "start = 1 # vom Kind, und noch ein Hinweis\nmitte = 2 + 40 # gleichzeitig getippt\nende = 3 # Tipp\n";
+      await expect.poll(task.savedText).toBe(both);
+      for (const page of [child, teacher]) {
+        await expect.poll(() => editorText(page)).toBe(both);
+      }
+
+      // Alone again: nothing of the shared work is lost, and nobody is asked.
+      await panel(child).getByRole("button", { name: "Beenden" }).click();
+      await expect(panel(child)).toHaveCount(0);
+      await goToLine(child, 3);
+      await child.keyboard.type("!");
+      await expect.poll(task.savedText).toContain("ende = 3 # Tipp!");
+      await expect(editor(teacher)).toContainText("ende = 3 # Tipp!");
+      await expect(child.getByRole("dialog")).toHaveCount(0);
+    });
+  });
+
+  test("after joining automatically no old text comes back, and the beamer is told", async ({
+    page: child,
+    browser,
+    context,
+  }) => {
+    const task = await createTask(child, "python", [{ path: "main.py", content: START }]);
+    await open(child, task, "Schüler");
+    await expect(editor(child)).toContainText("mitte = 2");
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await goToLine(teacher, 3);
+      await teacher.keyboard.type(" # Tipp");
+      await expect.poll(task.savedText).toContain("ende = 3 # Tipp");
+
+      // The save of the child is refused, and its tab joins.
+      await goToLine(child, 1);
+      await child.keyboard.type(" # alt");
+      await expectSynced(child);
+      await child.keyboard.press("ControlOrMeta+Home");
+      await child.keyboard.type("# nicht zeigen\n");
+      await expect.poll(task.isHiddenFromBeamer).toBe(true);
+      await goToLine(child, 2);
+      for (let i = 0; i < 3; i += 1) {
+        await child.keyboard.press("Backspace");
+      }
+      await child.keyboard.type("neu");
+    });
+    const text = "# nicht zeigen\nstart = 1 # neu\nmitte = 2\nende = 3 # Tipp\n";
+    await expect.poll(task.savedText).toBe(text);
+    await expectSynced(child);
+
+    await child.close();
+    const again = await context.newPage();
+    await open(again, task, "Schüler");
+    await expect.poll(() => editorText(again)).toBe(text);
+    await expect(statusBar(again)).toContainText("Gespeichert");
+    await expect(again.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test("text typed without a connection is sent afterwards", async ({
+    page: child,
+    browser,
+  }) => {
+    const task = await createTask(child, "python", [{ path: "main.py", content: START }]);
+    await open(child, task, "Schüler", "?collab=join");
+    await expectSynced(child);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+
+      await child.context().setOffline(true);
+      await goToLine(child, 1);
+      await child.keyboard.type("\nohne_netz = 4\nimmer_noch = 5");
+      await expect(panel(child)).toContainText("Verbinde neu…");
+      await expect(statusBar(child)).toContainText("Speicherfehler");
+      await goToLine(teacher, 3);
+      await teacher.keyboard.type(" # inzwischen");
+      await expect.poll(task.savedText).toContain("inzwischen");
+      await expect(editor(teacher)).not.toContainText("ohne_netz");
+
+      await child.context().setOffline(false);
+      const text = "start = 1\nohne_netz = 4\nimmer_noch = 5\nmitte = 2\nende = 3 # inzwischen\n";
+      await expect.poll(task.savedText, { timeout: 40_000 }).toBe(text);
+      for (const page of [child, teacher]) {
+        await expect.poll(() => editorText(page)).toBe(text);
+        await expectSynced(page);
+      }
+      await expect(statusBar(child)).toContainText("Gespeichert");
+    });
+  });
+
+  test("an expired login is shown, and leaving keeps the unsent text", async ({ page }) => {
+    const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+    await open(page, task, "Schüler", "?collab=join");
+    await expectSynced(page);
+
+    const updates = /\/collab\/files\/\d+\/updates$/;
+    await page.route(updates, (route) =>
+      route.fulfill({ status: 401, json: { code: "unauthorized", message: "expired" } }),
+    );
+    await goToLine(page, 1);
+    await page.keyboard.type(" # ungesendet");
+    await expect(panel(page)).toContainText("Verbinde neu…");
+    await expect(statusBar(page)).toContainText("Speicherfehler");
+
+    await panel(page).getByRole("button", { name: "Beenden" }).click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect.poll(task.savedText).toContain("start = 1 # ungesendet");
+    await expect(statusBar(page)).toContainText("Gespeichert");
+  });
+
+  test("a long pasted text and work done alone in between are kept", async ({ page, context }) => {
+    const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+    await open(page, task, "Schüler", "?collab=join");
+    await expectSynced(page);
+
+    const pasted = Array.from({ length: 700 }, (_, i) => `wert_${i} = ${i}\n`).join("");
+    await editor(page).press("ControlOrMeta+Home");
+    await paste(page, pasted);
+    await expect.poll(task.savedText).toBe(pasted + START);
+    await expectSynced(page);
+
+    // The tab is closed without leaving the session, then somebody goes on alone.
+    await page.close();
+    const alone = await context.newPage();
+    await open(alone, task, "Schüler");
+    await expect(editor(alone)).toContainText("wert_0 = 0");
+    await alone.keyboard.press("Tab");
+    await editor(alone).press("ControlOrMeta+Home");
+    await alone.keyboard.type("allein = 1 # ");
+    await expect.poll(task.savedText).toBe(`allein = 1 # ${pasted}${START}`);
+
+    await alone.goto(`/app/workspace/${task.id}?collab=join`);
+    const signIn = alone.getByRole("button", { name: "Dev: Schüler", exact: true }).first();
+    await signIn.click();
+    await expectSynced(alone);
+    await expect(editor(alone)).toContainText("allein = 1 # wert_0 = 0");
+    await editor(alone).press("ControlOrMeta+Home");
+    await alone.keyboard.type("x");
+    await expect.poll(task.savedText).toBe(`xallein = 1 # ${pasted}${START}`);
+  });
+
+  test("new files, the cursor and a restored version reach the partner", async ({
+    page: child,
+    browser,
+  }) => {
+    const files = [
+      { path: "index.html", content: "<h1>Start</h1>\n" },
+      { path: "style.css", content: "h1 { color: red; }\n" },
+    ];
+    const task = await createTask(child, "web", files);
+    const { id: snapshotId } = (await task.send("POST", "/snapshots", {
+      kind: "named",
+      message: "Anfang",
+    })) as { id: string };
+    await open(child, task, "Schüler", "?collab=join");
+    await expectSynced(child);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await panel(teacher).getByRole("button", { name: "Folgen", exact: true }).click();
+
+      await child.getByLabel("Neuer Dateiname").fill("seite.html");
+      await child.getByRole("button", { name: "+ Datei" }).click();
+      const isOpenIn = (page: Page, path: string) =>
+        expect(page.getByRole("textbox", { name: `Quelltext von ${path}` })).toBeVisible();
+      await isOpenIn(child, "seite.html");
+      await isOpenIn(teacher, "seite.html");
+      await editor(child).press("ControlOrMeta+Home");
+      await child.keyboard.type("neue Seite");
+      await expect(editor(teacher)).toContainText("neue Seite");
+      await editor(teacher).press("ControlOrMeta+End");
+      await teacher.keyboard.type(" gefällt mir");
+      await expect(editor(child)).toContainText("gefällt mir");
+
+      // The last of many quick cursor moves counts.
+      const caret = child.locator(".oide-collab-cursor");
+      await teacher.keyboard.press("ControlOrMeta+Home");
+      for (let i = 0; i < 4; i += 1) {
+        await teacher.keyboard.press("ArrowRight");
+      }
+      await expect
+        .poll(() =>
+          caret.first().evaluate((element) => {
+            const range = document.createRange();
+            range.selectNodeContents(element.closest(".cm-line")!);
+            range.setEndBefore(element);
+            return range.toString();
+          }),
+        )
+        .toBe("neue");
+
+      // Restoring counts as a change for everybody and is not undone by the next key.
+      await task.send("POST", `/snapshots/${snapshotId}/restore`);
+      await expect.poll(async () => (await task.readFiles())["index.html"]).toBe(files[0]!.content);
+      await child.getByRole("tab", { name: "index.html" }).click();
+      await isOpenIn(child, "index.html");
+      await editor(child).press("ControlOrMeta+Home");
+      await child.keyboard.type("x");
+      await expect
+        .poll(async () => (await task.readFiles())["index.html"])
+        .toBe(`x${files[0]!.content}`);
+      await isOpenIn(teacher, "index.html");
+      await expect.poll(() => editorText(teacher)).toBe(`x${files[0]!.content}`);
+
+      // The same through the history dialog, while both have the file open.
+      await child.keyboard.press("ControlOrMeta+k");
+      await child.getByRole("combobox", { name: "Befehl suchen" }).fill("Verlauf");
+      await child.keyboard.press("Enter");
+      const history = child.getByRole("dialog", { name: /Verlauf/ });
+      await history.getByText("Anfang", { exact: true }).click();
+      await history.getByRole("button", { name: "Wiederherstellen", exact: true }).click();
+      await history.getByRole("button", { name: "Jetzt wiederherstellen" }).click();
+      for (const page of [child, teacher]) {
+        await expect.poll(() => editorText(page)).toBe(files[0]!.content);
+      }
+      await child.keyboard.press("Escape");
+      await expect(history).toHaveCount(0);
+      await editor(child).press("ControlOrMeta+Home");
+      await child.keyboard.type("y");
+      await expect.poll(() => editorText(teacher)).toBe(`y${files[0]!.content}`);
+      await expect
+        .poll(async () => (await task.readFiles())["index.html"])
+        .toBe(`y${files[0]!.content}`);
+      await expectSynced(child);
+    });
+  });
+
+  test("switching files while the partner types never mixes their texts", async ({
+    page: child,
+    browser,
+  }) => {
+    const main = { path: "Main.java", content: "class Main {}\n" };
+    const helper = { path: "Helfer.java", content: "class Helfer {}\n" };
+    const task = await createTask(child, "java", [main, helper]);
+    await open(child, task, "Schüler", "?collab=join");
+    await expectSynced(child);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await teacher.getByRole("tab", { name: /Main\.java/ }).click();
+      await expect(editor(teacher)).toContainText("class Main");
+      await editor(teacher).press("ControlOrMeta+End");
+      const comment = "// eine Notiz der Lehrkraft, waehrend das Kind Dateien wechselt";
+      const typing = teacher.keyboard.type(comment, { delay: 30 });
+      for (let i = 0; i < 6; i += 1) {
+        await child.getByRole("tab", { name: /Helfer\.java/ }).click();
+        await editor(child).press("ControlOrMeta+Home");
+        await child.keyboard.type("h");
+        await child.getByRole("tab", { name: /Main\.java/ }).click();
+        await editor(child).press("ControlOrMeta+Home");
+        await child.keyboard.type("m");
+      }
+      await typing;
+      const expected = {
+        "Main.java": `mmmmmm${main.content}${comment}`,
+        "Helfer.java": `hhhhhh${helper.content}`,
+      };
+      await expect.poll(task.readFiles).toEqual(expected);
+      for (const page of [child, teacher]) {
+        for (const [path, text] of Object.entries(expected)) {
+          await page.getByRole("tab", { name: path }).click();
+          await expect.poll(() => editorText(page)).toBe(text);
+        }
+      }
+    });
+    await expect.poll(task.readFiles).toMatchObject({ "Helfer.java": `hhhhhh${helper.content}` });
+  });
+
+  test("typing does not go on in another file when the partner deletes the open one", async ({
+    page: child,
+    browser,
+  }) => {
+    const main = { path: "Main.java", content: "class Main {}\n" };
+    const task = await createTask(child, "java", [
+      main,
+      { path: "Helfer.java", content: "class Helfer {}\n" },
+    ]);
+    await open(child, task, "Schüler", "?collab=join");
+    await expectSynced(child);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await teacher.getByRole("tab", { name: /Helfer\.java/ }).click();
+      await expect(editor(teacher)).toContainText("class Helfer");
+      await editor(teacher).press("ControlOrMeta+End");
+      await teacher.keyboard.type("// a");
+      await expect.poll(async () => (await task.readFiles())["Helfer.java"]).toContain("// a");
+      await expectSynced(teacher);
+
+      await task.deleteFile("Helfer.java");
+      await expect(teacher.getByText("„Helfer.java“ wurde gelöscht.")).toBeVisible();
+      await expect(editor(teacher)).toContainText("class Main");
+      await teacher.keyboard.type("bc");
+      await editor(child).press("ControlOrMeta+Home");
+      await child.keyboard.type("x");
+      await expect.poll(() => editorText(teacher)).toBe(`x${main.content}`);
+      await expect.poll(task.readFiles).toEqual({ "Main.java": `x${main.content}` });
+    });
+  });
+
+  test("blocks explain why nobody can join", async ({
+    page: teacher,
+  }) => {
+    const task = await createTask(teacher, "blocks", [{ path: "program.json", content: "{}" }]);
+    await open(teacher, task, "Lehrkraft", "?collab=help");
+    await expect(teacher.getByRole("status", { name: "Partnerarbeit-Hinweis" })).toContainText(
+      "nur eine Person zur selben Zeit",
+    );
+    await expect(panel(teacher)).toHaveCount(0);
+  });
+});

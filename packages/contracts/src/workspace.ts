@@ -108,6 +108,8 @@ export const FileSaveResponseSchema = Type.Object({
   conflictBackupArtifactId: Type.Optional(Type.String({ minLength: 1 })),
   serverContent: Type.Optional(Type.String()),
   serverVersion: Type.Optional(Type.Integer({ minimum: 0 })),
+  /** Others are working in this workspace right now; the client should join their session. */
+  collabActive: Type.Optional(Type.Boolean()),
 });
 export type FileSaveResponse = Static<typeof FileSaveResponseSchema>;
 
