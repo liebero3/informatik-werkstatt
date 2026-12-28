@@ -1,4 +1,6 @@
 export {
+  ArrayElementCode,
+  CODED_ARRAY_TAG_BASE,
   NULL_OBJ_ID,
   HeapRecordKind,
   buildClassLayouts,

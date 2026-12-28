@@ -33,6 +33,10 @@ export {
   isVoidType,
   makeArrayType,
   makeClassType,
+  allTypesOf,
+  isClassItself,
+  runtimeType,
+  typeWithMembersOf,
   substituteTypeParams,
   typeToString,
   typesEqual,
@@ -59,8 +63,13 @@ export {
   diagRenamedNrwMethod,
   diagUnsupportedJavaMethod,
   diagUnsupportedJavaOverload,
+  diagUnsupportedSyntax,
   type SemanticDiagnosticInput,
 } from "./diagnostics.js";
+
+export type { ConstantValue } from "./constant-expressions.js";
+
+export { hasBody, MethodResolver } from "./method-resolution.js";
 
 export {
   analyzeProgram,
@@ -71,6 +80,7 @@ export {
   type ConstructorSymbol,
   type EnumConstantSymbol,
   type FieldSymbol,
+  type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,
   type ParameterSymbol,

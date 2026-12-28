@@ -103,14 +103,14 @@ public final class OracleWorker {
       }
     }
 
-    List<String> options = List.of("--release", release, "-Xlint:none");
+    List<String> options = List.of("--release", release, "-Xlint:none", "-Xmaxerrs", "100000");
     JavaCompiler.CompilationTask task = compiler.getTask(null, memFm, diagnostics, options, null, sources);
     boolean compiled = Boolean.TRUE.equals(task.call());
 
     List<String> diagMessages = new ArrayList<>();
     for (Diagnostic<? extends JavaFileObject> d : diagnostics.getDiagnostics()) {
       if (d.getKind() == Diagnostic.Kind.ERROR) {
-        diagMessages.add(d.getCode() + ": " + d.getMessage(Locale.ROOT));
+        diagMessages.add("line " + d.getLineNumber() + ": " + d.getCode() + ": " + d.getMessage(Locale.ROOT));
       }
     }
 

@@ -37,6 +37,7 @@ export {
   isGreenToken,
   reconstructText,
   syntaxKindName,
+  withoutParentheses,
   type GreenChild,
   type GreenNode,
 } from "./cst.js";
@@ -51,6 +52,7 @@ export {
 export {
   createSyntaxDiagnostic,
   diagExpectedSyntax,
+  diagInvalidLiteral,
   diagMaxNestingExceeded,
   diagMissingSemicolon,
   diagParserStepLimit,
@@ -62,5 +64,16 @@ export {
   diagUnterminatedString,
   type SyntaxDiagnosticInput,
 } from "./diagnostics.js";
+
+export {
+  findNumberProblem,
+  formatJavaDouble,
+  parseDoubleLiteral,
+  parseIntLiteral,
+  parseLongLiteral,
+  readTextLiteral,
+  type LiteralProblem,
+  type TextLiteralKind,
+} from "./literals.js";
 
 export { anonymizeCstSource } from "./anonymize.js";
