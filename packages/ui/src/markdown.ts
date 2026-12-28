@@ -119,15 +119,41 @@ function readDelimiterRun(input: string, start: number, length: number): Delimit
   };
 }
 
-/** A run of backticks, the code, and the next run of the same length. */
-const CODE_SPAN_RE = /(?<!`)(`+)(?!`)([^]*?)(?<!`)\1(?!`)/g;
+/**
+ * Finds the end marker of each run of backticks that has one, and every `)` outside of code spans.
+ * Reads the input only twice, however many runs stay without an end marker.
+ */
+function findCodeSpans(input: string): {
+  readonly closers: ReadonlyMap<number, number>;
+  readonly parens: readonly number[];
+} {
+  const closers = new Map<number, number>();
+  const nextRuns = new Map<number, number>();
+  for (const { 0: run, index } of [...input.matchAll(/`+/g)].reverse()) {
+    const close = nextRuns.get(run.length);
+    if (close !== undefined) {
+      closers.set(index, close);
+    }
+    nextRuns.set(run.length, index);
+  }
+  const parens: number[] = [];
+  const pattern = /`+|\)/g;
+  for (let match = pattern.exec(input); match !== null; match = pattern.exec(input)) {
+    const close = closers.get(match.index);
+    if (close !== undefined) {
+      pattern.lastIndex = close + match[0].length;
+    } else if (match[0] === ")") {
+      parens.push(match.index);
+    }
+  }
+  return { closers, parens };
+}
 
 /** Splits the input into text, code, links and runs of asterisks. */
 function tokenizeInline(input: string): InlineToken[] {
   const tokens: InlineToken[] = [];
-  const codeSpans = new Map([...input.matchAll(CODE_SPAN_RE)].map((span) => [span.index, span]));
-  /** The input with blanks instead of code spans, to find the end of an address. */
-  const withoutCode = input.replace(CODE_SPAN_RE, (span) => " ".repeat(span.length));
+  const { closers, parens } = findCodeSpans(input);
+  let nextParen = 0;
   /** Positions of the `[` tokens that may still start a link. */
   let openBrackets: number[] = [];
   const pattern = /\\\*|`+|\*+|[[\]]|[^\\`*[\]]+|\\/g;
@@ -142,18 +168,23 @@ function tokenizeInline(input: string): InlineToken[] {
       tokens.push(readDelimiterRun(input, match.index, value.length));
       continue;
     }
-    const codeSpan = codeSpans.get(match.index);
-    if (codeSpan !== undefined) {
-      const [span, , code = ""] = codeSpan;
-      const isPadded = code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code);
-      tokens.push({ type: "code", value: isPadded ? code.slice(1, -1) : code });
-      pattern.lastIndex = match.index + span.length;
-      continue;
+    if (value.startsWith("`")) {
+      const close = closers.get(match.index);
+      if (close !== undefined) {
+        const code = input.slice(end, close);
+        const isPadded = code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code);
+        tokens.push({ type: "code", value: isPadded ? code.slice(1, -1) : code });
+        pattern.lastIndex = close + value.length;
+        continue;
+      }
     }
     if (value === "]") {
       const open = openBrackets.pop();
-      const close = open !== undefined && input[end] === "(" ? withoutCode.indexOf(")", end) : -1;
-      if (open !== undefined && close !== -1) {
+      while (parens[nextParen]! < end) {
+        nextParen += 1;
+      }
+      const close = input[end] === "(" ? parens[nextParen] : undefined;
+      if (open !== undefined && close !== undefined) {
         const children = resolveEmphasis(tokens.splice(open).slice(1));
         const href = sanitizeLinkUrl(input.slice(end + 1, close));
         // Unsafe protocol rejected: render only the plain label, never a clickable link.

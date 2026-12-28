@@ -457,9 +457,11 @@ test.describe("Automata editor — drawing and editing", () => {
       await showResult();
       await showResult();
       for (const path of ["zweiter.json", "erster.json"]) {
+        await page.getByRole("tab", { name: away }).click();
         await openFile(page, path);
+        await expect(page.locator('[aria-current="page"]', { hasText: path })).toBeVisible();
         // A request from the other file must not take effect here
-        await expect(page.getByRole("tab", { name: "Projektdateien" })).toHaveAttribute("aria-selected", "true");
+        await expect(page.getByRole("tab", { name: away })).toHaveAttribute("aria-selected", "true");
         await showResult();
       }
     });

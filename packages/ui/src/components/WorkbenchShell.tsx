@@ -5,7 +5,6 @@ import type {
   WorkbenchInspectorTab,
   WorkbenchModule,
   WorkbenchSecondarySlotPayload,
-  WorkbenchSecondaryTabFocusRequest,
   WorkbenchToolbarAction,
 } from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
@@ -865,8 +864,7 @@ export function WorkbenchShell({
     module.InspectorTabs[0]?.id ?? "",
   );
   const slotInitializedModuleRef = useRef<string | null>(null);
-  // The request itself, not its `seq`: a view that is mounted again for another file counts from 1 again.
-  const lastHandledFocusRef = useRef<WorkbenchSecondaryTabFocusRequest | null>(null);
+  const lastHandledFocusSeqRef = useRef<number>(0);
   const lastOutputTabIdRef = useRef<string | null>(null);
   const lastOutputTabByModuleRef = useRef<Map<string, string>>(new Map());
   const [liveStatusAnnouncement, setLiveStatusAnnouncement] = useState<string>("");
@@ -879,6 +877,10 @@ export function WorkbenchShell({
 
   const registerSecondarySlot = useCallback(
     (payload: WorkbenchSecondarySlotPayload | null) => {
+      if (payload === null) {
+        // The view is gone. The next one, e.g. for another file, numbers its focus requests from 1 again.
+        lastHandledFocusSeqRef.current = 0;
+      }
       setSecondarySlotState((prev) => {
         if (payload === null) {
           return prev === null ? prev : null;
@@ -920,7 +922,7 @@ export function WorkbenchShell({
   // Reset slot focus tracking whenever the active module switches, restoring per-workshop output tab memory (#102).
   useEffect(() => {
     slotInitializedModuleRef.current = null;
-    lastHandledFocusRef.current = null;
+    lastHandledFocusSeqRef.current = 0;
     const remembered = lastOutputTabByModuleRef.current.get(module.id) ?? null;
     lastOutputTabIdRef.current = remembered;
     const fallbackId = module.InspectorTabs[0]?.id ?? "";
@@ -954,10 +956,10 @@ export function WorkbenchShell({
   // Honor explicit focus requests (e.g. after Run, JUnit, Debug) without overriding manual tab clicks (#102).
   useEffect(() => {
     const req = effectiveSecondarySlot?.focusTab;
-    if (req === undefined || req === lastHandledFocusRef.current) {
+    if (req === undefined || req.seq <= lastHandledFocusSeqRef.current) {
       return;
     }
-    lastHandledFocusRef.current = req;
+    lastHandledFocusSeqRef.current = req.seq;
     setActiveInspectorId(req.tabId);
     if (isOutputInspectorTabId(req.tabId)) {
       lastOutputTabIdRef.current = req.tabId;

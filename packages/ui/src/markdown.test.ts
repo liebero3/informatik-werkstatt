@@ -704,6 +704,11 @@ describe("Markdown emphasis", () => {
       inlineMarkdownToText(part.repeat(25_000));
       expect(performance.now() - start).toBeLessThan(2_000);
     }
+    // No run of backticks finds its end
+    const runs = Array.from({ length: 1_500 }, (_, index) => `${"`".repeat(index + 1)}a`).join("");
+    const start = performance.now();
+    expect(inlineMarkdownToText(runs)).toBe(runs);
+    expect(performance.now() - start).toBeLessThan(2_000);
   });
 });
 
