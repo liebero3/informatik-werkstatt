@@ -320,7 +320,9 @@ describe("pickInitialFile", () => {
     expect(pickInitialFile([locked, hidden, own], "java")?.id).toBe("3");
     expect(pickInitialFile([hidden, locked], "java")?.id).toBe("1");
     expect(pickInitialFile([], "java")).toBeNull();
-    // A kept text is not what learners go on working in.
+    // Neither is a robot level a program, nor a kept text what learners go on working in.
+    const level = file("5", "level.grid.json", "");
+    expect(pickInitialFile([level, file("6", "blocks.json", "")], "blocks")?.id).toBe("6");
     const kept = file("4", "Queue.java.eigene-fassung.txt", "");
     expect(pickInitialFile([kept, locked, own], "java")?.id).toBe("3");
     expect(pickInitialFile([locked, kept], "java")?.id).toBe("4");

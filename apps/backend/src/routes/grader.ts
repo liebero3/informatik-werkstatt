@@ -1,6 +1,7 @@
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  DEFAULT_FILE_PATHS,
   isProgramFile,
   isPythonDataFile,
   OIDE_API_PREFIX,
@@ -36,7 +37,7 @@ import {
 import { readHiddenTests } from "../grader/hidden-spec.js";
 import { isGraderEngine } from "../grader/types.js";
 import { abortOnDisconnect } from "../grader/worker-slot-queue.js";
-import { SlidingWindowRateLimiter } from "./sql.js";
+import { INSTAHUB_SEED_SQL, SlidingWindowRateLimiter } from "./sql.js";
 
 const TurtleAssertionsSchema = Type.Object(
   {
@@ -296,12 +297,14 @@ function loadGradeFiles(
 
 /** The program to grade; `ownPrograms` must not contain files of the assignment. */
 function pickStudentFile(
+  engine: GraderEngine,
   ownPrograms: readonly WorkspaceGradeFileRow[],
   preferredPath: string | undefined,
   preferredExtension = "",
 ): WorkspaceGradeFileRow | undefined {
   return (
     ownPrograms.find((f) => f.path === preferredPath) ??
+    ownPrograms.find((f) => f.path === DEFAULT_FILE_PATHS[engine]) ??
     ownPrograms.find((f) => f.path.toLowerCase().endsWith(preferredExtension)) ??
     ownPrograms[0]
   );
@@ -385,7 +388,7 @@ function buildGradeRequest(
     }
 
     case "python": {
-      const studentFile = pickStudentFile(ownPrograms, body.entryFile);
+      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile);
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -405,6 +408,7 @@ function buildGradeRequest(
           request: {
             engine: "python",
             source: studentFile.content_text,
+            filePath: studentFile.path,
             ...filesField,
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
@@ -417,6 +421,7 @@ function buildGradeRequest(
         request: {
           engine: "python",
           source: studentFile.content_text,
+          filePath: studentFile.path,
           ...filesField,
           ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
@@ -434,7 +439,7 @@ function buildGradeRequest(
     }
 
     case "blocks": {
-      const studentFile = pickStudentFile(ownPrograms, body.entryFile, ".blocks.json");
+      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile, ".blocks.json");
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -448,6 +453,7 @@ function buildGradeRequest(
           ok: true,
           request: {
             engine: "blocks",
+            filePath: studentFile.path,
             document:
               gridMap !== undefined
                 ? withGridMap(studentFile.content_text, gridMap)
@@ -462,6 +468,7 @@ function buildGradeRequest(
         ok: true,
         request: {
           engine: "blocks",
+          filePath: studentFile.path,
           document: studentFile.content_text,
           ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
@@ -482,7 +489,7 @@ function buildGradeRequest(
     }
 
     case "automata": {
-      const studentFile = pickStudentFile(ownPrograms, body.entryFile, ".automata.json");
+      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile, ".automata.json");
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -495,6 +502,7 @@ function buildGradeRequest(
           ok: true,
           request: {
             engine: "automata",
+            filePath: studentFile.path,
             studentDoc: studentFile.content_text,
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...hidden.tests,
@@ -505,6 +513,7 @@ function buildGradeRequest(
         ok: true,
         request: {
           engine: "automata",
+          filePath: studentFile.path,
           studentDoc: studentFile.content_text,
           ...(body.referenceAutomaton !== undefined
             ? { referenceDoc: body.referenceAutomaton as AutomatonDocument | string }
@@ -518,7 +527,7 @@ function buildGradeRequest(
     }
 
     case "sql": {
-      const studentFile = pickStudentFile(ownPrograms, body.entryFile);
+      const studentFile = pickStudentFile(engine, ownPrograms, body.entryFile);
       if (studentFile === undefined) {
         return NO_OWN_PROGRAM;
       }
@@ -546,7 +555,8 @@ function buildGradeRequest(
           studentSql: studentFile.content_text,
           ...(body.referenceSql !== undefined ? { referenceSql: body.referenceSql } : {}),
           ...(body.datasets !== undefined ? { datasets: body.datasets } : {}),
-          ...(body.seedSql !== undefined ? { seedSql: body.seedSql } : {}),
+          // The same database as in „Ausführen“.
+          seedSql: body.seedSql ?? INSTAHUB_SEED_SQL,
           ...(body.orderSensitive !== undefined
             ? { orderSensitive: body.orderSensitive }
             : {}),
@@ -741,7 +751,9 @@ export function registerGraderRoutes(
         dbManager.writeTx((db) => countFailedCheck(db, wsId, principal), "grade:failed-check");
       }
       const help = dbManager.read((db) => readWorkspaceHelp(db, wsId, principal));
-      return reply.code(200).send({ ...result, ...help });
+      // Another file may be open in the editor. Java always checks all files.
+      const checkedFile = built.request.engine === "java" ? undefined : built.request.filePath;
+      return reply.code(200).send({ ...result, checkedFile, ...help });
     },
   );
 

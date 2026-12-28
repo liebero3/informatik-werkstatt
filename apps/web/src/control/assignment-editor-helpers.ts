@@ -85,11 +85,11 @@ export const FILE_MODE_OPTIONS: readonly {
 /** What a hidden test has to look like, so that „Prüfen“ can use it. */
 const HIDDEN_TEST_FORMATS: Readonly<Record<ModuleKind, string>> = {
   java: "Schreibe ihn als JUnit-Klasse in eine .java-Datei.",
-  python: 'Schreibe ihn als .json-Datei, z. B. {"expectedStdout": "Hallo"}.',
+  python: 'Schreibe ihn als .json-Datei, z. B. {"stdoutContains": "Hallo"}. Für Programme mit input() kommen Eingaben dazu: {"stdinLines": ["Ada"], "stdoutContains": "Hallo Ada"}.',
   blocks: 'Schreibe ihn als .json-Datei, z. B. {"expectedStdout": "Fertig"}.',
   automata:
     'Schreibe ihn als .json-Datei, z. B. {"wordTests": [{"word": "ab", "expected": true}]}.',
-  sql: 'Schreibe ihn als .json-Datei, z. B. {"referenceSql": "SELECT …", "seedSql": "CREATE TABLE …"}.',
+  sql: 'Schreibe ihn als .json-Datei, z. B. {"referenceSql": "SELECT …"}. Geprüft wird mit der InstaHub-Datenbank, außer du gibst mit "seedSql": "CREATE TABLE …" eine eigene an.',
   web: "Für dieses Modul gibt es noch kein „Prüfen“, der Test bleibt also ohne Wirkung.",
   struktogramm:
     "Für dieses Modul gibt es noch kein „Prüfen“, der Test bleibt also ohne Wirkung.",

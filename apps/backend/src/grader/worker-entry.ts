@@ -20,8 +20,8 @@ import {
   parseAutomatonDocument,
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
-import { runBlocksProgram } from "@oide/edu-modules/blocks/core";
-import { runPython } from "@oide/edu-modules/python";
+import { openBlockProgram, runBlocksProgram } from "@oide/edu-modules/blocks/core";
+import { runPython, type PythonRunResult } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
   JUNIT_RUNNER_CLASS_NAME,
@@ -31,13 +31,16 @@ import {
 } from "@oide/java-engine";
 import { HeadlessStage } from "@oide/stage/headless";
 import {
+  NO_TESTS_DE,
   redactHiddenTestResults,
+  resultWithoutTests,
   type AutomataGradeRequest,
   type BlocksGradeRequest,
   type GraderEngine,
   type JavaGradeRequest,
   type NonSqliteGradeRequest,
   type PythonGradeRequest,
+  type PythonHiddenAssertion,
   type TurtleAssertions,
   type UnifiedGradeResponse,
   type UnifiedGraderDiagnostic,
@@ -395,6 +398,14 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
     }
   }
 
+  if (rawTests.length === 0) {
+    return resultWithoutTests("java", {
+      summary: `Dein Programm lässt sich übersetzen. ${NO_TESTS_DE}`,
+      diagnostics,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    });
+  }
+
   const tests = redactHiddenTestResults(rawTests);
   const totalTests = tests.length;
   const passedTests = tests.filter((t) => t.passed).length;
@@ -403,11 +414,8 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
   return {
     ok: true,
     engine: "java",
-    passed: totalTests > 0 && failedTests === 0,
-    summary:
-      totalTests === 0
-        ? "Keine JUnit-5-@Test-Methoden gefunden."
-        : `${passedTests} von ${totalTests} Tests bestanden.`,
+    passed: failedTests === 0,
+    summary: `${passedTests} von ${totalTests} Tests bestanden.`,
     totalTests,
     passedTests,
     failedTests,
@@ -417,44 +425,86 @@ function gradeJava(request: JavaGradeRequest, startedAt: number): UnifiedGradeRe
   };
 }
 
-function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
+const RUNS_WITHOUT_TESTS_DE = `Dein Programm läuft ohne Fehler. ${NO_TESTS_DE}`;
+const STOPS_WITH_ERROR_DE = "Dein Programm bricht mit einem Fehler ab.";
+
+interface PythonExecution {
+  readonly run: PythonRunResult;
+  readonly stage: HeadlessStage;
+  readonly passed: boolean;
+  /** The program stopped after asking for more input than there is. */
+  readonly lacksInput: boolean;
+}
+
+function executePython(
+  request: PythonGradeRequest,
+  stdinLines: readonly string[],
+): PythonExecution {
+  let askedForMore = false;
   const run = runPython(request.source, {
     trace: false,
+    stdinLines,
+    onReadLine: () => {
+      askedForMore = true;
+      return null;
+    },
     ...(request.files !== undefined ? { files: request.files } : {}),
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
   });
-
   const stage = new HeadlessStage();
   for (const pkt of run.stagePackets) {
     stage.applyBatch(pkt);
   }
+  const passed = run.exitStatus === "ok";
+  return { run, stage, passed, lacksInput: askedForMore && !passed };
+}
 
-  const diagnostics: UnifiedGraderDiagnostic[] = run.diagnostics.map((d) => ({
+function describePythonErrors(
+  { filePath }: PythonGradeRequest,
+  run: PythonRunResult,
+): UnifiedGraderDiagnostic[] {
+  return run.diagnostics.map((d) => ({
     severity: d.severity === "warning" ? "warning" : "error",
     message: d.messageDe,
+    ...(filePath !== undefined ? { file: filePath } : {}),
     line: d.line,
     column: d.col,
   }));
+}
 
-  const rawTests: UnifiedGraderTestResult[] = [];
-  const execPassed = run.exitStatus === "ok";
-  rawTests.push({
-    name: "Python-Ausführung ohne Fehler",
-    hidden: false,
-    passed: execPassed,
-    status: execPassed ? "passed" : "error",
-    ...(execPassed
-      ? {}
-      : {
-          message:
-            run.diagnostics[0]?.messageDe ??
-            `Ausführung abgebrochen (${run.exitStatus}).`,
-        }),
-  });
+/**
+ * SECURITY INVARIANT: a program can print the hidden input or put it into an error message. So this
+ * says that something went wrong, but neither what nor where.
+ */
+function describeErrorsWithHiddenInput(
+  request: PythonGradeRequest,
+  executions: readonly PythonExecution[],
+): UnifiedGraderDiagnostic[] {
+  const failed = executions.filter((execution) => !execution.passed);
+  const syntaxError = failed.find(({ run }) => run.exitStatus === "syntax_error");
+  if (syntaxError !== undefined) {
+    return describePythonErrors(request, syntaxError.run);
+  }
+  return failed.length === 0
+    ? []
+    : [
+        {
+          severity: "error",
+          message: failed.some((execution) => execution.lacksInput)
+            ? "Dein Programm fragt nach mehr Eingaben, als der versteckte Test vorsieht."
+            : "Dein Programm bricht bei einer versteckten Testeingabe ab. Probiere es mit „Ausführen“ und verschiedenen Eingaben aus.",
+        },
+      ];
+}
 
+function checkVisibleExpectations(
+  request: PythonGradeRequest,
+  { run, stage, passed: execPassed }: PythonExecution,
+): UnifiedGraderTestResult[] {
+  const results: UnifiedGraderTestResult[] = [];
   if (request.expectedStdout !== undefined) {
     const passed = execPassed && run.stdout.trim() === request.expectedStdout.trim();
-    rawTests.push({
+    results.push({
       name: "Konsolenausgabe (stdout)",
       hidden: false,
       passed,
@@ -467,24 +517,22 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
     });
   }
 
-  if (request.stdoutContains !== undefined) {
-    for (const needle of request.stdoutContains) {
-      const passed = execPassed && run.stdout.includes(needle);
-      rawTests.push({
-        name: `Ausgabe enthält "${needle}"`,
-        hidden: false,
-        passed,
-        status: passed ? "passed" : "failed",
-        ...(passed ? {} : { message: `Erwarteter Teilstring "${needle}" nicht gefunden.` }),
-      });
-    }
+  for (const needle of request.stdoutContains ?? []) {
+    const passed = execPassed && run.stdout.includes(needle);
+    results.push({
+      name: `Ausgabe enthält "${needle}"`,
+      hidden: false,
+      passed,
+      status: passed ? "passed" : "failed",
+      ...(passed ? {} : { message: `Erwarteter Teilstring "${needle}" nicht gefunden.` }),
+    });
   }
 
   if (request.turtleAssertions !== undefined) {
     if (execPassed) {
-      rawTests.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, false));
+      results.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, false));
     } else {
-      rawTests.push({
+      results.push({
         name: "Turtle-Prüfung",
         hidden: false,
         passed: false,
@@ -493,59 +541,135 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
       });
     }
   }
+  return results;
+}
 
-  if (request.hiddenAssertions !== undefined) {
-    for (const ha of request.hiddenAssertions) {
-      if (ha.expectedStdout !== undefined) {
-        rawTests.push({
-          name: "Versteckter Test",
-          hidden: true,
-          passed: execPassed && run.stdout.trim() === ha.expectedStdout.trim(),
-        });
-      }
-      if (ha.stdoutContains !== undefined) {
-        rawTests.push({
-          name: "Versteckter Test",
-          hidden: true,
-          passed: execPassed && run.stdout.includes(ha.stdoutContains),
-        });
-      }
-      if (ha.turtleAssertions !== undefined) {
-        const sub = execPassed
-          ? evaluateTurtleAssertions(stage, ha.turtleAssertions, true)
-          : [{ name: "Versteckter Test", hidden: true, passed: false }];
-        rawTests.push({
-          name: "Versteckter Test",
-          hidden: true,
-          passed: sub.length > 0 && sub.every((s) => s.passed),
-        });
-      }
-    }
+function checkHiddenAssertion(
+  assertion: PythonHiddenAssertion,
+  { run, stage, passed }: PythonExecution,
+): UnifiedGraderTestResult[] {
+  const { expectedStdout, stdoutContains, turtleAssertions } = assertion;
+  const outcomes: boolean[] = [];
+  if (expectedStdout !== undefined) {
+    outcomes.push(run.stdout.trim() === expectedStdout.trim());
+  }
+  if (stdoutContains !== undefined) {
+    outcomes.push(run.stdout.includes(stdoutContains));
+  }
+  if (turtleAssertions !== undefined) {
+    const results = evaluateTurtleAssertions(stage, turtleAssertions, true);
+    outcomes.push(results.length > 0 && results.every((result) => result.passed));
+  }
+  return outcomes.map((isMet) => ({
+    name: "Versteckter Test",
+    hidden: true,
+    passed: passed && isMet,
+  }));
+}
+
+function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGradeResponse {
+  const assertions = request.hiddenAssertions ?? [];
+  const hasHiddenInput = assertions.some((assertion) => assertion.stdinLines !== undefined);
+  // One run for each input, however many assertions share it.
+  const executions = new Map<string, PythonExecution>();
+  const executeWith = (stdinLines: readonly string[] = []): PythonExecution => {
+    const key = JSON.stringify(stdinLines);
+    const execution = executions.get(key) ?? executePython(request, stdinLines);
+    executions.set(key, execution);
+    return execution;
+  };
+
+  const hiddenResults = assertions.flatMap((assertion) =>
+    checkHiddenAssertion(assertion, executeWith(assertion.stdinLines)),
+  );
+  // Hidden tests replace visible expectations, so those never meet hidden input.
+  const visible = hasHiddenInput ? undefined : executeWith();
+  const elapsedMs = () => Math.max(0, Math.round(performance.now() - startedAt));
+  const stdoutField = visible !== undefined ? { stdout: visible.run.stdout } : {};
+
+  if (visible?.lacksInput === true) {
+    return {
+      ...resultWithoutTests("python", {
+        summary:
+          "Dein Programm fragt nach einer Eingabe. Dafür sind hier keine Testeingaben hinterlegt. Probiere es mit „Ausführen“ aus.",
+        durationMs: elapsedMs(),
+      }),
+      ...stdoutField,
+    };
+  }
+
+  const diagnostics =
+    visible !== undefined
+      ? describePythonErrors(request, visible.run)
+      : describeErrorsWithHiddenInput(request, [...executions.values()]);
+  const execPassed = [...executions.values()].every((execution) => execution.passed);
+  const rawTests: UnifiedGraderTestResult[] = [
+    {
+      name: "Python-Ausführung ohne Fehler",
+      hidden: false,
+      passed: execPassed,
+      status: execPassed ? "passed" : "error",
+      ...(execPassed
+        ? {}
+        : {
+            message:
+              diagnostics[0]?.message ??
+              `Ausführung abgebrochen (${visible?.run.exitStatus ?? "runtime_error"}).`,
+          }),
+    },
+  ];
+
+  if (visible !== undefined) {
+    rawTests.push(...checkVisibleExpectations(request, visible));
+  }
+  rawTests.push(...hiddenResults);
+
+  if (rawTests.length === 1) {
+    return {
+      ...resultWithoutTests("python", {
+        summary: execPassed ? RUNS_WITHOUT_TESTS_DE : STOPS_WITH_ERROR_DE,
+        diagnostics,
+        durationMs: elapsedMs(),
+      }),
+      ...stdoutField,
+    };
   }
 
   const tests = redactHiddenTestResults(rawTests);
   const totalTests = tests.length;
   const passedTests = tests.filter((t) => t.passed).length;
   const failedTests = totalTests - passedTests;
-  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
 
   return {
     ok: true,
     engine: "python",
-    passed: totalTests > 0 && failedTests === 0,
+    passed: failedTests === 0,
     summary: `${passedTests} von ${totalTests} Prüfungen bestanden.`,
     totalTests,
     passedTests,
     failedTests,
     tests,
     ...(diagnostics.length > 0 ? { diagnostics } : {}),
-    stdout: run.stdout,
-    durationMs,
+    ...stdoutField,
+    durationMs: elapsedMs(),
   };
 }
 
 function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGradeResponse {
-  const run = runBlocksProgram(request.document, {
+  let document = request.document;
+  if (typeof document === "string") {
+    // Reads the file like the editor does: an empty file is an empty program.
+    const opened = openBlockProgram(document);
+    if (opened.status === "unreadable") {
+      return resultWithoutTests("blocks", {
+        summary: "Dein Programm konnte nicht gelesen werden.",
+        diagnostics: [{ severity: "error", message: opened.detail }],
+        durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      });
+    }
+    document = opened.doc;
+  }
+  const run = runBlocksProgram(document, {
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
     ...(request.pressedKeys !== undefined ? { pressedKeys: request.pressedKeys } : {}),
   });
@@ -555,23 +679,21 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     stage.applyBatch(pkt);
   }
 
-  const rawTests: UnifiedGraderTestResult[] = [];
   const execPassed = run.terminatedReason === "completed" && run.error === undefined;
-  rawTests.push({
-    name: "Block-Programm erfolgreich beendet",
-    hidden: false,
-    passed: execPassed,
-    status: execPassed ? "passed" : "error",
-    ...(execPassed
-      ? {}
-      : {
-          message:
-            run.error ??
-            (run.terminatedReason === "max_steps"
-              ? "Maximale Schrittanzahl erreicht (Endlosschleife?)."
-              : "Ausführung fehlgeschlagen."),
-        }),
-  });
+  const execMessage =
+    run.error ??
+    (run.terminatedReason === "max_steps"
+      ? "Maximale Schrittanzahl erreicht (Endlosschleife?)."
+      : "Ausführung fehlgeschlagen.");
+  const rawTests: UnifiedGraderTestResult[] = [
+    {
+      name: "Block-Programm erfolgreich beendet",
+      hidden: false,
+      passed: execPassed,
+      status: execPassed ? "passed" : "error",
+      ...(execPassed ? {} : { message: execMessage }),
+    },
+  ];
 
   const hidden = request.hiddenExpectations === true;
   if (request.turtleAssertions !== undefined) {
@@ -625,11 +747,22 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     });
   }
 
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+  if (rawTests.length === 1) {
+    return {
+      ...resultWithoutTests("blocks", {
+        summary: execPassed ? RUNS_WITHOUT_TESTS_DE : STOPS_WITH_ERROR_DE,
+        diagnostics: execPassed ? [] : [{ severity: "error", message: execMessage }],
+        durationMs,
+      }),
+      stdout: run.stdout.join("\n"),
+    };
+  }
+
   const tests = redactHiddenTestResults(rawTests);
   const totalTests = tests.length;
   const passedTests = tests.filter((t) => t.passed).length;
   const failedTests = totalTests - passedTests;
-  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
 
   return {
     ok: true,
@@ -761,20 +894,21 @@ function gradeAutomata(request: AutomataGradeRequest, startedAt: number): Unifie
     }
   }
 
+  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+  if (rawTests.length === 0) {
+    return resultWithoutTests("automata", { summary: NO_TESTS_DE, durationMs });
+  }
+
   const tests = redactHiddenTestResults(rawTests);
   const totalTests = tests.length;
   const passedTests = tests.filter((t) => t.passed).length;
   const failedTests = totalTests - passedTests;
-  const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
 
   return {
     ok: true,
     engine: "automata",
-    passed: totalTests > 0 && failedTests === 0,
-    summary:
-      totalTests === 0
-        ? "Keine Automaten-Prüfungen konfiguriert."
-        : `${passedTests} von ${totalTests} Prüfungen bestanden.`,
+    passed: failedTests === 0,
+    summary: `${passedTests} von ${totalTests} Prüfungen bestanden.`,
     totalTests,
     passedTests,
     failedTests,

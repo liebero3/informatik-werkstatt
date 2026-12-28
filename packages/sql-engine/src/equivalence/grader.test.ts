@@ -43,7 +43,7 @@ describe("gradeSqlEquivalence", () => {
       datasets: DATASETS.filter((dataset) => dataset.hidden === true),
       profile: "sqlite-standard",
     });
-    expect(report.datasets.map((dataset) => dataset.passed)).toEqual([false]);
+    expect(report.datasets).toMatchObject([{ passed: false, referenceFailed: true }]);
   });
 
   it("catches a hardcoded query on the hidden dataset without leaking hidden row contents", () => {

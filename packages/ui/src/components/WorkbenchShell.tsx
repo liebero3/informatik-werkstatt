@@ -922,6 +922,11 @@ export function WorkbenchShell({
     if (effectiveSecondarySlot === null) {
       return;
     }
+    // The shown file has no output, so there is nothing to see but the editor.
+    if (effectiveSecondarySlot.tabs.length === 0) {
+      setCompactTab("primary");
+      return;
+    }
     if (slotInitializedModuleRef.current !== module.id) {
       slotInitializedModuleRef.current = module.id;
       const remembered = lastOutputTabByModuleRef.current.get(module.id);
