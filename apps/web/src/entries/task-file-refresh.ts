@@ -1,9 +1,8 @@
 import type { SaveEngine } from "@oide/client-core";
 import {
   OIDE_API_PREFIX,
-  findWebStartPage,
-  isProgramFile,
   isStoredWebProject,
+  pickMainProgram,
   type ModuleKind,
   type WorkspaceFile,
   type WorkspaceFileMutationResponse,
@@ -256,15 +255,10 @@ export function findOwnFile(
   const own = files.filter(
     (file) => file.readOnly !== true && file.hiddenFromStudents !== true,
   );
-  return (
-    // Learners who worked on a stored web project have all their files in there. Otherwise a page is
-    // a better start than its style sheet.
-    (moduleKind === "web"
-      ? (own.find((file) => isStoredWebProject(file.content)) ?? findWebStartPage(own))
-      : undefined) ??
-    own.find((file) => isProgramFile(moduleKind, file.path)) ??
-    own[0]
-  );
+  // Learners who worked on a stored web project have all their files in there.
+  const storedWebProject =
+    moduleKind === "web" ? own.find((file) => isStoredWebProject(file.content)) : undefined;
+  return storedWebProject ?? pickMainProgram(moduleKind, own) ?? own[0];
 }
 
 /** The file learners start in: read-only files are for reference. */

@@ -1205,6 +1205,25 @@
     overflow-wrap: anywhere;
   }
 
+  .oide-blk-textfile {
+    padding: 16px;
+    overflow: auto;
+    font-size: 16px;
+  }
+
+  .oide-blk-textfile p {
+    margin: 0 0 12px;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-blk-textfile pre {
+    margin: 0;
+    font: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
   .oide-blk-dialog {
     margin: auto;
     color: var(--oide-fg);
