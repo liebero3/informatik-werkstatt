@@ -120,7 +120,7 @@ export function createExceptionHost(options: ExceptionHostOptions): ExceptionHos
     const registers = vm.getLocalRegisterValues(isInDispatch ? vm.getCallStackSnapshot().length - 2 : undefined);
     // The object of a call comes first: `known` is about an argument.
     const check = table.nullChecks[functionId]?.find((c) => c.pc === pc && registers[c.reg]?.num === NULL_OBJ_ID);
-    return check?.message ?? known;
+    return check === undefined ? known : check.message;
   }
 
   function runtimeClassOf(objId: ObjId, heap: HostCallContext["heap"]): string {

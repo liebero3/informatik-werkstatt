@@ -16,6 +16,8 @@ export {
 } from "./token-kind.js";
 
 export {
+  isIdentifierPart,
+  isIdentifierStart,
   lexJava,
   reconstructSource,
   type GreenToken,

@@ -5354,6 +5354,184 @@ const PROGRAM_CASES: readonly DifferentialCase[] = readdirSync(PROGRAM_DIR)
     };
   });
 
+/** Statements with functions that neither Java nor the workshop accept. */
+const FUNCTION_COMPILE_ERRORS: readonly string[] = [
+  'Source<? extends Object> s = () -> "x"; Number n = s.get();',
+  'Source<? super Object> s = () -> "x"; Number n = s.get();',
+  "Source<? super Number> s = () -> 1; Source<? super Object> t = null;",
+  'Pair<Number, ? extends Object> p = n -> "x"; Number n = p.other(1);',
+  'Pair<Number, ? super Object> p = n -> "x"; Number n = p.other(1);',
+  "Pair<? extends Number, ? extends Integer> p = null;",
+  'fixed((Integer a) -> "x");',
+  "sorted(Comparator.naturalOrder());",
+  "sorted(Comparator.nullsFirst(Comparator.reverseOrder()));",
+  "sorted(last(Comparator.naturalOrder(), Comparator.naturalOrder()));",
+  "Comparator<Integer> c = last(null, Comparator.comparing(ArrayList<String>::size));",
+  "Comparator<Integer> c = Comparator.nullsFirst(Comparator.comparing((ArrayList<String> l) -> l.size()));",
+  "Function<Integer, ?> f = wrap(wrap(Map.Entry<String, Integer>::getKey));",
+  'fixed((Integer a, String b) -> "x");',
+  "open((String a) -> a.length());",
+  "BiFunction<int[], Integer, Integer> f = (int... a, Integer b) -> 1;",
+  "BiConsumer<Statics, String> f = new Statics()::many;",
+  "Function<Integer, Integer> f = new Statics()::one;",
+  "IntUnaryOperator f = (long a) -> 1;",
+  "IntUnaryOperator f = (a, b) -> a;",
+  "IntUnaryOperator f = a -> { };",
+  "IntUnaryOperator f = a -> { if (a > 0) return a; };",
+  "IntUnaryOperator f = a -> 1L;",
+  "Two t = () -> { };",
+  "Same g = x -> x;",
+  "Abs a = x -> x;",
+  "Object o = () -> 1;",
+  "var v = () -> 1;",
+  "take(() -> 1);",
+  "over(s -> s.length());",
+  "int i = 5; IntUnaryOperator f = i -> i;",
+  "IntUnaryOperator f = a -> { int a = 1; return a; };",
+  "IntUnaryOperator f = a -> f.applyAsInt(a);",
+  "IntUnaryOperator f = a -> field;",
+  "IntUnaryOperator f = a -> this.field;",
+  "int i = 1; Runnable r = () -> i++;",
+  "int i = 1; Runnable r = () -> take(i); i = 2;",
+  "int i; Runnable r = () -> take(i);",
+  "for (int i = 0; i < 3; i++) { Runnable r = () -> take(i); }",
+  "Runnable r = () -> 5;",
+  "Runnable r = () -> { return 5; };",
+  "Supplier<Integer> s = () -> System.out.println();",
+  "Supplier<Long> s = () -> 5;",
+  "Function<String, Long> f = String::length;",
+  "Function<Object, Integer> f = String::length;",
+  "Supplier<P> f = P::new;",
+  "Function<P, Integer> f = new P(1)::st;",
+  "Supplier<Abs> f = Abs::new;",
+  "Function<Integer, String> f = Integer::toString;",
+  "Comparator<Integer> c = (a, b) -> a > b;",
+  "Runnable r = this::toString;",
+  "int x = () -> 5;",
+  "Runnable r = () -> open();",
+  "Runnable r = Main::open;",
+  'Runnable r = () -> { throw new Exception("x"); };',
+  "new ArrayList<String>().forEach(s -> s.length);",
+  "new ArrayList<String>().removeIf(s -> s.length());",
+  "new ArrayList<String>().sort(Comparator.comparing(s -> s.length()).reversed());",
+  "new ArrayList<P>().sort(Comparator.naturalOrder());",
+  "ArrayList<Integer> l = new ArrayList<>(); l.sort(Comparator.comparing(String::length));",
+  "ArrayList<Object> l = new ArrayList<>(); l.replaceAll(String::length);",
+  // What a function takes has to fit the interface.
+  "Consumer<?> c = (int x) -> { };",
+  "ArrayList<Integer> l = new ArrayList<>(); l.forEach((int x) -> { });",
+  "ArrayList<Integer> l = new ArrayList<>(); l.forEach((String x) -> { });",
+  "Consumer<? extends Number> c = (String x) -> { };",
+  "unclear((String s) -> { });",
+  "IntBinaryOperator f = (var a, b) -> a;",
+  "IntBinaryOperator f = (var a, int b) -> a;",
+  "Function<int[], Integer> f = (var a[]) -> 1;",
+  "Function<int[], Integer> f = (var... a) -> 1;",
+  "Runnable r = System.out::println; Supplier<String> s = System.out::println;",
+  "both(System.out::println);",
+  "Function<String, Integer> f = String::substring;",
+  "BiFunction<Integer, Integer, int[]> f = int[]::new;",
+  "Supplier<int[]> f = int[]::new;",
+  "Function<String, int[]> f = int[]::new;",
+  "IntFunction<ArrayList<String>[]> f = ArrayList<String>[]::new;",
+  "ArrayList<String>[] a = {new ArrayList<String>()};",
+  "Function<Integer, Integer>[] a = {x -> x};",
+  "int x; while (true) { try { break; } finally { x = 1; } } Runnable r = () -> take(x);",
+  // Nobody knows which type `?` stands for.
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll(n -> 1.5);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll((Number n) -> n);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll(n -> { Number m = n; return m; });",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.replaceAll(n -> l.get(0));",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); UnaryOperator<Number> f = n -> 1.5; l.replaceAll(f);",
+  "ArrayList<? extends String> l = new ArrayList<String>(); l.replaceAll(String::trim);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); l.forEach(n -> { n = 1.5; });",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); change(l, n -> 1.5);",
+  "ArrayList<? extends Number> l = new ArrayList<Integer>(); ArrayList<? extends Number> m = new ArrayList<Double>(); mix(l, m);",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); l.forEach((Integer n) -> { });",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); l.forEach(n -> { int m = n; });",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); Comparator<Integer> c = (a, b) -> 0; l.sort(c);",
+  "ArrayList<? super Integer> l = new ArrayList<Object>(); l.replaceAll(n -> 1.5);",
+  "ArrayList<? super Runnable> l = new ArrayList<Object>(); l.add(() -> { });",
+  "HashMap<String, ? extends Number> m = new HashMap<String, Integer>(); m.compute(\"a\", (k, v) -> 1.5);",
+  "HashMap<String, ? extends Number> m = new HashMap<String, Integer>(); m.getOrDefault(\"a\", 1.5);",
+  "Function<? super Integer, ?> f = x -> x; f.compose((String s) -> \"a\");",
+  "Predicate<? super String> p = x -> true; Predicate<String> q = x -> true; p.and(q);",
+  "Holder<? extends Number> h = new Holder<Integer>(); h.value = 1.5;",
+  "Holder<? extends Number> h = new Holder<Integer>(); h.copy(new Holder<Number>());",
+  "Holder<? extends Number> h = new Holder<Integer>(); h.copy(h);",
+  "Ranked<?> r = null; r.best.compareTo(\"a\");",
+  "ArrayList<Holder<Integer>> l = new ArrayList<>(); Iterable<? extends Holder<? extends Number>> m = l; m.forEach(h -> { h.value = 1.5; });",
+  "Pair<Number, ?> p = n -> 1;",
+  // Orders that are built from other orders: Java does not look at what follows.
+  "new ArrayList<String>().sort(Comparator.naturalOrder().reversed());",
+  "new ArrayList<String>().sort(Comparator.nullsFirst(Comparator.comparing(s -> s.length())).reversed());",
+  "new ArrayList<String>().sort(Comparator.nullsLast(Comparator.comparing(Integer::intValue)));",
+  "ArrayList<P> l = new ArrayList<>(); l.sort(Comparator.nullsFirst(Comparator.comparing(P::x)).thenComparing(String::length));",
+  "var c = Comparator.nullsFirst(Comparator.comparing(P::x)); Comparator<String> d = c;",
+  "BinaryOperator.minBy(Comparator.comparing(String::length)).apply(1, 2);",
+  "BinaryOperator.maxBy(Comparator.comparing(s -> s.length())).apply(\"a\", \"b\");",
+  "Comparator<Object> c = Comparator.comparing(String::length);",
+  "Comparator<P> c = Comparator.comparing(p -> p);",
+  // What a lambda returns decides between the methods, also if it is a call with a limit.
+  "natural(() -> Comparator.naturalOrder());",
+  // Type arguments behind `::` do not help Java to choose, although only one method would fit.
+  "order(Comparator::<String>naturalOrder);",
+  "var c = Comparator.comparing(Holder::<String>first);",
+  "Comparator<Dog> d = null; var c = last(d, Comparator.comparing(Animal::name)); c.compare(new Dog(), new Dog());",
+  "Comparator<Animal> a = null; var c = last(a, Comparator.comparing(Dog::name)); c.compare(new Dog(), new Dog());",
+  "Comparator<Animal> a = null; Comparator<Dog> c = last(a, Comparator.comparing(Dog::name));",
+  "Function<Dog, Integer> d = null; Function<String, Integer> l = null; var f = last(d, l.compose(Animal::name)); f.apply(new Dog());",
+  "Function<String, Integer> l = null; Function<Object, Integer> f = l.compose(Animal::name);",
+  "Function<String, Integer> l = null; Function<Dog, Number> f = l.compose(Animal::name);",
+  "Function<String, String> f = null; var g = last(f, Function.identity()); g.apply(\"a\");",
+  'var l = last(new ArrayList<String>(), new ArrayList<>()); l.add("x");',
+  "ArrayList<Dog> l = null; ArrayList<Animal> m = all(l, Function.identity());",
+  "ArrayList<Dog> l = null; all(l, UnaryOperator.identity()).add(new Animal());",
+  "var f = wrap((Holder<? extends String> h) -> h.value); Function<Holder<? extends String>, String> g = f;",
+  "Holder<? extends String> h = null; run(h, x -> x).copy(new Holder<String>());",
+  'Holder<? extends String> h = null; var l = all(new ArrayList<Integer>(), n -> h.value); l.add("x");',
+  "ArrayList<Dog> l = null; l.sort(Comparator.comparing(wrap(d -> d.name()), Comparator.naturalOrder()));",
+  "Comparator<String> c = Comparator.comparing(Function.identity(), Comparator.reverseOrder());",
+  "ArrayList<Dog> l = null; l.sort(Comparator.comparing(Dog::name).thenComparing(Function.identity(), Comparator.naturalOrder()));",
+  "Comparator<Dog> d = null; last(d, Comparator.comparing(Animal::name)).compare(new Dog(), new Dog());",
+  "last(new ArrayList<Integer>(), new ArrayList<>()).add(1);",
+  "Supplier<ArrayList<String>> s = ArrayList::<String>new;",
+  "Supplier<ArrayList<String>> s = ArrayList::<NoSuchType>new;",
+  "Supplier<ArrayList<String>> s = ArrayList::<int>new;",
+  "Supplier<ArrayList<String>> s = ArrayList<String>::<NoSuchType>new;",
+  "Supplier<ArrayList<String>> s = ArrayList<String>::<int>new;",
+  "Supplier<Holder> s = Holder::<String>new;",
+  "Supplier<Statics> s = Statics::<NoSuchType>new;",
+  "Supplier<Statics> s = Statics::<int>new;",
+  "IntFunction<int[]> s = int[]::<NoSuchType>new;",
+  "Function<String, Integer> s = String::<NoSuchType>length;",
+  "Function<String, Integer> s = String::<int>length;",
+  "Function<String, Integer> s = String::<HashMap<String>>length;",
+  "Supplier<Object> s = Source<String>::toString;",
+  "Supplier<Object> s = Ranked<Object>::new;",
+  "Supplier<Object> s = HashMap<String>::new;",
+];
+
+/** Classes with functions that neither Java nor the workshop accept, because of when their code runs. */
+const FUNCTION_PLACE_ERRORS: readonly string[] = [
+  "class D extends Base { int f = 1; D() { super(() -> System.out.println(f)); } }",
+  "class D extends Base { D() { super(() -> m(), 1); } }",
+  "class D extends Base { D() { super(this::m, 1); } }",
+  "class D extends Base { D() { super(super::m, 1); } }",
+  "class D extends Base { int f = 1; D(Runnable p) { super(p); } D() { this(() -> { f = 2; }); } }",
+  "class D { final int f; D() { super(); Runnable r = () -> System.out.println(f); f = 1; } }",
+  "class D { final int f; D() { Runnable r = () -> { f = 1; }; } }",
+  "class D { final int f; { Runnable r = () -> { int f = 1; f = 2; }; } }",
+  "class D { Supplier<Integer> r = () -> x; int x = 1; }",
+  "class D { Runnable r = () -> { x += 3; }; int x = 1; }",
+  "class D { static Supplier<Integer> r = () -> x; static int x = 1; }",
+  "class D { Runnable r = () -> r.run(); }",
+  "enum D { A; static int n = 1; Supplier<Integer> s = () -> n; }",
+  "enum D { A; static int n = 1; Supplier<Integer> s; D() { s = () -> D.n; } }",
+  "enum D { A(() -> B.s.get()), B(() -> 1); Supplier<Integer> s; D(Supplier<Integer> s) { this.s = s; } }",
+  "record D(int x) { D { x = 1; Runnable r = () -> System.out.println(x); } }",
+];
+
 /** A larger and a smaller value of each simple type. */
 const VALUES_BY_TYPE: Readonly<Record<PrimitiveName, readonly [high: string, low: string]>> = {
   byte: ["(byte) 100", "(byte) -7"],
@@ -5861,11 +6039,152 @@ const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: st
   ["an inherited method with another return type for an interface", `import java.util.*; class Base { public Comparable<Integer> f(ArrayList x) { return 7; } } interface Face { Comparable<String> f(ArrayList<String> x); } class Sub extends Base implements Face { } public class Main { public static void main(String[] args) {  } }`],
 ];
 
+/** Statements with results like `ArrayList<?>` that neither Java nor the workshop accept. */
+const UNKNOWN_TYPE_COMPILE_ERRORS: readonly string[] = [
+  "var both = pick(strings, ints); pair(both, both);",
+  "pair(pick(strings, ints), pick(strings, ints));",
+  "pair(same(any), same(any));",
+  "Runnable r = () -> pair(call(anyList), call(anyList));",
+  "size(strings.isEmpty() ? some : call(someAnimals));",
+  'same(any).add("a");',
+  "same(some).add(dog);",
+  "pick(dogs, cats).add(dog);",
+  'open(of(any)).add("a");',
+  'put(call(anyList), "a");',
+  "put(same(some), dog);",
+  "first(pick(strings, ints)).length();",
+  "Dog d = first(pick(dogs, cats));",
+  "ArrayList<Animal> l = sameList(pick(dogs, cats));",
+  "ArrayList<Animal> l = same(call(someAnimals));",
+  "ArrayList<? extends Animal> l = sameList(pick(dogs, strings));",
+  "ArrayList<Dog> l = view(dogs);",
+  "view(dogs).add(dog);",
+  "animals(pick(dogs, strings));",
+  "animals(call(anyList));",
+  "size(pick(dogs, sameList(cats)));",
+  "Box<?> box = same(number); box.set(box.get());",
+  "same(number).set(5);",
+  "of(open(number)).set(5);",
+  "of(5).set(pick(5, 2.5));",
+  "Box<ArrayList<Object>> box = of(pick(strings, ints));",
+  "Comparator<String> c = back(pick(byText, byNumber));",
+  "long n = pick(1, 2L);",
+  "lists(() -> pick(dogs, cats));",
+  "lists(() -> { return pick(dogs, cats); });",
+  "Box<? extends String[]> texts = null; of(open(texts)).set(new String[1]);",
+];
+
 const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   ...DIFFERENTIAL_CASES,
   ...TEXT_DIFFERENTIAL_CASES,
   ...LANGUAGE_DIFFERENTIAL_CASES,
   ...PROGRAM_CASES,
+  ...FUNCTION_PLACE_ERRORS.map((declaration) => ({
+    name: `functions: ${declaration} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `import java.util.function.*;
+          class Base { Base() { } Base(Runnable r) { } Base(Supplier<Object> r, int x) { } int m() { return 1; } }
+          ${declaration}
+          public class Main { public static void main(String[] args) { } }`,
+      },
+    ],
+    expectCompileError: true,
+    withLibrary: true,
+  })),
+  ...FUNCTION_COMPILE_ERRORS.map((statements) => ({
+    name: `functions: ${statements} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `import java.util.*; import java.util.function.*;
+          interface Two { void a(); void b(); }
+          interface Same { <T> T f(T t); }
+          abstract class Abs { abstract int f(int a); }
+          class P { P(int x) { } int x() { return 1; } static int st(P p) { return 1; } }
+          interface TextUser { void use(String s); }
+          interface Source<T extends Number> { T get(); }
+          interface Texts<A, B> { String go(A a, B b); }
+          interface FromInteger { String go(Integer a); }
+          interface FromBoth { Object go(Integer a, String b); }
+          class Statics { static int one(int a) { return a; } static void many(int a, String b) { } void many(int... a) { } }
+          interface Pair<A, B extends A> { B other(A a); }
+          interface TextOrder { Comparator<String> get(); }
+          class Ranked<T extends Comparable<T>> { T best; }
+          class Holder<T> { T value; void copy(Holder<T> other) { value = other.value; } T get() { return value; } static <U> U first(Holder<U> h) { return h.value; } }
+          class Animal { String name() { return "a"; } }
+          class Dog extends Animal { }
+          public class Main {
+            int field = 1;
+            static void take(Object o) { }
+            static void over(Consumer<String> c) { }
+            static void over(Function<String, Integer> f) { }
+            static void open() throws Exception { }
+            static void unclear(Consumer<? super Integer> c) { }
+            static void unclear(TextUser c) { }
+            static void both(Consumer<String> c) { }
+            static void both(Runnable r) { }
+            static void fixed(Function<String, ?> f) { }
+            static void fixed(FromInteger f) { }
+            static void fixed(Texts<String, ?> f) { }
+            static void fixed(FromBoth f) { }
+            static void open(Function<?, ?> f) { }
+            static void open(Consumer<?> c) { }
+            static void natural(Supplier<Comparator<String>> s) { }
+            static void natural(TextOrder s) { }
+            static void order(Supplier<Comparator<Integer>> s) { }
+            static void order(TextOrder s) { }
+            static <T> void change(ArrayList<T> l, UnaryOperator<T> f) { }
+            static <T> void mix(ArrayList<T> a, ArrayList<T> b) { }
+            static <T> void sorted(Comparator<T> c) { }
+            static <T> T last(T a, T b) { return b; }
+            static <A, B> Function<A, B> wrap(Function<A, B> f) { return f; }
+            static <A, B> B run(A a, Function<? super A, ? extends B> f) { return f.apply(a); }
+            static <A, B> ArrayList<B> all(ArrayList<A> l, Function<A, B> f) { return new ArrayList<B>(); }
+            public static void main(String[] args) { ${statements} }
+          }`,
+      },
+    ],
+    expectCompileError: true,
+    withLibrary: true,
+  })),
+  ...UNKNOWN_TYPE_COMPILE_ERRORS.map((statements) => ({
+    name: `unknown types: ${statements} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `import java.util.*; import java.util.function.*;
+          class Animal { }
+          class Dog extends Animal { }
+          class Cat extends Animal { }
+          class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { this.value = value; } }
+          public class Main {
+            static ArrayList<String> strings; static ArrayList<Integer> ints; static ArrayList<Dog> dogs; static ArrayList<Cat> cats;
+            static ArrayList<?> any; static ArrayList<? extends Animal> some; static Box<? extends Integer> number; static Dog dog;
+            static Supplier<ArrayList<?>> anyList; static Supplier<ArrayList<? extends Animal>> someAnimals;
+            static Comparator<String> byText; static Comparator<Integer> byNumber;
+            static <T> T pick(T a, T b) { return b; }
+            static <T> T same(T x) { return x; }
+            static <T> T call(Supplier<T> s) { return s.get(); }
+            static <T> Box<T> of(T x) { return new Box<>(x); }
+            static <T> T open(Box<T> box) { return box.get(); }
+            static <T> T first(ArrayList<T> l) { return l.get(0); }
+            static <T> ArrayList<T> sameList(ArrayList<T> l) { return l; }
+            static <T> ArrayList<? extends T> view(ArrayList<T> l) { return l; }
+            static <T> Comparator<T> back(Comparator<T> c) { return c.reversed(); }
+            static <T> void size(ArrayList<T> l) { }
+            static <T> void lists(Supplier<ArrayList<T>> s) { }
+            static <T extends Animal> void animals(ArrayList<T> l) { }
+            static <T> void pair(ArrayList<T> a, ArrayList<T> b) { }
+            static <T> void put(ArrayList<T> l, T x) { }
+            public static void main(String[] args) { ${statements} }
+          }`,
+      },
+    ],
+    expectCompileError: true,
+    withLibrary: true,
+  })),
   ...TYPE_CASES,
   ...OWN_NAME_CASES,
   CONSTANTS_ACROSS_FILES,

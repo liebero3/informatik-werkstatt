@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { resolveLocalJdk } from "../../../../tools/java-oracle/oracle-client.js";
 import { compileAndRunJavaWithStdlib } from "../stdlib/index.js";
-import { isJavaApiMethod } from "./java-api.js";
+import { isJavaApiMethod, javaVariants } from "./java-api.js";
 
 /**
  * Compares the workshop's Java library with the public methods of the JDK.
@@ -374,6 +374,8 @@ const MISSING_HERE = /^J205 /;
 const WRONG_ARGUMENTS = /^J201 /;
 const NO_STATIC_METHOD = /^J202 Unbekanntes Symbol: Statische Methode /;
 const NO_METHOD = /^J202 Unbekanntes Symbol: Methode /;
+/** Unlike those of classes, they cannot be called on an object. */
+const STATIC_OF_INTERFACE = /^J202 '\w+' ist eine statische Methode des Interfaces /;
 /** The call works. */
 const NOTHING = /^$/;
 
@@ -389,7 +391,7 @@ function expectedMessages(call: Call, isImplemented: (name: string, isStatic: bo
   if (overloads.length === 0) return [NO_METHOD];
   if (target === "new") return fitsOne(overloads) ? [NOTHING, MISSING_HERE] : wrong(isImplemented(name, false));
   if (target === "object") {
-    if (fitsOne(overloads)) return [NOTHING, MISSING_HERE];
+    if (fitsOne(overloads)) return [NOTHING, MISSING_HERE, ...(statics.length > 0 ? [STATIC_OF_INTERFACE] : [])];
     return wrong(isImplemented(name, false) || isImplemented(name, true));
   }
   if (fitsOne(statics)) return [NOTHING, MISSING_HERE];
@@ -406,7 +408,6 @@ describe("messages for calls of Java methods follow from their signatures", () =
       .filter((target) => target === "object" || className !== "System.out")
       // The learner's classes have constructors of their own; `Number` is abstract.
       .filter((target) => target !== "new" || (className === receiver.javaClass && className !== "Number"))
-      .filter((target) => target === "object" || className !== "Map.Entry")
       .map((target) => ({ className, target, list: callsOn(className, receiver, target) })),
   );
   const all = calls.flatMap(({ className, list }) => list.map((call) => ({ ...call, className })));
@@ -518,5 +519,29 @@ describe("names in java-api.ts", () => {
       const owner = !isStatic && isJavaApiMethod("Object", name, "ofObjects") ? "Object" : className;
       expect(isJavaApiMethod(owner, name, isStatic ? "ofClass" : "ofObjects"), name).toBe(true);
     }
+  });
+});
+
+describe("variants of the methods behind `::`", () => {
+  /** The exam classes are not those of Java; the learner's own classes have what `Object` has. */
+  const classes = Object.entries(signatures).filter(([name]) => !["Stack", "Queue", "List", "Object"].includes(name));
+
+  it.each(classes)("knows how many parameters they take in %s", (className, methods) => {
+    const variants = new Map<string, Set<string>>();
+    const overloaded = new Set<string>();
+    for (const signature of methods) {
+      const [, isStatic, name, list] = /^(static )?(\w+)\((.*)\)$/.exec(signature)!;
+      const params = list === "" ? [] : list!.split(", ");
+      const isVarargs = list!.endsWith("...");
+      const known = variants.get(name!) ?? new Set();
+      if (variants.has(name!) || isVarargs) overloaded.add(name!);
+      known.add(`${isStatic === undefined ? "" : "static "}${params.length - (isVarargs ? 1 : 0)}${isVarargs ? "+" : ""}`);
+      variants.set(name!, known);
+    }
+    const found = [...variants.keys()].map((name) => [
+      name,
+      javaVariants(className, name).map((v) => `${v.isStatic ? "static " : ""}${v.count}${v.isVarargs ? "+" : ""}`).sort(),
+    ]);
+    expect(found).toEqual([...variants].map(([name, known]) => [name, overloaded.has(name) ? [...known].sort() : []]));
   });
 });

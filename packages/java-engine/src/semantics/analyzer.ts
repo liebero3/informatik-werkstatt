@@ -62,6 +62,7 @@ import {
   diagPrimitiveTypeArgument,
   diagRecursiveConstructor,
   diagOverloadAmbiguous,
+  diagOverloadUnsure,
   diagMisplacedWildcard,
   diagNoClassAsBound,
   diagPrivateMember,
@@ -91,12 +92,30 @@ import {
   diagUncheckableType,
   diagWrongInheritance,
   diagWrongValueCount,
+  createSemanticDiagnostic,
+  diagFunctionProblem,
+  diagNotEffectivelyFinal,
+  diagFieldWithoutValue,
+  diagNoValueYet,
   type ExceptionProblem,
+  type FunctionProblem,
   type OverridingProblem,
 } from "./diagnostics.js";
+import { findCaptureProblems, findEarlyFields } from "./captured-variables.js";
+import { FunctionalInterfaces, type FunctionSignature } from "./functional-interfaces.js";
+import {
+  isStatementExpression,
+  lambdaBody,
+  lambdaParameters,
+  parseGeneratedExpression,
+  parseGeneratedType,
+  returnStatements,
+  type GeneratedCode,
+} from "./function-syntax.js";
 import {
   isJavaApiClass,
   isJavaApiMethod,
+  javaVariants,
   nrwNameForJavaMethod,
   primitiveTypeForWrapper,
   simpleNameOfJavaClass,
@@ -121,14 +140,16 @@ import {
 } from "./java-throwables.js";
 import { parseFile } from "./library-files.js";
 import { ConstantExpressions, type ConstantValue } from "./constant-expressions.js";
+import { Attempts, type Attempt } from "./attempts.js";
 import { CONSTANT_RANGES, findLibraryConstant } from "./constants.js";
 import { commonSuperType, inferTypeArgs, type InferredTypes, type ThrownTypeParams, type TypeHierarchy } from "./inference.js";
+import { hasQuestion, isUnsureBetween, isVagueType, onlyKnownOf, otherViewsOf, sharedViews, withoutQuestions } from "./other-views.js";
 import {
-  getInterfacesSource,
+  getLibraryInterfaces,
   INTERFACES_URI,
   isImplementableInterface,
   isJavaInterface,
-  usesInterfaces,
+  isLibraryInterface,
   type JavaInterfaceName,
 } from "./java-interfaces.js";
 import { calledConstructor, findDeclarationProblems, findFieldsWithoutValue, findSealedProblems, findSwitchProblems, findVarProblem, isOwnName, type CodeLookup } from "./structure-rules.js";
@@ -138,14 +159,18 @@ import {
   canCast,
   isAssignable,
   isAssignableStrict,
+  isDeclaredUnknown,
   isUnbounded,
   isBooleanType,
   isCharArrayType,
   isErrorType,
+  isOpenFunction,
   isIntegralType,
+  isNumberClass,
   isNumericType,
   isParamsMoreSpecific,
   erasedType,
+  canReplaceReturnType,
   hasFixedType,
   isReferenceType,
   isStringType,
@@ -160,9 +185,11 @@ import {
   mentionsTypeParam,
   outerParamCount,
   settledType,
+  captureOf,
   choicesOf,
   substituteTypeParams,
   boxedType,
+  describePlace,
   describeType,
   sameType,
   unboxedType,
@@ -170,6 +197,9 @@ import {
   withFixedUnknowns,
   upperBound,
   numberClassNamed,
+  usableType,
+  withoutCaptures,
+  withoutResult,
   TYPE_BOOLEAN,
   TYPE_BYTE,
   TYPE_CHAR,
@@ -184,12 +214,19 @@ import {
   TYPE_STRING,
   TYPE_VOID,
   typesEqual,
+  allTypesOf,
+  withInterfaces,
   typeWithMembersOf,
   typeToString,
   unaryNumericPromotion,
   TYPE_NUMBER,
   WRAPPER_TYPES,
+  type BoundedParam,
   type ClassType,
+  type CallResult,
+  type OtherView,
+  type OpenCallType,
+  type FunctionType,
   type JavaType,
   type OuterClass,
   type TypeRelations,
@@ -329,6 +366,35 @@ function isOpenEverywhere(type: JavaType): boolean {
     choicesOf(type)?.some(isOpenEverywhere) ??
     (type.kind === "class" && type.openness === "unknown" && type.typeArgs === undefined)
   );
+}
+
+/**
+ * `Function<?, Integer>` for a parameter `Function<? super T, Integer>` while nothing is known about
+ * `T`: a call that gives any such function fits. Just `T` stays as it is.
+ */
+function withoutGuesses(param: JavaType, guessed: ReadonlySet<string>): JavaType {
+  if (param.kind === "array") return makeArrayType(withoutGuesses(param.element, guessed));
+  if (param.kind !== "class" || param.typeArgs === undefined) return param;
+  const typeArgs = param.typeArgs.map((arg): JavaType => {
+    if (!mentionsTypeParam(arg, guessed)) return arg;
+    const isLimit = arg.kind === "wildcard" && !arg.isLower && arg.bound !== null && !(arg.bound.kind === "class" && arg.bound.typeParam !== undefined);
+    return isLimit ? { ...arg, bound: withoutGuesses(arg.bound!, guessed) } : { kind: "wildcard", bound: null, isLower: false };
+  });
+  return makeClassType(param.name, typeArgs, param.typeParam);
+}
+
+/** `ArrayList<? super Dog>` */
+function takesLess(type: JavaType): boolean {
+  return type.kind === "class" && type.typeArgs?.some((arg) => arg.kind === "wildcard" && arg.isLower) === true;
+}
+
+function resultOf(type: JavaType): CallResult | null {
+  return ((type.kind === "class" || type.kind === "array") && type.result) || null;
+}
+
+/** The type of a call that finds its types by its arguments. */
+function withResult({ returnType, result }: Pick<InstantiatedCall, "returnType" | "result">): JavaType {
+  return (returnType.kind === "class" || returnType.kind === "array") && result !== null ? { ...returnType, result } : returnType;
 }
 
 /** Makes `+` put texts together. A `T extends String` does not (JLS §15.18.1). */
@@ -495,6 +561,7 @@ export type BuiltinCallKind =
   | "Wrapper.parse"
   | "Wrapper.toString"
   | "Wrapper.compare"
+  | "Wrapper.sum"
   | "Wrapper.compareTo"
   | "Double.parseDouble"
   | "Double.isNaN"
@@ -510,6 +577,7 @@ export type BuiltinCallKind =
   | "OideInternal.throwConcurrentModification"
   | "OideInternal.throwNoSuchElement"
   | "OideInternal.throwIllegalState"
+  | "OideInternal.requireNonNull"
   | "OideInternal.captureTrace"
   | "OideInternal.className"
   | "OideInternal.printTrace"
@@ -589,8 +657,29 @@ export interface PackedArguments {
   readonly arrayType: JavaType;
 }
 
+/** What a lambda expression or method reference does when the method of its interface is called. */
+export interface FunctionSymbol {
+  /** The interface it becomes an object of. */
+  readonly interfaceType: ClassType;
+  readonly method: MethodSymbol;
+  /** What the method takes and gives for this interface type. */
+  readonly methodParams: readonly JavaType[];
+  readonly returnType: JavaType;
+  /** What the method announces for this interface type. */
+  readonly throws: readonly JavaType[];
+  /** Variables of the body, one for each parameter. */
+  readonly params: readonly LocalVarSymbol[];
+  /** A block or an expression. For a method reference a generated call, in the file `uri` of its own. */
+  readonly body: SyntaxNode;
+  readonly uri: FileUri;
+  readonly isLambda: boolean;
+  /** The object in front of `::`. Its value is looked up once, when the method reference is reached. */
+  readonly receiver?: { readonly node: SyntaxNode; readonly symbol: LocalVarSymbol };
+}
+
 export type ResolvedSymbol =
   | { readonly kind: "local"; readonly symbol: LocalVarSymbol }
+  | { readonly kind: "function"; readonly symbol: FunctionSymbol }
   | { readonly kind: "field"; readonly symbol: FieldSymbol }
   | { readonly kind: "static_const"; readonly name: string; readonly type: JavaType; readonly value: number | bigint }
   | { readonly kind: "array_length" }
@@ -786,7 +875,29 @@ class LexicalScope {
   }
 
   hasInChain(name: string): boolean {
-    return this.lookup(name) !== null;
+    return this.lookup(name) !== null || this.isBeingDeclared(name);
+  }
+
+  /** Variable of this scope whose start value is being checked: `int x = ...;` */
+  private declaring: string | null = null;
+
+  /** `name` means a variable that gets its first value from the code checked right now. */
+  isBeingDeclared(name: string): boolean {
+    let cur: LexicalScope | null = this;
+    while (cur !== null && !cur.vars.has(name)) {
+      if (cur.declaring === name) return true;
+      cur = cur.parent;
+    }
+    return false;
+  }
+
+  whileDeclaring<T>(name: string, check: () => T): T {
+    this.declaring = name;
+    try {
+      return check();
+    } finally {
+      this.declaring = null;
+    }
   }
 }
 
@@ -941,10 +1052,12 @@ function valueMethods(simple: JavaType, isParsable: boolean): Readonly<Record<st
   };
 }
 
-function minAndMax(simple: JavaType): Readonly<Record<string, readonly BuiltinMethodSpec[]>> {
+/** `Integer.sum(a, b)` and the like. */
+function numberMethods(simple: JavaType): Readonly<Record<string, readonly BuiltinMethodSpec[]>> {
   return {
     min: [{ builtin: "Math.min", params: [simple, simple], returnType: simple }],
     max: [{ builtin: "Math.max", params: [simple, simple], returnType: simple }],
+    sum: [{ builtin: "Wrapper.sum", params: [simple, simple], returnType: simple }],
   };
 }
 
@@ -960,19 +1073,19 @@ const SHORT_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
 
 const INTEGER_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
   ...valueMethods(TYPE_INT, true),
-  ...minAndMax(TYPE_INT),
+  ...numberMethods(TYPE_INT),
   parseInt: [{ builtin: "Integer.parseInt", params: [TYPE_STRING], returnType: TYPE_INT }],
 };
 
 const LONG_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
   ...valueMethods(TYPE_LONG, true),
-  ...minAndMax(TYPE_LONG),
+  ...numberMethods(TYPE_LONG),
   parseLong: [{ builtin: "Long.parseLong", params: [TYPE_STRING], returnType: TYPE_LONG }],
 };
 
 const DOUBLE_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[]>> = {
   ...valueMethods(TYPE_DOUBLE, true),
-  ...minAndMax(TYPE_DOUBLE),
+  ...numberMethods(TYPE_DOUBLE),
   parseDouble: [{ builtin: "Double.parseDouble", params: [TYPE_STRING], returnType: TYPE_DOUBLE }],
   isNaN: [{ builtin: "Double.isNaN", params: [TYPE_DOUBLE], returnType: TYPE_BOOLEAN }],
   isInfinite: [{ builtin: "Double.isInfinite", params: [TYPE_DOUBLE], returnType: TYPE_BOOLEAN }],
@@ -1273,6 +1386,7 @@ const OIDE_INTERNAL_METHODS: Readonly<Record<string, readonly BuiltinMethodSpec[
   ],
   throwNoSuchElement: [{ builtin: "OideInternal.throwNoSuchElement", params: [], returnType: TYPE_VOID }],
   throwIllegalState: [{ builtin: "OideInternal.throwIllegalState", params: [], returnType: TYPE_VOID }],
+  requireNonNull: [{ builtin: "OideInternal.requireNonNull", params: [TYPE_OBJECT], returnType: TYPE_VOID }],
   captureTrace: [{ builtin: "OideInternal.captureTrace", params: [TYPE_OBJECT], returnType: TYPE_INT }],
   className: [{ builtin: "OideInternal.className", params: [TYPE_OBJECT], returnType: TYPE_STRING }],
   printTrace: [{ builtin: "OideInternal.printTrace", params: [TYPE_STRING, TYPE_OBJECT, TYPE_OBJECT], returnType: TYPE_VOID }],
@@ -1371,6 +1485,34 @@ interface InstantiatedCall {
   readonly openness: InferredTypes["openness"];
   /** Type parameter whose type is not one of those its `extends` allows. */
   readonly outside: TypeParamSymbol | null;
+  /** By parameter: if its type names something nothing is known about yet, what fits it anyway (see `withoutGuesses`). */
+  readonly guesses: readonly (JavaType | null)[];
+  /** See `ClassType.call`; `null` if the place cannot change type arguments. */
+  readonly call: OpenCallType | null;
+  /** See `ClassType.result`; `null` if the arguments say nothing about the type. */
+  readonly result: CallResult | null;
+  /** See `OtherView`: the type with what stands behind `? extends` and `? super` in place of the `?`. */
+  readonly limits: readonly OtherView[];
+  /** See `ClassType.isVague`. */
+  readonly isVague: boolean;
+}
+
+/** The `T` that `same(least())` gives is as little known as the one `least()` gives, see `OpenCallType.onlyKnown`. */
+function withOnlyKnown(type: JavaType, onlyKnown: BoundedParam | undefined): JavaType {
+  if (onlyKnown === undefined || type.kind !== "class" || type.openness !== "unknown" || type.call?.declared.typeParam === undefined) return type;
+  return { ...type, call: { ...type.call, onlyKnown } };
+}
+
+/** So many views are enough for any call someone would write; without a limit, deeply nested ones would take too long. */
+const MAX_OTHER_VIEWS = 8;
+
+/** The arguments of a call with another type Java may see for one of them, see `OtherView`. */
+interface Trial {
+  readonly types: readonly JavaType[];
+  readonly nodes: readonly (SyntaxNode | undefined)[];
+  /** Which argument that is; -1 for all at once. */
+  readonly place: number;
+  readonly isForInference: boolean;
 }
 
 interface ResolvedCall<T> {
@@ -1389,6 +1531,48 @@ function expandVarargs(params: readonly JavaType[], count: number): readonly Jav
 interface SwitchResult {
   readonly node: SyntaxNode;
   readonly type: JavaType;
+}
+
+/** What stands in front of `::`. */
+interface ReferenceQualifier {
+  /** `null` for an object. */
+  readonly className: string | null;
+  readonly type: JavaType;
+  /** The class has type parameters, but the program names none. */
+  readonly isRaw: boolean;
+  /** How the generated call names it. */
+  readonly source: string;
+  /** The value has to be kept until the method is called. */
+  readonly needsValue: boolean;
+}
+
+/** A method or constructor a method reference may mean, without the object it is called on. */
+interface ReferencedMethod {
+  readonly params: readonly JavaType[];
+  readonly isStatic: boolean;
+  readonly isVarargs: boolean;
+  readonly isGeneric: boolean;
+}
+
+/** The call a method reference stands for once the parameters are known. */
+interface ReferencedCall {
+  readonly code: GeneratedCode;
+  readonly params: readonly LocalVarSymbol[];
+  readonly receiver: LocalVarSymbol | null;
+  readonly type: JavaType;
+}
+
+/** Why `Box<? extends Shape>` does not fit `Box<? extends Shape>`; see `diagTypeMismatch`. */
+function unknownIn(expected: readonly JavaType[]): { readonly fitting: string | null } | null {
+  const type = expected.find(hasFixedType);
+  if (type === undefined) return null;
+  const lower = captureOf(type)?.lower ?? null;
+  return { fitting: lower === null ? null : describeType(lower) };
+}
+
+/** Equal for equal types only. */
+function typeKey(type: JavaType): string {
+  return JSON.stringify(settledType(type));
 }
 
 function visibilityOf(node: SyntaxNode): Visibility {
@@ -1456,13 +1640,6 @@ function findOverridingProblem(
   return { kind: "returnType", own: describeType(own), wanted: describeType(wanted) };
 }
 
-function canReplaceReturnType(own: JavaType, wanted: JavaType, isSubtype: TypeRelations): boolean {
-  if (isErrorType(own) || isErrorType(wanted)) return true;
-  return isReferenceType(own) && isReferenceType(wanted)
-    ? isAssignableStrict(wanted, own, isSubtype)
-    : typesEqual(own, wanted);
-}
-
 function displaySignature(method: MethodSymbol, params: readonly JavaType[] = method.params.map((p) => p.type)): string {
   return `${method.name}(${params.map(typeToString).join(", ")})`;
 }
@@ -1501,19 +1678,9 @@ function diagUnsupportedPlace(uri: FileUri, node: SyntaxNode, lineIndex: LineInd
   return diagUnsupportedSyntax(uri, node.span, lineIndex, "diese Stelle", "Schreibe sie anders oder lass sie weg.", node.id);
 }
 
-/** Whether Java accepts the expression followed by a semicolon (JLS §14.8). */
-function isStatementExpression(node: SyntaxNode): boolean {
-  switch (node.kind) {
-    case SyntaxKind.AssignmentExpr:
-    case SyntaxKind.PostfixExpr:
-    case SyntaxKind.CallExpr:
-    case SyntaxKind.NewExpr:
-      return true;
-    case SyntaxKind.UnaryExpr:
-      return node.tokens()[0]?.kind === TokenKind.PlusPlus || node.tokens()[0]?.kind === TokenKind.MinusMinus;
-    default:
-      return false;
-  }
+/** How many `[]` or `...` stand behind the name or type of a parameter. */
+function dimensionsOf(parameter: SyntaxNode): number {
+  return countTrailingArrayBrackets(parameter) + (findDirectToken(parameter, TokenKind.Ellipsis) === null ? 0 : 1);
 }
 
 /** The value of a `switch` goes to the parameter of a method, where Java converts no `int` to `char` (JLS §5.3). */
@@ -1564,23 +1731,33 @@ function qualifiedSelfKeyword(node: SyntaxNode): SyntaxToken | null {
   return findDirectToken(node, TokenKind.ThisKeyword) ?? findDirectToken(node, TokenKind.SuperKeyword);
 }
 
+/** Whether a parameter of type `param` takes `wanted` and nothing else is known about it; `? super Integer` does for `Integer`. */
+function takesExactly(param: JavaType, wanted: JavaType): boolean {
+  const lower = captureOf(param)?.lower ?? null;
+  if (lower !== null) return sameType(lower, wanted);
+  if (param.kind === "array" && wanted.kind === "array") return takesExactly(param.element, wanted.element);
+  return sameType(param, wanted);
+}
+
 class SemanticAnalyzer {
+  /** Every map that checking an expression changes has to be made by `attempts.notes()`, see `speculate`. */
+  private readonly attempts = new Attempts();
   private readonly files: ParsedFileUnit[] = [];
   private readonly lineIndices = new Map<FileUri, LineIndex>();
   private readonly classes = new Map<string, ClassSymbol>();
   /** Names of the classes in all files, known before any type name is resolved. */
   private readonly ownClassNames = new Set<string>();
   private readonly libraryClassNames = new Set<string>();
-  private readonly exprTypes = new Map<string, JavaType>();
-  private readonly resolvedSymbols = new Map<string, ResolvedSymbol>();
-  private readonly patternVarsIn = new Map<string, readonly LocalVarSymbol[]>();
-  private readonly patternVarsBehind = new Map<string, readonly LocalVarSymbol[]>();
-  private readonly exprFlow = new Map<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
+  private readonly exprTypes = this.attempts.notes<string, JavaType>();
+  private readonly resolvedSymbols = this.attempts.notes<string, ResolvedSymbol>();
+  private readonly patternVarsIn = this.attempts.notes<string, readonly LocalVarSymbol[]>();
+  private readonly patternVarsBehind = this.attempts.notes<string, readonly LocalVarSymbol[]>();
+  private readonly exprFlow = this.attempts.notes<string, { readonly whenTrue: readonly LocalVarSymbol[]; readonly whenFalse: readonly LocalVarSymbol[] }>();
   private readonly diagnostics: Diagnostic[] = [];
   private readonly compilationMode: CompilationUnitMode;
   private readonly hasExceptions: boolean;
   private readonly staticImportsByUri = new Map<FileUri, { className: string; memberName: string | null }[]>();
-  private readonly activeTypeParams = new Map<string, TypeParamSymbol>();
+  private readonly activeTypeParams = this.attempts.notes<string, TypeParamSymbol>();
   private outOfReachTypeParams: ReadonlySet<TypeParamSymbol> = new Set();
   /** All type parameters of the program by their key. */
   private readonly typeParamsByKey = new Map<string, TypeParamSymbol>();
@@ -1589,12 +1766,10 @@ class SemanticAnalyzer {
   private readonly declarations = new Map<string, ClassDeclaration>();
   /** `null` while the types in it are resolved. */
   private readonly classHeaders = new Map<string, ClassHeader | null>();
-  /** What fields like `box.value` can take: nothing certain for a `Box<?>`, although an `Object` can be read. */
-  private readonly fieldPlaces = new Map<string, JavaType>();
   /** What each call can throw, with the types its type parameters stand for. */
-  private readonly throwsOfCalls = new Map<string, readonly JavaType[]>();
+  private readonly throwsOfCalls = this.attempts.notes<string, readonly JavaType[]>();
   private readonly hasInterfaces: boolean;
-  private readonly argumentPlaces = new Map<string, JavaType>();
+  private readonly argumentPlaces = this.attempts.notes<string, JavaType>();
   /** Types behind `throws`, to be checked once all classes are known. */
   private readonly throwsNodes: {
     readonly uri: FileUri;
@@ -1615,6 +1790,8 @@ class SemanticAnalyzer {
   private isBehindThisCall = false;
   /** Which `final` fields the code may set: those of the class or those of the new object. */
   private assignableFinals: "static" | "instance" | null = null;
+  /** The code belongs to the creation of an object: a constructor, an initializer block or a start value. */
+  private isCreatingObject = false;
   /** The code gives fields their start values, in the order in which it is written. */
   private inInitializer = false;
   /** Kind of the body being checked if `return` is not allowed in it. */
@@ -1622,21 +1799,32 @@ class SemanticAnalyzer {
   /** What `break`, `continue` and `yield` can refer to, innermost last. */
   private jumpTargets: JumpTarget[] = [];
   /** Values the enclosing `switch` expressions give, innermost last. */
-  private readonly switchResults: SwitchResult[][] = [];
+  private switchResults: SwitchResult[][] = [];
+  /** What `return` gives in a lambda expression whose result is still looked for; otherwise `null`. */
+  private collectedReturns: SwitchResult[] | null = null;
+  /** The learner's program contains a lambda expression. */
+  private hasOwnFunctions = false;
+  /** Lambda expressions around the code being checked. */
+  private lambdaDepth = 0;
   /** The possible values of each `switch` expression and `c ? a : b` by its node key. */
-  private readonly branchesOf = new Map<string, readonly SwitchResult[]>();
+  private readonly branchesOf = this.attempts.notes<string, readonly SwitchResult[]>();
   /** Calls whose type depends on the place `target` the result goes to, by their node key. */
-  private readonly openCalls = new Map<
+  private readonly openCalls = this.attempts.notes<
     string,
     { complete(target: JavaType): JavaType; fits(target: JavaType): boolean }
   >();
+  /**
+   * Lambda expressions, method references and calls with such arguments that still wait for the
+   * type of their place, by their node key. `null`: there is no such place.
+   */
+  private readonly unsettled = this.attempts.notes<string, (target: JavaType | null) => JavaType>();
   private readonly constants = new ConstantExpressions({
     symbolOf: (uri, { id }) => this.resolvedSymbols.get(makeNodeKey(uri, id)),
     typeOf: (uri, { id }) => this.exprTypes.get(makeNodeKey(uri, id)),
     checkStartValue: (field, value) => this.checkStartValueEarly(field, value),
   });
   /** Types inside `<...>` behind the class name `owner`. They are checked when all classes are known. */
-  private readonly usedTypeArguments = new Map<
+  private readonly usedTypeArguments = this.attempts.notes<
     string,
     {
       readonly uri: FileUri;
@@ -1670,12 +1858,17 @@ class SemanticAnalyzer {
     boundOf: (key) => this.typeParamsByKey.get(key)?.bound ?? TYPE_OBJECT,
     asSuper: (type, name) => this.asSuper(type, name),
     superNames: (type) => (type.kind === "class" ? this.superTypesOf(type) : []),
+    functionOf: (type, paramTypes) => this.functional.signatureOf(type, paramTypes),
     limitsOf: ({ name, typeArgs = [] }) => {
       const params = this.classes.get(name)?.allTypeParams ?? [];
       const known = new Map(params.map((tp, i) => [tp.key, typeArgs[i] ?? tp.type]));
       return params.map((tp) => substituteTypeParams(tp.bound, known));
     },
   };
+  private captureCount = 0;
+  /** The numbers already given to the `?` of an expression, by its place and type. */
+  private readonly captureIds = new Map<string, number>();
+  private readonly functional = new FunctionalInterfaces(this.classes, this.methodResolver, this.hierarchy);
   /** From here on, no class gets another method or superclass. */
   private areClassesComplete = false;
   /** What `collectMethods` found, for each class of an object or `A & I`. */
@@ -1695,8 +1888,9 @@ class SemanticAnalyzer {
     if (this.hasExceptions) {
       this.addFile({ uri: THROWABLES_URI, source: getThrowablesSource(this.ownClassNames) });
     }
-    this.hasInterfaces = inputs.some(({ source }) => usesInterfaces(source));
-    if (this.hasInterfaces) this.addFile({ uri: INTERFACES_URI, source: getInterfacesSource(this.ownClassNames) });
+    const { source, hasCollections } = getLibraryInterfaces(inputs, this.ownClassNames);
+    this.hasInterfaces = hasCollections;
+    if (source !== "") this.addFile({ uri: INTERFACES_URI, source });
   }
 
   private addFile({ uri, source }: SourceFileInput): void {
@@ -1733,6 +1927,7 @@ class SemanticAnalyzer {
       this.checkClassContract(cls);
       this.checkClassBodies(cls, () => this.checkClassBodiesInner(cls));
     }
+    if (this.hasOwnFunctions) this.checkCapturedVariables();
     // These rules only hold if all calls and types are known.
     if (this.hasExceptions && !this.diagnostics.some((d) => d.severity === "error")) this.checkExceptionRules();
 
@@ -1805,6 +2000,35 @@ class SemanticAnalyzer {
       this.currentUri = cls.uri;
       this.currentLineIndex = this.lineIndices.get(cls.uri)!;
       rules.checkClass(cls);
+    }
+  }
+
+  /** Variables from outside keep their value while a lambda expression uses them (JLS §15.27.2). */
+  private checkCapturedVariables(): void {
+    for (const cls of this.classes.values()) {
+      if (cls.uri.startsWith("stdlib:")) continue;
+      const lineIndex = this.lineIndices.get(cls.uri)!;
+      const roots = [
+        ...cls.initializers.map(({ code }) => (code.kind === "block" ? code.blockNode : code.valueNode)),
+        ...[...cls.constructors, ...cls.methods].map((m) => m.bodyNode),
+        ...(cls.enumConstants ?? []).map((ec) => ec.argListNode),
+      ];
+      const symbolOf = (uri: FileUri, id: number): ResolvedSymbol | undefined => this.resolvedSymbols.get(makeNodeKey(uri, id));
+      const callsOther = (body: SyntaxNode): boolean => cls.constructors.some((c) => c.bodyNode === body && calledConstructor(c)?.keyword === "this");
+      for (const { field, use } of findEarlyFields(cls, callsOther, symbolOf)) {
+        this.diagnostics.push(diagFieldWithoutValue(cls.uri, use.span, lineIndex, field.name, use.id));
+      }
+      for (const root of new Set(roots)) {
+        if (root === null) continue;
+        for (const { kind, variable, use, change } of findCaptureProblems(cls.uri, root, symbolOf)) {
+          const line = change === null ? 0 : lineIndex.spanToLineColSpan(change.span).start.line;
+          this.diagnostics.push(
+            kind === "noValue"
+              ? diagNoValueYet(cls.uri, use.span, lineIndex, variable.name, true, use.id)
+              : diagNotEffectivelyFinal(cls.uri, use.span, lineIndex, variable.name, line, change === null, use.id),
+          );
+        }
+      }
     }
   }
 
@@ -3236,7 +3460,7 @@ class SemanticAnalyzer {
       return this.outermostClassNames.get("Entry") === "Map" ? "Entry" : name;
     }
     // The library never means a class of the learner.
-    if (uri.startsWith("stdlib:") && isJavaInterface(name)) return this.interfaceName(name);
+    if (uri.startsWith("stdlib:") && isLibraryInterface(name)) return throwableClassName(name, this.ownClassNames);
     const simpleName = parts.at(-1) ?? "";
     const throwable = parts.length > 1 ? qualifiedThrowableName(simpleName) : null;
     // The learner's own class of the same name is a different one than `java.lang.Error`.
@@ -3250,7 +3474,9 @@ class SemanticAnalyzer {
 
   /** `Box<Punkt>` needs `Punkt` to be what `class Box<T extends Form>` asks for (JLS §4.5). */
   private checkTypeArgumentBounds(): void {
-    for (const { uri, lineIndex, node, owner, count, isTypeParam } of this.typeArgumentCounts) {
+    // Generated code repeats what the program says about a method reference.
+    const isWritten = ({ uri }: { readonly uri: FileUri }): boolean => this.lineIndices.has(uri);
+    for (const { uri, lineIndex, node, owner, count, isTypeParam } of this.typeArgumentCounts.filter(isWritten)) {
       const isGeneric = !isTypeParam && this.numberClass(owner) === null && !BUILTIN_TYPES.has(owner);
       const expected = isGeneric ? this.declarations.get(owner)?.typeParams.length : 0;
       // `<>` is only right behind `new`.
@@ -3258,7 +3484,7 @@ class SemanticAnalyzer {
         this.diagnostics.push(diagTypeArgumentCount(uri, node.span, lineIndex, owner, expected, count, node.id));
       }
     }
-    for (const { uri, lineIndex, node, type, owner, args, index } of this.usedTypeArguments.values()) {
+    for (const { uri, lineIndex, node, type, owner, args, index } of [...this.usedTypeArguments.values()].filter(isWritten)) {
       const params = this.classes.get(owner)?.allTypeParams ?? [];
       const param = params[index];
       if (param === undefined || type.kind === "error") continue;
@@ -3520,6 +3746,7 @@ class SemanticAnalyzer {
     this.currentReturnType = returnType;
     this.assignableFinals = assignableFinals;
     this.jumpTargets = [];
+    this.isCreatingObject = assignableFinals === "instance";
     this.inInitializer = false;
     this.inConstructorCall = false;
     this.isBehindThisCall = false;
@@ -3827,15 +4054,16 @@ class SemanticAnalyzer {
       const emptyScope = new LexicalScope(null);
       for (const ec of cls.enumConstants) {
         const argNodes = ec.argListNode ? ec.argListNode.children() : [];
-        const argTypes = argNodes.map((a) => this.checkExpression(a, emptyScope));
-        const call = this.resolveCall(
-          cls.constructors,
-          (c) => this.constructorSignature(makeClassType(cls.name), c),
-          argNodes,
-          argTypes,
-          ec.span,
-          `${cls.name}.${ec.name}`,
-          ec.nodeId,
+        const call = this.withArguments(ec.nodeId, argNodes, emptyScope, (argTypes) =>
+          this.resolveCall(
+            cls.constructors,
+            (c) => this.constructorSignature(makeClassType(cls.name), c),
+            argNodes,
+            argTypes,
+            ec.span,
+            `${cls.name}.${ec.name}`,
+            ec.nodeId,
+          ),
         );
         if (call) this.setResolvedSymbol(ec.nodeId, { kind: "constructor", symbol: call.symbol, ...call.packing });
       }
@@ -4163,6 +4391,11 @@ class SemanticAnalyzer {
           this.reportMisplaced(stmt, "return", place);
           return;
         }
+        if (this.collectedReturns !== null) {
+          if (expr !== null) this.collectedReturns.push({ node: expr, type: this.checkOpen(expr, scope) });
+          return;
+        }
+        if (isErrorType(this.currentReturnType) && expr === null) return;
         if (isVoidType(this.currentReturnType)) {
           if (expr !== null) {
             const actual = this.checkExpression(expr, scope);
@@ -4230,10 +4463,12 @@ class SemanticAnalyzer {
 
       case SyntaxKind.YieldStmt: {
         const expr = stmt.children()[0];
-        const type = expr ? this.checkExpression(expr, scope) : TYPE_ERROR;
+        const type = expr ? this.checkOpen(expr, scope) : TYPE_ERROR;
         const results = this.switchResults.at(-1);
-        if (results === undefined) this.reportMisplaced(stmt, "yield", "outsideSwitchExpression");
-        else if (expr) results.push({ node: expr, type });
+        if (results !== undefined && expr) results.push({ node: expr, type });
+        if (results !== undefined) return;
+        this.reportMisplaced(stmt, "yield", "outsideSwitchExpression");
+        if (expr) this.settle(expr, type);
         return;
       }
 
@@ -4354,7 +4589,7 @@ class SemanticAnalyzer {
     if (this.exprTypes.has(makeNodeKey(field.uri, value.id))) return;
     const { currentUri, currentLineIndex, currentClass, currentIsStatic, currentReturnType } = this;
     const { assignableFinals, inInitializer, bodyWithoutReturn, jumpTargets, fallbackDiagnostic } = this;
-    const { inConstructorCall, isBehindThisCall } = this;
+    const { inConstructorCall, isBehindThisCall, isCreatingObject } = this;
     const messageCount = this.diagnostics.length;
     this.checkClassBodies(this.classes.get(field.className)!, () => {
       this.enterBody(field.isStatic, TYPE_VOID);
@@ -4363,7 +4598,7 @@ class SemanticAnalyzer {
     this.diagnostics.length = messageCount;
     Object.assign(this, { currentUri, currentLineIndex, currentClass, currentIsStatic, currentReturnType });
     Object.assign(this, { assignableFinals, inInitializer, bodyWithoutReturn, jumpTargets, fallbackDiagnostic });
-    Object.assign(this, { inConstructorCall, isBehindThisCall });
+    Object.assign(this, { inConstructorCall, isBehindThisCall, isCreatingObject });
   }
 
   /** Type of the values `for (... : iterable)` goes through (JLS §14.14.2). */
@@ -4371,7 +4606,8 @@ class SemanticAnalyzer {
     if (isErrorType(type)) return TYPE_ERROR;
     if (type.kind === "array") return type.element;
     const [iterableName, iteratorName] = [this.interfaceName("Iterable"), this.interfaceName("Iterator")];
-    const seen = type.kind === "class" && this.hasInterfaces ? this.asSuper(type, iterableName) : null;
+    const known = this.captured(type, makeNodeKey(this.currentUri, iterable.id));
+    const seen = known.kind === "class" && this.hasInterfaces ? this.asSuper(known, iterableName) : null;
     if (seen === null) {
       const isExamClass = type.kind === "class" && this.classes.get(type.name)?.uri.startsWith("stdlib:") === true;
       this.diagnostics.push(
@@ -4381,7 +4617,7 @@ class SemanticAnalyzer {
     }
     const methodOf = (className: string, name: string): MethodSymbol =>
       this.classes.get(className)!.methods.find((m) => m.name === name)!;
-    const elementType = this.readableType(seen.typeArgs?.[0] ?? TYPE_OBJECT);
+    const elementType = withoutCaptures(seen.typeArgs?.[0] ?? TYPE_OBJECT);
     this.setResolvedSymbol(loop.id, {
       kind: "iteration",
       iterator: methodOf(iterableName, "iterator"),
@@ -4394,7 +4630,9 @@ class SemanticAnalyzer {
 
   private reportMismatch(node: SyntaxNode, expected: JavaType, actual: JavaType): void {
     this.diagnostics.push(
-      diagTypeMismatch(this.currentUri, node.span, this.currentLineIndex, describeType(expected), describeType(actual), node.id, hasFixedType(expected)),
+      diagTypeMismatch(
+        this.currentUri, node.span, this.currentLineIndex, describePlace(expected), describeType(actual), node.id, unknownIn([expected]),
+      ),
     );
   }
 
@@ -4468,7 +4706,7 @@ class SemanticAnalyzer {
     const type = this.checkExpression(selector, scope);
     const labels = (switchBlock?.children() ?? []).flatMap((rule) => findDirectChild(rule, SyntaxKind.SwitchLabel)?.children() ?? []);
     // For the values behind `case`, Java does not look at the bound of `T extends Farbe` or `? extends Farbe`.
-    const isBounded = type.kind === "class" && (type.typeParam !== undefined || type.limitOf !== undefined);
+    const isBounded = type.kind === "class" && [type.typeParam, type.limitOf, type.captured].some((part) => part !== undefined);
     const isAllowed =
       isErrorType(type) ||
       (!(isBounded && labels.length > 0) &&
@@ -4584,7 +4822,7 @@ class SemanticAnalyzer {
         this.checkBlock(child, ruleScope);
       } else if (isArrow && !this.isStatementKind(child.kind)) {
         if (results === undefined) this.checkStatementExpression(child, ruleScope);
-        else results.push({ node: child, type: this.checkExpression(child, ruleScope) });
+        else results.push({ node: child, type: this.checkOpen(child, ruleScope) });
       } else {
         this.checkStatement(child, ruleScope);
       }
@@ -4660,18 +4898,21 @@ class SemanticAnalyzer {
           );
           varType = TYPE_ERROR;
         } else {
-          const inferred = initNode.kind === SyntaxKind.ArrayInitializer ? TYPE_ERROR : this.checkExpression(initNode, scope);
+          const inferred =
+            initNode.kind === SyntaxKind.ArrayInitializer
+              ? TYPE_ERROR
+              : scope.whileDeclaring(varName, () => this.checkExpression(initNode, scope));
           if (inferred.kind === "null" || inferred.kind === "void") {
             this.diagnostics.push(
               diagTypeMismatch(this.currentUri, initNode.span, this.currentLineIndex, "konkreter Typ für 'var'", describeType(inferred), initNode.id),
             );
             varType = TYPE_ERROR;
           } else {
-            varType = isValidVar ? typeOfVar(settledType(inferred)) : TYPE_ERROR;
+            varType = isValidVar ? typeOfVar(settledType(withoutCaptures(inferred))) : TYPE_ERROR;
           }
         }
       } else if (initNode !== null) {
-        const initType = this.checkInitializer(initNode, varType, scope);
+        const initType = scope.whileDeclaring(varName, () => this.checkInitializer(initNode, varType, scope));
         this.requireAssignable(initNode, varType, initType);
       }
 
@@ -4746,7 +4987,7 @@ class SemanticAnalyzer {
 
   /** Like `checkExpression`, for a value that goes to a place of type `target`. */
   private checkExpressionFor(node: SyntaxNode, target: JavaType, scope: LexicalScope): JavaType {
-    return this.fitToTarget(node, this.checkExpression(node, scope), target);
+    return this.fitToTarget(node, this.checkOpen(node, scope), target);
   }
 
   /** Checks a value that goes to a place of type `target` and reports it if it does not fit there. */
@@ -4764,6 +5005,13 @@ class SemanticAnalyzer {
     if (node.kind === SyntaxKind.ParenthesizedExpr) {
       return this.setNodeType(node.id, this.fitToTarget(node.children()[0]!, type, target));
     }
+    const key = makeNodeKey(this.currentUri, node.id);
+    const finish = this.unsettled.get(key);
+    if (finish !== undefined) {
+      this.unsettled.delete(key);
+      return this.setNodeType(node.id, finish(target));
+    }
+    if (type.kind === "function") return TYPE_ERROR;
     const branches = this.branchesAt(node, type);
     if (branches !== undefined) {
       const fitted = branches.map((b) => this.fitToTarget(b.node, b.type, target));
@@ -4777,7 +5025,71 @@ class SemanticAnalyzer {
     return call === undefined ? type : this.setNodeType(node.id, call.complete(target));
   }
 
+  /** The type of an expression with nothing around it that says more about it. */
   private checkExpression(node: SyntaxNode, scope: LexicalScope): JavaType {
+    return this.withUnknownTypes(node, this.settle(node, this.checkOpen(node, scope)));
+  }
+
+  /** `Comparator.naturalOrder().reversed()` compares objects of a class without a name, so no value fits. */
+  private withUnknownTypes(node: SyntaxNode, type: JavaType): JavaType {
+    return type.kind === "class" && type.call?.alone != null ? this.captured(type.call.alone, makeNodeKey(this.currentUri, node.id)) : type;
+  }
+
+  /** Whether part of `node` still waits for the type of its place. */
+  private isUnsettled(node: SyntaxNode): boolean {
+    if (this.unsettled.size === 0) return false;
+    if (node.kind === SyntaxKind.ParenthesizedExpr) return this.isUnsettled(node.children()[0]!);
+    const key = makeNodeKey(this.currentUri, node.id);
+    if (this.unsettled.has(key)) return true;
+    const isChoice = node.kind === SyntaxKind.TernaryExpr || node.kind === SyntaxKind.SwitchExpr;
+    return isChoice && this.branchesOf.get(key)?.some((b) => this.isUnsettled(b.node)) === true;
+  }
+
+  /** Checks for good what still waits for its place: there is none. */
+  private settle(node: SyntaxNode, type: JavaType): JavaType {
+    if (!this.isUnsettled(node)) return type;
+    if (node.kind === SyntaxKind.ParenthesizedExpr) {
+      return this.setNodeType(node.id, this.settle(node.children()[0]!, type));
+    }
+    const key = makeNodeKey(this.currentUri, node.id);
+    const finish = this.unsettled.get(key);
+    if (finish !== undefined) {
+      this.unsettled.delete(key);
+      return this.setNodeType(node.id, finish(null));
+    }
+    const settled = this.branchesOf.get(key)!.map((b) => this.settle(b.node, b.type));
+    return settled.some(isErrorType) ? this.setNodeType(node.id, TYPE_ERROR) : type;
+  }
+
+  /** Checks the arguments of the call `callId`. `resolve` finds out what is called and where the arguments go to. */
+  private withArguments<T extends JavaType | ResolvedCall<ConstructorSymbol> | null>(
+    callId: number,
+    argNodes: readonly SyntaxNode[],
+    scope: LexicalScope,
+    resolve: (argTypes: readonly JavaType[]) => T,
+  ): T {
+    const reported = this.diagnostics.length;
+    const argTypes = argNodes.map((a) => this.checkOpen(a, scope));
+    const result = resolve(argTypes);
+    // They wait together with the call.
+    if (this.unsettled.has(makeNodeKey(this.currentUri, callId))) return result;
+    argNodes.forEach((node, i) => {
+      if (!this.isUnsettled(node)) return;
+      // Without a method there is no place, but another message says so already.
+      const isExplained = this.diagnostics.length > reported || (result !== null && "kind" in result && isErrorType(result));
+      if (isExplained) this.fitToTarget(node, argTypes[i]!, TYPE_ERROR);
+      else this.settle(node, argTypes[i]!);
+    });
+    return result;
+  }
+
+  /** Runs `check` only to see what comes out of it. */
+  private speculate<T>(check: () => T): Attempt<T> {
+    return this.attempts.run(this, ["captureCount", "captureIds"], check);
+  }
+
+  /** The type of an expression whose place may still change it (see `fitToTarget`). */
+  private checkOpen(node: SyntaxNode, scope: LexicalScope): JavaType {
     const type = this.checkExpressionNode(node, scope);
     if (isErrorType(type)) {
       this.fallbackDiagnostic ??= diagUnsupportedPlace(this.currentUri, node, this.currentLineIndex);
@@ -4792,7 +5104,7 @@ class SemanticAnalyzer {
 
       case SyntaxKind.ParenthesizedExpr: {
         const inner = node.children()[0];
-        const t = inner ? this.checkExpression(inner, scope) : TYPE_ERROR;
+        const t = inner ? this.checkOpen(inner, scope) : TYPE_ERROR;
         if (inner) {
           const innerFlow = this.getExprFlow(inner.id);
           if (innerFlow.whenTrue.length > 0 || innerFlow.whenFalse.length > 0) {
@@ -4861,6 +5173,12 @@ class SemanticAnalyzer {
       case SyntaxKind.SwitchExpr:
         return this.setNodeType(node.id, this.checkSwitchExpr(node, scope));
 
+      case SyntaxKind.LambdaExpr:
+        return this.checkLambda(node, scope);
+
+      case SyntaxKind.MethodRefExpr:
+        return this.checkMethodRef(node, scope);
+
       default:
         return this.setNodeType(node.id, TYPE_ERROR);
     }
@@ -4906,7 +5224,7 @@ class SemanticAnalyzer {
     if (cls === null || field.className !== cls.name) return;
     const isStaticOfEnum = cls.isEnum === true && field.isStatic && this.constants.valueOfField(field) === null;
     // The constants of an enum are created before its other static fields get their values (JLS §8.9.2).
-    if (isStaticOfEnum && this.assignableFinals === "instance") {
+    if (isStaticOfEnum && this.isCreatingObject) {
       this.diagnostics.push(diagStaticFieldInEnum(this.currentUri, node.span, this.currentLineIndex, field.name, node.id));
       return;
     }
@@ -4920,7 +5238,8 @@ class SemanticAnalyzer {
     // `ONE(ONE)`: the arguments belong to the start value.
     const enumConstant = cls.enumConstants?.find((c) => c.name === field.name);
     if (isTarget || node.span.from >= (field.initializerNode ?? enumConstant?.argListNode ?? field).span.to) return;
-    this.diagnostics.push(diagFieldTooEarly(this.currentUri, node.span, this.currentLineIndex, field.name, node.id));
+    const inLambda = this.lambdaDepth > 0 ? `${field.isStatic ? cls.name : "this"}.${field.name}` : null;
+    this.diagnostics.push(diagFieldTooEarly(this.currentUri, node.span, this.currentLineIndex, field.name, inLambda, node.id));
   }
 
   /** Reports something of an object where there is no object. `kind` and `description` are for static methods. */
@@ -4938,6 +5257,11 @@ class SemanticAnalyzer {
     const name = tok.text;
 
     // 1. Local variable / parameter
+    if (scope.isBeingDeclared(name)) {
+      const isInLambda = this.lambdaDepth > 0;
+      this.diagnostics.push(diagNoValueYet(this.currentUri, node.span, this.currentLineIndex, name, isInLambda, node.id));
+      return TYPE_ERROR;
+    }
     const local = scope.lookup(name);
     if (local !== null) {
       this.setResolvedSymbol(node.id, { kind: "local", symbol: local });
@@ -5078,7 +5402,8 @@ class SemanticAnalyzer {
 
   /** `super` is no value, it only stands in front of a dot or of the arguments for a constructor. */
   private reportLoneSuper(node: SyntaxNode): boolean {
-    if (node.parent?.kind === SyntaxKind.MemberAccessExpr || node.parent?.kind === SyntaxKind.CallExpr) return false;
+    const parents: readonly (SyntaxKind | undefined)[] = [SyntaxKind.MemberAccessExpr, SyntaxKind.CallExpr, SyntaxKind.MethodRefExpr];
+    if (parents.includes(node.parent?.kind)) return false;
     this.diagnostics.push(
       diagUnsupportedSyntax(
         this.currentUri, node.span, this.currentLineIndex, "'super' ohne einen Punkt dahinter",
@@ -5148,7 +5473,7 @@ class SemanticAnalyzer {
     // Built-in static fields / `System.out` & `System.in`
     if (targetSym?.kind === "builtin_class") {
       if (targetSym.className === "System" && memberName === "out") {
-        if (node.parent?.kind !== SyntaxKind.MemberAccessExpr) {
+        if (node.parent?.kind !== SyntaxKind.MemberAccessExpr && node.parent?.kind !== SyntaxKind.MethodRefExpr) {
           this.fallbackDiagnostic ??= diagUnsupportedSyntax(
             this.currentUri, node.span, this.currentLineIndex, "'System.out' als Wert",
             "Rufe die Methoden direkt auf, zum Beispiel System.out.println(...).", node.id,
@@ -5170,6 +5495,14 @@ class SemanticAnalyzer {
     }
 
     if (isErrorType(targetType)) return TYPE_ERROR;
+
+    if (targetSym?.kind === "class_ref" && this.classes.get(targetSym.className)?.uri === INTERFACES_URI) {
+      const name = `${displayThrowableName(targetSym.className)}.${memberName}` === "Map.Entry" ? this.interfaceName("Entry") : null;
+      if (name !== null) {
+        this.setResolvedSymbol(node.id, { kind: "class_ref", className: name });
+        return makeClassType(name);
+      }
+    }
 
     // Array `.length`
     if (targetType.kind === "array" && memberName === "length") {
@@ -5197,9 +5530,7 @@ class SemanticAnalyzer {
         }
         this.checkFieldIsReady(field, node);
         this.setResolvedSymbol(node.id, { kind: "field", symbol: field });
-        const place = this.typeInObject(targetType, field, field.type, true);
-        this.fieldPlaces.set(makeNodeKey(this.currentUri, node.id), place);
-        return this.memberType(targetType, field, field.type);
+        return this.memberType(this.captured(targetType, makeNodeKey(this.currentUri, targetNode.id)), field, field.type);
       }
     }
 
@@ -5230,11 +5561,20 @@ class SemanticAnalyzer {
     // The object does not exist yet when Java works out these arguments (JLS §8.8.7.1).
     const outer = { currentIsStatic: this.currentIsStatic, inConstructorCall: this.inConstructorCall };
     if (isConstructorCall && !this.currentIsStatic) Object.assign(this, { currentIsStatic: true, inConstructorCall: true });
-    const argTypes = argNodes.map((a) => this.checkExpression(a, scope));
+    const type = this.withArguments(node.id, argNodes, scope, (argTypes) => this.checkCallWith(node, callee, argNodes, argTypes, scope));
     Object.assign(this, outer);
+    return type;
+  }
 
+  private checkCallWith(
+    node: SyntaxNode,
+    callee: SyntaxNode,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
+    scope: LexicalScope,
+  ): JavaType {
     // 1. Constructor chaining: `this(...)` or `super(...)`
-    if (isConstructorCall) {
+    if (callee.kind === SyntaxKind.ThisExpr || callee.kind === SyntaxKind.SuperExpr) {
       const isSuper = callee.kind === SyntaxKind.SuperExpr;
       const targetClassName = isSuper
         ? this.currentClass?.superClassName ?? null
@@ -5518,9 +5858,10 @@ class SemanticAnalyzer {
           if (this.reportJavaOnlyOverload(node, name, candidates, argNodes, argTypes, memberTok.span)) {
             return TYPE_ERROR;
           }
+          const receiver = this.captured(recvType, makeNodeKey(this.currentUri, recvNode.id));
           const call = this.resolveCall(
             candidates,
-            (m) => this.methodSignature(recvType, m),
+            (m) => this.methodSignature(receiver, m),
             argNodes,
             argTypes,
             memberTok.span,
@@ -5625,7 +5966,7 @@ class SemanticAnalyzer {
       const imports = this.staticImportsByUri.get(this.currentUri) ?? [];
       return imports.some((i) => i.className === "Assertions" && (i.memberName ?? name) === name);
     }
-    const first = callee.text().match(/\w+/)![0];
+    const [first = ""] = dottedName(callee)?.split(".") ?? [];
     if (this.activeTypeParams.has(first) || this.isOutOfReach(first) || (first !== "Assertions" && this.ownClassNames.has(first))) return false;
     return scope.lookup(first) === null && (className === undefined || this.findFields(className, first).length === 0);
   }
@@ -5671,28 +6012,35 @@ class SemanticAnalyzer {
       this.reportException(literal!, { kind: "notThrowable", type: className, place: "catch" });
       return TYPE_ERROR;
     }
-    const argTypes = [code, message].flatMap((a) => (a !== undefined ? [this.checkExpression(a, scope)] : []));
-    if (argTypes.some(isErrorType)) return TYPE_ERROR;
-    const values = argNodes.slice(1, 3);
-    const paramTypes = [run.params[0]!.type, TYPE_STRING].slice(0, Math.max(1, argTypes.length));
-    const allTypes = [makeClassType("Class"), ...argTypes];
-    const fits = others.length === 0 && this.canGiveAll(values, argTypes, paramTypes, isAssignable);
-    if (!fits && !this.isJavaOnlyOverload("assertThrows", values, argTypes)) {
-      return this.reportArgumentMismatch(node, `(Class, ${describeType(paramTypes[0]!)})`, allTypes, callee.span);
-    }
-    if (!fits || this.reportHiddenOverload(node, "assertThrows", [paramTypes], values, argTypes, callee.span)) {
-      if (!fits) this.reportUnsupportedOverload(node, "assertThrows", allTypes, callee.span);
-      return TYPE_ERROR;
-    }
-    this.fitArguments(values, argTypes, paramTypes);
-    this.setResolvedSymbol(node.id, {
-      kind: "assert_throws",
-      expected: className,
-      isExact: name === "assertThrowsExactly",
-      run,
-      fail,
+    const values = [code, message].filter((a) => a !== undefined);
+    return this.withArguments(node.id, values, scope, (argTypes) => {
+      if (argTypes.some(isErrorType)) return TYPE_ERROR;
+      const paramTypes = [run.params[0]!.type, TYPE_STRING].slice(0, Math.max(1, argTypes.length));
+      const allTypes = [makeClassType("Class"), ...argTypes];
+      const fits = others.length === 0 && this.canGiveAll(values, argTypes, paramTypes, isAssignable);
+      // `() -> "text"` as the message is a `Supplier`.
+      const isSupplier = others.length === 0 && argTypes[1] !== undefined && isOpenFunction(argTypes[1]);
+      if (!fits && !isSupplier && !this.isJavaOnlyOverload("assertThrows", values, argTypes)) {
+        // What is wrong inside of the lambda expression says more than its type.
+        const reported = this.diagnostics.length;
+        if (others.length === 0 && argTypes.some(isOpenFunction)) this.fitArguments(values, argTypes, paramTypes);
+        if (this.diagnostics.length > reported) return TYPE_ERROR;
+        return this.reportArgumentMismatch(node, `(Class, ${describeType(paramTypes[0]!)})`, allTypes, callee.span);
+      }
+      if (!fits || this.reportHiddenOverload(node, "assertThrows", [paramTypes], values, argTypes, callee.span)) {
+        if (!fits) this.reportUnsupportedOverload(node, "assertThrows", allTypes, callee.span);
+        return TYPE_ERROR;
+      }
+      this.fitArguments(values, argTypes, paramTypes);
+      this.setResolvedSymbol(node.id, {
+        kind: "assert_throws",
+        expected: className,
+        isExact: name === "assertThrowsExactly",
+        run,
+        fail,
+      });
+      return expected;
     });
-    return expected;
   }
 
   /** `toString()` or `getClass()` without a receiver: methods every class inherits in Java. */
@@ -5714,8 +6062,13 @@ class SemanticAnalyzer {
       this.reportNotInStatic(span, "Instanzmethode in static-Kontext", methodName, `${methodName}()`, node.id);
       return TYPE_ERROR;
     }
+    const isFromJUnit =
+      isJavaApiMethod("Assertions", methodName, "ofClass") &&
+      this.staticImportsByUri
+        .get(this.currentUri)
+        ?.some((i) => i.className === "Assertions" && (i.memberName ?? methodName) === methodName) === true;
     this.diagnostics.push(
-      isStaticInJava || (isInherited && !this.currentIsStatic)
+      isFromJUnit || isStaticInJava || (isInherited && !this.currentIsStatic)
         ? diagUnsupportedJavaMethod(this.currentUri, span, this.currentLineIndex, methodName, node.id)
         : diagUnresolvedSymbol(
             this.currentUri,
@@ -6101,6 +6454,11 @@ class SemanticAnalyzer {
     return this.classes.get(name)?.uri.startsWith("stdlib:") ?? false;
   }
 
+  /** A class of Java, whether it is written in Java here or built in. */
+  private isLibraryType(type: JavaType): boolean {
+    return !this.ownClassNames.has(typeToString(type));
+  }
+
   private isStringBuilder(type: JavaType): boolean {
     return type.kind === "class" && type.name === "StringBuilder" && this.isLibraryClass(type.name);
   }
@@ -6271,6 +6629,72 @@ class SemanticAnalyzer {
       (typeArgs === undefined && hasTypeParams(name) && hasTypeParams(member.className)) ||
       this.methodResolver.isRawFor(name, member)
     );
+  }
+
+  /** Gives every `?` of an object a type of its own that nothing else has (JLS §5.1.10). */
+  private captured(type: JavaType, place?: string): JavaType {
+    if (type.kind !== "class") return type;
+    if (type.alsoIs !== undefined) {
+      const [first, ...alsoIs] = allTypesOf(type).map((t, i) => this.captured(t, place === undefined ? undefined : `${place}.${i}`));
+      return withInterfaces(first as ClassType, alsoIs as ClassType[]);
+    }
+    // Between `? super Number` and `T extends Number` is only `Number`.
+    const { typeArgs: args } = this.withLimits(type);
+    if (!args?.some((arg) => arg.kind === "wildcard")) return args === type.typeArgs ? type : { ...type, typeArgs: args! };
+    const typeParams = this.classes.get(type.name)?.allTypeParams ?? [];
+    const capture = (arg: JavaType, bound: JavaType, id: number): JavaType => {
+      // Another `?` only means that the call this type comes from still looks for the type there.
+      if (arg.kind !== "wildcard" || (type.openness !== undefined && !isDeclaredUnknown(type, id - first))) return arg;
+      const own = arg.isLower || arg.bound === null ? TYPE_OBJECT : arg.bound;
+      const isLess = !isAssignableStrict(bound, own, this.hierarchy) && isAssignableStrict(own, bound, this.hierarchy);
+      const upper = isLess ? bound : own;
+      if (upper.kind !== "class" && upper.kind !== "array") return upper;
+      const wildcard: JavaType = { kind: "wildcard", bound: arg.bound, isLower: arg.isLower };
+      return { ...upper, captured: { id, upper, lower: arg.isLower ? arg.bound : null, wildcard } };
+    };
+    const key = place === undefined ? null : `${place} ${typeKey(type)}`;
+    const known = key === null ? undefined : this.captureIds.get(key);
+    const first = known ?? this.captureCount + 1;
+    if (known === undefined) this.captureCount += args.length;
+    if (key !== null) this.captureIds.set(key, first);
+    // The bound may name other type parameters or the type itself, as in `T extends Comparable<T>`.
+    let types: ReadonlyMap<string, JavaType> = new Map(typeParams.map((tp) => [tp.key, erasedType(tp.bound)]));
+    const captureAll = (): readonly JavaType[] =>
+      args.map((arg, i) => capture(arg, substituteTypeParams(typeParams[i]?.bound ?? TYPE_OBJECT, types), first + i));
+    for (const _ of typeParams) types = new Map(captureAll().map((arg, i) => [typeParams[i]?.key ?? "", arg]));
+    const typeArgs = captureAll();
+    return { ...type, typeArgs };
+  }
+
+  /**
+   * `captured` for the value of `node`, which has one type no matter how often it is asked for: when
+   * Java looks for the types of a call, when it chooses a method and when the value goes to its place.
+   */
+  private capturedValue(node: SyntaxNode, type: JavaType): JavaType {
+    if (node.kind === SyntaxKind.ParenthesizedExpr) return this.capturedValue(node.children()[0]!, type);
+    const key = makeNodeKey(this.currentUri, node.id);
+    const branches = this.branchesAt(node, type);
+    if (branches === undefined) return this.capturedResult(type, key);
+    // Every branch gives its value to the place on its own (JLS §15.25.3).
+    return { ...type, choices: branches.map((b) => this.capturedValue(b.node, b.type)) } as JavaType;
+  }
+
+  /** `capturedValue` for what a function gives: Java leaves a type without a name as it is there. */
+  private capturedOutside(node: SyntaxNode, type: JavaType, isTyped = false): JavaType {
+    if (captureOf(type) !== undefined) return type;
+    const captured = this.capturedValue(node, type);
+    if (!isTyped || type.kind !== "class" || captured.kind !== "class" || type.otherViews !== undefined || !hasQuestion(type)) return captured;
+    const value = withoutParentheses(node);
+    const called = this.resolvedSymbols.get(makeNodeKey(this.currentUri, value.id));
+    // Java does so for `lists[0]` and for a call that finds its types by its arguments.
+    const isLeft = value.kind === SyntaxKind.ArrayAccessExpr || (called?.kind === "method" && (called.symbol.typeParams?.length ?? 0) > 0);
+    return isLeft ? { ...captured, keepsQuestion: true } : captured;
+  }
+
+  /** `captured` for what a call gives. A `T` that turned out to be a type without a name stays just that. */
+  private capturedResult(type: JavaType, place: string): JavaType {
+    const isUnnamed = (type.kind === "class" || type.kind === "array") && type.result !== undefined && captureOf(type) !== undefined;
+    return isUnnamed ? type : this.captured(type, place);
   }
 
   /** What `type` in `member` means for the object, e.g. `String` for `T` in a `Box<String>`. */
@@ -6465,31 +6889,68 @@ class SemanticAnalyzer {
     target: JavaType | null,
     isExpanded: boolean,
     typeArgs?: readonly JavaType[],
+    isForChoice = false,
   ): InstantiatedCall | null {
     const keys = new Set(signature.typeParams.map((tp) => tp.key));
-    if ([...argTypes, ...(target === null ? [] : [target])].some((type) => mentionsTypeParam(type, keys))) {
+    // What a lambda expression gives is not known yet.
+    const mayMention = argTypes.some(isOpenFunction) && [...keys].some((key) => !key.endsWith("'"));
+    if (mayMention || [...argTypes, ...(target === null ? [] : [target])].some((type) => mentionsTypeParam(type, keys))) {
       // `new Pair<>(b, a)` inside of `Pair<A, B>`: the `A` it looks for is not the `A` of the values.
-      return this.instantiate(withOwnTypeParams(signature), argTypes, target, isExpanded, typeArgs);
+      return this.instantiate(withOwnTypeParams(signature), argTypes, target, isExpanded, typeArgs, isForChoice);
     }
     const { typeParams, returnType } = signature;
     const params = isExpanded ? expandVarargs(signature.params, argTypes.length) : signature.params;
     if (params === null || params.length !== argTypes.length) return null;
     const last = signature.params.at(-1) ?? TYPE_ERROR;
-    if (typeParams.length === 0) return { params, last, returnType, throws: signature.throws, openness: null, outside: null };
+    if (typeParams.length === 0) {
+      return {
+        params, last, returnType, throws: signature.throws, call: null, result: null, limits: [], isVague: false, openness: null, outside: null, guesses: params.map(() => null),
+      };
+    }
     // `Main.<String, Integer>one("a")` cannot mean a method with one type parameter (JLS §15.12.2.1).
     if (typeArgs !== undefined && typeArgs.length !== typeParams.length) return null;
     const inferred: InferredTypes =
       typeArgs !== undefined
-        ? { types: new Map(typeParams.map((tp, i) => [tp.key, typeArgs[i]!])), openness: null }
-        : inferTypeArgs(typeParams, params, argTypes, returnType, target, this.hierarchy, this.thrownTypeParams(signature));
-    const { types, openness, intersections, unsolved } = inferred;
+        ? { types: new Map(typeParams.map((tp, i) => [tp.key, typeArgs[i]!])), openness: null, openParams: new Map(), vague: new Set(), guessed: new Set(), unnamed: new Set() }
+        : inferTypeArgs(typeParams, params, argTypes.map(usableType), returnType, target, this.hierarchy, this.thrownTypeParams(signature), isForChoice);
+    const { types, openness, openParams, vague, guessed, partlyGuessed, unnamed, intersections, unsolved } = inferred;
+    const withoutNames = new Map([...types].map(([key, type]) => [key, unnamed.has(key) ? ({ kind: "wildcard", bound: type, isLower: false } as const) : type]));
+    const alone = unnamed.size === 0 ? null : substituteTypeParams(returnType, withoutNames);
+    const isNamed = alone?.kind !== "class" || alone.typeArgs === undefined;
+    // Only the arguments ask for the types a mixed one has, so other calls among them fit any mixture.
+    const mixed = inferred.mixed ?? new Set<string>();
+    const open = new Set([...guessed, ...mixed]);
+    const placeFor = (p: JavaType, arg: JavaType): JavaType =>
+      substituteTypeParams((choicesOf(arg) ?? [arg]).some((t) => t.kind === "function") ? p : withoutGuesses(p, mixed), inferred.forArguments ?? types);
+    const values = inferred.values ?? [];
+    const limit = typeArgs === undefined ? withoutQuestions(returnType, keys) : returnType;
+    const isFromCall = (t: JavaType): boolean =>
+      (t.kind === "class" || t.kind === "array") && (t.openness === "adjustable" || t.result?.isInferred === true || t.otherViews !== undefined);
+    // For an `ArrayList<? extends T>`, Java needs to know the `T` at once, except if it comes from another call.
+    const isInside = returnType.kind === "class" && returnType.typeArgs !== undefined && (limit === returnType || argTypes.some(isFromCall));
+    // `run(sameList(dogs), Function.identity())` gives back what the inner call gives.
+    const isFromInner = (value: JavaType): boolean => argTypes.some((t) => isFromCall(t) && typeKey(t) === typeKey(value));
+    // `ArrayList<Dog>` for the `ArrayList<? extends T>` that `view(dogs)` gives, and nothing certain if `T` is still open.
+    const isVague = (key: string): boolean => {
+      const sources = argTypes.filter((_, i) => mentionsTypeParam(params[i]!, new Set([key])));
+      return vague.has(key) || (sources.length > 0 && sources.every(isVagueType));
+    };
+    // Java does not look at such a lambda expression yet when it needs a type for the `T` in `? extends T`.
+    const limits = new Map([...types].map(([key, type]) => [key, isVague(key) ? erasedType(typeParams.find((tp) => tp.key === key)!.bound) : type]));
     // `box.list = new ArrayList<>()` for a `Box<?>` makes a list for exactly the values of this box.
     const valueOf = (type: JavaType): JavaType => (type.kind === "wildcard" && type.fixed !== undefined ? upperBound(type) : type);
     return {
-      params: params.map((p) => substituteTypeParams(p, types)),
+      result: { values, isInferred: isInside || values.some((t) => resultOf(t)?.isInferred === true || isFromInner(t)) },
+      call:
+        returnType.kind === "class" && returnType.typeArgs !== undefined
+          ? { declared: returnType, alone: isNamed ? null : alone, isUnnamed: !isNamed, openness: openParams, vague }
+          : (inferred.call ?? null),
+      params: params.map((p, i) => placeFor(p, argTypes[i]!)),
       last: substituteTypeParams(last, types),
       returnType: this.readableType(substituteTypeParams(returnType, types)),
       throws: signature.throws.map((t) => this.readableType(substituteTypeParams(t, types))),
+      limits: limit === returnType ? [] : [{ type: this.readableType(substituteTypeParams(limit, limits)), isForInference: true }],
+      isVague: typeParams.some(({ key }) => mentionsTypeParam(returnType, new Set([key])) && isVague(key)),
       openness,
       outside:
         typeParams.find(
@@ -6498,35 +6959,173 @@ class SemanticAnalyzer {
             (intersections?.has(tp.key) !== true &&
               !isAssignableStrict(leastBound(substituteTypeParams(tp.bound, types)), valueOf(types.get(tp.key)!), this.hierarchy)),
         ) ?? null,
+      guesses: params.map((p) => {
+        if (mentionsTypeParam(p, open)) return substituteTypeParams(withoutGuesses(p, open), types);
+        return (p.kind === "class" && p.typeParam !== undefined ? partlyGuessed?.get(p.typeParam) : null) ?? null;
+      }),
     };
   }
 
   /**
-   * Finds the method or constructor a call means: first without boxing, then with it, at last with
-   * any number of values for a parameter like `int... values` (JLS §15.12.2).
+   * The arguments that decide whether a method fits. A lambda expression for a parameter of type `T`
+   * does not: only the place of the result says what `T` is (JLS §15.12.2.1).
+   */
+  private decidingTypes(
+    { typeParams, params }: CallSignature,
+    argTypes: readonly JavaType[],
+    isExpanded: boolean,
+    typeArgs?: readonly JavaType[],
+  ): readonly JavaType[] {
+    if (typeArgs !== undefined || typeParams.length === 0) return argTypes;
+    const wantedTypes = isExpanded ? expandVarargs(params, argTypes.length) : params;
+    return argTypes.map((type, i) => {
+      const wanted = wantedTypes?.[i];
+      const isOwn = wanted?.kind === "class" && typeParams.some((tp) => tp.key === wanted.typeParam);
+      if (isOwn && isOpenFunction(type)) return TYPE_NULL;
+      // `c ? x -> x : f.andThen(g)`: the type of the call is not known yet either.
+      const choices = choicesOf(type);
+      if (choices?.some((t) => t.kind === "function" && t.paramTypes === null) !== true) return type;
+      return { ...type, choices: choices.filter((t) => t.kind !== "class" || t.openness === undefined) } as JavaType;
+    });
+  }
+
+  /**
+   * Finds the method or constructor a call means. If Java may see a value as another type than the
+   * workshop (see `OtherView`) and would then take another method, that is reported.
    */
   private resolveCall<T extends MethodSymbol | ConstructorSymbol>(
     candidates: readonly T[],
     signatureOf: (candidate: T) => CallSignature,
     argNodes: readonly SyntaxNode[],
-    argTypes: readonly JavaType[],
+    givenTypes: readonly JavaType[],
     span: TextSpan,
     displayName: string,
     nodeId: number,
     typeArgs?: readonly JavaType[],
   ): ResolvedCall<T> | null {
+    const resolve = (types: readonly JavaType[], nodes: readonly (SyntaxNode | undefined)[], isTrial: boolean): ResolvedCall<T> | null =>
+      this.resolveWith(candidates, signatureOf, nodes, types, span, displayName, nodeId, typeArgs, isTrial);
+    // Only what a lambda expression gives for the types of this call says how else Java may see that.
+    const viewsInside = new Map<JavaType, readonly OtherView[]>();
+    const onlyKnown = givenTypes.map(onlyKnownOf);
+    const watched = givenTypes.map((type): JavaType => {
+      if (type.kind !== "function") return type;
+      const resultsFor = (params: readonly JavaType[]): readonly JavaType[] => {
+        const results = type.resultsFor(params);
+        onlyKnown.push(...results.map(onlyKnownOf));
+        const views = [viewsInside.get(type) ?? [], ...results.map((result) => otherViewsOf(result, true))];
+        viewsInside.set(type, views.reduce((most, own) => (own.length > most.length ? own : most)));
+        return results;
+      };
+      return { ...type, resultsFor };
+    });
+    const found = resolve(watched, argNodes, false);
+    if (found === null) return null;
+    const call = { ...found, returnType: withOnlyKnown(found.returnType, onlyKnown.find((param) => param !== undefined)) };
+    const isGeneric = typeArgs === undefined && candidates.some((c) => signatureOf(c).typeParams.length > 0);
+    const trials = givenTypes.flatMap((type, place): Trial[] => {
+      if (type.kind === "function") {
+        return (viewsInside.get(type) ?? []).map(({ isForInference }, i) => ({
+          types: givenTypes.with(place, this.withOtherResult(type, i)), nodes: argNodes, place, isForInference,
+        }));
+      }
+      // The code itself only says what the workshop sees.
+      const nodes = argNodes.map((node, i) => (i === place ? undefined : node));
+      return otherViewsOf(type, isGeneric).map((view) => ({
+        types: givenTypes.with(place, view.type), nodes, place, isForInference: view.isForInference,
+      }));
+    });
+    // All values at once: in `pick(c ? view(dogs) : dogs, view(dogs))`, Java may see each one another way.
+    const [one, ...others] = trials.filter((trial, i) => trials.findIndex((other) => other.place === trial.place) === i);
+    if (one !== undefined && others.length > 0) {
+      const both = (a: Trial, b: Trial): Trial => ({
+        types: a.types.with(b.place, b.types[b.place]!),
+        nodes: a.nodes.with(b.place, b.nodes[b.place]),
+        place: -1,
+        isForInference: a.isForInference && b.isForInference,
+      });
+      trials.push(others.reduce(both, one));
+    }
+    const own = otherViewsOf(call.returnType, true);
+    const views = [...own];
+    for (const { types, nodes, place, isForInference } of trials) {
+      const other = this.speculate(() => resolve(types, nodes, true)).result;
+      if (other === null) continue;
+      if (other.symbol !== call.symbol) {
+        // Java does so for one unknown type only: `pair(view(dogs), view(dogs))` takes two different lists.
+        if (place < 0 && isForInference) continue;
+        const args = givenTypes.map(describeType).join(", ");
+        this.diagnostics.push(diagOverloadUnsure(this.currentUri, span, this.currentLineIndex, displayName, args, nodeId));
+        return null;
+      }
+      // To `view(view(dogs))`, the unknown type of the inner list is one like any other.
+      if (isForInference && own.length > 0) continue;
+      const { otherViews = [], ...type } = other.returnType as ClassType;
+      views.push({ type, isForInference: false }, ...otherViews);
+    }
+    const viewKey = (type: JavaType): string => {
+      const result = resultOf(type);
+      return [type, ...(result === null || result.values.length < 2 ? [] : result.values)].map(typeKey).join() + (result?.isInferred === true);
+    };
+    const known = new Set([viewKey(call.returnType)]);
+    // The type of a call that is still open does not say yet what fits.
+    const isNew = ({ type }: OtherView): boolean =>
+      (type.kind === "class" && type.call !== undefined) || (!known.has(viewKey(type)) && known.add(viewKey(type)).size > 0);
+    const otherViews = views.filter(isNew).slice(0, MAX_OTHER_VIEWS);
+    return otherViews.length === 0 ? call : { ...call, returnType: { ...call.returnType, otherViews } as JavaType };
+  }
+
+  /** `source` if Java sees each of its results as the other type `index` of `otherViewsOf`. */
+  private withOtherResult(source: FunctionType, index: number): FunctionType {
+    const { paramTypes } = source;
+    const resultsFor = (params: readonly JavaType[]): readonly JavaType[] =>
+      source.resultsFor(params).map((result) => otherViewsOf(result, true)[index]?.type ?? result);
+    const suits = (target: JavaType): boolean => {
+      if (paramTypes === null || source.suits(target)) return source.suits(target);
+      const signature = this.functional.signatureOf(target, paramTypes);
+      return (
+        signature?.params.length === paramTypes.length &&
+        paramTypes.every((param, i) => sameType(param, signature.params[i]!)) &&
+        resultsFor(signature.params).every((result) => isAssignable(signature.returnType, result, this.hierarchy))
+      );
+    };
+    return { ...source, suits, resultsFor };
+  }
+
+  /**
+   * Finds the method or constructor a call means: first without boxing, then with it, at last with
+   * any number of values for a parameter like `int... values` (JLS §15.12.2). `isTrial`: only to see
+   * which one that would be and what it gives.
+   */
+  private resolveWith<T extends MethodSymbol | ConstructorSymbol>(
+    candidates: readonly T[],
+    signatureOf: (candidate: T) => CallSignature,
+    argNodes: readonly (SyntaxNode | undefined)[],
+    givenTypes: readonly JavaType[],
+    span: TextSpan,
+    displayName: string,
+    nodeId: number,
+    typeArgs: readonly JavaType[] | undefined,
+    isTrial: boolean,
+  ): ResolvedCall<T> | null {
+    const callKey = makeNodeKey(this.currentUri, nodeId);
+    const argTypes = givenTypes.map((type, i) =>
+      argNodes[i] === undefined ? this.captured(type, `${callKey} ${i}`) : this.capturedValue(argNodes[i], type),
+    );
     const signatures = new Map<T, CallSignature>();
     const signatureFor = (candidate: T): CallSignature => {
       const signature = signatures.get(candidate) ?? signatureOf(candidate);
       signatures.set(candidate, signature);
       return signature;
     };
-    const known = { fixed: new Map<T, InstantiatedCall | null>(), expanded: new Map<T, InstantiatedCall | null>() };
-    const instantiated = (c: T, isExpanded: boolean): InstantiatedCall | null => {
-      const calls = isExpanded ? known.expanded : known.fixed;
+    const known = new Map<string, Map<T, InstantiatedCall | null>>();
+    const instantiated = (c: T, isExpanded: boolean, isForChoice = false): InstantiatedCall | null => {
+      const kind = `${isExpanded} ${isForChoice}`;
+      const calls = known.get(kind) ?? new Map<T, InstantiatedCall | null>();
+      known.set(kind, calls);
       const call = calls.get(c);
       if (call !== undefined) return call;
-      const found = instantiateFor(signatureFor(c), null, isExpanded);
+      const found = instantiateFor(signatureFor(c), null, isExpanded, isForChoice);
       calls.set(c, found);
       return found;
     };
@@ -6535,15 +7134,15 @@ class SemanticAnalyzer {
       if (symbol === undefined) return null;
       const { typeParams, returnType } = signatureFor(symbol);
       const isKnown = !mentionsTypeParam(returnType, new Set(typeParams.map((tp) => tp.key)));
-      return { symbol, returnType: isKnown ? this.readableType(returnType) : TYPE_ERROR };
+      return { symbol, returnType: isKnown ? returnType : TYPE_ERROR };
     }
 
     /**
      * `listOf(number(), "a")` with `<T extends Number> T number()`: a call that cannot give what the
      * other values ask for counts with its bound.
      */
-    const instantiateFor = (signature: CallSignature, target: JavaType | null, isExpanded: boolean): InstantiatedCall | null => {
-      const call = this.instantiate(signature, argTypes, target, isExpanded, typeArgs);
+    const instantiateFor = (signature: CallSignature, target: JavaType | null, isExpanded: boolean, isForChoice = false): InstantiatedCall | null => {
+      const call = this.instantiate(signature, argTypes, target, isExpanded, typeArgs, isForChoice);
       if (call === null || typeArgs !== undefined || (target?.kind === "primitive" && call.outside !== null)) return call;
       const settle = (t: JavaType): JavaType => {
         const choices = choicesOf(t)?.map(settle);
@@ -6556,13 +7155,44 @@ class SemanticAnalyzer {
       const settled = argTypes.map((t, i) =>
         argNodes[i] !== undefined && isBounded(t) && !this.canGive(argNodes[i], t, call.params[i]!, isAssignable) ? settle(t) : t,
       );
-      return settled.every((t, i) => t === argTypes[i]) ? call : this.instantiate(signature, settled, target, isExpanded);
+      return settled.every((t, i) => t === argTypes[i]) ? call : this.instantiate(signature, settled, target, isExpanded, typeArgs, isForChoice);
     };
     const isApplicable = (c: T, isExpanded: boolean, fits: typeof isAssignable): boolean => {
       if (!isExpanded && c.params.length !== argTypes.length) return false;
-      const call = instantiated(c, isExpanded);
-      return call !== null && call.outside === null && this.canGiveAll(argNodes, argTypes, call.params, fits);
+      const call = instantiated(c, isExpanded, true);
+      const deciding = this.decidingTypes(signatureFor(c), argTypes, isExpanded, typeArgs);
+      // What a lambda expression inside of another call gives does not matter yet either (JLS §15.12.2.2).
+      const isOpenCall = (type: JavaType): boolean => type.kind === "class" && type.call?.typeFor !== undefined;
+      const guesses = call?.guesses.map((guess, i) => guess ?? (isOpenCall(deciding[i]!) ? call.params[i]! : null));
+      if (call === null || call.outside !== null) return false;
+      // An `ArrayList<? super Dog>` and an `ArrayList<Dog>` have an `ArrayList<?>` in common, which is no `ArrayList<? super Dog>`.
+      const isShared = (type: JavaType, param: JavaType): boolean => {
+        const result = resultOf(type);
+        if (!takesLess(param) || result === null) return true;
+        // To an `ArrayList<? super T>`, the `?` of a value in a lambda expression is no type that `T` could be below.
+        if (result.values.some((value) => hasQuestion(value) || (value.kind === "class" && value.keepsQuestion === true))) return false;
+        return isTrial || signatureFor(c).typeParams.length > 0 || fits(param, withoutResult(type), this.hierarchy);
+      };
+      return this.canGiveAll(argNodes, deciding, call.params, fits, guesses) && deciding.every((type, i) => isShared(type, call.params[i]!));
     };
+    // What the workshop does not know well enough: for an `ArrayList<? super T>`, where each value in
+    // `pick(listOf(dog), animals)` comes from, or which lists an array has whose call still looks for its
+    // types; and what a type can be that only has to be a `Comparable` of itself.
+    const isUnsureFor = (type: JavaType, param: JavaType, typeParams: readonly BoundedParam[]): boolean => {
+      if (type.kind === "array" && type.openness !== undefined) return typeParams.length > 0 && param.kind === "array" && hasQuestion(type.element);
+      if (type.kind !== "class" || param.kind !== "class") return false;
+      const onlyKnown = onlyKnownOf(type);
+      if (onlyKnown !== undefined) return isUnsureBetween(onlyKnown, param, typeParams);
+      return typeParams.length > 0 && type.call?.hasSeveral === true && hasQuestion(type) && takesLess(param);
+    };
+    const isUnsure = (c: T): boolean =>
+      c.params.length === argTypes.length && c.params.some((_, i) => isUnsureFor(argTypes[i]!, signatureFor(c).params[i]!, signatureFor(c).typeParams));
+    // `Comparator.comparing(byName)` can only mean the one method that takes a single value.
+    const possible = candidates.filter((c) => (c.isVarargs ? argTypes.length >= c.params.length - 1 : argTypes.length === c.params.length));
+    if (possible.length > 1 && possible.some(isUnsure)) {
+      if (!isTrial) this.diagnostics.push(diagOverloadUnsure(this.currentUri, span, this.currentLineIndex, displayName, argTypes.map(describeType).join(", "), nodeId));
+      return null;
+    }
     let isExpanded = false;
     let applicable = candidates.filter((c) => isApplicable(c, false, isAssignableStrict));
     if (applicable.length === 0) applicable = candidates.filter((c) => isApplicable(c, false, isAssignable));
@@ -6582,7 +7212,11 @@ class SemanticAnalyzer {
       const count = isExpanded ? Math.max(argTypes.length, sigA.params.length, sigB.params.length) : argTypes.length;
       const params = (isExpanded ? expandVarargs(sigA.params, count)! : sigA.params).map((type) => withBoundInObject(type, sigA));
       const other = this.instantiate(sigB, params, null, isExpanded);
-      return other !== null && other.outside === null && isParamsMoreSpecific(params, other.params, this.hierarchy);
+      return (
+        other !== null &&
+        other.outside === null &&
+        params.every((param, i) => this.isMoreSpecificFor(argTypes[i], param, other.params[i]!))
+      );
     };
     const best = applicable.filter((c) => applicable.every((o) => o === c || isMoreSpecific(c, o)));
     // `<A> void f(A a)` of a superclass next to a `default void f(Object o)`: objects run the one of the class.
@@ -6591,16 +7225,17 @@ class SemanticAnalyzer {
     const chosen = best.length > 1 && new Set(best.map(erasureOf)).size === 1 ? best.filter((c) => !this.isFromInterface(c)) : best;
     const symbol = applicable.length === 1 ? applicable[0]! : chosen.length === 1 ? chosen[0]! : null;
     if (symbol === null) {
+      if (isTrial) return null;
+      if (applicable.length === 0 && this.explainFunctions(candidates, signatureFor, argNodes, argTypes, typeArgs)) return null;
       const args = argTypes.map(describeType).join(", ");
       const [only] = candidates;
       const expected =
         candidates.length === 1 && only !== undefined
-          ? `(${signatureFor(only).params.map(describeType).join(", ")})`
+          ? `(${signatureFor(only).params.map(describePlace).join(", ")})`
           : `passende Argumente für ${displayName}`;
       const outside = candidates.length === 1 && only !== undefined ? instantiated(only, false)?.outside : null;
-      const isUnknown =
-        candidates.length === 1 && only !== undefined &&
-        only.params.length === argTypes.length && signatureFor(only).params.some(hasFixedType);
+      const unknown =
+        candidates.length === 1 && only !== undefined && only.params.length === argTypes.length ? unknownIn(signatureFor(only).params) : null;
       const typeCount = candidates.length === 1 && only !== undefined ? signatureFor(only).typeParams.length : 0;
       if (typeArgs !== undefined && typeCount > 0 && typeArgs.length !== typeCount) {
         this.diagnostics.push(
@@ -6615,45 +7250,114 @@ class SemanticAnalyzer {
           ? diagOutsideOfBound(
               this.currentUri, span, this.currentLineIndex, displayName, outside.name, describeType(outside.bound), args, nodeId,
             )
-          : diagTypeMismatch(this.currentUri, span, this.currentLineIndex, expected, `(${args})`, nodeId, isUnknown),
+          : diagTypeMismatch(this.currentUri, span, this.currentLineIndex, expected, `(${args})`, nodeId, unknown),
       );
       return null;
     }
 
     const signature = signatureFor(symbol);
     const call = instantiated(symbol, isExpanded)!;
-    const forTarget = (target: JavaType): InstantiatedCall | null => {
-      const fitting = instantiateFor(signature, target, isExpanded);
+    const forTarget = (target: JavaType, isForChoice = false): InstantiatedCall | null => {
+      const fitting = instantiateFor(signature, target, isExpanded, isForChoice);
       return fitting !== null &&
         fitting.outside === null &&
-        isAssignable(target, fitting.returnType, this.hierarchy) &&
-        this.canGiveAll(argNodes, argTypes, fitting.params, isAssignable)
+        isAssignable(target, this.capturedResult(withResult(fitting), callKey), this.hierarchy) &&
+        argTypes.every((type, i) => this.takesWritten(type, fitting.params[i]!)) &&
+        this.canGiveAll(argNodes, this.decidingTypes(signature, argTypes, isExpanded, typeArgs), fitting.params, isAssignable, fitting.guesses)
         ? fitting
         : null;
     };
+    const fitting = new Map<string, boolean>();
+    const fits = (target: JavaType): boolean => {
+      const key = typeKey(target);
+      const isFitting = fitting.get(key) ?? forTarget(target, true) !== null;
+      fitting.set(key, isFitting);
+      return isFitting;
+    };
+    const isWaiting = argNodes.some(
+      (node, i) => node !== undefined && (this.isUnsettled(node) || (call.guesses[i] != null && this.openCalls.has(makeNodeKey(this.currentUri, node.id)))),
+    );
     const packed = { from: signature.params.length - 1, arrayType: TYPE_ERROR };
     const complete = (target: JavaType | null): InstantiatedCall => {
       const chosen = (target === null ? null : forTarget(target)) ?? call;
+      const reported = this.diagnostics.length;
       this.fitArguments(argNodes, argTypes, chosen.params);
-      if (chosen.throws.length > 0) this.throwsOfCalls.set(makeNodeKey(this.currentUri, nodeId), chosen.throws);
+      if (chosen.throws.length > 0) this.throwsOfCalls.set(callKey, chosen.throws);
+      if (isWaiting && chosen.outside !== null && this.diagnostics.length === reported) {
+        const args = argTypes.map(describeType).join(", ");
+        const { name, bound } = chosen.outside;
+        this.diagnostics.push(
+          diagOutsideOfBound(this.currentUri, span, this.currentLineIndex, displayName, name, describeType(bound), args, nodeId),
+        );
+      }
       packed.arrayType = erasedType(chosen.last);
-      return { ...chosen, returnType: this.readableType(chosen.returnType) };
+      return chosen;
     };
-    const { returnType, openness } = complete(null);
-    const packing = isExpanded ? { packed } : {};
     const isForPlace = typeArgs === undefined && mentionsTypeParam(signature.returnType, new Set(signature.typeParams.map((tp) => tp.key)));
-    if (isForPlace) {
-      this.openCalls.set(makeNodeKey(this.currentUri, nodeId), {
-        complete: (target) => complete(target).returnType,
-        fits: (target) => forTarget(target) !== null,
-      });
+    // A lambda expression can only be checked once, when all types are known.
+    const { returnType, openness, call: open, result } =
+      isTrial || (isForPlace && isWaiting) ? call : complete(null);
+    const packing = isExpanded ? { packed } : {};
+    if (isForPlace && (isWaiting || openness !== null)) {
+      const completeFor = (target: JavaType): JavaType => {
+        // From now on, also what its lambda expressions and method references give counts.
+        this.openCalls.set(callKey, { complete: completeFor, fits: (t) => forTarget(t) !== null });
+        return complete(target).returnType;
+      };
+      this.openCalls.set(callKey, { complete: completeFor, fits });
+      if (isWaiting) {
+        this.unsettled.set(callKey, (target) => {
+          if (target !== null) return completeFor(target);
+          const chosen = complete(null);
+          return chosen.call?.alone ?? chosen.returnType;
+        });
+      }
     }
-    if (isForPlace && returnType.kind === "array" && openness === "unknown") {
-      return { symbol, returnType: { ...returnType, openness }, packing };
+    const otherViews = isForPlace ? [...call.limits, ...sharedViews(returnType, openness, (t) => forTarget(t, true) !== null)] : [];
+    const views = { ...(otherViews.length > 0 ? { otherViews } : {}), ...(isForPlace && call.isVague ? { isVague: true } : {}) };
+    if (isForPlace && returnType.kind === "array" && openness !== null) {
+      return { symbol, returnType: { ...returnType, openness: "unknown", call: { fits } }, packing };
     }
-    if (!isForPlace || returnType.kind !== "class") return { symbol, returnType, packing };
+    if (!isForPlace || returnType.kind === "array") return { symbol, returnType: isForPlace ? ({ ...withResult({ returnType, result }), ...views } as JavaType) : returnType, packing };
+    if (returnType.kind !== "class") return { symbol, returnType, packing };
+    const typeFor = (target: JavaType): JavaType | null => {
+      const fitting = forTarget(target);
+      return fitting === null || fitting.openness === "unknown" ? null : fitting.returnType;
+    };
     const isSettled = openness === null || (openness === "adjustable" && returnType.typeArgs === undefined);
-    return { symbol, returnType: isSettled ? returnType : { ...returnType, openness }, packing };
+    if (isSettled) return { symbol, returnType: { ...withResult({ returnType, result }), ...views } as JavaType, packing };
+    const gives = (target: JavaType): boolean => {
+      const params = forTarget(target)?.params;
+      return params !== undefined && argTypes.every((type, i) => this.gives(type, params[i]!));
+    };
+    const resultParam = signature.typeParams.find(({ key }) => key === (signature.returnType as ClassType).typeParam);
+    const onlyKnown = openness === "unknown" ? resultParam : undefined;
+    const openCall = open ?? { declared: signature.returnType as ClassType, alone: null, onlyKnown, openness: new Map(), vague: new Set() };
+    // `same(x -> 1)`: the place alone says which type that is, so the call cannot say more about it.
+    const waiting = { ...(isWaiting ? { gives } : {}), ...(isWaiting && open !== null ? { typeFor } : {}) };
+    return { symbol, returnType: { ...returnType, openness, call: { ...waiting, ...openCall, fits }, ...views }, packing };
+  }
+
+  /**
+   * If only one method can be meant and only a lambda expression or method reference does not fit,
+   * the messages can say what is wrong inside of it.
+   */
+  private explainFunctions<T extends MethodSymbol | ConstructorSymbol>(
+    candidates: readonly T[],
+    signatureFor: (candidate: T) => CallSignature,
+    argNodes: readonly (SyntaxNode | undefined)[],
+    argTypes: readonly JavaType[],
+    typeArgs?: readonly JavaType[],
+  ): boolean {
+    if (!argTypes.some(isOpenFunction)) return false;
+    const [only, ...others] = candidates.filter((c) => c.params.length === argTypes.length);
+    if (only === undefined || others.length > 0) return false;
+    const call = this.instantiate(signatureFor(only), argTypes, null, false, typeArgs);
+    const otherTypes = argTypes.map((type) => (isOpenFunction(type) ? TYPE_NULL : type));
+    if (call === null || call.outside !== null || !this.canGiveAll(argNodes, otherTypes, call.params, isAssignable, call.guesses)) return false;
+    const reported = this.diagnostics.length;
+    this.fitArguments(argNodes, argTypes, call.params);
+    return this.diagnostics.length > reported;
   }
 
   /** The branches of `c ? a : b` or a `switch` whose `type` still depends on the place it goes to. */
@@ -6676,45 +7380,675 @@ class SemanticAnalyzer {
     const branches = this.branchesAt(node, type);
     if (branches !== undefined) return branches.every((b) => this.canGive(b.node, b.type, target, fits));
     const call = this.openCallAt(node);
+    const given = this.capturedValue(node, type);
     // `show(last(circle, square))`: next to their common class, the result is also all interfaces both have.
-    const isPossible = fits(target, type, this.hierarchy) || (call !== undefined && target.kind === "class");
-    return isPossible && call?.fits(target) !== false;
+    const isPossible = fits(target, given, this.hierarchy) || (call !== undefined && target.kind === "class");
+    return isPossible && (call === undefined || call.fits(target));
   }
 
-  /** `canGive` for all arguments of a call. `argNodes` is empty where the values have no code of their own. */
+  /**
+   * `canGive` for all arguments of a call. `argNodes` is empty where the values have no code of
+   * their own. `guesses`: see `InstantiatedCall`; those arguments are not asked for the exact type yet.
+   */
   private canGiveAll(
-    argNodes: readonly SyntaxNode[],
+    argNodes: readonly (SyntaxNode | undefined)[],
     argTypes: readonly JavaType[],
     params: readonly JavaType[],
     fits: typeof isAssignable,
+    guesses: readonly (JavaType | null)[] = [],
   ): boolean {
     return (
       params.length === argTypes.length &&
-      params.every((param, i) =>
-        argNodes[i] === undefined
-          ? fits(param, argTypes[i]!, this.hierarchy)
-          : this.canGive(argNodes[i], argTypes[i]!, param, fits),
-      )
+      params.every((param, i) => {
+        const [node, type, guess] = [argNodes[i], argTypes[i]!, guesses[i] ?? null];
+        if (guess === null) return node === undefined ? fits(param, type, this.hierarchy) : this.canGive(node, type, param, fits);
+        // A lambda expression finds the types in the place itself.
+        return (choicesOf(type) ?? [type]).every((t) => fits(t.kind === "function" ? param : guess, t, this.hierarchy));
+      })
     );
   }
 
   /** Lets arguments like `new Name<>()` find their types and reports those that do not fit after all. */
   private fitArguments(
-    argNodes: readonly SyntaxNode[],
+    argNodes: readonly (SyntaxNode | undefined)[],
     argTypes: readonly JavaType[],
     params: readonly JavaType[],
   ): void {
     params.forEach((param, i) => {
       const [node, type] = [argNodes[i], argTypes[i]];
       if (node === undefined || type === undefined) return;
-      const target = param.kind === "wildcard" ? (param.isLower ? param.bound : null) : param;
-      if (target === null) return;
-      this.argumentPlaces.set(makeNodeKey(this.currentUri, node.id), erasedType(target));
-      const fitted = settledType(this.fitToTarget(node, type, target));
-      if (this.canGive(node, fitted, target, isAssignable)) return;
+      this.argumentPlaces.set(makeNodeKey(this.currentUri, node.id), erasedType(param));
+      const found = this.fitToTarget(node, type, param);
+      const fitted = settledType(found);
+      const given = withResult({ returnType: fitted, result: resultOf(found) });
       const isReported = this.diagnostics.some((d) => d.nodeId === node.id && d.uri === this.currentUri);
-      if (!isReported) this.reportMismatch(node, target, fitted);
+      if (!this.canGive(node, given, param, isAssignable) && !isReported) this.reportMismatch(node, param, fitted);
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Lambda Expressions & Method References
+  // -------------------------------------------------------------------------
+
+  private reportFunction(node: SyntaxNode, problem: FunctionProblem, isLambda: boolean): JavaType {
+    this.diagnostics.push(diagFunctionProblem(this.currentUri, node.span, this.currentLineIndex, problem, isLambda, node.id));
+    return TYPE_ERROR;
+  }
+
+  /** The method a lambda expression or method reference stands for in a place of type `target`; reports it if there is none. */
+  private functionFor(
+    node: SyntaxNode,
+    target: JavaType | null,
+    paramTypes: readonly JavaType[] | null,
+    isLambda: boolean,
+  ): FunctionSignature | null {
+    if (target !== null && isErrorType(target)) return null;
+    const signature = target === null ? null : this.functional.signatureOf(target, paramTypes);
+    if (signature !== null && isLambda && (signature.method.typeParams?.length ?? 0) > 0) {
+      const problem = { kind: "genericMethod", type: describeType(target!), method: displaySignature(signature.method) } as const;
+      this.reportFunction(node, problem, isLambda);
+      return null;
+    }
+    if (signature !== null) return signature;
+    if (target === null) {
+      this.reportFunction(node, { kind: "noPlace" }, isLambda);
+    } else if (this.functional.isInterface(target) && this.functional.openMethods(target.name).length === 1) {
+      this.reportFunction(node, { kind: "openTypeArgument", type: describeType(target) }, isLambda);
+    } else if (this.functional.isInterface(target)) {
+      const methods = this.functional.openMethods(target.name).map((m) => displaySignature(m));
+      this.reportFunction(node, { kind: "methodCount", type: target.name, methods }, isLambda);
+    } else {
+      this.reportFunction(node, { kind: "noInterface", type: describePlace(target) }, isLambda);
+    }
+    return null;
+  }
+
+  /** Name and parameters of the method as they are for this interface type, e.g. `test(String)`. */
+  private displayFunction({ method, params }: FunctionSignature): string {
+    return displaySignature(method, params.map((p) => withoutCaptures(p)));
+  }
+
+  private checkLambda(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const body = lambdaBody(node);
+    if (body === null) return TYPE_ERROR;
+    this.hasOwnFunctions ||= !this.currentUri.startsWith("stdlib:");
+    const params = lambdaParameters(node);
+    const isTyped = params.every((p) => p.typeNode !== null);
+    if (new Set(params.map((p) => (p.isVar ? "var" : p.typeNode !== null))).size > 1) {
+      this.reportFunction(node, { kind: "mixedParameters" }, true);
+    }
+    const varArray = params.find((p) => p.isVar && dimensionsOf(p.node) > 0);
+    if (varArray !== undefined) this.reportFunction(varArray.node, { kind: "varArray" }, true);
+    const misplaced = params.slice(0, -1).find((p) => findDirectToken(p.node, TokenKind.Ellipsis) !== null);
+    if (misplaced !== undefined) {
+      this.diagnostics.push(diagMisplacedVarargs(this.currentUri, misplaced.node.span, this.currentLineIndex, misplaced.node.id));
+    }
+    const written = isTyped
+      ? params.map((p) => {
+          let type = this.resolveTypeNode(p.typeNode!, this.currentUri, this.currentLineIndex);
+          for (let i = 0; i < dimensionsOf(p.node); i++) type = makeArrayType(type);
+          return type;
+        })
+      : null;
+
+    const returns = returnStatements(body);
+    const isBlock = body.kind === SyntaxKind.Block;
+    const canGiveNothing = isBlock ? returns.every((r) => r.children().length === 0) : isStatementExpression(body);
+    const neverEnds = isBlock && this.neverEnds(node, body, scope);
+    const canGiveValue = !isBlock || (returns.every((r) => r.children().length > 0) && neverEnds);
+
+    const known = new Map<string, Attempt<readonly SwitchResult[]>>();
+    const resultsFor = (types: readonly JavaType[]): Attempt<readonly SwitchResult[]> => {
+      const key = types.map(typeKey).join();
+      const results = known.get(key) ?? this.speculate(() => this.checkFunctionBody(node, scope, types, null));
+      known.set(key, results);
+      return results;
+    };
+    const type: FunctionType = {
+      kind: "function",
+      isLambda: true,
+      paramTypes: written,
+      suits: (target) => {
+        const signature = this.functional.signatureOf(target, written);
+        if (signature === null || signature.params.length !== params.length) return false;
+        if ((signature.method.typeParams?.length ?? 0) > 0) return false;
+        const { returnType } = signature;
+        if (!(isVoidType(returnType) ? canGiveNothing : canGiveValue)) return false;
+        // Without types, Java looks at nothing else when it chooses between methods (JLS §15.12.2.2).
+        if (written === null) return true;
+        if (!written.every((t, i) => isErrorType(t) || sameType(t, signature.params[i]!))) return false;
+        if (isVoidType(returnType)) return true;
+        const { result, again } = resultsFor(written);
+        return again(() =>
+          result.every((r) => this.canGive(r.node, r.type, returnType, isAssignable) || this.isFittingConstant(r.node, returnType)),
+        );
+      },
+      resultsFor: (types) => {
+        const { result, again } = resultsFor(written ?? types);
+        return again(() => result.map((r) => this.capturedOutside(r.node, r.type, written !== null)));
+      },
+    };
+    this.unsettled.set(makeNodeKey(this.currentUri, node.id), (target) => {
+      let signature = this.functionFor(node, target, written, true);
+      if (signature !== null && !isAssignableStrict(target!, signature.type, this.hierarchy)) {
+        signature = this.functional.signatureOf(target!);
+      }
+      if (signature !== null && signature.params.length !== params.length) {
+        const [expected, actual] = [signature.params.length, params.length];
+        this.reportFunction(node, { kind: "parameterCount", method: this.displayFunction(signature), expected, actual }, true);
+        signature = null;
+      }
+      const wrong = signature === null ? -1 : (written ?? []).findIndex((t, i) => !isErrorType(t) && !sameType(t, signature!.params[i]!));
+      if (wrong >= 0) {
+        const expected = signature!.params[wrong]!;
+        // For a `Consumer<? super Object>` it is the `Object` that matters.
+        const isOpen = captureOf(expected)?.lower != null;
+        this.reportMismatch(params[wrong]!.node, isOpen ? withoutCaptures(expected) : expected, written![wrong]!);
+        signature = null;
+      }
+      const types: readonly JavaType[] = signature?.params ?? written ?? params.map(() => TYPE_ERROR);
+      if (signature === null) {
+        // Its variables still get their types, so that the editor can help inside of it.
+        this.checkFunctionBody(node, scope, types, TYPE_ERROR);
+        return TYPE_ERROR;
+      }
+      const { returnType } = signature;
+      const names = { method: this.displayFunction(signature), returnType: describePlace(returnType) };
+      if (isVoidType(returnType) && !isBlock && !canGiveNothing) this.reportFunction(body, { kind: "resultUnused", ...names }, true);
+      if (isBlock && !isVoidType(returnType) && !isErrorType(returnType) && !neverEnds) {
+        this.reportFunction(node, { kind: "resultMissing", ...names }, true);
+      }
+      const symbols = this.checkFunctionBody(node, scope, types, returnType);
+      this.setResolvedSymbol(node.id, {
+        kind: "function",
+        symbol: {
+          interfaceType: signature.type,
+          method: signature.method,
+          methodParams: signature.params,
+          returnType,
+          throws: signature.throws,
+          params: symbols,
+          body,
+          uri: this.currentUri,
+          isLambda: true,
+        },
+      });
+      return signature.type;
+    });
+    return type;
+  }
+
+  /** `alwaysReturns` for the block of a lambda expression. Whether `while (RUNNING)` ends is only known once its code is checked. */
+  private neverEnds(node: SyntaxNode, body: SyntaxNode, scope: LexicalScope): boolean {
+    if (this.alwaysReturns(body)) return true;
+    const isLoop = ({ kind }: SyntaxNode): boolean =>
+      kind === SyntaxKind.WhileStmt || kind === SyntaxKind.DoWhileStmt || kind === SyntaxKind.ForStmt;
+    const hasLoop = (part: SyntaxNode): boolean => isLoop(part) || part.children().some(hasLoop);
+    if (!hasLoop(body)) return false;
+    return this.speculate(() => {
+      this.checkFunctionBody(node, scope, lambdaParameters(node).map(() => TYPE_ERROR), null);
+      return this.alwaysReturns(body);
+    }).result;
+  }
+
+  /**
+   * Checks the code behind `->` for parameters of these types. With `returnType`, every result has
+   * to fit; then it returns the variables of the parameters. Otherwise it returns the results.
+   */
+  private checkFunctionBody(node: SyntaxNode, scope: LexicalScope, types: readonly JavaType[], returnType: null): SwitchResult[];
+  private checkFunctionBody(node: SyntaxNode, scope: LexicalScope, types: readonly JavaType[], returnType: JavaType): LocalVarSymbol[];
+  private checkFunctionBody(
+    node: SyntaxNode,
+    scope: LexicalScope,
+    types: readonly JavaType[],
+    returnType: JavaType | null,
+  ): SwitchResult[] | LocalVarSymbol[] {
+    const inner = new LexicalScope(scope);
+    const symbols = lambdaParameters(node).map((p, i): LocalVarSymbol => {
+      const name = p.nameToken.text;
+      const symbol = {
+        name,
+        type: types[i] ?? TYPE_ERROR,
+        isFinal: hasModifier(p.node, TokenKind.FinalKeyword),
+        declNodeId: p.node.id,
+        span: p.nameToken.span,
+      };
+      if (inner.hasInChain(name)) {
+        this.diagnostics.push(
+          diagDuplicateDeclaration(this.currentUri, p.nameToken.span, this.currentLineIndex, "Variable", name, p.node.id),
+        );
+      }
+      inner.vars.set(name, symbol);
+      if (p.node !== node) {
+        this.setNodeType(p.node.id, symbol.type);
+        this.setResolvedSymbol(p.node.id, { kind: "local", symbol });
+      }
+      return symbol;
+    });
+
+    const { currentReturnType, assignableFinals, jumpTargets, switchResults, collectedReturns, bodyWithoutReturn } = this;
+    const { inInitializer, inConstructorCall, isBehindThisCall, isCreatingObject } = this;
+    const results: SwitchResult[] = [];
+    this.enterBody(this.currentIsStatic, returnType ?? TYPE_ERROR);
+    // Which fields and methods the code can use depends on the place of the lambda expression.
+    Object.assign(this, { inInitializer, inConstructorCall, isBehindThisCall, isCreatingObject });
+    this.switchResults = [];
+    this.collectedReturns = returnType === null ? results : null;
+    this.lambdaDepth += 1;
+    try {
+      const body = lambdaBody(node)!;
+      if (body.kind === SyntaxKind.Block) {
+        this.checkBlock(body, inner);
+      } else if (returnType === null) {
+        results.push({ node: body, type: this.checkOpen(body, inner) });
+      } else if (isVoidType(returnType)) {
+        this.checkExpression(body, inner);
+      } else {
+        this.requireAssignable(body, returnType, this.checkExpressionFor(body, returnType, inner));
+      }
+    } finally {
+      Object.assign(this, { currentReturnType, assignableFinals, jumpTargets, switchResults, collectedReturns, bodyWithoutReturn });
+      this.lambdaDepth -= 1;
+    }
+    return returnType === null ? results : symbols;
+  }
+
+  /**
+   * `(String s) -> 1` is no `Function<? super Integer, R>`. Only calls that look for their types see
+   * that while Java chooses between methods; elsewhere the number of parameters is enough.
+   */
+  private takesWritten(type: JavaType, target: JavaType): boolean {
+    const choices = choicesOf(type);
+    if (choices !== undefined) return choices.every((choice) => this.takesWritten(choice, target));
+    if (type.kind !== "function" || !type.isLambda || type.paramTypes === null) return true;
+    const signature = this.functional.signatureOf(target, type.paramTypes);
+    return signature === null || isAssignableStrict(target, signature.type, this.hierarchy);
+  }
+
+  /** Whether `type` fits a `target` with everything that lambda expressions and method references in it give. */
+  private gives(type: JavaType, target: JavaType): boolean {
+    const choices = choicesOf(type);
+    if (choices !== undefined) return choices.every((choice) => this.gives(choice, target));
+    if (type.kind !== "function") {
+      const call = type.kind === "class" ? type.call : undefined;
+      return isAssignable(target, type, this.hierarchy) && call?.gives?.(target) !== false;
+    }
+    const signature = type.suits(target) ? this.functional.signatureOf(target, type.isLambda ? type.paramTypes : null) : null;
+    if (signature === null || !this.takesWritten(type, target)) return false;
+    if (isVoidType(signature.returnType)) return true;
+    const results = type.resultsFor(signature.params);
+    return (type.isLambda || results.length > 0) && results.every((result) => this.gives(result, signature.returnType));
+  }
+
+  /** Whether a place of type `param` says more about the argument than one of type `other` (JLS §15.12.2.5). */
+  private isMoreSpecificFor(arg: JavaType | undefined, param: JavaType, other: JavaType): boolean {
+    if (isAssignableStrict(other, param, this.hierarchy)) return true;
+    if (arg === undefined) return false;
+    const choices = choicesOf(arg);
+    if (choices !== undefined) return choices.every((choice) => this.isMoreSpecificFor(choice, param, other));
+    if (arg.kind !== "function" || arg.paramTypes === null) return false;
+    const [own, wanted] = [this.functional.signatureOf(this.captured(param)), this.functional.signatureOf(other)];
+    if (own === null || wanted === null || this.isSubtype(wanted.type.name, own.type.name)) return false;
+    if (own.params.length !== wanted.params.length || !own.params.every((p, i) => takesExactly(p, wanted.params[i]!))) return false;
+    if (isVoidType(wanted.returnType)) return true;
+    if (isVoidType(own.returnType)) return false;
+    if (isAssignableStrict(wanted.returnType, own.returnType, this.hierarchy)) return true;
+    const results = arg.resultsFor(wanted.params);
+    const isValue = own.returnType.kind === "primitive";
+    if (isValue !== (wanted.returnType.kind === "primitive")) {
+      return results.every((r) => (settledType(r).kind === "primitive") === isValue);
+    }
+    return results.every((r) => r.kind === "function" && this.isMoreSpecificFor(r, own.returnType, wanted.returnType));
+  }
+
+  /** Runs `check` for code that is not in the current file. */
+  private inGeneratedCode<T>({ uri, lineIndex }: GeneratedCode, check: () => T): T {
+    const { currentUri, currentLineIndex } = this;
+    this.currentUri = uri;
+    this.currentLineIndex = lineIndex;
+    try {
+      return check();
+    } finally {
+      this.currentUri = currentUri;
+      this.currentLineIndex = currentLineIndex;
+    }
+  }
+
+  /** What stands in front of `::`; `null` if that is reported already. */
+  private checkReferenceQualifier(qualifier: SyntaxNode, scope: LexicalScope, isCreation: boolean): ReferenceQualifier | null {
+    const source = qualifier.text().trim();
+    const isTypeNode = isTypeNodeKind(qualifier.kind);
+    const [first] = (isTypeNode ? null : dottedName(qualifier))?.split(".") ?? [];
+    // In front of `::new` stands a class, even if a variable has the same name (JLS §15.13).
+    const isVariable =
+      !isCreation &&
+      first !== undefined &&
+      (scope.lookup(first) !== null || (this.currentClass !== null && this.findFields(this.currentClass.name, first).length > 0));
+    if (isTypeNode || (first !== undefined && !isVariable)) {
+      const code = parseGeneratedType(`${this.currentUri}$type${qualifier.id}`, source);
+      const name = code === null ? "" : this.extractTypeReferenceName(code.node);
+      const isKnown =
+        isTypeNode || this.activeTypeParams.has(name) || this.classes.has(name) || BUILTIN_CLASS_NAMES.has(name) || isJavaApiClass(name);
+      if (code !== null && isKnown) {
+        const reported = this.diagnostics.length;
+        const counted = this.typeArgumentCounts.length;
+        const type = this.inGeneratedCode(code, () => this.resolveTypeNode(code.node, this.currentUri, code.lineIndex));
+        const problems = this.diagnostics.splice(reported);
+        this.diagnostics.push(...problems.map((d) => this.movedTo(qualifier, d)));
+        const place = { uri: this.currentUri, lineIndex: this.currentLineIndex, node: qualifier };
+        this.typeArgumentCounts.push(...this.typeArgumentCounts.splice(counted).map((entry) => ({ ...entry, ...place })));
+        for (const [key, entry] of [...this.usedTypeArguments]) {
+          if (entry.uri === code.uri) this.usedTypeArguments.set(`${place.uri}:${key}`, { ...entry, ...place });
+        }
+        if (isErrorType(type)) return null;
+        if (type.kind === "class") {
+          const className = name as BuiltinClassName;
+          this.setResolvedSymbol(qualifier.id, this.classes.has(name) ? { kind: "class_ref", className } : { kind: "builtin_class", className });
+        }
+        const isRaw =
+          type.kind === "class" && type.typeArgs === undefined && type.typeParam === undefined &&
+          (this.classes.get(type.name)?.typeParams.length ?? 0) > 0;
+        return { className: name, type, isRaw, source, needsValue: false };
+      }
+    }
+    const type = settledType(this.withoutTypeParam(this.checkExpression(qualifier, scope)));
+    if (isErrorType(type)) return null;
+    const symbol = this.resolvedSymbols.get(makeNodeKey(this.currentUri, qualifier.id));
+    const isSelf =
+      qualifier.kind === SyntaxKind.ThisExpr || qualifier.kind === SyntaxKind.SuperExpr || qualifiedSelfKeyword(qualifier) !== null;
+    if (symbol?.kind !== "system_out" && type.kind !== "class" && type.kind !== "array") {
+      this.reportMismatch(qualifier, TYPE_OBJECT, type);
+      return null;
+    }
+    const needsValue = !isSelf && symbol?.kind !== "system_out";
+    return { className: null, type, isRaw: false, source: needsValue ? "$object" : source, needsValue };
+  }
+
+  /** The message `problem` about generated code, at the place in the program it comes from. */
+  private movedTo(node: SyntaxNode, problem: Diagnostic): Diagnostic {
+    return createSemanticDiagnostic({ ...problem, uri: this.currentUri, span: node.span, lineIndex: this.currentLineIndex, nodeId: node.id });
+  }
+
+  /** All methods or constructors `name` in front of `::name` may mean. */
+  private referencedMethods({ type, className }: ReferenceQualifier, name: string): readonly ReferencedMethod[] {
+    const describe = (m: MethodSymbol | ConstructorSymbol, params: readonly JavaType[]): ReferencedMethod => ({
+      params,
+      isStatic: "isStatic" in m && m.isStatic,
+      isVarargs: m.isVarargs === true,
+      isGeneric: "typeParams" in m && (m.typeParams?.length ?? 0) > 0,
+    });
+    if (name === "new") {
+      if (type.kind === "array") return [{ params: [TYPE_INT], isStatic: true, isVarargs: false, isGeneric: false }];
+      const constructors = type.kind === "class" ? (this.classes.get(type.name)?.constructors ?? []) : [];
+      return constructors
+        .filter((c) => c.isPrivate !== true || this.canAccessPrivate(c.className))
+        .map((c) => ({ ...describe(c, c.params.map((p) => this.typeInObject(type, c, p.type))), isStatic: true }));
+    }
+    const seen = this.withoutTypeParam(type);
+    const receiver = this.captured(seen);
+    const own = this.collectMethods(seen, name).map((m) => describe(m, this.paramTypes(receiver, m).map((p) => withoutCaptures(p))));
+    const typeName = typeToString(seen);
+    const fromTable = (table: Readonly<Record<string, readonly BuiltinMethodSpec[]>> | undefined, isStatic: boolean): ReferencedMethod[] =>
+      (findBuiltinSpecs(table ?? {}, name) ?? []).map(({ params }) => ({ params, isStatic, isVarargs: false, isGeneric: false }));
+    const isBuiltin = seen.kind !== "class" || !this.classes.has(seen.name);
+    const methods = [
+      ...own,
+      ...(isBuiltin && isStringType(seen) ? fromTable(STRING_METHODS, false) : []),
+      ...(isBuiltin ? fromTable(WRAPPER_OBJECT_METHODS[typeName], false) : []),
+      ...(isBuiltin && className !== null ? fromTable(STATIC_METHOD_TABLES[typeName], true) : []),
+      ...(isBuiltin && isValueMethod(`${typeName}.${name}`)
+        ? [{ params: [TYPE_OBJECT], isStatic: true, isVarargs: false, isGeneric: false }]
+        : []),
+    ];
+    // A `static String toString(int n)` does not replace the `toString()` every object has.
+    const inherited = fromTable(OBJECT_METHODS, false).filter(
+      ({ params }) => !methods.some((m) => !m.isStatic && m.params.length === params.length && m.params.every((p, i) => typesEqual(p, params[i]!))),
+    );
+    return [...methods, ...inherited];
+  }
+
+  private checkMethodRef(node: SyntaxNode, scope: LexicalScope): JavaType {
+    const [qualifierNode] = node.children();
+    const nameTok = node.tokens().findLast((t) => t.kind === TokenKind.Identifier || t.kind === TokenKind.NewKeyword);
+    if (qualifierNode === undefined || nameTok === undefined) return TYPE_ERROR;
+    const name = nameTok.text;
+    const qualifier = this.checkReferenceQualifier(qualifierNode, scope, name === "new");
+    if (qualifier === null) return TYPE_ERROR;
+    if (name === "new" && !this.isCreatable(node, qualifierNode, qualifier)) return TYPE_ERROR;
+    const typeArgsNode = findDirectChild(node, SyntaxKind.TypeArgumentList);
+    const typeArgs = typeArgsNode?.text().trim() ?? "";
+    if (typeArgsNode !== null) {
+      const known = this.usedTypeArguments.size;
+      const types = typeArgsNode.children().map((child) => this.resolveTypeArgument(child, this.currentUri, this.currentLineIndex));
+      if (types.some(isErrorType)) return TYPE_ERROR;
+      // Java does not ask here whether they keep to the bounds of their classes.
+      for (const key of [...this.usedTypeArguments.keys()].slice(known)) this.usedTypeArguments.delete(key);
+      // Behind `Plain::` they would belong to the constructor (JLS §15.13).
+      if (name === "new" && qualifier.isRaw) {
+        return this.reportFunction(node, { kind: "typeArgumentsForNew", corrected: `${qualifier.source}${typeArgs}::new` }, false);
+      }
+    }
+
+    const { className, type: owner } = qualifier;
+    const methods = this.referencedMethods(qualifier, name);
+    const isObject = className === null;
+    const inJava = owner.kind === "class" && !this.ownClassNames.has(owner.name) ? javaVariants(displayThrowableName(typeToString(owner)), name) : [];
+    const isEnumValueOf = name === "valueOf" && owner.kind === "class" && this.classes.get(owner.name)?.isEnum === true;
+    const variants = [
+      ...inJava.map((m) => ({ ...m, isStatic: m.isStatic || name === "new" })),
+      // Every enum also inherits `Enum.valueOf(Class, String)`.
+      ...(isEnumValueOf ? [{ isStatic: true, isVarargs: false, count: 2 }] : []),
+      ...methods.map(({ params, isStatic, isVarargs }) => ({ isStatic, isVarargs, count: params.length - (isVarargs ? 1 : 0) })),
+    ];
+    /** How many parameters the method of the interface may have (JLS §15.12.2.1). */
+    const canTake = (count: number): boolean => {
+      if (variants.length === 0) return true;
+      const found = (given: number, isStatic: boolean): boolean => {
+        // Java lets `...` stand for any number of values only if no method has exactly `given` parameters.
+        const exact = variants.filter((m) => m.count + (m.isVarargs ? 1 : 0) === given);
+        const all = exact.length > 0 ? exact : variants.filter((m) => m.isVarargs && m.count <= given);
+        return all.some((m) => m.isStatic === isStatic);
+      };
+      return isObject ? found(count, false) : found(count, true) || found(count - 1, false);
+    };
+    const [only, ...others] = methods;
+    const isExact =
+      only !== undefined && others.length === 0 && !only.isVarargs && !only.isGeneric &&
+      !(qualifier.isRaw && name === "new") && inJava.length === 0 && !isEnumValueOf;
+    // `Map.Entry::getValue` leaves open what the entries contain; the place has to say so.
+    const paramTypes =
+      !isExact || (qualifier.isRaw && !only.isStatic) ? null : [...(isObject || only.isStatic ? [] : [owner]), ...only.params];
+
+    const known = new Map<string, ReferencedCall | readonly Diagnostic[]>();
+    const callFor = (types: readonly JavaType[]): ReferencedCall | readonly Diagnostic[] => {
+      const key = types.map(typeKey).join();
+      const call = known.get(key) ?? this.findReferencedCall(node, qualifier, name, typeArgs, types);
+      known.set(key, call);
+      return call;
+    };
+    const type: FunctionType = {
+      kind: "function",
+      isLambda: false,
+      paramTypes,
+      suits: (target) => {
+        const signature = this.functional.signatureOf(target);
+        if (signature === null || !canTake(signature.params.length)) return false;
+        if (paramTypes === null) return true;
+        const call = callFor(signature.params);
+        if (!("code" in call)) return false;
+        return isVoidType(signature.returnType) || isAssignable(signature.returnType, call.type, this.hierarchy);
+      },
+      resultsFor: (types) => {
+        const call = callFor(types);
+        return "code" in call ? [call.type] : [];
+      },
+    };
+    this.unsettled.set(makeNodeKey(this.currentUri, node.id), (target) => {
+      const signature = this.functionFor(node, target, null, false);
+      if (signature === null) return TYPE_ERROR;
+      const call = callFor(signature.params);
+      if (!("code" in call)) {
+        this.diagnostics.push(...this.explainReference(node, name, methods, signature, call));
+        return TYPE_ERROR;
+      }
+      const { returnType } = signature;
+      const { code, params, receiver } = call;
+      const inner = new LexicalScope(null);
+      for (const symbol of [...params, ...(receiver === null ? [] : [receiver])]) inner.vars.set(symbol.name, symbol);
+      const reported = this.diagnostics.length;
+      const given = this.inGeneratedCode(code, () =>
+        isVoidType(returnType)
+          ? this.checkExpression(code.node, inner)
+          : this.capturedValue(code.node, this.checkExpressionFor(code.node, returnType, inner)),
+      );
+      this.diagnostics.length = reported;
+      if (!isVoidType(returnType) && !isAssignable(returnType, given, this.hierarchy)) {
+        const names = { method: this.displayFunction(signature), returnType: describePlace(returnType) };
+        return this.reportFunction(node, { kind: "wrongResult", actual: describeType(given), ...names }, false);
+      }
+      this.setResolvedSymbol(node.id, {
+        kind: "function",
+        symbol: {
+          interfaceType: signature.type,
+          method: signature.method,
+          methodParams: signature.params,
+          returnType,
+          throws: signature.throws,
+          params,
+          body: code.node,
+          uri: code.uri,
+          isLambda: false,
+          ...(receiver !== null ? { receiver: { node: qualifierNode, symbol: receiver } } : {}),
+        },
+      });
+      return signature.type;
+    });
+    return type;
+  }
+
+  /** Whether `Name::new` can create an object; reports it otherwise. */
+  private isCreatable(node: SyntaxNode, qualifierNode: SyntaxNode, { className, type }: ReferenceQualifier): boolean {
+    if (type.kind === "array" && className !== null) {
+      let element: JavaType = type;
+      while (element.kind === "array") element = element.element;
+      if (this.isKnownAtRunTime(element)) return true;
+      this.reportGenericArray(qualifierNode, element);
+      return false;
+    }
+    const cls = type.kind === "class" && type.typeParam === undefined ? this.classes.get(type.name) : undefined;
+    if (className !== null && cls !== undefined && !cls.isInterface && cls.isAbstract !== true && cls.isEnum !== true) {
+      return this.usableConstructors(node, cls, qualifierNode.span) !== null;
+    }
+    if (className !== null && (type.kind === "class" && (type.name === "String" || type.name === "Object") && type.typeParam === undefined)) return true;
+    if (cls !== undefined) {
+      const kindLabel = cls.isInterface ? "Das Interface" : cls.isEnum === true ? "Das Enum" : "Die abstrakte Klasse";
+      this.diagnostics.push(
+        diagAbstractInstantiation(this.currentUri, qualifierNode.span, this.currentLineIndex, kindLabel, typeToString(type), node.id),
+      );
+    } else {
+      const isTypeParam = type.kind === "class" && type.typeParam !== undefined;
+      this.diagnostics.push(
+        diagNotCreatable(this.currentUri, qualifierNode.span, this.currentLineIndex, describeType(type), isTypeParam, node.id),
+      );
+    }
+    return false;
+  }
+
+  /**
+   * The call `Class.name(...)`, `value.name(...)` or `new Class(...)` that a method reference makes
+   * for parameters of these types (JLS §15.13.1), or the messages that say why there is none.
+   */
+  private findReferencedCall(
+    node: SyntaxNode,
+    qualifier: ReferenceQualifier,
+    name: string,
+    typeArgs: string,
+    types: readonly JavaType[],
+  ): ReferencedCall | readonly Diagnostic[] {
+    const { className, source, isRaw, type: owner } = qualifier;
+    const variables = types.map((_, i) => `$${i}`);
+    const attempt = (kind: string, text: string, paramTypes: readonly JavaType[]): (ReferencedCall & { readonly isStatic: boolean }) | readonly Diagnostic[] => {
+      const code = parseGeneratedExpression(`${this.currentUri}$${kind}${types.length}:${node.id}`, text);
+      if (code === null) return [];
+      const symbolOf = (variable: string, type: JavaType): LocalVarSymbol => ({
+        name: variable, type, isFinal: true, declNodeId: node.id, span: node.span,
+      });
+      const params = variables.map((variable, i) => symbolOf(variable, paramTypes[i]!));
+      const receiver = qualifier.needsValue ? symbolOf(source, owner) : null;
+      const scope = new LexicalScope(null);
+      for (const symbol of [...params, ...(receiver === null ? [] : [receiver])]) scope.vars.set(symbol.name, symbol);
+      return this.speculate(() => {
+        const reported = this.diagnostics.length;
+        const type = this.inGeneratedCode(code, () => this.capturedOutside(code.node, this.checkOpen(code.node, scope)));
+        const problems = this.diagnostics.slice(reported);
+        if (problems.length > 0 || isErrorType(type)) return problems;
+        const symbol = this.resolvedSymbols.get(makeNodeKey(code.uri, code.node.id));
+        const isStatic = symbol?.kind === "method" ? symbol.symbol.isStatic : kind === "static";
+        return { code, params, receiver, type, isStatic };
+      }).result;
+    };
+
+    if (name === "new") {
+      if (owner.kind === "array") return types.length === 1 ? attempt("new", `new ${source.replace(/\[\s*\]/, "[$0]")}`, types) : [];
+      return attempt("new", `new ${source}${isRaw ? "<>" : ""}(${variables.join(", ")})`, types);
+    }
+    if (className === null) {
+      const call = attempt("object", `${source}.${typeArgs}${name}(${variables.join(", ")})`, types);
+      if (!("code" in call) || !call.isStatic) return call;
+      const problem = { kind: "objectForStatic", name: node.text().trim() } as const;
+      return [diagFunctionProblem(this.currentUri, node.span, this.currentLineIndex, problem, false, node.id)];
+    }
+
+    // `java.lang.Integer::sum` next to an own class `Integer` has no shorter name.
+    const isShadowed = isNumberClass(owner) && this.ownClassNames.has(typeToString(owner));
+    const asStatic =
+      owner.kind === "class" && owner.typeParam === undefined && !isShadowed
+        ? attempt("static", `${typeToString(owner)}.${typeArgs}${name}(${variables.join(", ")})`, types)
+        : [];
+    const [first] = types;
+    const receiverType = first === undefined || !isReferenceType(first) ? null : this.receiverTypeOf(owner, isRaw, first);
+    const asMethod =
+      receiverType !== null && isAssignableStrict(receiverType, first!, this.hierarchy)
+        ? attempt("method", `$0.${typeArgs}${name}(${variables.slice(1).join(", ")})`, [receiverType, ...types.slice(1)])
+        : [];
+    const isStaticCall = "code" in asStatic && asStatic.isStatic;
+    const isMethodCall = "code" in asMethod && !asMethod.isStatic;
+    // `Integer::toString` for an `Integer`: `Integer.toString(i)` or `i.toString()`? Not every static variant exists here.
+    const isAlsoStatic = isMethodCall && types.length === 1 && isWrapperType(owner) && ["hashCode", "toString"].includes(name);
+    if ((isStaticCall && isMethodCall) || isAlsoStatic) {
+      const problem = { kind: "ambiguousMethod", name: node.text().trim() } as const;
+      return [diagFunctionProblem(this.currentUri, node.span, this.currentLineIndex, problem, false, node.id)];
+    }
+    if (isStaticCall) return asStatic;
+    if (isMethodCall) return asMethod;
+    return [asMethod, asStatic].flatMap((found) => ("code" in found ? [] : found));
+  }
+
+  /** `Box::get` for a `Box<String>` means `Box<String>::get` (JLS §15.13.1). */
+  private receiverTypeOf(owner: JavaType, isRaw: boolean, first: JavaType): JavaType {
+    if (!isRaw || owner.kind !== "class" || first.kind !== "class") return owner;
+    return this.asSuper(first, owner.name) ?? owner;
+  }
+
+  /** Why a method reference has no method to call. */
+  private explainReference(
+    node: SyntaxNode,
+    name: string,
+    methods: readonly ReferencedMethod[],
+    signature: FunctionSignature,
+    problems: readonly Diagnostic[],
+  ): readonly Diagnostic[] {
+    const own = problems.find((d) => d.uri === this.currentUri);
+    if (own !== undefined) return [own];
+    const unsupported = problems.find((d) => d.category === "UNSUPPORTED_FEATURE") ?? (methods.length === 0 ? problems[0] : undefined);
+    if (unsupported !== undefined) return [this.movedTo(node, unsupported)];
+    const problem = {
+      kind: "noMethod",
+      name: node.text().trim(),
+      wanted: `(${signature.params.map(describeType).join(", ")})`,
+      method: this.displayFunction(signature),
+    } as const;
+    return [diagFunctionProblem(this.currentUri, node.span, this.currentLineIndex, problem, false, node.id)];
   }
 
   /** Finds the variant of a built-in method a call means and lets its arguments find their types. */
@@ -6805,8 +8139,15 @@ class SemanticAnalyzer {
     const typeNode = node.children().find((c) => c.kind === SyntaxKind.TypeReference);
     const argListNode = findDirectChild(node, SyntaxKind.ArgumentList);
     const argNodes = argListNode ? argListNode.children() : [];
-    const argTypes = argNodes.map((a) => this.checkExpression(a, scope));
+    return this.withArguments(node.id, argNodes, scope, (argTypes) => this.checkNewWith(node, typeNode, argNodes, argTypes));
+  }
 
+  private checkNewWith(
+    node: SyntaxNode,
+    typeNode: SyntaxNode | undefined,
+    argNodes: readonly SyntaxNode[],
+    argTypes: readonly JavaType[],
+  ): JavaType {
     if (!typeNode) return TYPE_ERROR;
     this.writtenTypeArgs(node);
     const className = this.extractTypeReferenceName(typeNode);
@@ -7203,23 +8544,21 @@ class SemanticAnalyzer {
     if (!lhsNode || !rhsNode || !opTok) return TYPE_ERROR;
 
     const lhsType = this.checkExpression(lhsNode, scope);
-    const place = this.placeOf(lhsNode) ?? lhsType;
-    const target = place.kind !== "wildcard" ? place : place.isLower && place.bound !== null ? place.bound : lhsType;
     const rhsType =
       opTok.kind === TokenKind.Assign
-        ? this.checkExpressionFor(rhsNode, target, scope)
+        ? this.checkExpressionFor(rhsNode, lhsType, scope)
         : this.checkExpression(rhsNode, scope);
     if (!this.checkMutationAllowed(lhsNode, opTok.kind === TokenKind.Assign)) return TYPE_ERROR;
 
     if (isErrorType(lhsType) || isErrorType(rhsType)) return lhsType;
 
     if (opTok.kind === TokenKind.Assign) {
-      this.requireAssignable(rhsNode, place, rhsType);
+      this.requireAssignable(rhsNode, lhsType, rhsType);
       return lhsType;
     }
 
     // Compound assignment: `+=` on String accepts any non-void value; numeric compound accepts numeric
-    const isTypeParam = lhsType.kind === "class" && lhsType.typeParam !== undefined;
+    const isTypeParam = captureOf(lhsType) !== undefined || (lhsType.kind === "class" && lhsType.typeParam !== undefined);
     // The text goes back into the variable like after a cast, so a `T` can take it unless `extends` forbids that.
     const canTakeText = isTypeParam ? this.canCast(lhsType, TYPE_STRING) : isAssignableStrict(lhsType, TYPE_STRING, this.hierarchy);
     if (opTok.kind === TokenKind.PlusAssign && (isText(lhsType) || isText(rhsType)) && canTakeText) {
@@ -7245,13 +8584,6 @@ class SemanticAnalyzer {
     return lhsType;
   }
 
-  /** What can be stored in the field or array element `node`. */
-  private placeOf(node: SyntaxNode): JavaType | undefined {
-    const place = withoutParentheses(node);
-    if (place.kind !== SyntaxKind.ArrayAccessExpr) return this.fieldPlaces.get(makeNodeKey(this.currentUri, place.id));
-    const array = this.placeOf(place.children()[0]!);
-    return array?.kind === "array" ? array.element : undefined;
-  }
 
   /** Reports a change of something that is not a variable; then the result is `false`. */
   private checkMutationAllowed(node: SyntaxNode, isPlainAssignment = false): boolean {
@@ -7297,8 +8629,8 @@ class SemanticAnalyzer {
 
     this.checkExpressionAt(cond, TYPE_BOOLEAN, scope);
     const condFlow = this.getExprFlow(cond.id);
-    const t1 = this.checkExpression(thenExpr, this.scopeInside(thenExpr, scope, condFlow.whenTrue));
-    const t2 = this.checkExpression(elseExpr, this.scopeInside(elseExpr, scope, condFlow.whenFalse));
+    const t1 = this.checkOpen(thenExpr, this.scopeInside(thenExpr, scope, condFlow.whenTrue));
+    const t2 = this.checkOpen(elseExpr, this.scopeInside(elseExpr, scope, condFlow.whenFalse));
     if (elseExpr.kind === SyntaxKind.AssignmentExpr) {
       // Java reads `a ? b : c = 1` as `(a ? b : c) = 1`.
       this.diagnostics.push(diagNotAVariable(this.currentUri, node.span, this.currentLineIndex, node.id));
@@ -7306,7 +8638,7 @@ class SemanticAnalyzer {
     }
     const branches: readonly SwitchResult[] = [{ node: thenExpr, type: t1 }, { node: elseExpr, type: t2 }];
     this.branchesOf.set(makeNodeKey(this.currentUri, node.id), branches);
-    return this.commonResultType(branches, false);
+    return this.typeOfBranches(branches, false);
   }
 
   private canCast(target: JavaType, source: JavaType): boolean {
@@ -7319,7 +8651,15 @@ class SemanticAnalyzer {
     if (!typeNode || !exprNode || exprNode === typeNode) return TYPE_ERROR;
 
     const targetType = this.resolveTypeNode(typeNode, this.currentUri, this.currentLineIndex);
-    const type = this.checkExpression(exprNode, scope);
+    const openType = this.checkOpen(exprNode, scope);
+    // A lambda expression becomes an object of the type in the parentheses (JLS §15.27.3), but not
+    // inside of `c ? a : b` or `switch`: these are on their own here (JLS §15.25, §15.28.1).
+    if (isOpenFunction(openType) && choicesOf(openType) === undefined) {
+      const fitted = this.fitToTarget(exprNode, openType, targetType);
+      this.requireAssignable(exprNode, targetType, fitted);
+      return isErrorType(fitted) ? TYPE_ERROR : targetType;
+    }
+    const type = this.withUnknownTypes(exprNode, this.settle(exprNode, openType));
     const sourceType = settledType(type);
     // `(int) smallest()` with `<T extends Comparable<T>>`: nobody knows what it compares with (JLS §5.1.10).
     const isUnknownInside =
@@ -7506,7 +8846,16 @@ class SemanticAnalyzer {
       );
     }
     this.branchesOf.set(makeNodeKey(this.currentUri, node.id), results);
-    return this.commonResultType(results, true, !isArgument(node));
+    return this.typeOfBranches(results, true, !isArgument(node));
+  }
+
+  private typeOfBranches(branches: readonly SwitchResult[], isSwitch: boolean, canShrink = true): JavaType {
+    const type = this.commonResultType(branches, isSwitch, canShrink);
+    // Nothing the place could still say matters for them.
+    if (choicesOf(type) === undefined) {
+      for (const b of branches) isErrorType(type) ? this.fitToTarget(b.node, b.type, TYPE_ERROR) : this.settle(b.node, b.type);
+    }
+    return type;
   }
 
   private isExhaustive(rules: readonly SyntaxNode[], selectorType: JavaType): boolean {
@@ -7600,6 +8949,7 @@ class SemanticAnalyzer {
    * because it names `label` or because it has no label and is not in a nested loop or `switch`.
    */
   private jumpsTo(node: SyntaxNode, keyword: "break" | "continue", label: string | null, onlyLabeled = false): boolean {
+    if (node.kind === SyntaxKind.LambdaExpr) return false;
     if (node.kind === (keyword === "break" ? SyntaxKind.BreakStmt : SyntaxKind.ContinueStmt)) {
       const labelTok = findDirectToken(node, TokenKind.Identifier);
       return labelTok === null ? !onlyLabeled : labelTok.text === label;

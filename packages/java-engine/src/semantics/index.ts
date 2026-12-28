@@ -49,6 +49,7 @@ export {
   unaryNumericPromotion,
   unboxedType,
   upperBound,
+  withoutCaptures,
   WRAPPER_TYPES,
   isNumberClass,
   numberClassNamed,
@@ -95,8 +96,12 @@ export {
   withQualifiedNames,
 } from "./java-throwables.js";
 
-export { INTERFACES_URI, isJavaInterface, JAVA_INTERFACES, type JavaInterfaceName } from "./java-interfaces.js";
+export { INTERFACES_URI, isJavaInterface, JAVA_INTERFACES, libraryInterfaceNames, type JavaInterfaceName } from "./java-interfaces.js";
 
+export { capturesOf } from "./captured-variables.js";
+
+export { lambdaParameters } from "./function-syntax.js";
+export { functionInterfaceHeaders, usesFunctions } from "./java-functions.js";
 export type { ConstantValue } from "./constant-expressions.js";
 
 export { hasBody, MethodResolver } from "./method-resolution.js";
@@ -110,6 +115,7 @@ export {
   type ConstructorSymbol,
   type EnumConstantSymbol,
   type FieldSymbol,
+  type FunctionSymbol,
   type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,

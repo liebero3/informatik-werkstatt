@@ -558,4 +558,31 @@ public class Main {
     expect(vm.getLocalRegisterValues(5)).toEqual([]);
     expect(vm.getLocalRegisterValues(1.5)).toEqual([]);
   });
+
+  it("draws a function only where something visible refers to it", () => {
+    const source = `
+class Knopf {
+  Runnable aktion;
+  Knopf(Runnable aktion) { this.aktion = aktion; }
+}
+public class Main {
+  static java.util.function.IntSupplier fest = () -> 1;
+  public static void main(String[] args) {
+    int[] zaehler = {0};
+    Knopf k = new Knopf(() -> zaehler[0]++);
+    new java.util.ArrayList<String>().forEach(s -> { });
+    k.aktion.run();
+  }
+}`;
+    const res = compileAndRunJavaWithStdlib(source, { debug: true });
+    expect(res.exitStatus).toBe("ok");
+    const snap = stepBackIntoMain(res.vm!, res.artifact!, res.readString);
+    const functions = snap.objects.filter((o) => o.kind === "function");
+    expect(functions.map((o) => [o.className, o.fields.map((f) => f.name)])).toEqual([
+      ["Funktion (Zeile 7)", []],
+      ["Funktion (Zeile 10)", ["zaehler"]],
+    ]);
+    expect(snap.objects.map((o) => o.className).join(" ")).not.toContain("$");
+    expect(detectPointerIncidents(null, snap)).toEqual([]);
+  });
 });
