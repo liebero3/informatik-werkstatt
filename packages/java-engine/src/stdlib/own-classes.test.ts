@@ -84,6 +84,9 @@ const MODULES = LIBRARY.map(({ source }) => {
   const types = declarationsOf(source);
   return { name: types[0]!.name, source, innerNames: types.filter(({ enclosing }) => enclosing.length > 0).map((type) => type.name) };
 });
+/** The class as learners can write it: `Collection` and `Map` need methods the workshop does not have. */
+const asOwnClass = (source: string): string =>
+  source.replace(/^public /, "").replace(/^(class ArrayList<E> implements) Collection</, "$1 Iterable<").replace(/^(class HashMap<K, V>) implements Map<K, V>/, "$1");
 /** Modules whose code names the class. */
 const usersOf = (name: string) =>
   MODULES.filter((m) => m.name !== name && !NEVER_OWN.has(m.name) && new RegExp(`\\b${name}\\b`).test(m.source)).map((m) => m.name);
@@ -111,7 +114,7 @@ describe("own classes instead of or next to those of the library", { timeout: 60
   it("knows a program for every class of the library", () => {
     expect(MODULES.map((m) => m.name).sort()).toEqual(Object.keys(USES).sort());
     expect(MODULES.flatMap((m) => m.innerNames)).toEqual(
-      expect.arrayContaining(["ListNode", "StackNode", "QueueNode", "BTNode", "BSTNode", "MapEntry"]),
+      expect.arrayContaining(["ListNode", "StackNode", "QueueNode", "BTNode", "BSTNode", "$MapNode", "$ArrayListIterator"]),
     );
   });
 
@@ -125,7 +128,7 @@ describe("own classes instead of or next to those of the library", { timeout: 60
   for (const { name, source, innerNames } of MODULES.filter((m) => !NEVER_OWN.has(m.name))) {
     const use = USES[name]!;
     const users = usersOf(name);
-    const copy = source.replace(/^public /, "");
+    const copy = asOwnClass(source);
 
     it(`${name}: a complete copy works like the class of the library`, () => {
       expect(run(copy, [use])).toBe(run("", [use]));
@@ -172,7 +175,7 @@ describe("own classes instead of or next to those of the library", { timeout: 60
     }
   }
 
-  const copyOf = (name: string): string => MODULES.find((m) => m.name === name)!.source.replace(/^public /, "");
+  const copyOf = (name: string): string => asOwnClass(MODULES.find((m) => m.name === name)!.source);
   const SMALL = (name: string): string => `class ${name} { int other; }`;
 
   it("lets several copies work together", () => {
@@ -219,6 +222,22 @@ describe("own classes instead of or next to those of the library", { timeout: 60
     );
   });
 
+  it("checks for the Executable of the library what a generic method gives assertThrows", () => {
+    const own = "class Executable { int x = 1; }";
+    for (const [value, name] of [["new Executable()", "class Executable"], ['"hello"', "class java.lang.String"]] as const) {
+      for (const method of ["assertThrows", "assertThrowsExactly"]) {
+        const body = `try { Assertions.${method}(RuntimeException.class, Giver.give(${value})); } catch (ClassCastException e) { System.out.print(e.getMessage()); }`;
+        expect(run(own, [{ classes: "class Giver { static <T> T give(Object o) { return (T) o; } }", body }])).toContain(
+          `${name} cannot be cast to class org.junit.jupiter.api.function.Executable`,
+        );
+      }
+    }
+  });
+
+  it("says that the workshop lacks a variant next to an own class of the same name", () => {
+    expect(run("class InputStream { int x = 1; }", [{ body: `Scanner s = new Scanner(System.in, "UTF-8");` }])).toContain("unterstützt 'new Scanner' nicht mit diesen Angaben");
+  });
+
   it("names a class of the library with its package next to an own class of the same name", () => {
     const own = "class ArrayList { int x = 1; }";
     const keys = `HashMap<String, Integer> map = new HashMap<>(); Object keys = map.keys();`;
@@ -228,7 +247,20 @@ describe("own classes instead of or next to those of the library", { timeout: 60
         "class java.util.ArrayList cannot be cast to class ArrayList (java.util.ArrayList is in module java.base of loader 'bootstrap'; ArrayList is in unnamed module of loader 'app')\n" +
         "d != java.util.ArrayList\n",
     );
-    expect(run(own, [{ body: `${keys} ArrayList l = map.keys();` }])).toContain("'java.util.ArrayList' passt nicht zu erwartetem Typ 'ArrayList'");
+    expect(run(own, [{ body: `${keys} ArrayList l = map.keys();` }])).toContain("'java.util.ArrayList<String>' passt nicht zu erwartetem Typ 'ArrayList'");
+  });
+
+  it("keeps the interfaces of the library apart from own classes with their names", () => {
+    const loops: Use = {
+      body: `ArrayList<String> l = new ArrayList<>(); l.add("a"); for (String s : l) { System.out.print(s); }
+        HashMap<String, Integer> m = new HashMap<>(); m.put("b", 1); for (String k : m.keySet()) { System.out.print(k); }
+        for (int v : m.values()) { System.out.print(v); } for (var e : m.entrySet()) { System.out.print(e.getKey() + e + "c".compareTo("b")); }`,
+    };
+    const names = ["Comparable", "Iterable", "Iterator", "Collection", "Set", "Map", "Entry"];
+    for (const name of [...names, names.join(" { int x = 4; } class ")]) {
+      const own = `class ${name} { int x = 4; }`;
+      expect(run(own, [loops, { body: `System.out.print(new ${name.split(" ")[0]}().x);` }]), own).toBe("ab1bb=114");
+    }
   });
 
   it("fits the library to a program without a class", () => {

@@ -1231,6 +1231,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
           },
         ],
       ],
+      ["a file from an older version", [{ path: "automaton.json", content: "{}\n" }]],
     ])("gives no verdict before learners save an automaton of their own: %s", async (_, files) => {
       const ws = await open(student, await create(files, { moduleKind: "automata" }));
       expect(await grade(student, ws.id)).toMatchObject({
@@ -1240,6 +1241,30 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         totalTests: 0,
         summary: expect.stringContaining("noch keinen eigenen Automaten") as string,
       });
+    });
+
+    it.each([
+      ["automata", "automaton.json", { schema: "oide.automata.v1", states: [], transitions: [] }],
+      ["blocks", "blocks.json", { schema: "oide.blocks.v1", fibers: [{ blocks: [] }] }],
+    ])("starts %s tasks and exams without starter files empty", async (moduleKind, path, empty) => {
+      const ws = await open(student, await create([], { moduleKind }));
+      expect(JSON.parse(fileOf(ws, path).content)).toMatchObject(empty);
+
+      const exam = await call(teacher, "POST", `/courses/${courseId}/exams`, {
+        title: "Klausur",
+        moduleKind,
+        startCode: "4821",
+        durationMinutes: 45,
+      });
+      expect(exam.statusCode, exam.body).toBe(201);
+      const { id } = exam.json() as { id: string };
+      await call(teacher, "POST", `/exams/${id}/state`, { state: "running" });
+      const entered = await call(student, "POST", `/exams/${id}/enter`, { startCode: "4821" });
+      expect(entered.statusCode, entered.body).toBe(200);
+      const { workspaceId } = entered.json() as { workspaceId: string };
+      expect(rows(workspaceId).map((row) => [row.path, row.content_text])).toEqual([
+        [path, fileOf(ws, path).content],
+      ]);
     });
 
     it("grades the main program if a level or a text is open", async () => {
@@ -1606,6 +1631,24 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         expect(await read()).toEqual({ ...expected, [fresh]: changed.content });
       },
     );
+
+    it.each([
+      ["automata", "automaton.json", "readonly", '{"schema":"oide.automata.v1"}'],
+      ["automata", "automaton.json", "hidden", '{"wordTests":[{"word":"a","expected":true}]}'],
+      ["blocks", "blocks.json", "readonly", blocks("fest")],
+      ["blocks", "blocks.json", "hidden", '{"expectedStdout":"fest"}'],
+    ] as const)("rescues no empty %s file from an older version (%s, %s)", async (...test) => {
+      const [moduleKind, path, mode, content] = test;
+      const id = await create([], { moduleKind });
+      const ws = await open(student, id);
+      expect((await save(student, ws, path, "{}\n")).statusCode).toBe(200);
+      const fresh = { path: "aufgabe.json", content: "" };
+      await change(id, [{ path, content, mode }, fresh]);
+      expect(contents(await open(student, id))).toEqual({
+        ...(mode === "readonly" ? { [path]: content } : {}),
+        "aufgabe.json": "",
+      });
+    });
 
     it("adds nothing for learners who still have a program of their own", async () => {
       const main = { path: "main.py", content: "" };

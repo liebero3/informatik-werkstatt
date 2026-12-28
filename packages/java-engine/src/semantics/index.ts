@@ -4,46 +4,59 @@
 
 export {
   TYPE_BOOLEAN,
+  TYPE_BYTE,
   TYPE_CHAR,
+  TYPE_SHORT,
   TYPE_DOUBLE,
   TYPE_ERROR,
   TYPE_INT,
   TYPE_INTEGER,
   TYPE_LONG,
   TYPE_NULL,
+  TYPE_NUMBER,
   TYPE_OBJECT,
   TYPE_STRING,
   TYPE_VOID,
   binaryNumericPromotion,
   canCast,
-  computeCallMatchCost,
+  boxedType,
+  describeType,
+  erasedType,
   isAssignable,
   isAssignableStrict,
   isBooleanType,
   isCharArrayType,
   isErrorType,
-  isIntegerType,
   isIntegralType,
+  isNumberType,
   isNumericType,
-  isParamsApplicable,
-  isParamsApplicableStrict,
   isParamsMoreSpecific,
   isReferenceType,
   isStringType,
   isVoidType,
+  isWrapperType,
   makeArrayType,
   makeClassType,
+  sameType,
   allTypesOf,
   isClassItself,
-  runtimeType,
   typeWithMembersOf,
+  withoutInterfaces,
   substituteTypeParams,
   typeToString,
   typesEqual,
+  typeParamName,
   unaryNumericPromotion,
+  unboxedType,
+  upperBound,
+  WRAPPER_TYPES,
+  isNumberClass,
+  numberClassNamed,
+  typeIdentity,
+  type ClassType,
   type JavaType,
   type PrimitiveName,
-  type SubtypePredicate,
+  type TypeRelations,
 } from "./types.js";
 
 export {
@@ -51,6 +64,7 @@ export {
   diagBreakContinueOutsideLoop,
   diagCannotExtendFinal,
   diagCyclicInheritance,
+  diagCyclicTypeParameter,
   diagDuplicateDeclaration,
   diagFinalMutation,
   diagMissingReturn,
@@ -70,7 +84,18 @@ export {
 export { catchTypeNodes } from "./checked-exceptions.js";
 export { findDeclaredTypes } from "./declared-types.js";
 
-export { displayThrowableName, qualifiedLibraryName, throwableClassName, usesAssertThrows, usesExceptions, withLibraryNames, withQualifiedThrowables } from "./java-throwables.js";
+export { libraryConstantsOf } from "./constants.js";
+export {
+  displayThrowableName,
+  qualifiedLibraryName,
+  throwableClassName,
+  usesAssertThrows,
+  usesExceptions,
+  withLibraryNames,
+  withQualifiedNames,
+} from "./java-throwables.js";
+
+export { INTERFACES_URI, isJavaInterface, JAVA_INTERFACES, type JavaInterfaceName } from "./java-interfaces.js";
 
 export type { ConstantValue } from "./constant-expressions.js";
 
@@ -88,6 +113,7 @@ export {
   type InitializerSymbol,
   type LocalVarSymbol,
   type MethodSymbol,
+  type PackedArguments,
   type ParameterSymbol,
   type ParsedFileUnit,
   type ResolvedSymbol,
@@ -96,3 +122,4 @@ export {
   type SyntheticMethodKind,
   type TypeParamSymbol,
 } from "./analyzer.js";
+export { JUNIT_RUNNER_URI } from "./library-files.js";

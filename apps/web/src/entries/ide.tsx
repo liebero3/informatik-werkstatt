@@ -5552,6 +5552,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             key={programKey}
             source={source}
             theme={theme}
+            examMode={isExamMode}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined

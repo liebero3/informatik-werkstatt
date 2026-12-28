@@ -12,6 +12,11 @@ export interface SandboxFile {
 export interface SandboxRenderMessage {
   readonly type: "render";
   readonly entryHtml?: string;
+  /**
+   * Source text of a function that takes the run id and reports what happens in the page.
+   * Missing if the IDE was opened before an update: the page is shown, but reports nothing.
+   */
+  readonly bridge?: string;
   readonly files: readonly SandboxFile[];
 }
 
@@ -19,6 +24,22 @@ const isStr = (v: unknown): v is string => typeof v === "string";
 
 export function normalizeSandboxPath(rawPath: string): string {
   return rawPath.replace(/^\.?\//, "");
+}
+
+/** Stands for the project folder. The CSP blocks it, so missing files are reported. */
+const PROJECT_URL = "https://projekt.invalid/";
+
+/**
+ * Path of the project file that `ref` means in the file `from`; `null` for other addresses.
+ * Special characters are written as in a URL, for example `a%20b.svg`.
+ */
+export function resolveProjectPath(ref: string, from: string): string | null {
+  try {
+    const u = new URL(ref, PROJECT_URL + from);
+    return u.href.startsWith(PROJECT_URL) ? u.pathname.slice(1) : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -49,59 +70,92 @@ export function serializeJsonForScript(value: unknown): string {
 /**
  * Compiles a virtual multi-file web project into a self-contained `srcdoc` HTML string
  * without `blob:` URLs (which fail with `blob:null/...` inside opaque-origin sandbox iframes).
+ * Every file becomes a `data:` URL of its own and nothing here adds a line break to the page.
+ * This keeps the line numbers in error messages right and lets `defer` work.
  */
 export function buildSandboxSrcdoc(
   msg: SandboxRenderMessage,
-  bridge: string,
+  runId: number,
 ): {
   readonly html: string;
   readonly entryHtml: string;
   readonly urlMap: Record<string, string>;
 } {
   const entryHtml = normalizeSandboxPath(msg.entryHtml ?? "index.html");
-  const imp: Record<string, string> = {};
-  const urlMap: Record<string, string> = {};
-  const re = (s: string) => new RegExp(s, "gi");
-  const escTag = (s: string) => s.replace(re("</(style|script)"), "<\\/$1");
-  let hasImp = 0;
-  let html = "";
-  for (const f of msg.files) {
-    if (normalizeSandboxPath(f.path) === entryHtml) html = f.content;
-  }
+  const imports: Record<string, string> = {};
+  const urls = new Map<string | null, string>();
+  // Messages show addresses within the project as plain paths.
+  const urlMap: Record<string, string> = { [PROJECT_URL]: "" };
+  // Without "./", the start of "Aufgabe: app.js" would be a protocol like "https:".
+  const pathOf = (path: string) => resolveProjectPath("./" + path, "");
+  const addUrl = (path: string, type: string, text: string): string => {
+    const u = `data:${type};charset=utf-8,${encodeURIComponent(text).replace(/'/g, "%27")}`;
+    urlMap[u] = path;
+    return u;
+  };
+  /**
+   * Puts in the files that are named directly after `src=` or `href=`, also by JavaScript.
+   * Relative imports do not work in `data:` modules, so they become absolute addresses, which the
+   * importmap contains for every existing file.
+   */
+  const embed = (text: string, from: string): string =>
+    text
+      .replace(
+        /\b((?:from|import\s*\(?)\s*["'`])((?:\.\.?\/)+|\/(?!\/))/g,
+        (_, start: string, folder: string) => start + new URL(folder, PROJECT_URL + from).href,
+      )
+      .replace(
+        // Skips the `href` of links, which the bridge handles: in a single tag and within JavaScript.
+        // The limit keeps this fast in long scripts.
+        /(\b(?:src|(?<!^<a(?:rea)?\s[^]{0,999}|<a(?:rea)?\s[^>]{0,999})href)\s*=\s*)(?:(\\?["'`])(.*?)\2|([^\s"'`>]+))/gi,
+        (all, start: string, quote = "", quoted?: string, bare?: string) => {
+          const u = urls.get(resolveProjectPath(quoted ?? bare!, entryHtml));
+          return u ? start + quote + u + quote : all;
+        },
+      );
 
+  let page = "";
+  const scripts: [path: string, content: string][] = [];
   for (const f of msg.files) {
     const p = normalizeSandboxPath(f.path);
-    if (p === entryHtml) continue;
     const c = f.content;
-    const sp = p.replace(/["<>]/g, "");
-    const q = `["'](?:\\./)?${p.replace(/\W/g, "\\$&")}["']`;
-
-    if (/\.css$/i.test(p)) {
-      html = html.replace(re(`<link[^>]+href=${q}[^>]*>`), (t) =>
-        /stylesheet/i.test(t) ? `<style data-oide-file="${sp}">${escTag(c)}</style>` : t,
-      );
-    } else {
-      const isJs = /\.m?js$/i.test(p);
-      const u = `data:${isJs ? "text/javascript" : f.mimeType.replace(/;.*/, "")};charset=utf-8,${encodeURIComponent(c)}`;
-      urlMap[u] = p;
-      if (isJs) {
-        hasImp = 1;
-        imp[`./${p}`] = u;
-        html = html.replace(
-          re(`<script([^>]*\\s)src=${q}([^>]*)>[^<]*<\\/script>`),
-          (_, a: string, b: string) => `<script${a}${b}>${escTag(c)}\n//# sourceURL=${sp}</script>`,
-        );
-      } else {
-        html = html.replace(re(`((src|href)=)${q}`), (_, a: string) => `${a}"${u}"`);
-      }
-    }
+    if (p === entryHtml) page = c;
+    else if (/\.m?js$/i.test(p)) scripts.push([p, c]);
+    // Links to pages are handled by the bridge.
+    else if (!/\.html?$/i.test(p))
+      urls.set(pathOf(p), addUrl(p, /\.css$/i.test(p) ? "text/css" : f.mimeType, c));
+  }
+  // Scripts can name the files collected so far, wherever these are in the list. Therefore all of
+  // them are converted before the first one is added.
+  for (const [path, u] of scripts.map(([p, c]) => [
+    pathOf(p),
+    addUrl(p, "text/javascript", `${embed(c, p)}\n//# sourceURL=${p}`),
+  ]) as [string, string][]) {
+    imports[PROJECT_URL + path] = u;
+    urls.set(path, u);
   }
 
+  // Only scripts and tags are changed, not the text of the page.
+  const html = page
+    .split(/(<script\b[^]*?<\/script)/i)
+    .map((part, i) =>
+      i % 2
+        ? // `crossorigin`: browsers may hide the details of errors in cross-origin scripts.
+          embed(part, entryHtml).replace(/^<script\s/i, "$&crossorigin ")
+        : part.replace(/<[a-z](?:"[^"]*"|'[^']*'|[^"'>])*>/gi, (tag) => embed(tag, entryHtml)),
+    )
+    .join("");
+
   const inj =
-    (hasImp ? `<script type="importmap">${serializeJsonForScript({ imports: imp })}</script>` : "") +
-    bridge;
-  const next = html.replace(/<head(\s[^>]*)?>/i, (m) => m + inj);
-  return { html: next === html ? inj + html : next, entryHtml, urlMap };
+    `<script type="importmap">${serializeJsonForScript({ imports })}</script>` +
+    `<script src="data:text/javascript,${encodeURIComponent(`(${msg.bridge})?.(${runId})`)}"></script>`;
+  return {
+    // Browsers put scripts before `<html>` into the head. Before the doctype, they would switch the
+    // page to quirks mode.
+    html: html.replace(/^(\s|<!--[^]*?-->)*(<!doctype[^>]*>)?/i, (start) => start + inj),
+    entryHtml,
+    urlMap,
+  };
 }
 
 export function isValidSandboxInitEvent(
@@ -128,7 +182,7 @@ export function isValidSandboxRenderMessage(data: unknown): data is SandboxRende
   return (
     o?.["type"] === "render" &&
     Array.isArray(o["files"]) &&
-    (o["entryHtml"] == null || isStr(o["entryHtml"])) &&
+    [o["bridge"], o["entryHtml"]].every((v) => v == null || isStr(v)) &&
     o["files"].every(
       (f: Record<string, unknown> | null) =>
         !!f?.["path"] && [f["path"], f["mimeType"], f["content"]].every(isStr),

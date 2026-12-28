@@ -75,6 +75,32 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
     },
   ],
   [
+    "Byte",
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue longValue
+        shortValue
+      `),
+      ofClass: names(`
+        compare compareUnsigned decode hashCode parseByte toString toUnsignedInt
+        toUnsignedLong valueOf
+      `),
+    },
+  ],
+  [
+    "Short",
+    {
+      ofObjects: names(`
+        byteValue compareTo describeConstable doubleValue floatValue intValue longValue
+        shortValue
+      `),
+      ofClass: names(`
+        compare compareUnsigned decode hashCode parseShort reverseBytes toString
+        toUnsignedInt toUnsignedLong valueOf
+      `),
+    },
+  ],
+  [
     "Integer",
     {
       ofObjects: names(`
@@ -117,6 +143,27 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
         compare doubleToLongBits doubleToRawLongBits hashCode isFinite isInfinite isNaN
         longBitsToDouble max min parseDouble sum toHexString toString valueOf
       `),
+    },
+  ],
+  [
+    "Boolean",
+    {
+      ofObjects: names(`
+        booleanValue compareTo describeConstable
+      `),
+      ofClass: names(`
+        compare getBoolean hashCode logicalAnd logicalOr logicalXor parseBoolean
+        toString valueOf
+      `),
+    },
+  ],
+  [
+    "Number",
+    {
+      ofObjects: names(`
+        byteValue doubleValue floatValue intValue longValue shortValue
+      `),
+      ofClass: names(""),
     },
   ],
   [
@@ -187,6 +234,64 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
       `),
       ofClass: names(`
         newHashMap
+      `),
+    },
+  ],
+  [
+    "Comparable",
+    { ofObjects: names("compareTo"), ofClass: names("") },
+  ],
+  [
+    "Iterable",
+    { ofObjects: names("forEach iterator spliterator"), ofClass: names("") },
+  ],
+  [
+    "Iterator",
+    { ofObjects: names("forEachRemaining hasNext next remove"), ofClass: names("") },
+  ],
+  [
+    "Collection",
+    {
+      ofObjects: names(`
+        add addAll clear contains containsAll forEach isEmpty iterator parallelStream
+        remove removeAll removeIf retainAll size spliterator stream toArray
+      `),
+      ofClass: names(""),
+    },
+  ],
+  [
+    "Set",
+    {
+      ofObjects: names(`
+        add addAll clear contains containsAll forEach isEmpty iterator parallelStream
+        remove removeAll removeIf retainAll size spliterator stream toArray
+      `),
+      ofClass: names(`
+        copyOf of
+      `),
+    },
+  ],
+  [
+    "Map",
+    {
+      ofObjects: names(`
+        clear compute computeIfAbsent computeIfPresent containsKey containsValue
+        entrySet forEach get getOrDefault isEmpty keySet merge put putAll putIfAbsent
+        remove replace replaceAll size values
+      `),
+      ofClass: names(`
+        copyOf entry of ofEntries
+      `),
+    },
+  ],
+  [
+    "Entry",
+    {
+      ofObjects: names(`
+        getKey getValue setValue
+      `),
+      ofClass: names(`
+        comparingByKey comparingByValue copyOf
       `),
     },
   ],
@@ -394,11 +499,7 @@ const CLASSES_BY_PACKAGE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 
 /** Primitive types to use instead of wrapper classes that cannot be used as a type here. */
 const PRIMITIVE_BY_WRAPPER: ReadonlyMap<string, string> = new Map([
-  ["Boolean", "boolean"],
-  ["Byte", "int"],
-  ["Character", "char"],
   ["Float", "double"],
-  ["Short", "int"],
 ]);
 
 /** Whether Java's class `className` has a public method `methodName` of its own. */
