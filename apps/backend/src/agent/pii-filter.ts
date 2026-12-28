@@ -248,7 +248,13 @@ export class NameIndex {
           start: match.index,
           end: match.index + match[0].length,
           person: this.accounts.get(match[0].toLowerCase()) ?? 0,
-        })).filter(({ start, person }) => person !== 0 && !isEscapeLetter(text, start));
+        })).filter(
+          ({ start, person }) =>
+            person !== 0 &&
+            !isEscapeLetter(text, start) &&
+            // The n in "\nanna.a" is no part of the account, but that in `C:\nina.kern` is.
+            (!/[\p{L}\p{N}]/u.test(text.charAt(start - 1)) || isEscapeLetter(text, start - 1)),
+        );
   }
 
   /** `length` is shorter than the word in "Annas Lösung". */
@@ -297,7 +303,7 @@ export class NameIndex {
       // "annaschmidt.py", "SchmidtAnna", "annaberg"; shorter ones may be words ("Al So").
       for (const last of [...familyParts, familyParts.join(""), family.join("")]) {
         for (const first of [...givenParts, given.join("")]) {
-          if (last.length > 1 && first.length + last.length >= 6) {
+          if (first.length > 1 && last.length > 1 && first.length + last.length >= 6) {
             this.addName(person.id, first + last, "given");
             this.addName(person.id, last + first, "given");
           }
@@ -366,18 +372,18 @@ export class NameIndex {
   }
 }
 
-/** No first name, but a course or a class: "10b", "GK1", "Grundkurs". */
-const COURSE_RE = /\p{N}|(?:kurs|klasse|stufe|jahrgang|^jg\.?)$/iu;
+/** No first name, but a class, a course or a role: "Ana López, Klasse 10b", "Ana López, EF". */
+const NO_FIRST_NAME_RE =
+  /\p{N}|(?:kurs|klasse|stufe|jahrgang)$|^(?:jg\.?|ef|gk|lk|gast|lehrkraft|lehrer(?:in)?|sch(?:ü|ue)ler(?:in)?|lernende[rn]?|student(?:in)?|teacher)$/iu;
 
 function readDisplayName(displayName: string): { readonly given: string; readonly family: string } {
-  const [front = "", ...more] = displayName.normalize("NFC").replace(/\([^()]*\)/g, " ").split(",");
+  const [front = "", behindComma = ""] = displayName.normalize("NFC").replace(/\([^()]*\)/g, " ").split(",");
   const name = withoutTitle(front);
   const words = name.split(/\s+/).filter((word) => lettersIn(word).length > 0);
-  // "García López, Ana", but not "Ana López, Klasse 10b", "Ana López, EF" and "Ana López, Lehrerin"
-  const firstNames = more
-    .flatMap((part) => withoutTitle(part).split(/\s+/))
-    .filter((word) => lettersIn(word).length > 0 && !COURSE_RE.test(word))
-    .filter((word) => words.length < 2 || !(isGeneric(word) || /^\p{Lu}{2}$/u.test(word)));
+  // "García López, Ana"
+  const firstNames = withoutTitle(behindComma)
+    .split(/\s+/)
+    .filter((word) => lettersIn(word).length > 0 && !NO_FIRST_NAME_RE.test(word));
   if (firstNames.length > 0) {
     return { given: firstNames.join(" "), family: name };
   }
@@ -776,11 +782,10 @@ export class SubmissionPseudonymizer {
       let address = /@.+\./.test(stem) ? stem : match[0];
       const end = match.index + address.length;
       // In "\nanna@schule.example" the n belongs to the backslash.
-      if (
-        isEscapeLetter(text, match.index) &&
-        address.charAt(1) !== "@" &&
-        this.index.personByAddress(address) === undefined
-      ) {
+      if (isEscapeLetter(text, match.index) && this.index.personByAddress(address) === undefined) {
+        if (address.charAt(1) === "@") {
+          continue; // "\n@app.route"
+        }
         address = address.slice(1);
       }
       const person = this.personOfAddress(address);
@@ -873,6 +878,8 @@ export class SubmissionPseudonymizer {
     if (
       other === undefined ||
       !/^\p{Lu}\p{M}*$/u.test(other.raw) ||
+      // The class "10A"
+      /\p{N}/u.test(text.charAt(other.start - 1) + text.charAt(other.end)) ||
       !this.index.isInitial(other.raw, entry) ||
       (step === 1 && word.nameEnd !== word.end)
     ) {

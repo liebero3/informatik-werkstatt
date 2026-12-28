@@ -1090,6 +1090,13 @@ describe("pseudonymising submissions", () => {
     }
     expect(show("Bauer, A.", "A. Bauer, bauer")).toBe("Nachname1, bauer");
     expect(show("Anna Bauer, Lehrerin", "anna, Lehrerin")).toBe("person1, Lehrerin");
+    expect(show("Klein, Bo, EF", "Bo Klein, EF; E. Klein")).toBe("Person1 Nachname1, EF; E. Nachname1");
+    expect(show("Bauer, Anna, Lehrerin", "Lehrerin Bauer; L. Bauer")).toBe("Lehrerin Nachname1; L. Nachname1");
+    for (const name of ["Klein, E.", "E. Klein"]) {
+      expect(show(name, "int kleineZahl = 1; // kleine Lösung, kleines Haus")).toBe(
+        "int kleineZahl = 1; // kleine Lösung, kleines Haus",
+      );
+    }
     expect(show("Frau von Berg", "Lösung von Berg, berg")).toBe("Lösung von Nachname1, berg");
     expect(show("Frau Klein-Schmidt", `${code} Klein-Schmidt`)).toBe(`${code} Nachname1-Nachname1`);
     expect(show("Anna Klein-Schmidt", `${code} Klein, anna`)).toBe(`${code} Nachname1, person1`);
@@ -1105,6 +1112,8 @@ describe("pseudonymising submissions", () => {
       ["Lukas", "Herr", "Lukas Herr", "Herr, Lukas"],
       ["Anna", "Frau", "Frau, Anna"],
       ["Lea", "von Berg", "Lea von Berg", "von Berg, Lea"],
+      ["Dev", "von Berg", "Dev von Berg", "von Berg, Dev"],
+      ["Bo", "García López", "GARCÍA LÓPEZ, BO"],
       ["Anna-Lena", "Klein-Schmidt", "Anna-Lena Klein-Schmidt", "Klein-Schmidt, Anna-Lena"],
       ["Tim", "García López", "García López, Tim", "García López, Tim, 10a"],
       ["Dev", "O'Neil", "Dev O'Neil", "O'Neil, Dev"],
@@ -1122,6 +1131,22 @@ describe("pseudonymising submissions", () => {
         expect(shown([person(1, "", "", { username: "k", display_name })]), display_name).toBe(expected);
       }
     }
+  });
+
+  it("keeps escape sequences in front of an annotation and classes such as 10A", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Ina", "Kern", { username: "ina.kern" }), person(3, "Tina", "Kern", { username: "tina" })];
+    for (const [content, shown] of [
+      ['s = "a\\n@app.route()"', 's = "a\\n@app.route()"'],
+      ['String s = "a\\t@media.print";', 'String s = "a\\t@media.print";'],
+      ["// 10A Bauer, Anna B2", "// 10A Nachname1, Person1 B2"],
+      ['r"C:\\tina.kern\\a.py"', 'r"C:\\person2.nachname2\\a.py"'],
+      ['"Hallo\\nina.kern"', '"Hallo\\nperson2"'],
+      ['"Hallo\\nina.kern@web.example"', '"Hallo\\nperson2@example.invalid"'],
+    ] as const) {
+      expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
+    }
+    const project = JSON.stringify({ files: [{ path: "a.js", content: 'const s = "a\\n@media.print";' }] });
+    expect(redactAll([{ path: "project.web.json", content: project }], 1, people)[0]!.content).toBe(project);
   });
 
   it("finds names in other scripts", () => {
