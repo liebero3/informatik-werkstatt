@@ -9,9 +9,9 @@
  * - Parent-side `SIGKILL` wall-clock + `VmRSS` memory + stdout/stderr watchdogs
  *
  * Reads a single JSON `NonSqliteGradeRequest` from `stdin` (capped at 2 MiB),
- * executes the requested engine (`java`, `python`, `blocks`, `automata`),
- * redacts all `hidden: true` test details, writes one compact JSON response to `stdout`,
- * and exits cleanly.
+ * reports the start with an empty line, executes the requested engine (`java`, `python`,
+ * `blocks`, `automata`), redacts all `hidden: true` test details, writes one compact JSON
+ * response to `stdout`, and exits cleanly.
  */
 
 import {
@@ -948,6 +948,10 @@ async function main(): Promise<void> {
     if (typeof rawEngine === "string" && KNOWN_ENGINES.has(rawEngine)) {
       parsedEngine = rawEngine as GraderEngine;
     }
+
+    // The first output starts the run limit of the parent (see `watchTimeLimits`), so it comes
+    // before any code of learners is touched. The empty line does not disturb the JSON result.
+    await new Promise<void>((resolve) => process.stdout.write("\n", () => resolve()));
 
     let response: UnifiedGradeResponse;
     switch (request.engine) {

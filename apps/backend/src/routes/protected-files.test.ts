@@ -190,9 +190,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
   const hiddenRows = (wsId: string) => rows(wsId).filter((row) => row.is_hidden_test === 1);
 
   const grade = async (account: Account, wsId: string, payload: Record<string, unknown> = {}) => {
-    // The longest limit: the test machine may be busy.
-    const body = { timeoutMs: 5_000, ...payload };
-    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, body);
+    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, payload);
     expect(res.statusCode, res.body).toBe(200);
     return res.json() as {
       passed: boolean;
@@ -211,6 +209,8 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         OIDE_DEV_AUTH_ENABLED: "true",
         OIDE_LOG_LEVEL: "silent",
       }),
+      // The longest limit: the test machine may be busy.
+      { graderRoutes: { graderOptions: { defaultTimeoutMs: 5_000 } } },
     );
     await backend.app.ready();
     teacher = await login("lehrkraft", "teacher");
@@ -682,7 +682,6 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         // Own names are only refused if they are visibly taken.
         expect(created.files.some((f) => f.path === own)).toBe(own !== "Hinweis.txt");
         const graded = await call(student, "POST", `/workspaces/${created.id}/grade`, {
-          timeoutMs: 5_000,
           expectedStdout: "",
         });
         expect((graded.json() as { passed?: boolean }).passed ?? false).toBe(false);
@@ -1096,7 +1095,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         { ...hidden, mode: "hidden" },
       ]);
       const ws = await open(student, id);
-      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, { timeoutMs: 5_000 });
+      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, {});
       expect(res.statusCode, res.body).toBe(422);
       expect(res.json()).toMatchObject({ code: "hidden_tests_invalid" });
       expect(HIDDEN_MARKERS.filter((m) => res.body.toLowerCase().includes(m))).toEqual([]);

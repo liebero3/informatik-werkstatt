@@ -4,6 +4,7 @@ import {
   assertZeroBrowserStorage,
   trackPageErrors,
   VIEWPORTS,
+  waitForLayoutSettle,
 } from "./helpers.js";
 
 const SHARED_COURSE_SLUG = "2026-27/q1-q2-informatik";
@@ -63,7 +64,21 @@ async function createAssignment(
   return { slug, change };
 }
 
-async function openAsStudent(page: Page, slug: string): Promise<void> {
+/**
+ * An account only gets one check at a time and one waiting. Tests that click „Prüfen“ therefore
+ * name their own `learner`, so that they do not displace each other when they run in parallel.
+ */
+async function openAsStudent(
+  page: Page,
+  slug: string,
+  learner?: "anna" | "ben" | "clara",
+): Promise<void> {
+  if (learner !== undefined) {
+    const username = `${learner}@preview.local`;
+    await page.route("**/api/v2/auth/dev-login", (route) =>
+      route.continue({ postData: { ...route.request().postDataJSON(), username } }),
+    );
+  }
   await page.goto(
     `/app/kurs/${encodeURIComponent(SHARED_COURSE_SLUG)}/${encodeURIComponent(slug)}`,
   );
@@ -71,6 +86,8 @@ async function openAsStudent(page: Page, slug: string): Promise<void> {
 }
 
 const editorText = (page: Page) => page.locator(".cm-content").first();
+/** The line that a click on an error has jumped to. */
+const jumpLine = (page: Page) => page.locator(".oide-cm6-jump-line");
 
 /** Types into the editor and checks whether the text took it. */
 async function expectReadOnly(page: Page, readOnly: boolean): Promise<void> {
@@ -203,7 +220,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
         bodies.push(res.text().catch(() => ""));
       }
     });
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "anna");
 
     // The first editable file is open, although a read-only one comes first.
     const tabs = page.getByRole("tablist", { name: "Java-Projektdateien" });
@@ -317,7 +334,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       [{ path: "main.py", content: "print('Vorlage')\n" }],
       "python",
     );
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "ben");
     await expect(editorText(page)).toContainText("Vorlage");
 
     // Not saved yet: the lock reaches the server first.
@@ -350,7 +367,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expectGraded(page, "weiter");
 
     // Everything is still there after opening the task again.
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "ben");
     await expect(editorText(page)).toContainText("weiter");
     await page.getByRole("tab", { name: "Projektdateien" }).click();
     await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
@@ -468,7 +485,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       [{ path: "main.py", content: "print('Vorlage')\n" }],
       "python",
     );
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "clara");
     await expect(editorText(page)).toContainText("Vorlage");
     const saved = page.waitForResponse((res) => res.request().method() === "PUT" && res.ok());
     await editorText(page).fill("print('mein Text')\n");
@@ -484,7 +501,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     );
     await expect(editorText(page)).toContainText("mein Text");
 
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "clara");
     await expect(editorText(page)).toContainText("weiter");
     await expectReadOnly(page, false);
     await editorText(page).fill("print('geschafft')\n");
@@ -550,7 +567,8 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await check.click();
     await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
     await result.getByRole("button", { name: "main.py:1" }).click();
-    await expect(editorText(page)).toContainText("print(1 / 0)");
+    await expect(jumpLine(page)).toHaveText("print(1 / 0)");
+    await expect(editorText(page)).toBeFocused();
 
     await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
     await check.click();
@@ -562,6 +580,64 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(result).toContainText("Hier sind keine Tests hinterlegt.");
     await expect(result).not.toContainText(/bestanden/i);
   });
+
+  for (const action of ["types", "clicks"] as const) {
+    test(`the jump to an error leaves the cursor alone once someone ${action}`, async ({ page }) => {
+      const { slug } = await createAssignment(
+        page.request,
+        [
+          { path: "main.py", content: "print(1)\nprint(2)\nprint(1 / 0)\nprint(4)\n" },
+          { path: "notiz.py", content: "# Notiz" },
+        ],
+        "python",
+      );
+      await page.setViewportSize(VIEWPORTS.laptop);
+      await openAsStudent(page, slug);
+      await expect(editorText(page)).toContainText("print(1 / 0)");
+      await page.getByRole("button", { name: /^Prüfen/ }).first().click();
+      const link = page
+        .getByRole("region", { name: "Prüfergebnis" })
+        .getByRole("button", { name: "main.py:3" });
+      await expect(link).toBeVisible();
+      await page.getByRole("tab", { name: "Projektdateien" }).click();
+      await page.getByRole("button", { name: "notiz.py" }).click();
+      await expect(editorText(page)).toHaveText("# Notiz");
+
+      if (action === "types") {
+        // A slow device: the next picture takes a while.
+        await page.evaluate(() => {
+          const nextFrame = window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame = (callback) =>
+            window.setTimeout(() => nextFrame(callback), 400);
+        });
+        await link.click();
+        await expect(editorText(page)).toContainText("print(1 / 0)");
+        await editorText(page).press("ControlOrMeta+End");
+        await page.keyboard.type("fertig = True", { delay: 60 });
+        await expect(editorText(page)).toHaveText(
+          "print(1)print(2)print(1 / 0)print(4)fertig = True",
+        );
+      } else {
+        // The click comes together with the other file, before the browser paints it.
+        await page.evaluate(() => {
+          new MutationObserver((_changes, observer) => {
+            const shown = document.querySelector('button[aria-current="page"]');
+            if (shown?.textContent?.includes("main.py") === true) {
+              observer.disconnect();
+              document
+                .querySelector(".cm-content")!
+                .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+            }
+          }).observe(document.body, { attributes: true, childList: true, subtree: true });
+        });
+        await link.click();
+        await expect(editorText(page)).toContainText("print(1 / 0)");
+        await waitForLayoutSettle(page);
+        await expect(editorText(page)).not.toBeFocused();
+      }
+      await expect(jumpLine(page)).toHaveCount(0);
+    });
+  }
 
   test("a text next to the blocks replaces the stage on a phone", async ({ page }) => {
     const { slug } = await createAssignment(

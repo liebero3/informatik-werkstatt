@@ -11,6 +11,7 @@ import {
 } from "@oide/contracts";
 import {
   BookIcon,
+  DialogBox,
   EyeIcon,
   FlaskIcon,
   HistoryIcon,
@@ -33,8 +34,10 @@ import {
   type HomeSummaryResponse,
   type WorkStatusBadgeMeta,
 } from "./home-start-helpers.js";
+import { AiFeedbackSettingPanel, type ApiFetch } from "./AiFeedbackSettingPanel.js";
 
 export interface HomeStartViewProps {
+  readonly apiFetch: ApiFetch;
   readonly principal: Principal | null;
   readonly sharedDevice: boolean;
   readonly devSharedDeviceChecked: boolean;
@@ -227,6 +230,7 @@ function getStatusPillStyle(tone: WorkStatusBadgeMeta["tone"]): Record<string, s
 }
 
 export function HomeStartView({
+  apiFetch,
   principal,
   sharedDevice,
   devSharedDeviceChecked,
@@ -305,24 +309,6 @@ export function HomeStartView({
       setWipeConfirmOpen(false);
     }
   }, [principal, sharedDevice]);
-
-  useEffect(() => {
-    if (!wipeConfirmOpen) {
-      return;
-    }
-    wipeCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setWipeConfirmOpen(false);
-        wipeTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [wipeConfirmOpen]);
 
   const filteredCourses = useMemo(
     () => filterCoursesByQuery(courses, filterQuery),
@@ -1886,6 +1872,12 @@ export function HomeStartView({
             <span>Übung öffnen</span>
           </button>
         </section>
+
+        {principal?.schoolRole === "student" &&
+        principal.sessionScope.kind !== "exam_only" &&
+        principal.examLockAttemptId === undefined ? (
+          <AiFeedbackSettingPanel key={principal.userId} apiFetch={apiFetch} />
+        ) : null}
       </main>
 
       {wipeConfirmOpen && sharedDevice && principal !== null ? (
@@ -1901,10 +1893,12 @@ export function HomeStartView({
             }
           }}
         >
-          <div
+          <DialogBox
+            initialFocusRef={wipeCancelRef}
+            restoreFocusRef={wipeTriggerRef}
+            onEscape={() => setWipeConfirmOpen(false)}
             class="oide-modal"
             role="alertdialog"
-            aria-modal="true"
             aria-labelledby="oide-home-wipe-confirm-title"
             aria-describedby="oide-home-wipe-confirm-desc"
           >
@@ -1966,7 +1960,7 @@ export function HomeStartView({
                 Ja, iPad leeren
               </button>
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
     </div>
