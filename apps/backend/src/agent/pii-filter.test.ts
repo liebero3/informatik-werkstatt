@@ -1110,6 +1110,19 @@ describe("pseudonymising submissions", () => {
     );
   });
 
+  it("does not make a word of a name and a single letter, or of two short names", () => {
+    const show = (name: readonly [string, string, string], content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, [{ ...person(1, name[0], name[1]), display_name: name[2] }])[0]!.content;
+    expect(show(["Max", "I.", "Max I."], "int maxI = 0, maxi = 1, MAXI = 2; Max I.")).toBe("int maxI = 0, maxi = 1, MAXI = 2; Person1.");
+    expect(show(["Bo", "X.", "Bo X."], ".box { } Bo X.")).toBe(".box { } Person1.");
+    expect(show(["Anna", "S.", "Anna S."], "Annas Idee, AnnaS")).toBe("Person1s Idee, Person1S");
+    expect(show(["", "", "In To"], "INSERT INTO t; In To")).toBe("INSERT INTO t; Person1 Person1");
+    expect(show(["", "", "Bo (10a)"], "boa")).toBe("boa");
+    expect(show(["", "", "Al So"], "also")).toBe("also");
+    expect(show(["Lia", "O'Neil", ""], "ONeil Oneil; oneil.py")).toBe("Nachname1 Nachname1; nachname1.py");
+    expect(show(["Tim", "de Vries", ""], "deVries Devries timdevries")).toBe("Nachname1 Nachname1 person1");
+  });
+
   it("takes no operator for a part of the name", () => {
     const people = [person(1, "Anna", "Bauer"), person(2, "Tim", "To"), person(3, "Mia", "Li")];
     const text = "anna - B.x; A. - Anna; Anna, - B.x; Anna___B.x; A. ToString(); A. LiTest; fooLi A.";

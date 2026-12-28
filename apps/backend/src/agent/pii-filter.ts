@@ -22,7 +22,8 @@ import type { DatabaseSync } from "node:sqlite";
  *    `Müller` make no difference.
  * 8. `EVERYDAY_WORDS` of the languages are only replaced as `Max` on their own, so that `max(x)` and
  *    the `MAX(x)` of SQL stay.
- * 9. Limits. Not replaced: nicknames, typos, names with less than three letters on their own,
+ * 9. Limits. Not replaced: nicknames, typos, names with less than three letters on their own or
+ *    written in one (`boli`),
  *    lower-case surnames outside of file names, surnames inside of longer identifiers (`istKlein`),
  *    names that do not begin where an identifier does (`loesunganna`), names of assignment files, and
  *    accounts that only consist of ordinary words and digits (`schueler1`), or are very short
@@ -273,8 +274,7 @@ export class NameIndex {
     // "annaschmidt", "SchmidtAnna"
     for (const first of given) {
       for (const last of family) {
-        // Shorter ones may be words: "Al So".
-        if (first !== last && first.length + last.length >= 6) {
+        if (first !== last && first.length + last.length >= SHORTEST_JOINED_NAME) {
           this.addName(person, first + last, "given");
           this.addName(person, last + first, "given");
         }
@@ -321,6 +321,11 @@ export class NameIndex {
   }
 }
 
+/** Words, and single letters only in names such as "O'Neil": the B of "Anna B." is no name. */
+const NAME_PART_RE = /\p{L}\p{M}*(?:[\p{L}\p{M}]+|(?=['’]\p{L}))/gu;
+/** Shorter names in one may be words: "Al So". */
+const SHORTEST_JOINED_NAME = 6;
+
 /**
  * The words of a name without `ignored` ones, unless nothing else could be the name, and all of
  * them in one: "Anna-Lena" is also written "Annalena", "de Vries" "deVries".
@@ -330,11 +335,16 @@ function nameForms(
   ignored: ReadonlySet<string>,
   isOnlyName = true,
 ): readonly string[] {
-  const letters = lettersIn(name.normalize("NFC"));
-  const words = letters.filter((word) => word.length > 1);
+  const parts = name.normalize("NFC").match(NAME_PART_RE) ?? [];
+  const words = parts.filter((word) => word.length > 1);
   const names = words.filter((word) => !ignored.has(canonical(word)));
   const known = names.length > 0 || !isOnlyName ? names : words;
-  return known.length === 0 ? [] : [...new Set([...known, known.join(""), letters.join("")])];
+  const joined = [known, parts].flatMap((all) => {
+    const inOne = all.join("");
+    const hasLetter = all.some((part) => part.length === 1);
+    return all.length > 1 && (hasLetter || inOne.length >= SHORTEST_JOINED_NAME) ? [inOne] : [];
+  });
+  return known.length === 0 ? [] : [...new Set([...known, ...joined])];
 }
 
 interface Place {

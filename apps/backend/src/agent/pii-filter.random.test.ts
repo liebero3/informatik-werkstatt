@@ -20,6 +20,7 @@ const FIRST_NAMES = [
 const LAST_NAMES = [
   "Bauer", "Müller", "Schmidt", "Yıldırım", "von Berg", "zur Heide", "O'Neil", "García López", "Weiß",
   "Klein-Peters", "Đorđević", "Groß", "Kern", "Ünal", "Neumann", "Tausch", "Li", "Иванова", "Lang",
+  "X.",
 ];
 /** Without any name, but with everything that looks like one. */
 const CODE: Readonly<Record<string, readonly string[]>> = {
@@ -27,7 +28,7 @@ const CODE: Readonly<Record<string, readonly string[]>> = {
     "int max = Math.max(a, b); // sucht MAX(x)", "@Override public int getWert() { return wert; }",
     'String s = "a\\n@app.route()\\t@media.print";', "return x > autor ? \"C:\\\\temp\\\\neu\" : t;",
     "List<String> liste = new ArrayList<>(); // Autor: Zoe Fremd", "// Klasse 10A, Team B: fertig",
-    "s = \"Option A:\\n@app.route\" + \"B:\\t@media.print\";",
+    "s = \"Option A:\\n@app.route\" + \"B:\\t@media.print\";", "int maxX = 100, maxs = 2, MAXX = 3;",
   ],
   "py": [
     "@author.setter", "y = X@W.transpose()", "def f(autor: str = None): return autor",
@@ -37,7 +38,7 @@ const CODE: Readonly<Record<string, readonly string[]>> = {
   "js": [
     "const o = { autor: buch.autor, name: titel };", "log(`Autor: ${buch.autor}`);", "/\\d+\\s*\\.a/.test(x);",
   ],
-  "html": ['<meta name="author" content="Zoe Quast">', "<p lang=\"de\">Hallo &auml; &#252; %20</p>"],
+  "html": ['<meta name="author" content="Zoe Quast">', "<p lang=\"de\">Hallo &auml; &#252; %20</p>", '<div class="box">'],
   "txt": ["Partner: Kim Fremd, siehe Aufgabe 3 b.", "C:\\neu\\alt\\text.txt \\\\server\\frei\\readme.md",
     "C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print", "\\\\server\\frei\\a.py \\n@app.route",
     "C:\\Meine Dateien\\a.txt\\n{wert} Team A:\\n(wert) C:\\Daten ist da\\n@app.route"],
@@ -89,7 +90,7 @@ function randomPeople(): readonly Member[] {
           `${account}@schule.example`,
           `s12345${index}`,
           `12345${index}`,
-          `${first.charAt(0)}.${lettersIn(last).join("")}`,
+          last === "X." ? account : `${first.charAt(0)}.${lettersIn(last).join("")}`,
         ]),
         display_name: pick([`${first} ${last}`, `${last}, ${first}`, `Frau ${last}, ${first} (Klasse 10b)`]),
         first_name: empty.includes("first") ? "" : first,
@@ -120,8 +121,8 @@ function mention({ first, last, identity }: Member): string {
     last.length > 2 ? last : `${last}, ${first}`,
     isWord || first.length < 3 ? `${first} ${last}` : first.toLowerCase(),
     first.length < 3 ? `${first} ${last}` : `Loesung${withoutSpaces(first)}`,
-    withoutSpaces(`${first}${last}`),
-    isWord ? `${first} ${last}` : withoutSpaces(`${last}${first}`).toLowerCase(),
+    last === "X." ? `${first} ${last}` : withoutSpaces(`${first}${last}`),
+    isWord || last === "X." ? `${first} ${last}` : withoutSpaces(`${last}${first}`).toLowerCase(),
     identity.username,
     identity.email ?? identity.username,
     `zoe${below(3)}@web.example`,
@@ -151,7 +152,9 @@ function leaksIn(shown: string, people: readonly Member[]): readonly string[] {
     for (const word of lettersIn(last)) {
       names.set(simplified(word), usesDisplayName ? "first" : "last");
     }
-    for (const word of [...lettersIn(first), `${lettersIn(first).join("")}${lettersIn(last).join("")}`]) {
+    // The X of "Max X." is no name, so `maxX` is no leak.
+    const lastWords = last === "X." ? [] : lettersIn(last);
+    for (const word of [...lettersIn(first), [...lettersIn(first), ...lastWords].join("")]) {
       names.set(simplified(word), "first");
     }
     if (shown.includes(identity.username) || (identity.email !== null && shown.includes(identity.email))) {
