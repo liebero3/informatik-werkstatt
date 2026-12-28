@@ -135,6 +135,10 @@ async function withTeacher(
   }
 }
 
+// One after the other: they share the demo accounts, and the server ends the oldest connection of
+// somebody who has more than eight.
+test.describe.configure({ mode: "default" });
+
 test.describe("Pair work", () => {
   test.setTimeout(90_000);
 
@@ -447,6 +451,26 @@ test.describe("Pair work", () => {
     });
   });
 
+  test("whoever types while following keeps the own cursor", async ({ page: child, browser }) => {
+    const task = await createTask(child, "python", [{ path: "main.py", content: START }]);
+    await open(child, task, "Schüler", "?collab=join");
+    await expectSynced(child);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await panel(teacher).getByRole("button", { name: "Folgen", exact: true }).click();
+      await goToLine(child, 1);
+      const typing = child.keyboard.type(" # das Kind schreibt immer weiter", { delay: 60 });
+      await expect(editor(teacher)).toContainText("# das");
+      await editor(teacher).press("ControlOrMeta+End");
+      await teacher.keyboard.type("# Tipp der Lehrkraft", { delay: 60 });
+      await typing;
+      await expect
+        .poll(task.savedText)
+        .toBe("start = 1 # das Kind schreibt immer weiter\nmitte = 2\nende = 3\n# Tipp der Lehrkraft");
+    });
+  });
+
   test("whoever only watches changes no text, and refused text is shown in red", async ({ page }) => {
     const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
     await open(page, task, "Schüler", "?collab=join");
@@ -545,14 +569,18 @@ test.describe("Pair work", () => {
     });
   });
 
-  test("blocks explain why nobody can join", async ({
-    page: teacher,
-  }) => {
-    const task = await createTask(teacher, "blocks", [{ path: "program.json", content: "{}" }]);
-    await open(teacher, task, "Lehrkraft", "?collab=help");
-    await expect(teacher.getByRole("status", { name: "Partnerarbeit-Hinweis" })).toContainText(
-      "nur eine Person zur selben Zeit",
-    );
-    await expect(panel(teacher)).toHaveCount(0);
+  test("blocks explain why nobody can join, and helpers watch", async ({ page }) => {
+    const task = await createTask(page, "blocks", [{ path: "program.json", content: "{}" }]);
+    const hint = page.getByRole("status", { name: "Partnerarbeit-Hinweis" });
+    const watching = page.getByRole("note", { name: "Ansehen, nicht mitschreiben" });
+    await open(page, task, "Schüler", "?collab=join");
+    await expect(hint).toContainText("nur eine Person zur selben Zeit");
+    await expect(watching).toHaveCount(0);
+
+    await open(page, task, "Lehrkraft", "?collab=help");
+    await expect(watching).toBeVisible();
+    for (const element of [hint, panel(page)]) {
+      await expect(element).toHaveCount(0);
+    }
   });
 });

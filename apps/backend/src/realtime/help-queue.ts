@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ModuleKind } from "@oide/contracts";
 
 export const MAX_OPEN_PER_COURSE = 100;
 export const MAX_COURSES = 500;
@@ -36,6 +37,7 @@ export interface HelpRequestItem {
   readonly topicTag: HelpTopicTag;
   readonly note?: string;
   readonly workspaceId?: string;
+  readonly workspaceKind?: ModuleKind;
   readonly status: HelpRequestStatus;
   readonly claimedByUserId?: string;
   readonly claimedByDisplayName?: string;
@@ -56,6 +58,7 @@ export interface RaiseHandInput {
   readonly topicTag: HelpTopicTag;
   readonly note?: string;
   readonly workspaceId?: string;
+  readonly workspaceKind?: ModuleKind;
 }
 
 export interface RaiseHandResult {
@@ -83,6 +86,16 @@ export interface UpdateHelpStatusResult {
   readonly clusterAlerts: readonly HelpClusterAlert[];
 }
 
+/** What learners get to know about their own request; nothing about anybody else's. */
+export interface OwnHelpRequest {
+  readonly id: string;
+  readonly status: "open" | "claimed";
+  readonly topicTag: HelpTopicTag;
+  readonly note?: string;
+  /** Place among the requests nobody takes care of yet, starting at 1; only while open. */
+  readonly position?: number;
+}
+
 export interface CourseHelpQueueSnapshot {
   readonly requests: readonly HelpRequestItem[];
   readonly clusterAlerts: readonly HelpClusterAlert[];
@@ -105,6 +118,7 @@ interface InternalHelpEntry {
   topicTag: HelpTopicTag;
   note?: string;
   workspaceId?: string;
+  workspaceKind?: ModuleKind;
   status: "open" | "claimed";
   claimedByUserId?: string;
   claimedByDisplayName?: string;
@@ -136,6 +150,9 @@ function toPublicItem(
     ...(entry.note !== undefined ? { note: entry.note } : {}),
     ...(entry.workspaceId !== undefined
       ? { workspaceId: entry.workspaceId }
+      : {}),
+    ...(entry.workspaceKind !== undefined
+      ? { workspaceKind: entry.workspaceKind }
       : {}),
     status: statusOverride ?? entry.status,
     ...(entry.claimedByUserId !== undefined
@@ -224,6 +241,11 @@ export class HelpQueueService {
         } else {
           delete existing.workspaceId;
         }
+        if (input.workspaceKind !== undefined) {
+          existing.workspaceKind = input.workspaceKind;
+        } else {
+          delete existing.workspaceKind;
+        }
         existing.updatedAt = nowIso;
         existing.expiresAtMs = nowMs + this.ttlMs;
         bucket.lastTouchedMs = nowMs;
@@ -257,6 +279,9 @@ export class HelpQueueService {
       ...(cleanNote !== undefined ? { note: cleanNote } : {}),
       ...(cleanWorkspaceId !== undefined
         ? { workspaceId: cleanWorkspaceId }
+        : {}),
+      ...(input.workspaceKind !== undefined
+        ? { workspaceKind: input.workspaceKind }
         : {}),
       status: "open",
       createdAt: nowIso,
@@ -305,6 +330,23 @@ export class HelpQueueService {
       removed: true,
       ...(removedEntry !== undefined ? { requestId: removedEntry.id } : {}),
       clusterAlerts: this.computeClusterAlerts(courseId),
+    };
+  }
+
+  getOwnRequest(courseId: string, studentUserId: string): OwnHelpRequest | null {
+    this.pruneExpired();
+    const entries = this.courses.get(courseId)?.entries ?? [];
+    const own = entries.find((e) => e.studentUserId === studentUserId);
+    if (own === undefined) {
+      return null;
+    }
+    const waiting = entries.filter((e) => e.status === "open");
+    return {
+      id: own.id,
+      status: own.status,
+      topicTag: own.topicTag,
+      ...(own.note !== undefined ? { note: own.note } : {}),
+      ...(own.status === "open" ? { position: waiting.indexOf(own) + 1 } : {}),
     };
   }
 

@@ -1,8 +1,8 @@
 import type { SharedFile, TrackedFileSnapshot } from "@oide/client-core";
 import type { ModuleKind, WorkspaceFile } from "@oide/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { canShareFiles } from "../collab-modules.js";
 import {
-  canShareFiles,
   describeSharedSaveState,
   handBackFiles,
   isFinalRefusal,

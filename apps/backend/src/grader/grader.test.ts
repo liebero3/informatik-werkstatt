@@ -4,7 +4,8 @@ import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { pathToFileURL } from "node:url";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { getAutomataPreset } from "@oide/edu-modules/automata";
 import { getBlocksPreset } from "@oide/edu-modules/blocks/core";
 import { createApp, type BackendApp, type CreateAppOverrides } from "../app.js";
@@ -33,6 +34,11 @@ function createTestBackend(
   });
   return { backend: createApp(config, overrides), dir };
 }
+
+/** Every step searches a long list, so the time limit ends this program before the step limit. */
+const ENDLESS_PYTHON = "a = [1] * 9000\nwhile True:\n    b = 2 in a\n";
+const ENDLESS_SQL =
+  "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT max(n) FROM r;";
 
 interface ProbeOutcome {
   readonly exitCode: number | null;
@@ -317,7 +323,7 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "oide-grader-heap-"));
     try {
       const workerEntryPath = path.join(dir, "fill-heap.mjs");
-      writeFileSync(workerEntryPath, "const kept = [];\nfor (;;) kept.push(new Array(10_000).fill(1.5));\n");
+      writeFileSync(workerEntryPath, "process.stdout.write('\\n');\nconst kept = [];\nfor (;;) kept.push(new Array(10_000).fill(1.5));\n");
       const patientGrader = new UnifiedGraderService({
         workerEntryPath,
         defaultTimeoutMs: 20_000,
@@ -342,7 +348,7 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
       const workerEntryPath = path.join(dir, "slow-end.mjs");
       writeFileSync(
         workerEntryPath,
-        'process.stderr.write("FATAL ERROR: JavaScript heap out of memory\\n");\nsetInterval(() => {}, 1000);\n',
+        'process.stdout.write("\\n");\nprocess.stderr.write("FATAL ERROR: JavaScript heap out of memory\\n");\nsetInterval(() => {}, 1000);\n',
       );
       const patientGrader = new UnifiedGraderService({
         workerEntryPath,
@@ -676,6 +682,141 @@ while name != "Uhu0":
     expect(JSON.stringify(failRes)).not.toContain("SECRET_STUDENT_XYZ");
     expect(JSON.stringify(failRes)).not.toContain("Geheimer Prüfdatensatz");
   });
+});
+
+describe("The time limit counts from the start signal of the worker", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "oide-grader-start-test-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  const writeWorker = (name: string, code: string): string => {
+    const file = path.join(dir, name);
+    writeFileSync(file, code);
+    return file;
+  };
+  const request = { engine: "python", source: "print('hi')", expectedStdout: "hi" } as const;
+
+  it("passes a correct program although starting the worker takes longer than the limit", async () => {
+    const realEntry = pathToFileURL(resolveGraderDistPaths().workerEntryPath).href;
+    const service = new UnifiedGraderService({
+      defaultTimeoutMs: 3_000,
+      startTimeoutMs: 60_000,
+      workerEntryPath: writeWorker(
+        "slow-start.mjs",
+        `await new Promise((resolve) => setTimeout(resolve, 3_500));
+         await import(${JSON.stringify(realEntry)});`,
+      ),
+    });
+    const res = await service.grade(request);
+    expect(res).toMatchObject({ ok: true, passed: true });
+    expect(res.durationMs).toBeGreaterThan(3_000);
+
+    const endless = await service.grade({ engine: "python", source: ENDLESS_PYTHON });
+    expect(endless.errorCode).toBe("timeout");
+  }, 60_000);
+
+  it("does not let later output restart the clock", async () => {
+    const service = new UnifiedGraderService({
+      defaultTimeoutMs: 500,
+      startTimeoutMs: 60_000,
+      workerEntryPath: writeWorker(
+        "chatty.mjs",
+        `setInterval(() => process.stdout.write("\\n"), 20);`,
+      ),
+    });
+    expect((await service.grade(request)).errorCode).toBe("timeout");
+  }, 30_000);
+
+  it("kills a worker that never reports and frees its slot", async () => {
+    const service = new UnifiedGraderService({
+      maxConcurrent: 1,
+      startTimeoutMs: 300,
+      workerEntryPath: writeWorker("silent.mjs", "setInterval(() => {}, 1_000);"),
+    });
+    const res = await service.grade(request);
+    // Not a "timeout": the program of the learner is not to blame.
+    expect(res.errorCode).toBe("crashed");
+    expect(res.errorMessage).toContain("did not start within 300 ms");
+    expect(service.activeWorkers).toBe(0);
+  }, 30_000);
+});
+
+describe("Workers do not outlive the server", () => {
+  it("ends running checks on close and reports them as busy", async () => {
+    const service = new UnifiedGraderService({ defaultTimeoutMs: 60_000, maxTimeoutMs: 60_000 });
+    const running = [
+      service.grade({ engine: "python", source: ENDLESS_PYTHON }),
+      service.grade({ engine: "sql", studentSql: ENDLESS_SQL }),
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(service.activeWorkers).toBe(2);
+    service.close();
+    expect((await Promise.all(running)).map((r) => r.errorCode)).toEqual([
+      "grader_busy",
+      "grader_busy",
+    ]);
+    expect(service.activeWorkers).toBe(0);
+  }, 20_000);
+
+  it.skipIf(process.platform === "win32").each([
+    { engine: "python", source: ENDLESS_PYTHON },
+    { engine: "sql", studentSql: ENDLESS_SQL },
+  ])("lets the operating system end an endless $engine check after the server was killed", async (request) => {
+    // The server kills itself as soon as its worker reports that it begins with the program. Its
+    // own time limits are switched off, so a slow start of the worker does not matter.
+    const program = `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      const { spawn } = childProcess;
+      childProcess.spawn = (...args) => {
+        const child = spawn(...args);
+        child.stdout.once("data", () => {
+          console.log(child.pid);
+          process.kill(process.pid, "SIGKILL");
+        });
+        return child;
+      };
+      syncBuiltinESMExports();
+      const [grader, request] = process.argv.slice(1);
+      const { UnifiedGraderService } = await import(grader);
+      globalThis.setTimeout = () => 0;
+      const service = new UnifiedGraderService({ defaultTimeoutMs: 1_000, startTimeoutMs: 1_000 });
+      void service.grade(JSON.parse(request));
+    `;
+    const grader = new URL("../../dist/grader/index.js", import.meta.url).href;
+    const server = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", program, grader, JSON.stringify(request)],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    let output = "";
+    server.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    const signal = await new Promise((resolve) => server.on("close", (_code, sig) => resolve(sig)));
+    const worker = Number(output);
+    const isRunning = (): boolean => {
+      try {
+        process.kill(worker, 0);
+        // In a container nobody may collect the ended process; it then stays listed as a zombie.
+        return (
+          process.platform !== "linux" ||
+          !/^State:\s+Z/m.test(readFileSync(`/proc/${worker}/status`, "utf8"))
+        );
+      } catch {
+        return false;
+      }
+    };
+    expect(worker, `server ended with ${String(signal)}`).toBeGreaterThan(0);
+    try {
+      expect(signal).toBe("SIGKILL");
+      // Longer than the time limit of the parent, which would have killed it by now.
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      expect(isRunning(), "the worker must have been left behind").toBe(true);
+      await vi.waitFor(() => expect(isRunning()).toBe(false), { timeout: 90_000, interval: 100 });
+    } finally {
+      if (isRunning()) {
+        process.kill(worker, "SIGKILL");
+      }
+    }
+  }, 120_000);
 });
 
 describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
@@ -1020,6 +1161,55 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
     expect((await backend.graderService.grade(quick)).passed).toBe(true);
     expect((await running).errorCode, "slot must have been held until the kill").toBe("timeout");
   }, 15_000);
+
+  it("shares the slots fairly and ignores the limits a learner asks for", async () => {
+    const { backend, dir } = createTestBackend({
+      graderRoutes: { graderOptions: { maxConcurrent: 2, defaultTimeoutMs: 4_000 } },
+    });
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+    const grade = vi.spyOn(backend.graderService, "grade");
+
+    const press = async (username: string, role: "student" | "teacher", source: string, times = 1) => {
+      const { accessToken } = await devLogin(backend, username, role);
+      const headers = { host: "ide.school.test", authorization: `Bearer ${accessToken}` };
+      const created = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/workspaces",
+        headers,
+        payload: { title: "Prüfen", moduleKind: "python", files: [{ path: "main.py", content: source }] },
+      });
+      const { id } = created.json() as { id: string };
+      return Array.from({ length: times }, async () => {
+        const res = await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/workspaces/${id}/grade`,
+          headers,
+          payload: { timeoutMs: 5_000, maxSteps: 5_000_000 },
+        });
+        return { code: (res.json() as { code?: string }).code ?? "graded", at: performance.now() };
+      });
+    };
+
+    const flood = await press("clara", "student", ENDLESS_PYTHON, 6);
+    const [anna] = await press("anna", "student", "print('hi')");
+    const annaDone = await anna!;
+    const claraDone = await Promise.all(flood);
+
+    expect(annaDone.code).toBe("graded");
+    expect(claraDone.map((r) => r.code).sort()).toEqual([
+      "graded",
+      "graded",
+      ...Array<string>(4).fill("grader_busy"),
+    ]);
+    const lastOfClara = Math.max(...claraDone.map((r) => r.at));
+    expect(annaDone.at, "Anna must not wait for Clara's second check").toBeLessThan(lastOfClara);
+
+    await (await press("lehrkraft", "teacher", "print('hi')"))[0];
+    const limits = grade.mock.calls.map(([r]) => [r.timeoutMs, "maxSteps" in r ? r.maxSteps : undefined]);
+    expect(limits).toEqual([...Array<unknown>(7).fill([undefined, undefined]), [5_000, 5_000_000]]);
+  }, 30_000);
 });
 
 describe("4. Red-Team Audit Regression Tests (Exploit Prevention)", () => {

@@ -1,11 +1,9 @@
 import type { SaveEngine } from "@oide/client-core";
-import {
-  isStoredWebProject,
-  type CollabHandoverRequestState,
-  type CollabParticipant,
-  type CollabRole,
-  type ModuleKind,
-  type WorkspaceFile,
+import type {
+  CollabHandoverRequestState,
+  CollabParticipant,
+  CollabRole,
+  WorkspaceFile,
 } from "@oide/contracts";
 import type { CollabSyncStatus } from "./collab-client.js";
 import type { SaveIndicatorState } from "./save-status.js";
@@ -21,24 +19,6 @@ export interface ActiveCollabSession {
   readonly sessionNote: string;
   readonly syncStatus: CollabSyncStatus;
   readonly filesState: SharedFilesState;
-}
-
-const MODULES_WITH_SHARED_TEXT: ReadonlySet<ModuleKind> = new Set([
-  "java",
-  "python",
-  "sql",
-  "web",
-]);
-
-/**
- * Only plain text can be edited together. Blocks, diagrams and older web projects, which keep all
- * their pages in one file, are stored as JSON; merging two edits could make that unreadable.
- */
-export function canShareFiles(moduleKind: ModuleKind, files: readonly WorkspaceFile[]): boolean {
-  return (
-    MODULES_WITH_SHARED_TEXT.has(moduleKind) &&
-    !(moduleKind === "web" && files.some((file) => isStoredWebProject(file.content)))
-  );
 }
 
 /** Timeouts, expired logins, rate limits and server errors pass; other refusals would only repeat. */
