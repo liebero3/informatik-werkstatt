@@ -12,6 +12,7 @@ import {
   collabSyncStatusLabelDe,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
+  replaceBlockedReasonDe,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
 
@@ -57,6 +58,24 @@ const SAMPLE_WEB_DOC = JSON.stringify(
 );
 
 describe("ide-integration-helpers", () => {
+  it("offers replacing only where the search sees the text that learners edit", () => {
+    for (const kind of ["blocks", "automata", "struktogramm"] as const) {
+      expect(replaceBlockedReasonDe(kind, "{}")).toContain("Ersetzen ausgeschaltet");
+    }
+    for (const kind of ["java", "python", "sql"] as const) {
+      expect(replaceBlockedReasonDe(kind, "")).toBeNull();
+    }
+  });
+
+  it("offers replacing in web projects only if the result can be stored", () => {
+    expect(replaceBlockedReasonDe("web", SAMPLE_WEB_DOC)).toBeNull();
+    // Stored as separate files, the source is the text of one of them.
+    expect(replaceBlockedReasonDe("web", "<p>Hallo</p>")).toContain("Ersetzen ausgeschaltet");
+    const withoutFiles = JSON.stringify({ ...JSON.parse(SAMPLE_WEB_DOC), files: [] });
+    expect(replaceBlockedReasonDe("web", withoutFiles)).toContain("Ersetzen ausgeschaltet");
+    expect(applyUpdatedWebProjectFiles(withoutFiles, [])).toBeNull();
+  });
+
   describe("buildSearchableProjectFiles", () => {
     it("extracts individual files from a serialized oide.web.v1 document", () => {
       const files = buildSearchableProjectFiles({

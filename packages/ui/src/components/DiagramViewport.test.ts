@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   computeFitAvoidingControls,
+  computeRevealShift,
   mapViewBoxBoundsToPixels,
   resolveDiagramWheelAction,
   zoomAroundPoint,
@@ -18,6 +19,19 @@ function project(bounds: DiagramFitBounds, view: DiagramViewportTransform) {
     bottom: top + bounds.height * view.scale,
   };
 }
+
+describe("computeRevealShift", () => {
+  it("moves an element only if it is cut off, and then away from the edge", () => {
+    expect(computeRevealShift(0, 60, 400, 16)).toBe(0);
+    expect(computeRevealShift(340, 400, 400, 16)).toBe(0);
+    expect(computeRevealShift(-300, -240, 400, 16)).toBe(316);
+    expect(computeRevealShift(380, 440, 400, 16)).toBe(-56);
+  });
+
+  it("centers an element that is larger than the viewport", () => {
+    expect(computeRevealShift(-100, 700, 400, 16)).toBe(-100);
+  });
+});
 
 describe("mapViewBoxBoundsToPixels", () => {
   const viewBox = { x: 50, y: 20, width: 400, height: 200 };

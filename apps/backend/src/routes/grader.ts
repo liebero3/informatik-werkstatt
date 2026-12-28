@@ -119,7 +119,7 @@ const SqlDatasetSpecSchema = Type.Object(
 const GradeWorkspaceBodySchema = Type.Object(
   {
     timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 5_000 })),
-    maxSteps: Type.Optional(Type.Integer({ minimum: 100, maximum: 1_000_000 })),
+    maxSteps: Type.Optional(Type.Integer({ minimum: 100, maximum: 5_000_000 })),
     entryFile: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     expectedStdout: Type.Optional(Type.String({ maxLength: 65_536 })),
     stdoutContains: Type.Optional(

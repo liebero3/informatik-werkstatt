@@ -1353,6 +1353,17 @@
     transform-origin: 0 0;
   }
 
+  /* SVG groups get no outline in every browser, so diagrams draw their own focus ring. */
+  .oide-diagram-focus-ring {
+    display: none;
+    fill: none;
+    stroke: var(--oide-focus-ring);
+  }
+
+  :focus-visible > .oide-diagram-focus-ring {
+    display: inline;
+  }
+
   /* SafeMarkdown */
   .oide-markdown h1,
   .oide-markdown h2,
