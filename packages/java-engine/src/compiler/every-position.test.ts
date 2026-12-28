@@ -1,0 +1,272 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { isJavaOracleAvailable, WarmJavaOracle } from "../../../../tools/java-oracle/oracle-client.js";
+import { analyzeProgram } from "../semantics/index.js";
+import { compileAndRunJava } from "./run.js";
+
+/**
+ * Puts every kind of expression into every place an expression can stand in. The workshop either
+ * gives the same result as Java or it reports the line; nothing may be skipped or crash.
+ */
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
+
+const EXPRESSIONS: readonly string[] = [
+  "5", "0101", "0x1_0", "5L", "2.5", "'c'", '"text"', '"""\n  a\\n"\n  """', "true", "null", "this", "super", "System.out", "System.in",
+  "x", "l", "d", "c", "b", "s", "a", "ob", "w", "color", "FIXED", "f", "S", "this.f", "super.g", "o.v", "Item.T",
+  "a.length", "Math.PI", "Integer.MAX_VALUE", "Color.RED", "a[1]", "aa[1][0]", "m()", "nothing()", "super.name()",
+  "s.charAt(0)", "new int[2]", "new int[] {1}", "new Item()", "(int) d", "(char) 65", "(Object) s", "(int) five", "-x", "-5", "!b", "~x",
+  "x++", "++x", "x + 1", "60 + 5", "b && x > 0", "x < 2", "s + 1", "x = 3", "x += 2", "a[0] = 4", "s = null",
+  "b ? 1 : 2", "b ? 'z' : 65", "b ? s : null", "ob instanceof String", "color.ordinal()", "box.v", "Color",
+  "switch (x) { case 1 -> 7; default -> 8; }", "switch (x) { case 1 -> 'a'; default -> 65; }",
+  'switch (x) { case 1 -> "one"; default -> s; }', "switch (x) { case 1 -> w; default -> 3; }",
+];
+
+/** `@` is the place of the expression, `STATE` shows all variables. */
+const POSITIONS: Readonly<Record<string, readonly string[]>> = {
+  "the left side": [
+    "@ = 1; return STATE;", '@ = "new"; return STATE;', "@ = null; return STATE;", "@ += 2; return STATE;",
+    "@ ^= true; return STATE;", "@++; return STATE;", "--@; return STATE;", "int q = (@ = 5) + 1; return q + STATE;",
+  ],
+  "a statement": [
+    "@; return STATE;", "L: { @; } return STATE;", "for (@; x < 9; x += 5) { } return STATE;",
+    "for (int i = 0; i < 2; @) i++; return STATE;", "switch (x) { case 1 -> @; default -> { } } return STATE;",
+  ],
+  "an argument": [
+    'System.out.print(@); return "";', 'return "" + Math.abs(@);', "return String.valueOf(@);", 'return "" + ofInt(@);',
+    'return "" + ofDouble(@);', 'return "" + ofChar(@);', "return show(ofObject(@));", "return show(@);",
+    "return show(new Box<Object>(@).v);", "return String.format(\"%s\", @);",
+  ],
+  "a receiver": [
+    "return @.toString();", 'return "" + @.length();', 'return "" + @.length;', 'return "" + @.v;', '@.println("p"); return "";',
+    'return "" + @[0];',
+  ],
+  "an operand": [
+    'return "" + (@ + 1);', 'return "" + (1 + @);', 'return @ + "s";', 'return "s" + @;', 'return "" + 7 % @;',
+    'return "" + (@ == @);', 'return "" + (@ == null);', 'return "" + !@;', 'return "" + -@;', 'return "" + (@ < 3);',
+    'return "" + (@ && b);', 'return "" + (b || @);', 'return "" + (@ & 3);', 'return "" + (1L << @);',
+    'return "" + (int) (@);', 'return "" + (char) (@);', "return show((Object) @);", "return (String) @;",
+    'return "" + (@ instanceof String);', 'return b ? show(b ? @ : null) : "";', "return show(!b ? 1 : @);", "return show(b ? 'z' : @);",
+  ],
+  "a condition": [
+    'if (@) return "yes"; return "no";', 'while (@) { x += 4; break; } return STATE;', "do { x += 5; } while (@ && x < 20); return STATE;",
+    'for (; @; ) { x += 4; break; } return STATE;', 'return @ ? "yes" : "no";',
+  ],
+  "an index": ['return "" + a[@];', 'return "" + new int[@].length;'],
+  "a value that is stored or returned": [
+    "int q = @; return show(q);", "long q = @; return show(q);", "double q = @; return show(q);", "char q = @; return show(q);",
+    "boolean q = @; return show(q);", "String q = @; return show(q);", "Object q = @; return show(q);", "var q = @; return show(q);",
+    "Integer q = @; return show(q);", 'int[] q = {@}; return "" + q[0];', "Object[] q = {@}; return show(q[0]);",
+    'for (var q : @) return show(q); return "";', "o.any = @; return show(o.any);", "return @;",
+  ],
+  "a switch": [
+    'switch (@) { default: return "d"; }', 'switch (@) { case 1: return "one"; default: return "d"; }',
+    'switch (@) { case "text": return "t"; default: return "d"; }', 'switch (@) { case RED: return "r"; default: return "d"; }',
+    'switch (x) { case @: return "here"; default: return "d"; }', 'switch (s) { case @: return "here"; default: return "d"; }',
+    "return show(switch (x) { case 1 -> @; default -> 3; });", "var q = switch (x) { case 1 -> 'a'; default -> @; }; return show(q);",
+    "Object q = switch (x) { default: yield @; }; return show(q);",
+  ],
+};
+
+/** Every compound assignment to a variable of every type; an operand of each type is enough here. */
+const COMPOUND_ASSIGNMENT = "a compound assignment";
+const OPERANDS = ["5", "5L", "2.5", "'c'", "true", '"text"', "w", "ob", "null", "o", "color", "nothing()"];
+const COMPOUND_POSITIONS = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>"].flatMap((operator) => [
+  ...["x", "l", "d", "c", "b", "s", "w", "ob", "color", "a[1]", "this.f", "o.v", "Item.T", "box.v"].map(
+    (variable) => `${variable} ${operator}= @; return STATE;`,
+  ),
+  ...["Integer", "long", "double", "char", "String", "Object"].map(
+    (type) => `${type}[] q = {${type === "String" ? '"q"' : type === "char" ? "'q'" : "9"}}; q[0] ${operator}= @; return show(q[0]);`,
+  ),
+  `return show(x ${operator}= @);`,
+  `return show(w ${operator}= @);`,
+]);
+const ALL_POSITIONS: typeof POSITIONS = { ...POSITIONS, [COMPOUND_ASSIGNMENT]: COMPOUND_POSITIONS };
+
+const VARIABLES = `int x = 1; long l = 7L; double d = 2.5; char c = 'c'; boolean b = true; String s = "text";
+int[] a = {1, 2, 0}; int[][] aa = {{1}, {2}}; Item o = new Item(); Object ob = "obj"; Integer w = 9;
+Box<String> box = new Box<>("inside"); Color color = Color.RED; final int FIXED = 65; Object five = 5;`.replaceAll("\n", " ");
+
+const STATE = `x + " " + l + d + c + b + s + a[0] + a[1] + aa[1][0] + o.v + ob + w + f + S + super.g + Item.T`;
+
+const DECLARATIONS = `
+class Box<T> { T v; Box(T v) { this.v = v; } }
+enum Color { RED, BLUE }
+class Item { int v = 6; static int T; Object any; public String toString() { return "item" + v; } }
+class Super { int g = 4; String name() { return "super"; } }
+class Place extends Super {
+  int f = 3;
+  static int S;
+  Place() { S = 2; Item.T = 8; }
+  int m() { return 1; }
+  void nothing() { }
+  public String toString() { return "place"; }
+  static int ofInt(int v) { return v; }
+  static double ofDouble(double v) { return v; }
+  static char ofChar(char v) { return v; }
+  static Object ofObject(Object v) { return v; }
+  static String show(int v) { return "int " + v; }
+  static String show(long v) { return "long " + v; }
+  static String show(double v) { return "double " + v; }
+  static String show(char v) { return "char " + v; }
+  static String show(boolean v) { return "boolean " + v; }
+  static String show(Object v) { return v instanceof Integer ? "Integer " + v : v instanceof int[] ? "array" : "Object " + v; }
+  String run() { return ""; }
+}
+`;
+
+interface Combination {
+  readonly position: string;
+  readonly expression: string;
+}
+
+const expressionsFor = (kind: string): readonly string[] => (kind === COMPOUND_ASSIGNMENT ? OPERANDS : EXPRESSIONS);
+
+const combinationsAt = (position: string, expressions: readonly string[]): readonly Combination[] =>
+  expressions.flatMap((e) => (expressions === OPERANDS ? [e] : [e, `(${e})`])).map((expression) => ({ position, expression }));
+
+/** A class per combination, together with the combination each line belongs to. */
+function programOf(combinations: readonly Combination[]): { source: string; combinationAt: Map<number, Combination> } {
+  let source = DECLARATIONS;
+  const combinationAt = new Map<number, Combination>();
+  combinations.forEach((combination, i) => {
+    const { position, expression } = combination;
+    const statements = position.replaceAll("STATE", STATE).replaceAll("@", () => expression);
+    const code = `class Place${i} extends Place { String run() { ${VARIABLES} ${statements} } }\n`;
+    const line = source.split("\n").length;
+    for (let k = 0; k < code.split("\n").length - 1; k++) combinationAt.set(line + k, combination);
+    source += code;
+  });
+  source += `public class Main {
+  static void run(Place p) {
+    try { System.out.println(p.run() + "\\u0001"); } catch (Throwable e) { System.out.println("exception\\u0001"); }
+  }
+  public static void main(String[] args) {
+${combinations.map((_, i) => `    run(new Place${i}());`).join("\n")}
+  }
+}
+`;
+  return { source, combinationAt };
+}
+
+const outputsIn = (stdout: string): string[] =>
+  stdout.split("\u0001\n").slice(0, -1).map((text) => text.replace(/[[\w$.;]+@[0-9a-f]+\]?/g, "an object"));
+
+/**
+ * What Java prints for each position and expression; a combination that is missing is one Java
+ * refuses to compile. Parentheses are only mentioned where they make a difference. Java writes the
+ * file: `OIDE_UPDATE_JAVA_ORACLE=1 pnpm test every-position`.
+ */
+type Expected = Record<string, Record<string, string | null>>;
+const EXPECTED_FILE = join(dirname(fileURLToPath(import.meta.url)), "every-position.expected.json");
+const IS_UPDATE = process.env.OIDE_UPDATE_JAVA_ORACLE === "1";
+const expected: Expected = IS_UPDATE ? {} : JSON.parse(readFileSync(EXPECTED_FILE, "utf8"));
+
+function expectedOutput({ position, expression }: Combination): string | null {
+  const outputs = expected[position]!;
+  const own = outputs[expression];
+  return own !== undefined ? own : ((expression.startsWith("(") ? outputs[expression.slice(1, -1)] : null) ?? null);
+}
+
+const chunksOf = <T>(items: readonly T[], size: number): readonly (readonly T[])[] =>
+  Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
+
+/** Runs what compiles and leaves out the lines with an error until nothing is left to complain about. */
+async function runWhatCompiles(
+  combinations: readonly Combination[],
+  run: (source: string) => Promise<{ readonly errorLines: readonly number[]; readonly outputs: readonly string[] }>,
+): Promise<Map<Combination, string>> {
+  const results = new Map<Combination, string>();
+  let rest = combinations;
+  while (rest.length > 0) {
+    const { source, combinationAt } = programOf(rest);
+    const { errorLines, outputs } = await run(source);
+    if (errorLines.length > 0) {
+      const wrong = new Set(errorLines.map((line) => combinationAt.get(line)));
+      expect(wrong, "an error outside of all combinations").not.toContain(undefined);
+      rest = rest.filter((c) => !wrong.has(c));
+      continue;
+    }
+    expect(outputs.length, source).toBeGreaterThan(0);
+    outputs.forEach((output, i) => results.set(rest[i]!, output));
+    rest = rest.slice(outputs.length);
+  }
+  return results;
+}
+
+const runInWorkshop = async (source: string) => {
+  // The analyzer has to find every error: what only the compiler rejects is not marked in the editor.
+  const { diagnostics } = analyzeProgram([{ uri: "ws:///Main.java", source }]);
+  const errorLines = diagnostics.filter((d) => d.severity === "error").map((d) => d.lineCol.start.line);
+  if (errorLines.length > 0) return { errorLines, outputs: [] };
+  const res = compileAndRunJava(source, { stepBudget: 50_000_000 });
+  expect(res.diagnostics.filter((d) => d.severity === "error").map((d) => [d.headline, source.slice(d.span.from, d.span.to)])).toEqual([]);
+  expect(res.compiled, res.stderr).toBe(true);
+  // The workshop ends the program where Java goes on behind `catch`.
+  return { errorLines, outputs: [...outputsIn(res.stdout), ...(res.exitStatus === "trap" ? ["exception"] : [])] };
+};
+
+describe("every expression in every position runs like in Java or is reported", () => {
+  const oracle = isJavaOracleAvailable() ? new WarmJavaOracle() : null;
+  let compiledInWorkshop = 0;
+
+  const runInJava = async (source: string) => {
+    const res = await oracle!.runCase({ files: [{ name: "Main.java", source }], release: "21", timeoutMs: 30_000 });
+    const errorLines = res.diagnostics.map((d) => Number(/^line (\d+)/.exec(d)![1]));
+    if (res.compiled) expect(res.exception).toBeNull();
+    return { errorLines, outputs: outputsIn(res.stdout) };
+  };
+
+  beforeAll(() => oracle?.start());
+
+  afterAll(async () => {
+    await oracle?.stop();
+    if (IS_UPDATE) writeFileSync(EXPECTED_FILE, `${JSON.stringify(expected, null, 1)}\n`);
+  });
+
+  for (const [kind, positions] of Object.entries(ALL_POSITIONS)) {
+    const expressions = expressionsFor(kind);
+    it(kind, async () => {
+      if (IS_UPDATE) {
+        for (const position of positions) {
+          const results = await runWhatCompiles(combinationsAt(position, expressions), runInJava);
+          const outputOf = new Map([...results].map(([c, output]) => [c.expression, output]));
+          expected[position] = Object.fromEntries(
+            expressions.flatMap((e) => {
+              const plain = outputOf.get(e);
+              const inParentheses = expressions === OPERANDS ? plain : outputOf.get(`(${e})`);
+              return [
+                ...(plain !== undefined ? [[e, plain]] : []),
+                ...(plain !== inParentheses ? [[`(${e})`, inParentheses ?? null]] : []),
+              ] as [string, string | null][];
+            }),
+          );
+        }
+      }
+      const all = positions.flatMap((position) => combinationsAt(position, expressions));
+      if (oracle !== null && !IS_UPDATE) {
+        // Checks the file itself, but not again what Java refuses to compile.
+        const valid = all.filter((c) => expectedOutput(c) !== null);
+        const inJava = await runWhatCompiles(valid, runInJava);
+        expect(valid.filter((c) => inJava.get(c) !== expectedOutput(c))).toEqual([]);
+      }
+
+      // The analyzer reports only one `System.out` or `System.in` per program, so these need many short programs.
+      const isReportedLast = ({ expression }: Combination): boolean => expression.includes("System.");
+      const chunks = [
+        ...chunksOf(all.filter((c) => !isReportedLast(c)), 150),
+        ...chunksOf(all.filter(isReportedLast), 5),
+      ];
+      const results: (readonly [Combination, string])[] = [];
+      for (const chunk of chunks) results.push(...(await runWhatCompiles(chunk, runInWorkshop)));
+      const wrong = results.filter(([c, output]) => output !== expectedOutput(c));
+      expect(wrong.map(([c, output]) => ({ ...c, output, java: expectedOutput(c) ?? "does not compile" }))).toEqual([]);
+      compiledInWorkshop += results.length;
+    });
+  }
+
+  it("does not simply reject everything", () => {
+    expect(compiledInWorkshop).toBeGreaterThan(4000);
+  });
+});

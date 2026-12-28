@@ -236,6 +236,8 @@ export function formatJavaMethodNameDe(functionName: string): string {
   if (methodName === "<init>") {
     return className === COMPACT_CLASS ? "Startwerte" : `${className} (Konstruktor)`;
   }
+  if (methodName === "<clinit>") return `${displayClassName(className)} (Startwerte)`;
+  if (methodName === "<static>") return `${displayClassName(className)} (static-Block)`;
   return className === COMPACT_CLASS ? methodName : withoutSignature;
 }
 
