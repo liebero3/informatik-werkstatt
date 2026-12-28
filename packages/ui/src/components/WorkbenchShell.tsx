@@ -877,6 +877,10 @@ export function WorkbenchShell({
 
   const registerSecondarySlot = useCallback(
     (payload: WorkbenchSecondarySlotPayload | null) => {
+      if (payload === null) {
+        // The view is gone. The next one, e.g. for another file, numbers its focus requests from 1 again.
+        lastHandledFocusSeqRef.current = 0;
+      }
       setSecondarySlotState((prev) => {
         if (payload === null) {
           return prev === null ? prev : null;
