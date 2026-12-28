@@ -244,6 +244,13 @@ function pyStr(s: string, line: number): PyValue {
   return { kind: "str", value: s };
 }
 
+/** Title or label of a plot. An SVG text from `to_svg()` can be longer than all other texts. */
+function plotText(val: PyValue | undefined, line: number): string | undefined {
+  if (val?.kind !== "str") return undefined;
+  pyStr(val.value, line);
+  return val.value;
+}
+
 class PyRuntimeError extends Error {
   readonly line: number;
   readonly messageDe: string;
@@ -2674,9 +2681,9 @@ class PythonVm {
         const titleVal = kwargs.get("title") ?? args[0];
         const xLabelVal = kwargs.get("x_label") ?? args[1];
         const yLabelVal = kwargs.get("y_label") ?? args[2];
-        const title = titleVal?.kind === "str" ? titleVal.value : undefined;
-        const xLabel = xLabelVal?.kind === "str" ? xLabelVal.value : undefined;
-        const yLabel = yLabelVal?.kind === "str" ? yLabelVal.value : undefined;
+        const title = plotText(titleVal, line);
+        const xLabel = plotText(xLabelVal, line);
+        const yLabel = plotText(yLabelVal, line);
         vm.reserveStageMemory(STAGE_OBJECT_BYTES + textBytes(title, xLabel, yLabel), line);
         const engine = new PlotEngine({
           ...(title !== undefined ? { title } : {}),
@@ -3107,7 +3114,7 @@ class PythonVm {
           line,
         );
       }
-      const text = label?.kind === "str" ? label.value : undefined;
+      const text = plotText(label, line);
       this.reserveStageMemory(RECORD_BYTES + points * PLOT_POINT_BYTES + textBytes(text), line);
     };
     const drawSvg = (line: number): string => {

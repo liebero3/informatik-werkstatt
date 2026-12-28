@@ -600,6 +600,25 @@ while True:
     );
   }, 30_000);
 
+  it.each(["Plot(svg)", "Plot(y_label=svg)", "Plot().line([], [], label=svg)", "Plot().function(abs, 0, 1, label=svg)"])(
+    "does not take the long SVG text of a plot as text of another one: %s",
+    (plot) => {
+      const res = runPython(`
+from werkstatt import Plot
+p = Plot()
+for i in range(3):
+    p.line([], [], label="x" * 16000)
+svg = p.to_svg()
+${plot}
+`);
+      expect(res.exitStatus).toBe("memory_limit");
+      expect(res.diagnostics[0]).toMatchObject({
+        line: 7,
+        messageDe: "Zeichenkettenlimit (16384 Zeichen) überschritten.",
+      });
+    },
+  );
+
   it("rejects more series than the stage can show in one plot", () => {
     const plot = (series: number): string => `
 from werkstatt import Plot
