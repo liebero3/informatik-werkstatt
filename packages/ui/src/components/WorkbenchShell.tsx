@@ -578,6 +578,7 @@ export interface WorkbenchShellProps {
   readonly isKeyboardOpen: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
+  /** While the status bar is hidden, the menu shows it as well, and the banner in case of an error. */
   readonly bottomRight?: ComponentChildren;
   readonly topBanner?: ComponentChildren;
   readonly onBugReportClick?: () => void;
@@ -1436,7 +1437,17 @@ export function WorkbenchShell({
                         {overflowActions.length > 0 && (
                           <div class="oide-menu-divider" role="separator" />
                         )}
-                        <div class="oide-menu-status" aria-label="Speicher- und Sitzungsstatus">
+                        <div
+                          class="oide-menu-status"
+                          aria-label="Speicher- und Sitzungsstatus"
+                          onClick={(event) => {
+                            // Its buttons can open a dialog, which must not share Escape with the menu.
+                            if ((event.target as Element).closest("button") !== null) {
+                              setOverflowOpen(false);
+                              overflowTriggerRef.current?.focus();
+                            }
+                          }}
+                        >
                           {menuStatusRows.map((row, index) => (
                             <div key={index} class="oide-menu-status-row">
                               {row}

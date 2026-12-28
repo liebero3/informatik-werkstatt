@@ -681,8 +681,34 @@ describe("SaveEngine recovery", () => {
     engine.markDirty("ws", "f", "v1");
     await engine.flushFile("ws", "f");
     pageEvents.dispatchEvent(new Event("online"));
+    expect((await engine.flushAll("ws")).ok).toBe(false);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(requests).toHaveLength(1);
+    engine.dispose();
+  });
+
+  it("keeps late exam text in the journal only until the server has it", async () => {
+    let isOnline = false;
+    const journal = new MemoryOnlyDirtyJournal();
+    const { engine } = setupEngine(
+      async () => {
+        if (!isOnline) {
+          throw new TypeError("Failed to fetch");
+        }
+        return jsonResponse(
+          { outcome: "exam_late_save", version: 9, contentSha256: SHA, showcaseOptOut: false },
+          423,
+        );
+      },
+      { dirtyJournal: journal },
+    );
+    engine.markDirty("ws", "f", "late");
+    await engine.flushFile("ws", "f");
+    expect(await journal.listAll()).toHaveLength(1);
+    isOnline = true;
+    await engine.flushFile("ws", "f");
+    expect(await journal.listAll()).toEqual([]);
+    expect(engine.getFileState("ws", "f")).toMatchObject({ content: "late", dirty: true });
     engine.dispose();
   });
 
@@ -922,6 +948,67 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
+  it("asks before leaving while offline, even if no save has failed yet", async () => {
+    const { engine, pageEvents } = setupEngine(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    engine.markDirty("ws", "f", "v1");
+    vi.stubGlobal("navigator", { onLine: false });
+    const event = new Event("beforeunload", { cancelable: true });
+    pageEvents.dispatchEvent(event);
+    vi.unstubAllGlobals();
+    expect(event.defaultPrevented).toBe(true);
+    engine.dispose();
+  });
+
+  it("saves after 10 s at the latest while someone types without a pause", async () => {
+    const { engine, requests } = setupEngine(async (request) => savedResponse(request));
+    for (let second = 0; second < 25; second += 1) {
+      engine.markDirty("ws", "f", `v${second}`);
+      await vi.advanceTimersByTimeAsync(500);
+      engine.markDirty("ws", "f", `v${second}.5`);
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(requests.map((r) => r.content)).toEqual(["v9.5", "v19.5"]);
+    engine.dispose();
+  });
+
+  it("keeps unsaved text of an earlier visit until it is put back", async () => {
+    const journal = new MemoryOnlyDirtyJournal();
+    const { engine } = setupEngine(async (request) => savedResponse(request), {
+      dirtyJournal: journal,
+    });
+    const earlier = {
+      workspaceId: "ws",
+      fileId: "f",
+      content: "earlier",
+      expectedVersion: 1,
+      clientSessionId: "closed-tab",
+      clientSeq: 4,
+      updatedAt: 1_000,
+    };
+    await journal.put(earlier);
+    engine.registerFile({ workspaceId: "ws", fileId: "f", content: "server", version: 1 });
+    engine.resetFiles();
+    expect(await journal.get("ws", "f")).toEqual(earlier);
+
+    engine.markDirty("ws", "f", "earlier", earlier.updatedAt);
+    expect((await journal.get("ws", "f"))?.updatedAt).toBe(1_000);
+    await engine.flushAll();
+    expect(await journal.listAll()).toEqual([]);
+    engine.dispose();
+  });
+
+  it("does not save on every key while typing on during an outage", async () => {
+    const { engine, requests } = setupEngine(async () => new Response("", { status: 503 }));
+    for (let i = 0; i < 100; i += 1) {
+      engine.markDirty("ws", "f", `v${i}`);
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    expect(requests.length).toBeLessThanOrEqual(2);
+    engine.dispose();
+  });
+
   it("does not ask before leaving when the native app takes over failed saves", async () => {
     const { engine, pageEvents } = setupEngine(
       async () => {
@@ -1005,7 +1092,7 @@ describe("SaveEngine recovery", () => {
   });
 
   it("does not spend the keepalive budget on a file in conflict", async () => {
-    const { engine, keepaliveIds, pageEvents } = setupEngine(async () =>
+    const { engine, requests, keepaliveIds, pageEvents } = setupEngine(async () =>
       jsonResponse(
         { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
         409,
@@ -1019,7 +1106,8 @@ describe("SaveEngine recovery", () => {
     const event = new Event("beforeunload", { cancelable: true });
     pageEvents.dispatchEvent(event);
     await engine.flushPagehide();
-    expect(event.defaultPrevented).toBe(false);
+    // Only the first attempt for "f": the other file fits into the keepalive budget.
+    expect(requests).toHaveLength(1);
     expect(keepaliveIds).toEqual(["ws\u0000g"]);
     engine.dispose();
   });
@@ -1133,12 +1221,13 @@ describe("SaveEngine recovery", () => {
     _name,
     drop,
   ) => {
-    for (const outcome of ["saved", "conflict", "stale_client_seq"] as const) {
+    for (const outcome of ["saved", "conflict", "exam_late_save", "stale_client_seq"] as const) {
       for (const hasSeq of [true, false]) {
         const report = vi.fn();
         const { engine } = setupEngine(async (request) => savedResponse(request), {
           onSaved: report,
           onConflict: report,
+          onExamLateSave: report,
           onStaleSeq: report,
         });
         engine.markDirty("ws", "f", "v1");
@@ -1161,6 +1250,54 @@ describe("SaveEngine recovery", () => {
         engine.dispose();
       }
     }
+  });
+
+  it.each(["saved", "exam_late_save"] as const)(
+    "waits for a pause again after the native app has sent the text (%s)",
+    async (outcome) => {
+      const { engine, requests } = setupEngine(async (request) => savedResponse(request));
+      engine.markDirty("ws", "f", "v1");
+      const [snapshot] = engine.collectDirtySnapshots();
+      await engine.applyNativeSaveAck({
+        workspaceId: "ws",
+        fileId: "f",
+        outcome,
+        version: 2,
+        savedAt: "2026-12-27T00:00:00.000Z",
+        clientSeq: snapshot!.clientSeq,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      engine.markDirty("ws", "f", "v2");
+      await vi.advanceTimersByTimeAsync(engine.debounceMs - 1);
+      expect(requests).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requests.map((request) => request.content)).toEqual(["v2"]);
+      engine.dispose();
+    },
+  );
+
+  it("still hands in what was typed after the native app sent late exam text", async () => {
+    const { engine, requests } = setupEngine(async () =>
+      jsonResponse(
+        { outcome: "exam_late_save", version: 1, contentSha256: SHA, showcaseOptOut: false },
+        423,
+      ),
+    );
+    engine.markDirty("ws", "f", "v1");
+    const [snapshot] = engine.collectDirtySnapshots();
+    engine.markDirty("ws", "f", "v2");
+    await engine.applyNativeSaveAck({
+      workspaceId: "ws",
+      fileId: "f",
+      outcome: "exam_late_save",
+      version: 1,
+      savedAt: "2026-12-27T00:00:00.000Z",
+      clientSeq: snapshot!.clientSeq,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests.map((request) => request.content)).toEqual(["v2"]);
+    expect(engine.getFailureKind("ws")).toBe("frozen");
+    engine.dispose();
   });
 
   it("reports no native save for an old baseline when clearing the journal takes longer", async () => {
@@ -1246,7 +1383,66 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
-  it("does not hold back the page for a large file in conflict", async () => {
+  it("keeps a conflict until it is decided, also while typing and without a connection", async () => {
+    let isOnline = true;
+    const onError = vi.fn();
+    const { engine, requests, pageEvents } = setupEngine(
+      async () => {
+        if (!isOnline) {
+          throw new TypeError("Failed to fetch");
+        }
+        return jsonResponse(
+          { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+          409,
+        );
+      },
+      { onError },
+    );
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushAll("ws");
+    engine.markDirty("ws", "f", "v2");
+    const event = new Event("beforeunload", { cancelable: true });
+    pageEvents.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests).toHaveLength(1);
+
+    isOnline = false;
+    const result = await engine.flushAll("ws", { retryConflicts: true });
+    expect(result.conflictFileIds).toEqual(["f"]);
+    expect(engine.getFileState("ws", "f")).toMatchObject({
+      content: "v2",
+      lastFailureKind: "conflict",
+    });
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests).toHaveLength(2);
+    engine.dispose();
+  });
+
+  it("reports during a conflict that the file is locked or gone, but keeps the conflict", async () => {
+    let isLocked = false;
+    const onError = vi.fn();
+    const { engine } = setupEngine(
+      async () =>
+        isLocked
+          ? new Response("", { status: 403 })
+          : jsonResponse(
+              { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+              409,
+            ),
+      { onError },
+    );
+    engine.markDirty("ws", "f", "v1");
+    await engine.flushAll("ws");
+    isLocked = true;
+    await engine.flushAll("ws", { retryConflicts: true });
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ httpStatus: 403 }));
+    expect(engine.getFailureKind("ws")).toBe("conflict");
+    engine.dispose();
+  });
+
+  it("asks before leaving during a conflict, but does not send the refused text again", async () => {
     const { engine, requests, pageEvents } = setupEngine(async () =>
       jsonResponse(
         { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
@@ -1258,7 +1454,7 @@ describe("SaveEngine recovery", () => {
     const event = new Event("beforeunload", { cancelable: true });
     pageEvents.dispatchEvent(event);
     await engine.flushPagehide();
-    expect(event.defaultPrevented).toBe(false);
+    expect(event.defaultPrevented).toBe(true);
     expect(requests).toHaveLength(1);
     engine.dispose();
   });

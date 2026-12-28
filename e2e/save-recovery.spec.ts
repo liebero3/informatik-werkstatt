@@ -1,45 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
-
-const SAVE_URL = /\/api\/v2\/workspaces\/\d+\/files\/\d+$/;
-
-const editorText = (page: Page) => page.locator(".cm-content").first();
-const statusBar = (page: Page) => page.getByRole("contentinfo", { name: "Statusleiste" });
-
-/** Creates an assignment of its own, so that parallel tests never share a workspace. */
-async function openNewAssignment(page: Page, content: string): Promise<void> {
-  const login = await page.request.post("/api/v2/auth/dev-login", {
-    data: { role: "teacher", mode: "bearer" },
-  });
-  const { accessToken } = (await login.json()) as { accessToken: string };
-  const headers = { authorization: `Bearer ${accessToken}` };
-  const courseSlug = "2026-27/q1-q2-informatik";
-  const courses = (await (await page.request.get("/api/v2/courses", { headers })).json()) as {
-    id: string;
-    slug: string;
-  }[];
-  const slug = `e2e/speichern-${Date.now()}-${test.info().workerIndex}`;
-  const created = await page.request.post(
-    `/api/v2/courses/${courses.find((c) => c.slug === courseSlug)!.id}/assignments`,
-    {
-      headers,
-      data: {
-        slug,
-        title: "Speichern",
-        moduleKind: "python",
-        starterFiles: [{ path: "main.py", content }],
-      },
-    },
-  );
-  expect(created.status()).toBe(201);
-  await page.goto(`/app/kurs/${encodeURIComponent(courseSlug)}/${encodeURIComponent(slug)}`);
-  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
-  await expect(editorText(page)).toContainText("start");
-}
-
-async function typeAtStart(page: Page, text: string): Promise<void> {
-  await editorText(page).press("ControlOrMeta+Home");
-  await page.keyboard.type(text);
-}
+import { expect, test } from "@playwright/test";
+import { SAVE_URL, editorText, openNewAssignment, statusBar, typeAtStart } from "./save-helpers.js";
 
 test.describe("Saving recovers on its own", () => {
   test("the status bar settles after an autosave and after a lost connection", async ({ page }) => {
