@@ -1,0 +1,276 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { SAVE_URL, editorText, openNewAssignment, statusBar, typeAtStart } from "./save-helpers.js";
+import { VIEWPORTS, assertNoHorizontalOverflow } from "./helpers.js";
+
+const conflictDialog = (page: Page) => page.getByRole("dialog", { name: /^Zwei Fassungen von/ });
+const saveState = (page: Page, text: string) => statusBar(page).getByText(text, { exact: true });
+
+/** The workspace of an assignment as another device of the same learner sees it. */
+async function otherDevice(page: Page, title: string) {
+  const login = await page.request.post("/api/v2/auth/dev-login", {
+    data: { role: "student", username: "demo-student", mode: "bearer" },
+  });
+  const { accessToken } = (await login.json()) as { accessToken: string };
+  const headers = { authorization: `Bearer ${accessToken}` };
+  const workspaces = (await (await page.request.get("/api/v2/workspaces", { headers })).json()) as {
+    id: string;
+    title: string;
+  }[];
+  const url = `/api/v2/workspaces/${workspaces.find((w) => w.title === title)!.id}`;
+  const readFiles = async () =>
+    (
+      (await (await page.request.get(url, { headers })).json()) as {
+        files: { id: string; path: string; content: string; version: number }[];
+      }
+    ).files;
+  return {
+    id: url.split("/").pop()!,
+    readFiles,
+    save: async (content: string) => {
+      const [file] = await readFiles();
+      const response = await page.request.put(`${url}/files/${file!.id}`, {
+        headers,
+        data: {
+          content,
+          expectedVersion: file!.version,
+          clientSessionId: `other-device-${Date.now()}`,
+          clientSeq: 1,
+          isKeepalive: false,
+        },
+      });
+      expect(response.status()).toBe(200);
+    },
+    readSnapshots: async () => {
+      const list = (await (await page.request.get(`${url}/snapshots`, { headers })).json()) as {
+        snapshots: { id: string; label?: string; message?: string }[];
+      };
+      return Promise.all(
+        list.snapshots.map(async ({ id }) =>
+          (await page.request.get(`${url}/snapshots/${id}`, { headers })).text(),
+        ),
+      );
+    },
+  };
+}
+
+/** Makes every save of this page fail, also the ones it sends while it is being closed. */
+async function cutConnectionForSaves(page: Page): Promise<() => Promise<void>> {
+  await page.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    window.fetch = (input, init) =>
+      init?.method === "PUT" && "savesFail" in window
+        ? Promise.reject(new TypeError("Failed to fetch"))
+        : realFetch(input, init);
+  });
+  return () => page.evaluate(() => void Object.assign(window, { savesFail: true }));
+}
+
+/** Closes the tab without being asked and opens the task again in a new one. */
+async function reopenInNewTab(
+  page: Page,
+  url = page.url(),
+  account = "Dev: Schüler",
+): Promise<Page> {
+  const context = page.context();
+  await page.close();
+  const next = await context.newPage();
+  await next.goto(url);
+  await next.getByRole("button", { name: account, exact: true }).click();
+  await expect(editorText(next)).toContainText("start");
+  return next;
+}
+
+async function openHistory(page: Page): Promise<Locator> {
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("combobox", { name: "Befehl suchen" }).fill("Verlauf");
+  await page.keyboard.press("Enter");
+  const history = page.getByRole("dialog", { name: /Verlauf/ });
+  await expect(history).toBeVisible();
+  return history;
+}
+
+test.describe("No way out of a task loses text", () => {
+  test("text typed without a connection is back after closing the tab, but only for its author", async ({ page }) => {
+    const cutConnection = await cutConnectionForSaves(page);
+    const title = await openNewAssignment(page, "start = 1\n");
+    await cutConnection();
+    await typeAtStart(page, "OFFLINE");
+    await expect(saveState(page, "Speicherfehler")).toBeVisible();
+
+    const url = page.url();
+    const { id } = await otherDevice(page, title);
+    const teacher = await reopenInNewTab(page, `/app/workspace/${id}`, "Dev: Lehrkraft");
+    await expect(editorText(teacher)).not.toContainText("OFFLINE");
+
+    const next = await reopenInNewTab(teacher, url);
+    await expect(editorText(next)).toContainText("OFFLINEstart");
+    await expect(next.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+      "Er ist jetzt wieder da.",
+    );
+    await expect(saveState(next, "Gespeichert")).toBeVisible();
+    expect((await (await otherDevice(next, title)).readFiles())[0]!.content).toBe("OFFLINEstart = 1\n");
+
+    const third = await reopenInNewTab(next);
+    await expect(editorText(third)).toContainText("OFFLINEstart");
+    await expect(third.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toHaveCount(0);
+  });
+
+  test("a conflict shows both versions, survives the tab and keeps the own one", async ({
+    page,
+  }) => {
+    const title = await openNewAssignment(page, "start = 1\n");
+    const other = await otherDevice(page, title);
+    await other.save("anderes_geraet = 1\nstart = 1\n");
+    await typeAtStart(page, "HIER");
+    await expect(conflictDialog(page).locator("mark")).toHaveText([
+      "HIERstart = 1",
+      "anderes_geraet = 1",
+      "start = 1",
+    ]);
+    await page.keyboard.press("Escape");
+    await expect(conflictDialog(page)).toHaveCount(0);
+    await expect(editorText(page)).toContainText("HIERstart");
+
+    const question = page.waitForEvent("dialog");
+    await page.close({ runBeforeUnload: true });
+    await (await question).dismiss();
+
+    const next = await reopenInNewTab(page);
+    await expect(conflictDialog(next)).toContainText(/Deine Fassung hier · \d\d:\d\d Uhr/);
+    await conflictDialog(next).getByRole("button", { name: "Meine Fassung behalten" }).click();
+    await expect(conflictDialog(next)).toHaveCount(0);
+    await expect(saveState(next, "Gespeichert")).toBeVisible();
+    await expect(editorText(next)).toContainText("HIERstart");
+    expect((await other.readFiles())[0]!.content).toBe("HIERstart = 1\n");
+    expect((await other.readSnapshots()).join()).toContain("anderes_geraet");
+  });
+
+  test("taking the other version can keep the own text as a copy", async ({ page }) => {
+    const title = await openNewAssignment(page, "start = 1\n");
+    const other = await otherDevice(page, title);
+    await other.save("ANDERS\n");
+    await typeAtStart(page, "HIER");
+    await conflictDialog(page).getByRole("button", { name: "Später entscheiden" }).last().click();
+    const history = await openHistory(page);
+    await expect(history.getByText("Entscheide zuerst mit „Fassungen vergleichen“")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(history).toHaveCount(0);
+    await statusBar(page).getByRole("button", { name: "Fassungen vergleichen" }).click();
+    await page.setViewportSize(VIEWPORTS.smallPhone);
+    await assertNoHorizontalOverflow(page, "conflict dialog");
+    await conflictDialog(page).getByRole("button", { name: /meine als Kopie/ }).click();
+    await expect(conflictDialog(page)).toHaveCount(0);
+    await expect(editorText(page)).toContainText("ANDERS");
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await typeAtStart(page, "WEITER");
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+    const contents = (await other.readFiles()).map((file) => file.content);
+    expect(contents.sort()).toEqual(["HIERstart = 1\n", "WEITERANDERS\n"]);
+  });
+
+  test("a snapshot is refused while the text on the screen is not saved", async ({ page }) => {
+    const title = await openNewAssignment(page, "start = 1\n");
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503 }));
+    await typeAtStart(page, "SEHRWICHTIG");
+    const history = await openHistory(page);
+    const name = history.getByLabel("Name für neuen manuellen Stand");
+    await name.fill("Fertig");
+    await name.press("Enter");
+    await expect(history.getByRole("alert")).toContainText(
+      "Stand nicht gesichert: Dein Text ist noch nicht gespeichert.",
+    );
+    await expect(name).toHaveValue("Fertig");
+    const other = await otherDevice(page, title);
+    expect((await other.readSnapshots()).join()).not.toContain("Fertig");
+
+    await page.unroute(SAVE_URL);
+    await name.press("Enter");
+    await expect(name).toHaveValue("");
+    await expect(history.getByRole("alert")).toHaveCount(0);
+    expect((await other.readSnapshots()).join()).toContain("SEHRWICHTIG");
+  });
+
+  test("text typed while an older state is being restored is not replaced", async ({ page }) => {
+    const title = await openNewAssignment(page, "start = 1\n");
+    await typeAtStart(page, "VORHER");
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+
+    const restored = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    await page.route(/\/restore$/, async (route) => {
+      const response = await route.fetch();
+      restored.resolve();
+      await answer.promise;
+      await route.fulfill({ response });
+    });
+    const history = await openHistory(page);
+    await history.getByRole("button", { name: "Wiederherstellen", exact: true }).click();
+    await history.getByRole("button", { name: "Jetzt wiederherstellen" }).click();
+    await restored.promise;
+    await page.keyboard.press("Escape");
+    await expect(history).toHaveCount(0);
+    await typeAtStart(page, "WAEHRENDDESSEN");
+    answer.resolve();
+
+    await expect(conflictDialog(page).locator("mark")).toHaveText([
+      "WAEHRENDDESSENVORHERstart = 1",
+      "start = 1",
+    ]);
+    await conflictDialog(page).getByRole("button", { name: "Meine Fassung behalten" }).click();
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+    await expect(editorText(page)).toContainText("WAEHRENDDESSENVORHERstart");
+    const other = await otherDevice(page, title);
+    expect((await other.readFiles())[0]!.content).toBe("WAEHRENDDESSENVORHERstart = 1\n");
+  });
+
+  test("closing a free workshop asks as soon as something was typed", async ({ page }) => {
+    const untouched = await page.context().newPage();
+    await untouched.goto("/app/werkstatt/python");
+    await expect(editorText(untouched)).toBeVisible();
+    const closed = untouched.waitForEvent("close");
+    await untouched.close({ runBeforeUnload: true });
+    await closed;
+
+    await page.goto("/app/werkstatt/python");
+    await typeAtStart(page, "# FREI");
+    const question = page.waitForEvent("dialog");
+    await page.close({ runBeforeUnload: true });
+    const dialog = await question;
+    expect(dialog.type()).toBe("beforeunload");
+    await dialog.dismiss();
+    await expect(editorText(page)).toContainText("# FREI");
+  });
+
+  test("account details that arrive late do not cause a conflict", async ({ page }) => {
+    const answer = Promise.withResolvers<void>();
+    let requests = 0;
+    await page.route(/\/auth\/me$/, async (route) => {
+      // Before the login, right after it, and once more for the preferences.
+      requests += 1;
+      if (requests === 3) {
+        await answer.promise;
+      }
+      await route.continue();
+    });
+    await openNewAssignment(page, "start = 1\n");
+    expect(requests).toBe(3);
+    const late = page.waitForResponse(/\/auth\/me$/);
+    answer.resolve();
+    await late;
+    await typeAtStart(page, "HIER");
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+    await expect(conflictDialog(page)).toHaveCount(0);
+  });
+
+  test("a shared device keeps nothing in the browser", async ({ page }) => {
+    await openNewAssignment(page, "start = 1\n", { sharedDevice: true });
+    await page.route(SAVE_URL, (route) => route.abort("internetdisconnected"));
+    await typeAtStart(page, "GEHEIM");
+    await expect(saveState(page, "Speicherfehler")).toBeVisible();
+    const stored = await page.evaluate(async () => ({
+      databases: await indexedDB.databases(),
+      items: localStorage.length + sessionStorage.length,
+    }));
+    expect(stored).toEqual({ databases: [], items: 0 });
+  });
+});

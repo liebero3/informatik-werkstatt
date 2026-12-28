@@ -459,10 +459,11 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
         { status: 200, headers: { "Content-Type": "application/json" } },
       ),
     );
+    const reconcileJournal = new MemoryOnlyDirtyJournal();
     const engineReconcile = new SaveEngine({
       sharedDevice: true,
       authClient,
-      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      dirtyJournal: reconcileJournal,
       keepaliveScheduler: scheduler,
       fetch: retryFetch,
       clientSessionId: "sess-reconcile",
@@ -496,6 +497,8 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
 
     expect(harness.collectDirty()).toEqual([]);
     expect(engineReconcile.hasRetryableDirtyChanges("ws1")).toBe(false);
+    // The server has the late exam text; the conflict still needs a decision.
+    expect((await reconcileJournal.listAll()).map((entry) => entry.fileId)).toEqual(["f1"]);
     await engineReconcile.flushAll("ws1", { skipConflictAndFrozen: true });
     expect(retryFetch).not.toHaveBeenCalled();
 

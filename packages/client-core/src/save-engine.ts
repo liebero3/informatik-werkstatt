@@ -18,6 +18,8 @@ import type {
 
 export const SHARED_DEVICE_AUTOSAVE_DEBOUNCE_MS = 1_000 as const;
 export const PERSONAL_DEVICE_AUTOSAVE_DEBOUNCE_MS = 2_500 as const;
+/** Someone who types without a pause is saved after this time at the latest. */
+export const AUTOSAVE_MAX_WAIT_MS = 10_000 as const;
 
 /** Automatic retries wait a random time between the minimum and a limit that doubles up to the maximum. */
 export const SAVE_RETRY_MIN_DELAY_MS = 2_000 as const;
@@ -144,6 +146,8 @@ interface InternalFileState {
   priority: FileSavePriority;
   /** Next planned save: the autosave after an edit or the retry after a failure. */
   saveTimer: ReturnType<typeof setTimeout> | null;
+  /** When the autosave stops waiting for a pause; `null` until the first edit after an attempt. */
+  autosaveDeadline: number | null;
   /** Failed attempts in a row that are being retried; 0 when no retry is due. */
   retryCount: number;
   staleSeqRetries: number;
@@ -235,7 +239,8 @@ export function generateClientSessionUuid(
 /**
  * Same-Session-OCC `SaveEngine` managing:
  * - Stable per-tab `clientSessionId` and monotonically increasing per-file `clientSeq`
- * - Policy-driven debounced autosave (`1000 ms` on shared devices, `2500 ms` otherwise)
+ * - Policy-driven debounced autosave (`1000 ms` on shared devices, `2500 ms` otherwise,
+ *   after `10 s` even without a pause)
  * - Coalescing of rapid edits and in-flight serialization without self-conflicts
  * - Time limit per request and automatic retries after connection problems and server errors
  * - Deterministic handling of all 7 `FileSaveOutcome` results
@@ -314,6 +319,7 @@ export class SaveEngine {
       request: null,
       priority: input.priority ?? existing?.priority ?? "practice_code",
       saveTimer: null,
+      autosaveDeadline: null,
       retryCount: 0,
       staleSeqRetries: 0,
       lastFailureKind: null,
@@ -351,6 +357,10 @@ export class SaveEngine {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;
       }
+      if (state.dirty) {
+        // Otherwise an entry can only hold unsaved text from an earlier visit or another tab.
+        void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
+      }
       state.dirty = false;
       this.droppedSeqs.set(key, {
         clientSeq: state.clientSeq + 1,
@@ -358,7 +368,6 @@ export class SaveEngine {
       });
       this.files.delete(key);
       this.activeFlushes.delete(key);
-      void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
     }
   }
 
@@ -385,6 +394,10 @@ export class SaveEngine {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;
       }
+      if (state.dirty) {
+        // Otherwise an entry can only hold unsaved text from an earlier visit or another tab.
+        void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
+      }
       state.dirty = false;
       this.droppedSeqs.set(key, {
         clientSeq: state.clientSeq + 1,
@@ -392,7 +405,6 @@ export class SaveEngine {
       });
       this.files.delete(key);
       this.activeFlushes.delete(key);
-      void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
     }
   }
 
@@ -508,8 +520,9 @@ export class SaveEngine {
   /**
    * Records a local edit, increments the monotonic per-file `clientSeq`, persists to the
    * policy-driven `DirtyJournal`, and schedules (or coalesces) a debounced autosave.
+   * `typedAt` keeps the time of text that was typed in an earlier visit.
    */
-  markDirty(workspaceId: string, fileId: string, content: string): void {
+  markDirty(workspaceId: string, fileId: string, content: string, typedAt?: number): void {
     if (this.disposed) {
       return;
     }
@@ -528,6 +541,7 @@ export class SaveEngine {
         request: null,
         priority: "practice_code",
         saveTimer: null,
+        autosaveDeadline: null,
         retryCount: 0,
         staleSeqRetries: 0,
         lastFailureKind: null,
@@ -549,7 +563,7 @@ export class SaveEngine {
         expectedVersion: state.expectedVersion,
         clientSessionId: this.clientSessionId,
         clientSeq: state.clientSeq,
-        updatedAt: this.nowFn(),
+        updatedAt: typedAt ?? this.nowFn(),
       })
       .catch((error: unknown) => {
         this.onError?.({ workspaceId, fileId, error });
@@ -560,7 +574,9 @@ export class SaveEngine {
       return;
     }
 
-    this.planSave(state, this.debounceMs);
+    const now = this.nowFn();
+    state.autosaveDeadline ??= now + AUTOSAVE_MAX_WAIT_MS;
+    this.planSave(state, Math.max(0, Math.min(this.debounceMs, state.autosaveDeadline - now)));
   }
 
   /**
@@ -875,6 +891,9 @@ export class SaveEngine {
       }
       state.lastFailureKind = "frozen";
       state.retryCount = 0;
+      if (matchesLatestLocalEdit) {
+        this.forgetLateText(state);
+      }
       this.onExamLateSave?.({
         workspaceId: ack.workspaceId,
         fileId: ack.fileId,
@@ -938,18 +957,25 @@ export class SaveEngine {
   };
 
   /**
-   * Closing the tab would lose large files and files whose saves are failing,
-   * so the browser asks first while they are being saved.
+   * Closing the tab would lose large files and files whose saves are failing, so the browser
+   * asks first while they are being saved. It also asks while a conflict waits for a decision.
    */
   private readonly handleBeforeUnload = (event: Event): void => {
     const plan = this.keepaliveScheduler.planPagehide(this.buildKeepaliveItems());
+    const isOffline = globalThis.navigator?.onLine === false;
     const failing = plan.usedNativeBypass
       ? []
       : plan.sent.filter((item) => {
           const state = this.files.get(item.id);
-          return state !== undefined && (state.retryCount > 0 || state.lastFailureKind === "error");
+          return (
+            state !== undefined &&
+            (isOffline || state.retryCount > 0 || state.lastFailureKind === "error")
+          );
         });
-    if (this.saveNormally([...plan.droppedByBudget, ...failing])) {
+    const hasConflict = [...this.files.values()].some(
+      (state) => state.dirty && state.lastFailureKind === "conflict",
+    );
+    if (this.saveNormally([...plan.droppedByBudget, ...failing]) || hasConflict) {
       event.preventDefault();
       // Chrome and Edge before version 119 only ask when returnValue is set.
       (event as BeforeUnloadEvent).returnValue = "unsaved";
@@ -996,6 +1022,11 @@ export class SaveEngine {
     return isCurrent();
   }
 
+  /** The server keeps late exam text. In the journal it would be handed in again on every visit. */
+  private forgetLateText({ workspaceId, fileId }: InternalFileState): void {
+    void this.dirtyJournal.delete(workspaceId, fileId).catch(() => {});
+  }
+
   private buildFileUrl(workspaceId: string, fileId: string): string {
     return `${this.baseUrl}${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(workspaceId)}/files/${encodeURIComponent(fileId)}`;
   }
@@ -1028,6 +1059,7 @@ export class SaveEngine {
       while (!this.disposed && state.dirty && this.files.get(key) === state) {
         const sentSeq = state.clientSeq;
         const sentContent = state.content;
+        state.autosaveDeadline = null;
 
         const payload: FileSaveRequest = {
           content: sentContent,
@@ -1196,6 +1228,7 @@ export class SaveEngine {
         if (outcome === "exam_late_save") {
           state.lastFailureKind = "frozen";
           state.retryCount = 0;
+          this.forgetLateText(state);
           // Preserve local text without losing it; notify UI that exam is frozen.
           reportResult = () =>
             this.onExamLateSave?.({

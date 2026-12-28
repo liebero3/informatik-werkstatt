@@ -168,11 +168,26 @@ import {
   offsetToLineColumn,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+import { useUnloadQuestion } from "./leave-guard.js";
 import {
+  SaveConflictPanel,
+  findOpenConflict,
+  useSaveConflicts,
+  type SaveConflict,
+} from "./save-conflicts.js";
+import {
+  createCopyStore,
   findOwnFile,
   pickInitialFile,
   refreshTaskFiles as carryOutTaskFileRefresh,
 } from "./task-file-refresh.js";
+import {
+  collectNewerText,
+  describeUnsavedText,
+  readUnsavedText,
+  withUnsavedText,
+  type UnsavedText,
+} from "./unsaved-text.js";
 import { pickWorkspaceHelp, WorkspaceHintsSection, type WorkspaceHelp } from "./workspace-hints.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -678,6 +693,7 @@ function IdeApp() {
   const [historyNextBeforeSeq, setHistoryNextBeforeSeq] = useState<string | null>(null);
   const [historyLoadingMore, setHistoryLoadingMore] = useState<boolean>(false);
   const [historyCreatingSnapshot, setHistoryCreatingSnapshot] = useState<boolean>(false);
+  const [historyCreateError, setHistoryCreateError] = useState<string | null>(null);
   const [historyRestoring, setHistoryRestoring] = useState<boolean>(false);
   const [HistoryModalComp, setHistoryModalComp] = useState<
     ComponentType<SnapshotHistoryModalProps> | null
@@ -804,6 +820,12 @@ function IdeApp() {
     readonly proceed: () => void;
   } | null>(null);
   const leaveSeqRef = useRef<number>(0);
+  const saveConflicts = useSaveConflicts();
+  const {
+    open: openSaveConflicts,
+    report: reportSaveConflict,
+    start: startSaveConflicts,
+  } = saveConflicts;
 
   // Collapsible Partnerarbeit details for small viewports (#116)
   const [collabDetailsExpanded, setCollabDetailsExpanded] = useState<boolean>(true);
@@ -978,6 +1000,7 @@ function IdeApp() {
     setHistoryNextBeforeSeq(null);
     setHistoryLoadingMore(false);
     setHistoryCreatingSnapshot(false);
+    setHistoryCreateError(null);
     setHistoryRestoring(false);
     setSnapshotStatus(null);
   }, []);
@@ -1032,6 +1055,8 @@ function IdeApp() {
   const nativeHost = useMemo(() => new NativeHostAdapter(), []);
   const viewport = useVisualViewport();
 
+  // Not the whole principal: a new engine would not know the versions of the open files.
+  const principalUserId = principal?.userId;
   const dirtyJournal = useMemo(() => {
     const idbFactory =
       !sharedDevice && typeof globalThis.indexedDB !== "undefined"
@@ -1039,10 +1064,10 @@ function IdeApp() {
         : null;
     return createDirtyJournal({
       sharedDevice,
-      ...(principal !== null ? { userId: principal.userId } : {}),
+      ...(principalUserId !== undefined ? { userId: principalUserId } : {}),
       idbFactory,
     });
-  }, [principal, sharedDevice]);
+  }, [principalUserId, sharedDevice]);
 
   const keepaliveScheduler = useMemo(
     () => new KeepaliveBudgetScheduler({ nativeAdapter: nativeHost }),
@@ -1075,6 +1100,7 @@ function IdeApp() {
             return;
           }
           setSaveState("conflict");
+          reportSaveConflict(evt);
         },
         onExamLateSave: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
@@ -1093,7 +1119,7 @@ function IdeApp() {
           }
         },
       }),
-    [authClient, dirtyJournal, keepaliveScheduler, sharedDevice],
+    [authClient, dirtyJournal, keepaliveScheduler, reportSaveConflict, sharedDevice],
   );
   saveEngineRef.current = saveEngine;
 
@@ -1761,13 +1787,20 @@ function IdeApp() {
   );
 
   const applyLoadedWorkspace = useCallback(
-    (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
+    (
+      loaded: WorkspaceDetail,
+      statusMessage?: string,
+      preferredPath?: string,
+      unsaved: readonly UnsavedText[] = [],
+    ) => {
+      const ws = withUnsavedText(loaded, unsaved);
+      startSaveConflicts(loaded, unsaved);
       activeWorkspaceIdRef.current = ws.id;
       resetHistoryState();
       setProjectSearchOpen(false);
       setParsonsReturnContext(null);
       setPinnedTaskStepId(null);
-      setTaskFileNotice(null);
+      setTaskFileNotice(describeUnsavedText(unsaved, ws.frozen));
       setActiveWorkspace(ws);
       setWorkspaceHelp(pickWorkspaceHelp(ws));
       setWorkspaceFiles(ws.files);
@@ -1785,6 +1818,13 @@ function IdeApp() {
           priority: ws.frozen ? "exam_code" : "practice_code",
         });
       }
+      if (unsaved.length > 0) {
+        setSaveState("saving");
+        for (const item of unsaved) {
+          saveEngine.markDirty(ws.id, item.fileId, item.content, item.typedAt);
+        }
+        void saveEngine.flushAll(ws.id);
+      }
 
       const selectedFile =
         (preferredPath !== undefined
@@ -1797,32 +1837,15 @@ function IdeApp() {
         setConsoleOutput(statusMessage);
       }
     },
-    [resetHistoryState, saveEngine],
+    [resetHistoryState, saveEngine, startSaveConflicts],
   );
 
-  // Fetches read-only files the teacher changed while this workspace was open (#186).
-  const refreshTaskFiles = useCallback(async (): Promise<void> => {
-    const wsId = activeWorkspaceIdRef.current;
-    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
-      return;
-    }
-    const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
-    const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
-    const res = await apiFetch(filesUrl);
-    if (!res.ok) {
-      return;
-    }
-    const detail = (await res.json()) as WorkspaceDetail;
-    if (activeWorkspaceIdRef.current !== wsId) {
-      return;
-    }
-    setWorkspaceHelp(pickWorkspaceHelp(detail));
-    if (detail.frozen) {
-      return;
-    }
-    const show = (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
+  /** Shows new versions of the open files; `adopted` are those whose text now comes from the server. */
+  const showWorkspaceFiles = useCallback(
+    (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
       const activeId = activeFileIdRef.current;
-      const active = files.find((f) => f.id === activeId) ?? pickInitialFile(files, detail.moduleKind);
+      const active =
+        files.find((f) => f.id === activeId) ?? pickInitialFile(files, moduleKindRef.current);
       const isAdopted = adopted.some((f) => f.id === active?.id);
       workspaceFilesRef.current = files;
       setWorkspaceFiles(files);
@@ -1847,24 +1870,61 @@ function IdeApp() {
             : prev,
         );
       }
-    };
+    },
+    [],
+  );
+
+  const showServerText = useCallback(
+    (conflict: SaveConflict, copy: WorkspaceFile | null) => {
+      const adopted: WorkspaceFile[] = copy === null ? [] : [copy];
+      const files = workspaceFilesRef.current.map((file) => {
+        if (file.id !== conflict.fileId) {
+          return file;
+        }
+        const next = {
+          ...file,
+          content: conflict.serverContent,
+          version: conflict.serverVersion,
+        };
+        adopted.push(next);
+        return next;
+      });
+      showWorkspaceFiles(copy === null ? files : [...files, copy], adopted);
+      if (copy !== null) {
+        setTaskFileNotice(`Deine Fassung liegt jetzt in der neuen Datei „${copy.path}“.`);
+      }
+    },
+    [showWorkspaceFiles],
+  );
+
+  // Fetches read-only files the teacher changed while this workspace was open (#186).
+  const refreshTaskFiles = useCallback(async (): Promise<void> => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
+      return;
+    }
+    const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
+    const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
+    const res = await apiFetch(filesUrl);
+    if (!res.ok) {
+      return;
+    }
+    const detail = (await res.json()) as WorkspaceDetail;
+    if (activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
+    setWorkspaceHelp(pickWorkspaceHelp(detail));
+    if (detail.frozen) {
+      return;
+    }
     const notice = await carryOutTaskFileRefresh({
       workspaceId: wsId,
       server: detail.files,
       requestedIds,
       saveEngine,
       readFiles: () => workspaceFilesRef.current,
-      show,
-      storeCopy: async (path, content) => {
-        const copy = await apiFetch(`${filesUrl}/files`, {
-          method: "POST",
-          body: JSON.stringify({ path, content }),
-        }).catch(() => null);
-        if (copy?.ok !== true) {
-          return copy?.status === 409 ? "taken" : "failed";
-        }
-        return ((await copy.json()) as WorkspaceFileMutationResponse).file ?? "failed";
-      },
+      show: showWorkspaceFiles,
+      storeCopy: createCopyStore(apiFetch, wsId),
       isStillOpen: () => activeWorkspaceIdRef.current === wsId,
     });
     if (activeWorkspaceIdRef.current !== wsId) {
@@ -1877,7 +1937,7 @@ function IdeApp() {
       // No save is left that could report back.
       setSaveState((state) => (state === "error" || state === "saving" ? "saved" : state));
     }
-  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine]);
+  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine, showWorkspaceFiles]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
   const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -2159,13 +2219,19 @@ function IdeApp() {
             return;
           }
           const ws = (await res.json()) as WorkspaceDetail;
+          const unsaved = await readUnsavedText(dirtyJournal, ws);
           if (navSeqRef.current !== seq) {
             return;
           }
           appliedRouteKeyRef.current = key;
           setRouteStatusNotice(null);
           resetGradeState();
-          applyLoadedWorkspace(ws, `Arbeitsbereich „${ws.title}“ geladen.`);
+          applyLoadedWorkspace(
+            ws,
+            `Arbeitsbereich „${ws.title}“ geladen.`,
+            undefined,
+            unsaved,
+          );
         } catch {
           if (navSeqRef.current === seq) {
             setRouteStatusNotice("Arbeitsbereich konnte nicht geladen werden.");
@@ -2243,6 +2309,7 @@ function IdeApp() {
           return;
         }
         const ws = (await openRes.json()) as WorkspaceDetail;
+        const unsaved = await readUnsavedText(dirtyJournal, ws);
         if (navSeqRef.current !== seq) {
           return;
         }
@@ -2253,6 +2320,8 @@ function IdeApp() {
         applyLoadedWorkspace(
           ws,
           `Aufgabe „${matchedAssignment.title}“ geladen (${ws.moduleKind}).`,
+          undefined,
+          unsaved,
         );
       } catch {
         if (navSeqRef.current === seq) {
@@ -2272,6 +2341,7 @@ function IdeApp() {
     closeActiveWorkspace,
     courses,
     coursesLoaded,
+    dirtyJournal,
     principal,
     resetGradeState,
     resetHistoryState,
@@ -3857,8 +3927,12 @@ function IdeApp() {
         )?.id ?? snapshotIdOrOid;
       setHistoryRestoring(true);
       try {
-        await saveEngine.flushAll().catch(() => {});
+        const saved = await saveEngine.flushAll(targetWsId);
         if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        if (!saved.ok) {
+          setSnapshotStatus("Nicht wiederhergestellt: Dein Text ist noch nicht gespeichert.");
           return;
         }
         const res = await apiFetch(
@@ -3883,6 +3957,7 @@ function IdeApp() {
           data.workspace,
           `Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`,
           activeFilePath,
+          collectNewerText(saveEngine, data.workspace),
         );
         setSnapshotStatus(`Wiederhergestellt (${data.restoredSnapshotId.slice(0, 7)})`);
       } catch {
@@ -3919,8 +3994,13 @@ function IdeApp() {
         )?.id ?? snapshotIdOrOid;
       setHistoryRestoring(true);
       try {
-        await saveEngine.flushAll().catch(() => {});
+        const saved = await saveEngine.flushAll(targetWsId);
         if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        // A copy leaves the open files alone, everything else replaces them.
+        if (!saved.ok && mode !== "copy") {
+          setSnapshotStatus("Nicht wiederhergestellt: Dein Text ist noch nicht gespeichert.");
           return;
         }
         const res = await apiFetch(
@@ -3971,7 +4051,12 @@ function IdeApp() {
           addWorkspaceFile(targetWsId, copy, "practice_code");
           setConsoleOutput(actionMsg);
         } else {
-          applyLoadedWorkspace(data.workspace, actionMsg, nextFocusPath);
+          applyLoadedWorkspace(
+            data.workspace,
+            actionMsg,
+            nextFocusPath,
+            collectNewerText(saveEngine, data.workspace),
+          );
         }
         setSnapshotStatus(
           mode === "copy"
@@ -3997,19 +4082,33 @@ function IdeApp() {
   );
 
   const handleCreateSnapshot = useCallback(
-    async (label?: string) => {
+    async (label?: string): Promise<boolean> => {
       if (activeWorkspace === null || historyCreatingSnapshot) {
         if (activeWorkspace === null) {
           setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
         }
-        return;
+        return false;
       }
       const targetWsId = activeWorkspace.id;
+      const fail = (message: string): false => {
+        setSnapshotStatus(message);
+        setHistoryCreateError(message);
+        return false;
+      };
       setHistoryCreatingSnapshot(true);
+      setHistoryCreateError(null);
       try {
-        await saveEngine.flushAll();
+        const saved = await saveEngine.flushAll(targetWsId);
         if (activeWorkspaceIdRef.current !== targetWsId) {
-          return;
+          return false;
+        }
+        if (!saved.ok) {
+          // The server would store its own older text under this name.
+          return fail(
+            saved.conflictFileIds.length > 0
+              ? "Stand nicht gesichert: Entscheide zuerst, welche Fassung gelten soll."
+              : "Stand nicht gesichert: Dein Text ist noch nicht gespeichert.",
+          );
         }
         const trimmedLabel = label?.trim();
         const res = await apiFetch(
@@ -4025,14 +4124,13 @@ function IdeApp() {
           },
         );
         if (activeWorkspaceIdRef.current !== targetWsId) {
-          return;
+          return false;
         }
         if (!res.ok) {
           if (res.status === 423) {
             setSaveState("exam_frozen");
           }
-          setSnapshotStatus(`Snapshot fehlgeschlagen (HTTP ${res.status})`);
-          return;
+          return fail(`Stand nicht gesichert (HTTP ${res.status}).`);
         }
         const created = (await res.json()) as { oid: string };
         const labelSuffix =
@@ -4044,8 +4142,9 @@ function IdeApp() {
         if (historyModalOpen) {
           await loadHistoryPage(targetWsId, { append: false });
         }
+        return true;
       } catch {
-        setSnapshotStatus("Snapshot fehlgeschlagen.");
+        return fail("Stand nicht gesichert: Die Verbindung ist gestört.");
       } finally {
         setHistoryCreatingSnapshot(false);
       }
@@ -4468,13 +4567,19 @@ function IdeApp() {
     activeWorkspace?.frozen === true ||
     activeFile?.readOnly === true ||
     editorCollabConfig?.role === "navigator";
-  const hasOpenModal =
+  const hasOtherModal =
     bugModalOpen ||
     historyModalOpen ||
     projectSearchOpen ||
     practiceOpen ||
     resetDraftConfirmOpen ||
     pendingParsonsHandoff !== null;
+  // Waits behind another dialog, so that Escape and Tab only ever belong to one.
+  const shownConflict =
+    saveConflicts.isOpen && !hasOtherModal
+      ? findOpenConflict(saveConflicts.list, saveEngine, activeWorkspace?.id)
+      : undefined;
+  const hasOpenModal = hasOtherModal || shownConflict !== undefined;
   const effectiveEditorFilePath =
     moduleKind === "web" ? webActiveFilePath : activeFilePath;
 
@@ -4523,6 +4628,7 @@ function IdeApp() {
     }
     if (result.conflictFileIds.length > 0) {
       setSaveState("conflict");
+      openSaveConflicts();
     } else if (result.frozenFileIds.length > 0) {
       setSaveState("exam_frozen");
     } else if (!result.ok) {
@@ -4530,7 +4636,22 @@ function IdeApp() {
     } else {
       setSaveState("saved");
     }
-  }, [activeWorkspace, saveEngine]);
+  }, [activeWorkspace, openSaveConflicts, saveEngine]);
+
+  const settleSaveConflict = saveConflicts.settle;
+  const handleConflictSettled = useCallback(
+    (conflict: SaveConflict) => {
+      settleSaveConflict(conflict);
+      const failure = saveEngine.getFailureKind(conflict.workspaceId);
+      if (failure !== null) {
+        setSaveState(failure === "frozen" ? "exam_frozen" : failure);
+      } else {
+        const isSaving = saveEngine.hasPendingOrFailedChanges(conflict.workspaceId);
+        setSaveState(isSaving ? "saving" : "saved");
+      }
+    },
+    [saveEngine, settleSaveConflict],
+  );
 
   // Clear stale editorApiRef when leaving a text code workbench (#103, #111).
   useEffect(() => {
@@ -6729,6 +6850,8 @@ function IdeApp() {
     return false;
   }, [freeDraftRevision]);
 
+  useUnloadQuestion(hasAnyPendingFreeDraft);
+
   const currentFreeDraftDirty = useMemo(() => {
     void freeDraftRevision;
     return activeWorkspace === null && freeDraftsRef.current.get(moduleKind)?.dirty === true;
@@ -7082,7 +7205,7 @@ function IdeApp() {
                 >
                   <span>
                     {blockedLeave.isConflict
-                      ? "Die Aufgabe wurde an anderer Stelle geändert. Dein Text hier ist nicht gespeichert: Kopiere ihn, bevor du die Aufgabe verlässt."
+                      ? "Die Aufgabe wurde an anderer Stelle geändert. Dein Text hier ist nicht gespeichert: Entscheide, welche Fassung gelten soll."
                       : "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die Aufgabe geöffnet."}
                   </span>
                   <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "6px" }}>
@@ -7097,7 +7220,15 @@ function IdeApp() {
                       >
                         Erneut versuchen
                       </button>
-                    ) : null}
+                    ) : (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => void handleManualSave()}
+                      >
+                        Fassungen vergleichen
+                      </button>
+                    )}
                     <button
                       type="button"
                       class="oide-btn oide-btn--compact"
@@ -8098,14 +8229,14 @@ function IdeApp() {
             ) : (
               <>
                 <span>{saveIndicatorLabel(saveState)}</span>
-                {saveState === "error" ? (
+                {saveState === "error" || saveState === "conflict" ? (
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact"
                     style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "11.5px" }}
                     onClick={() => void handleManualSave()}
                   >
-                    Erneut speichern
+                    {saveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern"}
                   </button>
                 ) : null}
               </>
@@ -8210,6 +8341,24 @@ function IdeApp() {
         {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
       />
 
+      {shownConflict !== undefined ? (
+        <SaveConflictPanel
+          key={`${shownConflict.fileId}:${shownConflict.serverVersion}`}
+          conflict={shownConflict}
+          times={saveConflicts.times}
+          filePath={workspaceFiles.find((f) => f.id === shownConflict.fileId)?.path ?? activeFilePath}
+          moduleKind={moduleKind}
+          saveEngine={saveEngine}
+          apiFetch={apiFetch}
+          theme={theme}
+          profileId={profile}
+          motionMode={resolveShellMotionMode(isExamMode)}
+          showServerText={showServerText}
+          onSettled={handleConflictSettled}
+          onLater={saveConflicts.putOff}
+        />
+      ) : null}
+
       {historyModalOpen && HistoryModalComp !== null ? (
         <HistoryModalComp
           open={historyModalOpen}
@@ -8225,11 +8374,13 @@ function IdeApp() {
               ? saveEngine.hasPendingOrFailedChanges(activeWorkspace.id)
               : false
           }
+          hasConflict={saveState === "conflict"}
           listState={historyListState}
           listError={historyListError}
           hasMore={historyHasMore}
           loadingMore={historyLoadingMore}
           creatingSnapshot={historyCreatingSnapshot}
+          createError={historyCreateError}
           theme={theme}
           profileId={profile}
           motionMode={resolveShellMotionMode(isExamMode)}

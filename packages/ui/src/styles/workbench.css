@@ -2270,6 +2270,65 @@
     }
   }
 
+  .oide-conflict-versions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+
+  .oide-conflict-version {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .oide-conflict-version h3 {
+    margin: 0;
+    font-size: 0.95rem;
+  }
+
+  .oide-conflict-text {
+    flex: 1 1 auto;
+    height: 38dvh;
+    overflow: auto;
+    border: 1px solid var(--oide-border);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-editor-bg);
+    font-family: var(--oide-font-mono);
+    font-size: 12.5px;
+    line-height: 1.5;
+    font-variant-ligatures: none;
+  }
+
+  .oide-conflict-text > div {
+    min-height: 1.5em;
+    padding: 0 10px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-conflict-text > mark {
+    display: block;
+    min-height: 1.5em;
+    padding: 0 7px;
+    border-left: 3px solid var(--oide-warning);
+    background: var(--oide-warning-soft);
+    color: var(--oide-fg);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 719px) {
+    .oide-conflict-versions {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .oide-conflict-text {
+      height: 20dvh;
+    }
+  }
+
   /* ===================================================================== */
   /* Task Step Pinning (#119), Layout Presets (#119), Project Search (#120),*/
   /* and Touch-Safe Workspace Controls (#129)                              */
