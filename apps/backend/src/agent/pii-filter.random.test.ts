@@ -19,7 +19,7 @@ const FIRST_NAMES = [
 ];
 const LAST_NAMES = [
   "Bauer", "Müller", "Schmidt", "Yıldırım", "von Berg", "zur Heide", "O'Neil", "García López", "Weiß",
-  "Klein-Peters", "Đorđević", "Groß", "Kern", "Neumann", "Tausch", "Li", "Иванова", "Lang",
+  "Klein-Peters", "Đorđević", "Groß", "Kern", "Ünal", "Neumann", "Tausch", "Li", "Иванова", "Lang",
 ];
 /** Without any name, but with everything that looks like one. */
 const CODE: Readonly<Record<string, readonly string[]>> = {
@@ -27,6 +27,7 @@ const CODE: Readonly<Record<string, readonly string[]>> = {
     "int max = Math.max(a, b); // sucht max", "@Override public int getWert() { return wert; }",
     'String s = "a\\n@app.route()\\t@media.print";', "return x > autor ? \"C:\\\\temp\\\\neu\" : t;",
     "List<String> liste = new ArrayList<>(); // Autor: Zoe Fremd", "// Klasse 10A, Team B: fertig",
+    "s = \"Option A:\\n@app.route\" + \"B:\\t@media.print\";",
   ],
   "py": [
     "@author.setter", "y = X@W.transpose()", "def f(autor: str = None): return autor",
@@ -46,7 +47,7 @@ const below = (count: number): number => {
   return (state >>> 8) % count;
 };
 const pick = <T>(values: readonly T[]): T => values[below(values.length)]!;
-const lettersIn = (text: string) => text.match(/[\p{L}\p{M}]+/gu) ?? [];
+const lettersIn = (text: string) => text.match(/\p{L}[\p{L}\p{M}]*/gu) ?? [];
 /** Written without umlauts. */
 const spelledOut = (text: string) =>
   text.replace(/[äöüß]/g, (letter) => ({ ä: "ae", ö: "oe", ü: "ue", ß: "ss" })[letter]!);
@@ -80,11 +81,21 @@ function randomPeople(): readonly Member[] {
       onlyDisplayName,
       identity: {
         id: index + 1,
-        username: pick([account, `${account}@schule.example`, `s12345${index}`]),
+        username: pick([
+          account,
+          `${account}@schule.example`,
+          `s12345${index}`,
+          `${first.charAt(0)}.${lettersIn(last).join("")}`,
+        ]),
         display_name: pick([`${first} ${last}`, `${last}, ${first}`, `Frau ${last}, ${first} (Klasse 10b)`]),
         first_name: onlyDisplayName ? "" : first,
         last_name: onlyDisplayName ? "" : last,
-        email: below(2) === 0 ? null : `post${index}@${pick(["schule", "web"])}.example`,
+        email: pick([
+          null,
+          `post${index}@web.example`,
+          `${lettersIn(pick([first, last])).join("-")}@schule${index}.example`,
+          `${lettersIn(`${first} ${last}`).join(".")}@schule${index}.example`,
+        ]),
       },
     };
   });
@@ -119,7 +130,7 @@ function surrounded(text: string): string {
   return pick([
     `// ${text}`, `"${text}"`, `x = '${text}'; y = 1`, `"Hallo\\n${text}\\n"`, `"\\t${text}"`,
     `/* Autor: ${text} */`, `<p>${text}</p>`, `(${text})`, `C:\\Users\\${text}\\Desktop`,
-    `\\\\server\\${text}\\a.txt`, `bilder/${text}.png`, `[REDACTED_USER] ${text}`, `"Team A:\\n${text}"`,
+    `\\\\server\\${text}\\a.txt`, `bilder/${text}.png`, `[REDACTED_USER] ${text}`, `"Team A:\\n${text}"`, `"\u0308${text}"`,
   ]);
 }
 
@@ -127,7 +138,7 @@ function surrounded(text: string): string {
 function leaksIn(shown: string, people: readonly Member[]): readonly string[] {
   const words = shown
     .replace(/(?:person|nachname)\d+(?:@example\.invalid)?/gi, " ")
-    .match(/[\p{L}\p{M}]+/gu) ?? [];
+    .match(/\p{L}[\p{L}\p{M}]*/gu) ?? [];
   const names = new Map<string, "first" | "last">();
   for (const { first, last, onlyDisplayName, identity } of people) {
     for (const word of lettersIn(last)) {

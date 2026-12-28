@@ -749,9 +749,9 @@ describe("pseudonymising submissions", () => {
     for (const username of ["j.mueller", "j.müller"]) {
       const people = [person(1, "Jürgen", "Müller", { username })];
       expect(
-        redactAll([{ path: "a.py", content: "# j.müller, j.muller, j.mueller, j.mu\u0308ller" }], 1, people)[0]!
+        redactAll([{ path: "a.py", content: "# j.müller, J.MÜLLER, j.mueller, j.mu\u0308ller" }], 1, people)[0]!
           .content,
-      ).toBe("# person1, person1, person1, person1");
+      ).toBe("# person1, PERSON1, person1, person1");
     }
   });
 
@@ -985,7 +985,7 @@ describe("pseudonymising submissions", () => {
     expect(["abgabe\\anna.java", "src\\ben\\Main.java", "tim\\nina.kern"].map((path) => pseudonymizer.redactPath(path))).toEqual([
       "abgabe\\person1.java",
       "src\\person2\\Main.java",
-      "person4\\person3",
+      "person3\\person4",
     ]);
   });
 
@@ -1057,7 +1057,7 @@ describe("pseudonymising submissions", () => {
   it("treats letters stored as two characters like one", () => {
     const people = [person(1, "Anna", "A.", { username: "anna.a" }), person(2, "Jürgen", "Müller", { username: "j.müller" })];
     const content = "ANNAÜbung anna.äb üanna.a üj.müller j.müller JÜRGENÄnderung";
-    const shown = "PERSON1Übung person1.äb üanna.a üj.müller person2 PERSON2Änderung";
+    const shown = "PERSON1Übung person1.äb üanna.a üj.nachname2 person2 PERSON2Änderung";
     expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
     expect(redactAll([{ path: "a.txt", content: content.normalize("NFD") }], 1, people)[0]!.content.normalize("NFC")).toBe(shown);
   });
@@ -1198,6 +1198,57 @@ describe("pseudonymising submissions", () => {
       }
     }
   }, 30_000);
+
+  it("leaves accents without a letter of their own where they are", () => {
+    const people = [person(1, "Anna", "Bauer", { username: "anna.bauer" })];
+    for (const [path, content, shown] of [
+      ["a.json", '{"a":"\u0308Anna"}', '{"a":"\u0308Person1"}'],
+      ["a.json", '{"a": "\\u0308Anna"}', '{"a": "\\u0308Person1"}'],
+      ["a.json", '{"a": "&#776;Anna"}', '{"a": "&#776;Person1"}'],
+      ["a.json", '{"a":"\u0301anna.bauer"}', '{"a":"\u0301person1"}'],
+      ["A.java", "int a = 1;\n\u0308Anna;\nint b = 2;", "int a = 1;\n\u0308Person1;\nint b = 2;"],
+    ] as const) {
+      expect(redactAll([{ path, content }], 1, people)[0]!.content).toBe(shown);
+    }
+    expect(new SubmissionPseudonymizer(new NameIndex(people), 1).redactPath("src/\u0308Anna.java")).toBe(
+      "src/\u0308Person1.java",
+    );
+  });
+
+  it("tells addresses in Windows paths from escape sequences", () => {
+    for (const [content, shown] of [
+      ['"Option A:\\n@app.route"', '"Option A:\\n@app.route"'],
+      ['"Fall B:\\t@media.print"', '"Fall B:\\t@media.print"'],
+      ['"Team A:\\nzoe@web.example"', '"Team A:\\nperson2@example.invalid"'],
+      ['r"C:\\Users\\tSmith@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
+      ['r"C:\\Users\\aBauer@web.example\\a.py"', 'r"C:\\Users\\person2@example.invalid\\a.py"'],
+      ['r"\\\\server\\tSmith@web.example\\a.py"', 'r"\\\\server\\person2@example.invalid\\a.py"'],
+    ] as const) {
+      expect(redact("a.py", content)).toBe(shown);
+    }
+  });
+
+  it("treats an account like a name next to other names and initials", () => {
+    const show = (content: string, first: string, last: string, more: Partial<PersonIdentity>) =>
+      redactAll([{ path: "a.txt", content }], 1, [person(1, first, last, more)])[0]!.content;
+    const annaLena = { email: "anna-lena@schule.example" };
+    expect(show("Anna-Lena B.; B. Anna-Lena; Anna-Lena, B.", "Anna-Lena", "Bauer", annaLena)).toBe(
+      "Person1.; Person1; Person1.",
+    );
+    expect(show("Anna-Lena Li; Li, Anna-Lena", "Anna-Lena", "Li", annaLena)).toBe("Person1 Nachname1; Nachname1, Person1");
+    expect(show("A. Klein-Peters; max klein-peters", "Max", "Klein-Peters", { email: "klein-peters@schule.example" })).toBe(
+      "Person1; person1 person1",
+    );
+    expect(show("A. anna.bauer; Anna.Bauer B.", "Anna", "Bauer", { username: "anna.bauer" })).toBe("person1; Person1.");
+  });
+
+  it("knows names written together whose second part begins with an umlaut", () => {
+    for (const last of ["Ünal", "Uenal"]) {
+      const people = [person(1, "Anna", last), person(2, "Lea", "Ülger")];
+      const [file] = redactAll([{ path: "annauenal.py", content: "# annauenal, annaünal, leauelger" }], 1, people);
+      expect([file!.path, file!.content]).toEqual(["person1.py", "# person1, person1, person2"]);
+    }
+  });
 
   it("stays fast on hostile input", () => {
     const people = Array.from({ length: 200 }, (_, index) =>
