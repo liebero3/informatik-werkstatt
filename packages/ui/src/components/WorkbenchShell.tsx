@@ -167,7 +167,8 @@ function collectNodeText(node: ComponentChildren, out: string[]): void {
     }
     return;
   }
-  if (typeof node === "object" && "props" in node) {
+  // Labels of buttons such as "Erneut speichern" are not part of the status.
+  if (typeof node === "object" && "props" in node && node.type !== "button") {
     const props = (node as { readonly props?: { readonly children?: ComponentChildren } }).props;
     if (props?.children !== undefined) {
       collectNodeText(props.children, out);
@@ -577,9 +578,8 @@ export interface WorkbenchShellProps {
   readonly isKeyboardOpen: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
+  /** While the status bar is hidden, the menu shows it as well, and the banner in case of an error. */
   readonly bottomRight?: ComponentChildren;
-  /** What to do about the status in `bottomRight`; compact viewports show it in their banner. */
-  readonly statusAction?: { readonly labelDe: string; readonly onSelect: () => void };
   readonly topBanner?: ComponentChildren;
   readonly onBugReportClick?: () => void;
   readonly onSharedWipeClick?: () => void;
@@ -641,6 +641,10 @@ function useMediaQuery(query: string): boolean {
 
 function useCompactViewport(): boolean {
   return useMediaQuery("(max-width: 839px)");
+}
+
+function useShortViewport(): boolean {
+  return useMediaQuery("(max-height: 500px)");
 }
 
 function useWideDesktopViewport(): boolean {
@@ -802,7 +806,6 @@ export function WorkbenchShell({
   drawerContent,
   bottomLeft,
   bottomRight,
-  statusAction,
   topBanner,
   onBugReportClick,
   onSharedWipeClick,
@@ -825,6 +828,9 @@ export function WorkbenchShell({
   const hasDrawerViews = drawerViews !== undefined && drawerViews.length > 0;
   const hasDrawer = drawerContent !== undefined || hasDrawerViews;
   const isCompact = useCompactViewport();
+  const isShort = useShortViewport();
+  /** CSS hides Zone E there; the menu and the error banner take over its content. */
+  const isStatusBarHidden = (isCompact || isShort) && !hideCompactTabs;
   const isWideDesktop = useWideDesktopViewport();
   const isThreePaneDesktop = useThreePaneDesktopViewport();
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
@@ -1203,11 +1209,11 @@ export function WorkbenchShell({
     maxInlineButtons,
   );
   const hasOverflowFooter = overflowMenuFooter !== undefined && overflowMenuFooter !== null;
-  const hasCompactBugAction = isCompact && config.showBugButton && onBugReportClick !== undefined;
-  const hasCompactStatusInMenu =
-    isCompact &&
-    !hideCompactTabs &&
-    (compactStatus.label.length > 0 || compactStatus.beamerProtected || bottomLeft !== undefined);
+  const hasCompactBugAction = (isCompact || isStatusBarHidden) && config.showBugButton && onBugReportClick !== undefined;
+  const menuStatusRows = isStatusBarHidden
+    ? [bottomLeft, bottomRight].filter((row) => row !== undefined && row !== null)
+    : [];
+  const hasCompactStatusInMenu = menuStatusRows.length > 0;
   const showOverflowTrigger =
     overflowActions.length > 0 || hasOverflowFooter || hasCompactBugAction || hasCompactStatusInMenu;
 
@@ -1279,7 +1285,7 @@ export function WorkbenchShell({
         aria-label="Werkzeugleiste"
         data-menu-open={overflowOpen ? "true" : "false"}
       >
-        <div class="oide-topbar-inner">
+        <div class="oide-topbar-inner oide-topbar-inner--workbench">
           <div class="oide-topbar-group oide-topbar-left">
             {hasDrawer && (
               <button
@@ -1326,7 +1332,7 @@ export function WorkbenchShell({
                 }}
               >
                 <SearchIcon size={15} />
-                <span>{searchButtonLabelDe}</span>
+                <span class="oide-topbar-secondary-label">{searchButtonLabelDe}</span>
                 <kbd class="oide-kbd oide-topbar-search-kbd">⌘K</kbd>
               </button>
             )}
@@ -1343,7 +1349,7 @@ export function WorkbenchShell({
                   : action.id === "run"
                     ? <PlayIcon size={14} />
                     : null;
-              const compactHideLabel = action.id === "help-hand" && renderedIcon !== null;
+              const isIconEnough = action.variant !== "primary" && renderedIcon !== null;
               return (
                 <button
                   key={action.id}
@@ -1356,9 +1362,7 @@ export function WorkbenchShell({
                   onClick={action.onClick}
                 >
                   {renderedIcon}
-                  <span
-                    class={compactHideLabel ? "oide-topbar-action-label--compact-hide" : undefined}
-                  >
+                  <span class={isIconEnough ? "oide-topbar-secondary-label" : undefined}>
                     {action.labelDe}
                   </span>
                 </button>
@@ -1424,34 +1428,22 @@ export function WorkbenchShell({
                         {overflowActions.length > 0 && (
                           <div class="oide-menu-divider" role="separator" />
                         )}
-                        <div class="oide-menu-status" aria-label="Speicher- und Sitzungsstatus">
-                          {bottomLeft !== undefined && bottomLeft !== null && (
-                            <div class="oide-menu-status-row">{bottomLeft}</div>
-                          )}
-                          {(compactStatus.label.length > 0 || compactStatus.beamerProtected) && (
-                            <div class="oide-menu-status-row">
-                              {compactStatus.label.length > 0 && (
-                                <span
-                                  class={`oide-status-pill ${
-                                    compactStatus.severity === "error"
-                                      ? "oide-status-pill--error"
-                                      : compactStatus.severity === "ok"
-                                        ? "oide-status-pill--ok"
-                                        : compactStatus.severity === "warning"
-                                          ? "oide-status-pill--accent"
-                                          : "oide-status-pill--idle"
-                                  }`}
-                                >
-                                  {compactStatus.label}
-                                </span>
-                              )}
-                              {compactStatus.beamerProtected && (
-                                <span class="oide-status-pill oide-status-pill--accent">
-                                  Beamer-Schutz aktiv
-                                </span>
-                              )}
+                        <div
+                          class="oide-menu-status"
+                          aria-label="Speicher- und Sitzungsstatus"
+                          onClick={(event) => {
+                            // Its buttons can open a dialog, which must not share Escape with the menu.
+                            if ((event.target as Element).closest("button") !== null) {
+                              setOverflowOpen(false);
+                              overflowTriggerRef.current?.focus();
+                            }
+                          }}
+                        >
+                          {menuStatusRows.map((row, index) => (
+                            <div key={index} class="oide-menu-status-row">
+                              {row}
                             </div>
-                          )}
+                          ))}
                         </div>
                       </>
                     )}
@@ -1498,29 +1490,19 @@ export function WorkbenchShell({
         <div class="oide-top-banner">{topBanner}</div>
       )}
 
-      {/* Compact (< 840px) persistent conflict/error status banner (#99) */}
-      {isCompact && !hideCompactTabs && (compactStatus.hasConflict || compactStatus.hasError) && (
+      {/* Persistent conflict/error status banner while the status bar is hidden (#99) */}
+      {isStatusBarHidden && (compactStatus.hasConflict || compactStatus.hasError) && (
         <div class="oide-mobile-status-banner" role="alert">
-          <span class="oide-mobile-status-banner-text">
-            {compactStatus.details.join(" · ") || compactStatus.label}
-          </span>
-          {statusAction !== undefined && (
-            <button
-              type="button"
-              class="oide-btn oide-btn--primary oide-btn--compact"
-              onClick={statusAction.onSelect}
-            >
-              {statusAction.labelDe}
-            </button>
-          )}
+          <div class="oide-mobile-status-banner-text">{bottomRight}</div>
           {config.showBugButton && onBugReportClick !== undefined && (
             <button
               type="button"
               class="oide-btn oide-btn--compact"
+              aria-label="Problem melden"
               onClick={onBugReportClick}
             >
               <BugIcon size={14} />
-              <span>Problem melden</span>
+              <span class="oide-bug-label">Problem melden</span>
             </button>
           )}
         </div>
@@ -1675,7 +1657,7 @@ export function WorkbenchShell({
                     ))}
                   </div>
                 )}
-                {fullscreen === "none" && (
+                {fullscreen === "none" && !isCompact && (
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon oide-collapse-btn"
@@ -1748,7 +1730,7 @@ export function WorkbenchShell({
                 compactMode={config.id === "explorer" ? "overflow-only" : "icon-active-label"}
               />
               <div class="oide-pane-header-actions">
-                {fullscreen === "none" && (
+                {fullscreen === "none" && !isCompact && (
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon oide-collapse-btn"
@@ -1878,16 +1860,6 @@ export function WorkbenchShell({
         <div class="oide-statusbar-left">{bottomLeft}</div>
         <div class="oide-statusbar-right">
           {bottomRight}
-          {statusAction !== undefined && (
-            <button
-              type="button"
-              class="oide-btn oide-btn--ghost oide-btn--compact"
-              style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "11.5px" }}
-              onClick={statusAction.onSelect}
-            >
-              {statusAction.labelDe}
-            </button>
-          )}
           {config.showBugButton && onBugReportClick !== undefined && (
             <button
               type="button"

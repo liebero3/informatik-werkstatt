@@ -342,10 +342,12 @@ export function registerBugReportRoutes(
 
       const codeAttached = scrubbedBundle.files.length > 0 ? 1 : 0;
       const codeLoc = countLoc(scrubbedBundle);
+      // "dev" comes from a web build without a version.
+      const reportedBuildSha = scrubbedEnv.appBuildSha.trim();
       const appBuildSha =
-        scrubbedEnv.appBuildSha.trim().length > 0
-          ? scrubbedEnv.appBuildSha
-          : config.appBuildSha;
+        reportedBuildSha === "" || reportedBuildSha === "dev"
+          ? config.appBuildSha
+          : reportedBuildSha;
       const clusterTitle =
         scrubbedSummary !== undefined && scrubbedSummary.trim().length > 0
           ? scrubbedSummary.trim().slice(0, 140)

@@ -844,10 +844,7 @@ export class SaveEngine {
         state.expectedVersion = ack.version;
       }
       if (matchesLatestLocalEdit && !state.inFlight) {
-        if (state.saveTimer !== null) {
-          clearTimeout(state.saveTimer);
-          state.saveTimer = null;
-        }
+        this.cancelPlannedSave(state);
         state.dirty = false;
         state.staleSeqRetries = 0;
         state.retryCount = 0;
@@ -872,10 +869,7 @@ export class SaveEngine {
       if (isStaleAck) {
         return;
       }
-      if (state.saveTimer !== null) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
+      this.cancelPlannedSave(state);
       state.lastFailureKind = "conflict";
       state.retryCount = 0;
       this.onConflict?.({
@@ -893,10 +887,7 @@ export class SaveEngine {
       if (isStaleAck) {
         return;
       }
-      if (state.saveTimer !== null) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
+      this.cancelPlannedSave(state);
       state.lastFailureKind = "frozen";
       state.retryCount = 0;
       if (matchesLatestLocalEdit) {
@@ -989,6 +980,15 @@ export class SaveEngine {
       (event as BeforeUnloadEvent).returnValue = "unsaved";
     }
   };
+
+  /** For a save that was answered elsewhere: the next edit waits for a pause again. */
+  private cancelPlannedSave(state: InternalFileState): void {
+    if (state.saveTimer !== null) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
+    }
+    state.autosaveDeadline = null;
+  }
 
   private planSave(state: InternalFileState, delayMs: number): void {
     if (state.saveTimer !== null) {
@@ -1087,6 +1087,7 @@ export class SaveEngine {
           () => request.abort(new Error("File save timed out")),
           SAVE_REQUEST_TIMEOUT_MS + body.length / SLOW_UPLOAD_CHARS_PER_MS,
         );
+        const { csrfToken } = this.authClient.getState();
         let response: Response;
         let parsedBody: unknown;
         try {
@@ -1127,6 +1128,13 @@ export class SaveEngine {
         } finally {
           clearTimeout(timeout);
           state.request = null;
+        }
+
+        if (
+          response.status === 403 &&
+          (await this.authClient.renewCsrfToken(csrfToken).catch(() => false))
+        ) {
+          continue;
         }
 
         if (this.files.get(key) !== state) {

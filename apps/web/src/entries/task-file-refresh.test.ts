@@ -325,6 +325,19 @@ describe("pickInitialFile", () => {
     expect(pickInitialFile([kept, locked, own], "java")?.id).toBe("3");
     expect(pickInitialFile([locked, kept], "java")?.id).toBe("4");
   });
+
+  it("continues in a stored web project, which holds all files of the learner, else in a page", () => {
+    const style = file("1", "style.css", "h1 {}");
+    const page = file("2", "index.html", "<h1></h1>");
+    const stored = file("3", "project.web.json", '{ "schema": "oide.web.v1", "files": []');
+    expect(pickInitialFile([style], "web")?.id).toBe("1");
+    expect(pickInitialFile([style, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, page, stored], "web")?.id).toBe("3");
+    // The page the preview starts with.
+    const about = file("4", "about.html", "<h1></h1>");
+    expect(pickInitialFile([about, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, about], "web")?.id).toBe("4");
+  });
 });
 
 describe("texts", () => {

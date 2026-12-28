@@ -5,6 +5,29 @@ export const SAVE_URL = /\/api\/v2\/workspaces\/\d+\/files\/\d+$/;
 export const editorText = (page: Page) => page.locator(".cm-content").first();
 export const statusBar = (page: Page) => page.getByRole("contentinfo", { name: "Statusleiste" });
 
+export interface NewAssignmentOptions {
+  readonly sharedDevice?: boolean;
+  /** Button of the account that opens the assignment; a learner by default. */
+  readonly account?: string;
+  /** Stays signed in with a cookie, as after a school login. */
+  readonly keepSignedIn?: boolean;
+  /** A web project of these files instead of a Python program. */
+  readonly webFiles?: readonly { readonly path: string; readonly content: string }[];
+}
+
+/** Replaces the session cookie of this browser, as a school login does. */
+export async function signInWithCookie(page: Page, role: "student" | "teacher"): Promise<void> {
+  const status = await page.evaluate(async (data) => {
+    const response = await fetch("/api/v2/auth/dev-login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    return response.status;
+  }, { role, mode: "cookie" });
+  expect(status).toBe(200);
+}
+
 /**
  * Creates an assignment of its own, so that parallel tests never share a workspace, and opens it.
  * Returns its title.
@@ -12,7 +35,7 @@ export const statusBar = (page: Page) => page.getByRole("contentinfo", { name: "
 export async function openNewAssignment(
   page: Page,
   content: string,
-  options?: { readonly sharedDevice?: boolean },
+  options: NewAssignmentOptions = {},
 ): Promise<string> {
   const login = await page.request.post("/api/v2/auth/dev-login", {
     data: { role: "teacher", mode: "bearer" },
@@ -32,17 +55,24 @@ export async function openNewAssignment(
       data: {
         slug,
         title: slug,
-        moduleKind: "python",
-        starterFiles: [{ path: "main.py", content }],
+        moduleKind: options.webFiles !== undefined ? "web" : "python",
+        starterFiles: options.webFiles ?? [{ path: "main.py", content }],
       },
     },
   );
   expect(created.status()).toBe(201);
   await page.goto(`/app/kurs/${encodeURIComponent(courseSlug)}/${encodeURIComponent(slug)}`);
-  if (options?.sharedDevice === true) {
+  if (options.sharedDevice === true) {
     await page.getByLabel(/Gemeinsames Gerät/).check();
   }
-  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+  if (options.keepSignedIn === true) {
+    await signInWithCookie(page, "student");
+    await page.reload();
+  } else {
+    await page
+      .getByRole("button", { name: options.account ?? "Dev: Schüler", exact: true })
+      .click();
+  }
   await expect(editorText(page)).toContainText("start");
   return slug;
 }

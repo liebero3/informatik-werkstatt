@@ -24,9 +24,15 @@ COPY packages ./packages
 COPY apps ./apps
 COPY scripts ./scripts
 
-RUN pnpm build \
+# Commit of this build; bug reports name it as the affected version.
+ARG OIDE_APP_BUILD_SHA=
+
+# `pnpm prune --prod` would empty the node_modules of the workspace packages, so reinstall instead.
+# Without the rm, pnpm would keep the development tools in node_modules/.pnpm.
+RUN VITE_APP_BUILD_SHA="$OIDE_APP_BUILD_SHA" pnpm build \
   && find apps/web/dist -type f -name '*.map' -delete \
-  && pnpm prune --prod
+  && rm -rf node_modules packages/*/node_modules apps/*/node_modules \
+  && CI=true pnpm install --prod --frozen-lockfile --offline
 
 FROM node:26.12.0-alpine AS runtime
 WORKDIR /app
@@ -50,9 +56,9 @@ COPY --from=builder --chown=node:node /app/packages/client-core/node_modules ./p
 COPY --from=builder --chown=node:node /app/packages/edu-modules/package.json ./packages/edu-modules/
 COPY --from=builder --chown=node:node /app/packages/edu-modules/dist ./packages/edu-modules/dist
 COPY --from=builder --chown=node:node /app/packages/edu-modules/node_modules ./packages/edu-modules/node_modules
+# java-engine has no runtime dependencies and therefore no node_modules.
 COPY --from=builder --chown=node:node /app/packages/java-engine/package.json ./packages/java-engine/
 COPY --from=builder --chown=node:node /app/packages/java-engine/dist ./packages/java-engine/dist
-COPY --from=builder --chown=node:node /app/packages/java-engine/node_modules ./packages/java-engine/node_modules
 COPY --from=builder --chown=node:node /app/packages/sql-engine/package.json ./packages/sql-engine/
 COPY --from=builder --chown=node:node /app/packages/sql-engine/dist ./packages/sql-engine/dist
 COPY --from=builder --chown=node:node /app/packages/sql-engine/node_modules ./packages/sql-engine/node_modules
@@ -66,6 +72,9 @@ COPY --from=builder --chown=node:node /app/apps/backend/package.json ./apps/back
 COPY --from=builder --chown=node:node /app/apps/backend/dist ./apps/backend/dist
 COPY --from=builder --chown=node:node /app/apps/backend/node_modules ./apps/backend/node_modules
 COPY --from=builder --chown=node:node /app/apps/web/dist ./apps/web/dist
+
+ARG OIDE_APP_BUILD_SHA=
+ENV OIDE_APP_BUILD_SHA=$OIDE_APP_BUILD_SHA
 
 USER node
 EXPOSE 5500

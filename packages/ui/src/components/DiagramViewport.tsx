@@ -202,6 +202,25 @@ export function mapViewBoxBoundsToPixels(
   };
 }
 
+/**
+ * How far an element has to move along one axis to be visible in a viewport of `size` pixels:
+ * not at all if nothing is cut off, otherwise `margin` pixels away from the edge.
+ */
+export function computeRevealShift(
+  start: number,
+  end: number,
+  size: number,
+  margin: number,
+): number {
+  if (start >= 0 && end <= size) {
+    return 0;
+  }
+  if (end - start > size - margin * 2) {
+    return (size - start - end) / 2;
+  }
+  return start < 0 ? margin - start : size - margin - end;
+}
+
 export type DiagramWheelAction =
   | { readonly kind: "zoom"; readonly factor: number }
   | { readonly kind: "pan"; readonly dx: number; readonly dy: number };
@@ -241,6 +260,12 @@ export function resolveDiagramWheelAction(
 
 /** Wheel events of one trackpad swipe follow each other faster than this. */
 const SWIPE_EVENT_GAP_MS = 150;
+
+/** Smaller movements (screen pixels) with one pointer may still become a click. */
+const PAN_THRESHOLD_PX = 4;
+
+/** Space (screen pixels) between the edge and an element that keyboard focus brings into view. */
+const REVEAL_MARGIN_PX = 16;
 
 /** Non-standard WebKit event; `scale` is relative to the start of the gesture. */
 interface SafariGestureEvent extends Event {
@@ -333,6 +358,8 @@ export function DiagramViewport({
   const pointersRef = useRef(new Map<number, PointerPosition>());
   /** True while pointer movement moves the view, false while a diagram element handles it. */
   const isMovingViewRef = useRef(false);
+  /** Pointer that went down on the diagram and has hardly moved since. */
+  const pressedPointerRef = useRef<number | null>(null);
   const lastSwipeTimeRef = useRef(Number.NEGATIVE_INFINITY);
 
   const fitToBounds = useCallback((): boolean => {
@@ -436,6 +463,55 @@ export function DiagramViewport({
     setView((prev) => ({ ...prev, offsetX: prev.offsetX + dx, offsetY: prev.offsetY + dy }));
   }, []);
 
+  // Browsers scroll even hidden overflow to show a focused element. Left like that, "Einpassen"
+  // and the button bar would be off by this distance, so it becomes part of the view.
+  const handleScroll = useCallback(() => {
+    const viewportEl = viewportRef.current;
+    if (viewportEl === null) {
+      return;
+    }
+    const { scrollLeft, scrollTop } = viewportEl;
+    viewportEl.scrollLeft = 0;
+    viewportEl.scrollTop = 0;
+    panBy(-scrollLeft, -scrollTop);
+  }, [panBy]);
+
+  /** Elements beyond the left and top edge are out of reach for scrolling. */
+  const handleCanvasFocus = useCallback(
+    (event: FocusEvent) => {
+      const target = event.target as Element;
+      // Not for a mouse or finger: the element would move away below it.
+      if (!target.matches(":focus-visible")) {
+        return;
+      }
+      // By then the browser has scrolled as far as it can.
+      requestAnimationFrame(() => {
+        const viewportEl = viewportRef.current;
+        // The element can be deleted by now, or the focus is already on the next one.
+        if (viewportEl === null || !target.matches(":focus")) {
+          return;
+        }
+        const area = viewportEl.getBoundingClientRect();
+        const rect = target.getBoundingClientRect();
+        panBy(
+          computeRevealShift(
+            rect.left - area.left,
+            rect.right - area.left,
+            area.width,
+            REVEAL_MARGIN_PX,
+          ),
+          computeRevealShift(
+            rect.top - area.top,
+            rect.bottom - area.top,
+            area.height,
+            REVEAL_MARGIN_PX,
+          ),
+        );
+      });
+    },
+    [panBy],
+  );
+
   const resetView = useCallback(() => {
     userInteractedRef.current = true;
     setView({ scale: initialScale, offsetX: 0, offsetY: 0 });
@@ -526,7 +602,10 @@ export function DiagramViewport({
   // Pointers are tracked in the capture phase so that a pinch also works when a finger
   // lands on a diagram element that handles (and stops) pointer events itself.
   const handlePointerDownCapture = useCallback((event: PointerEvent) => {
-    if (controlsRef.current?.contains(event.target as Node | null) === true) {
+    if (
+      event.button !== 0 || // always 0 for fingers
+      controlsRef.current?.contains(event.target as Node | null) === true
+    ) {
       return;
     }
     const pointers = pointersRef.current;
@@ -534,27 +613,67 @@ export function DiagramViewport({
       // A primary pointer starts a new gesture; drop pointers whose release was never seen.
       pointers.clear();
       isMovingViewRef.current = false;
+      pressedPointerRef.current = null;
     }
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     if (pointers.size > 1) {
+      pressedPointerRef.current = null;
       isMovingViewRef.current = true;
       event.stopPropagation();
+      // An element that is being dragged loses its finger and can break off the drag.
+      for (const pointerId of pointers.keys()) {
+        viewportRef.current?.setPointerCapture(pointerId);
+      }
     }
   }, []);
 
   const handlePointerDown = useCallback((event: PointerEvent) => {
-    const target = event.currentTarget as HTMLDivElement | null;
-    isMovingViewRef.current = true;
-    if (target !== null && typeof target.setPointerCapture === "function") {
-      target.setPointerCapture(event.pointerId);
+    if (!pointersRef.current.has(event.pointerId)) {
+      return;
     }
+    isMovingViewRef.current = true;
+    pressedPointerRef.current = event.pointerId;
   }, []);
+
+  /** Several events lead here, because the release itself can stay unseen. */
+  const handlePointerEndCapture = useCallback(
+    (event: PointerEvent) => {
+      if (event.type === "lostpointercapture" && event.target !== event.currentTarget) {
+        return; // the viewport has taken the pointer over from a diagram element
+      }
+      const pointers = pointersRef.current;
+      if (pointers.delete(event.pointerId) && pointers.size === 0) {
+        isMovingViewRef.current = false;
+        refitChangedContent();
+      }
+    },
+    [refitChangedContent],
+  );
 
   const handlePointerMoveCapture = useCallback(
     (event: PointerEvent) => {
-      const pointers = pointersRef.current;
-      if (!pointers.has(event.pointerId)) {
+      if (event.buttons === 0) {
+        handlePointerEndCapture(event);
         return;
+      }
+      const pointers = pointersRef.current;
+      const position = pointers.get(event.pointerId);
+      if (position === undefined) {
+        return;
+      }
+      if (pressedPointerRef.current === event.pointerId) {
+        if (
+          Math.hypot(event.clientX - position.x, event.clientY - position.y) < PAN_THRESHOLD_PX
+        ) {
+          return;
+        }
+        pressedPointerRef.current = null;
+        // Not before: a captured pointer clicks on the viewport instead of the element below it.
+        // Touch pointers are already captured by the element they went down on.
+        const target = event.target as Element;
+        if (!target.hasPointerCapture(event.pointerId)) {
+          viewportRef.current?.setPointerCapture(event.pointerId);
+        }
       }
       const before = measurePointers(pointers);
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -568,18 +687,7 @@ export function DiagramViewport({
       }
       panBy(after.x - before.x, after.y - before.y);
     },
-    [panBy, zoomBy],
-  );
-
-  const handlePointerEndCapture = useCallback(
-    (event: PointerEvent) => {
-      const pointers = pointersRef.current;
-      if (pointers.delete(event.pointerId) && pointers.size === 0) {
-        isMovingViewRef.current = false;
-        refitChangedContent();
-      }
-    },
-    [refitChangedContent],
+    [handlePointerEndCapture, panBy, zoomBy],
   );
 
   return (
@@ -591,12 +699,15 @@ export function DiagramViewport({
       tabIndex={0}
       onKeyDown={handleKeyDown}
       onWheel={handleWheel}
+      onScroll={handleScroll}
       onPointerDownCapture={handlePointerDownCapture}
       onPointerDown={handlePointerDown}
       onPointerMoveCapture={handlePointerMoveCapture}
       onPointerUpCapture={handlePointerEndCapture}
       onPointerCancelCapture={handlePointerEndCapture}
       onLostPointerCaptureCapture={handlePointerEndCapture}
+      // Without capture the release outside of the viewport would never be seen
+      onPointerLeave={handlePointerEndCapture}
     >
       <div
         ref={controlsRef}
@@ -642,6 +753,7 @@ export function DiagramViewport({
       <div
         ref={canvasRef}
         class="oide-diagram-canvas"
+        onFocusCapture={handleCanvasFocus}
         style={{
           transform: `translate(${view.offsetX}px, ${view.offsetY}px) scale(${view.scale})`,
         }}

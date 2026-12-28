@@ -9,7 +9,6 @@ export {
   STATICS_CLASS_ID,
   STRING_CLASS_ID,
   createJavaHostRuntime,
-  formatJavaDouble,
   type HostIdValue,
   type JavaDatabasePort,
   type JavaHostRuntime,
@@ -21,9 +20,12 @@ export {
   type StageTurtlePort,
 } from "./host-runtime.js";
 
+export { formatJavaDouble } from "../syntax/index.js";
+
 export {
   compileToBytecode,
   type CompiledJavaArtifact,
+  UntranslatableProgramError,
   JUNIT_RUNNER_CLASS_NAME,
 } from "./compiler.js";
 

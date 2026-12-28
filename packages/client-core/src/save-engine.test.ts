@@ -1252,6 +1252,30 @@ describe("SaveEngine recovery", () => {
     }
   });
 
+  it.each(["saved", "exam_late_save"] as const)(
+    "waits for a pause again after the native app has sent the text (%s)",
+    async (outcome) => {
+      const { engine, requests } = setupEngine(async (request) => savedResponse(request));
+      engine.markDirty("ws", "f", "v1");
+      const [snapshot] = engine.collectDirtySnapshots();
+      await engine.applyNativeSaveAck({
+        workspaceId: "ws",
+        fileId: "f",
+        outcome,
+        version: 2,
+        savedAt: "2026-12-27T00:00:00.000Z",
+        clientSeq: snapshot!.clientSeq,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      engine.markDirty("ws", "f", "v2");
+      await vi.advanceTimersByTimeAsync(engine.debounceMs - 1);
+      expect(requests).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requests.map((request) => request.content)).toEqual(["v2"]);
+      engine.dispose();
+    },
+  );
+
   it("still hands in what was typed after the native app sent late exam text", async () => {
     const { engine, requests } = setupEngine(async () =>
       jsonResponse(
@@ -1896,6 +1920,47 @@ describe("SaveEngine requests without an answer (#212)", () => {
     requests[0]!.answer(2);
     await flushed;
     expect(events.onSaved).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+
+  it("saves on after the same person signed in again in another tab", async () => {
+    let csrfToken = "first";
+    const saved: string[] = [];
+    const fetchMock = async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/auth/me")) {
+        return Response.json({ principal: { userId: "7" }, csrfToken });
+      }
+      if (new Headers(init?.headers).get("X-CSRF-Token") !== csrfToken) {
+        return Response.json({ code: "csrf_invalid" }, { status: 403 });
+      }
+      const { content, expectedVersion } = JSON.parse(String(init?.body)) as FileSaveRequest;
+      saved.push(content);
+      return jsonResponse({
+        outcome: "saved",
+        version: expectedVersion + 1,
+        contentSha256: SHA,
+        showcaseOptOut: false,
+      });
+    };
+    const authClient = new AuthClient({ fetch: fetchMock });
+    await authClient.fetchMe();
+    const onError = vi.fn();
+    const engine = new SaveEngine({
+      sharedDevice: false,
+      authClient,
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: fetchMock,
+      onError,
+    });
+    for (const fileId of ["1", "2"]) {
+      engine.registerFile({ workspaceId: "ws", fileId, content: "", version: 1 });
+      engine.markDirty("ws", fileId, `text ${fileId}`);
+    }
+    csrfToken = "second";
+    await engine.flushAll("ws");
+    expect(saved.sort()).toEqual(["text 1", "text 2"]);
+    expect(onError).not.toHaveBeenCalled();
     engine.dispose();
   });
 

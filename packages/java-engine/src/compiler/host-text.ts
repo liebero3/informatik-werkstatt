@@ -4,6 +4,7 @@
  */
 
 import {
+  ArrayElementCode,
   HeapRecordKind,
   NULL_OBJ_ID,
   VmTrapKind,
@@ -174,7 +175,7 @@ export function createTextHostFunctions(
     // A single search can take long: let the caller look at the clock afterwards.
     ctx.vm.requestYield();
     const parts = splitJavaString(text, pattern, lastPattern.regex, limit);
-    const array = ctx.heap.allocRefArray(parts.length);
+    const array = ctx.heap.allocRefArray(parts.length, ArrayElementCode.STRING);
     if (array === null) throw outOfMemory("Das Ergebnis von split");
     for (let i = 0; i < parts.length; i++) {
       const part = deps.allocString(ctx, parts[i]!);
@@ -318,7 +319,7 @@ export function createTextHostFunctions(
     isBlank: guarded((ctx) => bool(isJavaBlank(readText(ctx, 0, "String.isBlank")))),
     toCharArray: guarded((ctx) => {
       const text = readText(ctx, 0, "String.toCharArray");
-      const array = ctx.heap.allocIntArray(text.length);
+      const array = ctx.heap.allocIntArray(text.length, ArrayElementCode.CHAR);
       if (array === null) throw outOfMemory("Das Zeichen-Array");
       for (let i = 0; i < text.length; i++) array.data[i] = text.charCodeAt(i);
       return { kind: "ref", value: array.objId };

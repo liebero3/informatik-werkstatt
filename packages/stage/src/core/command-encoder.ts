@@ -498,6 +498,11 @@ export type DecodedStageCommand =
 const DEFAULT_MAX_BATCH_COMMANDS = 2048;
 const DEFAULT_MAX_TOTAL_COMMANDS = 250_000;
 
+/** The program sent more than `maxTotalCommands`; the message is meant for learners. */
+export class StageCommandLimitError extends Error {
+  override readonly name = "StageCommandLimitError";
+}
+
 /**
  * Encodes stage commands into compact, zero-copy transferable `CommandBatchPacket` buffers.
  * Pure TypeScript with zero DOM or Node dependencies.
@@ -605,7 +610,7 @@ export class CommandBatchEncoder {
     floatArgs: readonly number[],
   ): number {
     if (this.totalCommandCount >= this.maxTotalCommands) {
-      throw new Error(
+      throw new StageCommandLimitError(
         `Das Programm hat mehr als ${this.maxTotalCommands.toLocaleString("de-DE")} Befehle für die Bühne ausgeführt. Vielleicht enthält es eine Endlosschleife.`,
       );
     }

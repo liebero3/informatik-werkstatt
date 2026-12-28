@@ -78,6 +78,7 @@ test.describe("Web preview on the production server with separate hostnames", ()
         OIDE_DATA_DIR: dataDir,
         OIDE_STATIC_WEB_DIR: path.resolve("apps/web/dist"),
         OIDE_LOG_LEVEL: "silent",
+        OIDE_PSEUDONYM_SECRET: "e2e-production-hosts-pseudonym-secret",
         OIDE_IDE_HOST: "ide.localhost",
         OIDE_EMBED_HOST: "embed.localhost",
         OIDE_SANDBOX_HOST: "sandbox.localhost",

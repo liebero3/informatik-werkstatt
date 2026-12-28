@@ -2,13 +2,14 @@ import { useCallback, useMemo, useRef, useState } from "preact/hooks";
 import type { SaveConflictEvent, SaveEngine } from "@oide/client-core";
 import {
   OIDE_API_PREFIX,
+  isStoredWebProject,
   type ModuleKind,
   type ThemeId,
   type WorkspaceDetail,
   type WorkspaceFile,
 } from "@oide/contracts";
+import { parseWebProjectDocument } from "@oide/edu-modules/meta";
 import { SaveConflictDialog, type SaveConflictChoice } from "@oide/ui";
-import { buildSearchableProjectFiles } from "./ide-integration-helpers.js";
 import {
   createCopyStore,
   storeOwnCopy,
@@ -189,27 +190,32 @@ const MODULES_WITH_COPIES: ReadonlySet<ModuleKind> = new Set([
   "python",
   "sql",
   "struktogramm",
+  "web",
 ]);
+
+/** A copy of a whole web project (`oide.web.v1`) would only open as its raw data. */
+export function canKeepCopy(moduleKind: ModuleKind, ownText: string): boolean {
+  return (
+    MODULES_WITH_COPIES.has(moduleKind) && !(moduleKind === "web" && isStoredWebProject(ownText))
+  );
+}
 
 /** What learners know as their text; `null` if there is none, as with blocks and diagrams. */
 export function toReadableText(moduleKind: ModuleKind, content: string): string | null {
   if (MODULES_WITHOUT_TEXT.has(moduleKind) || moduleKind === "struktogramm") {
     return null;
   }
-  if (moduleKind !== "web") {
+  if (moduleKind !== "web" || !isStoredWebProject(content)) {
     return content;
   }
-  // The pages of a web project are stored together in one file.
-  const pages = buildSearchableProjectFiles({
-    moduleKind,
-    source: content,
-    activeFilePath: "index.html",
-    activeFileId: null,
-    workspaceFiles: [],
-    guestJavaFiles: [],
-    isWorkspaceFrozen: false,
-  });
-  return pages.map((page) => `${page.path}:\n${page.content}`).join("\n\n");
+  // Older web projects keep all their pages in one file.
+  try {
+    return parseWebProjectDocument(content)
+      .files.map((page) => `${page.path}:\n${page.content}`)
+      .join("\n\n");
+  } catch {
+    return content;
+  }
 }
 
 /** Passes requests on and remembers whether the server refused the last one. */
@@ -309,7 +315,7 @@ export function SaveConflictPanel({
     <SaveConflictDialog
       filePath={filePath}
       texts={own !== null && other !== null ? { own, other } : null}
-      canKeepBoth={MODULES_WITH_COPIES.has(moduleKind)}
+      canKeepBoth={canKeepCopy(moduleKind, ownText)}
       {...(known !== undefined ? { ownTime: known.ownTime, otherTime: known.otherTime } : {})}
       busy={busy}
       error={error}

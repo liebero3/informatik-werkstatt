@@ -1,14 +1,21 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { SAVE_URL, editorText, openNewAssignment, statusBar, typeAtStart } from "./save-helpers.js";
-import { VIEWPORTS, assertNoHorizontalOverflow } from "./helpers.js";
+import {
+  SAVE_URL,
+  editorText,
+  openNewAssignment,
+  signInWithCookie,
+  statusBar,
+  typeAtStart,
+} from "./save-helpers.js";
+import { VIEWPORTS, assertNoHorizontalOverflow, assertZeroBrowserStorage } from "./helpers.js";
 
 const conflictDialog = (page: Page) => page.getByRole("dialog", { name: /^Zwei Fassungen von/ });
 const saveState = (page: Page, text: string) => statusBar(page).getByText(text, { exact: true });
 
-/** The workspace of an assignment as another device of the same learner sees it. */
-async function otherDevice(page: Page, title: string) {
+/** The workspace of an assignment as another device of the same account sees it. */
+async function otherDevice(page: Page, title: string, role: "student" | "teacher" = "student") {
   const login = await page.request.post("/api/v2/auth/dev-login", {
-    data: { role: "student", username: "demo-student", mode: "bearer" },
+    data: { role, username: `demo-${role}`, mode: "bearer" },
   });
   const { accessToken } = (await login.json()) as { accessToken: string };
   const headers = { authorization: `Bearer ${accessToken}` };
@@ -26,8 +33,8 @@ async function otherDevice(page: Page, title: string) {
   return {
     id: url.split("/").pop()!,
     readFiles,
-    save: async (content: string) => {
-      const [file] = await readFiles();
+    save: async (content: string, path?: string) => {
+      const file = (await readFiles()).find((f) => path === undefined || f.path === path);
       const response = await page.request.put(`${url}/files/${file!.id}`, {
         headers,
         data: {
@@ -333,15 +340,174 @@ test.describe("No way out of a task loses text", () => {
     await expect(conflictDialog(page)).toHaveCount(0);
   });
 
-  test("a shared device keeps nothing in the browser", async ({ page }) => {
-    await openNewAssignment(page, "start = 1\n", { sharedDevice: true });
+  test("a kept session gets its text back, another account in this browser does not", async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(browserName === "webkit", "WebKit keeps no Secure cookie from plain http");
+    page.on("dialog", (dialog) => void dialog.accept());
+    const cutConnection = await cutConnectionForSaves(page);
+    const title = await openNewAssignment(page, "start = 1\n", { keepSignedIn: true });
+    const url = page.url();
+    const other = await otherDevice(page, title);
+    await cutConnection();
+    await typeAtStart(page, "OFFLINE");
+    await expect(saveState(page, "Speicherfehler")).toBeVisible();
+
+    await signInWithCookie(page, "teacher");
+    await page.goto(`/app/workspace/${other.id}`);
+    await expect(editorText(page)).toContainText("start");
+    await expect(editorText(page)).not.toContainText("OFFLINE");
+    expect((await other.readFiles())[0]!.content).toBe("start = 1\n");
+
+    await signInWithCookie(page, "student");
+    await page.goto(url);
+    await expect(editorText(page)).toContainText("OFFLINEstart");
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+    expect((await other.readFiles())[0]!.content).toBe("OFFLINEstart = 1\n");
+  });
+
+  test("the link to the cockpit waits until the text is saved", async ({ page }) => {
+    const title = await openNewAssignment(page, "start = 1\n", {
+      account: "Dev: Lehrkraft",
+      sharedDevice: true,
+    });
+    const url = page.url();
+    await page.route(SAVE_URL, (route) => route.fulfill({ status: 403 }));
+    await typeAtStart(page, "ERST");
+    await page.getByRole("link", { name: "Lehrer-Cockpit" }).click();
+    const question = page.getByRole("alert", { name: "Noch nicht gespeichert" });
+    await expect(question).toBeVisible();
+    expect(page.url()).toBe(url);
+    await expect(editorText(page)).toContainText("ERSTstart");
+
+    await page.unroute(SAVE_URL);
+    await question.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(page).toHaveURL(/\/cockpit$/);
+    // The link still signs the next page in, although a shared device keeps no session.
+    await expect(page.locator(".oide-ctrl-user-name")).toBeVisible();
+    await assertZeroBrowserStorage(page);
+    const [file] = await (await otherDevice(page, title, "teacher")).readFiles();
+    expect(file!.content).toBe("ERSTstart = 1\n");
+  });
+
+  test("the menu and the banner of small windows open the comparison", async ({ page }) => {
+    const title = await openNewAssignment(page, "start = 1\n");
+    await (await otherDevice(page, title)).save("ANDERS\n");
+    await typeAtStart(page, "HIER");
+    await expect(conflictDialog(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    const banner = page.getByRole("alert").filter({ hasText: "Konflikt" });
+    const compare = banner.getByRole("button", { name: "Fassungen vergleichen" });
+    const reportProblem = banner.getByRole("button", { name: "Problem melden" });
+    for (const viewport of [VIEWPORTS.smallPhone, { width: 768, height: 1024 }, { width: 844, height: 390 }]) {
+      await page.setViewportSize(viewport);
+      await expect(compare).toHaveCount(1);
+      await expect(reportProblem).toHaveCount(1);
+      await expect(reportProblem).toBeInViewport({ ratio: 1 });
+      await compare.click();
+      await expect(conflictDialog(page)).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(conflictDialog(page)).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+      const menu = page.getByRole("menu", { name: "Weitere Aktionen" });
+      await menu.getByRole("button", { name: "Fassungen vergleichen" }).click();
+      await expect(conflictDialog(page)).toBeVisible();
+      await expect(menu).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(conflictDialog(page)).toHaveCount(0);
+    }
+  });
+
+  test("a conflict in a web project is about the one file that differs", async ({ page }) => {
+    const title = await openNewAssignment(page, "", {
+      webFiles: [
+        { path: "index.html", content: "<h1>start</h1>" },
+        { path: "style.css", content: "h1 {}" },
+      ],
+    });
+    const other = await otherDevice(page, title);
+    await other.save("h1 { color: red; }", "style.css");
+    await page.getByRole("tab", { name: "style.css" }).click();
+    await expect(editorText(page)).toHaveText("h1 {}");
+    await typeAtStart(page, "/* HIER */ ");
+
+    const dialog = conflictDialog(page);
+    await expect(dialog).toHaveAccessibleName("Zwei Fassungen von „style.css“");
+    await expect(dialog.locator("mark")).toHaveText(["/* HIER */ h1 {}", "h1 { color: red; }"]);
+    await expect(dialog).not.toContainText("index.html");
+    await dialog.getByRole("button", { name: /meine als Kopie/ }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(editorText(page)).toHaveText("h1 { color: red; }");
+    await page.getByRole("tab", { name: "style.css.eigene-fassung.txt" }).click();
+    await expect(editorText(page)).toHaveText("/* HIER */ h1 {}");
+    await typeAtStart(page, "WEITER ");
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+    expect(Object.fromEntries((await other.readFiles()).map((f) => [f.path, f.content]))).toEqual({
+      "index.html": "<h1>start</h1>",
+      "style.css": "h1 { color: red; }",
+      "style.css.eigene-fassung.txt": "WEITER /* HIER */ h1 {}",
+    });
+  });
+
+  test("a conflict in an older web project shows its pages, not how they are stored", async ({
+    page,
+  }) => {
+    const project = (text: string) =>
+      JSON.stringify({
+        schema: "oide.web.v1",
+        entryHtml: "index.html",
+        files: [
+          { path: "index.html", content: text },
+          { path: "style.css", content: "h1 {}" },
+        ],
+      });
+    const title = await openNewAssignment(page, "", {
+      webFiles: [{ path: "index.html", content: project("start") }],
+    });
+    const other = await otherDevice(page, title);
+    await other.save(project("ANDERS"));
+    await typeAtStart(page, "HIER");
+    const dialog = conflictDialog(page);
+    await expect(dialog.locator("mark")).toHaveText(["HIERstart", "ANDERS"]);
+    await expect(dialog).toContainText("style.css:");
+    await expect(dialog).not.toContainText("oide.web.v1");
+    // The copy would only open as raw data; the other version goes into the history instead.
+    await expect(dialog.getByRole("button", { name: /meine als Kopie/ })).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Meine Fassung behalten" }).click();
+    await expect(saveState(page, "Gespeichert")).toBeVisible();
+    await expect(editorText(page)).toHaveText("HIERstart");
+    expect((await other.readFiles())[0]!.content).toContain("HIERstart");
+    expect((await other.readSnapshots()).join()).toContain("ANDERS");
+  });
+
+  test("a shared device keeps nothing in the browser, not even after signing out", async ({
+    page,
+  }) => {
+    const title = await openNewAssignment(page, "start = 1\n", { sharedDevice: true });
     await page.route(SAVE_URL, (route) => route.abort("internetdisconnected"));
     await typeAtStart(page, "GEHEIM");
     await expect(saveState(page, "Speicherfehler")).toBeVisible();
-    const stored = await page.evaluate(async () => ({
-      databases: await indexedDB.databases(),
-      items: localStorage.length + sessionStorage.length,
-    }));
-    expect(stored).toEqual({ databases: [], items: 0 });
+    const readStored = () =>
+      page.evaluate(async () => ({
+        databases: await indexedDB.databases(),
+        items: localStorage.length + sessionStorage.length,
+      }));
+    expect(await readStored()).toEqual({ databases: [], items: 0 });
+
+    const signOut = page.getByRole("button", { name: "Abmelden", exact: true });
+    await signOut.click();
+    const question = page.getByRole("alert", { name: "Noch nicht gespeichert" });
+    await expect(question).toBeVisible();
+    await page.unroute(SAVE_URL);
+    await question.getByRole("button", { name: "Erneut versuchen" }).click();
+    await expect(page.getByRole("button", { name: "Dev: Schüler", exact: true })).toBeVisible();
+    await expect(signOut).toHaveCount(0);
+    expect(await readStored()).toEqual({ databases: [], items: 0 });
+    expect((await (await otherDevice(page, title)).readFiles())[0]!.content).toBe(
+      "GEHEIMstart = 1\n",
+    );
   });
 });

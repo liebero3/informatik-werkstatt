@@ -95,14 +95,45 @@
     flex-shrink: 0;
   }
 
-  @media (max-width: 839px) {
-    .oide-topbar-action-label--compact-hide {
+  /* The title takes the space that is left. If even the buttons do not fit, primary labels end in "…". */
+  .oide-topbar-inner--workbench .oide-topbar-title {
+    flex: 1 1 0;
+    width: 0;
+  }
+
+  .oide-topbar-inner--workbench .oide-topbar-left {
+    flex-shrink: 0;
+  }
+
+  .oide-topbar-inner--workbench .oide-topbar-right {
+    flex-shrink: 1;
+  }
+
+  .oide-topbar-inner--workbench .oide-btn--primary {
+    flex-shrink: 1;
+  }
+
+  .oide-topbar-inner--workbench .oide-btn--primary > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  @media (max-width: 359px) {
+    .oide-topbar-inner--workbench .oide-btn--primary > .oide-icon {
+      display: none;
+    }
+  }
+
+  @media (max-width: 1099px) {
+    .oide-topbar-secondary-label {
       display: none;
     }
   }
 
   @media (max-width: 639px) {
-    .oide-topbar-drawer-label {
+    .oide-topbar-drawer-label,
+    .oide-topbar-inner--workbench .oide-brand-mark {
       display: none;
     }
   }
@@ -110,6 +141,7 @@
   /* Wrapping Toolbar Utility (#64, #61) */
   .oide-toolbar {
     display: flex;
+    flex-shrink: 0;
     flex-wrap: wrap;
     align-items: center;
     gap: var(--oide-control-gap, 6px);
@@ -138,6 +170,21 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  /* Its width does not depend on the text, so a longer status never wraps the toolbar. */
+  .oide-toolbar-meta--status {
+    display: block;
+    flex: 1 1 64px;
+    min-width: 64px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: right;
+  }
+
+  .oide-toolbar-meta--status > .oide-running-dot {
+    display: inline-block;
+    margin-right: 6px;
   }
 
   .oide-toolbar-select {
@@ -177,6 +224,12 @@
     right: 0;
     min-width: 220px;
     max-width: min(280px, 90vw);
+    max-height: calc(
+      var(--oide-vvh, 100dvh) - var(--oide-topbar-h) - 16px - env(safe-area-inset-top, 0px) -
+        env(safe-area-inset-bottom, 0px)
+    );
+    overflow-y: auto;
+    overscroll-behavior: contain;
     background: var(--oide-surface);
     border: 1px solid var(--oide-border);
     border-radius: 12px;
@@ -274,6 +327,7 @@
   }
 
   .oide-menu-divider {
+    flex-shrink: 0;
     height: 1px;
     background: var(--oide-border);
     margin: 4px 6px;
@@ -288,6 +342,7 @@
 
   .oide-menu-status {
     padding: 6px 8px;
+    font-size: 12px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -303,7 +358,6 @@
   .oide-mobile-status-banner {
     flex: 0 0 auto;
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -317,10 +371,23 @@
   }
 
   .oide-mobile-status-banner-text {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    white-space: nowrap;
+  }
+
+  .oide-mobile-status-banner-text > .oide-statusbar-secondary {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+
+  .oide-mobile-status-banner .oide-btn {
+    border-color: var(--oide-border);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
   }
 
   .oide-pane-title-group {
@@ -447,10 +514,11 @@
 
   .oide-pane-header {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 12px;
+    padding: 2px 12px;
     background: var(--oide-surface-raised);
     border-bottom: 1px solid var(--oide-border);
     min-height: 40px;
@@ -772,8 +840,7 @@
       z-index: 1;
     }
 
-    .oide-fullscreen-label,
-    .oide-collapse-btn {
+    .oide-fullscreen-label {
       display: none;
     }
   }
@@ -902,7 +969,7 @@
   }
 
   @media (max-width: 639px) {
-    .oide-statusbar-secondary,
+    .oide-zone-e .oide-statusbar-secondary,
     .oide-bug-label {
       display: none;
     }
@@ -1284,6 +1351,17 @@
     width: 100%;
     height: 100%;
     transform-origin: 0 0;
+  }
+
+  /* SVG groups get no outline in every browser, so diagrams draw their own focus ring. */
+  .oide-diagram-focus-ring {
+    display: none;
+    fill: none;
+    stroke: var(--oide-focus-ring);
+  }
+
+  :focus-visible > .oide-diagram-focus-ring {
+    display: inline;
   }
 
   /* SafeMarkdown */
@@ -1841,6 +1919,11 @@
       margin-left: 0;
       width: 100%;
     }
+
+    .oide-toolbar-meta--status {
+      flex-basis: 100%;
+      text-align: left;
+    }
   }
 
   @container (min-width: 560px) {
@@ -2346,7 +2429,8 @@
     padding: 1px 5px;
   }
 
-  @media (max-width: 839px) {
+  /* Must stay below .oide-kbd, whose display would win otherwise. */
+  @media (max-width: 1099px) {
     .oide-topbar-search-kbd {
       display: none;
     }
@@ -2672,16 +2756,21 @@
       display: none;
     }
     .oide-zone-a {
-      min-height: calc(40px + env(safe-area-inset-top, 0px));
+      min-height: calc(max(40px, var(--oide-touch-min)) + env(safe-area-inset-top, 0px));
     }
 
     .oide-topbar-inner {
-      height: 40px;
+      height: max(40px, var(--oide-touch-min));
     }
 
     .oide-pane-header {
       min-height: 32px;
       padding: 2px 8px;
+    }
+
+    /* Next to the keyboard and the symbol bar there is room for a single bar at most. */
+    .oide-shell[data-keyboard-open="true"] .oide-zone-c .oide-pane-header {
+      display: none;
     }
 
     .oide-toolbar {
@@ -2698,6 +2787,18 @@
     .oide-workspace-editor-slot {
       min-height: 140px;
       overflow: auto;
+    }
+
+    /* Its content moves into the menu "Weitere Aktionen". */
+    .oide-shell[data-has-mobile-nav="true"] .oide-zone-e {
+      display: none;
+    }
+
+    /* Without status bar and bottom navigation the panes themselves must stay above the home indicator. */
+    @media (min-width: 840px) {
+      .oide-shell[data-has-mobile-nav="true"]:not([data-keyboard-open="true"]) .oide-shell-body {
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+      }
     }
 
     .oide-mobile-nav {

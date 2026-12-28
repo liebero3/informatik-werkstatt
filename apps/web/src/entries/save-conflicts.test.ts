@@ -8,6 +8,7 @@ import {
 import type { FileSaveRequest, WorkspaceFile } from "@oide/contracts";
 import type { SaveConflictChoice } from "@oide/ui";
 import {
+  canKeepCopy,
   findOpenConflict,
   resolveSaveConflict,
   toReadableText,
@@ -181,17 +182,33 @@ it("only blames the connection if the server did not refuse", async () => {
   expect(describeFailure()).toContain("Verbindung");
 });
 
+const STORED_WEB_PROJECT = JSON.stringify({
+  schema: "oide.web.v1",
+  entryHtml: "index.html",
+  files: [
+    { path: "index.html", mimeType: "text/html", content: "<h1>\nHallo" },
+    { path: "style.css", mimeType: "text/css", content: "h1 {}" },
+  ],
+});
+
+it("keeps copies of files that can be opened again", () => {
+  expect(canKeepCopy("python", "x = 1")).toBe(true);
+  expect(canKeepCopy("web", "h1 {}")).toBe(true);
+  expect(canKeepCopy("web", STORED_WEB_PROJECT)).toBe(false);
+  expect(canKeepCopy("blocks", "{}")).toBe(false);
+});
+
 describe("toReadableText", () => {
-  it("shows the pages of a web project instead of the way they are stored", () => {
-    const content = JSON.stringify({
-      schema: "oide.web.v1",
-      entryHtml: "index.html",
-      files: [
-        { path: "index.html", mimeType: "text/html", content: "<h1>\nHallo" },
-        { path: "style.css", mimeType: "text/css", content: "h1 {}" },
-      ],
-    });
-    expect(toReadableText("web", content)).toBe("index.html:\n<h1>\nHallo\n\nstyle.css:\nh1 {}");
+  it("shows the pages of a stored web project instead of the way they are stored", () => {
+    expect(toReadableText("web", STORED_WEB_PROJECT)).toBe(
+      "index.html:\n<h1>\nHallo\n\nstyle.css:\nh1 {}",
+    );
+  });
+
+  it("shows a web file that is stored on its own, or a damaged project, as it is", () => {
+    expect(toReadableText("web", "h1 {}")).toBe("h1 {}");
+    const damaged = STORED_WEB_PROJECT.slice(0, -5);
+    expect(toReadableText("web", damaged)).toBe(damaged);
   });
 
   it("offers nothing to read for diagrams, blocks and automata", () => {
