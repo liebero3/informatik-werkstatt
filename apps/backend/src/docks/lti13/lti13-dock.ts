@@ -12,6 +12,7 @@ import type { BackendConfig } from "../../config.js";
 import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import {
+  isTrueParameter,
   resolveLtiLaunchIdentityAndBindings,
   UserLockedError,
   type LtiPlatformRow,
@@ -615,6 +616,7 @@ export function registerLti13Dock(
       const moduleKind =
         getStringField(customClaim, "module_kind") ??
         getStringField(customClaim, "typ");
+      const sharedDevice = isTrueParameter(getStringField(customClaim, "shared_device"));
 
       const externalUsername = getStringField(payload, "preferred_username");
       const displayName = getStringField(payload, "name");
@@ -651,6 +653,7 @@ export function registerLti13Dock(
             ...(templateSlug !== undefined ? { templateSlug } : {}),
             ...(continueFromSlug !== undefined ? { continueFromSlug } : {}),
             ...(moduleKind !== undefined ? { moduleKind } : {}),
+            sharedDevice,
             claimsJson: {
               roles: rawRoles,
               deploymentId,

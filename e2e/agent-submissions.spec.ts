@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
-// Not the Q1/Q2 course: other tests open its first assignment and expect a text editor.
-const SHARED_COURSE_SLUG = "2026-27/kl6-blocks";
+// Other tests open the first assignment of the two other demo courses and expect a certain editor.
+const SHARED_COURSE_SLUG = "2026-27/diff9-python-web";
 const TEACHER_DIAGRAM = JSON.stringify({
   version: 2,
   model: { type: "InputNode", text: "Eingabe a", followElement: { type: "TaskNode", text: "a = a + 1" } },

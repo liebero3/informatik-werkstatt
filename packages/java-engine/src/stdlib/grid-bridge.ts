@@ -9,7 +9,6 @@
 
 import type { StageGridPort } from "../compiler/host-runtime.js";
 import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export type { StageGridPort };
 
@@ -96,17 +95,8 @@ export const GRID_WORLD_JAVA_SOURCE = `public class GridWorld {
 
 export const GRID_JAVA_SOURCE = `${GRID_ROBOT_JAVA_SOURCE}\n${GRID_WORLD_JAVA_SOURCE}`;
 
-/**
- * Returns `SourceFileInput[]` for `GridRobot` and `GridWorld`, omitting the entire
- * coupled bundle if the user declares either `GridWorld` or `GridRobot`.
- */
-export function getGridStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
-  if (userDeclared.has("GridWorld") || userDeclared.has("GridRobot")) {
-    return [];
-  }
+/** Returns `SourceFileInput[]` for `GridRobot` and `GridWorld`. */
+export function getGridStdlibSources(): readonly SourceFileInput[] {
   return [
     { uri: "stdlib:///stage/GridRobot.java", source: GRID_ROBOT_JAVA_SOURCE },
     { uri: "stdlib:///stage/GridWorld.java", source: GRID_WORLD_JAVA_SOURCE },

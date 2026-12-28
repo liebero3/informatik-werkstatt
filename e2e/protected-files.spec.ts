@@ -63,7 +63,21 @@ async function createAssignment(
   return { slug, change };
 }
 
-async function openAsStudent(page: Page, slug: string): Promise<void> {
+/**
+ * An account only gets one check at a time and one waiting. Tests that click „Prüfen“ therefore
+ * name their own `learner`, so that they do not displace each other when they run in parallel.
+ */
+async function openAsStudent(
+  page: Page,
+  slug: string,
+  learner?: "anna" | "ben" | "clara",
+): Promise<void> {
+  if (learner !== undefined) {
+    const username = `${learner}@preview.local`;
+    await page.route("**/api/v2/auth/dev-login", (route) =>
+      route.continue({ postData: { ...route.request().postDataJSON(), username } }),
+    );
+  }
   await page.goto(
     `/app/kurs/${encodeURIComponent(SHARED_COURSE_SLUG)}/${encodeURIComponent(slug)}`,
   );
@@ -203,7 +217,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
         bodies.push(res.text().catch(() => ""));
       }
     });
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "anna");
 
     // The first editable file is open, although a read-only one comes first.
     const tabs = page.getByRole("tablist", { name: "Java-Projektdateien" });
@@ -317,7 +331,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       [{ path: "main.py", content: "print('Vorlage')\n" }],
       "python",
     );
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "ben");
     await expect(editorText(page)).toContainText("Vorlage");
 
     // Not saved yet: the lock reaches the server first.
@@ -350,11 +364,113 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expectGraded(page, "weiter");
 
     // Everything is still there after opening the task again.
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "ben");
     await expect(editorText(page)).toContainText("weiter");
     await page.getByRole("tab", { name: "Projektdateien" }).click();
     await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
     await expect(editorText(page)).toContainText("mein Text");
+  });
+
+  for (const noticed of ["on coming back to the tab", "on comparing the versions"] as const) {
+    test(`a web file that is locked during a conflict leaves the own version as a file (${noticed})`, async ({
+      page,
+      request,
+    }) => {
+      const page1 = { path: "index.html", content: "<h1>Seite</h1>" };
+      const { slug, change } = await createAssignment(
+        request,
+        [page1, { path: "style.css", content: "h1 {}" }],
+        "web",
+      );
+      await openAsStudent(page, slug);
+      await page.route(/\/files\/\d+$/, (route) =>
+        route.fulfill({
+          status: 409,
+          json: {
+            outcome: "conflict",
+            version: 9,
+            serverVersion: 9,
+            serverContent: "h1 { color: red; }",
+            contentSha256: "a".repeat(64),
+            showcaseOptOut: false,
+          },
+        }),
+      );
+      await page.getByRole("tab", { name: "style.css" }).click();
+      await expect(editorText(page)).toHaveText("h1 {}");
+      await editorText(page).fill("h1 { /* eigene Arbeit */ }");
+      const conflict = page.getByRole("dialog", { name: /^Zwei Fassungen von/ });
+      await expect(conflict).toBeVisible();
+
+      const lockFile = () =>
+        change([page1, { path: "style.css", content: "h1 { margin: 0; }", mode: "readonly" }]);
+      if (noticed === "on coming back to the tab") {
+        await lockFile();
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      } else {
+        await page.keyboard.press("Escape");
+        await lockFile();
+        await page.unroute(/\/files\/\d+$/);
+        await page.getByRole("button", { name: "Fassungen vergleichen" }).click();
+      }
+      await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
+        "Dein Text aus „style.css“ liegt jetzt in „style.css.eigene-fassung.txt“.",
+      );
+      await expect(conflict).toHaveCount(0);
+      await expect(editorText(page)).toHaveText("h1 { margin: 0; }");
+      await page.getByRole("tab", { name: "style.css.eigene-fassung.txt" }).click();
+      await expect(editorText(page)).toHaveText("h1 { /* eigene Arbeit */ }");
+    });
+  }
+
+  test("a file that is locked while leaving does not hide the conflict of another one", async ({
+    page,
+    request,
+  }) => {
+    const { slug, change } = await createAssignment(request, [
+      { path: "Main.java", content: "class Main {}\n" },
+      { path: "Hilfe.java", content: "class Hilfe {}\n" },
+    ]);
+    await openAsStudent(page, slug);
+    await page.route(/\/files\/\d+$/, (route) =>
+      route.request().postData()?.includes("eigene Arbeit")
+        ? route.fulfill({
+            status: 409,
+            json: {
+              outcome: "conflict",
+              version: 9,
+              serverVersion: 9,
+              serverContent: "class Main { /* anderes Gerät */ }\n",
+              contentSha256: "a".repeat(64),
+              showcaseOptOut: false,
+            },
+          })
+        : route.fallback(),
+    );
+    await editorText(page).fill("class Main { /* eigene Arbeit */ }\n");
+    await page.getByRole("dialog").getByRole("button", { name: "Später entscheiden" }).last().click();
+
+    // Coming back to the tab fetches the files again; the answer arrives while the task is left.
+    const refresh = Promise.withResolvers<void>();
+    await page.route(/\/workspaces\/\d+$/, async (route) => {
+      await refresh.promise;
+      await route.continue();
+    });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.getByRole("tab", { name: "Hilfe.java" }).click();
+    const release = await typeWithoutSaving(page, "class Hilfe { int x; }\n");
+    await change([
+      { path: "Main.java", content: "class Main {}\n" },
+      { path: "Hilfe.java", content: "class Hilfe {}\n", mode: "readonly" },
+    ]);
+    await page.getByRole("button", { name: "Startseite", exact: true }).click();
+    refresh.resolve();
+    await expect(page.getByRole("alert", { name: "Noch nicht gespeichert" })).toContainText(
+      "an anderer Stelle geändert",
+    );
+    release();
+    await page.getByRole("tab", { name: "Main.java" }).click();
+    await expect(editorText(page)).toContainText("eigene Arbeit");
   });
 
   test("learners whose program was taken over can go on in the new file", async ({
@@ -366,7 +482,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
       [{ path: "main.py", content: "print('Vorlage')\n" }],
       "python",
     );
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "clara");
     await expect(editorText(page)).toContainText("Vorlage");
     const saved = page.waitForResponse((res) => res.request().method() === "PUT" && res.ok());
     await editorText(page).fill("print('mein Text')\n");
@@ -382,7 +498,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     );
     await expect(editorText(page)).toContainText("mein Text");
 
-    await openAsStudent(page, slug);
+    await openAsStudent(page, slug, "clara");
     await expect(editorText(page)).toContainText("weiter");
     await expectReadOnly(page, false);
     await editorText(page).fill("print('geschafft')\n");
@@ -422,5 +538,73 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await openAsStudent(page, slug);
     await tabs.getByRole("tab", { name: "Zahl.java" }).click();
     await expect(editorText(page)).toContainText("int benutzt");
+  });
+
+  test("„Prüfen“ checks the program next to an open level and gives no verdict without tests", async ({
+    page,
+  }) => {
+    const { slug } = await createAssignment(
+      page.request,
+      [
+        { path: "level.grid.json", content: "{}" },
+        { path: "main.py", content: "print(1 / 0)\n" },
+      ],
+      "python",
+    );
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await openAsStudent(page, slug);
+    // The level comes first, but learners start in the program.
+    await expect(editorText(page)).toContainText("print(1 / 0)");
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    await page.getByRole("button", { name: "level.grid.json" }).click();
+    await expect(editorText(page)).toHaveText("{}");
+
+    const check = page.getByRole("button", { name: /^Prüfen/ }).first();
+    const result = page.getByRole("region", { name: "Prüfergebnis" });
+    await check.click();
+    await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
+    await result.getByRole("button", { name: "main.py:1" }).click();
+    await expect(editorText(page)).toContainText("print(1 / 0)");
+
+    await typeAndSave(page, "f = lambda n: f(n + 1)\nf(0)");
+    await check.click();
+    await expect(result).toContainText("Zu viele Funktionsaufrufe stecken ineinander.");
+
+    await typeAndSave(page, "print(1)");
+    await check.click();
+    await expect(result).toContainText("Nicht bewertet");
+    await expect(result).toContainText("Hier sind keine Tests hinterlegt.");
+    await expect(result).not.toContainText(/bestanden/i);
+  });
+
+  test("a text next to the blocks replaces the stage on a phone", async ({ page }) => {
+    const { slug } = await createAssignment(
+      page.request,
+      [
+        { path: "HINWEISE.md", content: "Bitte lesen." },
+        { path: "program.blocks.json", content: "{}" },
+      ],
+      "blocks",
+    );
+    await page.setViewportSize(VIEWPORTS.phonePortrait);
+    await openAsStudent(page, slug);
+    const openFile = async (name: string) => {
+      await page.getByRole("button", { name: "Seitenleiste öffnen" }).first().click();
+      await page.getByRole("tab", { name: "Projektdateien" }).click();
+      await page.getByRole("button", { name }).last().click();
+      await page.getByRole("button", { name: "Seitenleiste schließen" }).last().click();
+    };
+    const stage = page.getByRole("tab", { name: "Bühne" }).first();
+    await stage.click();
+    await expect(stage).toHaveAttribute("aria-selected", "true");
+
+    await openFile("HINWEISE.md");
+    const text = page.getByRole("region", { name: "Textdatei HINWEISE.md" });
+    await expect(text.getByText("Bitte lesen.")).toBeVisible();
+
+    await openFile("program.blocks.json");
+    await expect(text).toHaveCount(0);
+    await stage.click();
+    await expect(stage).toHaveAttribute("aria-selected", "true");
   });
 });

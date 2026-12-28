@@ -111,10 +111,7 @@ describe("Tiered hints of assignments (#188)", () => {
   };
 
   const check = async (account: Account, wsId: string, payload: Record<string, unknown> = {}) => {
-    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, {
-      timeoutMs: 5_000,
-      ...payload,
-    });
+    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, payload);
     expect(res.statusCode, res.body).toBe(200);
     return res.json() as { passed: boolean; hints?: WorkspaceHints };
   };
@@ -152,6 +149,8 @@ describe("Tiered hints of assignments (#188)", () => {
         OIDE_DEV_AUTH_ENABLED: "true",
         OIDE_LOG_LEVEL: "silent",
       }),
+      // The longest limit: the test machine may be busy.
+      { graderRoutes: { graderOptions: { defaultTimeoutMs: 5_000 } } },
     );
     await backend.app.ready();
     // Workers are slow on a busy machine; "with the real grader" does without this stand-in.
@@ -302,6 +301,7 @@ describe("Tiered hints of assignments (#188)", () => {
       expect(isFailedCheck({ passed: false })).toBe(true);
       expect(isFailedCheck({ passed: false, errorCode: "timeout" })).toBe(true);
       expect(isFailedCheck({ passed: true })).toBe(false);
+      expect(isFailedCheck({ passed: false, unchecked: true })).toBe(false);
       for (const errorCode of ["crashed", "grader_busy", "hidden_tests_invalid"] as const) {
         expect(isFailedCheck({ passed: false, errorCode })).toBe(false);
       }

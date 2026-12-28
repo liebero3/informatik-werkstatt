@@ -547,6 +547,32 @@ describe("oide ai-batch", () => {
       expect(outdated).toContain("kein Ergebnis");
     });
 
+    it("does not count a check without tests as failed", async () => {
+      werkstatt.add("a", code("int x;"), {
+        latestCheck: {
+          checkedAt: "2026-12-01T10:00:00.000Z",
+          isCurrent: true,
+          passed: false,
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          errorCode: null,
+          details: {
+            untrusted: {
+              summary: "",
+              tests: [],
+              diagnostics: [{ severity: "error", message: "';' fehlt", file: "Queue.java", line: 2 }],
+            },
+          },
+        },
+      });
+      await run();
+      const question = llm.questions[0]!.messages[1]!.content;
+      expect(question).toContain("Es lief kein Test.");
+      expect(question).not.toContain("bestanden");
+      expect(question).toContain("Meldung (error) in \"Queue.java\", Zeile 2: \"';' fehlt\"");
+    });
+
     it("anchors hints about structograms to the whole submission", async () => {
       werkstatt.add("a", '{"code": "x"}', { moduleKind: "struktogramm" });
       await run();

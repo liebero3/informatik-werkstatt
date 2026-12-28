@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { OIDE_API_PREFIX, type CourseSummary } from "@oide/contracts";
+import { OIDE_API_PREFIX, type CourseSummary, type ModuleKind } from "@oide/contracts";
 import { CheckIcon, HistoryIcon } from "@oide/ui";
+import { COLLAB_SUPPORTED_MODULES } from "../collab-modules.js";
+import { POLL_REQUEST_TIMEOUT_MS, usePolling } from "../use-polling.js";
+import { useLoaded, type Loaded } from "./use-loaded.js";
 
 export type HelpTopicTag =
   | "syntax"
@@ -18,6 +21,7 @@ export interface HelpQueueEntryDto {
   readonly topicTag: HelpTopicTag;
   readonly note?: string;
   readonly workspaceId?: string;
+  readonly workspaceKind?: ModuleKind;
   readonly status: "open" | "claimed" | "resolved";
   readonly claimedByUserId?: string;
   readonly claimedByDisplayName?: string;
@@ -36,6 +40,8 @@ interface HelpQueueResponseDto {
   readonly clusterAlerts: readonly HelpClusterAlertDto[];
 }
 
+const EMPTY_QUEUE: HelpQueueResponseDto = { requests: [], clusterAlerts: [] };
+
 const TOPIC_LABELS_DE: Readonly<Record<HelpTopicTag, string>> = {
   syntax: "Syntax",
   logic: "Logik",
@@ -45,85 +51,131 @@ const TOPIC_LABELS_DE: Readonly<Record<HelpTopicTag, string>> = {
   other: "Sonstiges",
 };
 
+const FAILURE_DE = "Live-Hilfe-Queue konnte nicht geladen werden";
+
+export interface UseHelpQueueOptions {
+  /** Empty: no course is selected or nobody is signed in. */
+  readonly courseId: string;
+  readonly sessionExpired: boolean;
+  readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
+}
+
+/** A queue that was empty may have filled up since; nobody can tell while it cannot be loaded. */
+function forgetEmptyQueue(
+  last: Loaded<HelpQueueResponseDto> | null,
+): Loaded<HelpQueueResponseDto> | null {
+  return last?.data.requests.length === 0 ? null : last;
+}
+
+/** The help requests of a course, kept up to date in every tab of the cockpit. */
+export function useHelpQueue({ courseId, sessionExpired, apiFetch }: UseHelpQueueOptions) {
+  const [loaded, setLoaded] = useState<Loaded<HelpQueueResponseDto> | null>(null);
+  /** The address the last request failed for. */
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const url =
+    courseId.length > 0
+      ? `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`
+      : null;
+  const { data: queue, loading, reload, refresh } = useLoaded({
+    loaded,
+    setLoaded: useCallback((next: Loaded<HelpQueueResponseDto>) => {
+      setLoaded(next);
+      setFailedUrl(null);
+    }, []),
+    apiFetch: useCallback(
+      (path: string) => apiFetch(path, { signal: AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS) }),
+      [apiFetch],
+    ),
+    url,
+    sessionExpired,
+    failureDe: FAILURE_DE,
+    // Only an answer ends a failure, not the next attempt.
+    onError: useCallback(
+      (message: string | null) => {
+        if (message !== null) {
+          setFailedUrl(url);
+          setLoaded(forgetEmptyQueue);
+        }
+      },
+      [url],
+    ),
+  });
+  const hasFailed = url !== null && failedUrl === url;
+  usePolling(refresh, courseId.length > 0 && !sessionExpired);
+
+  useEffect(() => {
+    if (sessionExpired) {
+      setLoaded(forgetEmptyQueue);
+    }
+  }, [sessionExpired]);
+
+  const count = courseId.length === 0 ? 0 : (queue?.requests.length ?? null);
+
+  // Also visible while another browser tab is in front.
+  useEffect(() => {
+    if (count === null || count === 0) {
+      return;
+    }
+    const title = document.title;
+    document.title = `(${count}) ${title}`;
+    return () => {
+      document.title = title;
+    };
+  }, [count]);
+
+  return {
+    queue,
+    /** `null`: not known yet. */
+    count,
+    hasFailed,
+    loading,
+    reload,
+  };
+}
+
+/** What is not known yet must not look like „nobody needs help“. */
+export function HelpCountBadge({ count }: { readonly count: number | null }) {
+  if (count === null) {
+    return <span class="oide-ctrl-badge">Hilferufe gerade nicht bekannt</span>;
+  }
+  return (
+    <span
+      class={`oide-ctrl-badge${count > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
+    >
+      {count === 0
+        ? "Keine offenen Hilferufe"
+        : `${count} offene${count === 1 ? "r Hilferuf" : " Hilferufe"}`}
+    </span>
+  );
+}
+
 export interface HelpQueuePanelProps {
+  readonly helpQueue: ReturnType<typeof useHelpQueue>;
   readonly courses: readonly CourseSummary[];
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly selectedAssignmentTitle?: string | null;
   readonly onOpenAssignment?: () => void;
-  readonly onQueueCountChange?: (count: number) => void;
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (message: string | null) => void;
   readonly onError: (message: string | null) => void;
 }
 
 export function HelpQueuePanel({
+  helpQueue: { queue, hasFailed, loading, reload },
   courses,
   selectedCourseId,
   onSelectCourse,
   selectedAssignmentTitle,
   onOpenAssignment,
-  onQueueCountChange,
+  sessionExpired,
   apiFetch,
   onNotice,
   onError,
 }: HelpQueuePanelProps) {
-  const [requests, setRequests] = useState<readonly HelpQueueEntryDto[]>([]);
-  const [clusterAlerts, setClusterAlerts] = useState<
-    readonly HelpClusterAlertDto[]
-  >([]);
-  const [loading, setLoading] = useState<boolean>(false);
+  const { requests, clusterAlerts } = queue ?? EMPTY_QUEUE;
   const [busyId, setBusyId] = useState<string | null>(null);
-
-  const loadQueue = useCallback(
-    async (courseId: string) => {
-      if (courseId.length === 0) {
-        setRequests([]);
-        setClusterAlerts([]);
-        onQueueCountChange?.(0);
-        return;
-      }
-      setLoading(true);
-      try {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`,
-        );
-        if (!res.ok) {
-          throw new Error(
-            `Live-Hilfe-Queue konnte nicht geladen werden (HTTP ${res.status})`,
-          );
-        }
-        const data = (await res.json()) as HelpQueueResponseDto;
-        setRequests(data.requests);
-        setClusterAlerts(data.clusterAlerts);
-        onQueueCountChange?.(data.requests.length);
-      } catch (err: unknown) {
-        onError(
-          err instanceof Error
-            ? err.message
-            : "Fehler beim Laden der Live-Hilfe-Queue",
-        );
-      } finally {
-        setLoading(false);
-      }
-    },
-    [apiFetch, onError, onQueueCountChange],
-  );
-
-  useEffect(() => {
-    void loadQueue(selectedCourseId);
-  }, [loadQueue, selectedCourseId]);
-
-  // Periodic gentle refresh while Live-Hilfe tab is open (every 5 s)
-  useEffect(() => {
-    if (selectedCourseId.length === 0) {
-      return;
-    }
-    const timer = setInterval(() => {
-      void loadQueue(selectedCourseId);
-    }, 5_000);
-    return () => clearInterval(timer);
-  }, [loadQueue, selectedCourseId]);
 
   const handleUpdateStatus = async (
     requestId: string,
@@ -152,7 +204,7 @@ export function HelpQueuePanel({
         );
         return;
       }
-      await loadQueue(selectedCourseId);
+      await reload();
       onNotice(
         status === "claimed"
           ? "Hilfe-Anfrage übernommen."
@@ -191,7 +243,7 @@ export function HelpQueuePanel({
             type="button"
             class="oide-btn oide-ctrl-touch-btn"
             disabled={loading || selectedCourseId.length === 0}
-            onClick={() => void loadQueue(selectedCourseId)}
+            onClick={() => void reload()}
           >
             <HistoryIcon size={14} />
             <span>{loading ? "Lädt…" : "Aktualisieren"}</span>
@@ -223,6 +275,12 @@ export function HelpQueuePanel({
         </div>
       ) : null}
 
+      {hasFailed && !sessionExpired ? (
+        <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
+          <span>{FAILURE_DE}</span>
+        </div>
+      ) : null}
+
       {clusterAlerts.length > 0 ? (
         <div
           role="alert"
@@ -249,6 +307,14 @@ export function HelpQueuePanel({
 
       {selectedCourseId.length === 0 ? (
         <div class="oide-ctrl-empty">Bitte zuerst einen Kurs auswählen.</div>
+      ) : queue === null ? (
+        <div class="oide-ctrl-empty">
+          {sessionExpired
+            ? "Die Hilfe-Anfragen erscheinen wieder, sobald du angemeldet bist."
+            : loading
+              ? "Hilfe-Anfragen werden geladen…"
+              : "Die Hilfe-Anfragen sind gerade nicht verfügbar."}
+        </div>
       ) : requests.length === 0 ? (
         <div class="oide-ctrl-empty">
           Aktuell keine offenen Hilfe-Anfragen in diesem Kurs.
@@ -304,7 +370,10 @@ export function HelpQueuePanel({
                       rel="noopener noreferrer"
                       class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
                     >
-                      Live mitarbeiten
+                      {entry.workspaceKind === undefined ||
+                      COLLAB_SUPPORTED_MODULES.has(entry.workspaceKind)
+                        ? "Live mitarbeiten"
+                        : "Ansehen"}
                     </a>
                   ) : null}
                   {!isClaimed ? (

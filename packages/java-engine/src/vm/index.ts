@@ -1,4 +1,6 @@
 export {
+  ArrayElementCode,
+  CODED_ARRAY_TAG_BASE,
   NULL_OBJ_ID,
   HeapRecordKind,
   buildClassLayouts,
@@ -23,12 +25,15 @@ export {
   VmTrapKind,
   VmReentrancyError,
   RegisterVm,
+  OUT_OF_MEMORY_MESSAGE,
 } from "./register-vm.js";
 
 export type {
   VmYieldKind,
   VmTrapKindValue,
   VmTrap,
+  VmCodePosition,
+  VmExceptionSupport,
   VmValueSnapshot,
   VmRunResult,
   HostCallContext,

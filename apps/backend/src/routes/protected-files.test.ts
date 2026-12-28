@@ -190,9 +190,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
   const hiddenRows = (wsId: string) => rows(wsId).filter((row) => row.is_hidden_test === 1);
 
   const grade = async (account: Account, wsId: string, payload: Record<string, unknown> = {}) => {
-    // The longest limit: the test machine may be busy.
-    const body = { timeoutMs: 5_000, ...payload };
-    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, body);
+    const res = await call(account, "POST", `/workspaces/${wsId}/grade`, payload);
     expect(res.statusCode, res.body).toBe(200);
     return res.json() as {
       passed: boolean;
@@ -211,6 +209,8 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         OIDE_DEV_AUTH_ENABLED: "true",
         OIDE_LOG_LEVEL: "silent",
       }),
+      // The longest limit: the test machine may be busy.
+      { graderRoutes: { graderOptions: { defaultTimeoutMs: 5_000 } } },
     );
     await backend.app.ready();
     teacher = await login("lehrkraft", "teacher");
@@ -311,7 +311,10 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["automata", "x.json", '{"wordTests": [{"word": "a", "expected": "ja"}]}', "wordTests"],
       ["automata", "x.json", '{"referenceDoc": {"kind": "dfa"}}', "referenceDoc"],
       ["sql", "loesung.sql", "SELECT 1;", ".json"],
-      ["sql", "x.json", '{"referenceSql": "SELECT 1;"}', "seedSql"],
+      ["python", "x.json", '{"stdinLines": ["Ada"]}', "expectedStdout"],
+      ["python", "x.json", '{"stdinLines": [5], "expectedStdout": "a"}', "stdinLines"],
+      ["python", "x.json", '{"stdinLines": ["a\\nb"], "expectedStdout": "a"}', "stdinLines"],
+      ["python", "x.json", '{"hiddenAssertions": [{"stdinLines": ["Ada"]}]}', "hiddenAssertions"],
       ["sql", "x.json", '{"seedSql": "CREATE TABLE t (a);"}', "referenceSql"],
       // Everybody would pass these.
       ["python", "x.json", '{"expectedStdout": " "}', "expectedStdout"],
@@ -349,6 +352,16 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         "python",
         [{ expectedStdout: "a" }, { hiddenAssertions: [{ stdoutContains: "b" }] }],
         "stdoutContains",
+      ],
+      [
+        "python",
+        [{ stdinLines: ["1"], expectedStdout: "a" }, { stdinLines: ["2"], expectedStdout: "a" }],
+        "stdinLines",
+      ],
+      [
+        "python",
+        [{ hiddenAssertions: [{ stdinLines: ["1"], expectedStdout: "a" }, { stdoutContains: "a" }] }],
+        "stdinLines",
       ],
       ["blocks", [{ expectedStdout: "a" }, { expectedStdout: "b" }], "expectedStdout"],
       [
@@ -669,7 +682,6 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         // Own names are only refused if they are visibly taken.
         expect(created.files.some((f) => f.path === own)).toBe(own !== "Hinweis.txt");
         const graded = await call(student, "POST", `/workspaces/${created.id}/grade`, {
-          timeoutMs: 5_000,
           expectedStdout: "",
         });
         expect((graded.json() as { passed?: boolean }).passed ?? false).toBe(false);
@@ -1066,7 +1078,14 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["python", "main.py", { path: "x.json", content: '{"zebrafink": 1}' }, "print(1)"],
       ["python", "main.py", { path: "x.json", content: '{"hiddenAssertions": [{}]}' }, "print(1)"],
       ["sql", "query.sql", { path: "zebrafink.sql", content: "SELECT 2;" }, "SELECT 1;"],
-      ["sql", "query.sql", { path: "x.json", content: '{"referenceSql": "SELECT 2;"}' }, "SELECT 1;"],
+      ["sql", "query.sql", { path: "x.json", content: '{"seedSql": "CREATE TABLE t (a);"}' }, "SELECT 1;"],
+      // The reference does not run on the database of the test.
+      [
+        "sql",
+        "query.sql",
+        { path: "x.json", content: '{"referenceSql": "SELECT * FROM zebrafink"}' },
+        "SELECT * FROM zebrafink;",
+      ],
       ["blocks", "p.blocks.json", { path: "x.json", content: "{}" }, blocks("x")],
       ["automata", "a.json", { path: "x.json", content: "{}" }, automaton(true)],
     ])("reports a stored hidden %s test that checks nothing as invalid (%s, %o)", async (kind, name, hidden, own) => {
@@ -1076,7 +1095,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         { ...hidden, mode: "hidden" },
       ]);
       const ws = await open(student, id);
-      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, { timeoutMs: 5_000 });
+      const res = await call(student, "POST", `/workspaces/${ws.id}/grade`, {});
       expect(res.statusCode, res.body).toBe(422);
       expect(res.json()).toMatchObject({ code: "hidden_tests_invalid" });
       expect(HIDDEN_MARKERS.filter((m) => res.body.toLowerCase().includes(m))).toEqual([]);
@@ -1093,6 +1112,190 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       const result = await grade(student, (await open(student, id)).id);
       expect(result.tests.filter((t) => t.hidden).map((t) => t.passed)).toEqual([true, false]);
       expect(result.passed).toBe(false);
+    });
+
+    it("feeds hidden input to a Python program and never shows it", async () => {
+      const id = await create(
+        [
+          { path: "main.py", content: "" },
+          {
+            path: "x.json",
+            content: JSON.stringify({
+              stdinLines: ["Seeadler"],
+              stdoutContains: "Hallo Seeadler",
+              hiddenAssertions: [{ stdinLines: ["Uhu"], expectedStdout: "Name? Hallo Uhu" }],
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "python" },
+      );
+      const check = async (program: string) => {
+        const ws = await open(student, id);
+        expect((await save(student, ws, "main.py", program)).statusCode).toBe(200);
+        const result = await grade(student, ws.id);
+        expect(JSON.stringify(result)).not.toMatch(/seeadler|uhu/i);
+        return result;
+      };
+      const solved = await check("print('Hallo ' + input('Name? '))");
+      expect(solved).toMatchObject({ passed: true, totalTests: 3 });
+
+      const partly = await check("input('Name? ')\nprint('Hallo Uhu'.replace('Uhu', 'U' + 'hu'))");
+      expect(partly.tests.map((t) => t.passed)).toEqual([true, true, false]);
+
+      // An error message may quote the input.
+      const crashed = await check("name = input()\nprint(name)\nint(name)");
+      expect(crashed.passed).toBe(false);
+      expect(crashed).toMatchObject({
+        diagnostics: [{ message: expect.stringContaining("versteckten Testeingabe") as string }],
+      });
+      expect(crashed).not.toHaveProperty("stdout");
+      expect(crashed).not.toHaveProperty("diagnostics.0.line");
+
+      expect(await check("input()\ninput()")).toMatchObject({
+        diagnostics: [{ message: expect.stringContaining("mehr Eingaben") as string }],
+      });
+      // A typing error has nothing to do with the input.
+      expect(await check("print('a'")).toMatchObject({ diagnostics: [{ line: 1 }] });
+    }, 30_000);
+
+    it("gives no verdict if a hidden Python test lacks the input a program asks for", async () => {
+      const id = await create(
+        [
+          { path: "main.py", content: "print('Hallo ' + input())" },
+          { path: "x.json", content: '{"stdoutContains": "Hallo"}', mode: "hidden" },
+        ],
+        { moduleKind: "python" },
+      );
+      expect(await grade(student, (await open(student, id)).id)).toMatchObject({
+        passed: false,
+        unchecked: true,
+        totalTests: 0,
+        summary: expect.stringContaining("keine Testeingaben") as string,
+      });
+    });
+
+    it("compares SQL with the database of „Ausführen“ if the hidden test brings none", async () => {
+      const id = await create(
+        [
+          { path: "query.sql", content: "SELECT username FROM users;" },
+          { path: "x.json", content: '{"referenceSql": "SELECT username FROM users"}', mode: "hidden" },
+        ],
+        { moduleKind: "sql" },
+      );
+      const ws = await open(student, id);
+      expect((await grade(student, ws.id)).passed).toBe(true);
+      await save(student, ws, "query.sql", "SELECT username FROM users WHERE id > 1;");
+      expect(await grade(student, ws.id)).toMatchObject({ passed: false, failedTests: 1 });
+    });
+
+    it.each([
+      ["java", "Main.java", "class Main { public static void main(String[] a) {} }", "class Main {"],
+      ["python", "main.py", "# Python starter", "print(1 / 0)"],
+      ["blocks", "blocks.json", "{}", "Notizen"],
+      ["sql", "query.sql", "SELECT * FROM users;", "SELECT * FROM gibtsnicht;"],
+    ])("gives no verdict on %s without tests, but reports errors", async (kind, path, runs, broken) => {
+      const ws = await open(student, await create([{ path, content: runs }], { moduleKind: kind }));
+      const fine = await grade(student, ws.id);
+      expect(fine).toMatchObject({ passed: false, unchecked: true, totalTests: 0, tests: [] });
+      expect(fine).toMatchObject({ summary: expect.stringContaining("keine Tests") as string });
+
+      await save(student, ws, path, broken);
+      const failed = await grade(student, ws.id);
+      expect(failed).toMatchObject({ ok: true, passed: false, totalTests: 0 });
+      expect(failed).toMatchObject({ diagnostics: [{ severity: "error" }] });
+      expect(failed).not.toHaveProperty("unchecked");
+    }, 30_000);
+
+    it("gives no verdict on an automaton without tests", async () => {
+      const own = { path: "automaton.json", content: automaton(true) };
+      const ws = await open(student, await create([own], { moduleKind: "automata" }));
+      expect(await grade(student, ws.id)).toMatchObject({ passed: false, unchecked: true });
+
+      await save(student, ws, own.path, "Notizen");
+      const failed = await grade(student, ws.id);
+      expect(failed).toMatchObject({ ok: true, passed: false, totalTests: 0 });
+      expect(failed).toMatchObject({ diagnostics: [{ severity: "error" }] });
+      expect(failed).not.toHaveProperty("unchecked");
+    });
+
+    it.each([
+      ["no test", []],
+      [
+        "a hidden test",
+        [
+          {
+            path: "x.json",
+            content: '{"wordTests": [{"word": "0", "expected": true}]}',
+            mode: "hidden" as const,
+          },
+        ],
+      ],
+      ["a file from an older version", [{ path: "automaton.json", content: "{}\n" }]],
+    ])("gives no verdict before learners save an automaton of their own: %s", async (_, files) => {
+      const ws = await open(student, await create(files, { moduleKind: "automata" }));
+      expect(await grade(student, ws.id)).toMatchObject({
+        checkedFile: "automaton.json",
+        passed: false,
+        unchecked: true,
+        totalTests: 0,
+        summary: expect.stringContaining("noch keinen eigenen Automaten") as string,
+      });
+    });
+
+    it.each([
+      ["automata", "automaton.json", { schema: "oide.automata.v1", states: [], transitions: [] }],
+      ["blocks", "blocks.json", { schema: "oide.blocks.v1", fibers: [{ blocks: [] }] }],
+    ])("starts %s tasks and exams without starter files empty", async (moduleKind, path, empty) => {
+      const ws = await open(student, await create([], { moduleKind }));
+      expect(JSON.parse(fileOf(ws, path).content)).toMatchObject(empty);
+
+      const exam = await call(teacher, "POST", `/courses/${courseId}/exams`, {
+        title: "Klausur",
+        moduleKind,
+        startCode: "4821",
+        durationMinutes: 45,
+      });
+      expect(exam.statusCode, exam.body).toBe(201);
+      const { id } = exam.json() as { id: string };
+      await call(teacher, "POST", `/exams/${id}/state`, { state: "running" });
+      const entered = await call(student, "POST", `/exams/${id}/enter`, { startCode: "4821" });
+      expect(entered.statusCode, entered.body).toBe(200);
+      const { workspaceId } = entered.json() as { workspaceId: string };
+      expect(rows(workspaceId).map((row) => [row.path, row.content_text])).toEqual([
+        [path, fileOf(ws, path).content],
+      ]);
+    });
+
+    it("grades the main program if a level or a text is open", async () => {
+      const files = [
+        { path: "level.grid.json", content: "{}" },
+        { path: "alt.py", content: "print('alt')\n1 / 0" },
+        { path: "main.py", content: "print('neu')\n1 / 0" },
+        { path: "notizen.txt", content: "lernen" },
+      ];
+      const ws = await open(student, await create(files, { moduleKind: "python" }));
+      for (const [entryFile, stdout, file] of [
+        ["level.grid.json", "neu\n", "main.py"],
+        ["notizen.txt", "neu\n", "main.py"],
+        ["alt.py", "alt\n", "alt.py"],
+      ]) {
+        // The error names the program, as another file is open.
+        const diagnostics = [{ file, line: 2 }];
+        const result = await grade(student, ws.id, { entryFile });
+        expect(result).toMatchObject({ stdout, diagnostics, checkedFile: file });
+      }
+    }, 30_000);
+
+    it("grades the blocks if the level next to them is open", async () => {
+      const files = [
+        { path: "level.grid.json", content: "{}" },
+        { path: "program.blocks.json", content: blocks("neu") },
+      ];
+      const ws = await open(student, await create(files, { moduleKind: "blocks" }));
+      const result = await grade(student, ws.id, { entryFile: "level.grid.json" });
+      const checkedFile = "program.blocks.json";
+      expect(result).toMatchObject({ unchecked: true, stdout: "neu", checkedFile });
     });
 
     it("uses the maze of the hidden test, not the one in the learner's program", async () => {
@@ -1114,6 +1317,21 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect((await grade(student, ws.id)).passed).toBe(false);
       await save(student, ws, "program.blocks.json", mazeProgram(1, 2), 2);
       expect((await grade(student, ws.id)).passed).toBe(true);
+    });
+
+    it("does not solve the maze of a hidden test with the empty default program", async () => {
+      const hidden = { gridMap: maze(2), gridGoalRequired: true };
+      const id = await create(
+        [{ path: "x.json", content: JSON.stringify(hidden), mode: "hidden" }],
+        { moduleKind: "blocks" },
+      );
+      const ws = await open(student, id);
+      expect(await grade(student, ws.id)).toMatchObject({
+        checkedFile: "blocks.json",
+        passed: false,
+        passedTests: 1,
+        failedTests: 1,
+      });
     });
 
     it.each([
@@ -1387,7 +1605,8 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
           contents((await call(worked, "GET", `/workspaces/${ws.id}`)).json() as WorkspaceDetail);
         expect(await read()).toEqual(expected);
         // The new file is graded, even if the kept text is open in the editor.
-        expect((await grade(worked, ws.id, { entryFile: rescued })).passed).toBe(true);
+        const runs = { ok: true, unchecked: true };
+        expect(await grade(worked, ws.id, { entryFile: rescued })).toMatchObject(runs);
 
         const removeFresh = () =>
           backend.dbManager.writeTx((db) => {
@@ -1403,7 +1622,7 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         }
         // Opening the assignment again repairs it.
         expect(contents(await open(worked, id))).toEqual(expected);
-        expect((await grade(worked, ws.id)).passed).toBe(true);
+        expect(await grade(worked, ws.id)).toMatchObject(runs);
 
         // So does any later change of the files.
         removeFresh();
@@ -1412,6 +1631,24 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
         expect(await read()).toEqual({ ...expected, [fresh]: changed.content });
       },
     );
+
+    it.each([
+      ["automata", "automaton.json", "readonly", '{"schema":"oide.automata.v1"}'],
+      ["automata", "automaton.json", "hidden", '{"wordTests":[{"word":"a","expected":true}]}'],
+      ["blocks", "blocks.json", "readonly", blocks("fest")],
+      ["blocks", "blocks.json", "hidden", '{"expectedStdout":"fest"}'],
+    ] as const)("rescues no empty %s file from an older version (%s, %s)", async (...test) => {
+      const [moduleKind, path, mode, content] = test;
+      const id = await create([], { moduleKind });
+      const ws = await open(student, id);
+      expect((await save(student, ws, path, "{}\n")).statusCode).toBe(200);
+      const fresh = { path: "aufgabe.json", content: "" };
+      await change(id, [{ path, content, mode }, fresh]);
+      expect(contents(await open(student, id))).toEqual({
+        ...(mode === "readonly" ? { [path]: content } : {}),
+        "aufgabe.json": "",
+      });
+    });
 
     it("adds nothing for learners who still have a program of their own", async () => {
       const main = { path: "main.py", content: "" };

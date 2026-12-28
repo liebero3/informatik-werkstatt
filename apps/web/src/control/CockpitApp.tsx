@@ -13,7 +13,7 @@ import {
   type RealtimeEvent,
   type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient, FetchSSEClient } from "@oide/client-core";
+import { AuthClient, FetchSSEClient, NativeHostAdapter } from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -59,13 +59,25 @@ import {
 } from "./assignment-editor-helpers.js";
 import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
+import { formatIdeRoute } from "../entries/ide-router.js";
+import {
+  buildSchoolLoginHref,
+  describeLoginError,
+  isInNativeApp,
+  LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
+} from "../school-login.js";
+import { keepLinksSignedIn } from "../signed-in-links.js";
 import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
 } from "./slug-helpers.js";
 import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
+import { useGradingState } from "./grading-drafts.js";
+import { SessionExpiredBanner } from "./SessionExpiredBanner.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
-import { HelpQueuePanel } from "./HelpQueuePanel.js";
+import { HelpCountBadge, HelpQueuePanel, useHelpQueue } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
 import "./control.css";
 
@@ -125,9 +137,166 @@ function parseOptionalPositiveInt(raw: string): number | undefined {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
 }
 
-export function CockpitApp() {
+/** The projection has a session of its own, which ends before the sign-in does. */
+const INVALID_BEAMER_TOKEN = "invalid_beamer_token";
+const BEAMER_SESSION_ENDED_DE =
+  "Beamer-Sitzung abgelaufen oder nicht mehr berechtigt. Bitte neu starten.";
+
+async function readErrorBody(
+  res: Response,
+): Promise<{ readonly code?: string; readonly message?: string }> {
+  return res.json().catch(() => ({}));
+}
+
+/** Whether the answer shows that this page is not signed in any more. */
+async function isSignInOver(res: Response): Promise<boolean> {
+  if (res.status !== 401 && res.status !== 403) {
+    return false;
+  }
+  const { code } = await readErrorBody(res.clone());
+  // Another account that signed in in another tab has taken over the cookie, but not the token.
+  return res.status === 403 ? code === "csrf_invalid" : code !== INVALID_BEAMER_TOKEN;
+}
+
+/** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
+function reportFailure(
+  loading: Promise<void>,
+  fallbackDe: string,
+  onError: (msg: string) => void,
+): () => void {
+  let isOver = false;
+  loading.catch((err: unknown) => {
+    if (!isOver) {
+      onError(err instanceof Error ? err.message : fallbackDe);
+    }
+  });
+  return () => {
+    isOver = true;
+  };
+}
+
+interface CockpitAppProps {
+  /** The iPad app runs on a shared device. */
+  readonly isSharedApp: boolean;
+}
+
+export function CockpitApp({ isSharedApp }: CockpitAppProps) {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
+  /** Until the first answer about the session, the page does not ask to sign in. */
+  const [authPending, setAuthPending] = useState<boolean>(true);
+  const [signInMessage, setSignInMessage] = useState<SignInMessage | null>(null);
+  /** Outlives signing out, so that the next person at a shared device finds the box ticked. */
+  const [sharedDeviceTicked, setSharedDeviceChecked] = useState<boolean>(false);
+
+  useEffect(() => {
+    const unsubscribe = authClient.onAuthChange((state) => {
+      setPrincipal(state.principal);
+      if (state.principal !== null) {
+        setSignInMessage(null);
+        setSharedDeviceChecked(state.principal.sharedDevice);
+      }
+    });
+    const { hash, pathname, search } = window.location;
+    const code = new URLSearchParams(hash.slice(1)).get("code");
+    if (hash.length > 0) {
+      const state: SignInHistoryState | null = code !== null ? { oideCodeLogin: true } : null;
+      window.history.replaceState(state, "", `${pathname}${search}`);
+    }
+    const showLoginError = (fragment: string) => {
+      const textDe = describeLoginError(fragment);
+      setSignInMessage(textDe !== null ? { kind: "error", textDe } : null);
+    };
+    const findSession = async () => {
+      if (code !== null) {
+        return authClient.exchangeOneTimeCode(code);
+      }
+      return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
+    };
+    void findSession()
+      .then((session) => {
+        if (session === null) {
+          showLoginError(hash);
+        }
+      })
+      .catch(() => showLoginError(code !== null ? "#login_error=failed" : hash))
+      .finally(() => setAuthPending(false));
+    return unsubscribe;
+  }, [authClient]);
+
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+
+  const handleLogout = () => {
+    // A reload may find a session in the cookie that is still to be ended.
+    window.history.replaceState(null, "");
+    // The iPad app still keeps the token of the IDE for saving in the background.
+    const nativeHost = new NativeHostAdapter();
+    nativeHost.setAuthToken(null);
+    void authClient
+      .logout()
+      .then(
+        () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
+        () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
+      )
+      .finally(() => {
+        if (isSharedApp) {
+          // The app still holds the cookies of the school login, which only a wipe removes.
+          void nativeHost.wipeSharedDevice();
+        }
+      });
+  };
+
+  // Every account gets a cockpit of its own, so nothing passes from one to another, not even a late
+  // answer. Signing in again to the same account keeps everything.
+  return (
+    <AccountCockpit
+      key={principal?.userId ?? ""}
+      authClient={authClient}
+      principal={principal}
+      authPending={authPending}
+      signInMessage={signInMessage}
+      onClearSignInMessage={() => setSignInMessage(null)}
+      isSharedApp={isSharedApp}
+      sharedDeviceChecked={isSharedApp || sharedDeviceTicked}
+      onSharedDeviceChange={setSharedDeviceChecked}
+      onLogout={handleLogout}
+    />
+  );
+}
+
+/** How signing in or out went, for the sign-in page. */
+interface SignInMessage {
+  readonly kind: "notice" | "error";
+  readonly textDe: string;
+}
+
+interface AccountCockpitProps {
+  readonly authClient: AuthClient;
+  /** Null: the sign-in page. */
+  readonly principal: Principal | null;
+  readonly authPending: boolean;
+  readonly signInMessage: SignInMessage | null;
+  readonly onClearSignInMessage: () => void;
+  /** The iPad app runs on a shared device, so the box stays ticked. */
+  readonly isSharedApp: boolean;
+  /** While somebody is signed in: whether the session is one for a shared device. */
+  readonly sharedDeviceChecked: boolean;
+  readonly onSharedDeviceChange: (checked: boolean) => void;
+  readonly onLogout: () => void;
+}
+
+function AccountCockpit({
+  authClient,
+  principal,
+  authPending,
+  signInMessage,
+  onClearSignInMessage,
+  isSharedApp,
+  sharedDeviceChecked,
+  onSharedDeviceChange,
+  onLogout,
+}: AccountCockpitProps) {
+  const userId = principal?.userId ?? null;
   const [tab, setTab] = useState<CockpitTab>("lesson");
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -148,7 +317,16 @@ export function CockpitApp() {
   );
   const [assignmentsLoading, setAssignmentsLoading] = useState<boolean>(false);
   const [selectedAssignmentId, setSelectedAssignmentId] = useState<string>("");
-  const [openHelpCount, setOpenHelpCount] = useState<number>(0);
+  /** „Alle Aufgaben“ in the filters; the lesson keeps its own assignment meanwhile. */
+  const [showsAllAssignments, setShowsAllAssignments] = useState<boolean>(false);
+  const selectAssignment = (assignmentId: string) => {
+    setShowsAllAssignments(assignmentId.length === 0);
+    if (assignmentId.length > 0) {
+      setSelectedAssignmentId(assignmentId);
+    }
+  };
+  const grading = useGradingState();
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   // The open editor survives switching tabs or courses, so nothing typed gets lost.
   const [editing, setEditing] = useState<{
     readonly assignmentId: string;
@@ -280,33 +458,39 @@ export function CockpitApp() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [moreMenuOpen]);
 
-  useEffect(() => {
-    const unsubscribe = authClient.onAuthChange((state) => {
-      setPrincipal(state.principal);
-    });
-    void authClient.fetchMe().catch(() => {});
-    return unsubscribe;
-  }, [authClient]);
-
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
-      const headers = authClient.buildAuthHeaders({
-        includeCsrf: init.method !== undefined && init.method !== "GET",
-        extra: {
-          Accept: "application/json",
-          ...(init.body !== undefined
-            ? { "Content-Type": "application/json" }
-            : {}),
-          ...(init.headers as Record<string, string> | undefined),
-        },
+      const sentAs = authClient.getPrincipal();
+      const res = await authClient.sendWithCurrentCsrfToken(async () => {
+        if ((authClient.getPrincipal()?.userId ?? null) !== userId) {
+          throw new Error("Hier ist jetzt ein anderes Konto angemeldet.");
+        }
+        const headers = authClient.buildAuthHeaders({
+          includeCsrf: init.method !== undefined && init.method !== "GET",
+          extra: {
+            Accept: "application/json",
+            ...(init.body !== undefined
+              ? { "Content-Type": "application/json" }
+              : {}),
+            ...(init.headers as Record<string, string> | undefined),
+          },
+        });
+        return fetch(path, {
+          ...init,
+          headers,
+          credentials: authClient.getCredentialsMode(),
+        });
       });
-      return fetch(path, {
-        ...init,
-        headers,
-        credentials: authClient.getCredentialsMode(),
-      });
+      if (
+        (await isSignInOver(res)) &&
+        // A late answer to an earlier sign-in says nothing about the current one.
+        authClient.getPrincipal() === sentAs
+      ) {
+        setSessionExpired(true);
+      }
+      return res;
     },
-    [authClient],
+    [authClient, userId],
   );
 
   const loadCourses = useCallback(async () => {
@@ -360,29 +544,12 @@ export function CockpitApp() {
     [apiFetch],
   );
 
-  const loadOpenHelpCount = useCallback(
-    async (courseId: string) => {
-      if (courseId.length === 0) {
-        setOpenHelpCount(0);
-        return;
-      }
-      try {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`,
-        );
-        if (!res.ok) {
-          return;
-        }
-        const data = (await res.json()) as {
-          requests?: readonly unknown[];
-        };
-        setOpenHelpCount(data.requests?.length ?? 0);
-      } catch {
-        // Ignore transient background count errors
-      }
-    },
-    [apiFetch],
-  );
+  const helpQueue = useHelpQueue({
+    courseId: principal !== null ? selectedCourseId : "",
+    sessionExpired,
+    apiFetch,
+  });
+  const openHelpCount = helpQueue.count ?? 0;
 
   const loadBugClusters = useCallback(async () => {
     const res = await apiFetch(`${OIDE_API_PREFIX}/cockpit/bug-clusters`);
@@ -439,9 +606,7 @@ export function CockpitApp() {
       }
       if (res.status === 401 || res.status === 403) {
         resetBeamerState();
-        setErrorMsg(
-          "Beamer-Sitzung abgelaufen oder nicht mehr berechtigt. Bitte neu starten.",
-        );
+        setErrorMsg(BEAMER_SESSION_ENDED_DE);
         return;
       }
       if (!res.ok) {
@@ -574,48 +739,36 @@ export function CockpitApp() {
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
   useEffect(() => {
+    // Signing in again brings another principal object. Nothing else ends an expired session.
+    setSessionExpired(false);
+    setErrorMsg(null);
     if (principal === null) {
-      setCourses([]);
-      setSelectedCourseId("");
-      setAssignments([]);
-      setSelectedAssignmentId("");
-      setEditing(null);
-      setBugClusters([]);
-      setOpenHelpCount(0);
-      resetBeamerState();
       return;
     }
-    void loadCourses().catch((err: unknown) => {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Fehler beim Laden der Kurse",
-      );
-    });
-  }, [loadCourses, principal, resetBeamerState]);
+    return reportFailure(loadCourses(), "Fehler beim Laden der Kurse", setErrorMsg);
+  }, [loadCourses, principal]);
 
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
       setAssignments([]);
-      setOpenHelpCount(0);
       return;
     }
-    void loadAssignments(selectedCourseId).catch((err: unknown) => {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben",
-      );
-    });
-    void loadOpenHelpCount(selectedCourseId);
-  }, [loadAssignments, loadOpenHelpCount, principal, selectedCourseId]);
+    return reportFailure(
+      loadAssignments(selectedCourseId),
+      "Fehler beim Laden der Aufgaben",
+      setErrorMsg,
+    );
+  }, [loadAssignments, principal, selectedCourseId]);
 
   useEffect(() => {
-    if (principal !== null && tab === "bugs") {
-      void loadBugClusters().catch((err: unknown) => {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : "Fehler beim Laden der Fehlermeldungen",
-        );
-      });
+    if (principal === null || tab !== "bugs") {
+      return;
     }
+    return reportFailure(
+      loadBugClusters(),
+      "Fehler beim Laden der Fehlermeldungen",
+      setErrorMsg,
+    );
   }, [loadBugClusters, principal, tab]);
 
   const selectedCourse =
@@ -636,6 +789,7 @@ export function CockpitApp() {
     assignmentSelection.status === "missing"
       ? ""
       : (effectiveAssignment?.id ?? "");
+  const filterAssignmentId = showsAllAssignments ? "" : activeAssignmentId;
 
   const canEdit =
     selectedCourse !== null &&
@@ -656,9 +810,24 @@ export function CockpitApp() {
     setMoreMenuOpen(false);
   }, []);
 
-  const handleDevLogin = async () => {
+  const confirmAccount = (nextUserId: string) =>
+    nextUserId === userId ||
+    !(editorDirtyRef.current || grading.hasDrafts) ||
+    window.confirm(
+      "Das ist ein anderes Konto. Deine nicht gespeicherten Eingaben gehen dabei verloren. Trotzdem wechseln?",
+    );
+
+  /** Resolves to an error message, or null after signing in. */
+  const handleDevLogin = async (): Promise<string | null> => {
     setErrorMsg(null);
     setNotice(null);
+    onClearSignInMessage();
+    return devLogin().catch(
+      () => "Dev-Login fehlgeschlagen. Bitte prüfe die Internetverbindung.",
+    );
+  };
+
+  const devLogin = async (): Promise<string | null> => {
     const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
       method: "POST",
       headers: {
@@ -670,27 +839,27 @@ export function CockpitApp() {
         username: "demo-teacher",
         displayName: "Lehrkraft (Dev)",
         role: "teacher",
+        sharedDevice: sharedDeviceChecked,
         mode: "bearer",
       }),
     });
     if (res.status === 404) {
-      setErrorMsg(
-        "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).",
-      );
-      return;
+      return "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).";
     }
     if (!res.ok) {
-      setErrorMsg(`Dev-Login fehlgeschlagen (HTTP ${res.status})`);
-      return;
+      return `Dev-Login fehlgeschlagen (HTTP ${res.status})`;
     }
     const data = (await res.json()) as {
       accessToken: string;
       expiresAt: string;
       principal: Principal;
     };
+    if (!confirmAccount(data.principal.userId)) {
+      return null;
+    }
     authClient.setAccessToken(data.accessToken, data.expiresAt);
     await authClient.fetchMe();
-    setNotice("Als Lehrkraft (Dev-Login) angemeldet.");
+    return null;
   };
 
   const handleCreateCourse = async (event: Event) => {
@@ -809,6 +978,18 @@ export function CockpitApp() {
     setSelectedAssignmentId((prev) => (prev === assignmentId ? "" : prev));
   };
 
+  /** The task in the IDE; it opens in a new tab, so the cockpit stays as it is. */
+  const getIdeHref = (assign: AssignmentSummary | undefined): string => {
+    const course = courses.find((c) => c.id === assign?.courseId);
+    return assign === undefined || course === undefined
+      ? formatIdeRoute({ kind: "home" })
+      : formatIdeRoute({
+          kind: "assignment",
+          courseSlug: course.slug,
+          assignmentSlug: assign.slug,
+        });
+  };
+
   const renderAssignmentRow = (assign: AssignmentSummary) => {
     const isSelected = assign.id === activeAssignmentId;
     return (
@@ -820,7 +1001,7 @@ export function CockpitApp() {
           type="button"
           class="oide-ctrl-assignment-pick"
           aria-pressed={isSelected}
-          onClick={() => setSelectedAssignmentId(assign.id)}
+          onClick={() => selectAssignment(assign.id)}
         >
           <span class="oide-ctrl-full-title">{assign.title}</span>
           <span class="oide-ctrl-row" style={{ marginTop: "4px" }}>
@@ -856,7 +1037,10 @@ export function CockpitApp() {
             </button>
           ) : null}
           <a
-            href="/app"
+            href={getIdeHref(assign)}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`${assign.title} in der IDE öffnen`}
             class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
           >
             <ExpandIcon size={14} />
@@ -874,7 +1058,7 @@ export function CockpitApp() {
       setErrorMsg("Bitte zuerst einen Kurs auswählen.");
       return;
     }
-    const boundAssignmentId = activeAssignmentId;
+    const boundAssignmentId = filterAssignmentId;
     const res = await apiFetch(
       `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/beamer-sessions`,
       {
@@ -1009,9 +1193,12 @@ export function CockpitApp() {
     });
 
     if (!res.ok) {
-      const errBody = (await res.json().catch(() => ({}))) as {
-        message?: string;
-      };
+      const errBody = await readErrorBody(res);
+      if (errBody.code === INVALID_BEAMER_TOKEN) {
+        resetBeamerState();
+        setErrorMsg(BEAMER_SESSION_ENDED_DE);
+        return;
+      }
       setErrorMsg(
         errBody.message ?? `Projektion fehlgeschlagen (HTTP ${res.status})`,
       );
@@ -1090,7 +1277,13 @@ export function CockpitApp() {
         )
       : null;
 
-  const oidcLoginHref = `${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/cockpit")}`;
+  const shownError = errorMsg ?? (signInMessage?.kind === "error" ? signInMessage.textDe : null);
+  const shownNotice = notice ?? (signInMessage?.kind === "notice" ? signInMessage.textDe : null);
+
+  const schoolLoginHref = buildSchoolLoginHref({
+    returnTo: "/cockpit",
+    sharedDevice: sharedDeviceChecked,
+  });
 
   const { primary: primaryNavItems, overflow: overflowNavItems } = useMemo(
     () => partitionCockpitNavItems(viewportWidth),
@@ -1146,21 +1339,25 @@ export function CockpitApp() {
                   type="button"
                   class="oide-btn oide-btn--compact"
                   onClick={() => {
-                    if (!confirmDiscardEditor()) {
+                    if (
+                      (editorDirtyRef.current || grading.hasDrafts) &&
+                      !window.confirm(DISCARD_CHANGES_QUESTION)
+                    ) {
                       return;
                     }
                     resetBeamerState();
-                    void authClient.logout();
-                    setNotice("Abgemeldet.");
+                    setErrorMsg(null);
+                    setNotice(null);
+                    onLogout();
                   }}
                 >
                   Abmelden
                 </button>
               </>
-            ) : (
+            ) : authPending ? null : (
               <>
                 <a
-                  href={oidcLoginHref}
+                  href={schoolLoginHref}
                   class="oide-btn oide-btn--primary oide-btn--compact oide-ctrl-link-btn"
                 >
                   Schul-Login
@@ -1168,7 +1365,7 @@ export function CockpitApp() {
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
-                  onClick={() => void handleDevLogin()}
+                  onClick={() => void handleDevLogin().then(setErrorMsg)}
                 >
                   Dev-Login
                 </button>
@@ -1180,22 +1377,36 @@ export function CockpitApp() {
 
       <main class="oide-ctrl-main">
         <div class="oide-ctrl-container">
-          {errorMsg !== null ? (
+          {sessionExpired && principal !== null ? (
+            <SessionExpiredBanner
+              authClient={authClient}
+              loginHref={schoolLoginHref}
+              cookieLogin={!sharedDeviceChecked && !isInNativeApp()}
+              onDevLogin={handleDevLogin}
+              confirmAccount={confirmAccount}
+            />
+          ) : shownError !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
-              <span>{errorMsg}</span>
+              <span>{shownError}</span>
             </div>
           ) : null}
 
-          {notice !== null ? (
+          {shownNotice !== null ? (
             <div
               role="status"
               class="oide-ctrl-banner oide-ctrl-banner--success"
             >
-              <span>{notice}</span>
+              <span>{shownNotice}</span>
             </div>
           ) : null}
 
-          {principal === null ? (
+          {principal === null && authPending ? (
+            <div class="oide-ctrl-signin-wrap">
+              <p role="status" class="oide-ctrl-signin-desc">
+                Anmeldung wird geprüft…
+              </p>
+            </div>
+          ) : principal === null ? (
             <div class="oide-ctrl-signin-wrap">
               <section
                 class="oide-ctrl-signin-card"
@@ -1212,7 +1423,7 @@ export function CockpitApp() {
                 </div>
                 <div class="oide-ctrl-signin-actions">
                   <a
-                    href={oidcLoginHref}
+                    href={schoolLoginHref}
                     class="oide-btn oide-btn--primary oide-ctrl-link-btn"
                   >
                     Schul-Login (OIDC)
@@ -1220,10 +1431,19 @@ export function CockpitApp() {
                   <button
                     type="button"
                     class="oide-btn"
-                    onClick={() => void handleDevLogin()}
+                    onClick={() => void handleDevLogin().then(setErrorMsg)}
                   >
                     Dev-Login (Lehrkraft)
                   </button>
+                  <label class="oide-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={sharedDeviceChecked}
+                      disabled={isSharedApp}
+                      onChange={(e) => onSharedDeviceChange(e.currentTarget.checked)}
+                    />
+                    <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
+                  </label>
                 </div>
               </section>
             </div>
@@ -1399,24 +1619,12 @@ export function CockpitApp() {
                               <span class="oide-ctrl-badge">
                                 {getPresetLabelDe(effectiveAssignment.preset)}
                               </span>
-                              <span
-                                class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
-                              >
-                                {openHelpCount === 0
-                                  ? "Keine offenen Hilferufe"
-                                  : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
-                              </span>
+                              <HelpCountBadge count={helpQueue.count} />
                             </div>
                           </div>
                         ) : (
                           <div class="oide-ctrl-row" style={{ marginTop: "6px" }}>
-                            <span
-                              class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
-                            >
-                              {openHelpCount === 0
-                                ? "Keine offenen Hilferufe"
-                                : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
-                            </span>
+                            <HelpCountBadge count={helpQueue.count} />
                           </div>
                         )}
                       </div>
@@ -1464,7 +1672,7 @@ export function CockpitApp() {
                             value={activeAssignmentId}
                             disabled={assignments.length === 0}
                             onChange={(e) =>
-                              setSelectedAssignmentId(e.currentTarget.value)
+                              selectAssignment(e.currentTarget.value)
                             }
                           >
                             {assignments.length === 0 ? (
@@ -1485,7 +1693,9 @@ export function CockpitApp() {
                     {/* Direct classroom actions for IDE, Hilfe, Beamer */}
                     <div class="oide-ctrl-action-row">
                       <a
-                        href="/app"
+                        href={getIdeHref(assignments.find((a) => a.id === activeAssignmentId))}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
                       >
                         <ExpandIcon size={15} />
@@ -1765,12 +1975,13 @@ export function CockpitApp() {
 
               {tab === "help" ? (
                 <HelpQueuePanel
+                  helpQueue={helpQueue}
                   courses={courses}
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   selectedAssignmentTitle={effectiveAssignment?.title ?? null}
                   onOpenAssignment={() => handleSelectTab("lesson")}
-                  onQueueCountChange={setOpenHelpCount}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1783,8 +1994,10 @@ export function CockpitApp() {
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
-                  selectedAssignmentId={activeAssignmentId}
-                  onSelectAssignment={setSelectedAssignmentId}
+                  assignmentId={filterAssignmentId}
+                  onSelectAssignment={selectAssignment}
+                  grading={grading}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1797,8 +2010,10 @@ export function CockpitApp() {
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
-                  selectedAssignmentId={activeAssignmentId}
-                  onSelectAssignment={setSelectedAssignmentId}
+                  assignmentId={filterAssignmentId}
+                  onSelectAssignment={selectAssignment}
+                  grading={grading}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1811,6 +2026,7 @@ export function CockpitApp() {
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
                   onError={setErrorMsg}
@@ -1850,9 +2066,9 @@ export function CockpitApp() {
                       <select
                         aria-label="Aufgabe filtern (optional)"
                         class="oide-select oide-ctrl-select oide-ctrl-touch-select"
-                        value={activeAssignmentId}
+                        value={filterAssignmentId}
                         onChange={(e) =>
-                          setSelectedAssignmentId(e.currentTarget.value)
+                          selectAssignment(e.currentTarget.value)
                         }
                       >
                         <option value="">Alle Aufgaben im Kurs</option>
@@ -1914,8 +2130,8 @@ export function CockpitApp() {
 
                         {beamerCandidates.length === 0 ? (
                           <div class="oide-ctrl-empty">
-                            Keine freigegebenen Lösungen vorhanden (Opt-out wird
-                            automatisch ausgeschlossen).
+                            Keine freigegebenen Lösungen vorhanden (Klausuren
+                            und Opt-out werden automatisch ausgeschlossen).
                           </div>
                         ) : (
                           <>

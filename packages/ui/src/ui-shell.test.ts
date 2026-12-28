@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
-import type { VNode } from "preact";
+import { h, type VNode } from "preact";
 import { describe, expect, it } from "vitest";
 import {
   BookIcon,
@@ -42,7 +42,6 @@ import {
   deriveMobileNavItems,
   isEditableKeyboardTarget,
   isOutputInspectorTabId,
-  isVirtualKeyboardHeightDrop,
   mergeInspectorTabs,
   partitionTopBarActions,
   reduceDrawerState,
@@ -350,13 +349,6 @@ describe("deriveMobileNavItems (#62)", () => {
   it("falls back to Editor + Aufgabe / Ausgabe when no inspector tabs exist", () => {
     const items = deriveMobileNavItems([]);
     expect(items.map((i) => i.id)).toEqual(["primary", "stage"]);
-  });
-
-  it("detects virtual keyboard height drops > 150px while ignoring iOS pinch-zoom (scale > 1.05)", () => {
-    expect(isVirtualKeyboardHeightDrop(844, 520, 1)).toBe(true);
-    expect(isVirtualKeyboardHeightDrop(844, 700, 1)).toBe(false);
-    expect(isVirtualKeyboardHeightDrop(844, 420, 1.5)).toBe(false);
-    expect(isVirtualKeyboardHeightDrop(844, 520, 1.04)).toBe(true);
   });
 });
 
@@ -736,6 +728,13 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
     expect(error.hasError).toBe(true);
     expect(error.announcement).toBe("Speicherfehler");
 
+    const errorWithRetry = deriveCompactStatusSummary([
+      h("span", null, "Speicherfehler"),
+      h("button", { type: "button" }, "Erneut speichern"),
+    ]);
+    expect(errorWithRetry.label).toBe("Speicherfehler");
+    expect(errorWithRetry.announcement).toBe("Speicherfehler");
+
     const frozen = deriveCompactStatusSummary("Klausur eingefroren");
     expect(frozen.severity).toBe("warning");
     expect(frozen.announcement).toBe("Klausur eingefroren");
@@ -930,6 +929,5 @@ describe("Compact status summary, mobile output memory, keyboard/short-height CS
     expect(css.slice(shortHeightIdx, coarseIdx)).toContain(".oide-task-pin-bar");
     expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tabs .oide-tab,");
     expect(css.slice(coarseIdx)).toContain(".oide-adaptive-tab-more,");
-    expect(css.slice(coarseIdx)).toContain(".oide-blocks-palette-btn,");
   });
 });

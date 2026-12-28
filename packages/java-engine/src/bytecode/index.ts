@@ -29,8 +29,21 @@ export type {
   InstrFormatValue,
   ConstEntry,
   ClassDescriptor,
+  ExceptionHandler,
   FunctionCode,
   CompiledProgram,
   VerifyErrorDetail,
   VerificationResult,
 } from "./isa.js";
+
+export {
+  findInnermostSourceFrame,
+  findTrapLocation,
+  listCodeLocations,
+  LineTableBuilder,
+  lookupSourceLocation,
+  type FunctionLineTable,
+  type ProgramLineTable,
+  type SourceLocation,
+  type SourceStepPoint,
+} from "./line-table.js";

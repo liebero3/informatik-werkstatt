@@ -5,11 +5,12 @@
  * Clean-room MIT implementation. Zero DOM APIs, zero Preact imports, zero runtime deps.
  */
 
-import type {
-  HeapObjectSnapshot,
-  HeapSnapshot,
-  HeapValue,
-  PointerIncident,
+import {
+  formatPrimitiveValue,
+  type HeapObjectSnapshot,
+  type HeapSnapshot,
+  type HeapValue,
+  type PointerIncident,
 } from "@oide/java-engine/inspector";
 
 // ---------------------------------------------------------------------------
@@ -136,13 +137,13 @@ export function formatHeapValueShort(val: HeapValue): string {
     case "null":
       return "null";
     case "prim":
-      return String(val.value);
+      return formatPrimitiveValue(val);
     case "string": {
       const clipped = val.value.length > 18 ? `${val.value.slice(0, 17)}…` : val.value;
       return `"${clipped}"`;
     }
     case "ref":
-      return `→ #${val.objId}`;
+      return val.wrapped === undefined ? `→ #${val.objId}` : `${val.wrapped.text} → #${val.objId}`;
   }
 }
 

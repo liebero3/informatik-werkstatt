@@ -227,8 +227,9 @@ class JavaParser {
     return this.tokens[idx]!;
   }
 
+  /** The kind of a token ahead; each `>` that is left of a `>>` or `>>>` comes first as one of its own. */
   private peekKind(offset = 0): TokenKind {
-    return this.peek(offset).kind;
+    return offset < this.pendingGtCount ? TokenKind.Gt : this.peek(offset - this.pendingGtCount).kind;
   }
 
   private isContextual(word: string, offset = 0): boolean {
@@ -665,6 +666,7 @@ class JavaParser {
         next === TokenKind.MinusMinus ||
         next === TokenKind.Bang ||
         next === TokenKind.Tilde ||
+        next === TokenKind.SwitchKeyword ||
         isLiteralKind(next)
       ) {
         return this.memoSet(startIndex, PROD_CAST, i);
@@ -1429,7 +1431,7 @@ class JavaParser {
     } finally {
       this.genericDepth--;
       if (this.genericDepth === 0) {
-        this.pendingGtCount = 0;
+        this.reportSpareGt();
       }
       this.exitNesting();
     }
@@ -1458,7 +1460,6 @@ class JavaParser {
   }
 
   private isAtClosingGt(): boolean {
-    if (this.pendingGtCount > 0) return true;
     const k = this.peekKind();
     return k === TokenKind.Gt || k === TokenKind.GtGt || k === TokenKind.GtGtGt;
   }
@@ -1481,6 +1482,14 @@ class JavaParser {
       const found = this.isAtEof() ? undefined : this.peek().text;
       this.pushDiag(diagUnmatchedDelimiter(this.uri, this.currentSpan(), this.lineIndex, ">", found));
     }
+  }
+
+  /** `Box<String>>`: of the `>>`, only one closes something. */
+  private reportSpareGt(): void {
+    if (this.pendingGtCount === 0) return;
+    this.pendingGtCount = 0;
+    const end = this.previousTokenEndOffset();
+    this.pushDiag(diagExpectedSyntax(this.uri, { from: end - 1, to: end }, this.lineIndex, "weniger `>`"));
   }
 
   private parseTypeArgumentList(): GreenNode {
@@ -1509,7 +1518,7 @@ class JavaParser {
     } finally {
       this.genericDepth--;
       if (this.genericDepth === 0) {
-        this.pendingGtCount = 0;
+        this.reportSpareGt();
       }
       this.exitNesting();
     }
@@ -1695,13 +1704,13 @@ class JavaParser {
 
   private isYieldStatementStart(): boolean {
     const next = this.peekKind(1);
+    // `yield ++x;` gives a value, `yield++;` changes a variable.
+    if (next === TokenKind.PlusPlus || next === TokenKind.MinusMinus) return this.peekKind(2) !== TokenKind.Semicolon;
     return (
       next !== TokenKind.Semicolon &&
       next !== TokenKind.Assign &&
       next !== TokenKind.Dot &&
       next !== TokenKind.Colon &&
-      next !== TokenKind.PlusPlus &&
-      next !== TokenKind.MinusMinus &&
       next !== TokenKind.LBracket &&
       !isAssignmentOperator(next) &&
       next !== TokenKind.Eof

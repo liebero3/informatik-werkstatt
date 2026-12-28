@@ -163,6 +163,8 @@ export interface PythonWorkspaceViewProps {
   readonly tabSize?: number;
   /** Optional realtime pair-programming collaboration config forwarded to CodeEditorCm6. */
   readonly collab?: EditorCollabConfig;
+  /** Other project files by path that the program may open with `GridWorld.load(...)`. */
+  readonly dataFiles?: Readonly<Record<string, string>>;
   readonly onChange?: (nextPython: string) => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/Console/Vars/Time-Travel into Zone D. */
@@ -249,6 +251,10 @@ function exitStatusLabelDe(status: PythonExitStatus | "idle" | "cancelled" | "aw
       return "Rekursionstiefe überschritten";
     case "memory_limit":
       return "Speicherlimit erreicht";
+    case "output_limit":
+      return "Zu viel Ausgabe (Endlosschleife?)";
+    case "stage_limit":
+      return "Zu viel auf der Bühne (Endlosschleife?)";
   }
 }
 
@@ -269,6 +275,7 @@ export function PythonWorkspaceView({
   wordWrap,
   tabSize,
   collab,
+  dataFiles,
   onChange,
   onEditorReady,
   onSecondarySlotChange,
@@ -293,6 +300,7 @@ export function PythonWorkspaceView({
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [traceFrames, setTraceFrames] = useState<readonly PythonTraceFrame[]>([]);
   const [traceIndex, setTraceIndex] = useState<number>(-1);
+  const [programChanged, setProgramChanged] = useState<boolean>(false);
   const [finalLocals, setFinalLocals] = useState<Readonly<Record<string, string>>>({});
   const [selectedAnchor, setSelectedAnchor] = useState<SourceAnchor | null>(null);
 
@@ -313,6 +321,16 @@ export function PythonWorkspaceView({
     [lastRunStdin],
   );
 
+  // The recorded lines only fit the program that ran: end stepping once it is edited.
+  const tracedSourceRef = useRef<string>(value);
+  useEffect(() => {
+    if (traceFrames.length > 0 && tracedSourceRef.current !== value) {
+      setTraceFrames([]);
+      setTraceIndex(-1);
+      setProgramChanged(true);
+    }
+  }, [traceFrames, value]);
+
   // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
   const prevSessionKeyRef = useRef<string | undefined>(sessionKey);
   useEffect(() => {
@@ -328,6 +346,7 @@ export function PythonWorkspaceView({
     }
     setTraceFrames([]);
     setTraceIndex(-1);
+    setProgramChanged(false);
     setBreakpoints((cur) => (cur.size === 0 ? cur : new Set()));
     setWatchedVar("");
     setPinnedRuns(clearPinnedRunSnapshots());
@@ -347,6 +366,9 @@ export function PythonWorkspaceView({
       }
       return next;
     });
+  }, []);
+  const handleBreakpointsMoved = useCallback((lines: readonly number[]) => {
+    setBreakpoints(new Set(lines));
   }, []);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -592,6 +614,7 @@ export function PythonWorkspaceView({
       setInputPrompt("");
 
       const runToken = ++activeRunTokenRef.current;
+      setProgramChanged(false);
       setIsRunning(true);
 
       void client
@@ -601,6 +624,7 @@ export function PythonWorkspaceView({
           fileName: "main.py",
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
+          ...(dataFiles !== undefined ? { files: dataFiles } : {}),
         })
         .then((outcome) => {
           if (activeRunTokenRef.current !== runToken) {
@@ -656,6 +680,7 @@ export function PythonWorkspaceView({
           setSelectedAnchor(null);
 
           if (traceMode && res.trace.length > 0) {
+            tracedSourceRef.current = sourceToRun;
             setTraceFrames(res.trace);
             // Start cleanly at the first meaningful source step (frame 0), never at the end!
             setTraceIndex(0);
@@ -675,7 +700,7 @@ export function PythonWorkspaceView({
           }
         });
     },
-    [requestPanelTab, stdinPrefillText],
+    [dataFiles, requestPanelTab, stdinPrefillText],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -884,6 +909,9 @@ export function PythonWorkspaceView({
     exitStatus !== "awaiting_input";
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const statusText =
+    exitStatusLabelDe(exitStatus) +
+    (showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : "");
   const handleRunFast = useCallback(() => {
     executePython(value, false);
   }, [executePython, value]);
@@ -1666,6 +1694,11 @@ export function PythonWorkspaceView({
   const renderTimeTravelTab = useCallback(
     () => (
       <div class="oide-stack">
+        {programChanged ? (
+          <div role="status" class="oide-card oide-card--warning">
+            Programm geändert. Bitte den Debugger neu starten.
+          </div>
+        ) : null}
         {traceFrames.length === 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px", alignItems: "flex-start" }}>
             <p style={{ margin: 0, fontSize: "13px", color: "var(--oide-fg-muted)" }}>
@@ -1733,6 +1766,13 @@ export function PythonWorkspaceView({
                 ) : null}
               </span>
             </div>
+            {stepsExecuted > traceFrames.length ? (
+              <p style={{ margin: 0, fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                Aufgezeichnet sind nur die ersten {traceFrames.length.toLocaleString("de-DE")} Schritte.
+                Danach lief das Programm ohne Aufzeichnung und ohne Haltepunkte weiter. Die ganze
+                Ausgabe siehst du nach „Stopp“ in der Konsole.
+              </p>
+            ) : null}
 
             {/* Compact Source Preview around active line (phone-friendly, color-independent) */}
             {sourcePreviewLines.length > 0 ? (
@@ -1910,8 +1950,10 @@ export function PythonWorkspaceView({
       handleStepForward,
       handleStopDebug,
       isRunning,
+      programChanged,
       showVmDetails,
       sourcePreviewLines,
+      stepsExecuted,
       traceFrames.length,
       traceIndex,
       value,
@@ -2070,7 +2112,8 @@ export function PythonWorkspaceView({
         <span
           role={showRunningUi ? "status" : undefined}
           aria-live={showRunningUi ? "polite" : undefined}
-          class="oide-toolbar-meta"
+          class="oide-toolbar-meta oide-toolbar-meta--status"
+          title={showRunningUi ? undefined : statusText}
         >
           {showRunningUi ? (
             <>
@@ -2078,10 +2121,7 @@ export function PythonWorkspaceView({
               <span>Läuft… {formatElapsedDe(elapsedMs)}</span>
             </>
           ) : (
-            <>
-              {exitStatusLabelDe(exitStatus)}
-              {showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
-            </>
+            statusText
           )}
         </span>
       </div>
@@ -2252,6 +2292,7 @@ export function PythonWorkspaceView({
             diagnostics={editorDiagnostics}
             breakpoints={breakpoints}
             onToggleBreakpoint={handleToggleBreakpoint}
+            onBreakpointsMoved={handleBreakpointsMoved}
             activeDebugLine={activeDebugLine}
             {...(collab !== undefined ? { collab } : {})}
             {...(fontSizePx !== undefined ? { fontSizePx } : {})}
@@ -2281,6 +2322,7 @@ export function PythonWorkspaceView({
               diagnostics={editorDiagnostics}
               breakpoints={breakpoints}
               onToggleBreakpoint={handleToggleBreakpoint}
+              onBreakpointsMoved={handleBreakpointsMoved}
               activeDebugLine={activeDebugLine}
               {...(collab !== undefined ? { collab } : {})}
               {...(fontSizePx !== undefined ? { fontSizePx } : {})}

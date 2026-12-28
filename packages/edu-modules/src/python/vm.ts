@@ -1,14 +1,38 @@
-import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
+import { StageMode, type CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import {
+  CommandBatchEncoder,
   GridWorldEngine,
+  MAX_PLOT_SERIES,
   OKABE_ITO_PALETTE,
   PixelCanvasEngine,
   PlotEngine,
+  StageCommandLimitError,
   TurtleEngine,
+  parseGridWorldV1,
   type GridRobot,
   type GridTileName,
   type GridWorldDocument,
 } from "@oide/stage/core";
+import {
+  MAX_STAGE_BYTES,
+  packetBytes,
+  PLOT_POINT_BYTES,
+  RECORD_BYTES,
+  STAGE_OBJECT_BYTES,
+  textBytes,
+  TOO_MUCH_ON_STAGE_MESSAGE,
+} from "../stage/stage-memory.js";
+import {
+  bindBuiltinArguments,
+  parsePythonFloat,
+  parsePythonInt,
+  searchRange,
+  splitForReplace,
+  splitText,
+  stripText,
+  takes,
+  type BuiltinSignature,
+} from "./builtins.js";
 import { PythonSyntaxError, type PythonDiagnostic } from "./lexer.js";
 import {
   parsePython,
@@ -23,14 +47,24 @@ import {
  * 100% isomorphic (0 DOM, 0 Preact, 0 node:*), 0 `eval`/`new Function`, prototype-safe (`Map`).
  */
 
-export const MAX_STEPS_FAST = 50_000;
-export const MAX_STEPS_TRACE = 5_000;
+/** Most steps of a run in the workbench, in the debugger and in the grader. */
+export const MAX_STEPS = 5_000_000;
+/** The debugger records this many steps; the program then runs on without being recorded. */
 export const MAX_TRACE_FRAMES = 2_000;
-export const MAX_CALL_DEPTH = 64;
+/**
+ * Every Python call takes 1 to 2.5 KB of the JavaScript stack. Workers in Chromium have about 500 KB,
+ * threads on iPad and Mac 512 KB by default; calls inside several loops and conditions managed 199
+ * levels there. Calls that need more stack end with the same message, see `isStackOverflow`.
+ */
+export const MAX_CALL_DEPTH = 200;
 export const MAX_STRING_LENGTH = 16_384;
 export const MAX_COLLECTION_SIZE = 10_000;
+const TOO_DEEP_MESSAGE =
+  "Zu viele Funktionsaufrufe stecken ineinander. Vielleicht endet eine Rekursion nicht.";
 export const MAX_STDOUT_BYTES = 65_536;
 export const MAX_STRUCT_DEPTH = 32;
+/** Deepest nesting that can be turned into text; deeper lists could fill the JavaScript stack. */
+const MAX_TEXT_DEPTH = 1_000;
 
 export type PythonExitStatus =
   | "ok"
@@ -38,7 +72,11 @@ export type PythonExitStatus =
   | "runtime_error"
   | "step_limit"
   | "call_depth_exceeded"
-  | "memory_limit";
+  | "memory_limit"
+  | "output_limit"
+  | "stage_limit";
+
+type PythonLimitKind = Exclude<PythonExitStatus, "ok" | "syntax_error" | "runtime_error">;
 
 export type PythonTerminatedReason = PythonExitStatus | "awaiting_input";
 
@@ -65,6 +103,11 @@ export interface PythonRunOptions {
   readonly interactiveInput?: boolean;
   /** Optional synchronous callback invoked when stdin is exhausted; return `null` for EOF. */
   readonly onReadLine?: (prompt: string) => string | null;
+  /**
+   * Project files by path that the program may open, e.g. `GridWorld.load("level.grid.json")`.
+   * This map is the only source; the VM never touches a real file system.
+   */
+  readonly files?: Readonly<Record<string, string>>;
 }
 
 export interface PythonRunResult {
@@ -85,6 +128,8 @@ export interface PythonRunResult {
 interface PyEnv {
   readonly values: Map<string, PyValue>;
   readonly parent: PyEnv | null;
+  /** Names this function or class declared `global`: reads and writes go to the module level. */
+  readonly globalNames?: ReadonlySet<string>;
 }
 
 type PyBuiltinHandler = (
@@ -101,6 +146,7 @@ interface PyFunctionVal {
   readonly defaults: readonly (PyValue | undefined)[];
   readonly body: readonly PyStmt[] | PyExpr;
   readonly closure: PyEnv;
+  readonly globalNames?: ReadonlySet<string>;
   readonly isLambda: boolean;
 }
 
@@ -142,8 +188,19 @@ type PyValue =
   | PyClassVal
   | PyInstanceVal
   | { readonly kind: "module"; readonly name: string; readonly members: Map<string, PyValue> }
-  | { readonly kind: "builtin"; readonly name: string; readonly call: PyBuiltinHandler }
+  | {
+      readonly kind: "builtin";
+      readonly name: string;
+      readonly call: PyBuiltinHandler;
+      /** Checked before `call`; without it, as on the stage, `call` gets the arguments as they are. */
+      readonly signature?: BuiltinSignature;
+      /** Attributes on a native class, e.g. `GridWorld.load`. */
+      readonly attrs?: ReadonlyMap<string, PyValue>;
+    }
   | PyNativeVal;
+
+/** Rough cost of one cell or item that a grid world keeps. */
+const GRID_CELL_BYTES = 128;
 
 const PY_NONE: PyValue = { kind: "none" };
 const PY_TRUE: PyValue = { kind: "bool", value: true };
@@ -153,8 +210,11 @@ function pyBool(v: boolean): PyValue {
   return v ? PY_TRUE : PY_FALSE;
 }
 
+/** Type name of what `t.fill(...)` returns; it only takes effect in a `with` statement. */
+const TURTLE_FILL_CONTEXT = "TurtleFillContext";
+
 function pyInt(n: number): PyValue {
-  return { kind: "int", value: Math.trunc(n) };
+  return { kind: "int", value: Math.trunc(n) + 0 }; // + 0: an int has no negative zero
 }
 
 function pyFloat(n: number): PyValue {
@@ -165,7 +225,27 @@ function pyNum(n: number, forceFloat = false): PyValue {
   if (forceFloat || !Number.isInteger(n)) {
     return { kind: "float", value: n };
   }
-  return { kind: "int", value: n };
+  return pyInt(n);
+}
+
+/**
+ * Python's `//` and `%`: the quotient is rounded down, so the remainder has the sign of the divisor
+ * (-7 // 2 == -4, -7 % 2 == 1). The quotient is derived from the exact remainder, because `a / b` is
+ * already rounded: 1 / 0.1 gives 10, although 0.1 as a float fits only 9 times into 1.
+ */
+function floorDivMod(a: number, b: number): { readonly quotient: number; readonly remainder: number } {
+  const rest = a % b;
+  // Without its remainder, `a` is a multiple of `b`, so only a rounding error can follow the point.
+  // Exactly .5 occurs with very large numbers; Python rounds it down.
+  const divided = (a - rest) / b;
+  const below = Math.floor(divided);
+  const quotient = divided - below > 0.5 ? below + 1 : below;
+  if (rest !== 0 && rest < 0 !== b < 0) return { quotient: quotient - 1, remainder: rest + b };
+  // As in Python, a zero keeps the sign of the exact result.
+  return {
+    quotient: quotient === 0 ? 0 * (a / b) : quotient,
+    remainder: rest === 0 ? (b < 0 ? -0 : 0) : rest,
+  };
 }
 
 function pyStr(s: string, line: number): PyValue {
@@ -177,6 +257,13 @@ function pyStr(s: string, line: number): PyValue {
     );
   }
   return { kind: "str", value: s };
+}
+
+/** Title or label of a plot. An SVG text from `to_svg()` can be longer than all other texts. */
+function plotText(val: PyValue | undefined, line: number): string | undefined {
+  if (val?.kind !== "str") return undefined;
+  pyStr(val.value, line);
+  return val.value;
 }
 
 class PyRuntimeError extends Error {
@@ -192,10 +279,10 @@ class PyRuntimeError extends Error {
 }
 
 class PyRuntimeLimitError extends PyRuntimeError {
-  readonly limitKind: "step_limit" | "call_depth_exceeded" | "memory_limit";
+  readonly limitKind: PythonLimitKind;
 
   constructor(
-    limitKind: "step_limit" | "call_depth_exceeded" | "memory_limit",
+    limitKind: PythonLimitKind,
     messageDe: string,
     line: number,
   ) {
@@ -204,15 +291,23 @@ class PyRuntimeLimitError extends PyRuntimeError {
   }
 }
 
-class PyReturnSignal {
-  readonly value: PyValue;
-  constructor(value: PyValue) {
-    this.value = value;
-  }
+/** `break`, `continue` or `return` on its way to the loop or function that it ends. */
+type PyJump =
+  | { readonly kind: "break" | "continue"; readonly line: number }
+  | { readonly kind: "return"; readonly line: number; readonly value: PyValue };
+
+function rejectJump(jump: PyJump | undefined): void {
+  if (jump === undefined) return;
+  throw new PyRuntimeError(
+    `'${jump.kind}' ist nur in einer ${jump.kind === "return" ? "Funktion" : "Schleife"} erlaubt.`,
+    jump.line,
+  );
 }
 
-class PyBreakSignal {}
-class PyContinueSignal {}
+/** V8 and JavaScriptCore throw a RangeError, Firefox an InternalError; only the text is specific. */
+function isStackOverflow(err: unknown): boolean {
+  return err instanceof Error && /call stack size|too much recursion/i.test(err.message);
+}
 
 class PyAwaitingInputSignal {
   readonly prompt: string;
@@ -238,6 +333,22 @@ function toInt(v: PyValue, line: number, context = "Ganzzahl"): number {
   if (v.kind === "bool") return v.value ? 1 : 0;
   if (v.kind === "float" && Number.isInteger(v.value)) return v.value;
   throw new PyRuntimeError(`${context} erwartet, aber Typ '${pyTypeName(v)}' erhalten.`, line);
+}
+
+/** Whole number where Python accepts no float, not even 2.0; `toInt` is for places on the stage. */
+function toIndex(v: PyValue, line: number, context: string): number {
+  if (v.kind === "float") {
+    throw new PyRuntimeError(
+      `${context} muss eine ganze Zahl sein, keine Kommazahl (${formatPyValue(v, line)}). Ganzzahlig teilst du mit //.`,
+      line,
+    );
+  }
+  return toInt(v, line, context);
+}
+
+/** A whole number that may be left out or `None`. */
+function toOptionalIndex(v: PyValue | undefined, line: number, context: string): number | undefined {
+  return v === undefined || v.kind === "none" ? undefined : toIndex(v, line, context);
 }
 
 function pyTypeName(v: PyValue): string {
@@ -297,7 +408,28 @@ function isTruthy(v: PyValue): boolean {
   }
 }
 
-function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGTH): string {
+interface FormatLimits {
+  readonly items: number;
+  readonly entries: number;
+  readonly depth: number;
+}
+
+const COMPLETE: FormatLimits = { items: Infinity, entries: Infinity, depth: Infinity };
+/** Short form for the variables of the debugger and for messages. */
+const PREVIEW: FormatLimits = { items: 24, entries: 16, depth: 4 };
+const PREVIEW_CHARS = 256;
+
+/**
+ * A text that needs more than `maxChars` is cut off and is then longer than `maxChars`. The caller
+ * reports that as an error where the complete text matters.
+ */
+function formatPyValue(
+  v: PyValue,
+  line: number,
+  reprMode = false,
+  maxChars = MAX_STRING_LENGTH,
+  limits = COMPLETE,
+): string {
   const chunks: string[] = [];
   const budget = { remaining: Math.max(0, maxChars), truncated: false };
   const seen = new Set<object>();
@@ -319,9 +451,15 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
 
   const visit = (val: PyValue, isRepr: boolean, depth: number): void => {
     if (budget.truncated) return;
-    if (depth > 4) {
+    if (depth > limits.depth) {
       append("...");
       return;
+    }
+    if (depth > MAX_TEXT_DEPTH) {
+      throw new PyRuntimeError(
+        "Hier stecken zu viele Listen oder Wörterbücher ineinander, um sie als Text zu zeigen.",
+        line,
+      );
     }
     switch (val.kind) {
       case "none":
@@ -334,7 +472,7 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
         append(String(val.value));
         return;
       case "float":
-        append(Number.isInteger(val.value) ? `${val.value}.0` : String(val.value));
+        append(String(val.value).replace(/^-?\d+$/, "$&.0"));
         return;
       case "str": {
         if (!isRepr) {
@@ -361,12 +499,12 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
         seen.add(val);
         try {
           append("[");
-          const limit = Math.min(val.items.length, 24);
+          const limit = Math.min(val.items.length, limits.items);
           for (let i = 0; i < limit && !budget.truncated; i++) {
             if (i > 0) append(", ");
             visit(val.items[i]!, true, depth + 1);
           }
-          if (!budget.truncated && val.items.length > 24) {
+          if (!budget.truncated && val.items.length > limits.items) {
             append(", ...");
           }
           if (!budget.truncated) append("]");
@@ -383,14 +521,14 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
         seen.add(val);
         try {
           append("(");
-          const limit = Math.min(val.items.length, 24);
+          const limit = Math.min(val.items.length, limits.items);
           for (let i = 0; i < limit && !budget.truncated; i++) {
             if (i > 0) append(", ");
             visit(val.items[i]!, true, depth + 1);
           }
           if (!budget.truncated) {
             if (val.items.length === 1) append(",");
-            else if (val.items.length > 24) append(", ...");
+            else if (val.items.length > limits.items) append(", ...");
             append(")");
           }
         } finally {
@@ -410,7 +548,7 @@ function formatPyValue(v: PyValue, reprMode = false, maxChars = MAX_STRING_LENGT
           for (const entry of val.entries.values()) {
             if (budget.truncated) break;
             if (count > 0) append(", ");
-            if (count >= 16) {
+            if (count >= limits.entries) {
               append("...");
               break;
             }
@@ -655,7 +793,7 @@ function createRangeValue(start: number, stop: number, step: number, line: numbe
     typeName: "range",
     len: () => length,
     getItem: (idxVal, _vm, l) => {
-      let idx = toInt(idxVal, l, "Index");
+      let idx = toIndex(idxVal, l, "Index");
       if (idx < 0) idx += length;
       if (idx < 0 || idx >= length) {
         throw new PyRuntimeError("range-Index außerhalb des gültigen Bereichs.", l);
@@ -729,7 +867,7 @@ function applyFormatSpec(val: PyValue, spec: string, line: number): string {
     const raw = String(Math.trunc(toNumber(val, line, "Ganzzahl für Formatierung")));
     return raw.padStart(width, padChar);
   }
-  return formatPyValue(val, false);
+  return formatPyValue(val, line);
 }
 
 function createDefaultGridDoc(cols = 6, rows = 5): GridWorldDocument {
@@ -758,6 +896,14 @@ function createDefaultGridDoc(cols = 6, rows = 5): GridWorldDocument {
   };
 }
 
+type StmtOf<K extends PyStmt["kind"]> = Extract<PyStmt, { readonly kind: K }>;
+type ExprOf<K extends PyExpr["kind"]> = Extract<PyExpr, { readonly kind: K }>;
+
+/**
+ * Every Python call nests `execBlock`, `execStmt`, `evalExpr`, `callValue` and `invokeFunction` on
+ * the small JavaScript stack of a worker. All local variables of a method take part of that stack,
+ * so these five handle only the simplest cases themselves.
+ */
 class PythonVm {
   readonly fileName: string;
   readonly traceEnabled: boolean;
@@ -772,7 +918,17 @@ class PythonVm {
   readonly trace: PythonTraceFrame[] = [];
   readonly stagePackets: CommandBatchPacket[] = [];
   private latestStageSeq = 0;
-  private readonly flushHooks: (() => void)[] = [];
+  private stageBytes = 0;
+  private readonly flushHooks = new Set<() => void>();
+  private readonly turtleEncoder = new CommandBatchEncoder({
+    mode: StageMode.Turtle,
+    onFlush: (packet) => this.recordStagePacket(packet),
+  });
+  private readonly flushTurtles = (): void => {
+    const packet = this.turtleEncoder.flush();
+    if (packet !== null) this.recordStagePacket(packet);
+  };
+  private turtleCount = 0;
 
   readonly globalEnv: PyEnv;
   private readonly builtinMap: Map<string, PyValue>;
@@ -780,13 +936,14 @@ class PythonVm {
   private readonly stdinQueue: string[] = [];
   private readonly interactiveInput: boolean;
   private readonly onReadLine?: (prompt: string) => string | null;
+  private readonly files: Readonly<Record<string, string>>;
 
   constructor(options: PythonRunOptions) {
     this.fileName = options.fileName ?? "main.py";
     this.traceEnabled = options.trace ?? false;
-    this.maxSteps =
-      options.maxSteps ?? (this.traceEnabled ? MAX_STEPS_TRACE : MAX_STEPS_FAST);
+    this.maxSteps = options.maxSteps ?? MAX_STEPS;
     this.interactiveInput = options.interactiveInput === true;
+    this.files = options.files ?? {};
     if (options.onReadLine !== undefined) {
       this.onReadLine = options.onReadLine;
     }
@@ -824,28 +981,69 @@ class PythonVm {
     throw new PyRuntimeError("EOFError: EOF when reading a line", line);
   }
 
+  private requireStageMemory(bytes: number, line: number): void {
+    if (this.stageBytes + bytes > MAX_STAGE_BYTES) {
+      throw new PyRuntimeLimitError("stage_limit", TOO_MUCH_ON_STAGE_MESSAGE, line);
+    }
+  }
+
+  /** Call before a stage stores something; the number of commands is limited by the stages. */
+  private reserveStageMemory(bytes: number, line: number): void {
+    this.requireStageMemory(bytes, line);
+    this.stageBytes += bytes;
+  }
+
+  private flushPixels(engine: PixelCanvasEngine): void {
+    const changed = engine.getDirtyRect();
+    if (changed === null) return;
+    this.requireStageMemory(changed.w * changed.h * 4, this.currentLine);
+    engine.flush();
+  }
+
   recordStagePacket(packet: CommandBatchPacket): void {
+    this.reserveStageMemory(packetBytes(packet), this.currentLine);
     this.stagePackets.push(packet);
     if (packet.endSeq > this.latestStageSeq) {
       this.latestStageSeq = packet.endSeq;
     }
   }
 
+  /** Registering a hook again moves it to the end, so the stage created last is flushed last. */
   registerFlushHook(fn: () => void): void {
-    this.flushHooks.push(fn);
+    this.flushHooks.delete(fn);
+    this.flushHooks.add(fn);
   }
 
+  /** All turtles share one encoder, so their commands stay in program order with rising numbers. */
+  createTurtle(width: number, height: number): PyNativeVal {
+    const engine = new TurtleEngine({
+      turtleId: this.turtleCount++,
+      width,
+      height,
+      encoder: this.turtleEncoder,
+    });
+    this.registerFlushHook(this.flushTurtles);
+    return this.wrapTurtle(engine);
+  }
+
+  /** Flushes every stage, even if one of them is full, and then reports the first problem. */
   flushAllStages(): void {
+    let problem: unknown;
     for (const hook of this.flushHooks) {
-      hook();
+      try {
+        hook();
+      } catch (err) {
+        problem ??= err;
+      }
     }
+    if (problem !== undefined) throw problem;
   }
 
   appendStdout(text: string, line: number): void {
     if (this.stdout.length + text.length > MAX_STDOUT_BYTES) {
       throw new PyRuntimeLimitError(
-        "memory_limit",
-        `Konsolenausgabe überschreitet das Limit von ${MAX_STDOUT_BYTES} Bytes.`,
+        "output_limit",
+        `Das Programm hat mehr als ${MAX_STDOUT_BYTES.toLocaleString("de-DE")} Zeichen ausgegeben. Vielleicht enthält es eine Endlosschleife.`,
         line,
       );
     }
@@ -858,7 +1056,7 @@ class PythonVm {
     if (this.stepsExecuted > this.maxSteps) {
       throw new PyRuntimeLimitError(
         "step_limit",
-        `Maximale Schrittzahl (${this.maxSteps}) überschritten (mögliche Endlosschleife).`,
+        `Das Programm wurde nach ${this.maxSteps.toLocaleString("de-DE")} Schritten angehalten. Vielleicht enthält es eine Endlosschleife.`,
         line,
       );
     }
@@ -881,7 +1079,7 @@ class PythonVm {
       if (v.kind === "module" || v.kind === "builtin" || v.kind === "function" || v.kind === "class") {
         continue;
       }
-      out[k] = formatPyValue(v, true, 256);
+      out[k] = formatPyValue(v, this.currentLine, true, PREVIEW_CHARS, PREVIEW);
       count += 1;
     }
     return out;
@@ -890,6 +1088,9 @@ class PythonVm {
   lookupVar(name: string, env: PyEnv, line: number): PyValue {
     let cur: PyEnv | null = env;
     while (cur !== null) {
+      if (cur.globalNames?.has(name) === true) {
+        cur = this.globalEnv;
+      }
       const val = cur.values.get(name);
       if (val !== undefined) return val;
       cur = cur.parent;
@@ -899,168 +1100,194 @@ class PythonVm {
     throw new PyRuntimeError(`Name '${name}' ist nicht definiert.`, line);
   }
 
+  /** Binds a name in the current scope, or at module level if the function declared it `global`. */
+  private bindName(name: string, value: PyValue, env: PyEnv): void {
+    const scope = env.globalNames?.has(name) === true ? this.globalEnv : env;
+    scope.values.set(name, value);
+  }
+
   executeProgram(stmts: readonly PyStmt[]): void {
-    this.execBlock(stmts, this.globalEnv);
-    this.flushAllStages();
+    rejectJump(this.execBlock(stmts, this.globalEnv));
   }
 
-  execBlock(stmts: readonly PyStmt[], env: PyEnv): void {
+  /** Runs the statements up to the first jump and returns that one. */
+  private execBlock(stmts: readonly PyStmt[], env: PyEnv): PyJump | undefined {
     for (let i = 0; i < stmts.length; i++) {
-      this.execStmt(stmts[i]!, env);
+      const jump = this.execStmt(stmts[i]!, env);
+      if (jump !== undefined) return jump;
     }
+    return undefined;
   }
 
-  private execStmt(stmt: PyStmt, env: PyEnv): void {
+  private execStmt(stmt: PyStmt, env: PyEnv): PyJump | undefined {
     this.step(stmt.line, env);
 
     switch (stmt.kind) {
       case "PassStmt":
+      case "GlobalStmt":
         return;
       case "BreakStmt":
-        throw new PyBreakSignal();
+        return { kind: "break", line: stmt.line };
       case "ContinueStmt":
-        throw new PyContinueSignal();
+        return { kind: "continue", line: stmt.line };
       case "ReturnStmt": {
         const val = stmt.value !== null ? this.evalExpr(stmt.value, env) : PY_NONE;
-        throw new PyReturnSignal(val);
+        return { kind: "return", line: stmt.line, value: val };
       }
-      case "ExprStmt":
-        this.evalExpr(stmt.expr, env);
+      case "ExprStmt": {
+        const result = this.evalExpr(stmt.expr, env);
+        if (result.kind === "native" && result.typeName === TURTLE_FILL_CONTEXT) {
+          throw new PyRuntimeError(
+            "fill() füllt nur zusammen mit 'with': with t.fill(\"blue\"): und darunter eingerückt die Fläche zeichnen.",
+            stmt.line,
+          );
+        }
         return;
+      }
       case "AssignStmt": {
         const val = this.evalExpr(stmt.value, env);
-        for (const target of stmt.targets) {
-          this.assignTarget(target, val, env);
+        for (let i = 0; i < stmt.targets.length; i++) {
+          this.assignTarget(stmt.targets[i]!, val, env);
         }
         return;
       }
-      case "AugAssignStmt": {
-        const current = this.readTarget(stmt.target, env);
-        const rhs = this.evalExpr(stmt.value, env);
-        const op = stmt.op.slice(0, -1) as "+" | "-" | "*" | "/" | "//" | "%";
-        const next = this.applyBinaryOp(op, current, rhs, stmt.line);
-        this.assignTarget(stmt.target, next, env);
+      case "AugAssignStmt":
+        this.execAugAssign(stmt, env);
         return;
-      }
       case "IfStmt": {
         if (isTruthy(this.evalExpr(stmt.test, env))) {
-          this.execBlock(stmt.body, env);
-          return;
+          return this.execBlock(stmt.body, env);
         }
-        for (const el of stmt.elifs) {
+        for (let i = 0; i < stmt.elifs.length; i++) {
+          const el = stmt.elifs[i]!;
           this.step(el.line, env);
           if (isTruthy(this.evalExpr(el.test, env))) {
-            this.execBlock(el.body, env);
-            return;
+            return this.execBlock(el.body, env);
           }
         }
-        if (stmt.elseBody.length > 0) {
-          this.execBlock(stmt.elseBody, env);
-        }
-        return;
+        return this.execBlock(stmt.elseBody, env);
       }
-      case "WhileStmt": {
-        while (isTruthy(this.evalExpr(stmt.test, env))) {
-          this.step(stmt.line, env);
-          try {
-            this.execBlock(stmt.body, env);
-          } catch (sig) {
-            if (sig instanceof PyBreakSignal) break;
-            if (sig instanceof PyContinueSignal) continue;
-            throw sig;
-          }
-        }
+      case "WhileStmt":
+        return this.execWhile(stmt, env);
+      case "ForStmt":
+        return this.execFor(stmt, env);
+      case "DefStmt":
+        this.execDef(stmt, env);
         return;
+      case "ClassStmt":
+        this.execClass(stmt, env);
+        return;
+      case "WithStmt":
+        return this.execWith(stmt, env);
+      case "ImportStmt":
+        this.execImport(stmt, env);
+        return;
+      case "FromImportStmt":
+        this.execFromImport(stmt, env);
+        return;
+    }
+  }
+
+  private execAugAssign(stmt: StmtOf<"AugAssignStmt">, env: PyEnv): void {
+    const current = this.readTarget(stmt.target, env);
+    const rhs = this.evalExpr(stmt.value, env);
+    const op = stmt.op.slice(0, -1) as "+" | "-" | "*" | "/" | "//" | "%";
+    const next = this.applyBinaryOp(op, current, rhs, stmt.line);
+    this.assignTarget(stmt.target, next, env);
+  }
+
+  private execWhile(stmt: StmtOf<"WhileStmt">, env: PyEnv): PyJump | undefined {
+    while (isTruthy(this.evalExpr(stmt.test, env))) {
+      this.step(stmt.line, env);
+      const jump = this.execBlock(stmt.body, env);
+      if (jump?.kind === "break") break;
+      if (jump?.kind === "return") return jump;
+    }
+  }
+
+  private execFor(stmt: StmtOf<"ForStmt">, env: PyEnv): PyJump | undefined {
+    const iterVal = this.evalExpr(stmt.iter, env);
+    for (const item of getIterable(iterVal, stmt.line)) {
+      this.step(stmt.line, env);
+      this.assignTarget(stmt.target, item, env);
+      const jump = this.execBlock(stmt.body, env);
+      if (jump?.kind === "break") break;
+      if (jump?.kind === "return") return jump;
+    }
+  }
+
+  private execDef(stmt: StmtOf<"DefStmt">, env: PyEnv): void {
+    const defaults = stmt.params.map((p) =>
+      p.defaultValue !== undefined ? this.evalExpr(p.defaultValue, env) : undefined,
+    );
+    const fnVal: PyFunctionVal = {
+      kind: "function",
+      name: stmt.name,
+      params: stmt.params,
+      defaults,
+      body: stmt.body,
+      closure: env,
+      globalNames: stmt.globalNames,
+      isLambda: false,
+    };
+    this.bindName(stmt.name, fnVal, env);
+  }
+
+  private execClass(stmt: StmtOf<"ClassStmt">, env: PyEnv): void {
+    const classEnv: PyEnv = { values: new Map(), parent: env, globalNames: stmt.globalNames };
+    rejectJump(this.execBlock(stmt.body, classEnv));
+    const methods = new Map<string, PyFunctionVal>();
+    for (const [k, v] of classEnv.values) {
+      if (v.kind === "function") {
+        methods.set(k, v);
       }
-      case "ForStmt": {
-        const iterVal = this.evalExpr(stmt.iter, env);
-        for (const item of getIterable(iterVal, stmt.line)) {
-          this.step(stmt.line, env);
-          this.assignTarget(stmt.target, item, env);
-          try {
-            this.execBlock(stmt.body, env);
-          } catch (sig) {
-            if (sig instanceof PyBreakSignal) break;
-            if (sig instanceof PyContinueSignal) continue;
-            throw sig;
-          }
-        }
-        return;
+    }
+    this.bindName(stmt.name, { kind: "class", name: stmt.name, methods }, env);
+  }
+
+  private execWith(stmt: StmtOf<"WithStmt">, env: PyEnv): PyJump | undefined {
+    const ctxVal = this.evalExpr(stmt.context, env);
+    const enterFn = this.getAttribute(ctxVal, "__enter__", stmt.line, true);
+    const entered = enterFn !== undefined ? this.callValue(enterFn, [], new Map(), stmt.line) : ctxVal;
+    if (stmt.alias !== null) {
+      this.bindName(stmt.alias, entered, env);
+    }
+    try {
+      return this.execBlock(stmt.body, env);
+    } finally {
+      const exitFn = this.getAttribute(ctxVal, "__exit__", stmt.line, true);
+      if (exitFn !== undefined) {
+        this.callValue(exitFn, [PY_NONE, PY_NONE, PY_NONE], new Map(), stmt.line);
       }
-      case "DefStmt": {
-        const defaults = stmt.params.map((p) =>
-          p.defaultValue !== undefined ? this.evalExpr(p.defaultValue, env) : undefined,
-        );
-        const fnVal: PyFunctionVal = {
-          kind: "function",
-          name: stmt.name,
-          params: stmt.params,
-          defaults,
-          body: stmt.body,
-          closure: env,
-          isLambda: false,
-        };
-        env.values.set(stmt.name, fnVal);
-        return;
-      }
-      case "ClassStmt": {
-        const classEnv: PyEnv = { values: new Map(), parent: env };
-        this.execBlock(stmt.body, classEnv);
-        const methods = new Map<string, PyFunctionVal>();
-        for (const [k, v] of classEnv.values) {
-          if (v.kind === "function") {
-            methods.set(k, v);
-          }
+    }
+  }
+
+  private execImport(stmt: StmtOf<"ImportStmt">, env: PyEnv): void {
+    for (const item of stmt.names) {
+      const mod = this.resolveModule(item.name, stmt.line);
+      this.bindName(item.alias, mod, env);
+    }
+  }
+
+  private execFromImport(stmt: StmtOf<"FromImportStmt">, env: PyEnv): void {
+    const mod = this.resolveModule(stmt.module, stmt.line);
+    if (mod.kind !== "module") {
+      throw new PyRuntimeError(`Modul '${stmt.module}' konnte nicht geladen werden.`, stmt.line);
+    }
+    for (const item of stmt.names) {
+      if (item.name === "*") {
+        for (const [k, v] of mod.members) {
+          this.bindName(k, v, env);
         }
-        env.values.set(stmt.name, { kind: "class", name: stmt.name, methods });
-        return;
-      }
-      case "WithStmt": {
-        const ctxVal = this.evalExpr(stmt.context, env);
-        const enterFn = this.getAttribute(ctxVal, "__enter__", stmt.line, true);
-        const entered = enterFn !== undefined ? this.callValue(enterFn, [], new Map(), stmt.line) : ctxVal;
-        if (stmt.alias !== null) {
-          env.values.set(stmt.alias, entered);
+      } else {
+        const member = mod.members.get(item.name);
+        if (member === undefined) {
+          throw new PyRuntimeError(
+            `Kann '${item.name}' nicht aus Modul '${stmt.module}' importieren.`,
+            stmt.line,
+          );
         }
-        try {
-          this.execBlock(stmt.body, env);
-        } finally {
-          const exitFn = this.getAttribute(ctxVal, "__exit__", stmt.line, true);
-          if (exitFn !== undefined) {
-            this.callValue(exitFn, [PY_NONE, PY_NONE, PY_NONE], new Map(), stmt.line);
-          }
-        }
-        return;
-      }
-      case "ImportStmt": {
-        for (const item of stmt.names) {
-          const mod = this.resolveModule(item.name, stmt.line);
-          env.values.set(item.alias, mod);
-        }
-        return;
-      }
-      case "FromImportStmt": {
-        const mod = this.resolveModule(stmt.module, stmt.line);
-        if (mod.kind !== "module") {
-          throw new PyRuntimeError(`Modul '${stmt.module}' konnte nicht geladen werden.`, stmt.line);
-        }
-        for (const item of stmt.names) {
-          if (item.name === "*") {
-            for (const [k, v] of mod.members) {
-              env.values.set(k, v);
-            }
-          } else {
-            const member = mod.members.get(item.name);
-            if (member === undefined) {
-              throw new PyRuntimeError(
-                `Kann '${item.name}' nicht aus Modul '${stmt.module}' importieren.`,
-                stmt.line,
-              );
-            }
-            env.values.set(item.alias, member);
-          }
-        }
-        return;
+        this.bindName(item.alias, member, env);
       }
     }
   }
@@ -1086,7 +1313,7 @@ class PythonVm {
   private assignTarget(target: PyAssignTarget, value: PyValue, env: PyEnv): void {
     switch (target.kind) {
       case "NameTarget":
-        env.values.set(target.name, value);
+        this.bindName(target.name, value, env);
         return;
       case "AttrTarget": {
         const obj = this.evalExpr(target.object, env);
@@ -1131,171 +1358,45 @@ class PythonVm {
         return expr.isFloat ? pyFloat(expr.value) : pyInt(expr.value);
       case "StringLit":
         return pyStr(expr.value, expr.line);
-      case "FStringExpr": {
-        let out = "";
-        for (const seg of expr.segments) {
-          if (seg.kind === "text") {
-            out += seg.value;
-          } else {
-            const val = this.evalExpr(seg.expr, env);
-            out +=
-              seg.formatSpec !== undefined
-                ? applyFormatSpec(val, seg.formatSpec, expr.line)
-                : formatPyValue(val, false);
-          }
-          if (out.length > MAX_STRING_LENGTH) {
-            throw new PyRuntimeLimitError(
-              "memory_limit",
-              `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-              expr.line,
-            );
-          }
-        }
-        return { kind: "str", value: out };
-      }
+      case "FStringExpr":
+        return this.evalFString(expr, env);
       case "BoolLit":
         return pyBool(expr.value);
       case "NoneLit":
         return PY_NONE;
       case "NameExpr":
         return this.lookupVar(expr.name, env, expr.line);
-      case "ListExpr": {
-        if (expr.elements.length > MAX_COLLECTION_SIZE) {
-          throw new PyRuntimeLimitError(
-            "memory_limit",
-            `Liste überschreitet das Limit von ${MAX_COLLECTION_SIZE} Elementen.`,
-            expr.line,
-          );
-        }
-        return { kind: "list", items: expr.elements.map((e) => this.evalExpr(e, env)) };
-      }
-      case "ListCompExpr": {
-        const iterVal = this.evalExpr(expr.iter, env);
-        const compEnv: PyEnv = { values: new Map(), parent: env };
-        const items: PyValue[] = [];
-        for (const item of getIterable(iterVal, expr.line)) {
-          this.step(expr.line, compEnv);
-          this.assignTarget(expr.target, item, compEnv);
-          if (expr.condition === null || isTruthy(this.evalExpr(expr.condition, compEnv))) {
-            if (items.length >= MAX_COLLECTION_SIZE) {
-              throw new PyRuntimeLimitError(
-                "memory_limit",
-                `Liste überschreitet das Limit von ${MAX_COLLECTION_SIZE} Elementen.`,
-                expr.line,
-              );
-            }
-            items.push(this.evalExpr(expr.element, compEnv));
-          }
-        }
-        return { kind: "list", items };
-      }
+      case "ListExpr":
+        return this.evalList(expr, env);
+      case "ListCompExpr":
+        return this.evalListComp(expr, env);
       case "TupleExpr":
-        return { kind: "tuple", items: expr.elements.map((e) => this.evalExpr(e, env)) };
-      case "DictExpr": {
-        const entries = new Map<string, { key: PyValue; value: PyValue }>();
-        for (const entry of expr.entries) {
-          if (entries.size >= MAX_COLLECTION_SIZE) {
-            throw new PyRuntimeLimitError(
-              "memory_limit",
-              `Wörterbuch überschreitet das Limit von ${MAX_COLLECTION_SIZE} Einträgen.`,
-              expr.line,
-            );
-          }
-          const k = this.evalExpr(entry.key, env);
-          const v = this.evalExpr(entry.value, env);
-          entries.set(dictKeyString(k, expr.line), { key: k, value: v });
-        }
-        return { kind: "dict", entries };
-      }
-      case "UnaryExpr": {
-        const operand = this.evalExpr(expr.operand, env);
-        if (expr.op === "not") {
-          return pyBool(!isTruthy(operand));
-        }
-        const n = toNumber(operand, expr.line, "Zahl");
-        const isFloat = operand.kind === "float";
-        return expr.op === "-" ? pyNum(-n, isFloat) : pyNum(+n, isFloat);
-      }
+        return this.evalTuple(expr, env);
+      case "DictExpr":
+        return this.evalDict(expr, env);
+      case "UnaryExpr":
+        return this.evalUnary(expr, env);
       case "BinaryExpr": {
         const left = this.evalExpr(expr.left, env);
         const right = this.evalExpr(expr.right, env);
         return this.applyBinaryOp(expr.op, left, right, expr.line);
       }
-      case "BoolOpExpr": {
-        let last: PyValue = PY_NONE;
-        for (let i = 0; i < expr.values.length; i++) {
-          last = this.evalExpr(expr.values[i]!, env);
-          if (expr.op === "and" && !isTruthy(last)) return last;
-          if (expr.op === "or" && isTruthy(last)) return last;
-        }
-        return last;
-      }
-      case "CompareExpr": {
-        let left = this.evalExpr(expr.left, env);
-        for (let i = 0; i < expr.ops.length; i++) {
-          const right = this.evalExpr(expr.comparators[i]!, env);
-          const op = expr.ops[i]!;
-          let ok = false;
-          switch (op) {
-            case "==":
-              ok = pyEquals(left, right, expr.line);
-              break;
-            case "!=":
-              ok = !pyEquals(left, right, expr.line);
-              break;
-            case "<":
-              ok = pyCompareOrder(left, right, expr.line) < 0;
-              break;
-            case "<=":
-              ok = pyCompareOrder(left, right, expr.line) <= 0;
-              break;
-            case ">":
-              ok = pyCompareOrder(left, right, expr.line) > 0;
-              break;
-            case ">=":
-              ok = pyCompareOrder(left, right, expr.line) >= 0;
-              break;
-            case "is":
-              ok = left === right || (left.kind === "none" && right.kind === "none");
-              break;
-            case "is not":
-              ok = !(left === right || (left.kind === "none" && right.kind === "none"));
-              break;
-            case "in":
-              ok = this.checkContains(right, left, expr.line);
-              break;
-            case "not in":
-              ok = !this.checkContains(right, left, expr.line);
-              break;
-          }
-          if (!ok) return PY_FALSE;
-          left = right;
-        }
-        return PY_TRUE;
-      }
+      case "BoolOpExpr":
+        return this.evalBoolOp(expr, env);
+      case "CompareExpr":
+        return this.evalCompare(expr, env);
       case "IfExpr":
         return isTruthy(this.evalExpr(expr.test, env))
           ? this.evalExpr(expr.body, env)
           : this.evalExpr(expr.orelse, env);
-      case "LambdaExpr": {
-        const defaults = expr.params.map((p) =>
-          p.defaultValue !== undefined ? this.evalExpr(p.defaultValue, env) : undefined,
-        );
-        return {
-          kind: "function",
-          name: "<lambda>",
-          params: expr.params,
-          defaults,
-          body: expr.body,
-          closure: env,
-          isLambda: true,
-        };
-      }
+      case "LambdaExpr":
+        return this.evalLambda(expr, env);
       case "CallExpr": {
         const callee = this.evalExpr(expr.callee, env);
         const posArgs: PyValue[] = [];
         const kwargs = new Map<string, PyValue>();
-        for (const arg of expr.args) {
+        for (let i = 0; i < expr.args.length; i++) {
+          const arg = expr.args[i]!;
           const val = this.evalExpr(arg.value, env);
           if (arg.keyword !== undefined) {
             kwargs.set(arg.keyword, val);
@@ -1314,14 +1415,174 @@ class PythonVm {
         const idx = this.evalExpr(expr.index, env);
         return this.getItem(obj, idx, expr.line);
       }
-      case "SliceExpr": {
-        const obj = this.evalExpr(expr.object, env);
-        const start = expr.start !== null ? this.evalExpr(expr.start, env) : PY_NONE;
-        const stop = expr.stop !== null ? this.evalExpr(expr.stop, env) : PY_NONE;
-        const step = expr.step !== null ? this.evalExpr(expr.step, env) : PY_NONE;
-        return this.evalSlice(obj, start, stop, step, expr.line);
+      case "SliceExpr":
+        return this.evalSlice(expr, env);
+    }
+  }
+
+  private evalFString(expr: ExprOf<"FStringExpr">, env: PyEnv): PyValue {
+    let out = "";
+    let line = expr.line;
+    for (const seg of expr.segments) {
+      if (seg.kind === "text") {
+        out += seg.value;
+      } else {
+        const val = this.evalExpr(seg.expr, env);
+        line = seg.expr.line;
+        out +=
+          seg.formatSpec !== undefined
+            ? applyFormatSpec(val, seg.formatSpec, line)
+            : formatPyValue(val, line);
+      }
+      if (out.length > MAX_STRING_LENGTH) {
+        throw new PyRuntimeLimitError(
+          "memory_limit",
+          `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+          line,
+        );
       }
     }
+    return { kind: "str", value: out };
+  }
+
+  private evalList(expr: ExprOf<"ListExpr">, env: PyEnv): PyValue {
+    if (expr.elements.length > MAX_COLLECTION_SIZE) {
+      throw new PyRuntimeLimitError(
+        "memory_limit",
+        `Liste überschreitet das Limit von ${MAX_COLLECTION_SIZE} Elementen.`,
+        expr.line,
+      );
+    }
+    return { kind: "list", items: expr.elements.map((e) => this.evalExpr(e, env)) };
+  }
+
+  private evalListComp(expr: ExprOf<"ListCompExpr">, env: PyEnv): PyValue {
+    const iterVal = this.evalExpr(expr.iter, env);
+    const compEnv: PyEnv = { values: new Map(), parent: env };
+    const items: PyValue[] = [];
+    for (const item of getIterable(iterVal, expr.line)) {
+      this.step(expr.line, compEnv);
+      this.assignTarget(expr.target, item, compEnv);
+      if (expr.condition === null || isTruthy(this.evalExpr(expr.condition, compEnv))) {
+        if (items.length >= MAX_COLLECTION_SIZE) {
+          throw new PyRuntimeLimitError(
+            "memory_limit",
+            `Liste überschreitet das Limit von ${MAX_COLLECTION_SIZE} Elementen.`,
+            expr.line,
+          );
+        }
+        items.push(this.evalExpr(expr.element, compEnv));
+      }
+    }
+    return { kind: "list", items };
+  }
+
+  private evalTuple(expr: ExprOf<"TupleExpr">, env: PyEnv): PyValue {
+    return { kind: "tuple", items: expr.elements.map((e) => this.evalExpr(e, env)) };
+  }
+
+  private evalDict(expr: ExprOf<"DictExpr">, env: PyEnv): PyValue {
+    const entries = new Map<string, { key: PyValue; value: PyValue }>();
+    for (const entry of expr.entries) {
+      if (entries.size >= MAX_COLLECTION_SIZE) {
+        throw new PyRuntimeLimitError(
+          "memory_limit",
+          `Wörterbuch überschreitet das Limit von ${MAX_COLLECTION_SIZE} Einträgen.`,
+          expr.line,
+        );
+      }
+      const k = this.evalExpr(entry.key, env);
+      const v = this.evalExpr(entry.value, env);
+      entries.set(dictKeyString(k, expr.line), { key: k, value: v });
+    }
+    return { kind: "dict", entries };
+  }
+
+  private evalUnary(expr: ExprOf<"UnaryExpr">, env: PyEnv): PyValue {
+    const operand = this.evalExpr(expr.operand, env);
+    if (expr.op === "not") {
+      return pyBool(!isTruthy(operand));
+    }
+    const n = toNumber(operand, expr.line, "Zahl");
+    const isFloat = operand.kind === "float";
+    return expr.op === "-" ? pyNum(-n, isFloat) : pyNum(+n, isFloat);
+  }
+
+  private evalBoolOp(expr: ExprOf<"BoolOpExpr">, env: PyEnv): PyValue {
+    let last: PyValue = PY_NONE;
+    for (let i = 0; i < expr.values.length; i++) {
+      last = this.evalExpr(expr.values[i]!, env);
+      if (expr.op === "and" && !isTruthy(last)) return last;
+      if (expr.op === "or" && isTruthy(last)) return last;
+    }
+    return last;
+  }
+
+  private evalCompare(expr: ExprOf<"CompareExpr">, env: PyEnv): PyValue {
+    let left = this.evalExpr(expr.left, env);
+    for (let i = 0; i < expr.ops.length; i++) {
+      const right = this.evalExpr(expr.comparators[i]!, env);
+      const op = expr.ops[i]!;
+      let ok = false;
+      switch (op) {
+        case "==":
+          ok = pyEquals(left, right, expr.line);
+          break;
+        case "!=":
+          ok = !pyEquals(left, right, expr.line);
+          break;
+        case "<":
+          ok = pyCompareOrder(left, right, expr.line) < 0;
+          break;
+        case "<=":
+          ok = pyCompareOrder(left, right, expr.line) <= 0;
+          break;
+        case ">":
+          ok = pyCompareOrder(left, right, expr.line) > 0;
+          break;
+        case ">=":
+          ok = pyCompareOrder(left, right, expr.line) >= 0;
+          break;
+        case "is":
+          ok = left === right || (left.kind === "none" && right.kind === "none");
+          break;
+        case "is not":
+          ok = !(left === right || (left.kind === "none" && right.kind === "none"));
+          break;
+        case "in":
+          ok = this.checkContains(right, left, expr.line);
+          break;
+        case "not in":
+          ok = !this.checkContains(right, left, expr.line);
+          break;
+      }
+      if (!ok) return PY_FALSE;
+      left = right;
+    }
+    return PY_TRUE;
+  }
+
+  private evalLambda(expr: ExprOf<"LambdaExpr">, env: PyEnv): PyValue {
+    const defaults = expr.params.map((p) =>
+      p.defaultValue !== undefined ? this.evalExpr(p.defaultValue, env) : undefined,
+    );
+    return {
+      kind: "function",
+      name: "<lambda>",
+      params: expr.params,
+      defaults,
+      body: expr.body,
+      closure: env,
+      isLambda: true,
+    };
+  }
+
+  private evalSlice(expr: ExprOf<"SliceExpr">, env: PyEnv): PyValue {
+    const obj = this.evalExpr(expr.object, env);
+    const start = expr.start !== null ? this.evalExpr(expr.start, env) : PY_NONE;
+    const stop = expr.stop !== null ? this.evalExpr(expr.stop, env) : PY_NONE;
+    const step = expr.step !== null ? this.evalExpr(expr.step, env) : PY_NONE;
+    return this.sliceValue(obj, start, stop, step, expr.line);
   }
 
   private checkContains(container: PyValue, item: PyValue, line: number): boolean {
@@ -1359,7 +1620,7 @@ class PythonVm {
     }
     if (op === "*" && ((left.kind === "str" && isNumeric(right)) || (isNumeric(left) && right.kind === "str"))) {
       const str = left.kind === "str" ? left.value : (right as { value: string }).value;
-      const count = toInt(left.kind === "str" ? right : left, line, "Wiederholungszahl");
+      const count = toIndex(left.kind === "str" ? right : left, line, "Wiederholungszahl");
       if (count <= 0) return { kind: "str", value: "" };
       if (str.length > 0 && count > Math.floor(MAX_STRING_LENGTH / str.length)) {
         throw new PyRuntimeLimitError(
@@ -1384,7 +1645,7 @@ class PythonVm {
     }
     if (op === "*" && ((left.kind === "list" && isNumeric(right)) || (isNumeric(left) && right.kind === "list"))) {
       const list = left.kind === "list" ? left.items : (right as { items: PyValue[] }).items;
-      const count = toInt(left.kind === "list" ? right : left, line, "Wiederholungszahl");
+      const count = toIndex(left.kind === "list" ? right : left, line, "Wiederholungszahl");
       if (count <= 0 || list.length === 0) return { kind: "list", items: [] };
       if (count > Math.floor(MAX_COLLECTION_SIZE / list.length)) {
         throw new PyRuntimeLimitError(
@@ -1437,16 +1698,13 @@ class PythonVm {
           if (b === 0) {
             throw new PyRuntimeError("Ganzzahldivision durch Null (ZeroDivisionError).", line);
           }
-          // Python floor division: -7 // 2 == -4
-          return pyNum(Math.floor(a / b), anyFloat);
+          return pyNum(floorDivMod(a, b).quotient, anyFloat);
         }
         case "%": {
           if (b === 0) {
             throw new PyRuntimeError("Modulo durch Null (ZeroDivisionError).", line);
           }
-          // Python modulo: sign follows divisor
-          const rem = a - Math.floor(a / b) * b;
-          return pyNum(rem, anyFloat);
+          return pyNum(floorDivMod(a, b).remainder, anyFloat);
         }
         case "**": {
           const res = a ** b;
@@ -1466,7 +1724,7 @@ class PythonVm {
 
   private getItem(obj: PyValue, index: PyValue, line: number): PyValue {
     if (obj.kind === "list" || obj.kind === "tuple") {
-      let idx = toInt(index, line, "Index");
+      let idx = toIndex(index, line, "Index");
       if (idx < 0) idx += obj.items.length;
       if (idx < 0 || idx >= obj.items.length) {
         throw new PyRuntimeError(`Index ${idx} außerhalb des gültigen Bereichs.`, line);
@@ -1474,7 +1732,7 @@ class PythonVm {
       return obj.items[idx]!;
     }
     if (obj.kind === "str") {
-      let idx = toInt(index, line, "Index");
+      let idx = toIndex(index, line, "Index");
       if (idx < 0) idx += obj.value.length;
       if (idx < 0 || idx >= obj.value.length) {
         throw new PyRuntimeError(`Zeichenketten-Index ${idx} außerhalb des gültigen Bereichs.`, line);
@@ -1484,7 +1742,7 @@ class PythonVm {
     if (obj.kind === "dict") {
       const entry = obj.entries.get(dictKeyString(index, line));
       if (entry === undefined) {
-        throw new PyRuntimeError(`Schlüssel ${formatPyValue(index, true)} nicht im Wörterbuch gefunden.`, line);
+        throw new PyRuntimeError(`Schlüssel ${formatPyValue(index, line, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch gefunden.`, line);
       }
       return entry.value;
     }
@@ -1496,7 +1754,7 @@ class PythonVm {
 
   private setItem(obj: PyValue, index: PyValue, value: PyValue, line: number): void {
     if (obj.kind === "list") {
-      let idx = toInt(index, line, "Index");
+      let idx = toIndex(index, line, "Index");
       if (idx < 0) idx += obj.items.length;
       if (idx < 0 || idx >= obj.items.length) {
         throw new PyRuntimeError(`Listen-Index ${idx} außerhalb des gültigen Bereichs.`, line);
@@ -1523,14 +1781,14 @@ class PythonVm {
     throw new PyRuntimeError(`Elementzuweisung für Typ '${pyTypeName(obj)}' nicht möglich.`, line);
   }
 
-  private evalSlice(
+  private sliceValue(
     obj: PyValue,
     startVal: PyValue,
     stopVal: PyValue,
     stepVal: PyValue,
     line: number,
   ): PyValue {
-    const step = stepVal.kind === "none" ? 1 : toInt(stepVal, line, "Slice-Schrittweite");
+    const step = stepVal.kind === "none" ? 1 : toIndex(stepVal, line, "Slice-Schrittweite");
     if (step === 0) {
       throw new PyRuntimeError("Slice-Schrittweite darf nicht 0 sein.", line);
     }
@@ -1547,15 +1805,15 @@ class PythonVm {
     let start: number;
     let stop: number;
     if (step > 0) {
-      start = startVal.kind === "none" ? 0 : toInt(startVal, line, "Slice-Start");
-      stop = stopVal.kind === "none" ? len : toInt(stopVal, line, "Slice-Ende");
+      start = startVal.kind === "none" ? 0 : toIndex(startVal, line, "Slice-Start");
+      stop = stopVal.kind === "none" ? len : toIndex(stopVal, line, "Slice-Ende");
       if (start < 0) start += len;
       if (stop < 0) stop += len;
       start = Math.max(0, Math.min(len, start));
       stop = Math.max(0, Math.min(len, stop));
     } else {
-      start = startVal.kind === "none" ? len - 1 : toInt(startVal, line, "Slice-Start");
-      stop = stopVal.kind === "none" ? -1 : toInt(stopVal, line, "Slice-Ende");
+      start = startVal.kind === "none" ? len - 1 : toIndex(startVal, line, "Slice-Start");
+      stop = stopVal.kind === "none" ? -1 : toIndex(stopVal, line, "Slice-Ende");
       if (start < 0) start += len;
       if (stopVal.kind !== "none" && stop < 0) stop += len;
       start = Math.max(-1, Math.min(len - 1, start));
@@ -1589,7 +1847,7 @@ class PythonVm {
     line: number,
   ): PyValue {
     if (callee.kind === "builtin") {
-      return callee.call(args, kwargs, this, line);
+      return callee.call(this.checkArguments(callee, args, kwargs, line), kwargs, this, line);
     }
     if (callee.kind === "bound_method") {
       return this.invokeFunction(callee.fn, [callee.self, ...args], kwargs, line);
@@ -1617,6 +1875,68 @@ class PythonVm {
     throw new PyRuntimeError(`Objekt vom Typ '${pyTypeName(callee)}' ist nicht aufrufbar.`, line);
   }
 
+  private checkArguments(
+    callee: Extract<PyValue, { readonly kind: "builtin" }>,
+    args: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): readonly PyValue[] {
+    if (callee.signature === undefined) return args;
+    const bound = bindBuiltinArguments(callee.name, callee.signature, args, kwargs, PY_NONE);
+    if (typeof bound === "string") throw new PyRuntimeError(bound, line);
+    return bound;
+  }
+
+  /** Python values in order; `key` is called once for each value, as in Python. */
+  private sortValues(
+    values: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): PyValue[] {
+    const reverse = kwargs.get("reverse");
+    const direction = reverse !== undefined && isTruthy(reverse) ? -1 : 1;
+    return this.withKeys(values, kwargs, line)
+      .sort((a, b) => direction * pyCompareOrder(a.key, b.key, line))
+      .map((entry) => entry.value);
+  }
+
+  private withKeys(
+    values: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): { readonly key: PyValue; readonly value: PyValue }[] {
+    const keyFn = kwargs.get("key") ?? PY_NONE;
+    return values.map((value) => ({
+      key: keyFn.kind === "none" ? value : this.callValue(keyFn, [value], new Map(), line),
+      value,
+    }));
+  }
+
+  /** `min` (sign -1) and `max` (sign 1): the first of the smallest or largest values. */
+  private extremeValue(
+    name: string,
+    sign: 1 | -1,
+    args: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): PyValue {
+    const defaultValue = kwargs.get("default");
+    if (args.length > 1 && defaultValue !== undefined) {
+      throw new PyRuntimeError(`${name}() erlaubt 'default' nur zusammen mit einer einzigen Liste.`, line);
+    }
+    const values = args.length === 1 ? materializeIterable(args[0]!, line) : args;
+    const [first, ...others] = this.withKeys(values, kwargs, line);
+    if (first === undefined) {
+      if (defaultValue !== undefined) return defaultValue;
+      throw new PyRuntimeError(`${name}() auf leerer Sequenz.`, line);
+    }
+    let best = first;
+    for (const entry of others) {
+      if (sign * pyCompareOrder(entry.key, best.key, line) > 0) best = entry;
+    }
+    return best.value;
+  }
+
   private invokeFunction(
     fn: PyFunctionVal,
     args: readonly PyValue[],
@@ -1628,71 +1948,79 @@ class PythonVm {
       this.callDepth -= 1;
       throw new PyRuntimeLimitError(
         "call_depth_exceeded",
-        `Maximale Rekursionstiefe (${MAX_CALL_DEPTH}) überschritten.`,
+        TOO_DEEP_MESSAGE,
         line,
       );
     }
 
     try {
-      const localEnv: PyEnv = { values: new Map(), parent: fn.closure };
-      if (args.length > fn.params.length) {
-        throw new PyRuntimeError(
-          `Funktion '${fn.name}' erwartet höchstens ${fn.params.length} Argumente, aber ${args.length} erhalten.`,
-          line,
-        );
-      }
-      const bound = new Set<string>();
-      for (let i = 0; i < args.length; i++) {
-        const p = fn.params[i]!;
-        localEnv.values.set(p.name, args[i]!);
-        bound.add(p.name);
-      }
-      for (const [k, v] of kwargs) {
-        if (!fn.params.some((p) => p.name === k)) {
-          throw new PyRuntimeError(
-            `Unerwartetes Schlüsselwortargument '${k}' für Funktion '${fn.name}'.`,
-            line,
-          );
-        }
-        if (bound.has(k)) {
-          throw new PyRuntimeError(
-            `Parameter '${k}' wurde mehrfach übergeben.`,
-            line,
-          );
-        }
-        localEnv.values.set(k, v);
-        bound.add(k);
-      }
-      for (let i = 0; i < fn.params.length; i++) {
-        const p = fn.params[i]!;
-        if (!bound.has(p.name)) {
-          const defVal = fn.defaults[i];
-          if (defVal === undefined) {
-            throw new PyRuntimeError(
-              `Fehlendes Pflichtargument '${p.name}' für Funktion '${fn.name}'.`,
-              line,
-            );
-          }
-          localEnv.values.set(p.name, defVal);
-        }
-      }
-
+      const localEnv = this.bindArguments(fn, args, kwargs, line);
       if (fn.isLambda) {
         this.step(line, localEnv);
         return this.evalExpr(fn.body as PyExpr, localEnv);
       }
-      try {
-        this.execBlock(fn.body as readonly PyStmt[], localEnv);
-        return PY_NONE;
-      } catch (sig) {
-        if (sig instanceof PyReturnSignal) {
-          return sig.value;
-        }
-        throw sig;
-      }
+      const jump = this.execBlock(fn.body as readonly PyStmt[], localEnv);
+      if (jump?.kind === "return") return jump.value;
+      rejectJump(jump);
+      return PY_NONE;
     } finally {
       this.callDepth -= 1;
     }
+  }
+
+  private bindArguments(
+    fn: PyFunctionVal,
+    args: readonly PyValue[],
+    kwargs: ReadonlyMap<string, PyValue>,
+    line: number,
+  ): PyEnv {
+    const localEnv: PyEnv = {
+      values: new Map(),
+      parent: fn.closure,
+      ...(fn.globalNames !== undefined ? { globalNames: fn.globalNames } : {}),
+    };
+    if (args.length > fn.params.length) {
+      throw new PyRuntimeError(
+        `Funktion '${fn.name}' erwartet höchstens ${fn.params.length} Argumente, aber ${args.length} erhalten.`,
+        line,
+      );
+    }
+    const bound = new Set<string>();
+    for (let i = 0; i < args.length; i++) {
+      const p = fn.params[i]!;
+      localEnv.values.set(p.name, args[i]!);
+      bound.add(p.name);
+    }
+    for (const [k, v] of kwargs) {
+      if (!fn.params.some((p) => p.name === k)) {
+        throw new PyRuntimeError(
+          `Unerwartetes Schlüsselwortargument '${k}' für Funktion '${fn.name}'.`,
+          line,
+        );
+      }
+      if (bound.has(k)) {
+        throw new PyRuntimeError(
+          `Parameter '${k}' wurde mehrfach übergeben.`,
+          line,
+        );
+      }
+      localEnv.values.set(k, v);
+      bound.add(k);
+    }
+    for (let i = 0; i < fn.params.length; i++) {
+      const p = fn.params[i]!;
+      if (!bound.has(p.name)) {
+        const defVal = fn.defaults[i];
+        if (defVal === undefined) {
+          throw new PyRuntimeError(
+            `Fehlendes Pflichtargument '${p.name}' für Funktion '${fn.name}'.`,
+            line,
+          );
+        }
+        localEnv.values.set(p.name, defVal);
+      }
+    }
+    return localEnv;
   }
 
   private getAttribute(
@@ -1714,6 +2042,9 @@ class PythonVm {
     } else if (obj.kind === "class") {
       const method = obj.methods.get(attr);
       if (method !== undefined) return method;
+    } else if (obj.kind === "builtin") {
+      const member = obj.attrs?.get(attr);
+      if (member !== undefined) return member;
     } else if (obj.kind === "native" && obj.getAttr !== undefined) {
       const val = obj.getAttr(attr, this, line);
       if (val !== undefined) return val;
@@ -1729,6 +2060,15 @@ class PythonVm {
     }
 
     if (optional) return undefined;
+    if (obj.kind === "builtin") {
+      const available = [...(obj.attrs?.keys() ?? [])];
+      throw new PyRuntimeError(
+        `'${obj.name}' hat kein Attribut '${attr}'.${
+          available.length > 0 ? ` Vorhanden: ${available.join(", ")}.` : ""
+        }`,
+        line,
+      );
+    }
     throw new PyRuntimeError(
       `Typ '${pyTypeName(obj)}' hat kein Attribut '${attr}'.`,
       line,
@@ -1738,22 +2078,44 @@ class PythonVm {
   private getStringMethod(str: string, attr: string): PyValue | undefined {
     switch (attr) {
       case "upper":
-        return { kind: "builtin", name: "str.upper", call: (_a, _k, _v, l) => pyStr(str.toUpperCase(), l) };
+        return {
+          kind: "builtin",
+          name: "str.upper",
+          signature: takes(0),
+          call: (_a, _k, _v, l) => pyStr(str.toUpperCase(), l),
+        };
       case "lower":
-        return { kind: "builtin", name: "str.lower", call: (_a, _k, _v, l) => pyStr(str.toLowerCase(), l) };
+        return {
+          kind: "builtin",
+          name: "str.lower",
+          signature: takes(0),
+          call: (_a, _k, _v, l) => pyStr(str.toLowerCase(), l),
+        };
       case "strip":
-        return { kind: "builtin", name: "str.strip", call: (_a, _k, _v, l) => pyStr(str.trim(), l) };
+        return {
+          kind: "builtin",
+          name: "str.strip",
+          signature: takes(0, 1),
+          call: ([chars = PY_NONE], _k, _v, l) => {
+            if (chars.kind === "none") return pyStr(str.trim(), l);
+            if (chars.kind !== "str") throw new PyRuntimeError("strip() erwartet eine Zeichenkette.", l);
+            return pyStr(stripText(str, chars.value), l);
+          },
+        };
       case "split":
         return {
           kind: "builtin",
           name: "str.split",
-          call: (args, _k, _v, l) => {
-            const parts =
-              args.length === 0 || args[0]!.kind === "none"
-                ? str.trim().length === 0
-                  ? []
-                  : str.trim().split(/\s+/)
-                : str.split(args[0]!.kind === "str" ? args[0]!.value : formatPyValue(args[0]!));
+          signature: takes(0, 2, { sep: 0, maxsplit: 1 }),
+          call: ([separator = PY_NONE, limit = pyInt(-1)], _k, _v, l) => {
+            if (separator.kind !== "none" && (separator.kind !== "str" || separator.value === "")) {
+              throw new PyRuntimeError("split() erwartet ein Trennzeichen, das nicht leer ist.", l);
+            }
+            const parts = splitText(
+              str,
+              separator.kind === "none" ? null : separator.value,
+              toIndex(limit, l, "maxsplit"),
+            );
             if (parts.length > MAX_COLLECTION_SIZE) {
               throw new PyRuntimeLimitError("memory_limit", `Liste überschreitet ${MAX_COLLECTION_SIZE} Elemente.`, l);
             }
@@ -1764,6 +2126,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "str.join",
+          signature: takes(1),
           call: (args, _k, _v, l) => {
             const items = materializeIterable(args[0] ?? PY_NONE, l);
             const strs: string[] = [];
@@ -1797,90 +2160,59 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "str.replace",
-          call: (args, _k, _v, l) => {
-            if (args.length < 2 || args[0]!.kind !== "str" || args[1]!.kind !== "str") {
+          signature: takes(2, 3, { count: 2 }),
+          call: ([oldText, newText, count = pyInt(-1)], _k, _v, l) => {
+            if (oldText?.kind !== "str" || newText?.kind !== "str") {
               throw new PyRuntimeError("replace(alt, neu) erwartet zwei Zeichenketten.", l);
             }
-            const oldStr = args[0]!.value;
-            const newStr = args[1]!.value;
-            if (oldStr.length === 0) {
-              const projected = str.length + (str.length + 1) * newStr.length;
-              if (projected > MAX_STRING_LENGTH) {
-                throw new PyRuntimeLimitError(
-                  "memory_limit",
-                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-                  l,
-                );
-              }
-              let out = newStr;
-              for (let i = 0; i < str.length; i++) {
-                out += str[i]! + newStr;
-              }
-              return pyStr(out, l);
+            const parts = splitForReplace(str, oldText.value, toIndex(count, l, "Anzahl"));
+            const replaced = parts.length - 1;
+            if (str.length + replaced * (newText.value.length - oldText.value.length) > MAX_STRING_LENGTH) {
+              throw new PyRuntimeLimitError(
+                "memory_limit",
+                `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
+                l,
+              );
             }
-            const parts: string[] = [];
-            let resultLen = 0;
-            let pos = 0;
-            while (true) {
-              const idx = str.indexOf(oldStr, pos);
-              if (idx === -1) {
-                const tail = str.slice(pos);
-                resultLen += tail.length;
-                if (resultLen > MAX_STRING_LENGTH) {
-                  throw new PyRuntimeLimitError(
-                    "memory_limit",
-                    `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-                    l,
-                  );
-                }
-                parts.push(tail);
-                break;
-              }
-              const chunk = str.slice(pos, idx);
-              resultLen += chunk.length + newStr.length;
-              if (resultLen > MAX_STRING_LENGTH) {
-                throw new PyRuntimeLimitError(
-                  "memory_limit",
-                  `Zeichenkettenlimit (${MAX_STRING_LENGTH} Zeichen) überschritten.`,
-                  l,
-                );
-              }
-              parts.push(chunk, newStr);
-              pos = idx + oldStr.length;
-            }
-            return pyStr(parts.join(""), l);
+            return pyStr(parts.join(newText.value), l);
           },
         };
       case "startswith":
-        return {
-          kind: "builtin",
-          name: "str.startswith",
-          call: (args, _k, _v, l) => {
-            if (args[0]?.kind !== "str") throw new PyRuntimeError("startswith() erwartet eine Zeichenkette.", l);
-            return pyBool(str.startsWith(args[0].value));
-          },
-        };
+        return this.searchMethod(str, attr, (part, wanted) => pyBool(part?.startsWith(wanted) ?? false));
       case "endswith":
-        return {
-          kind: "builtin",
-          name: "str.endswith",
-          call: (args, _k, _v, l) => {
-            if (args[0]?.kind !== "str") throw new PyRuntimeError("endswith() erwartet eine Zeichenkette.", l);
-            return pyBool(str.endsWith(args[0].value));
-          },
-        };
+        return this.searchMethod(str, attr, (part, wanted) => pyBool(part?.endsWith(wanted) ?? false));
       case "find":
-        return {
-          kind: "builtin",
-          name: "str.find",
-          call: (args, _k, _v, l) => {
-            if (args[0]?.kind !== "str") throw new PyRuntimeError("find() erwartet eine Zeichenkette.", l);
-            return pyInt(str.indexOf(args[0].value));
-          },
-        };
+        return this.searchMethod(str, attr, (part, wanted, offset) => {
+          const found = part?.indexOf(wanted) ?? -1;
+          return pyInt(found === -1 ? -1 : offset + found);
+        });
       default:
         return undefined;
     }
+  }
+
+  /** `text.find(wanted, start, end)` and its relatives; `part` is `null` if the range is empty. */
+  private searchMethod(
+    str: string,
+    name: string,
+    search: (part: string | null, wanted: string, offset: number) => PyValue,
+  ): PyValue {
+    return {
+      kind: "builtin",
+      name: `str.${name}`,
+      signature: takes(1, 3),
+      call: ([wanted, start, end], _k, _v, l) => {
+        if (wanted?.kind !== "str") {
+          throw new PyRuntimeError(`${name}() erwartet eine Zeichenkette.`, l);
+        }
+        const range = searchRange(
+          str,
+          toOptionalIndex(start, l, "Start"),
+          toOptionalIndex(end, l, "Ende"),
+        );
+        return search(range?.part ?? null, wanted.value, range?.offset ?? 0);
+      },
+    };
   }
 
   private getListMethod(items: PyValue[], attr: string): PyValue | undefined {
@@ -1889,6 +2221,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.append",
+          signature: takes(1),
           call: (args, _k, _v, l) => {
             if (items.length >= MAX_COLLECTION_SIZE) {
               throw new PyRuntimeLimitError("memory_limit", `Liste überschreitet ${MAX_COLLECTION_SIZE} Elemente.`, l);
@@ -1901,10 +2234,11 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.pop",
+          signature: takes(0, 1),
           call: (args, _k, _v, l) => {
             if (items.length === 0) throw new PyRuntimeError("pop() auf leerer Liste.", l);
             if (args.length === 0) return items.pop()!;
-            let idx = toInt(args[0]!, l, "Index");
+            let idx = toIndex(args[0]!, l, "Index");
             if (idx < 0) idx += items.length;
             if (idx < 0 || idx >= items.length) throw new PyRuntimeError("Listen-Index außerhalb des Bereichs.", l);
             return items.splice(idx, 1)[0]!;
@@ -1914,6 +2248,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.extend",
+          signature: takes(1),
           call: (args, _k, _v, l) => {
             const extra = materializeIterable(args[0] ?? PY_NONE, l);
             if (items.length + extra.length > MAX_COLLECTION_SIZE) {
@@ -1927,6 +2262,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.clear",
+          signature: takes(0),
           call: () => {
             items.length = 0;
             return PY_NONE;
@@ -1936,12 +2272,14 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.copy",
+          signature: takes(0),
           call: () => ({ kind: "list", items: items.slice() }),
         };
       case "reverse":
         return {
           kind: "builtin",
           name: "list.reverse",
+          signature: takes(0),
           call: () => {
             items.reverse();
             return PY_NONE;
@@ -1951,10 +2289,21 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "list.sort",
-          call: (_args, kwargs, _v, l) => {
-            const rev = kwargs.get("reverse");
-            const desc = rev !== undefined && isTruthy(rev);
-            items.sort((a, b) => (desc ? -1 : 1) * pyCompareOrder(a, b, l));
+          signature: takes(0, 0, { key: null, reverse: null }),
+          call: (_args, kwargs, vm, l) => {
+            // As in Python, the list is empty while `key` runs.
+            let values = items.splice(0);
+            let changed = false;
+            try {
+              values = vm.sortValues(values, kwargs, l);
+            } finally {
+              changed = items.length > 0;
+              items.length = 0;
+              for (const value of values) items.push(value);
+            }
+            if (changed) {
+              throw new PyRuntimeError("Die Liste wurde verändert, während sort() sie sortiert.", l);
+            }
             return PY_NONE;
           },
         };
@@ -1972,18 +2321,21 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "dict.keys",
+          signature: takes(0),
           call: () => ({ kind: "list", items: Array.from(entries.values(), (e) => e.key) }),
         };
       case "values":
         return {
           kind: "builtin",
           name: "dict.values",
+          signature: takes(0),
           call: () => ({ kind: "list", items: Array.from(entries.values(), (e) => e.value) }),
         };
       case "items":
         return {
           kind: "builtin",
           name: "dict.items",
+          signature: takes(0),
           call: () => ({
             kind: "list",
             items: Array.from(entries.values(), (e) => ({ kind: "tuple", items: [e.key, e.value] })),
@@ -1993,6 +2345,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "dict.get",
+          signature: takes(1, 2),
           call: (args, _k, _v, l) => {
             const key = args[0] ?? PY_NONE;
             const found = entries.get(dictKeyString(key, l));
@@ -2003,6 +2356,7 @@ class PythonVm {
         return {
           kind: "builtin",
           name: "dict.pop",
+          signature: takes(1, 2),
           call: (args, _k, _v, l) => {
             const key = args[0] ?? PY_NONE;
             const k = dictKeyString(key, l);
@@ -2012,13 +2366,14 @@ class PythonVm {
               return found.value;
             }
             if (args.length >= 2) return args[1]!;
-            throw new PyRuntimeError(`Schlüssel ${formatPyValue(key, true)} nicht im Wörterbuch.`, l);
+            throw new PyRuntimeError(`Schlüssel ${formatPyValue(key, l, true, PREVIEW_CHARS, PREVIEW)} nicht im Wörterbuch.`, l);
           },
         };
       case "clear":
         return {
           kind: "builtin",
           name: "dict.clear",
+          signature: takes(0),
           call: () => {
             entries.clear();
             return PY_NONE;
@@ -2031,57 +2386,62 @@ class PythonVm {
 
   private createBuiltins(): Map<string, PyValue> {
     const map = new Map<string, PyValue>();
-    const def = (name: string, call: PyBuiltinHandler) => {
-      map.set(name, { kind: "builtin", name, call });
+    const def = (name: string, signature: BuiltinSignature, call: PyBuiltinHandler) => {
+      map.set(name, { kind: "builtin", name, signature, call });
     };
 
-    def("print", (args, kwargs, vm, line) => {
-      const sepVal = kwargs.get("sep");
-      const endVal = kwargs.get("end");
-      const sep = sepVal !== undefined && sepVal.kind === "str" ? sepVal.value : " ";
-      const end = endVal !== undefined && endVal.kind === "str" ? endVal.value : "\n";
-      const text = args.map((a) => formatPyValue(a, false)).join(sep) + end;
-      vm.appendStdout(text, line);
+    // The output is always visible at once, so `flush` needs no work.
+    const printSignature = takes(0, Infinity, { sep: null, end: null, flush: null });
+    def("print", printSignature, (args, kwargs, vm, line) => {
+      const textOption = (name: string, standard: string): string => {
+        const value = kwargs.get(name) ?? PY_NONE;
+        if (value.kind === "none") return standard;
+        if (value.kind === "str") return value.value;
+        throw new PyRuntimeError(
+          `print() erwartet für '${name}' eine Zeichenkette, aber Typ '${pyTypeName(value)}' erhalten.`,
+          line,
+        );
+      };
+      const sep = textOption("sep", " ");
+      const end = textOption("end", "\n");
+      let text = "";
+      for (let i = 0; i < args.length && text.length <= MAX_STDOUT_BYTES; i++) {
+        text += (i > 0 ? sep : "") + formatPyValue(args[i]!, line, false, MAX_STDOUT_BYTES);
+      }
+      vm.appendStdout(text + end, line);
       return PY_NONE;
     });
 
-    def("input", (args, kwargs, vm, line) => {
-      if (args.length > 1 || kwargs.size > 0) {
-        throw new PyRuntimeError("input() erwartet höchstens 1 Argument.", line);
-      }
-      const prompt = args.length === 1 ? formatPyValue(args[0]!, false) : "";
+    def("input", takes(0, 1), (args, _k, vm, line) => {
+      const prompt = args.length === 1 ? formatPyValue(args[0]!, line, false, MAX_STDOUT_BYTES) : "";
       if (prompt.length > 0) {
         vm.appendStdout(prompt, line);
       }
       return vm.readStdinLine(prompt, line);
     });
 
-    def("range", (args, _k, _vm, line) => {
+    def("range", takes(1, 3), (args, _k, _vm, line) => {
       if (args.length === 1) {
-        return createRangeValue(0, toInt(args[0]!, line, "range-Ende"), 1, line);
+        return createRangeValue(0, toIndex(args[0]!, line, "range-Ende"), 1, line);
       }
       if (args.length === 2) {
         return createRangeValue(
-          toInt(args[0]!, line, "range-Start"),
-          toInt(args[1]!, line, "range-Ende"),
+          toIndex(args[0]!, line, "range-Start"),
+          toIndex(args[1]!, line, "range-Ende"),
           1,
           line,
         );
       }
-      if (args.length === 3) {
-        return createRangeValue(
-          toInt(args[0]!, line, "range-Start"),
-          toInt(args[1]!, line, "range-Ende"),
-          toInt(args[2]!, line, "range-Schrittweite"),
-          line,
-        );
-      }
-      throw new PyRuntimeError("range() erwartet 1 bis 3 Argumente.", line);
+      return createRangeValue(
+        toIndex(args[0]!, line, "range-Start"),
+        toIndex(args[1]!, line, "range-Ende"),
+        toIndex(args[2]!, line, "range-Schrittweite"),
+        line,
+      );
     });
 
-    def("len", (args, _k, _vm, line) => {
-      const obj = args[0];
-      if (!obj) throw new PyRuntimeError("len() erwartet genau 1 Argument.", line);
+    def("len", takes(1), (args, _k, _vm, line) => {
+      const obj = args[0]!;
       if (obj.kind === "list" || obj.kind === "tuple") return pyInt(obj.items.length);
       if (obj.kind === "str") return pyInt(obj.value.length);
       if (obj.kind === "dict") return pyInt(obj.entries.size);
@@ -2089,35 +2449,17 @@ class PythonVm {
       throw new PyRuntimeError(`Objekt vom Typ '${pyTypeName(obj)}' hat keine Länge.`, line);
     });
 
-    def("abs", (args, _k, _vm, line) => {
-      const v = args[0];
-      if (!v) throw new PyRuntimeError("abs() erwartet 1 Argument.", line);
+    def("abs", takes(1), (args, _k, _vm, line) => {
+      const v = args[0]!;
       const n = toNumber(v, line);
       return pyNum(Math.abs(n), v.kind === "float");
     });
 
-    def("min", (args, _k, _vm, line) => {
-      const items = args.length === 1 ? materializeIterable(args[0]!, line) : args;
-      if (items.length === 0) throw new PyRuntimeError("min() auf leerer Sequenz.", line);
-      let best = items[0]!;
-      for (let i = 1; i < items.length; i++) {
-        if (pyCompareOrder(items[i]!, best, line) < 0) best = items[i]!;
-      }
-      return best;
-    });
+    const extremeSignature = takes(1, Infinity, { key: null, default: null });
+    def("min", extremeSignature, (args, kwargs, vm, line) => vm.extremeValue("min", -1, args, kwargs, line));
+    def("max", extremeSignature, (args, kwargs, vm, line) => vm.extremeValue("max", 1, args, kwargs, line));
 
-    def("max", (args, _k, _vm, line) => {
-      const items = args.length === 1 ? materializeIterable(args[0]!, line) : args;
-      if (items.length === 0) throw new PyRuntimeError("max() auf leerer Sequenz.", line);
-      let best = items[0]!;
-      for (let i = 1; i < items.length; i++) {
-        if (pyCompareOrder(items[i]!, best, line) > 0) best = items[i]!;
-      }
-      return best;
-    });
-
-    def("sum", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("sum() erwartet mindestens 1 Argument.", line);
+    def("sum", takes(1, 2, { start: 1 }), (args, _k, _vm, line) => {
       const items = materializeIterable(args[0]!, line);
       let acc = args[1] !== undefined ? toNumber(args[1], line) : 0;
       let isFloat = args[1]?.kind === "float";
@@ -2128,27 +2470,32 @@ class PythonVm {
       return pyNum(acc, isFloat);
     });
 
-    def("round", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("round() erwartet mindestens 1 Argument.", line);
+    def("round", takes(1, 2, { number: 0, ndigits: 1 }), (args, _k, _vm, line) => {
       const n = toNumber(args[0]!, line);
       if (args.length === 1 || args[1]!.kind === "none") {
         return pyInt(Math.round(n));
       }
-      const digits = toInt(args[1]!, line, "Nachkommastellen");
+      const digits = toIndex(args[1]!, line, "Zahl der Nachkommastellen");
       const factor = 10 ** digits;
       return pyFloat(Math.round(n * factor) / factor);
     });
 
-    def("int", (args, _k, _vm, line) => {
+    def("int", takes(0, 2, { base: 1 }), (args, _k, _vm, line) => {
       if (args.length === 0) return pyInt(0);
       const v = args[0]!;
+      if (args.length === 2 && v.kind !== "str") {
+        throw new PyRuntimeError("int() mit Basis erwartet eine Zeichenkette.", line);
+      }
       if (v.kind === "int") return v;
       if (v.kind === "float") return pyInt(Math.trunc(v.value));
       if (v.kind === "bool") return pyInt(v.value ? 1 : 0);
       if (v.kind === "str") {
-        const base = args[1] !== undefined ? toInt(args[1], line, "Basis") : 10;
-        const parsed = Number.parseInt(v.value.trim(), base);
-        if (Number.isNaN(parsed)) {
+        const base = args[1] !== undefined ? toIndex(args[1], line, "Basis") : 10;
+        if (base < 2 || base > 36) {
+          throw new PyRuntimeError("Die Basis von int() muss zwischen 2 und 36 liegen.", line);
+        }
+        const parsed = parsePythonInt(v.value, base);
+        if (parsed === null) {
           throw new PyRuntimeError(`Kann '${v.value}' nicht in int umwandeln.`, line);
         }
         return pyInt(parsed);
@@ -2156,14 +2503,14 @@ class PythonVm {
       throw new PyRuntimeError(`int() unterstützt Typ '${pyTypeName(v)}' nicht.`, line);
     });
 
-    def("float", (args, _k, _vm, line) => {
+    def("float", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return pyFloat(0);
       const v = args[0]!;
       if (v.kind === "float" || v.kind === "int") return pyFloat(v.value);
       if (v.kind === "bool") return pyFloat(v.value ? 1 : 0);
       if (v.kind === "str") {
-        const parsed = Number(v.value.trim());
-        if (!Number.isFinite(parsed)) {
+        const parsed = parsePythonFloat(v.value);
+        if (parsed === null) {
           throw new PyRuntimeError(`Kann '${v.value}' nicht in float umwandeln.`, line);
         }
         return pyFloat(parsed);
@@ -2171,31 +2518,43 @@ class PythonVm {
       throw new PyRuntimeError(`float() unterstützt Typ '${pyTypeName(v)}' nicht.`, line);
     });
 
-    def("str", (args, _k, _vm, line) => {
+    def("str", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "str", value: "" };
-      return pyStr(formatPyValue(args[0]!, false), line);
+      return pyStr(formatPyValue(args[0]!, line), line);
     });
 
-    def("bool", (args) => {
+    def("bool", takes(0, 1), (args) => {
       if (args.length === 0) return PY_FALSE;
       return pyBool(isTruthy(args[0]!));
     });
 
-    def("list", (args, _k, _vm, line) => {
+    def("list", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "list", items: [] };
       return { kind: "list", items: materializeIterable(args[0]!, line) };
     });
 
-    def("tuple", (args, _k, _vm, line) => {
+    def("tuple", takes(0, 1), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "tuple", items: [] };
       return { kind: "tuple", items: materializeIterable(args[0]!, line) };
     });
 
-    def("dict", (args, kwargs, _vm, line) => {
+    def("dict", takes(0, 1, "any"), (args, kwargs, _vm, line) => {
       const entries = new Map<string, { key: PyValue; value: PyValue }>();
-      if (args.length > 0 && args[0]!.kind === "dict") {
-        for (const [k, v] of args[0]!.entries) {
+      const source = args[0];
+      if (source?.kind === "dict") {
+        for (const [k, v] of source.entries) {
           entries.set(k, { key: v.key, value: v.value });
+        }
+      } else if (source !== undefined) {
+        for (const pair of materializeIterable(source, line)) {
+          const items = materializeIterable(pair, line);
+          if (items.length !== 2) {
+            throw new PyRuntimeError(
+              `dict() erwartet Paare aus Schlüssel und Wert, aber ein Eintrag hat die Länge ${items.length}.`,
+              line,
+            );
+          }
+          entries.set(dictKeyString(items[0]!, line), { key: items[0]!, value: items[1]! });
         }
       }
       for (const [k, v] of kwargs) {
@@ -2205,25 +2564,19 @@ class PythonVm {
       return { kind: "dict", entries };
     });
 
-    def("sorted", (args, kwargs, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("sorted() erwartet 1 Argument.", line);
-      const items = materializeIterable(args[0]!, line);
-      const rev = kwargs.get("reverse");
-      const desc = rev !== undefined && isTruthy(rev);
-      items.sort((a, b) => (desc ? -1 : 1) * pyCompareOrder(a, b, line));
-      return { kind: "list", items };
-    });
+    def("sorted", takes(1, 1, { key: null, reverse: null }), (args, kwargs, vm, line) => ({
+      kind: "list",
+      items: vm.sortValues(materializeIterable(args[0]!, line), kwargs, line),
+    }));
 
-    def("reversed", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("reversed() erwartet 1 Argument.", line);
+    def("reversed", takes(1), (args, _k, _vm, line) => {
       const items = materializeIterable(args[0]!, line);
       items.reverse();
       return { kind: "list", items };
     });
 
-    def("enumerate", (args, _k, _vm, line) => {
-      if (args.length < 1) throw new PyRuntimeError("enumerate() erwartet mindestens 1 Argument.", line);
-      const start = args[1] !== undefined ? toInt(args[1], line, "Startwert") : 0;
+    def("enumerate", takes(1, 2, { iterable: 0, start: 1 }), (args, _k, _vm, line) => {
+      const start = args[1] !== undefined ? toIndex(args[1], line, "Startwert") : 0;
       const items = materializeIterable(args[0]!, line);
       return {
         kind: "list",
@@ -2231,7 +2584,7 @@ class PythonVm {
       };
     });
 
-    def("zip", (args, _k, _vm, line) => {
+    def("zip", takes(0, Infinity), (args, _k, _vm, line) => {
       if (args.length === 0) return { kind: "list", items: [] };
       const lists = args.map((a) => materializeIterable(a, line));
       const minLen = Math.min(...lists.map((l) => l.length));
@@ -2242,15 +2595,15 @@ class PythonVm {
       return { kind: "list", items: out };
     });
 
-    def("chr", (args, _k, _vm, line) => {
-      const code = toInt(args[0] ?? PY_NONE, line, "Zeichencode");
+    def("chr", takes(1), (args, _k, _vm, line) => {
+      const code = toIndex(args[0]!, line, "Zeichencode");
       if (code < 0 || code > 0x10ffff) {
         throw new PyRuntimeError(`chr() Argument ${code} außerhalb des Unicode-Bereichs.`, line);
       }
       return { kind: "str", value: String.fromCodePoint(code) };
     });
 
-    def("ord", (args, _k, _vm, line) => {
+    def("ord", takes(1), (args, _k, _vm, line) => {
       const s = args[0];
       if (s?.kind !== "str" || Array.from(s.value).length !== 1) {
         throw new PyRuntimeError("ord() erwartet genau ein Zeichen.", line);
@@ -2258,11 +2611,10 @@ class PythonVm {
       return pyInt(s.value.codePointAt(0)!);
     });
 
-    def("type", (args, _k, _vm, line) => {
-      const v = args[0];
-      if (!v) throw new PyRuntimeError("type() erwartet 1 Argument.", line);
-      return { kind: "str", value: `<class '${pyTypeName(v)}'>` };
-    });
+    def("type", takes(1), (args) => ({
+      kind: "str",
+      value: `<class '${pyTypeName(args[0]!)}'>`,
+    }));
 
     return map;
   }
@@ -2307,6 +2659,7 @@ class PythonVm {
       members.set(name, {
         kind: "builtin",
         name: `math.${name}`,
+        signature: takes(1),
         call: (args, _k, _vm, l) => {
           const x = toNumber(args[0] ?? PY_NONE, l, `Argument für math.${name}`);
           const res = fn(x);
@@ -2332,6 +2685,7 @@ class PythonVm {
     members.set("log", {
       kind: "builtin",
       name: "math.log",
+      signature: takes(1, 2),
       call: (args, _k, _vm, l) => {
         const x = toNumber(args[0] ?? PY_NONE, l);
         const res = args[1] !== undefined ? Math.log(x) / Math.log(toNumber(args[1], l)) : Math.log(x);
@@ -2342,11 +2696,13 @@ class PythonVm {
     members.set("atan2", {
       kind: "builtin",
       name: "math.atan2",
+      signature: takes(2),
       call: (args, _k, _vm, l) => pyFloat(Math.atan2(toNumber(args[0] ?? PY_NONE, l), toNumber(args[1] ?? PY_NONE, l))),
     });
     members.set("pow", {
       kind: "builtin",
       name: "math.pow",
+      signature: takes(2),
       call: (args, _k, _vm, l) => {
         const res = Math.pow(toNumber(args[0] ?? PY_NONE, l), toNumber(args[1] ?? PY_NONE, l));
         if (!Number.isFinite(res)) throw new PyRuntimeError("Überlauf in math.pow().", l);
@@ -2373,6 +2729,51 @@ class PythonVm {
     };
     members.set("Color", colorObj);
 
+    // Conversions the blocks do silently; the code generated from blocks needs them (blocks/xray.ts).
+    const defineConversion = (
+      name: string,
+      arity: number,
+      convert: (args: readonly PyValue[], line: number) => PyValue,
+    ): void => {
+      members.set(name, {
+        kind: "builtin",
+        name,
+        call: (args, _k, _vm, line) => {
+          if (args.length !== arity) {
+            throw new PyRuntimeError(
+              `${name}() erwartet ${arity} ${arity === 1 ? "Argument" : "Argumente"}, aber ${args.length} erhalten.`,
+              line,
+            );
+          }
+          return convert(args, line);
+        },
+      });
+    };
+    const asText = (value: PyValue, line: number): PyValue => ({ kind: "str", value: formatPyValue(value, line) });
+    defineConversion("add", 2, ([a, b], line) =>
+      a!.kind === "str" || b!.kind === "str"
+        ? this.applyBinaryOp("+", asText(a!, line), asText(b!, line), line)
+        : this.applyBinaryOp("+", a!, b!, line),
+    );
+    defineConversion("to_number", 1, ([value], line) => {
+      if (value!.kind === "str") {
+        const parsed = Number(value!.value);
+        return pyNum(Number.isFinite(parsed) ? parsed : 0);
+      }
+      if (!isNumeric(value!)) {
+        throw new PyRuntimeError(
+          `to_number() kann den Typ '${pyTypeName(value!)}' nicht in eine Zahl umwandeln.`,
+          line,
+        );
+      }
+      return value!.kind === "bool" ? pyInt(value!.value ? 1 : 0) : value!;
+    });
+    defineConversion("is_true", 1, ([value]) =>
+      pyBool(
+        value!.kind === "str" ? !["", "0", "false"].includes(value!.value) : isTruthy(value!),
+      ),
+    );
+
     // Turtle constructor
     const turtleCtor: PyValue = {
       kind: "builtin",
@@ -2380,15 +2781,7 @@ class PythonVm {
       call: (_args, kwargs, vm) => {
         const width = kwargs.has("width") ? toNumber(kwargs.get("width")!, vm.currentLine) : 800;
         const height = kwargs.has("height") ? toNumber(kwargs.get("height")!, vm.currentLine) : 600;
-        const engine = new TurtleEngine({
-          width,
-          height,
-          onBatch: (pkt) => vm.recordStagePacket(pkt),
-        });
-        vm.registerFlushHook(() => {
-          engine.flush();
-        });
-        return vm.wrapTurtle(engine);
+        return vm.createTurtle(width, height);
       },
     };
     members.set("Turtle", turtleCtor);
@@ -2400,22 +2793,20 @@ class PythonVm {
       call: (args, kwargs, vm, line) => {
         const w = toInt(args[0] ?? kwargs.get("width") ?? pyInt(32), line, "Breite");
         const h = toInt(args[1] ?? kwargs.get("height") ?? pyInt(32), line, "Höhe");
+        let engine: PixelCanvasEngine;
         try {
-          const engine = new PixelCanvasEngine(w, h, {
+          engine = new PixelCanvasEngine(w, h, {
             onBatch: (pkt) => vm.recordStagePacket(pkt),
           });
-          vm.registerFlushHook(() => {
-            if (engine.hasDirtyRect) {
-              engine.flush();
-            }
-          });
-          return vm.wrapPixelCanvas(engine);
         } catch (err) {
           throw new PyRuntimeError(
             err instanceof Error ? err.message : "Ungültige PixelCanvas-Größe.",
             line,
           );
         }
+        vm.reserveStageMemory(STAGE_OBJECT_BYTES + engine.data.byteLength, line);
+        vm.registerFlushHook(() => vm.flushPixels(engine));
+        return vm.wrapPixelCanvas(engine);
       },
     };
     members.set("PixelCanvas", pixelCtor);
@@ -2428,10 +2819,14 @@ class PythonVm {
         const titleVal = kwargs.get("title") ?? args[0];
         const xLabelVal = kwargs.get("x_label") ?? args[1];
         const yLabelVal = kwargs.get("y_label") ?? args[2];
+        const title = plotText(titleVal, line);
+        const xLabel = plotText(xLabelVal, line);
+        const yLabel = plotText(yLabelVal, line);
+        vm.reserveStageMemory(STAGE_OBJECT_BYTES + textBytes(title, xLabel, yLabel), line);
         const engine = new PlotEngine({
-          ...(titleVal !== undefined && titleVal.kind === "str" ? { title: titleVal.value } : {}),
-          ...(xLabelVal !== undefined && xLabelVal.kind === "str" ? { xLabel: xLabelVal.value } : {}),
-          ...(yLabelVal !== undefined && yLabelVal.kind === "str" ? { yLabel: yLabelVal.value } : {}),
+          ...(title !== undefined ? { title } : {}),
+          ...(xLabel !== undefined ? { xLabel } : {}),
+          ...(yLabel !== undefined ? { yLabel } : {}),
           ...(kwargs.has("width") ? { width: toNumber(kwargs.get("width")!, line) } : {}),
           ...(kwargs.has("height") ? { height: toNumber(kwargs.get("height")!, line) } : {}),
           onBatch: (pkt) => vm.recordStagePacket(pkt),
@@ -2449,18 +2844,66 @@ class PythonVm {
       call: (args, kwargs, vm, line) => {
         const cols = args[0] !== undefined ? toInt(args[0], line, "Spalten") : kwargs.has("cols") ? toInt(kwargs.get("cols")!, line, "Spalten") : 6;
         const rows = args[1] !== undefined ? toInt(args[1], line, "Zeilen") : kwargs.has("rows") ? toInt(kwargs.get("rows")!, line, "Zeilen") : 5;
-        const engine = new GridWorldEngine(createDefaultGridDoc(cols, rows), {
-          onBatch: (pkt) => vm.recordStagePacket(pkt),
-        });
-        vm.registerFlushHook(() => {
-          engine.flush();
-        });
-        return vm.wrapGridWorld(engine);
+        return vm.createGridWorld(createDefaultGridDoc(cols, rows));
       },
+      attrs: new Map([
+        [
+          "load",
+          {
+            kind: "builtin",
+            name: "GridWorld.load",
+            call: (args, _k, vm, line) => vm.createGridWorld(vm.readGridLevel(args[0], line)),
+          },
+        ],
+      ]),
     };
     members.set("GridWorld", gridCtor);
 
     return { kind: "module", name: moduleName, members };
+  }
+
+  private createGridWorld(doc: GridWorldDocument): PyNativeVal {
+    const cellsAndItems = doc.cells.reduce((sum, cell) => sum + 1 + (cell.items ?? 0), 0);
+    this.reserveStageMemory(
+      STAGE_OBJECT_BYTES + cellsAndItems * GRID_CELL_BYTES + textBytes(JSON.stringify(doc)),
+      this.currentLine,
+    );
+    const engine = new GridWorldEngine(doc, {
+      onBatch: (pkt) => this.recordStagePacket(pkt),
+    });
+    this.registerFlushHook(() => {
+      engine.flush();
+    });
+    return this.wrapGridWorld(engine);
+  }
+
+  private readGridLevel(pathVal: PyValue | undefined, line: number): GridWorldDocument {
+    if (pathVal?.kind !== "str") {
+      throw new PyRuntimeError(
+        'GridWorld.load() erwartet einen Dateinamen in Anführungszeichen, z. B. "level.grid.json".',
+        line,
+      );
+    }
+    const path = pathVal.value;
+    if (!Object.hasOwn(this.files, path)) {
+      const available = Object.keys(this.files);
+      throw new PyRuntimeError(
+        `Die Datei „${path}“ wurde nicht gefunden. ${
+          available.length > 0
+            ? `Vorhanden: ${available.slice(0, 8).join(", ")}.`
+            : "Zu diesem Programm gehören keine weiteren Dateien."
+        }`,
+        line,
+      );
+    }
+    try {
+      return parseGridWorldV1(this.files[path]);
+    } catch {
+      throw new PyRuntimeError(
+        `Die Datei „${path}“ enthält keine gültige Gitterwelt. Prüfe Größe, Felder und Startposition des Roboters.`,
+        line,
+      );
+    }
   }
 
   private wrapTurtle(engine: TurtleEngine): PyNativeVal {
@@ -2584,27 +3027,48 @@ class PythonVm {
               return selfObj;
             });
           case "fill":
-            return m("fill", () => ({
-              kind: "native",
-              typeName: "TurtleFillContext",
-              getAttr: (a) => {
-                if (a === "__enter__") {
-                  return m("__enter__", (_a2, _k2, _vm2, l2) => {
-                    anchor(l2);
-                    engine.beginFill();
-                    return selfObj;
-                  });
-                }
-                if (a === "__exit__") {
-                  return m("__exit__", (_a2, _k2, _vm2, l2) => {
-                    anchor(l2);
-                    engine.endFill();
-                    return PY_NONE;
-                  });
-                }
-                return undefined;
-              },
-            }));
+            // `with t.fill("blue"):` draws and fills in that colour, then restores the pen colour.
+            return m("fill", (args, kwargs, _vm, line) => {
+              const unknown = [...kwargs.keys()].find((name) => name !== "color");
+              if (unknown !== undefined) {
+                throw new PyRuntimeError(
+                  `fill() kennt das Argument '${unknown}' nicht. Erlaubt ist nur 'color'.`,
+                  line,
+                );
+              }
+              if (args.length + kwargs.size > 1) {
+                throw new PyRuntimeError("fill() erwartet höchstens eine Farbe.", line);
+              }
+              const color = args[0] ?? kwargs.get("color");
+              if (color !== undefined && color.kind !== "str") {
+                throw new PyRuntimeError("fill() erwartet einen Farbnamen oder Hex-Wert.", line);
+              }
+              let previousColor = engine.penColor;
+              return {
+                kind: "native",
+                typeName: TURTLE_FILL_CONTEXT,
+                getAttr: (a) => {
+                  if (a === "__enter__") {
+                    return m("__enter__", (_a2, _k2, _vm2, l2) => {
+                      anchor(l2);
+                      previousColor = engine.penColor;
+                      if (color !== undefined) engine.setColor(color.value);
+                      engine.beginFill();
+                      return selfObj;
+                    });
+                  }
+                  if (a === "__exit__") {
+                    return m("__exit__", (_a2, _k2, _vm2, l2) => {
+                      anchor(l2);
+                      engine.endFill();
+                      if (color !== undefined) engine.setColor(previousColor);
+                      return PY_NONE;
+                    });
+                  }
+                  return undefined;
+                },
+              };
+            });
           case "dot":
             return m("dot", (args, _k, _vm, line) => {
               anchor(line);
@@ -2629,8 +3093,10 @@ class PythonVm {
           case "write":
             return m("write", (args, _k, _vm, line) => {
               anchor(line);
-              const text = formatPyValue(args[0] ?? PY_NONE, false);
+              const text = formatPyValue(args[0] ?? PY_NONE, line);
+              pyStr(text, line);
               const sz = args[1] !== undefined ? toNumber(args[1], line, "Schriftgröße") : 16;
+              this.reserveStageMemory(textBytes(text), line);
               engine.write(text, sz);
               return selfObj;
             });
@@ -2652,7 +3118,7 @@ class PythonVm {
             return m("get_heading", () => pyFloat(engine.heading));
           case "flush":
             return m("flush", () => {
-              engine.flush();
+              this.flushTurtles();
               return PY_NONE;
             });
           default:
@@ -2766,7 +3232,7 @@ class PythonVm {
             });
           case "flush":
             return m("flush", () => {
-              engine.flush();
+              this.flushPixels(engine);
               return PY_NONE;
             });
           default:
@@ -2777,6 +3243,24 @@ class PythonVm {
   }
 
   private wrapPlot(engine: PlotEngine): PyNativeVal {
+    let seriesCount = 0;
+    /** The stage shows only so many series; this also limits the size of a picture. */
+    const reserveSeries = (points: number, label: PyValue | undefined, line: number): void => {
+      if (++seriesCount > MAX_PLOT_SERIES) {
+        throw new PyRuntimeLimitError(
+          "stage_limit",
+          `Ein Diagramm kann höchstens ${MAX_PLOT_SERIES} Datenreihen zeigen. Vielleicht enthält das Programm eine Endlosschleife.`,
+          line,
+        );
+      }
+      const text = plotText(label, line);
+      this.reserveStageMemory(RECORD_BYTES + points * PLOT_POINT_BYTES + textBytes(text), line);
+    };
+    const drawSvg = (line: number): string => {
+      const svg = engine.toSvg();
+      this.reserveStageMemory(textBytes(svg), line);
+      return svg;
+    };
     const toNumberArray = (val: PyValue, line: number): number[] =>
       materializeIterable(val, line).map((item) => toNumber(item, line, "Datenwert"));
 
@@ -2798,6 +3282,7 @@ class PythonVm {
               const ys = toNumberArray(args[1] ?? PY_NONE, line);
               const labelVal = kwargs.get("label") ?? args[2];
               const colorVal = kwargs.get("color") ?? args[3];
+              reserveSeries(Math.max(xs.length, ys.length), labelVal, line);
               engine.line(xs, ys, {
                 ...(labelVal !== undefined && labelVal.kind === "str" ? { label: labelVal.value } : {}),
                 ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
@@ -2810,6 +3295,7 @@ class PythonVm {
               const ys = toNumberArray(args[1] ?? PY_NONE, line);
               const labelVal = kwargs.get("label") ?? args[2];
               const colorVal = kwargs.get("color") ?? args[3];
+              reserveSeries(Math.max(xs.length, ys.length), labelVal, line);
               engine.scatter(xs, ys, {
                 ...(labelVal !== undefined && labelVal.kind === "str" ? { label: labelVal.value } : {}),
                 ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
@@ -2822,6 +3308,7 @@ class PythonVm {
               const ys = toNumberArray(args[1] ?? PY_NONE, line);
               const labelVal = kwargs.get("label") ?? args[2];
               const colorVal = kwargs.get("color") ?? args[3];
+              reserveSeries(Math.max(xs.length, ys.length), labelVal, line);
               engine.bar(xs, ys, {
                 ...(labelVal !== undefined && labelVal.kind === "str" ? { label: labelVal.value } : {}),
                 ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
@@ -2843,16 +3330,18 @@ class PythonVm {
               const samples =
                 samplesVal !== undefined ? Math.max(2, Math.min(512, toInt(samplesVal, line, "samples"))) : 120;
 
-              let limitErr: PyRuntimeLimitError | null = null;
+              reserveSeries(samples, labelVal, line);
+              // An ordinary error leaves a gap in the curve; everything else ends the program.
+              const fatal: unknown[] = [];
               engine.plotFunction(
                 (x) => {
-                  if (limitErr !== null) return Number.NaN;
+                  if (fatal.length > 0) return Number.NaN;
                   try {
                     const res = vm.callValue(fnVal, [pyFloat(x)], new Map(), line);
                     return toNumber(res, line);
                   } catch (err) {
-                    if (err instanceof PyRuntimeLimitError) {
-                      limitErr = err;
+                    if (err instanceof PyRuntimeLimitError || !(err instanceof PyRuntimeError)) {
+                      fatal.push(err);
                     }
                     return Number.NaN;
                   }
@@ -2865,18 +3354,18 @@ class PythonVm {
                   ...(colorVal !== undefined && colorVal.kind === "str" ? { color: colorVal.value } : {}),
                 },
               );
-              if (limitErr !== null) throw limitErr;
+              if (fatal.length > 0) throw fatal[0];
               return selfObj;
             });
           case "show":
-            return m("show", (_a, _k, vm) => {
+            return m("show", (_a, _k, vm, line) => {
               engine.commit();
-              const svg = engine.toSvg();
+              const svg = drawSvg(line);
               vm.plotSvg = svg;
               return { kind: "str", value: svg };
             });
           case "to_svg":
-            return m("to_svg", () => ({ kind: "str", value: engine.toSvg() }));
+            return m("to_svg", (_a, _k, _vm, line) => ({ kind: "str", value: drawSvg(line) }));
           default:
             return undefined;
         }
@@ -2901,15 +3390,27 @@ class PythonVm {
         if (attr === "rows") return pyInt(engine.rows);
         switch (attr) {
           case "robot":
-            return m("robot", (args) => {
+            return m("robot", (args, _k, _vm, line) => {
               const id = args[0]?.kind === "str" ? args[0].value : undefined;
-              return this.wrapGridRobot(engine.robot(id));
+              let bot: GridRobot;
+              try {
+                bot = engine.robot(id);
+              } catch {
+                throw new PyRuntimeError(
+                  id === undefined
+                    ? "In dieser Gitterwelt steht kein Roboter."
+                    : `In dieser Gitterwelt gibt es keinen Roboter „${id}“.`,
+                  line,
+                );
+              }
+              return this.wrapGridRobot(bot, engine);
             });
           case "set_tile":
             return m("set_tile", (args, _k, _vm, line) => {
               const x = toInt(args[0] ?? PY_NONE, line, "x");
               const y = toInt(args[1] ?? PY_NONE, line, "y");
               const tile = (args[2]?.kind === "str" ? args[2].value : "floor") as GridTileName;
+              this.reserveStageMemory(textBytes(tile), line);
               engine.setTile(x, y, tile);
               return PY_NONE;
             });
@@ -2924,11 +3425,12 @@ class PythonVm {
             });
           case "set_label":
             return m("set_label", (args, _k, _vm, line) => {
-              engine.setLabel(
-                toInt(args[0] ?? PY_NONE, line, "x"),
-                toInt(args[1] ?? PY_NONE, line, "y"),
-                args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, false),
-              );
+              const x = toInt(args[0] ?? PY_NONE, line, "x");
+              const y = toInt(args[1] ?? PY_NONE, line, "y");
+              const label = args[2]?.kind === "none" ? null : formatPyValue(args[2] ?? PY_NONE, line);
+              if (label !== null) pyStr(label, line);
+              this.reserveStageMemory(textBytes(label ?? undefined), line);
+              engine.setLabel(x, y, label);
               return PY_NONE;
             });
           case "flush":
@@ -2943,11 +3445,14 @@ class PythonVm {
     };
   }
 
-  private wrapGridRobot(bot: GridRobot): PyNativeVal {
+  private wrapGridRobot(bot: GridRobot, engine: GridWorldEngine): PyNativeVal {
     const m = (name: string, fn: PyBuiltinHandler): PyValue => ({
       kind: "builtin",
       name: `GridRobot.${name}`,
-      call: fn,
+      call: (args, kwargs, vm, line) => {
+        engine.setSourceAnchor({ file: this.fileName, line });
+        return fn(args, kwargs, vm, line);
+      },
     });
     return {
       kind: "native",
@@ -2974,18 +3479,58 @@ class PythonVm {
             return m("pick_up", () => pyBool(bot.pickUp()));
           case "put_down":
             return m("put_down", () => pyBool(bot.putDown()));
+          case "mark":
+            return m("mark", () => {
+              bot.mark();
+              return PY_NONE;
+            });
+          case "unmark":
+            return m("unmark", () => {
+              bot.unmark();
+              return PY_NONE;
+            });
           case "is_front_clear":
             return m("is_front_clear", () => pyBool(bot.isFrontClear()));
+          case "is_left_clear":
+            return m("is_left_clear", () => pyBool(bot.isLeftClear()));
+          case "is_right_clear":
+            return m("is_right_clear", () => pyBool(bot.isRightClear()));
           case "is_on_item":
             return m("is_on_item", () => pyBool(bot.isOnItem()));
           case "is_on_goal":
             return m("is_on_goal", () => pyBool(bot.isOnGoal()));
+          case "is_marked":
+            return m("is_marked", () => pyBool(bot.isMarked()));
           default:
             return undefined;
         }
       },
     };
   }
+}
+
+function describeFailure(
+  err: unknown,
+  currentLine: number,
+): { readonly exitStatus: PythonExitStatus; readonly line: number; readonly messageDe: string } {
+  if (err instanceof PyRuntimeError) {
+    return {
+      exitStatus: err instanceof PyRuntimeLimitError ? err.limitKind : "runtime_error",
+      line: err.line,
+      messageDe: err.messageDe,
+    };
+  }
+  if (err instanceof StageCommandLimitError) {
+    return { exitStatus: "stage_limit", line: currentLine, messageDe: err.message };
+  }
+  if (isStackOverflow(err)) {
+    return { exitStatus: "call_depth_exceeded", line: currentLine, messageDe: TOO_DEEP_MESSAGE };
+  }
+  return {
+    exitStatus: "runtime_error",
+    line: currentLine,
+    messageDe: err instanceof Error ? err.message : "Unbekannter Laufzeitfehler.",
+  };
 }
 
 export function runPython(source: string, options: PythonRunOptions = {}): PythonRunResult {
@@ -3026,74 +3571,42 @@ export function runPython(source: string, options: PythonRunOptions = {}): Pytho
     };
   }
 
+  let failure: unknown;
   try {
     vm.executeProgram(program.body);
-    return {
-      exitStatus: "ok",
-      stdout: vm.stdout,
-      diagnostics: [],
-      stepsExecuted: vm.stepsExecuted,
-      trace: vm.trace,
-      stagePackets: vm.stagePackets,
-      plotSvg: vm.plotSvg,
-      finalLocals: vm.snapshotEnv(vm.globalEnv),
-    };
   } catch (err) {
+    failure = err;
+  }
+  try {
     vm.flushAllStages();
-    if (err instanceof PyAwaitingInputSignal) {
-      return {
-        exitStatus: "ok",
-        terminatedReason: "awaiting_input",
-        inputPrompt: err.prompt,
-        stdout: vm.stdout,
-        diagnostics: [],
-        stepsExecuted: vm.stepsExecuted,
-        trace: vm.trace,
-        stagePackets: vm.stagePackets,
-        plotSvg: vm.plotSvg,
-        finalLocals: vm.snapshotEnv(vm.globalEnv),
-      };
-    }
-    if (err instanceof PyRuntimeLimitError) {
-      return {
-        exitStatus: err.limitKind,
-        stdout: vm.stdout,
-        diagnostics: [{ severity: "error", line: err.line, col: 1, messageDe: err.messageDe }],
-        stepsExecuted: vm.stepsExecuted,
-        trace: vm.trace,
-        stagePackets: vm.stagePackets,
-        plotSvg: vm.plotSvg,
-        finalLocals: vm.snapshotEnv(vm.globalEnv),
-      };
-    }
-    if (err instanceof PyRuntimeError) {
-      return {
-        exitStatus: "runtime_error",
-        stdout: vm.stdout,
-        diagnostics: [{ severity: "error", line: err.line, col: 1, messageDe: err.messageDe }],
-        stepsExecuted: vm.stepsExecuted,
-        trace: vm.trace,
-        stagePackets: vm.stagePackets,
-        plotSvg: vm.plotSvg,
-        finalLocals: vm.snapshotEnv(vm.globalEnv),
-      };
-    }
+  } catch (err) {
+    failure ??= err;
+  }
+
+  const outcome = {
+    stdout: vm.stdout,
+    stepsExecuted: vm.stepsExecuted,
+    trace: vm.trace,
+    stagePackets: vm.stagePackets,
+    plotSvg: vm.plotSvg,
+    finalLocals: vm.snapshotEnv(vm.globalEnv),
+  };
+  if (failure === undefined) {
+    return { ...outcome, exitStatus: "ok", diagnostics: [] };
+  }
+  if (failure instanceof PyAwaitingInputSignal) {
     return {
-      exitStatus: "runtime_error",
-      stdout: vm.stdout,
-      diagnostics: [
-        {
-          severity: "error",
-          line: vm.currentLine,
-          col: 1,
-          messageDe: err instanceof Error ? err.message : "Unbekannter Laufzeitfehler.",
-        },
-      ],
-      stepsExecuted: vm.stepsExecuted,
-      trace: vm.trace,
-      stagePackets: vm.stagePackets,
-      plotSvg: vm.plotSvg,
-      finalLocals: vm.snapshotEnv(vm.globalEnv),
+      ...outcome,
+      exitStatus: "ok",
+      terminatedReason: "awaiting_input",
+      inputPrompt: failure.prompt,
+      diagnostics: [],
     };
   }
+  const { exitStatus, line, messageDe } = describeFailure(failure, vm.currentLine);
+  return {
+    ...outcome,
+    exitStatus,
+    diagnostics: [{ severity: "error", line, col: 1, messageDe }],
+  };
 }

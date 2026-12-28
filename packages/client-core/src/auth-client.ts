@@ -5,6 +5,7 @@ import {
   type Principal,
   type TokenExchangeRequest,
   type TokenExchangeResponse,
+  type TokenHandoffRequest,
 } from "@oide/contracts";
 
 /**
@@ -18,7 +19,7 @@ export type FetchLike = (
 
 /**
  * Snapshot of the in-memory authentication state.
- * Never persisted to browser storage (`localStorage`, `sessionStorage`, `IndexedDB`, or cookies).
+ * Never persisted by scripts. Only the server may keep a session, in an `HttpOnly` cookie.
  */
 export interface AuthState {
   readonly status: "anonymous" | "authenticated";
@@ -44,6 +45,11 @@ export interface BuildAuthHeadersOptions {
   readonly includeCsrf?: boolean;
   readonly extra?: Readonly<Record<string, string>>;
 }
+
+const HANDOFF_CODE_BYTES = 24;
+const EXCHANGE_RETRY_DELAY_MS = 1000;
+const LOGOUT_TIMEOUT_MS = 5000;
+const CSRF_RENEWAL_TIMEOUT_MS = 10_000;
 
 /**
  * Typed error raised when an authentication HTTP call fails.
@@ -182,9 +188,8 @@ export class AuthClient {
         ? { exchangeToken: code, deviceKind }
         : { exchangeToken: code };
 
-    const response = await this.fetchImpl(
-      `${this.baseUrl}${OIDE_API_PREFIX}/auth/exchange`,
-      {
+    const requestExchange = () =>
+      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/exchange`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -192,8 +197,14 @@ export class AuthClient {
         },
         credentials: "omit",
         body: JSON.stringify(payload),
-      },
-    );
+      });
+
+    let response = await requestExchange();
+    if (response.status === 401) {
+      // The page that opened this one may still be registering the code (`handOffSession`).
+      await new Promise((resolve) => setTimeout(resolve, EXCHANGE_RETRY_DELAY_MS));
+      response = await requestExchange();
+    }
 
     if (!response.ok) {
       throw new AuthClientError(
@@ -217,17 +228,7 @@ export class AuthClient {
    * Returns `null` and clears RAM state on `401` / `403`.
    */
   async fetchMe(): Promise<AuthMeResponse | null> {
-    const response = await this.fetchImpl(
-      `${this.baseUrl}${OIDE_API_PREFIX}/auth/me`,
-      {
-        method: "GET",
-        headers: this.buildAuthHeaders({
-          includeCsrf: false,
-          extra: { Accept: "application/json" },
-        }),
-        credentials: this.getCredentialsMode(),
-      },
-    );
+    const response = await this.requestMe();
 
     if (response.status === 401 || response.status === 403) {
       this.clearSession();
@@ -249,23 +250,124 @@ export class AuthClient {
     return data;
   }
 
+  private requestMe(signal: AbortSignal | null = null): Promise<Response> {
+    return this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
+      method: "GET",
+      headers: this.buildAuthHeaders({
+        includeCsrf: false,
+        extra: { Accept: "application/json" },
+      }),
+      credentials: this.getCredentialsMode(),
+      signal,
+    });
+  }
+
   /**
-   * Logs out on the server (`POST /api/v2/auth/logout`) and unconditionally wipes
-   * all in-RAM credentials and session metadata.
+   * All tabs share the session cookie, so a new login in another tab outdates the CSRF token here.
+   * Fetches the current one for the same account. Returns whether a request that was refused with
+   * `403` when it carried `refusedToken` is worth sending again.
+   */
+  async renewCsrfToken(refusedToken: string | null): Promise<boolean> {
+    if (this.accessToken !== null || this.csrfToken === null) {
+      return false;
+    }
+    if (this.csrfToken !== refusedToken) {
+      return true;
+    }
+    const response = await this.requestMe(AbortSignal.timeout(CSRF_RENEWAL_TIMEOUT_MS));
+    if (!response.ok) {
+      return false;
+    }
+    const { principal, csrfToken } = (await response.json()) as AuthMeResponse;
+    if (
+      csrfToken === undefined ||
+      csrfToken === refusedToken ||
+      principal.userId !== this.principal?.userId
+    ) {
+      return false;
+    }
+    this.csrfToken = csrfToken;
+    return true;
+  }
+
+  /**
+   * Sends a request again once if it was refused because of an outdated CSRF token.
+   * `send` has to call `buildAuthHeaders` each time.
+   */
+  async sendWithCurrentCsrfToken(send: () => Promise<Response>): Promise<Response> {
+    const { csrfToken } = this;
+    const response = await send();
+    return response.status === 403 && (await this.renewCsrfToken(csrfToken).catch(() => false))
+      ? send()
+      : response;
+  }
+
+  /**
+   * Returns a one-time code that signs the next page in to this session, or `null` if none is needed,
+   * because all pages share the session cookie. The code is there at once, so that a click can open
+   * the page right away; browsers block windows that open later.
+   */
+  handOffSession(): string | null {
+    if (this.accessToken === null) {
+      return null;
+    }
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(HANDOFF_CODE_BYTES));
+    const exchangeToken = btoa(String.fromCharCode(...bytes))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_");
+    const payload: TokenHandoffRequest = { exchangeToken };
+    // If this fails, the next page asks to sign in.
+    void this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/handoff`, {
+      method: "POST",
+      headers: this.buildAuthHeaders({ extra: { "Content-Type": "application/json" } }),
+      credentials: "omit",
+      // The click may replace this page.
+      keepalive: true,
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+    return exchangeToken;
+  }
+
+  /**
+   * Signs this browser out: ends the own session and one that the cookie keeps
+   * (`POST /api/v2/auth/logout`), and unconditionally wipes all in-RAM credentials and session
+   * metadata. Throws if a session may still be valid, because a reload could then sign in again.
    */
   async logout(): Promise<void> {
-    const headers = this.buildAuthHeaders({
-      includeCsrf: true,
-      extra: { Accept: "application/json" },
-    });
-    const credentials = this.getCredentialsMode();
+    // Whoever hands the device on is waiting for the result.
+    const signal = AbortSignal.timeout(LOGOUT_TIMEOUT_MS);
+    const requestLogout = () =>
+      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
+        method: "POST",
+        headers: this.buildAuthHeaders({
+          includeCsrf: true,
+          extra: { Accept: "application/json" },
+        }),
+        credentials: "include",
+        signal,
+      });
 
     try {
-      await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
-        method: "POST",
-        headers,
-        credentials,
-      });
+      let response = await requestLogout();
+      if (response.status === 401 || response.status === 403) {
+        // The own session has ended or another tab signed in again. Whoever it was, this browser is
+        // to be signed out.
+        this.accessToken = null;
+        const me = await this.requestMe(signal);
+        if (me.ok) {
+          this.csrfToken = ((await me.json()) as AuthMeResponse).csrfToken ?? null;
+          response = await requestLogout();
+        } else {
+          response = me;
+        }
+      }
+      if (!response.ok && response.status !== 401) {
+        throw new AuthClientError(
+          `Logout failed with HTTP ${response.status}`,
+          response.status,
+          "logout_failed",
+        );
+      }
     } finally {
       this.clearSession();
     }

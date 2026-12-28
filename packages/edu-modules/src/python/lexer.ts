@@ -30,7 +30,8 @@ export type PythonKeyword =
   | "None"
   | "lambda"
   | "is"
-  | "with";
+  | "with"
+  | "global";
 
 export type PythonTokenKind =
   | PythonKeyword
@@ -139,6 +140,7 @@ const KEYWORDS = new Set<string>([
   "lambda",
   "is",
   "with",
+  "global",
 ]);
 
 function isIdentStart(ch: string): boolean {
@@ -170,8 +172,67 @@ function isHexDigit(ch: string): boolean {
   );
 }
 
+/** Number of hex digits after `\x`, `\u` and `\U` in a string literal. */
+const UNICODE_ESCAPE_DIGITS: ReadonlyMap<string, number> = new Map([
+  ["x", 2],
+  ["u", 4],
+  ["U", 8],
+]);
+
+/** Reads the hex digits of a Unicode escape at `pos`; `null` if it is not a complete escape. */
+function readUnicodeEscape(
+  src: string,
+  pos: number,
+  letter: string,
+): { readonly text: string; readonly length: number } | null {
+  const length = UNICODE_ESCAPE_DIGITS.get(letter);
+  if (length === undefined) return null;
+  const digits = src.slice(pos, pos + length);
+  if (digits.length !== length || ![...digits].every(isHexDigit)) return null;
+  const codePoint = Number.parseInt(digits, 16);
+  return codePoint > 0x10ffff ? null : { text: String.fromCodePoint(codePoint), length };
+}
+
+const SIMPLE_ESCAPES: ReadonlyMap<string, string> = new Map([
+  ["n", "\n"],
+  ["t", "\t"],
+  ["r", "\r"],
+  ["\\", "\\"],
+  ["'", "'"],
+  ['"', '"'],
+  ["0", "\0"],
+  ["\n", ""], // line continuation
+]);
+
+/** Reads the escape sequence that starts with the backslash at `pos`; unknown ones stay as typed. */
+function readEscape(src: string, pos: number): { readonly text: string; readonly length: number } {
+  const next = src[pos + 1] ?? "";
+  const simple = SIMPLE_ESCAPES.get(next);
+  if (simple !== undefined) return { text: simple, length: 2 };
+  const unicode = readUnicodeEscape(src, pos + 2, next);
+  return unicode === null
+    ? { text: `\\${next}`, length: 1 + next.length }
+    : { text: unicode.text, length: 2 + unicode.length };
+}
+
+function resolveEscapes(raw: string): string {
+  let out = "";
+  let pos = 0;
+  while (pos < raw.length) {
+    const escape = raw[pos] === "\\" ? readEscape(raw, pos) : { text: raw[pos]!, length: 1 };
+    out += escape.text;
+    pos += escape.length;
+  }
+  return out;
+}
+
+/**
+ * `raw`: the text between the quotes with its escapes; `keepEscapes` is true for `rf"..."`.
+ * `baseLine` and `baseCol` are the position of its first character.
+ */
 function parseFStringParts(
   raw: string,
+  keepEscapes: boolean,
   baseLine: number,
   baseCol: number,
 ): readonly FStringPart[] {
@@ -179,9 +240,27 @@ function parseFStringParts(
   let textBuf = "";
   let i = 0;
 
+  let measured = 0;
+  let line = baseLine;
+  let col = baseCol;
+  /** Position of `raw[index]` in the program; asked only in ascending order. */
+  const positionOf = (index: number): readonly [line: number, col: number] => {
+    for (; measured < index; measured++) {
+      if (raw[measured] === "\n") {
+        line += 1;
+        col = 1;
+      } else {
+        col += 1;
+      }
+    }
+    return [line, col];
+  };
+
+  const textOf = (part: string): string => (keepEscapes ? part : resolveEscapes(part));
+
   const flushText = () => {
     if (textBuf.length > 0) {
-      parts.push({ kind: "text", value: textBuf });
+      parts.push({ kind: "text", value: textOf(textBuf) });
       textBuf = "";
     }
   };
@@ -197,6 +276,7 @@ function parseFStringParts(
       flushText();
       i += 1;
       const exprStart = i;
+      const startPosition = positionOf(exprStart);
       let depth = 1;
       let inStr: string | null = null;
       let colonPos = -1;
@@ -226,8 +306,7 @@ function parseFStringParts(
             if (c !== "}") {
               throw new PythonSyntaxError(
                 "Ungültige Klammerung im f-String.",
-                baseLine,
-                baseCol + i,
+                ...positionOf(i),
               );
             }
             break;
@@ -240,26 +319,25 @@ function parseFStringParts(
       if (depth !== 0) {
         throw new PythonSyntaxError(
           "Nicht geschlossene '{' im f-String.",
-          baseLine,
-          baseCol + exprStart,
+          ...startPosition,
         );
       }
       const exprEnd = colonPos !== -1 ? colonPos : i;
-      const exprSrc = raw.slice(exprStart, exprEnd).trim();
+      const exprSrc = raw.slice(exprStart, exprEnd).trimStart();
       if (exprSrc.length === 0) {
         throw new PythonSyntaxError(
           "Leerer Ausdruck '{}' im f-String.",
-          baseLine,
-          baseCol + exprStart,
+          ...startPosition,
         );
       }
-      const formatSpec = colonPos !== -1 ? raw.slice(colonPos + 1, i).trim() : undefined;
+      const formatSpec = colonPos !== -1 ? textOf(raw.slice(colonPos + 1, i)).trim() : undefined;
+      const [exprLine, exprCol] = positionOf(exprEnd - exprSrc.length);
       parts.push({
         kind: "expr",
         source: exprSrc,
         ...(formatSpec !== undefined && formatSpec.length > 0 ? { formatSpec } : {}),
-        line: baseLine,
-        col: baseCol + exprStart,
+        line: exprLine,
+        col: exprCol,
       });
       i += 1; // skip closing '}'
       continue;
@@ -272,8 +350,7 @@ function parseFStringParts(
       }
       throw new PythonSyntaxError(
         "Einzelne '}' im f-String nicht erlaubt (verwende '}}').",
-        baseLine,
-        baseCol + i,
+        ...positionOf(i),
       );
     }
     textBuf += ch;
@@ -284,7 +361,8 @@ function parseFStringParts(
   return parts;
 }
 
-export function tokenizePython(source: string): readonly PythonToken[] {
+/** `firstLine` and `firstCol` tell where the text begins if it is only a part of the program. */
+export function tokenizePython(source: string, firstLine = 1, firstCol = 1): readonly PythonToken[] {
   if (source.length > MAX_SOURCE_LENGTH) {
     throw new PythonSyntaxError(
       `Quelltext überschreitet das Limit von ${MAX_SOURCE_LENGTH} Zeichen.`,
@@ -300,8 +378,8 @@ export function tokenizePython(source: string): readonly PythonToken[] {
   const indentStack: number[] = [0];
 
   let pos = 0;
-  let line = 1;
-  let col = 1;
+  let line = firstLine;
+  let col = firstCol;
   let parenDepth = 0;
   let atLineStart = true;
 
@@ -318,13 +396,15 @@ export function tokenizePython(source: string): readonly PythonToken[] {
 
   const readString = (quote: string, isTriple: boolean, isRaw: boolean, isFString: boolean, startLine: number, startCol: number): void => {
     let out = "";
+    const textLine = line;
+    const textCol = col;
     while (pos < len) {
       if (isTriple) {
         if (src[pos] === quote && src[pos + 1] === quote && src[pos + 2] === quote) {
           pos += 3;
           col += 3;
           if (isFString) {
-            const parts = parseFStringParts(out, startLine, startCol);
+            const parts = parseFStringParts(out, isRaw, textLine, textCol);
             pushToken({ kind: "FSTRING", value: out, line: startLine, col: startCol, fstringParts: parts });
           } else {
             pushToken({ kind: "STRING", value: out, line: startLine, col: startCol });
@@ -336,7 +416,7 @@ export function tokenizePython(source: string): readonly PythonToken[] {
           pos += 1;
           col += 1;
           if (isFString) {
-            const parts = parseFStringParts(out, startLine, startCol);
+            const parts = parseFStringParts(out, isRaw, textLine, textCol);
             pushToken({ kind: "FSTRING", value: out, line: startLine, col: startCol, fstringParts: parts });
           } else {
             pushToken({ kind: "STRING", value: out, line: startLine, col: startCol });
@@ -355,39 +435,25 @@ export function tokenizePython(source: string): readonly PythonToken[] {
       const ch = src[pos]!;
       if (ch === "\\" && !isRaw && pos + 1 < len) {
         const next = src[pos + 1]!;
-        pos += 2;
         if (next === "\n") {
+          if (isFString) out += "\\\n"; // parseFStringParts counts the lines and removes it
+          pos += 2;
           line += 1;
           col = 1;
           continue;
         }
-        col += 2;
-        switch (next) {
-          case "n":
-            out += "\n";
-            break;
-          case "t":
-            out += "\t";
-            break;
-          case "r":
-            out += "\r";
-            break;
-          case "\\":
-            out += "\\";
-            break;
-          case "'":
-            out += "'";
-            break;
-          case '"':
-            out += '"';
-            break;
-          case "0":
-            out += "\0";
-            break;
-          default:
-            out += `\\${next}`;
-            break;
+        if (isFString) {
+          // `\x7b` must not open an {expression}, so parseFStringParts resolves escapes later. Only
+          // the quote is resolved here, because an expression may use it: f"{d[\"k\"]}".
+          out += next === quote ? quote : ch + next;
+          pos += 2;
+          col += 2;
+          continue;
         }
+        const escape = readEscape(src, pos);
+        out += escape.text;
+        pos += escape.length;
+        col += escape.length;
         continue;
       }
 

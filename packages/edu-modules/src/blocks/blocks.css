@@ -1,0 +1,1292 @@
+/*
+ * Puzzle pieces of the blocks workshop (#148). Loaded lazily together with the blocks chunk.
+ *
+ * Plain DOM flow, no path maths: a bracket block is one coloured box, and each of its bodies is
+ * an opening cut into it from the right. What remains on the left is the spine.
+ * Sizes use em, so `font-size` on `.oide-blk-tree` scales the whole program (beamer).
+ */
+@layer components {
+  :root,
+  [data-theme="light"] {
+    /* Fill, text and outline per category, based on the Okabe-Ito palette.
+       Text on fill >= 4.5:1 (high contrast >= 7:1), outline on surface >= 3:1; see blocks-css.test.ts. */
+    --blk-motion: #0072b2;
+    --blk-motion-ink: #ffffff;
+    --blk-motion-edge: #00476f;
+    --blk-pen_world: #009e73;
+    --blk-pen_world-ink: #06130f;
+    --blk-pen_world-edge: #005c43;
+    --blk-control: #e69f00;
+    --blk-control-alt: #f5c65b;
+    --blk-control-ink: #1a1200;
+    --blk-control-edge: #8a5a00;
+    --blk-vars: #cc79a7;
+    --blk-vars-ink: #1d0b15;
+    --blk-vars-edge: #8a3f68;
+  }
+
+  [data-theme="dark"] {
+    --blk-motion: #1673b0;
+    --blk-motion-ink: #ffffff;
+    --blk-motion-edge: #7cc4f2;
+    --blk-pen_world: #0b7a5b;
+    --blk-pen_world-ink: #ffffff;
+    --blk-pen_world-edge: #4fd6ae;
+    --blk-control: #966000;
+    --blk-control-alt: #7a4a00;
+    --blk-control-ink: #ffffff;
+    --blk-control-edge: #f5bd4a;
+    --blk-vars: #a14f79;
+    --blk-vars-ink: #ffffff;
+    --blk-vars-edge: #eda9cc;
+  }
+
+  [data-theme="hc-light"] {
+    --blk-motion: #003f75;
+    --blk-motion-ink: #ffffff;
+    --blk-motion-edge: #000000;
+    --blk-pen_world: #00513b;
+    --blk-pen_world-ink: #ffffff;
+    --blk-pen_world-edge: #000000;
+    --blk-control: #7a4500;
+    --blk-control-alt: #3f2300;
+    --blk-control-ink: #ffffff;
+    --blk-control-edge: #000000;
+    --blk-vars: #6b1d4c;
+    --blk-vars-ink: #ffffff;
+    --blk-vars-edge: #000000;
+  }
+
+  [data-theme="hc-dark"] {
+    --blk-motion: #82c9ff;
+    --blk-motion-ink: #000000;
+    --blk-motion-edge: #ffffff;
+    --blk-pen_world: #5fe3b4;
+    --blk-pen_world-ink: #000000;
+    --blk-pen_world-edge: #ffffff;
+    --blk-control: #ffc44d;
+    --blk-control-alt: #ffe2a6;
+    --blk-control-ink: #000000;
+    --blk-control-edge: #ffffff;
+    --blk-vars: #f5b0d3;
+    --blk-vars-ink: #000000;
+    --blk-vars-edge: #ffffff;
+  }
+
+  /* Finger-sized targets in every profile, not only "explorer". */
+  .oide-blk-tree,
+  .oide-blk-editor {
+    --blk-target: 48px;
+    --oide-touch-min: 48px;
+  }
+
+  .oide-blk-editor [data-category],
+  .oide-blk-tree [data-category] {
+    --fill: var(--blk-motion);
+    --ink: var(--blk-motion-ink);
+    --edge: var(--blk-motion-edge);
+  }
+
+  .oide-blk-editor [data-category="pen_world"],
+  .oide-blk-tree [data-category="pen_world"] {
+    --fill: var(--blk-pen_world);
+    --ink: var(--blk-pen_world-ink);
+    --edge: var(--blk-pen_world-edge);
+  }
+
+  .oide-blk-editor [data-category="control"],
+  .oide-blk-tree [data-category="control"],
+  .oide-blk-hat {
+    --fill: var(--blk-control);
+    --ink: var(--blk-control-ink);
+    --edge: var(--blk-control-edge);
+  }
+
+  /* Brackets inside brackets alternate between two shades, so each level stands out. */
+  .oide-blk-tree [data-category="control"][data-level="odd"] {
+    --fill: var(--blk-control-alt);
+  }
+
+  .oide-blk-editor [data-category="vars"],
+  .oide-blk-tree [data-category="vars"] {
+    --fill: var(--blk-vars);
+    --ink: var(--blk-vars-ink);
+    --edge: var(--blk-vars-edge);
+  }
+
+  /* A paused block and everything inside it lose their colour; the badge says why. */
+  .oide-blk-tree .oide-blk[data-category][data-paused="true"],
+  .oide-blk-tree .oide-blk[data-paused="true"] .oide-blk[data-category] {
+    --fill: var(--oide-surface-raised);
+    --ink: var(--oide-fg-muted);
+    --edge: var(--oide-fg-muted);
+    border-style: dashed;
+  }
+
+  /* ---------- Program tree ---------- */
+
+  .oide-blk-tree {
+    --rail: 0px;
+    isolation: isolate;
+    padding: 1.4em 0.75em 1em;
+    font-size: max(16px, var(--oide-font-size));
+    line-height: 1.25;
+    color: var(--oide-fg);
+    background: var(--oide-surface);
+  }
+
+  /* Column for the "+" buttons on the seams, right of all blocks whatever their depth. */
+  .oide-blk-tree[data-editable="true"] {
+    --rail: calc(var(--blk-target) + 4px);
+  }
+
+  /* Program and palette. Upright the palette is a sheet at the lower edge, where the thumbs are. */
+  .oide-blk-body {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column-reverse;
+    min-height: 0;
+  }
+
+  /* A container of its own: next to the palette a wide pane leaves the program little room. */
+  .oide-blk-viewport {
+    container-type: inline-size;
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  /* No double-tap zoom; scrolling and pinching work everywhere except on the grips. */
+  .oide-blk-viewport > .oide-blk-tree {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    touch-action: manipulation;
+  }
+
+  /* Room for the card at the lower edge. Always there, so nothing jumps when the card goes. */
+  .oide-blk-viewport > .oide-blk-tree[data-editable="true"] {
+    padding-bottom: 8em;
+  }
+
+  .oide-blk-viewport:has(> .oide-blk-card) > .oide-blk-tree {
+    scroll-padding-bottom: 8em;
+  }
+
+  /* Grows with very deep nesting, so rows stay readable and the tree scrolls sideways. */
+  .oide-blk-script {
+    min-width: min-content;
+    padding-right: var(--rail);
+  }
+
+  .oide-blk-script + .oide-blk-script {
+    margin-top: 1.5em;
+    padding-top: 1.9em;
+    border-top: 2px dashed var(--oide-border-strong);
+  }
+
+  /* Hat: a dome on the left marks the start of a script. */
+  .oide-blk-hat {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    width: fit-content;
+    min-height: 3em;
+    padding: 0.4em 1.1em 0.4em 0.9em;
+    border: 2px solid var(--edge);
+    border-radius: 0 0.9em 0.4em 0.4em;
+    background: var(--fill);
+    color: var(--ink);
+    font-weight: 700;
+  }
+
+  .oide-blk-hat::before {
+    content: "";
+    position: absolute;
+    left: -2px;
+    bottom: calc(100% - 2px);
+    width: 6.5em;
+    height: 0.95em;
+    border: 2px solid var(--edge);
+    border-bottom: 0;
+    border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+    background: var(--fill);
+  }
+
+  .oide-blk {
+    position: relative;
+    margin-top: 2px;
+    border: 2px solid var(--edge);
+    border-radius: 0.5em;
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  .oide-blk-row {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25em 0.5em;
+    min-width: 12.5em;
+    min-height: 3em;
+    padding: 0 0.6em 0 0.5em;
+    font-weight: 600;
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk-row {
+    min-height: calc(var(--blk-target) + 4px);
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk {
+    cursor: pointer;
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk-mouth {
+    cursor: auto;
+  }
+
+  /* Puzzle nub: reaches into the next piece and shows that both belong together. */
+  .oide-blk-hat::after,
+  .oide-blk[data-bracket="false"] > .oide-blk-row::after,
+  .oide-blk[data-bracket="true"] > .oide-blk-row::after,
+  .oide-blk-foot::after {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    left: 1.5em;
+    top: 100%;
+    width: 1.7em;
+    height: 0.45em;
+    border: 2px solid var(--edge);
+    border-top: 0;
+    border-radius: 0 0 0.35em 0.35em;
+    background: var(--fill);
+    pointer-events: none;
+  }
+
+  .oide-blk-name {
+    display: inline-flex;
+    align-items: center;
+    align-self: stretch;
+    gap: 0.6em;
+    padding: 0;
+    border: 0;
+    border-radius: 0.35em;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+  }
+
+  button.oide-blk-name {
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* The only part of a block that drags instead of scrolling. */
+  .oide-blk-grip {
+    display: flex;
+    flex: none;
+    align-items: center;
+    align-self: stretch;
+    justify-content: space-between;
+    width: var(--blk-target);
+    min-height: var(--blk-target);
+    margin-left: -0.5em;
+    padding-left: 4px;
+    cursor: grab;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .oide-blk-grip::before {
+    content: "";
+    width: 8px;
+    height: 20px;
+    background: radial-gradient(circle, currentColor 1.4px, transparent 1.9px) 0 0 / 4px 5px;
+  }
+
+  .oide-blk-badge {
+    margin-left: auto;
+    padding: 0.15em 0.7em;
+    border: 2px solid currentColor;
+    border-radius: 1em;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 0.85em;
+  }
+
+  /* Pictogram tile; its outline shape repeats the category without relying on colour. */
+  .oide-blk-icon {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 2em;
+    height: 2em;
+    border: 2px solid currentColor;
+    border-radius: 50%;
+  }
+
+  .oide-blk-icon svg {
+    width: 1.3em;
+    height: 1.3em;
+  }
+
+  [data-category="pen_world"] > .oide-blk-icon,
+  [data-category="pen_world"] > .oide-blk-row .oide-blk-icon {
+    border-radius: 0.15em 1em 1em 1em;
+  }
+
+  [data-category="control"] > .oide-blk-icon,
+  [data-category="control"] > .oide-blk-row .oide-blk-icon {
+    border-radius: 0.3em;
+  }
+
+  [data-category="vars"] > .oide-blk-icon,
+  [data-category="vars"] > .oide-blk-row .oide-blk-icon {
+    border-radius: 0.3em 1em 1em 0.3em;
+  }
+
+  /* Opening of a C or E bracket: covers the right border, leaves the spine on the left. */
+  .oide-blk-mouth {
+    position: relative;
+    margin: 0 -2px 0 clamp(14px, 0.95em, 20px);
+    padding: 0 0 2px 2px;
+    border: 2px solid var(--edge);
+    border-right: 0;
+    border-radius: 0.5em 0 0 0.5em;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-foot {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-height: 1.25em;
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk-foot {
+    min-height: var(--blk-target);
+  }
+
+  /* Arrow back to the top: a loop starts over here. */
+  .oide-blk-foot > svg {
+    margin-left: 1.05em;
+    width: 1.4em;
+    height: 1.4em;
+  }
+
+  .oide-blk-row.oide-blk-else {
+    padding-left: 1em;
+  }
+
+  .oide-blk-add-else {
+    min-height: var(--blk-target);
+    min-width: var(--blk-target);
+    margin-left: 0.4em;
+    padding: 0 0.4em;
+    border: 0;
+    border-radius: 0.5em;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .oide-blk-add-else > span {
+    display: block;
+    padding: 0.2em 0.8em;
+    border: 2px dashed currentColor;
+    border-radius: 1em;
+  }
+
+  /* "60" and "° links" belong together. */
+  .oide-blk-unit {
+    margin-left: -0.3em;
+  }
+
+  /* ---------- Values inside a block ---------- */
+
+  .oide-blk-field,
+  .oide-blk-value {
+    border: 2px solid var(--edge);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font: inherit;
+    font-weight: 700;
+  }
+
+  .oide-blk-field {
+    max-width: 100%;
+    min-width: var(--blk-target);
+    min-height: 44px;
+    padding: 0 0.6em;
+    border-radius: 1.5em;
+  }
+
+  /* Fixed choices are boxes, so they do not look like a value that can be typed. */
+  select.oide-blk-field,
+  .oide-blk-value[data-shape="choice"] {
+    border-radius: 0.4em;
+  }
+
+  .oide-blk-tree[data-editable="true"] .oide-blk-field {
+    min-height: var(--blk-target);
+    margin: 2px 0;
+  }
+
+  .oide-blk-field--number {
+    padding: 0 0.4em;
+    text-align: center;
+  }
+
+  .oide-blk-field--text {
+    flex: 1 1 7em;
+    width: 7em;
+    max-width: 18em;
+    padding: 0 0.9em;
+  }
+
+  .oide-blk-value {
+    display: inline-block;
+    padding: 0.2em 0.7em;
+    border-radius: 1.2em;
+    overflow-wrap: anywhere;
+  }
+
+  /* Hexagon = yes/no question. Two layers, because clip-path would cut off a normal border. */
+  .oide-blk-value[data-shape="hexagon"] {
+    --tip: 0.7em;
+    padding: 2px;
+    border: 0;
+    border-radius: 0;
+    background: var(--edge);
+    clip-path: polygon(
+      var(--tip) 0,
+      calc(100% - var(--tip)) 0,
+      100% 50%,
+      calc(100% - var(--tip)) 100%,
+      var(--tip) 100%,
+      0 50%
+    );
+  }
+
+  .oide-blk-value[data-shape="hexagon"] > span {
+    display: block;
+    padding: 0.3em 1.1em;
+    background: var(--oide-surface);
+    clip-path: inherit;
+  }
+
+  .oide-blk-value svg {
+    margin-left: 0.3em;
+    vertical-align: -0.15em;
+  }
+
+  /* Slot whose value is chosen in a box: the button is the target, the shape sits inside it. */
+  .oide-blk-slot {
+    display: inline-flex;
+    max-width: 100%;
+  }
+
+  .oide-blk-slot-btn {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
+    padding: 0;
+    border: 0;
+    border-radius: 0.35em;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .oide-blk-row .oide-blk-slot-btn:focus-visible {
+    outline-color: currentColor;
+    box-shadow: none;
+  }
+
+  /* Explains a value that does not fit. Ends the row, whatever follows the slot in the sentence. */
+  .oide-blk-hint {
+    flex: 1 0 100%;
+    order: 1;
+    margin-bottom: 0.4em;
+    padding: 0.35em 0.7em;
+    border-left: 0.4em solid var(--oide-warning);
+    border-radius: 0.3em;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-choice {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+  }
+
+  /* Colour field: sample and name share one box. */
+  .oide-blk-swatch {
+    position: absolute;
+    left: 0.6em;
+    width: 1.4em;
+    height: 1.4em;
+    border: 2px solid var(--oide-surface);
+    border-radius: 0.3em;
+    outline: 2px solid var(--oide-fg);
+    pointer-events: none;
+  }
+
+  .oide-blk-swatch + .oide-blk-field,
+  .oide-blk-swatch + .oide-blk-value {
+    padding-left: 2.5em;
+  }
+
+  /* ---------- Box next to a slot ---------- */
+
+  .oide-blk-popover {
+    /* Placed by script after measuring, so the size must not depend on the room beside the slot. */
+    inset: 0 auto auto 0;
+    width: max-content;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    margin: 0;
+    padding: 10px;
+    overflow: auto;
+    border: 2px solid var(--oide-fg-muted);
+    border-radius: var(--oide-radius-md);
+    box-shadow: var(--oide-shadow-lg);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+    font-size: 16px;
+    font-weight: 600;
+    white-space: normal;
+    cursor: auto;
+    touch-action: manipulation;
+  }
+
+  .oide-blk-popover:popover-open {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .oide-blk-popover:focus-visible {
+    outline: none;
+  }
+
+  .oide-blk-popover .oide-btn {
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  .oide-blk-popover-title {
+    max-width: 26em;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blk-popover-wide {
+    max-width: 26em;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blk-popover-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+  }
+
+  .oide-blk-numpad {
+    display: grid;
+    flex: none;
+    grid-template-columns: repeat(3, var(--blk-target));
+    gap: 6px;
+  }
+
+  .oide-blk-numpad > .oide-btn {
+    padding: 0;
+    border-color: var(--oide-fg-muted);
+    font-size: 20px;
+  }
+
+  .oide-blk-numpad > .oide-btn--primary {
+    grid-column: span 2;
+    font-size: 16px;
+  }
+
+  .oide-blk-conditions {
+    display: grid;
+    grid-template-columns: repeat(2, auto);
+    justify-content: start;
+    gap: 2px 10px;
+  }
+
+  .oide-blk-conditions [aria-pressed="true"] .oide-blk-value > span {
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  .oide-blk-dial {
+    /* Fits beside the number pad on every phone from 390 px. */
+    width: clamp(180px, 100vw - 210px, 240px);
+    aspect-ratio: 1;
+    border-radius: 50%;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .oide-blk-dial svg {
+    display: block;
+    fill: none;
+    stroke: var(--oide-fg);
+    stroke-width: 2.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .oide-blk-dial text {
+    fill: var(--oide-fg);
+    stroke: none;
+    font-size: 17px;
+    text-anchor: middle;
+    dominant-baseline: central;
+  }
+
+  .oide-blk-dial [data-current="true"] text {
+    fill: var(--oide-accent);
+    font-size: 21px;
+  }
+
+  .oide-blk-dial .oide-blk-dial-face {
+    fill: var(--oide-surface);
+  }
+
+  .oide-blk-dial .oide-blk-dial-start {
+    stroke-dasharray: 6 7;
+  }
+
+  .oide-blk-dial .oide-blk-dial-sweep {
+    fill: var(--oide-accent-soft);
+    stroke: var(--oide-accent);
+  }
+
+  .oide-blk-dial .oide-blk-dial-hand {
+    stroke: var(--oide-accent);
+    stroke-width: 6;
+  }
+
+  .oide-blk-dial .oide-blk-dial-knob {
+    fill: var(--oide-surface);
+    stroke: var(--oide-accent);
+    stroke-width: 5;
+  }
+
+  .oide-blk-dial .oide-blk-dial-turtle {
+    fill: var(--oide-fg);
+  }
+
+  /* ---------- Insertion marks ---------- */
+
+  .oide-blk-seam {
+    position: relative;
+    height: 0;
+    scroll-margin-block: calc(var(--blk-target) / 2);
+  }
+
+  /* Open mark between two blocks: a line on top of the seam that takes up no space. */
+  .oide-blk-seam[data-open="false"][data-active="true"]::before {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    top: 1px;
+    left: 0;
+    right: calc(var(--blk-target) / 2 - var(--rail));
+    height: 6px;
+    border-radius: 3px;
+    background: var(--oide-accent);
+    box-shadow: 0 0 0 2px var(--oide-surface);
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+
+  .oide-blk-insert {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6em;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--oide-fg-muted);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .oide-blk-seam[data-open="false"] > .oide-blk-insert {
+    position: absolute;
+    z-index: 2;
+    top: 1px;
+    left: calc(100% + var(--rail) - var(--blk-target));
+    width: var(--blk-target);
+    height: var(--blk-target);
+    transform: translateY(-50%);
+  }
+
+  .oide-blk-plus {
+    position: relative;
+    flex: none;
+    width: 1.5em;
+    height: 1.5em;
+    border: 2px solid currentColor;
+    border-radius: 50%;
+    background: var(--oide-surface);
+  }
+
+  .oide-blk-plus::before,
+  .oide-blk-plus::after {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 1px) 22%;
+    background: currentColor;
+  }
+
+  .oide-blk-plus::after {
+    rotate: 90deg;
+  }
+
+  .oide-blk-seam[data-open="true"] {
+    height: auto;
+    padding: 0.45em 0.3em 0.3em;
+  }
+
+  .oide-blk-seam[data-open="true"] > .oide-blk-insert {
+    justify-content: flex-start;
+    width: 100%;
+    min-width: 11.5em;
+    min-height: var(--blk-target);
+    padding: 0 0.7em;
+    border: 2px dashed var(--oide-fg-muted);
+    border-radius: 0.5em;
+  }
+
+  .oide-blk-seam[data-active="true"] > .oide-blk-insert {
+    color: var(--oide-accent);
+  }
+
+  .oide-blk-seam[data-open="true"][data-active="true"] > .oide-blk-insert {
+    border: 2px solid var(--oide-accent);
+    box-shadow: inset 0 0 0 1px var(--oide-accent);
+    background: var(--oide-accent-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-seam[data-active="true"] .oide-blk-plus {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent);
+    color: var(--oide-fg-inverse);
+  }
+
+  /* Names the place where the next block lands while the mark itself is out of sight. */
+  .oide-blk-mark-hint {
+    position: absolute;
+    z-index: 3;
+    left: 8px;
+    max-width: calc(100% - var(--blk-target) - 24px);
+    min-height: var(--blk-target);
+    border: 2px solid var(--oide-accent);
+    box-shadow: var(--oide-shadow-lg);
+    color: var(--oide-fg);
+    font-weight: 700;
+  }
+
+  .oide-blk-mark-hint[data-side="above"] {
+    top: 8px;
+  }
+
+  .oide-blk-mark-hint:not([data-side="above"]) {
+    bottom: 8px;
+  }
+
+  .oide-blk-mark-hint > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .oide-blk-mark-hint > .oide-blk-plus {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent);
+    color: var(--oide-fg-inverse);
+  }
+
+  .oide-blk-empty {
+    margin: 0;
+    padding: 0.7em;
+    color: var(--oide-fg-muted);
+    font-style: italic;
+  }
+
+  /* ---------- States ---------- */
+
+  .oide-blk[data-selected="true"] {
+    outline: 3px solid var(--oide-fg);
+    outline-offset: 1px;
+  }
+
+  /* Block of the shown step: stronger frame plus a pointer on the left. */
+  .oide-blk[data-active="true"] {
+    outline: 4px solid var(--oide-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .oide-blk[data-active="true"]::before {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    left: -0.8em;
+    top: calc(var(--blk-target) / 2);
+    border: 0.55em solid transparent;
+    border-left: 0.75em solid var(--oide-focus-ring);
+    translate: 0 -50%;
+  }
+
+  .oide-blk-tree :focus-visible {
+    outline: 3px solid var(--oide-focus-ring);
+    outline-offset: 1px;
+    box-shadow: 0 0 0 1px var(--oide-surface);
+  }
+
+  .oide-blk-row > .oide-blk-name:focus-visible {
+    outline-color: currentColor;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+
+  /* Blocks chosen for a new bracket. */
+  .oide-blk[data-marked="true"] {
+    outline: 4px dashed var(--oide-accent);
+    outline-offset: 0;
+  }
+
+  /* ---------- Dragging ---------- */
+
+  .oide-blk[data-dragged="true"] {
+    opacity: 0.35;
+  }
+
+  .oide-blk-editor[data-dragging="true"],
+  .oide-blk-editor[data-dragging="true"] .oide-blk-grip {
+    cursor: grabbing;
+  }
+
+  .oide-blk-hat[data-drop-active="true"],
+  .oide-blk-add-else[data-drop-active="true"] {
+    outline: 4px solid var(--oide-accent);
+    outline-offset: 1px;
+  }
+
+  .oide-blk-drag-layer {
+    position: absolute;
+    z-index: 5;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  /* Shown as soon as it has its place under the finger. */
+  .oide-blk-drag-layer > div {
+    visibility: hidden;
+    width: max-content;
+    max-width: 20em;
+  }
+
+  /* Hidden, so blocks can also be dropped behind it. */
+  .oide-blk-editor[data-dragging="true"] .oide-blk-card {
+    visibility: hidden;
+  }
+
+  .oide-blk-picture {
+    max-height: 14em;
+    padding: 0;
+    overflow: hidden;
+    background: none;
+    filter: drop-shadow(0 6px 10px rgb(0 0 0 / 0.4));
+    opacity: 0.92;
+  }
+
+  .oide-blk-fold {
+    display: inline-grid;
+    place-items: center;
+    width: var(--blk-target);
+    height: var(--blk-target);
+    margin: -0.4em -0.9em -0.4em 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .oide-blk-fold[aria-expanded="false"] svg {
+    rotate: -90deg;
+  }
+
+  /* ---------- Editor chrome: tool row, card and palette ---------- */
+
+  .oide-blk-editor {
+    position: relative;
+  }
+
+  .oide-blk-editor[data-standalone="true"] {
+    border-right: 1px solid var(--oide-border);
+    border-bottom: 1px solid var(--oide-border);
+  }
+
+  .oide-blk-toolrow {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+  }
+
+  .oide-blk-editor .oide-toolbar-select {
+    flex: 1 1 8em;
+    min-width: 8em;
+    max-width: 15.5em;
+    text-overflow: ellipsis;
+  }
+
+  .oide-blk-toolrow .oide-btn,
+  .oide-blk-palette .oide-btn {
+    font-size: 14px;
+  }
+
+  .oide-blk-toolrow > .oide-btn > .oide-blk-plus {
+    display: none;
+  }
+
+  .oide-blk-toolrow > .oide-btn[aria-expanded="true"] > .oide-blk-plus {
+    rotate: 45deg;
+  }
+
+  .oide-blk-actions,
+  .oide-blk-history {
+    display: flex;
+    flex: none;
+    gap: 4px;
+  }
+
+  .oide-blk-actions {
+    margin-left: auto;
+  }
+
+  .oide-blk-actions [data-over] {
+    border-color: var(--oide-danger);
+    color: var(--oide-danger);
+  }
+
+  .oide-blk-actions [data-over="true"] {
+    background: var(--oide-danger);
+    color: var(--oide-surface);
+  }
+
+  /* Hint with buttons above the program: what was deleted, or what goes into a new bracket. */
+  .oide-blk-card {
+    position: absolute;
+    z-index: 4;
+    right: 8px;
+    bottom: 8px;
+    left: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px;
+    border: 2px solid var(--oide-accent);
+    border-radius: 10px;
+    background: var(--oide-surface);
+    box-shadow: var(--oide-shadow-lg);
+    color: var(--oide-fg);
+    font-size: 15px;
+  }
+
+  .oide-blk-card > span {
+    flex: 1 1 12em;
+    padding-left: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blk-card[role="group"] > span {
+    flex-basis: 100%;
+  }
+
+  .oide-blk-card > .oide-btn {
+    min-height: var(--blk-target);
+    font-weight: 700;
+  }
+
+  .oide-blk-card ~ .oide-blk-mark-hint {
+    display: none;
+  }
+
+  .oide-blk-editor .oide-btn[aria-disabled="true"]:not([data-over]) {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .oide-blk-recent,
+  .oide-blk-palette-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .oide-blk-palette {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    max-height: clamp(118px, 25vh, 240px);
+    border-top: 1px solid var(--oide-border-strong);
+    border-radius: 14px 14px 0 0;
+    background: var(--oide-surface-raised);
+    box-shadow: 0 -4px 12px rgb(0 0 0 / 0.12);
+  }
+
+  .oide-blk-palette-items {
+    padding: 8px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .oide-blk-categories {
+    display: flex;
+    flex: none;
+    gap: 6px;
+    padding: 8px 8px 0;
+    overflow-x: auto;
+  }
+
+  .oide-blk-categories > .oide-btn {
+    flex: none;
+  }
+
+  /* Covers the palette while a block is dragged. Side by side, it fits a sheet with one row. */
+  .oide-blk-bin {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 8px;
+    border: 3px dashed var(--oide-danger);
+    border-radius: inherit;
+    background: var(--oide-surface);
+    color: var(--oide-danger);
+    font-weight: 700;
+    text-align: center;
+  }
+
+  .oide-blk-bin[data-over="true"] {
+    background: var(--oide-danger);
+    color: var(--oide-surface);
+  }
+
+  /* Sideways there is little height: the palette stands on the left and leaves it to the program. */
+  @media (orientation: landscape) {
+    @container (min-width: 400px) {
+      .oide-blk-body {
+        flex-direction: row;
+      }
+
+      .oide-blk-palette {
+        width: clamp(148px, 28cqi, 220px);
+        max-height: none;
+        border-top: 0;
+        border-right: 1px solid var(--oide-border-strong);
+        border-radius: 0;
+        box-shadow: none;
+      }
+
+      .oide-blk-bin {
+        flex-direction: column;
+      }
+
+      .oide-blk-palette-items > .oide-blocks-palette-btn {
+        width: 100%;
+        padding-right: 4px;
+      }
+    }
+  }
+
+  .oide-blocks-palette-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: var(--blk-target);
+    padding: 0 14px 0 8px;
+    border: 2px solid var(--edge);
+    border-radius: 8px;
+    background: var(--fill);
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .oide-blocks-palette-btn .oide-blk-icon {
+    font-size: 13px;
+  }
+
+  /* Long words break instead of running out of the narrow palette, whatever font the device has. */
+  .oide-blocks-palette-btn > span:last-child {
+    min-width: 0;
+    hyphens: auto;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blocks-palette-btn:active {
+    filter: brightness(0.88);
+  }
+
+  .oide-blk-notice {
+    flex: none;
+    margin: 6px 8px;
+  }
+
+  .oide-blk-unreadable {
+    margin: 16px;
+    font-size: 16px;
+    overflow: auto;
+  }
+
+  .oide-blk-unreadable p {
+    margin: 0 0 10px;
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-unreadable summary {
+    min-height: var(--blk-target);
+    align-content: center;
+    cursor: pointer;
+  }
+
+  .oide-blk-unreadable code {
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blk-textfile {
+    padding: 16px;
+    overflow: auto;
+    font-size: 16px;
+  }
+
+  .oide-blk-textfile p {
+    margin: 0 0 12px;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-blk-textfile pre {
+    margin: 0;
+    font: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .oide-blk-dialog {
+    margin: auto;
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-dialog::backdrop {
+    background: rgba(15, 23, 42, 0.45);
+  }
+
+  .oide-blk-dialog > h2 {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+
+  .oide-blk-dialog > p {
+    margin: 0;
+    color: var(--oide-fg-muted);
+    font-size: 0.92rem;
+  }
+
+  .oide-blk-dialog .oide-btn {
+    min-height: var(--blk-target);
+  }
+
+  /* ---------- Narrow panes ---------- */
+
+  @container (max-width: 500px) {
+    /* The palette button shrinks to its sign, so the actions stay in the same row. */
+    .oide-blk-toolrow > .oide-btn {
+      width: var(--blk-target);
+      padding: 0;
+    }
+
+    .oide-blk-toolrow > .oide-btn > .oide-blk-plus {
+      display: block;
+    }
+
+    .oide-blk-toolrow > .oide-btn > .oide-blk-toggle-text {
+      display: none;
+    }
+  }
+
+  @container (max-width: 420px) {
+    .oide-blk-viewport > .oide-blk-tree {
+      padding-inline: 8px;
+    }
+
+    .oide-blk-viewport > .oide-blk-tree[data-editable="true"] {
+      --rail: var(--blk-target);
+      padding-right: 0;
+    }
+
+    .oide-blk-actions {
+      gap: 2px;
+    }
+
+    .oide-blk-icon {
+      width: 1.8em;
+      height: 1.8em;
+    }
+
+    .oide-blk-name {
+      gap: 0.4em;
+    }
+  }
+}

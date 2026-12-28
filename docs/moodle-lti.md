@@ -194,6 +194,18 @@ OIDE_LMS_ORIGINS=https://moodle.example.org
 
 Gemeint ist die Adresse ohne Unterordner. Danach die Änderung übernehmen, mit Docker durch `docker compose up -d`, sonst durch einen Neustart des Servers. In einem neuen Fenster funktioniert der Start ohne diese Einstellung.
 
+## Geräte, die mehrere Personen benutzen
+
+Öffnen Lernende die Werkstatt auf Klassen-iPads oder in einem Computerraum aus Moodle, soll dort nichts zurückbleiben. Dafür in Moodle bei den benutzerdefinierten Parametern (Custom parameters) diese Zeile eintragen:
+
+```text
+shared_device=true
+```
+
+In den Einstellungen des Tools gilt sie für alle Starts, in einer einzelnen Aktivität nur dort. Die Werkstatt speichert dann nichts im Browser und zeigt „iPad leeren“ an. Ungespeicherter Text ist auf diesen Geräten nach dem Schließen der Seite verloren, zum Beispiel wenn das WLAN ausgefallen war. Ohne die Zeile bewahrt der Browser solchen Text bis zum nächsten Öffnen auf.
+
+Von Moodle selbst meldet die Werkstatt niemanden ab. Das müssen die Lernenden dort tun. Auch wer sich vorher im selben Browser über „Schul-Login“ ohne das Häkchen „Gemeinsames Gerät“ angemeldet hat, bleibt in der Werkstatt angemeldet, bis jemand dort auf „Abmelden“ klickt.
+
 ## Wenn der Start nicht klappt
 
 Statt der Werkstatt erscheint dann eine kurze technische Meldung mit einem `code`:

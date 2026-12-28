@@ -456,6 +456,10 @@ export class ReproCaptureService {
     return request;
   }
 
+  private send(request: () => Promise<Response>): Promise<Response> {
+    return this.authClient ? this.authClient.sendWithCurrentCsrfToken(request) : request();
+  }
+
   /**
    * Submits a validated `CreateBugReportRequest` to `POST /api/v2/bug-reports`.
    */
@@ -466,7 +470,7 @@ export class ReproCaptureService {
       );
     }
 
-    const headers = this.authClient
+    const buildHeaders = () => this.authClient
       ? this.authClient.buildAuthHeaders({
           includeCsrf: true,
           extra: {
@@ -479,12 +483,14 @@ export class ReproCaptureService {
           Accept: "application/json",
         };
 
-    const response = await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/bug-reports`, {
-      method: "POST",
-      headers,
-      credentials: this.authClient ? this.authClient.getCredentialsMode() : "omit",
-      body: JSON.stringify(request),
-    });
+    const response = await this.send(() =>
+      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/bug-reports`, {
+        method: "POST",
+        headers: buildHeaders(),
+        credentials: this.authClient ? this.authClient.getCredentialsMode() : "omit",
+        body: JSON.stringify(request),
+      }),
+    );
 
     if (!response.ok) {
       throw new ReproCaptureError(
@@ -501,7 +507,7 @@ export class ReproCaptureService {
    * Passes `undoToken` via header & JSON body (never in the URL).
    */
   async undoReport(publicId: string, undoToken: string): Promise<void> {
-    const headers = this.authClient
+    const buildHeaders = () => this.authClient
       ? this.authClient.buildAuthHeaders({
           includeCsrf: true,
           extra: {
@@ -516,14 +522,16 @@ export class ReproCaptureService {
           "X-Oide-Undo-Token": undoToken,
         };
 
-    const response = await this.fetchImpl(
-      `${this.baseUrl}${OIDE_API_PREFIX}/bug-reports/${encodeURIComponent(publicId)}/undo`,
-      {
-        method: "DELETE",
-        headers,
-        credentials: this.authClient ? this.authClient.getCredentialsMode() : "omit",
-        body: JSON.stringify({ undoToken }),
-      },
+    const response = await this.send(() =>
+      this.fetchImpl(
+        `${this.baseUrl}${OIDE_API_PREFIX}/bug-reports/${encodeURIComponent(publicId)}/undo`,
+        {
+          method: "DELETE",
+          headers: buildHeaders(),
+          credentials: this.authClient ? this.authClient.getCredentialsMode() : "omit",
+          body: JSON.stringify({ undoToken }),
+        },
+      ),
     );
 
     if (!response.ok) {

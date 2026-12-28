@@ -20,9 +20,21 @@ import type {
   TextSpan,
 } from "../contracts/index.js";
 import {
+  allTypesOf,
   analyzeProgram,
+  describeType,
+  displayThrowableName,
+  isNumberClass,
+  libraryConstantsOf,
+  numberClassNamed,
+  isClassItself,
   substituteTypeParams,
+  typeToString,
+  upperBound,
+  withQualifiedNames,
+  WRAPPER_TYPES,
   type ClassSymbol,
+  type ClassType,
   type FieldSymbol,
   type JavaType,
   type LocalVarSymbol,
@@ -126,6 +138,8 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "ArrayList.clear": "Entfernt alle Elemente aus der Liste.",
   "ArrayList.toString": "Formatiert die Liste als `[a, b, c]`.",
 
+  "ArrayList.iterator": "Liefert einen `Iterator`, der die Elemente der Reihe nach durchgeht.",
+
   "HashMap": "Schlüssel-Wert-Zuordnung (`put`, `get`, `containsKey`, `remove`) mit durchschnittlich O(1)-Zugriff.",
   "HashMap.put": "Speichert ein Schlüssel-Wert-Paar und gibt den ggf. bisherigen Wert zurück.",
   "HashMap.get": "Liefert den Wert zum angegebenen Schlüssel (oder `null`).",
@@ -136,6 +150,43 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "HashMap.isEmpty": "Prüft, ob die `HashMap` leer ist.",
   "HashMap.clear": "Entfernt alle Einträge aus der Map.",
   "HashMap.keys": "Liefert alle Schlüssel als `ArrayList<K>` zur Iteration.",
+  "HashMap.keySet": "Zeigt alle Schlüssel, zum Beispiel für `for (String key : map.keySet())`.",
+  "HashMap.values": "Zeigt alle Werte, zum Beispiel für `for (Integer value : map.values())`.",
+  "HashMap.entrySet": "Zeigt alle Einträge. Jeder hat `getKey()` und `getValue()`.",
+  "Entry.getKey": "Liefert den Schlüssel des Eintrags.",
+  "Entry.getValue": "Liefert den Wert des Eintrags.",
+  "Entry.setValue": "Ersetzt den Wert des Eintrags und gibt den bisherigen zurück.",
+
+  "Iterable": "Klassen mit diesem Interface lassen sich mit `for (... : ...)` durchlaufen.",
+  "Iterable.iterator": "Liefert einen neuen `Iterator`, der vorne beginnt.",
+  "Iterator": "Geht Elemente der Reihe nach durch (`hasNext`, `next`).",
+  "Iterator.hasNext": "Prüft, ob noch ein Element kommt.",
+  "Iterator.next": "Liefert das nächste Element.",
+  "Iterator.remove": "Entfernt das Element, das `next()` zuletzt geliefert hat.",
+  "Comparable": "Objekte von Klassen mit diesem Interface haben eine Reihenfolge (`compareTo`).",
+  "Comparable.compareTo":
+    "Vergleicht zwei Werte: negativ, wenn dieser zuerst kommt, `0` bei Gleichheit, sonst positiv.",
+
+  "Byte": "Eine ganze Zahl von -128 bis 127 als Objekt.",
+  "Short": "Eine ganze Zahl von -32768 bis 32767 als Objekt.",
+  "Integer": "Eine ganze Zahl als Objekt, zum Beispiel für `ArrayList<Integer>`.",
+  "Long": "Eine lange ganze Zahl als Objekt, zum Beispiel für `ArrayList<Long>`.",
+  "Double": "Eine Kommazahl als Objekt, zum Beispiel für `ArrayList<Double>`.",
+  "Boolean": "Ein Wahrheitswert als Objekt, zum Beispiel für `ArrayList<Boolean>`.",
+  "Number": "Gemeinsame Oberklasse der Zahlen als Objekte, zum Beispiel `Integer` und `Double`.",
+  "Byte.parseByte": "Macht aus einem Text eine ganze Zahl von -128 bis 127.",
+  "Short.parseShort": "Macht aus einem Text eine ganze Zahl von -32768 bis 32767.",
+  "Integer.parseInt": "Macht aus einem Text wie `\"42\"` eine ganze Zahl.",
+  "Long.parseLong": "Macht aus einem Text eine lange ganze Zahl.",
+  "Double.parseDouble": "Macht aus einem Text wie `\"1.5\"` eine Kommazahl.",
+  "Boolean.parseBoolean": "Liefert `true`, wenn der Text `true` lautet (Groß- und Kleinschreibung egal), sonst `false`.",
+  "Wrapper.valueOf": "Liefert den Wert als Objekt.",
+  "Wrapper.compare": "Vergleicht zwei Werte: negativ, wenn der erste kleiner ist, `0` bei Gleichheit, sonst positiv.",
+  "Number.intValue": "Liefert den Wert als `int`. Nachkommastellen fallen weg.",
+  "Number.byteValue": "Liefert den Wert als `byte`. Von großen Zahlen bleiben nur die letzten 8 Bit.",
+  "Number.shortValue": "Liefert den Wert als `short`. Von großen Zahlen bleiben nur die letzten 16 Bit.",
+  "Number.longValue": "Liefert den Wert als `long`. Nachkommastellen fallen weg.",
+  "Number.doubleValue": "Liefert den Wert als `double`.",
 
   "StringBuilder": "Veränderbarer Zeichenpuffer zum effizienten Zusammensetzen von Strings (`append`, `insert`, `delete`, `reverse`).",
   "StringBuilder.append": "Hängt einen Wert an den Puffer an und gibt `this` zurück.",
@@ -243,6 +294,28 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "String.compareTo": "Vergleicht zwei Strings lexikografisch (< 0, 0, > 0).",
   "String.replace": "Ersetzt alle Vorkommen einer Teilzeichenkette durch eine andere.",
   "String.concat": "Hängt einen weiteren String an.",
+  "String.lastIndexOf": "Sucht das letzte Vorkommen eines Zeichens oder Teilstrings (oder `-1`).",
+  "String.equalsIgnoreCase": "Vergleicht den Textinhalt und ignoriert dabei Groß- und Kleinschreibung.",
+  "String.compareToIgnoreCase": "Vergleicht zwei Strings alphabetisch ohne Rücksicht auf Groß- und Kleinschreibung (< 0, 0, > 0).",
+  "String.repeat": "Wiederholt den String `count`-mal hintereinander.",
+  "String.isBlank": "Prüft, ob der String leer ist oder nur aus Leerraum besteht.",
+  "String.toCharArray": "Liefert die einzelnen Zeichen als `char[]`.",
+  "String.split": "Zerlegt den String an jeder Stelle, die zum Suchmuster `regex` passt. Zeichen wie `.`, `|`, `*` und `+` haben darin eine besondere Bedeutung; für das Zeichen selbst schreibst du z. B. `\"\\\\.\"`. `limit` begrenzt die Anzahl der Teile.",
+  "String.join": "Verbindet mehrere Strings zu einem, mit `delimiter` dazwischen.",
+  "String.valueOf": "Wandelt einen Wert in einen String um.",
+  "String.format": "Setzt Werte in einen Text ein: `%d` ganze Zahl, `%.2f` Kommazahl mit 2 Nachkommastellen, `%s` Text, `%c` Zeichen, `%b` Wahrheitswert, `%n` neue Zeile, `%%` Prozentzeichen. `%8d` füllt auf 8 Zeichen auf, `%-8s` richtet links aus.",
+  "System.out.printf": "Gibt einen Text mit eingesetzten Werten aus, z. B. `System.out.printf(\"%.2f Euro%n\", preis)`. Die Platzhalter sind dieselben wie bei `String.format`.",
+  Character: "Ein Zeichen als Objekt, zum Beispiel für `ArrayList<Character>`, und Hilfsmethoden für einzelne Zeichen (`char`).",
+  "Character.isDigit": "Prüft, ob das Zeichen eine Ziffer ist.",
+  "Character.isLetter": "Prüft, ob das Zeichen ein Buchstabe ist.",
+  "Character.isLetterOrDigit": "Prüft, ob das Zeichen ein Buchstabe oder eine Ziffer ist.",
+  "Character.isUpperCase": "Prüft, ob das Zeichen ein Großbuchstabe ist.",
+  "Character.isLowerCase": "Prüft, ob das Zeichen ein Kleinbuchstabe ist.",
+  "Character.isWhitespace": "Prüft, ob das Zeichen Leerraum ist (Leerzeichen, Tabulator, Zeilenumbruch).",
+  "Character.toUpperCase": "Liefert den passenden Großbuchstaben, andere Zeichen unverändert.",
+  "Character.toLowerCase": "Liefert den passenden Kleinbuchstaben, andere Zeichen unverändert.",
+  "Character.getNumericValue": "Liefert den Zahlenwert einer Ziffer (`'7'` wird 7), für a bis z die Werte 10 bis 35, sonst -1.",
+  "Character.toString": "Wandelt das Zeichen in einen String um. Geht auch mit der Nummer eines Zeichens.",
   "System.out.println": "Gibt einen Wert auf der Konsole aus und beginnt eine neue Zeile.",
   "System.out.print": "Gibt einen Wert auf der Konsole ohne Zeilenumbruch aus.",
   "IO.println": "Kompakte Konsolenausgabe mit Zeilenumbruch (JEP 512 / EF-Starter).",
@@ -251,8 +324,9 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Math.min": "Liefert den kleineren von zwei Werten.",
   "Math.max": "Liefert den größeren von zwei Werten.",
   "Math.sqrt": "Berechnet die Quadratwurzel.",
-  "Math.pow": "Berechnet die Potenz `a^b`.",
+  "Math.pow": "Berechnet die Potenz `base` hoch `exponent`.",
   "Math.round": "Rundet eine Gleitkommazahl auf die nächste ganze Zahl.",
+  "Math.random": "Liefert eine Zufallszahl von 0.0 bis unter 1.0. Bei jedem Programmstart kommt dieselbe Folge von Zahlen, damit sich Läufe wiederholen lassen.",
 };
 
 interface BuiltinMemberSpec {
@@ -270,6 +344,13 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "substring", kind: "method", returnType: "String", params: [{ name: "beginIndex", type: "int" }, { name: "endIndex", type: "int" }], docKey: "String.substring" },
   { name: "equals", kind: "method", returnType: "boolean", params: [{ name: "other", type: "Object" }], docKey: "String.equals" },
   { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.indexOf" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }, { name: "fromIndex", type: "int" }], docKey: "String.indexOf" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }], docKey: "String.indexOf" },
+  { name: "indexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }, { name: "fromIndex", type: "int" }], docKey: "String.indexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }], docKey: "String.lastIndexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "str", type: "String" }, { name: "fromIndex", type: "int" }], docKey: "String.lastIndexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }], docKey: "String.lastIndexOf" },
+  { name: "lastIndexOf", kind: "method", returnType: "int", params: [{ name: "ch", type: "char" }, { name: "fromIndex", type: "int" }], docKey: "String.lastIndexOf" },
   { name: "toUpperCase", kind: "method", returnType: "String", params: [], docKey: "String.toUpperCase" },
   { name: "toLowerCase", kind: "method", returnType: "String", params: [], docKey: "String.toLowerCase" },
   { name: "trim", kind: "method", returnType: "String", params: [], docKey: "String.trim" },
@@ -279,13 +360,53 @@ const STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "isEmpty", kind: "method", returnType: "boolean", params: [], docKey: "String.isEmpty" },
   { name: "compareTo", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareTo" },
   { name: "replace", kind: "method", returnType: "String", params: [{ name: "target", type: "String" }, { name: "replacement", type: "String" }], docKey: "String.replace" },
+  { name: "replace", kind: "method", returnType: "String", params: [{ name: "oldChar", type: "char" }, { name: "newChar", type: "char" }], docKey: "String.replace" },
   { name: "concat", kind: "method", returnType: "String", params: [{ name: "str", type: "String" }], docKey: "String.concat" },
+  { name: "equalsIgnoreCase", kind: "method", returnType: "boolean", params: [{ name: "other", type: "String" }], docKey: "String.equalsIgnoreCase" },
+  { name: "compareToIgnoreCase", kind: "method", returnType: "int", params: [{ name: "other", type: "String" }], docKey: "String.compareToIgnoreCase" },
+  { name: "split", kind: "method", returnType: "String[]", params: [{ name: "regex", type: "String" }], docKey: "String.split" },
+  { name: "split", kind: "method", returnType: "String[]", params: [{ name: "regex", type: "String" }, { name: "limit", type: "int" }], docKey: "String.split" },
+  { name: "toCharArray", kind: "method", returnType: "char[]", params: [], docKey: "String.toCharArray" },
+  { name: "repeat", kind: "method", returnType: "String", params: [{ name: "count", type: "int" }], docKey: "String.repeat" },
+  { name: "isBlank", kind: "method", returnType: "boolean", params: [], docKey: "String.isBlank" },
+  { name: "toString", kind: "method", returnType: "String", params: [] },
+  { name: "hashCode", kind: "method", returnType: "int", params: [] },
 ];
+
+const STATIC_STRING_MEMBERS: readonly BuiltinMemberSpec[] = [
+  { name: "valueOf", kind: "method", returnType: "String", params: [{ name: "obj", type: "Object" }], docKey: "String.valueOf" },
+  { name: "format", kind: "method", returnType: "String", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "String.format" },
+  { name: "join", kind: "method", returnType: "String", params: [{ name: "delimiter", type: "String" }, { name: "elements", type: "String..." }], docKey: "String.join" },
+  { name: "join", kind: "method", returnType: "String", params: [{ name: "delimiter", type: "String" }, { name: "elements", type: "ArrayList<String>" }], docKey: "String.join" },
+];
+
+const CHARACTER_MEMBERS: readonly BuiltinMemberSpec[] = (
+  [
+    ["isDigit", "boolean"],
+    ["isLetter", "boolean"],
+    ["isLetterOrDigit", "boolean"],
+    ["isUpperCase", "boolean"],
+    ["isLowerCase", "boolean"],
+    ["isWhitespace", "boolean"],
+    ["toUpperCase", "char"],
+    ["toLowerCase", "char"],
+    ["getNumericValue", "int"],
+    ["toString", "String"],
+  ] as const
+).map(([name, returnType]) => ({
+  name,
+  kind: "method",
+  returnType,
+  params: [{ name: "ch", type: "char" }],
+  docKey: `Character.${name}`,
+}));
 
 const SYSTEM_OUT_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "println", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.println" },
   { name: "println", kind: "method", returnType: "void", params: [], docKey: "System.out.println" },
   { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "System.out.print" },
+  { name: "printf", kind: "method", returnType: "void", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "System.out.printf" },
+  { name: "format", kind: "method", returnType: "void", params: [{ name: "format", type: "String" }, { name: "args", type: "Object..." }], docKey: "System.out.printf" },
 ];
 
 const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
@@ -295,6 +416,7 @@ const SYSTEM_MEMBERS: readonly BuiltinMemberSpec[] = [
 
 const IO_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "println", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "IO.println" },
+  { name: "println", kind: "method", returnType: "void", params: [], docKey: "IO.println" },
   { name: "print", kind: "method", returnType: "void", params: [{ name: "x", type: "Object" }], docKey: "IO.print" },
 ];
 
@@ -303,33 +425,117 @@ const MATH_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "min", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.min" },
   { name: "max", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.max" },
   { name: "sqrt", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }], docKey: "Math.sqrt" },
-  { name: "pow", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }, { name: "b", type: "double" }], docKey: "Math.pow" },
+  { name: "pow", kind: "method", returnType: "double", params: [{ name: "base", type: "double" }, { name: "exponent", type: "double" }], docKey: "Math.pow" },
   { name: "floor", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "ceil", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "round", kind: "method", returnType: "long", params: [{ name: "a", type: "double" }], docKey: "Math.round" },
   { name: "sin", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
   { name: "cos", kind: "method", returnType: "double", params: [{ name: "a", type: "double" }] },
-  { name: "PI", kind: "field", returnType: "double", params: [] },
-  { name: "E", kind: "field", returnType: "double", params: [] },
+  { name: "random", kind: "method", returnType: "double", params: [], docKey: "Math.random" },
+  ...constantMembers("Math"),
 ];
 
-const INTEGER_MEMBERS: readonly BuiltinMemberSpec[] = [
-  { name: "parseInt", kind: "method", returnType: "int", params: [{ name: "s", type: "String" }] },
-  { name: "toString", kind: "method", returnType: "String", params: [{ name: "i", type: "int" }] },
-  { name: "MAX_VALUE", kind: "field", returnType: "int", params: [] },
-  { name: "MIN_VALUE", kind: "field", returnType: "int", params: [] },
-];
+/** Constants like `Integer.MAX_VALUE`. */
+function constantMembers(className: string): readonly BuiltinMemberSpec[] {
+  return libraryConstantsOf(className).map(([name, { type }]) => ({
+    name, kind: "field", returnType: describeType(type), params: [],
+  }));
+}
+
+function method(name: string, returnType: string, params: BuiltinMemberSpec["params"], docKey?: string): BuiltinMemberSpec {
+  return { name, kind: "method", returnType, params, ...(docKey !== undefined ? { docKey } : {}) };
+}
+
+/** `valueOf`, `compare` and the constants, which all wrapper classes have, and what turns a text into a value. */
+function wrapperClassMembers(wrapper: string, simple: string, parse: string | null): readonly BuiltinMemberSpec[] {
+  const value = { name: simple.charAt(0), type: simple };
+  const text = { name: "s", type: "String" };
+  return [
+    ...(parse === null
+      ? []
+      : [method(parse, simple, [text], `${wrapper}.${parse}`), method("valueOf", wrapper, [text], "Wrapper.valueOf")]),
+    method("valueOf", wrapper, [value], "Wrapper.valueOf"),
+    method("compare", "int", [{ name: "x", type: simple }, { name: "y", type: simple }], "Wrapper.compare"),
+    ...constantMembers(wrapper),
+  ];
+}
+
+/** `Integer.min(a, b)` and the like. */
+function numberClassMembers(simple: string): readonly BuiltinMemberSpec[] {
+  const values = [{ name: "a", type: simple }, { name: "b", type: simple }];
+  return [
+    method("min", simple, values, "Math.min"),
+    method("max", simple, values, "Math.max"),
+    toStringMember(simple),
+  ];
+}
+
+function toStringMember(simple: string): BuiltinMemberSpec {
+  return method("toString", "String", [{ name: simple.charAt(0), type: simple }]);
+}
 
 const DOUBLE_MEMBERS: readonly BuiltinMemberSpec[] = [
-  { name: "parseDouble", kind: "method", returnType: "double", params: [{ name: "s", type: "String" }] },
-  { name: "isNaN", kind: "method", returnType: "boolean", params: [{ name: "v", type: "double" }] },
-  { name: "isInfinite", kind: "method", returnType: "boolean", params: [{ name: "v", type: "double" }] },
+  ...wrapperClassMembers("Double", "double", "parseDouble"),
+  ...numberClassMembers("double"),
+  method("isNaN", "boolean", [{ name: "v", type: "double" }]),
+  method("isInfinite", "boolean", [{ name: "v", type: "double" }]),
+];
+
+const BOOLEAN_MEMBERS: readonly BuiltinMemberSpec[] = [
+  ...wrapperClassMembers("Boolean", "boolean", "parseBoolean"),
+  toStringMember("boolean"),
 ];
 
 const OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
   { name: "equals", kind: "method", returnType: "boolean", params: [{ name: "other", type: "Object" }] },
   { name: "toString", kind: "method", returnType: "String", params: [] },
+  { name: "hashCode", kind: "method", returnType: "int", params: [] },
 ];
+
+const NUMBER_OBJECT_MEMBERS: readonly BuiltinMemberSpec[] = [
+  method("intValue", "int", [], "Number.intValue"),
+  method("longValue", "long", [], "Number.longValue"),
+  method("doubleValue", "double", [], "Number.doubleValue"),
+  method("byteValue", "byte", [], "Number.byteValue"),
+  method("shortValue", "short", [], "Number.shortValue"),
+];
+
+const compareTo = (type: string): BuiltinMemberSpec =>
+  method("compareTo", "int", [{ name: "other", type }], "Comparable.compareTo");
+
+/** Members of objects like `Integer` or `Double`; every object has `equals` etc. as well. */
+const WRAPPER_OBJECT_MEMBERS: ReadonlyMap<string, readonly BuiltinMemberSpec[]> = new Map([
+  ["Number", NUMBER_OBJECT_MEMBERS],
+  ["Byte", [...NUMBER_OBJECT_MEMBERS, compareTo("Byte")]],
+  ["Short", [...NUMBER_OBJECT_MEMBERS, compareTo("Short")]],
+  ["Integer", [...NUMBER_OBJECT_MEMBERS, compareTo("Integer")]],
+  ["Long", [...NUMBER_OBJECT_MEMBERS, compareTo("Long")]],
+  ["Double", [...NUMBER_OBJECT_MEMBERS, compareTo("Double"), method("isNaN", "boolean", []), method("isInfinite", "boolean", [])]],
+  ["Character", [method("charValue", "char", []), compareTo("Character")]],
+  ["Boolean", [method("booleanValue", "boolean", []), compareTo("Boolean")]],
+]);
+
+/** Members called on a built-in class itself, e.g. `Math.abs(x)`. */
+const STATIC_MEMBERS_BY_CLASS: ReadonlyMap<string, readonly BuiltinMemberSpec[]> = new Map([
+  ["System", SYSTEM_MEMBERS],
+  ["IO", IO_MEMBERS],
+  ["Math", MATH_MEMBERS],
+  ["Byte", [...wrapperClassMembers("Byte", "byte", "parseByte"), toStringMember("byte")]],
+  ["Short", [...wrapperClassMembers("Short", "short", "parseShort"), toStringMember("short")]],
+  ["Integer", [...wrapperClassMembers("Integer", "int", "parseInt"), ...numberClassMembers("int")]],
+  ["Long", [...wrapperClassMembers("Long", "long", "parseLong"), ...numberClassMembers("long")]],
+  ["Double", DOUBLE_MEMBERS],
+  ["Boolean", BOOLEAN_MEMBERS],
+  ["String", STATIC_STRING_MEMBERS],
+  ["Character", [...CHARACTER_MEMBERS, ...wrapperClassMembers("Character", "char", null)]],
+]);
+
+/** Members of a value whose class is not written in Java here; every object has `equals` etc. */
+function objectMembers(type: ClassType): readonly BuiltinMemberSpec[] {
+  if (type.name === "String") return STRING_MEMBERS;
+  const ownMembers = isNumberClass(type) ? WRAPPER_OBJECT_MEMBERS.get(typeToString(type)) : undefined;
+  return [...(ownMembers ?? []), ...OBJECT_MEMBERS];
+}
 
 const JAVA_KEYWORDS: readonly string[] = [
   "public",
@@ -342,11 +548,7 @@ const JAVA_KEYWORDS: readonly string[] = [
   "extends",
   "implements",
   "void",
-  "int",
-  "long",
-  "double",
-  "boolean",
-  "char",
+  ...Object.keys(WRAPPER_TYPES),
   "var",
   "if",
   "else",
@@ -374,24 +576,7 @@ const JAVA_KEYWORDS: readonly string[] = [
 
 /** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
 export function formatJavaType(t: JavaType): string {
-  switch (t.kind) {
-    case "primitive":
-      return t.name;
-    case "void":
-      return "void";
-    case "null":
-      return "null";
-    case "error":
-      return "<error>";
-    case "array":
-      return `${formatJavaType(t.element)}[]`;
-    case "class": {
-      if (t.typeArgs && t.typeArgs.length > 0) {
-        return `${t.name}<${t.typeArgs.map(formatJavaType).join(", ")}>`;
-      }
-      return t.name;
-    }
-  }
+  return withQualifiedNames(describeType(t));
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
@@ -420,6 +605,16 @@ export function levenshteinDistance(a: string, b: string): number {
     curr = tmp;
   }
   return prev[n]!;
+}
+
+/** Number of letters both names have in common at the beginning and at the end. */
+function countSharedEnds(a: string, b: string): number {
+  const max = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix < max && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < max - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return prefix + suffix;
 }
 
 function isIdentChar(ch: string): boolean {
@@ -457,18 +652,43 @@ function scoreCandidate(candidate: string, prefix: string, baseBoost = 0): numbe
   return -1;
 }
 
-function buildSubstMap(
+/** What the type parameters of `cls` stand for in an object of type `receiver`, also if it only inherits them. */
+function typeArgsFor(
+  model: SemanticModel,
+  receiver: ClassType | undefined,
   cls: ClassSymbol,
-  typeArgs?: readonly JavaType[],
-): Map<string, JavaType> {
-  const subst = new Map<string, JavaType>();
-  if (typeArgs && cls.typeParams.length > 0) {
-    const count = Math.min(cls.typeParams.length, typeArgs.length);
-    for (let i = 0; i < count; i++) {
-      subst.set(cls.typeParams[i]!.name, typeArgs[i]!);
-    }
-  }
-  return subst;
+): ReadonlyMap<string, JavaType> | undefined {
+  const typeArgs = receiver === undefined ? undefined : model.relations.asSuper(receiver, cls.name)?.typeArgs;
+  if (typeArgs === undefined) return undefined;
+  return new Map(cls.allTypeParams.flatMap((tp, i) => (typeArgs[i] === undefined ? [] : [[tp.key, typeArgs[i]] as const])));
+}
+
+function parameterOf(method: MethodSymbol, index: number, subst?: ReadonlyMap<string, JavaType>): SignatureParameter {
+  const { name, type } = method.params[index]!;
+  const known = subst ? substituteTypeParams(type, subst) : type;
+  const isVarargs = method.isVarargs === true && index === method.params.length - 1 && known.kind === "array";
+  const typeName = isVarargs ? `${formatJavaType(known.element)}...` : formatJavaType(known);
+  return { label: `${typeName} ${name}`, name, typeName };
+}
+
+function returnTypeOf(method: MethodSymbol, subst?: ReadonlyMap<string, JavaType>): string {
+  // An `ArrayList<? extends Animal>` gives an `Animal`.
+  return formatJavaType(subst ? upperBound(substituteTypeParams(method.returnType, subst)) : method.returnType);
+}
+
+/** Key of the text about a class or its member. The library's texts do not describe own classes. */
+function docKeyOf(model: SemanticModel, className: string, member?: string): string {
+  const isOwn = model.classes.get(className)?.uri.startsWith("stdlib:") === false;
+  const name = isOwn ? "" : displayThrowableName(className);
+  return member === undefined ? name : `${name}.${member}`;
+}
+
+/** The class and the interfaces with the members of a value of this type. */
+function classesOf(model: SemanticModel, type: JavaType): readonly { readonly cls: ClassSymbol; readonly type: ClassType }[] {
+  return allTypesOf(type).flatMap((t) => {
+    const cls = t.kind === "class" ? model.classes.get(t.name) : undefined;
+    return t.kind === "class" && cls ? [{ cls, type: t }] : [];
+  });
 }
 
 function formatClassHeader(cls: ClassSymbol): string {
@@ -488,20 +708,9 @@ function formatClassHeader(cls: ClassSymbol): string {
   return `${cls.isInterface ? "interface" : "class"} ${cls.name}${tp}`;
 }
 
-function formatMethodSignature(
-  name: string,
-  returnType: JavaType,
-  params: readonly ParameterSymbol[],
-  subst?: ReadonlyMap<string, JavaType>,
-): string {
-  const ret = subst ? substituteTypeParams(returnType, subst) : returnType;
-  const paramStr = params
-    .map((p) => {
-      const pt = subst ? substituteTypeParams(p.type, subst) : p.type;
-      return `${formatJavaType(pt)} ${p.name}`;
-    })
-    .join(", ");
-  return `${formatJavaType(ret)} ${name}(${paramStr})`;
+function formatMethodSignature(method: MethodSymbol, subst?: ReadonlyMap<string, JavaType>): string {
+  const params = method.params.map((_, i) => parameterOf(method, i, subst).label).join(", ");
+  return `${returnTypeOf(method, subst)} ${method.name}(${params})`;
 }
 
 function findDeepestTokenAtOffset(root: SyntaxNode, offset: number): SyntaxToken | null {
@@ -560,6 +769,24 @@ function findEnclosingNode(
     }
   });
   return best;
+}
+
+function findEnclosingClass(model: SemanticModel, root: SyntaxNode, offset: number): ClassSymbol | undefined {
+  const node = findEnclosingNode(
+    root,
+    offset,
+    (n) =>
+      n.kind === SyntaxKind.ClassDecl ||
+      n.kind === SyntaxKind.InterfaceDecl ||
+      n.kind === SyntaxKind.RecordDecl ||
+      n.kind === SyntaxKind.EnumDecl,
+  );
+  // Code outside of all classes belongs to the class of the file.
+  if (node === null) return [...model.classes.values()].find((c) => c.isCompactImplicit);
+  const idents = node.tokens().filter((t) => t.kind === TokenKind.Identifier);
+  const isRecordWord = node.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record";
+  const name = idents[isRecordWord ? 1 : 0]?.text;
+  return name !== undefined ? model.classes.get(name) : undefined;
 }
 
 function findDirectToken(node: SyntaxNode, kind: TokenKind): SyntaxToken | null {
@@ -660,7 +887,7 @@ export class JavaLanguageService {
       return { model: this.lastCache.model, root: this.lastCache.root };
     }
 
-    const files = this.buildWorkspaceFiles(uri, source, options);
+    const files = this.buildWorkspaceFiles(uri, source, { ...options, compilationMode });
     const model = analyzeProgram(files, { compilationMode });
     const unit = model.files.find((f) => f.uri === uri);
     const root = unit ? unit.parseResult.root : model.files[model.files.length - 1]!.parseResult.root;
@@ -828,34 +1055,15 @@ export class JavaLanguageService {
       }
     };
 
+    const enclosingClass = findEnclosingClass(model, root, dotOffset);
+
     // Builtin static/special receivers
     if (recvSym?.kind === "system_out") {
       addBuiltinSpecs(SYSTEM_OUT_MEMBERS);
       return sortCompletions(rawItems);
     }
     if (recvSym?.kind === "builtin_class") {
-      switch (recvSym.className) {
-        case "System":
-          addBuiltinSpecs(SYSTEM_MEMBERS);
-          break;
-        case "IO":
-          addBuiltinSpecs(IO_MEMBERS);
-          break;
-        case "Math":
-          addBuiltinSpecs(MATH_MEMBERS);
-          break;
-        case "Integer":
-          addBuiltinSpecs(INTEGER_MEMBERS);
-          break;
-        case "Double":
-          addBuiltinSpecs(DOUBLE_MEMBERS);
-          break;
-        case "String":
-          addItem("valueOf", "method", "String valueOf(Object obj)", "valueOf(", undefined, 20);
-          break;
-        default:
-          break;
-      }
+      addBuiltinSpecs(STATIC_MEMBERS_BY_CLASS.get(recvSym.className) ?? []);
       return sortCompletions(rawItems);
     }
 
@@ -863,7 +1071,7 @@ export class JavaLanguageService {
     if (recvSym?.kind === "class_ref") {
       const cls = model.classes.get(recvSym.className);
       if (cls) {
-        this.collectClassMembers(model, cls, undefined, true, addItem);
+        this.collectClassMembers(model, cls, enclosingClass, undefined, true, addItem);
       }
       return sortCompletions(rawItems);
     }
@@ -876,21 +1084,12 @@ export class JavaLanguageService {
 
     // Instance member access on a class type
     if (recvType?.kind === "class") {
-      if (recvType.name === "String") {
-        addBuiltinSpecs(STRING_MEMBERS);
-        return sortCompletions(rawItems);
+      const seenMethodKeys = new Set<string>();
+      const from = isClassItself(recvType) ? enclosingClass : undefined;
+      for (const { cls, type } of classesOf(model, recvType)) {
+        this.collectClassMembers(model, cls, from, type, false, addItem, seenMethodKeys);
       }
-      if (recvType.name === "Object") {
-        addBuiltinSpecs(OBJECT_MEMBERS);
-        return sortCompletions(rawItems);
-      }
-      const cls = model.classes.get(recvType.name);
-      if (cls) {
-        const subst = buildSubstMap(cls, recvType.typeArgs);
-        this.collectClassMembers(model, cls, subst, false, addItem);
-      }
-      // Always include Object methods as fallback
-      addBuiltinSpecs(OBJECT_MEMBERS);
+      addBuiltinSpecs(objectMembers(recvType));
     }
 
     return sortCompletions(rawItems);
@@ -899,7 +1098,9 @@ export class JavaLanguageService {
   private collectClassMembers(
     model: SemanticModel,
     cls: ClassSymbol,
-    subst: ReadonlyMap<string, JavaType> | undefined,
+    /** Class the completed code is part of. */
+    from: ClassSymbol | undefined,
+    receiver: ClassType | undefined,
     staticOnly: boolean,
     addItem: (
       label: string,
@@ -909,39 +1110,44 @@ export class JavaLanguageService {
       docKey?: string,
       boost?: number,
     ) => void,
+    seenMethodKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenMethodKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
       if (visited.has(cur.name)) continue;
       visited.add(cur.name);
+      const subst = typeArgsFor(model, receiver, cur);
 
       const isDirect = cur.name === cls.name;
       const boost = isDirect ? 30 : 10;
+      const isHidden = (member: { readonly isPrivate?: boolean }): boolean =>
+        member.isPrivate === true && !(isDirect && from !== undefined && model.canAccessPrivate(from.name, cur.name));
 
       for (const field of cur.fields.values()) {
-        if (staticOnly !== field.isStatic) continue;
+        if (staticOnly !== field.isStatic || isHidden(field)) continue;
         if (field.name.startsWith("$")) continue;
         if (cur.isRecord && !field.isStatic) continue;
-        const ft = subst ? substituteTypeParams(field.type, subst) : field.type;
+        const ft = subst ? upperBound(substituteTypeParams(field.type, subst)) : field.type;
         addItem(
           field.name,
           "field",
           `${formatJavaType(ft)} ${field.name}`,
           field.name,
-          `${cur.name}.${field.name}`,
+          docKeyOf(model, cur.name, field.name),
           boost,
         );
       }
 
       for (const method of cur.methods) {
-        if (staticOnly !== method.isStatic) continue;
+        if (staticOnly !== method.isStatic || isHidden(method)) continue;
+        // Only the interface itself has its `static` methods.
+        if (method.isStatic && cur.isInterface && !isDirect) continue;
         if (method.name.startsWith("$")) continue;
-        const sig = formatMethodSignature(method.name, method.returnType, method.params, subst);
-        const key = `${method.name}(${method.params.map((p) => formatJavaType(p.type)).join(",")})`;
+        const sig = formatMethodSignature(method, subst);
+        const key = `${method.name}(${method.params.map((p) => typeToString(p.type)).join(",")})`;
         if (seenMethodKeys.has(key)) continue;
         seenMethodKeys.add(key);
 
@@ -951,7 +1157,7 @@ export class JavaLanguageService {
           "method",
           sig,
           insertText,
-          `${cur.name}.${method.name}`,
+          docKeyOf(model, cur.name, method.name),
           boost + 5,
         );
       }
@@ -1003,11 +1209,14 @@ export class JavaLanguageService {
       });
     };
 
-    // 1. Collect local variables & parameters in enclosing method/constructor before offset
+    // 1. Collect local variables & parameters in enclosing method/constructor/initializer before offset
     const enclosingMethod = findEnclosingNode(
       root,
       offset,
-      (n) => n.kind === SyntaxKind.MethodDecl || n.kind === SyntaxKind.ConstructorDecl,
+      (n) =>
+        n.kind === SyntaxKind.MethodDecl ||
+        n.kind === SyntaxKind.ConstructorDecl ||
+        n.kind === SyntaxKind.InitializerBlock,
     );
     if (enclosingMethod !== null) {
       // Parameters
@@ -1047,26 +1256,10 @@ export class JavaLanguageService {
     }
 
     // 2. Enclosing class / record / enum fields & methods
-    const enclosingClassNode = findEnclosingNode(
-      root,
-      offset,
-      (n) =>
-        n.kind === SyntaxKind.ClassDecl ||
-        n.kind === SyntaxKind.InterfaceDecl ||
-        n.kind === SyntaxKind.RecordDecl ||
-        n.kind === SyntaxKind.EnumDecl,
-    );
-    if (enclosingClassNode !== null) {
-      const idents = enclosingClassNode.tokens().filter((t) => t.kind === TokenKind.Identifier);
-      const classNameTok =
-        enclosingClassNode.kind === SyntaxKind.RecordDecl && idents.length >= 2 && idents[0]!.text === "record"
-          ? idents[1]!
-          : (idents[0] ?? null);
-      const cls = classNameTok ? model.classes.get(classNameTok.text) : undefined;
-      if (cls) {
-        this.collectClassMembers(model, cls, undefined, false, addItem);
-        this.collectClassMembers(model, cls, undefined, true, addItem);
-      }
+    const enclosingClass = findEnclosingClass(model, root, offset);
+    if (enclosingClass) {
+      this.collectClassMembers(model, enclosingClass, enclosingClass, undefined, false, addItem);
+      this.collectClassMembers(model, enclosingClass, enclosingClass, undefined, true, addItem);
     }
 
     // 3. Visible classes (user + NRW stdlib + Turtle + builtins)
@@ -1081,12 +1274,13 @@ export class JavaLanguageService {
         "class",
         formatClassHeader(cls),
         cls.name,
-        cls.name,
+        docKeyOf(model, cls.name),
         25,
       );
     }
 
-    for (const builtinClass of ["String", "System", "Math", "IO", "Integer", "Double", "Object"]) {
+    for (const builtinClass of ["String", "System", "Math", "IO", ...WRAPPER_OBJECT_MEMBERS.keys(), "Object"]) {
+      if (model.classes.has(builtinClass)) continue;
       addItem(builtinClass, "class", `class ${builtinClass}`, builtinClass, builtinClass, 20);
     }
 
@@ -1138,19 +1332,17 @@ export class JavaLanguageService {
           if (recv) {
             const rt = model.exprTypes.get(model.nodeKey(uri, recv.id));
             if (rt?.kind === "class") {
-              const cls = model.classes.get(rt.name);
-              if (cls) subst = buildSubstMap(cls, rt.typeArgs);
+              const cls = model.classes.get(sym.symbol.className);
+              if (cls) subst = typeArgsFor(model, rt, cls);
             }
           }
         }
-        const sig = formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params, subst);
-        const retType = callType
-          ? formatJavaType(callType)
-          : formatJavaType(subst ? substituteTypeParams(sym.symbol.returnType, subst) : sym.symbol.returnType);
-        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        const sig = formatMethodSignature(sym.symbol, subst);
+        const retType = callType ? formatJavaType(callType) : returnTypeOf(sym.symbol, subst);
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span: token.span,
-          signature: `${sym.symbol.className}.${sig}`,
+          signature: `${withQualifiedNames(sym.symbol.className)}.${sig}`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1158,10 +1350,24 @@ export class JavaLanguageService {
       if (sym?.kind === "builtin_call") {
         const retType = formatJavaType(sym.returnType);
         const argsStr = sym.argTypes.map(formatJavaType).join(", ");
-        const doc = SYMBOL_DOCS_DE[sym.builtin] ?? SYMBOL_DOCS_DE[sym.builtin.replace(/\d+$/, "")];
+        // `String.indexOf2`, `String.indexOfChar`: variants of the same Java method
+        const builtin = sym.builtin
+          .replace(/\d+$/, "")
+          .replace(/^(String\.(?:indexOf|lastIndexOf|replace))Char$/, "$1");
+        // All wrapper classes share these: the program says which class and which name is meant.
+        const receiver = parent.kind === SyntaxKind.MemberAccessExpr ? parent.children()[0] : undefined;
+        const receiverType = receiver && model.exprTypes.get(model.nodeKey(uri, receiver.id));
+        const isShared = builtin.startsWith("Wrapper.") && receiverType !== undefined;
+        const methodName = findDirectToken(parent, TokenKind.Identifier)?.text ?? "";
+        // `Integer.max` is the method of `Math` with another name.
+        const receiverSym = receiver && model.resolvedSymbols.get(model.nodeKey(uri, receiver.id));
+        const isRenamed = builtin.startsWith("Math.") && receiverSym?.kind === "builtin_class";
+        const name = isShared ? `${typeToString(receiverType)}.${methodName}` : isRenamed ? `${receiverSym.className}.${methodName}` : builtin;
+        const docKeys = [name, builtin, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];
+        const doc = docKeys.map((key) => SYMBOL_DOCS_DE[key]).find((text) => text !== undefined);
         return {
           span: token.span,
-          signature: `${retType} ${sym.builtin}(${argsStr})`,
+          signature: `${retType} ${name}(${argsStr})`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1171,7 +1377,7 @@ export class JavaLanguageService {
     // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
     const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
     if (sym !== undefined) {
-      const hover = this.hoverFromResolvedSymbol(model, sym, token.span);
+      const hover = this.hoverFromResolvedSymbol(model, sym, token.span, model.exprTypes.get(model.nodeKey(uri, parent.id)));
       if (hover !== null) {
         return hover;
       }
@@ -1181,7 +1387,7 @@ export class JavaLanguageService {
     if (parent.kind === SyntaxKind.TypeReference) {
       const cls = model.classes.get(token.text);
       if (cls) {
-        const doc = SYMBOL_DOCS_DE[cls.name];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, cls.name)];
         return {
           span: token.span,
           signature: formatClassHeader(cls),
@@ -1189,11 +1395,13 @@ export class JavaLanguageService {
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
-      if (token.text === "String" || token.text === "Object") {
+      if (token.text === "String" || token.text === "Object" || numberClassNamed(token.text) !== null) {
+        const doc = SYMBOL_DOCS_DE[token.text];
         return {
           span: token.span,
           signature: `class ${token.text}`,
           typeName: token.text,
+          ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
     }
@@ -1207,7 +1415,7 @@ export class JavaLanguageService {
     ) {
       const cls = model.classes.get(token.text);
       if (cls) {
-        const doc = SYMBOL_DOCS_DE[cls.name];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, cls.name)];
         return {
           span: token.span,
           signature: formatClassHeader(cls),
@@ -1254,7 +1462,7 @@ export class JavaLanguageService {
           if (m.uri === uri && m.nodeId === parent.id) {
             return {
               span: token.span,
-              signature: formatMethodSignature(m.name, m.returnType, m.params),
+              signature: formatMethodSignature(m),
               typeName: formatJavaType(m.returnType),
             };
           }
@@ -1323,10 +1531,12 @@ export class JavaLanguageService {
     return null;
   }
 
+  /** `type`: what a field is in this place, `String` for the `T value` of a `Box<String>`. */
   private hoverFromResolvedSymbol(
     model: SemanticModel,
     sym: ResolvedSymbol,
     span: TextSpan,
+    type: JavaType | undefined,
   ): HoverResult | null {
     switch (sym.kind) {
       case "local": {
@@ -1339,27 +1549,27 @@ export class JavaLanguageService {
         };
       }
       case "field": {
-        const tn = formatJavaType(sym.symbol.type);
-        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        const tn = formatJavaType(type === undefined || type.kind === "error" ? sym.symbol.type : type);
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${sym.symbol.className}.${sym.symbol.name}`,
+          signature: `${sym.symbol.isStatic ? "static " : ""}${tn} ${withQualifiedNames(sym.symbol.className)}.${sym.symbol.name}`,
           typeName: tn,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
       case "method": {
-        const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.symbol.className, sym.symbol.name)];
         return {
           span,
-          signature: `${sym.symbol.className}.${formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params)}`,
+          signature: `${withQualifiedNames(sym.symbol.className)}.${formatMethodSignature(sym.symbol)}`,
           typeName: formatJavaType(sym.symbol.returnType),
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
       }
       case "class_ref": {
         const cls = model.classes.get(sym.className);
-        const doc = SYMBOL_DOCS_DE[sym.className];
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, sym.className)];
         return {
           span,
           signature: cls ? formatClassHeader(cls) : `class ${sym.className}`,
@@ -1401,7 +1611,7 @@ export class JavaLanguageService {
         const tn = formatJavaType(sym.type);
         return {
           span,
-          signature: `static final ${tn} ${sym.name} = ${String(sym.value)}`,
+          signature: `static final ${tn} ${sym.name} = ${tn === "Boolean" ? sym.value !== 0 : sym.value}`,
           typeName: tn,
         };
       }
@@ -1463,7 +1673,7 @@ export class JavaLanguageService {
         return {
           uri: sym.symbol.uri,
           span: sym.symbol.span,
-          name: sym.symbol.className,
+          name: withQualifiedNames(sym.symbol.className),
           kind: "constructor",
         };
       }
@@ -1500,7 +1710,7 @@ export class JavaLanguageService {
           return {
             uri: sym.symbol.uri,
             span: sym.symbol.span,
-            name: sym.symbol.className,
+            name: withQualifiedNames(sym.symbol.className),
             kind: "constructor",
           };
         case "class_ref": {
@@ -1677,7 +1887,7 @@ export class JavaLanguageService {
             return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
           });
           signatures.push({
-            label: `${cls.name}(${params.map((p) => p.label).join(", ")})`,
+            label: `${withQualifiedNames(cls.name)}(${params.map((p) => p.label).join(", ")})`,
             parameters: params,
           });
         }
@@ -1699,29 +1909,23 @@ export class JavaLanguageService {
           if (recvSym?.kind === "system_out") {
             this.pushBuiltinSignatures(SYSTEM_OUT_MEMBERS, methodName, signatures);
           } else if (recvSym?.kind === "builtin_class") {
-            if (recvSym.className === "Math") {
-              this.pushBuiltinSignatures(MATH_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "IO") {
-              this.pushBuiltinSignatures(IO_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "Integer") {
-              this.pushBuiltinSignatures(INTEGER_MEMBERS, methodName, signatures);
-            } else if (recvSym.className === "Double") {
-              this.pushBuiltinSignatures(DOUBLE_MEMBERS, methodName, signatures);
-            }
+            this.pushBuiltinSignatures(
+              STATIC_MEMBERS_BY_CLASS.get(recvSym.className) ?? [],
+              methodName,
+              signatures,
+            );
           } else if (recvSym?.kind === "class_ref") {
             const cls = model.classes.get(recvSym.className);
             if (cls) {
               this.pushClassMethodSignatures(model, cls, methodName, undefined, true, signatures);
             }
           } else if (recvType?.kind === "class") {
-            if (recvType.name === "String") {
-              this.pushBuiltinSignatures(STRING_MEMBERS, methodName, signatures);
-            } else {
-              const cls = model.classes.get(recvType.name);
-              if (cls) {
-                const subst = buildSubstMap(cls, recvType.typeArgs);
-                this.pushClassMethodSignatures(model, cls, methodName, subst, false, signatures);
-              }
+            const seenKeys = new Set<string>();
+            for (const { cls, type } of classesOf(model, recvType)) {
+              this.pushClassMethodSignatures(model, cls, methodName, type, false, signatures, seenKeys);
+            }
+            if (signatures.length === 0) {
+              this.pushBuiltinSignatures(objectMembers(recvType), methodName, signatures);
             }
           }
         }
@@ -1760,10 +1964,15 @@ export class JavaLanguageService {
       }
     }
 
+    // `Object... args` stays active for every further argument.
+    const activeParams = signatures[activeSignature]!.parameters;
+    const takesMore = activeParams[activeParams.length - 1]?.typeName.endsWith("...") ?? false;
     return {
       signatures,
       activeSignature,
-      activeParameter,
+      activeParameter: takesMore
+        ? Math.min(activeParameter, activeParams.length - 1)
+        : activeParameter,
     };
   }
 
@@ -1792,42 +2001,40 @@ export class JavaLanguageService {
     model: SemanticModel,
     cls: ClassSymbol,
     methodName: string,
-    subst: ReadonlyMap<string, JavaType> | undefined,
+    receiver: ClassType | undefined,
     staticFilter: boolean | null,
     out: SignatureInformation[],
+    seenKeys = new Set<string>(),
   ): void {
     const visited = new Set<string>();
     const queue: ClassSymbol[] = [cls];
-    const seenKeys = new Set<string>();
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
       if (visited.has(cur.name)) continue;
       visited.add(cur.name);
+      const subst = typeArgsFor(model, receiver, cur);
 
       for (const m of cur.methods) {
         if (m.name !== methodName) continue;
         if (staticFilter !== null && m.isStatic !== staticFilter) continue;
-        const key = `${m.name}(${m.params.map((p) => formatJavaType(p.type)).join(",")})`;
+        // Only the interface itself has its `static` methods.
+        if (m.isStatic && cur.isInterface && cur !== cls) continue;
+        const key = `${m.name}(${m.params.map((p) => typeToString(p.type)).join(",")})`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
 
-        const params: SignatureParameter[] = m.params.map((p) => {
-          const pt = subst ? substituteTypeParams(p.type, subst) : p.type;
-          const tn = formatJavaType(pt);
-          return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
-        });
-        const retType = subst ? substituteTypeParams(m.returnType, subst) : m.returnType;
-        const doc = SYMBOL_DOCS_DE[`${cur.name}.${m.name}`];
+        const params = m.params.map((_, i) => parameterOf(m, i, subst));
+        const doc = SYMBOL_DOCS_DE[docKeyOf(model, cur.name, m.name)];
         out.push({
-          label: `${formatJavaType(retType)} ${m.name}(${params.map((p) => p.label).join(", ")})`,
+          label: formatMethodSignature(m, subst),
           parameters: params,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         });
       }
 
-      if (cur.superClassName) {
-        const sup = model.classes.get(cur.superClassName);
+      for (const name of [cur.superClassName, ...cur.interfaceNames]) {
+        const sup = name === null ? undefined : model.classes.get(name);
         if (sup) queue.push(sup);
       }
     }
@@ -1943,6 +2150,7 @@ export class JavaLanguageService {
           const candidates = this.getCompletions(uri, source, diag.span.to, options);
           let bestCandidate: string | null = null;
           let bestDist = Infinity;
+          let bestSharedEnds = 0;
           const maxAllowedDist = unknownName.length <= 4 ? 1 : unknownName.length <= 8 ? 2 : 3;
 
           for (const item of candidates) {
@@ -1951,8 +2159,12 @@ export class JavaLanguageService {
               unknownName.toLowerCase(),
               item.label.toLowerCase(),
             );
-            if (dist > 0 && dist <= maxAllowedDist && dist < bestDist) {
+            if (dist === 0 || dist > maxAllowedDist || dist > bestDist) continue;
+            // Equally close names: "prinf" keeps more of its letters in "printf" than in "print".
+            const sharedEnds = countSharedEnds(unknownName, item.label);
+            if (dist < bestDist || sharedEnds > bestSharedEnds) {
               bestDist = dist;
+              bestSharedEnds = sharedEnds;
               bestCandidate = item.label;
             }
           }
@@ -2068,10 +2280,20 @@ function getBuiltinParamNames(builtin: string, argc: number): readonly string[] 
   switch (builtin) {
     case "String.substring2":
       return ["beginIndex", "endIndex"];
+    case "Wrapper.compare":
+      return ["x", "y"];
     case "String.indexOf2":
+    case "String.lastIndexOf":
       return ["str", "fromIndex"];
+    case "String.indexOfChar":
+    case "String.lastIndexOfChar":
+      return ["ch", "fromIndex"];
+    case "String.split":
+      return ["regex", "limit"];
     case "String.replace":
       return ["target", "replacement"];
+    case "String.replaceChar":
+      return ["oldChar", "newChar"];
     case "Math.min":
     case "Math.max":
       return ["a", "b"];

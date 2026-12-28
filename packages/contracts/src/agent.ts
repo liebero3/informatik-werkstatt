@@ -1,6 +1,5 @@
 import { Type, type Static } from "typebox";
 import {
-  CanonicalSlugSchema,
   IsoUtcTimestampSchema,
   OIDE_PROTOCOL_VERSION,
   type ModuleKind,
@@ -79,12 +78,15 @@ export type AgentMeResponse = Static<typeof AgentMeResponseSchema>;
 /** Query parameters are strings; unknown ones are rejected. */
 const PageLimitSchema = Type.String({ pattern: "^(?:[1-9]\\d?|100)$" });
 
+/** Looser than `CanonicalSlugSchema`: LTI launches and imports also create other course slugs. */
+const CourseSlugQuerySchema = Type.String({ minLength: 1, maxLength: 255 });
+
 /**
  * `:id` in `/api/v2/agent/assignments/:id/...` is the number or the URL-encoded slug of an
  * assignment. A slug that several readable courses use needs `courseSlug`.
  */
 export const AgentAssignmentQuerySchema = Type.Object(
-  { courseSlug: Type.Optional(CanonicalSlugSchema) },
+  { courseSlug: Type.Optional(CourseSlugQuerySchema) },
   { additionalProperties: false },
 );
 export type AgentAssignmentQuery = Static<typeof AgentAssignmentQuerySchema>;
@@ -92,7 +94,7 @@ export type AgentAssignmentQuery = Static<typeof AgentAssignmentQuerySchema>;
 /** `GET /api/v2/agent/assignments` */
 export const AgentAssignmentListQuerySchema = Type.Object(
   {
-    courseSlug: Type.Optional(CanonicalSlugSchema),
+    courseSlug: Type.Optional(CourseSlugQuerySchema),
     limit: Type.Optional(PageLimitSchema),
     cursor: Type.Optional(Type.String({ pattern: "^[1-9]\\d{0,14}$" })),
   },
@@ -148,7 +150,7 @@ export interface AgentAssignmentContext {
 /** `GET /api/v2/agent/assignments/:id/submissions` */
 export const AgentSubmissionsQuerySchema = Type.Object(
   {
-    courseSlug: Type.Optional(CanonicalSlugSchema),
+    courseSlug: Type.Optional(CourseSlugQuerySchema),
     purpose: Type.Optional(Type.Union([Type.Literal("review"), Type.Literal("plenum")])),
     /** A page may be shorter if files or check results are large: only `nextCursor` tells whether it is the last. */
     limit: Type.Optional(PageLimitSchema),
@@ -171,7 +173,7 @@ export interface AgentLatestCheck {
   /** False if the submission or the tests have changed since. */
   readonly isCurrent: boolean;
   readonly passed: boolean;
-  /** 0 if the assignment has no tests or the program does not compile; `details` tells which. */
+  /** 0 if nothing was tested: no tests, no solution yet or not compiled. `details` tells which. */
   readonly totalTests: number;
   readonly passedTests: number;
   readonly failedTests: number;

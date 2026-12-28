@@ -1,9 +1,19 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DatabaseManager, type SlowTxInfo } from "./database-manager.js";
 
 const SHA64_A = "a".repeat(64);
@@ -151,7 +161,7 @@ describe("DatabaseManager & 001_init.sql", () => {
     tempDirs.push(migrationsDir);
     const source = new URL("./migrations/", import.meta.url);
     for (const file of ["001_init.sql", "002_collab.sql"]) {
-      cpSync(new URL(file, source), path.join(migrationsDir, file));
+      copyFileSync(new URL(file, source), path.join(migrationsDir, file));
     }
     const dbPath = path.join(migrationsDir, "old.db");
     const before = new DatabaseManager({ dbPath, migrationsDir });
@@ -555,4 +565,174 @@ describe("DatabaseManager & 001_init.sql", () => {
     ) as { agent_approved: number };
     expect(approved.agent_approved).toBe(1);
   });
+});
+
+/** Rebuilds `workspaces` the way SQLite requires for a changed CHECK constraint. */
+const REBUILD_WORKSPACES = `
+  DROP TRIGGER trg_wf_after_insert;
+  DROP TRIGGER trg_wf_after_update;
+  DROP TRIGGER trg_wf_after_delete;
+  DROP TRIGGER trg_ws_after_delete;
+  DROP TRIGGER trg_workspaces_protect_klausur_delete;
+  CREATE TABLE workspaces_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('java', 'network')),
+    name TEXT NOT NULL
+  ) STRICT;
+  INSERT INTO workspaces_new SELECT id, owner_id, kind, name FROM workspaces;
+  DROP TABLE workspaces;
+  ALTER TABLE workspaces_new RENAME TO workspaces;
+`;
+
+describe("updating a database that already holds student data", () => {
+  let dir: string;
+  let dbPath: string;
+  let migrationsDir: string;
+  let openManager: DatabaseManager | undefined;
+
+  function open(): DatabaseManager {
+    openManager?.close();
+    openManager = new DatabaseManager({ dbPath, migrationsDir });
+    return openManager;
+  }
+
+  function addMigration(name: string, sql: string): void {
+    writeFileSync(path.join(migrationsDir, name), sql);
+  }
+
+  function count(db: DatabaseSync, table: string): unknown {
+    return db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()?.["n"];
+  }
+
+  function counts(manager: DatabaseManager): unknown[] {
+    return manager.read((db) =>
+      ["workspaces", "workspace_files", "snapshots"].map((table) => count(db, table)),
+    );
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "oide-db-update-"));
+    dbPath = path.join(dir, "onlineide.db");
+    migrationsDir = path.join(dir, "migrations");
+    mkdirSync(migrationsDir);
+    const shipped = fileURLToPath(new URL("./migrations", import.meta.url));
+    for (const file of ["001_init.sql", "002_collab.sql"]) {
+      copyFileSync(path.join(shipped, file), path.join(migrationsDir, file));
+    }
+    const dbm = open();
+    dbm.migrate();
+    dbm.writeTx((db) => {
+      db.exec(`
+        INSERT INTO schools (id, slug, name) VALUES (1, 'gym', 'Gymnasium');
+        INSERT INTO users (id, school_id, username) VALUES (1, 1, 'ada');
+        INSERT INTO workspaces (id, owner_id, kind, name) VALUES (1, 1, 'java', 'A'), (2, 1, 'java', 'B');
+        INSERT INTO workspace_files (workspace_id, path, name, content_sha256)
+          VALUES (1, 'A.java', 'A.java', '${SHA64_A}'), (2, 'B.java', 'B.java', '${SHA64_B}');
+        INSERT INTO snapshots (workspace_id, ref, oid, tree_oid, reason, created_at)
+          VALUES (1, 'refs/oide/auto', '${"c".repeat(40)}', '${"d".repeat(40)}', 'auto', '2026-12-01T00:00:00.000Z');
+      `);
+    });
+  });
+
+  afterEach(() => {
+    openManager?.close();
+    openManager = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("keeps files and history when a migration rebuilds the workspaces table", () => {
+    addMigration("003_rebuild.sql", REBUILD_WORKSPACES);
+    const dbm = open();
+    expect(dbm.migrate().applied).toEqual(["003_rebuild.sql"]);
+    expect(counts(dbm)).toEqual([2, 2, 1]);
+    // Foreign keys apply again afterwards.
+    dbm.writeTx((db) => db.exec("DELETE FROM workspaces WHERE id = 1"));
+    expect(counts(dbm)).toEqual([1, 1, 0]);
+  });
+
+  it("applies nothing when a migration leaves data without its owner", () => {
+    addMigration("003_first.sql", "CREATE TABLE extra (id INTEGER) STRICT;");
+    addMigration("004_orphans.sql", "DROP TRIGGER trg_ws_after_delete; DELETE FROM workspaces WHERE id = 1;");
+    const dbm = open();
+    expect(() => dbm.migrate()).toThrow(/foreign_key_check/);
+    expect(counts(dbm)).toEqual([2, 2, 1]);
+    expect(
+      dbm.read((db) => db.prepare("SELECT version FROM schema_migrations").all()),
+    ).toHaveLength(2);
+    expect(() =>
+      dbm.writeTx((db) =>
+        db.exec("INSERT INTO workspaces (owner_id, kind, name) VALUES (99, 'java', 'X')"),
+      ),
+    ).toThrow(/FOREIGN KEY/);
+  });
+
+  it("applies a migration whose number is lower than the last applied one", () => {
+    addMigration("006_later.sql", "CREATE TABLE later (id INTEGER) STRICT;");
+    open().migrate();
+    addMigration("003_earlier.sql", "CREATE TABLE earlier (id INTEGER) STRICT;");
+    expect(open().migrate()).toEqual({
+      applied: ["003_earlier.sql"],
+      alreadyApplied: ["001_init.sql", "002_collab.sql", "006_later.sql"],
+    });
+  });
+
+  it("saves a copy of the database before an update, and only then", () => {
+    const copyPath = `${dbPath}.before-update`;
+    open().migrate();
+    expect(existsSync(copyPath)).toBe(false);
+
+    addMigration("003_loss.sql", "DELETE FROM workspace_files;");
+    addMigration("004_more.sql", "CREATE TABLE extra (id INTEGER) STRICT;");
+    open().migrate();
+    const copy = new DatabaseSync(copyPath, { readOnly: true });
+    try {
+      expect(count(copy, "workspace_files")).toBe(2);
+      expect(count(copy, "schema_migrations")).toBe(2);
+    } finally {
+      copy.close();
+    }
+  });
+
+  it("changes nothing when the copy cannot be written", () => {
+    addMigration("003_loss.sql", "DELETE FROM workspace_files;");
+    mkdirSync(`${dbPath}.before-update`);
+    const dbm = open();
+    expect(() => dbm.migrate()).toThrow(/before the update/);
+    expect(counts(dbm)).toEqual([2, 2, 1]);
+    expect(readdirSync(dir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("starts again from the old state after a crash in the middle of an update", async () => {
+    openManager?.close();
+    openManager = undefined;
+    addMigration("003_first.sql", "CREATE TABLE extra (id INTEGER) STRICT;");
+    addMigration("004_rebuild.sql", `${REBUILD_WORKSPACES} SELECT crash();`);
+    const child = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const { DatabaseManager } = await import(process.argv[1]);
+         const dbm = new DatabaseManager({ dbPath: process.argv[2], migrationsDir: process.argv[3] });
+         dbm.getWriteDb().function("crash", () => process.kill(process.pid, "SIGKILL"));
+         dbm.migrate();`,
+        new URL("../../dist/db/database-manager.js", import.meta.url).href,
+        dbPath,
+        migrationsDir,
+      ],
+      { stdio: "inherit", timeout: 25_000 },
+    );
+    expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
+
+    const dbm = open();
+    expect(counts(dbm)).toEqual([2, 2, 1]);
+    expect(
+      dbm.read((db) => db.prepare("SELECT version FROM schema_migrations").all()),
+    ).toHaveLength(2);
+
+    addMigration("004_rebuild.sql", REBUILD_WORKSPACES);
+    expect(dbm.migrate().applied).toEqual(["003_first.sql", "004_rebuild.sql"]);
+    expect(counts(dbm)).toEqual([2, 2, 1]);
+  }, 30_000);
 });

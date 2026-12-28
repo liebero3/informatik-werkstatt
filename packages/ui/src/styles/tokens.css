@@ -127,11 +127,17 @@
     --oide-z-symbolbar: 80;
     --oide-z-modal: 90;
     --oide-z-toast: 100;
+  }
 
-    /* Visual Viewport Dynamic Vars (updated via useVisualViewport) */
+  /*
+   * Visual viewport variables, updated on <html> by useVisualViewport. Never declare them in a
+   * [data-theme] block: .oide-shell carries that attribute and would override the measured values.
+   */
+  :root {
     --oide-vvh: 100dvh;
     --oide-vvt: 0px;
     --oide-kb-inset: 0px;
+    --oide-kb-overlap: 0px;
   }
 
   [data-theme="dark"] {
