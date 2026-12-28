@@ -25,12 +25,37 @@ const PROGRAM_EXTENSIONS: Readonly<Record<ModuleKind, readonly string[]>> = {
 };
 
 /**
- * Whether learners can work on the task in this file. Data, notes and kept copies
- * (`….eigene-fassung.txt`) do not count: the module neither runs nor checks them.
+ * Whether learners can work on the task in this file. Levels (`level.grid.json`), notes and kept
+ * copies (`….eigene-fassung.txt`) do not count: the module neither runs nor checks them.
  */
 export function isProgramFile(kind: ModuleKind, path: string): boolean {
   const lower = path.toLowerCase();
-  return PROGRAM_EXTENSIONS[kind].some((extension) => lower.endsWith(extension));
+  return (
+    !lower.endsWith(".grid.json") &&
+    PROGRAM_EXTENSIONS[kind].some((extension) => lower.endsWith(extension))
+  );
+}
+
+/**
+ * The program learners start in and „Prüfen“ takes. Java and web projects have none, all their
+ * files belong together: learners start in the first Java file or in the page of the preview.
+ */
+export function pickMainProgram<T extends { readonly path: string }>(
+  kind: ModuleKind,
+  files: readonly T[],
+): T | undefined {
+  const programs = files.filter((file) => isProgramFile(kind, file.path));
+  if (kind === "java") {
+    return programs[0];
+  }
+  if (kind === "web") {
+    return findWebStartPage(programs) ?? programs[0];
+  }
+  return (
+    programs.find((file) => file.path === DEFAULT_FILE_PATHS[kind]) ??
+    programs.find((file) => file.path.toLowerCase().endsWith(`.${kind}.json`)) ??
+    programs[0]
+  );
 }
 
 export function hasEditableProgram(
@@ -79,8 +104,8 @@ const MODULES_WITHOUT_CHECK: ReadonlySet<ModuleKind> = new Set(["web", "struktog
 
 /**
  * Whether „Prüfen“ can tell a wrong solution from a right one: the module has automatic checks and
- * the assignment brings a test. Without one, Java and automata never pass, and the other modules
- * accept whatever runs. A hidden test counts even if it turns out to be invalid.
+ * the assignment brings a test. Without one, „Prüfen“ only says whether the program runs. A hidden
+ * test counts even if it turns out to be invalid.
  */
 export function canCheckSolution(
   kind: ModuleKind,

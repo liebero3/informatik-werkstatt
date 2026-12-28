@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Value } from "typebox/value";
 import { OideTaskYamlV1Schema } from "./oide-yaml.js";
-import { canCheckSolution } from "./starter-files.js";
+import { canCheckSolution, isProgramFile } from "./starter-files.js";
 import { mapTaskHintsToAssignment, TaskHintsSchema } from "./task-hints.js";
 
 describe("mapTaskHintsToAssignment", () => {
@@ -38,6 +38,13 @@ describe("mapTaskHintsToAssignment", () => {
 
   it("maps a task without hints to none", () => {
     expect(mapTaskHintsToAssignment({})).toEqual([]);
+  });
+});
+
+describe("isProgramFile", () => {
+  it("does not take a robot level for a program", () => {
+    expect(isProgramFile("blocks", "program.blocks.json")).toBe(true);
+    expect(isProgramFile("blocks", "welten/Level.grid.json")).toBe(false);
   });
 });
 

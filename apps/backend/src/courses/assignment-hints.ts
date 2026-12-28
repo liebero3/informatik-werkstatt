@@ -165,10 +165,11 @@ const NOT_THE_PROGRAMS_FAULT: ReadonlySet<UnifiedGraderErrorCode> = new Set([
 ]);
 
 export function isFailedCheck(
-  result: Pick<UnifiedGradeResponse, "passed" | "errorCode">,
+  result: Pick<UnifiedGradeResponse, "passed" | "unchecked" | "errorCode">,
 ): boolean {
   return (
     !result.passed &&
+    result.unchecked !== true &&
     (result.errorCode === undefined || !NOT_THE_PROGRAMS_FAULT.has(result.errorCode))
   );
 }

@@ -4123,6 +4123,9 @@ function IdeApp() {
     currentWorkspaceFingerprint !== null &&
     gradeSnapshotHash !== currentWorkspaceFingerprint;
 
+  /** Not a verdict: neither green nor red. */
+  const isGradeNeutral = gradeBusy || (gradeOutcome?.ok === true && gradeOutcome.unchecked);
+
   const canServerGrade =
     principal !== null &&
     activeWorkspace !== null &&
@@ -5798,6 +5801,7 @@ function IdeApp() {
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
+            filePath={activeFilePath}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -6850,7 +6854,7 @@ function IdeApp() {
 
   const handleJumpToGradeDiagnostic = useCallback(
     (file: string | undefined, line: number | undefined, column: number | undefined) => {
-      if (file !== undefined && moduleKind === "java" && file !== activeFilePath) {
+      if (file !== undefined && file !== activeFilePath) {
         const match = workspaceFiles.find((f) => f.path === file || f.path.endsWith(`/${file}`));
         if (match !== undefined) {
           if (line !== undefined) {
@@ -6868,7 +6872,7 @@ function IdeApp() {
         editorApiRef.current?.jumpToPosition(line, column ?? 1, { focus: true });
       }
     },
-    [activeFilePath, handleSelectJavaFile, moduleKind, workspaceFiles],
+    [activeFilePath, handleSelectJavaFile, workspaceFiles],
   );
 
   const parsonsHandoffModal =
@@ -7855,7 +7859,7 @@ function IdeApp() {
                   padding: "8px 12px",
                   borderBottom: "1px solid var(--oide-border)",
                   borderLeft: `3px solid ${
-                    gradeBusy
+                    isGradeNeutral
                       ? "var(--oide-border-strong)"
                       : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                         ? "var(--oide-success)"
@@ -7886,14 +7890,14 @@ function IdeApp() {
                         borderRadius: "999px",
                         fontSize: "12px",
                         fontWeight: 600,
-                        background: gradeBusy
+                        background: isGradeNeutral
                           ? "var(--oide-surface-subtle)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "var(--oide-success-soft)"
                             : gradeOutcome !== null && !gradeOutcome.ok
                               ? "var(--oide-warning-soft)"
                               : "var(--oide-danger-soft)",
-                        color: gradeBusy
+                        color: isGradeNeutral
                           ? "var(--oide-fg)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "var(--oide-success)"
@@ -7909,10 +7913,10 @@ function IdeApp() {
                           <CheckIcon size={12} />
                           <span>Bestanden</span>
                         </>
-                      ) : gradeOutcome !== null && gradeOutcome.ok ? (
+                      ) : gradeOutcome !== null && gradeOutcome.ok && !gradeOutcome.unchecked ? (
                         <>
                           <CloseIcon size={12} />
-                          <span>Nicht bestanden</span>
+                          <span>{gradeOutcome.badgeDe}</span>
                         </>
                       ) : (
                         gradeOutcome?.badgeDe ?? "Hinweis"

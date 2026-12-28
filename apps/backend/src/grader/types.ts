@@ -57,6 +57,8 @@ export interface JavaGradeRequest {
 }
 
 export interface PythonHiddenAssertion {
+  /** What `input()` reads, line by line. Without it the program gets no input. */
+  readonly stdinLines?: readonly string[];
   readonly expectedStdout?: string;
   readonly stdoutContains?: string;
   readonly turtleAssertions?: TurtleAssertions;
@@ -64,6 +66,8 @@ export interface PythonHiddenAssertion {
 
 export interface PythonGradeRequest {
   readonly engine: "python";
+  /** Names the program in error messages: another file may be open in the editor. */
+  readonly filePath?: string;
   readonly source: string;
   /** Visible project files by path for `GridWorld.load(...)`. Never contains hidden test files. */
   readonly files?: Readonly<Record<string, string>>;
@@ -77,6 +81,7 @@ export interface PythonGradeRequest {
 
 export interface BlocksGradeRequest {
   readonly engine: "blocks";
+  readonly filePath?: string;
   readonly document: BlockProgramDocument | string;
   readonly maxSteps?: number;
   readonly timeoutMs?: number;
@@ -85,12 +90,15 @@ export interface BlocksGradeRequest {
   readonly turtleAssertions?: TurtleAssertions;
   readonly gridGoalRequired?: boolean;
   readonly forbidCollisions?: boolean;
+  /** Replaces the map in the program, which learners could have made easier. */
+  readonly gridMap?: Record<string, unknown>;
   /** Expectations come from a hidden test: only report whether they are met. */
   readonly hiddenExpectations?: boolean;
 }
 
 export interface AutomataGradeRequest {
   readonly engine: "automata";
+  readonly filePath?: string;
   readonly studentDoc: AutomatonDocument | string;
   readonly referenceDoc?: AutomatonDocument | string;
   readonly wordTests?: readonly WordTestCase[];
@@ -143,6 +151,12 @@ export interface UnifiedGradeResponse {
   readonly ok: boolean;
   readonly engine: GraderEngine;
   readonly passed: boolean;
+  /**
+   * Nobody can say whether the solution is right: there are no tests, no input for the program, or
+   * no solution yet. `passed` is false then, but nothing failed either.
+   */
+  readonly unchecked?: true;
+  /** German; learners read it if there are no test results. */
   readonly summary: string;
   readonly totalTests: number;
   readonly passedTests: number;
@@ -155,6 +169,37 @@ export interface UnifiedGradeResponse {
   readonly errorCode?: UnifiedGraderErrorCode;
   readonly errorMessage?: string;
 }
+
+/**
+ * Result without a single test. An error in the program is worth reporting even then, but a program
+ * that merely runs has neither passed nor failed.
+ */
+export function resultWithoutTests(
+  engine: GraderEngine,
+  outcome: {
+    readonly summary: string;
+    readonly diagnostics?: readonly UnifiedGraderDiagnostic[];
+    readonly durationMs: number;
+  },
+): UnifiedGradeResponse {
+  const { summary, diagnostics = [], durationMs } = outcome;
+  const hasError = diagnostics.some((diagnostic) => diagnostic.severity === "error");
+  return {
+    ok: true,
+    engine,
+    passed: false,
+    ...(hasError ? {} : { unchecked: true }),
+    summary,
+    totalTests: 0,
+    passedTests: 0,
+    failedTests: 0,
+    tests: [],
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
+    durationMs,
+  };
+}
+
+export const NO_TESTS_DE = "Hier sind keine Tests hinterlegt.";
 
 /** Whether a request carries hidden tests, so internal error texts might quote them. */
 export function usesHiddenTests(request: UnifiedGradeRequest): boolean {
