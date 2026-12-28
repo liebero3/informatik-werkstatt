@@ -41,6 +41,9 @@ it("reports a missing or old backup without calling the server unavailable", asy
   const backup = path.join(dataDir, "backup", "onlineide.db");
   mkdirSync(path.dirname(backup));
   writeFileSync(backup, "");
+  expect(await health("ready")).toEqual(outdated);
+
+  writeFileSync(backup, "backup");
   expect(await health("ready")).toEqual({ code: 200, body: { status: "ready", warnings: [] } });
 
   const old = new Date(Date.now() - 37 * HOUR_MS);

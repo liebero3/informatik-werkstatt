@@ -96,7 +96,8 @@ function assertSameDatabase(dbManager: DatabaseManager, backupPath: string): voi
 /** When the last complete backup was made, or `null` if there is none that can be read. */
 export function readLastBackupAt(backupDir: string): Date | null {
   try {
-    return statSync(path.join(backupDir, DATABASE_FILENAME)).mtime;
+    const file = statSync(path.join(backupDir, DATABASE_FILENAME));
+    return file.isFile() && file.size > 0 ? file.mtime : null;
   } catch {
     return null;
   }
