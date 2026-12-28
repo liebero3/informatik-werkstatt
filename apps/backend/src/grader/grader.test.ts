@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -286,6 +286,77 @@ describe("2. UnifiedGraderService End-to-End Across All 5 Engines", () => {
     expect(throwing).toMatchObject({ passed: true, passedTests: 1 });
     expect(silent).toMatchObject({ passed: false, failedTests: 1 });
     expect(stubborn).toMatchObject({ passed: false });
+  }, 30_000);
+
+  it("Java: a solution with visible and hidden tests stays below the memory limit", async () => {
+    const task = path.resolve(import.meta.dirname, "../../../../curriculum/q1-java/b2-queue-drucker");
+    const read = (file: string) => readFileSync(path.join(task, file), "utf8");
+    const test = read("tests/DruckerWarteschlangeTest.java");
+    const patientGrader = new UnifiedGraderService({
+      defaultTimeoutMs: 20_000,
+      maxTimeoutMs: 20_000,
+      // The real limit is 256 MiB.
+      maxRssBytes: 240 * 1024 * 1024,
+    });
+    const res = await patientGrader.grade({
+      engine: "java",
+      files: [
+        { path: "DruckerWarteschlange.java", content: read("solution/DruckerWarteschlange.java") },
+        { path: "DruckerWarteschlangeTest.java", content: test },
+        {
+          path: "HiddenTest.java",
+          content: test.replaceAll("DruckerWarteschlangeTest", "HiddenTest"),
+          hidden: true,
+        },
+      ],
+    });
+    expect(res).toMatchObject({ ok: true, passed: true });
+  }, 30_000);
+
+  it("reports the memory limit when V8 ends the worker at its heap limit", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "oide-grader-heap-"));
+    try {
+      const workerEntryPath = path.join(dir, "fill-heap.mjs");
+      writeFileSync(workerEntryPath, "const kept = [];\nfor (;;) kept.push(new Array(10_000).fill(1.5));\n");
+      const patientGrader = new UnifiedGraderService({
+        workerEntryPath,
+        defaultTimeoutMs: 20_000,
+        maxTimeoutMs: 20_000,
+        // Only the limit of V8 is left.
+        maxRssBytes: 4 * 1024 * 1024 * 1024,
+      });
+      const res = await patientGrader.grade({
+        engine: "java",
+        files: [{ path: "Main.java", content: "class Main {}" }],
+      });
+      expect(res).toMatchObject({ ok: false, errorCode: "oom" });
+      expect(res.errorMessage).toContain("V8");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("reports the memory limit even if the time runs out before V8 has ended the worker", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "oide-grader-heap-"));
+    try {
+      const workerEntryPath = path.join(dir, "slow-end.mjs");
+      writeFileSync(
+        workerEntryPath,
+        'process.stderr.write("FATAL ERROR: JavaScript heap out of memory\\n");\nsetInterval(() => {}, 1000);\n',
+      );
+      const patientGrader = new UnifiedGraderService({
+        workerEntryPath,
+        defaultTimeoutMs: 4_000,
+        maxTimeoutMs: 4_000,
+      });
+      const res = await patientGrader.grade({
+        engine: "java",
+        files: [{ path: "Main.java", content: "class Main {}" }],
+      });
+      expect(res).toMatchObject({ ok: false, errorCode: "oom" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 30_000);
 
   it("Java: keeps the server limit of 5 million steps per test (#185)", async () => {
