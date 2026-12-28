@@ -16,12 +16,13 @@ import {
 import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
 import {
   DIDACTIC_CHIPS,
+  buildSubmissionsUrl,
   insertDidacticChip,
   resolveSpeedGraderKeyAction,
 } from "./speedgrader-helpers.js";
 import { BLANK_FEEDBACK_DRAFT, type FeedbackDraft, type GradingState } from "./grading-drafts.js";
 import { UnsavedDrafts } from "./UnsavedDrafts.js";
-import { useSubmissions } from "./use-submissions.js";
+import { useLoaded } from "./use-loaded.js";
 
 export interface SubmissionFileItem {
   readonly id: string;
@@ -71,6 +72,8 @@ export interface SpeedGraderPanelProps {
   readonly onError: (msg: string | null) => void;
 }
 
+export const NO_SUBMISSIONS: readonly SubmissionItem[] = [];
+
 export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
   const {
     courses,
@@ -86,12 +89,22 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
     onError,
   } = props;
 
-  const { submissions, isLoaded, isEmpty, loading, reload } = useSubmissions(
-    desk,
+  const { data, loading, reload } = useLoaded({
+    loaded: desk.loaded,
+    setLoaded: desk.setLoaded,
     apiFetch,
-    { courseId: selectedCourseId, assignmentId, blind: blindMode, sessionExpired },
+    url:
+      selectedCourseId.length > 0
+        ? buildSubmissionsUrl(selectedCourseId, assignmentId, blindMode)
+        : null,
+    sessionExpired,
+    failureDe: "Abgaben konnten nicht geladen werden",
     onError,
-  );
+  });
+  const isLoaded = data !== null;
+  const submissions = data ?? NO_SUBMISSIONS;
+  // Nothing was handed in, as opposed to: not loaded.
+  const isEmpty = selectedCourseId.length === 0 || data?.length === 0;
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);
   const [saving, setSaving] = useState<boolean>(false);
 

@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useState } from "preact/hooks";
 import { ORAL_EXAM_DEFAULT_SECONDS, type OralRubricLevel } from "./oral-exam-helpers.js";
 import type { SubmissionItem } from "./SpeedGraderPanel.js";
+import type { Loaded } from "./use-loaded.js";
 
 export interface FeedbackDraft {
   readonly comment: string;
@@ -62,11 +63,7 @@ export function discardSavedDraft<D extends object>(
   return others;
 }
 
-/** A list of submissions and the address it was loaded from. */
-export interface LoadedSubmissions {
-  readonly url: string;
-  readonly list: readonly SubmissionItem[];
-}
+export type LoadedSubmissions = Loaded<readonly SubmissionItem[]>;
 
 /** Selection, drafts and last loaded list of one grading panel. */
 export interface GradingDesk<D> {

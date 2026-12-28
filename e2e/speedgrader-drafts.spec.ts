@@ -71,11 +71,13 @@ async function openTab(page: Page, name: string): Promise<void> {
   await page.getByRole("tab", { name }).click();
 }
 
-/** The oral exam is behind „Mehr“ in every window size. */
-async function openOralExam(page: Page): Promise<void> {
+/** For what is behind „Mehr“ in every window size. */
+async function openFromMore(page: Page, name: string): Promise<void> {
   await page.getByRole("button", { name: /^Mehr/ }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Kurzgespräch" }).click();
+  await page.getByRole("dialog").getByRole("button", { name }).click();
 }
+
+const openOralExam = (page: Page) => openFromMore(page, "Kurzgespräch");
 
 /** Signs in to the cockpit and selects the assignment there. */
 async function openCockpit(page: Page, courseId: string, assignmentId: string): Promise<void> {
@@ -422,6 +424,50 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expect(page.getByRole("alert")).toHaveCount(0);
   });
 
+  for (const { path, open } of [
+    { path: "help-requests", open: (page: Page) => openTab(page, "Hilfe") },
+    { path: "exams", open: (page: Page) => openTab(page, "Prüfungen") },
+    { path: "bug-clusters", open: (page: Page) => openFromMore(page, "Fehler") },
+  ]) {
+    test(`a late refusal of ${path} from before signing in again is ignored`, async ({ page }) => {
+      const { course, assignment } = await createSubmissions(page);
+      await openCockpit(page, course.id, assignment.id);
+      let answerLate = () => {};
+      const isReleased = new Promise<void>((resolve) => {
+        answerLate = resolve;
+      });
+      await page.route(
+        `**/${path}`,
+        async (route) => {
+          await isReleased;
+          await route.fulfill({ status: 401, json: { code: "unauthorized", message: "Expired" } });
+        },
+        { times: 1 },
+      );
+      const asked = page.waitForRequest(`**/${path}`);
+      await open(page);
+      await asked;
+      // Meanwhile another answer shows that the session has ended.
+      await page.route(
+        "**/submissions?*",
+        (route) => route.fulfill({ status: 401, json: { code: "unauthorized", message: "Expired" } }),
+        { times: 1 },
+      );
+      await openTab(page, "SpeedGrader");
+      await open(page);
+      const expired = page.getByRole("alert");
+      await expect(expired).toContainText("Deine Anmeldung ist abgelaufen");
+      await expired.getByRole("button", { name: "Dev-Login" }).click();
+      await expect(expired).toHaveCount(0);
+
+      const lateAnswer = page.waitForResponse((res) => res.status() === 401);
+      answerLate();
+      await (await lateAnswer).finished();
+      await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)));
+      await expect(page.getByRole("alert")).toHaveCount(0);
+    });
+  }
+
   test("a late refusal from before signing in again is ignored", async ({ page }) => {
     const { course, assignment } = await createSubmissions(page);
     await openCockpit(page, course.id, assignment.id);
@@ -477,6 +523,11 @@ test.describe("Grading keeps drafts with the right learner", () => {
     await expect(drafts).toContainText("1 Entwurf");
     await page.getByLabel("Aufgabe filtern").selectOption(assignment.id);
     await expect(comment(page)).toHaveValue("Leerfall fehlt");
+
+    // Without a connection, signing in says so.
+    await page.route("**/auth/dev-login", (route) => route.abort(), { times: 1 });
+    await expired.getByRole("button", { name: "Dev-Login" }).click();
+    await expect(expired).toContainText("prüfe die Internetverbindung");
 
     // A server without the dev login says so.
     await page.route("**/auth/dev-login", (route) => route.fulfill({ status: 404, json: {} }), {

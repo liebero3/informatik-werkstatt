@@ -18,9 +18,10 @@ import {
   type GradingState,
   type OralExamDraft,
 } from "./grading-drafts.js";
-import type { SubmissionItem } from "./SpeedGraderPanel.js";
+import { buildSubmissionsUrl } from "./speedgrader-helpers.js";
+import { NO_SUBMISSIONS, type SubmissionItem } from "./SpeedGraderPanel.js";
 import { UnsavedDrafts } from "./UnsavedDrafts.js";
-import { useSubmissions } from "./use-submissions.js";
+import { useLoaded } from "./use-loaded.js";
 import {
   ORAL_EXAM_DEFAULT_SECONDS,
   ORAL_RUBRIC_OPTIONS,
@@ -62,12 +63,22 @@ export function OralExamPanel({
   onNotice,
   onError,
 }: OralExamPanelProps) {
-  const { submissions, isLoaded, isEmpty, loading, reload } = useSubmissions(
-    desk,
+  const { data, loading, reload } = useLoaded({
+    loaded: desk.loaded,
+    setLoaded: desk.setLoaded,
     apiFetch,
-    { courseId: selectedCourseId, assignmentId, blind: false, sessionExpired },
+    url:
+      selectedCourseId.length > 0
+        ? buildSubmissionsUrl(selectedCourseId, assignmentId, false)
+        : null,
+    sessionExpired,
+    failureDe: "Abgaben konnten nicht geladen werden",
     onError,
-  );
+  });
+  const isLoaded = data !== null;
+  const submissions = data ?? NO_SUBMISSIONS;
+  // Nothing was handed in, as opposed to: not loaded.
+  const isEmpty = selectedCourseId.length === 0 || data?.length === 0;
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);
   const [timerRunning, setTimerRunning] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);

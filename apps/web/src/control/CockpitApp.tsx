@@ -138,6 +138,23 @@ async function readErrorBody(
   return res.json().catch(() => ({}));
 }
 
+/** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
+function reportFailure(
+  loading: Promise<void>,
+  fallbackDe: string,
+  onError: (msg: string) => void,
+): () => void {
+  let isOver = false;
+  loading.catch((err: unknown) => {
+    if (!isOver) {
+      onError(err instanceof Error ? err.message : fallbackDe);
+    }
+  });
+  return () => {
+    isOver = true;
+  };
+}
+
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
@@ -432,7 +449,9 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
         const data = (await res.json()) as {
           requests?: readonly unknown[];
         };
-        setOpenHelpCount(data.requests?.length ?? 0);
+        if (courseId === selectedCourseIdRef.current) {
+          setOpenHelpCount(data.requests?.length ?? 0);
+        }
       } catch {
         // Ignore transient background count errors
       }
@@ -634,11 +653,7 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
     if (principal === null) {
       return;
     }
-    void loadCourses().catch((err: unknown) => {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Fehler beim Laden der Kurse",
-      );
-    });
+    return reportFailure(loadCourses(), "Fehler beim Laden der Kurse", setErrorMsg);
   }, [loadCourses, principal]);
 
   useEffect(() => {
@@ -647,24 +662,23 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
       setOpenHelpCount(0);
       return;
     }
-    void loadAssignments(selectedCourseId).catch((err: unknown) => {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Fehler beim Laden der Aufgaben",
-      );
-    });
     void loadOpenHelpCount(selectedCourseId);
+    return reportFailure(
+      loadAssignments(selectedCourseId),
+      "Fehler beim Laden der Aufgaben",
+      setErrorMsg,
+    );
   }, [loadAssignments, loadOpenHelpCount, principal, selectedCourseId]);
 
   useEffect(() => {
-    if (principal !== null && tab === "bugs") {
-      void loadBugClusters().catch((err: unknown) => {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : "Fehler beim Laden der Fehlermeldungen",
-        );
-      });
+    if (principal === null || tab !== "bugs") {
+      return;
     }
+    return reportFailure(
+      loadBugClusters(),
+      "Fehler beim Laden der Fehlermeldungen",
+      setErrorMsg,
+    );
   }, [loadBugClusters, principal, tab]);
 
   const selectedCourse =
@@ -717,6 +731,12 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
   const handleDevLogin = async (): Promise<string | null> => {
     setErrorMsg(null);
     setNotice(null);
+    return devLogin().catch(
+      () => "Dev-Login fehlgeschlagen. Bitte prüfe die Internetverbindung.",
+    );
+  };
+
+  const devLogin = async (): Promise<string | null> => {
     const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
       method: "POST",
       headers: {
@@ -1213,7 +1233,7 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
                       return;
                     }
                     resetBeamerState();
-                    void authClient.logout();
+                    void authClient.logout().catch(() => {});
                   }}
                 >
                   Abmelden
