@@ -841,6 +841,8 @@ export function HomeStartView({
                 <input
                   type="checkbox"
                   checked={devSharedDeviceChecked}
+                  // Before signing in, only the iPad app itself knows that its device is shared.
+                  disabled={sharedDevice}
                   onChange={(event) =>
                     onDevSharedDeviceChange(event.currentTarget.checked)
                   }
