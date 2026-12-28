@@ -45,7 +45,7 @@ export interface ProjectSearchModalProps {
 
 /**
  * Accessible project-wide & single-file search and safe replace modal (#120).
- * Searches unsaved in-memory buffers, previews affected & skipped locked files,
+ * Searches unsaved in-memory buffers, previews affected files & skipped locked matches,
  * respects `canReplace` (read-only / exam / navigator rules), and supports 1-click undo.
  */
 export function ProjectSearchModal({
@@ -178,10 +178,8 @@ export function ProjectSearchModal({
       return;
     }
     setLastUndoSnapshot(execution.undoSnapshot);
-    const skippedNote =
-      execution.skippedFiles.length > 0
-        ? ` · ${execution.skippedFiles.length} gesperrte Datei(en) übersprungen`
-        : "";
+    const skippedCount = execution.skippedFiles.reduce((sum, f) => sum + f.matchCount, 0);
+    const skippedNote = skippedCount > 0 ? ` · ${skippedCount} Treffer übersprungen (gesperrt)` : "";
     setStatusMessage(
       `${execution.replacedCount} Treffer in ${execution.changedFiles.length} Datei(en) ersetzt${skippedNote}.`,
     );
