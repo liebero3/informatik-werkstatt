@@ -25,8 +25,8 @@ import type { DatabaseSync } from "node:sqlite";
  * 9. Limits. Not replaced: nicknames, typos, names with less than three letters on their own,
  *    lower-case surnames outside of file names, surnames inside of longer identifiers (`istKlein`),
  *    names that do not begin where an identifier does (`loesunganna`), names of assignment files, and
- *    accounts that only consist of ordinary words and digits (`schueler1`) or of less than four
- *    characters (`k7`). Replaced although nobody is meant: `getMax`, "\tim Wald", `C:\brand` (Rand).
+ *    accounts that only consist of ordinary words and digits (`schueler1`), or are very short
+ *    (`k7`, `x1y1`). Replaced although nobody is meant: `getMax`, "\tim Wald", `C:\brand` (Rand).
  *
  * What rules 8 and 9 leave alone is still replaced directly next to another name of the same person
  * ("anna schmidt", "Bo Kern"). Placeholders are numbered per submission: 1 is always its owner,
@@ -153,8 +153,11 @@ const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 const ACCOUNT_PART_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 const WORD_AT_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/uy;
 /** Between the words of one name: `Anna Bauer`, `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `Lia D'Angelo`. */
-const NAME_GAP_RE =
-  /^(?:[ \t\u00a0]{0,3}[,.]?[ \t\u00a0]{0,3}|[_-]|[ \u00a0_-](?:(?:von|van|der|den|dem|de|di|da|la|zu|zur|zum)[ \u00a0_-]){1,2}|[ \u00a0][a-z]['’])$/i;
+const NAME_GAP_RE = new RegExp(
+  String.raw`^(?:[ \t\u00a0]{0,3}[,.]?[ \t\u00a0]{0,3}|[_-]|[ \u00a0][a-z]['’]` +
+    String.raw`|[ \u00a0_-](?!(?:und|and)[ \u00a0_-])(?:(?:${PARTICLES.replaceAll(" ", "|")})[ \u00a0_-]){1,3})$`,
+  "i",
+);
 /** "A. Bauer", "A., Bauer" */
 const INITIAL_BEFORE_RE = /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.[ \t\u00a0]{0,3},?[ \t\u00a0_-]{0,3}$/u;
 /** "Anna B.", "Bauer, A."; the dot stays. */
@@ -188,6 +191,8 @@ type NameKind = "given" | "family";
 interface NameEntry {
   readonly person: number;
   readonly kind: NameKind;
+  /** Which of the names of this person, whatever its spelling in the text: "Max" for `maxs`. */
+  readonly word: string;
 }
 
 /** The names of a group of people; build once and share it between their submissions. */
@@ -203,10 +208,9 @@ export class NameIndex {
     for (const person of people) {
       const given = nameForms(person.first_name, PARTICLE_WORDS);
       const family = nameForms(person.last_name, PARTICLE_WORDS);
-      const shown =
-        given.length > 0 && family.length > 0 ? [] : nameForms(person.display_name, TITLE_WORDS);
-      // "Klasse" can only be the name of somebody without any other one.
-      const others = given.length + family.length > 0 ? shown.filter((word) => !isTitle(word)) : shown;
+      const isComplete = given.length > 0 && family.length > 0;
+      const hasNone = given.length + family.length === 0;
+      const others = isComplete ? [] : nameForms(person.display_name, TITLE_WORDS, hasNone);
       this.addNames(person.id, [...given, ...others], [...family, ...others]);
       for (const account of [person.username, person.email ?? ""]) {
         if (account.includes("@")) {
@@ -281,7 +285,7 @@ export class NameIndex {
     for (const key of spellings(word)) {
       const others = (this.names.get(key) ?? []).filter((entry) => entry.person !== person);
       const known = this.names.get(key)?.find((entry) => entry.person === person);
-      this.names.set(key, [...others, known?.kind === "given" ? known : { person, kind }]);
+      this.names.set(key, [...others, known?.kind === "given" ? known : { person, kind, word: canonical(word) }]);
     }
   }
 
@@ -301,7 +305,11 @@ export class NameIndex {
     }
     // Neither `schueler1` nor `max1` names anybody: programs use them, too.
     const ordinary = parts.length > 1 ? ACCOUNT_WORDS : EVERYDAY_WORDS;
-    const isPersonal = words.some((word) => word.length > 1 && !ordinary.has(canonical(word)));
+    const longer = words.filter((word) => word.length > 1);
+    const isPersonal =
+      longer.some((word) => !ordinary.has(canonical(word))) ||
+      // "a1b2c3", but not the variable `x1y1`
+      (longer.length === 0 && name.length >= 6);
     if (name.length >= 4 && (isPersonal || /\p{N}{4}/u.test(name))) {
       spellings(name).forEach((spelling) => this.accounts.set(spelling, person));
       for (const first of spellings(account.slice(start, end))) {
@@ -316,11 +324,15 @@ export class NameIndex {
  * The words of a name without `ignored` ones, unless nothing else could be the name, and all of
  * them in one: "Anna-Lena" is also written "Annalena", "de Vries" "deVries".
  */
-function nameForms(name: string, ignored: ReadonlySet<string>): readonly string[] {
+function nameForms(
+  name: string,
+  ignored: ReadonlySet<string>,
+  isOnlyName = true,
+): readonly string[] {
   const letters = lettersIn(name.normalize("NFC"));
   const words = letters.filter((word) => word.length > 1);
   const names = words.filter((word) => !ignored.has(canonical(word)));
-  const known = names.length > 0 ? names : words;
+  const known = names.length > 0 || !isOnlyName ? names : words;
   return known.length === 0 ? [] : [...new Set([...known, known.join(""), letters.join("")])];
 }
 
@@ -345,8 +357,6 @@ interface NameWord {
   readonly start: number;
   readonly end: number;
   readonly raw: string;
-  /** For comparisons. */
-  readonly key: string;
   readonly isPart: boolean;
   /** The identifier it stands in. */
   readonly run: string;
@@ -365,15 +375,14 @@ function namesIn(text: string, index: NameIndex): readonly NameWord[] {
       return false;
     }
     const { entries, length } = found;
-    const key = canonical(raw);
-    names.push({ start, end: start + raw.length, raw, key, isPart, run, entries, nameEnd: start + length });
+    names.push({ start, end: start + raw.length, raw, isPart, run, entries, nameEnd: start + length });
     return true;
   };
   const accounts = index.findAccounts(text);
   for (const { start, end, person } of accounts) {
     const raw = text.slice(start, end);
-    const entries = [{ person, kind: "given" }] as const;
-    names.push({ start, end, raw, key: canonical(raw), isPart: false, run: raw, entries, nameEnd: end, isAccount: true });
+    const entries = [{ person, kind: "given", word: canonical(raw) }] as const;
+    names.push({ start, end, raw, isPart: false, run: raw, entries, nameEnd: end, isAccount: true });
   }
   for (const { 0: run, index: runStart } of blankOut(text, accounts).matchAll(RUN_RE)) {
     for (const { 0: letters, index: offset } of run.matchAll(LETTERS_RE)) {
@@ -390,10 +399,6 @@ function namesIn(text: string, index: NameIndex): readonly NameWord[] {
 /** Scripts such as Arabic have no lower case that could tell a noun from a name. */
 function isCapitalized(text: string): boolean {
   return /^[\p{Lu}\p{Lt}\p{Lo}]/u.test(text);
-}
-
-function isTitle(word: string): boolean {
-  return TITLE_WORDS.has(canonical(word));
 }
 
 function isEveryday(word: string): boolean {
@@ -872,7 +877,8 @@ function initialBehind(text: string, end: number): number {
   return INITIAL_BEHIND_RE.exec(text.slice(end, end + 12))?.[0].length ?? 0;
 }
 
-const NEXT_TO_EACH_OTHER = 4;
+/** More than all commas around a word add up to. */
+const NEXT_TO_EACH_OTHER = 8;
 
 /** How sure it is that the words around belong to the same name, for each person. */
 function personsBeside(
@@ -881,7 +887,7 @@ function personsBeside(
   position: number,
 ): ReadonlyMap<number, number> {
   const people = new Map<number, number>();
-  const own = names[position]!.key;
+  let own: ReadonlyMap<number, string> | undefined;
   for (const step of [-1, 1]) {
     let weight = NEXT_TO_EACH_OTHER;
     for (let distance = 1; distance <= 3; distance += 1) {
@@ -892,8 +898,9 @@ function personsBeside(
         break;
       }
       weight = gap!.includes(",") ? 1 : weight;
-      if (other.key !== own) {
-        for (const { person } of other.entries) {
+      own ??= new Map(names[position]!.entries.map(({ person, word }) => [person, word]));
+      for (const { person, word } of other.entries) {
+        if (own.has(person) && own.get(person) !== word) {
           people.set(person, (people.get(person) ?? 0) + weight);
         }
       }

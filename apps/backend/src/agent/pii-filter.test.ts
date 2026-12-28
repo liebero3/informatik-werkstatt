@@ -387,6 +387,25 @@ describe("pseudonymising submissions", () => {
     }
     // Variables
     expect(show("max,lang = klein, tim")).toBe("max,lang = klein, person2");
+    expect(show("f(lang, lang, max, lang, lang)")).toBe("f(lang, lang, max, lang, lang)");
+    expect(show("f(tim, tim, klein, tim, tim)")).toBe("f(person2, person2, klein, person2, person2)");
+  });
+
+  it("does not take two forms of one word for the two halves of a name", () => {
+    const people = [person(1, "Meta", "Link"), person(2, "Tim", "List"), person(3, "Max", "Schüler")];
+    for (const code of ["SELECT link.id FROM links link", "var x = list.lists;", "MAX MAXS, max.maxs", "schuler schüler"]) {
+      expect(redactAll([{ path: "a.txt", content: code }], 1, people)[0]!.content).toBe(code);
+    }
+  });
+
+  it("finds a name on both sides of every particle", () => {
+    for (const particle of ["del", "ter", "ten", "le", "el", "al", "von und zu", "van der"]) {
+      expect(
+        redactAll([{ path: "a.txt", content: `MAX ${particle} STEGEN, max ${particle} stegen, max und stegen` }], 1, [
+          person(1, "Max", `${particle} Stegen`),
+        ])[0]!.content,
+      ).toBe(`PERSON1 ${particle} NACHNAME1, person1 ${particle} nachname1, max und stegen`);
+    }
   });
 
   it("leaves words of the languages alone next to an initial, too", () => {
@@ -603,7 +622,8 @@ describe("pseudonymising submissions", () => {
     for (const [first, last, display_name, content, shown] of [
       ["Anna", "", "Anna Quast (Q1)", "Anna Quast, quast", "Person1 Person1, person1"],
       ["", "Quast", "Frau Quast, Anna", "Frau Anna Quast, anna", "Frau Person1 Person1, person1"],
-      ["Anna", "", "Klasse 10b", "Anna, Klasse", "Person1, Klasse"],
+      ["Anna", "", "Klasse 10b", "Anna, Klasse, Klasseb", "Person1, Klasse, Klasseb"],
+      ["Anna", "", "Team B", "class TeamB {}", "class TeamB {}"],
       ["Anna", "Quast", "Annabell Kern", "Annabell Kern, Anna Quast", "Annabell Kern, Person1 Nachname1"],
     ] as const) {
       expect(show([person(1, first, last, { display_name })], content)).toBe(shown);
@@ -787,6 +807,11 @@ describe("pseudonymising submissions", () => {
           .content,
       ).toBe("# person1, PERSON1, person1, person1");
     }
+  });
+
+  it("knows accounts of single letters and digits, unless they are as short as a variable", () => {
+    const people = [person(1, "Kim", "Lee", { username: "a1b2c3" }), person(2, "Tom", "Ott", { username: "x1y1" })];
+    expect(redactAll([{ path: "a.txt", content: "a1b2c3 A1B2C3, x1y1 = 1" }], 1, people)[0]!.content).toBe("person1 PERSON1, x1y1 = 1");
   });
 
   it("knows account names with ß and ss", () => {
