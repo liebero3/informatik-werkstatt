@@ -24,14 +24,15 @@ function reachLine(reached: ReachedLines, line: number): boolean {
 }
 
 /** `true` if the statement or loop pass starting with `step` is a new arrival at its line. */
-function startStatement(frame: Frame, { line, pc, isNextPass }: SourceStepPoint): boolean {
+function startStatement(frame: Frame, { line, pc, kind }: SourceStepPoint): boolean {
   const { reached } = frame;
   const started = reached.get(line);
   // After an update across several lines, the condition still belongs to the same pass.
   const isRunning = line === frame.passLine || line === Math.max(...reached.keys());
-  frame.passLine = isNextPass ? line : 0;
+  frame.passLine = kind === "nextPass" ? line : 0;
+  if (kind === "resumed") return reachLine(reached, line);
   for (const l of reached.keys()) if (l > line) reached.delete(l);
-  if (!isNextPass && isRunning && started?.has(pc) === false) {
+  if (kind !== "nextPass" && isRunning && started?.has(pc) === false) {
     // Another statement on the line that is already running, e.g. `a = 1; b = 2;`.
     started.add(pc);
     return false;
@@ -95,9 +96,9 @@ export class LineEntryTracker {
   }
 
   private loadCode(functionId: number): FunctionCode | null {
-    const { program, lineTable } = this.artifact;
+    const { program, lineTable, startValueFunctionIds } = this.artifact;
     const table = lineTable.functions[functionId];
-    if (table === undefined || table.pcs.length === 0 || functionId === program.entryFunctionId) return null;
+    if (table === undefined || table.pcs.length === 0 || startValueFunctionIds.includes(functionId)) return null;
     return {
       locations: listCodeLocations(lineTable, functionId, program.functions[functionId]!.code.length),
       steps: new Map(table.steps.map((s) => [s.pc, s])),
