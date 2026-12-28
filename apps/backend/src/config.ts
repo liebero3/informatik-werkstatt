@@ -233,6 +233,32 @@ function parseTrustedProxies(raw: string | undefined): string[] {
   });
 }
 
+/** Recognizes the placeholders from `deploy/env.example` and the development default below. */
+export function isPublicSecret(secret: string): boolean {
+  return secret.startsWith("CHANGE_ME") || secret.startsWith("dev-only-insecure");
+}
+
+/** Refuses settings that anyone who knows this repository could exploit. Never prints a secret. */
+function assertProductionSafe(
+  config: Pick<BackendConfig, "pseudonymSecret" | "agentTokenMasterKey" | "devAuthEnabled">,
+): void {
+  const publicSecrets = [
+    ...(isPublicSecret(config.pseudonymSecret) ? ["OIDE_PSEUDONYM_SECRET"] : []),
+    ...(isPublicSecret(config.agentTokenMasterKey) ? ["OIDE_AGENT_TOKEN_MASTER_KEY"] : []),
+  ];
+  if (publicSecrets.length > 0) {
+    throw new Error(
+      `${publicSecrets.join(" and ")} must be set to a random value of your own in production, ` +
+        "not left empty or on the placeholder. Generate one for each with: openssl rand -hex 32",
+    );
+  }
+  if (config.devAuthEnabled) {
+    throw new Error(
+      "OIDE_DEV_AUTH_ENABLED must be off in production: it lets anyone sign in without a password.",
+    );
+  }
+}
+
 /**
  * Loads and validates backend configuration from environment variables.
  * `devAuthEnabled` strictly defaults to `false`.
@@ -301,6 +327,9 @@ export function loadConfigFromEnv(
   const agentTokenMasterKey =
     env["OIDE_AGENT_TOKEN_MASTER_KEY"]?.trim() ||
     `${pseudonymSecret}:agent-token-master-v2`;
+  if (env["NODE_ENV"] === "production") {
+    assertProductionSafe({ pseudonymSecret, agentTokenMasterKey, devAuthEnabled });
+  }
 
   const sseHeartbeatRaw = env["OIDE_SSE_HEARTBEAT_MS"];
   const sseHeartbeatIntervalMs =
