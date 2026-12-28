@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { ThemeId } from "@oide/contracts";
+import { isHtmlPath, type ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
   CodeEditorCm6,
@@ -23,7 +23,6 @@ import {
   MAX_WEB_FILE_BYTES,
   createSandboxHandshakeConfig,
   inferMimeTypeFromPath,
-  isHtmlPath,
   normalizeWebFilePath,
   openWebProject,
   resolveSandboxUrl,
@@ -840,8 +839,11 @@ export function WebWorkspaceView({
     previousDocRef.current = doc;
     const own = ownDocRef.current;
     // Equal files mean that only another file was opened or metadata such as the Beamer opt-out
-    // was changed.
-    if (hasSameFiles(previousDoc, doc) || (own !== null && hasSameFiles(own, doc))) {
+    // was changed. Deleting the shown page leads to another one, although the change was made here.
+    if (
+      previousDoc.entryHtml === doc.entryHtml &&
+      (hasSameFiles(previousDoc, doc) || (own !== null && hasSameFiles(own, doc)))
+    ) {
       return;
     }
     ownDocRef.current = null;

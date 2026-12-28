@@ -207,6 +207,25 @@ test("Web assignment: the preview follows the opened page", async ({ page }) => 
   await expect(heading(page)).toHaveText("Eins");
 });
 
+test("Web: deleting the shown page ends it and clears its console", async ({ page }) => {
+  await openWorkspace(page, [
+    { path: "aufgabe1.html", content: pageWith("Eins") },
+    { path: "aufgabe2.html", content: `${pageWith("Zwei")}<script>console.log("AUSGABE ZWEI")</script>` },
+  ]);
+  const inspector = page.locator('section[aria-label="Bühne und Inspektor"]');
+  await tabs(page).filter({ hasText: "aufgabe2.html" }).click();
+  await expect(heading(page)).toHaveText("Zwei");
+  await page.getByRole("button", { name: "Ausführen", exact: true }).first().click();
+  await inspector.getByRole("tab", { name: "Konsole" }).click();
+  await expect(inspector).toContainText("AUSGABE ZWEI");
+  await page.getByRole("button", { name: "aufgabe2.html löschen" }).click();
+  await page.getByRole("button", { name: "Datei löschen", exact: true }).last().click();
+  await expect(tabs(page)).toHaveText(["aufgabe1.html"]);
+  await expect(inspector).not.toContainText("AUSGABE ZWEI");
+  await inspector.getByRole("tab", { name: "Vorschau" }).click();
+  await expect(heading(page)).toHaveText("Eins");
+});
+
 for (const kind of ["separate files", "a stored project"] as const) {
   test(`Web: too large a paste changes nothing (${kind})`, async ({ page }) => {
     const files = [

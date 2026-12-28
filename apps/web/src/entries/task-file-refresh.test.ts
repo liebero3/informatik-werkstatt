@@ -333,6 +333,10 @@ describe("pickInitialFile", () => {
     expect(pickInitialFile([style], "web")?.id).toBe("1");
     expect(pickInitialFile([style, page], "web")?.id).toBe("2");
     expect(pickInitialFile([style, page, stored], "web")?.id).toBe("3");
+    // The page the preview starts with.
+    const about = file("4", "about.html", "<h1></h1>");
+    expect(pickInitialFile([about, page], "web")?.id).toBe("2");
+    expect(pickInitialFile([style, about], "web")?.id).toBe("4");
   });
 });
 

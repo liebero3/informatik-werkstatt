@@ -4,7 +4,7 @@
  * 100% isomorphic: zero DOM mutation, zero `innerHTML`, zero `eval`.
  */
 
-import { isStoredWebProject } from "@oide/contracts";
+import { findWebStartPage, isHtmlPath, isStoredWebProject } from "@oide/contracts";
 
 export const WEB_SCHEMA_VERSION = "oide.web.v1" as const;
 
@@ -347,10 +347,6 @@ function toProjectFile({ path, content }: WebWorkspaceFile): WebProjectFile {
   return { path, mimeType: inferMimeTypeFromPath(path), content };
 }
 
-export function isHtmlPath(path: string): boolean {
-  return /\.html?$/i.test(path);
-}
-
 /**
  * Builds the project from the workspace. Normally every file is stored on its own. If the open file
  * holds a whole project (`oide.web.v1`), its files can be edited and the other files of the
@@ -389,10 +385,7 @@ export function openWebProject(
     f.path === activeFilePath ? { ...f, content: source } : f,
   );
   const pages = files.filter((f) => isHtmlPath(f.path) && !isStoredWebProject(f.content));
-  const startPage =
-    pages.find((f) => /^index\.html?$/i.test(f.path)) ??
-    pages.find((f) => f.readOnly !== true) ??
-    pages[0];
+  const startPage = findWebStartPage(pages);
   return {
     doc: {
       schema: WEB_SCHEMA_VERSION,
