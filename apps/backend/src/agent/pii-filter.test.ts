@@ -1043,6 +1043,9 @@ describe("pseudonymising submissions", () => {
     expect(show("Anna Albers, Anna Müller", 2, ["Anna", "Albers"], ["Anna", "Müller"])).toBe(
       "Person2 Nachname2, Person1 Nachname1",
     );
+    expect(show("Anna-Lena Bauer; Anna-Lena Li", 1, ["Anna-Lena", "Bauer"], ["Anna-Lena", "Li"])).toBe(
+      "Person1-Person1 Nachname1; Person2-Person2 Nachname2",
+    );
     expect(show("Bauer, A. Schmidt, Max Schmidt", 3, ["Anna", "Bauer"], ["Anton", "Schmidt"], ["Max", "Schmidt"])).toBe(
       "Nachname2. Nachname3, Person1 Nachname1",
     );
@@ -1086,10 +1089,54 @@ describe("pseudonymising submissions", () => {
       );
     }
     expect(show("Bauer, A.", "A. Bauer, bauer")).toBe("Nachname1, bauer");
+    expect(show("Anna Bauer, Lehrerin", "anna, Lehrerin")).toBe("person1, Lehrerin");
     expect(show("Frau von Berg", "Lösung von Berg, berg")).toBe("Lösung von Nachname1, berg");
     expect(show("Frau Klein-Schmidt", `${code} Klein-Schmidt`)).toBe(`${code} Nachname1-Nachname1`);
     expect(show("Anna Klein-Schmidt", `${code} Klein, anna`)).toBe(`${code} Nachname1, person1`);
     expect(show("Al So", "Al So, also")).toBe("Person1 Nachname1, also");
+  });
+
+  it("finds the same names whether an account has separate names or only a display name", () => {
+    for (const [first, last, ...displayNames] of [
+      ["Anna", "Bauer", "Anna Bauer", "Bauer, Anna", "Bauer, Anna, Klasse 10b", "Bauer, Anna (Q1)", "BAUER, ANNA", "Dr. Bauer, Anna", "Bauer, Dr. Anna"],
+      ["Jürgen", "Müller", "Müller, Jürgen, Q1", "MÜLLER, JÜRGEN", "Müller, Jürgen, Leistungskurs"],
+      ["Bo", "Klein", "Bo Klein", "KLEIN, BO", "Klein, Bo, EF"],
+      ["Dev", "Patel", "Dev Patel", "Patel, Dev"],
+      ["Lukas", "Herr", "Lukas Herr", "Herr, Lukas"],
+      ["Anna", "Frau", "Frau, Anna"],
+      ["Lea", "von Berg", "Lea von Berg", "von Berg, Lea"],
+      ["Anna-Lena", "Klein-Schmidt", "Anna-Lena Klein-Schmidt", "Klein-Schmidt, Anna-Lena"],
+      ["Tim", "García López", "García López, Tim", "García López, Tim, 10a"],
+      ["Dev", "O'Neil", "Dev O'Neil", "O'Neil, Dev"],
+    ] as const) {
+      const text = [
+        `${first} ${last}, ${last}; ${first}; ${first.toLowerCase()} ${last.toLowerCase()}`,
+        `${first[0]}. ${last}; ${first} ${last[0]!.toUpperCase()}.; ${last}, ${first[0]}.`,
+        `${first}${last}`.replace(/[^\p{L}]/gu, "").toLowerCase(),
+        `int ${last.toLowerCase().replace(/\P{L}/gu, "_")} = 1; class ${first}Loesung {}`,
+      ].join("\n");
+      const shown = (people: readonly PersonIdentity[]) =>
+        redactAll([{ path: "a.txt", content: text }], 1, people)[0]!.content;
+      const expected = shown([person(1, first, last, { username: "k" })]);
+      for (const display_name of displayNames.flatMap((name) => [name, name.normalize("NFD")])) {
+        expect(shown([person(1, "", "", { username: "k", display_name })]), display_name).toBe(expected);
+      }
+    }
+  });
+
+  it("finds names in other scripts", () => {
+    const people = [person(1, "Анна", "Иванова"), person(2, "يوسف", "حداد")];
+    expect(
+      redactAll([{ path: "a.txt", content: "Анна Иванова, Иванова, يوسف حداد, حداد" }], 1, people)[0]!.content,
+    ).toMatch(/^Person1 Nachname1, Nachname1, person2 nachname2, nachname2$/);
+  });
+
+  it("treats letters stored as two characters like one", () => {
+    const people = [person(1, "Anna", "A.", { username: "anna.a" }), person(2, "Jürgen", "Müller", { username: "j.müller" })];
+    const content = "ANNAÜbung anna.ä üanna.a üj.müller j.müller JÜRGENÄnderung";
+    const shown = "PERSON1Übung person1.ä üanna.a üj.müller person2 PERSON2Änderung";
+    expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    expect(redactAll([{ path: "a.txt", content: content.normalize("NFD") }], 1, people)[0]!.content.normalize("NFC")).toBe(shown);
   });
 
   it("reads display names that start with the surname", () => {

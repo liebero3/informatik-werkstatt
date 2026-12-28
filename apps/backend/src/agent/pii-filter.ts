@@ -100,7 +100,7 @@ const TYPE_WORDS = setOf(
 const LETTERS_RE = /[\p{L}\p{M}]+/gu;
 /** Splits `LoesungAnna`. */
 const CAMEL_RE =
-  /(?:\p{Lu}\p{M}*)+(?!\p{Ll})|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|[\p{L}\p{M}]+/gu;
+  /(?:\p{Lu}\p{M}*)+(?![\p{M}\p{Ll}])|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|[\p{L}\p{M}]+/gu;
 /** Identifiers, and the parts of a path between dots, slashes and hyphens. */
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** What may stand between the words of one name: `Anna A.`, `anna.a`, `Anna_A`, `A., Anna`, `O'Neil`. */
@@ -179,8 +179,9 @@ function fold(text: string): string {
   return plain(text).toLowerCase();
 }
 
+/** Scripts such as Arabic have no lower case that could tell a noun from a name. */
 function isCapitalized(text: string): boolean {
-  return /^\p{Lu}/u.test(text);
+  return /^[\p{Lu}\p{Lo}]/u.test(text);
 }
 
 /** Lower-case spellings without accents: `Müller` gives `muller` and `mueller`, `Mueller` too. */
@@ -230,7 +231,7 @@ export class NameIndex {
         .map((name) => name.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
       // Also directly behind the n of "\\n".
       this.accountsRe = new RegExp(
-        `(?:(?<![\\p{L}\\p{N}])|(?<=\\\\[abfnrtv]))(?:${alternatives.join("|")})(?![\\p{L}\\p{N}])`,
+        `(?:(?<![\\p{L}\\p{M}\\p{N}])|(?<=\\\\[abfnrtv]))(?:${alternatives.join("|")})(?![\\p{L}\\p{M}\\p{N}])`,
         "giu",
       );
     }
@@ -268,15 +269,10 @@ export class NameIndex {
   }
 
   private addPerson(person: PersonIdentity): void {
-    const [withTitle = "", ...more] = person.display_name.replace(/\([^()]*\)/g, " ").split(",");
-    const front = withTitle.replace(TITLE_RE, "");
-    const behindComma = more.join(" ");
-    // "García López, Ana", but not "Ana López, Klasse 10b"
-    const isReversed = !NO_FIRST_NAME_RE.test(behindComma) && lettersIn(behindComma).some((word) => !isGeneric(word));
-    const [givenPart, familyPart] = isReversed ? [behindComma, front] : splitDisplayName(front, front !== withTitle);
+    const { given: givenPart, family: familyPart } = readDisplayName(person.display_name);
     const words = lettersIn(`${givenPart} ${familyPart}`).filter((word) => !isAnd(word));
-    let given = lettersIn(person.first_name);
-    let family = lettersIn(person.last_name);
+    let given = lettersIn(person.first_name.normalize("NFC"));
+    let family = lettersIn(person.last_name.normalize("NFC"));
     // Some logins only send a display name, others only one half of the name. The words may be
     // ordinary ones, too: "Tim Schüler", "Dev Patel". Those are never replaced alone.
     const known = new Set([...given, ...family].map(fold));
@@ -370,19 +366,35 @@ export class NameIndex {
   }
 }
 
-/** What stands behind the comma of "Anna Bauer, Klasse 10b", "…, EF" and "…, Grundkurs". */
-const NO_FIRST_NAME_RE = /\p{N}|(?:[Kk]urs|[Kk]lasse|[Ss]tufe|[Jj]ahrgang)(?!\p{L})|(?<!\p{L})\p{Lu}{2}(?!\p{L})/u;
+/** No first name, but a course or a class: "10b", "GK1", "Grundkurs". */
+const COURSE_RE = /\p{N}|(?:kurs|klasse|stufe|jahrgang|^jg\.?)$/iu;
 
-/** The surname is the last word, "Klein-Schmidt" and "von Berg" included. */
-function splitDisplayName(name: string, hasTitle: boolean): readonly [given: string, family: string] {
+function readDisplayName(displayName: string): { readonly given: string; readonly family: string } {
+  const [front = "", ...more] = displayName.normalize("NFC").replace(/\([^()]*\)/g, " ").split(",");
+  const name = withoutTitle(front);
   const words = name.split(/\s+/).filter((word) => lettersIn(word).length > 0);
-  // "Frau Klein" only has a surname, "Zeynep" only a first name.
-  const least = hasTitle ? 0 : 1;
+  // "García López, Ana", but not "Ana López, Klasse 10b", "Ana López, EF" and "Ana López, Lehrerin"
+  const firstNames = more
+    .flatMap((part) => withoutTitle(part).split(/\s+/))
+    .filter((word) => lettersIn(word).length > 0 && !COURSE_RE.test(word))
+    .filter((word) => words.length < 2 || !(isGeneric(word) || /^\p{Lu}{2}$/u.test(word)));
+  if (firstNames.length > 0) {
+    return { given: firstNames.join(" "), family: name };
+  }
+  // The surname is the last word, "Klein-Schmidt" and "von Berg" included. "Frau Klein" only has a
+  // surname, "Zeynep" only a first name.
+  const least = name === front ? 1 : 0;
   let split = Math.max(least, words.length - 1);
   while (split > least && NAME_PARTICLES.has(fold(words[split - 1]!))) {
     split -= 1;
   }
-  return [words.slice(0, split).join(" "), words.slice(split).join(" ")];
+  return { given: words.slice(0, split).join(" "), family: words.slice(split).join(" ") };
+}
+
+/** "Herr, Lukas" is a name, too. */
+function withoutTitle(name: string): string {
+  const rest = name.replace(TITLE_RE, "");
+  return lettersIn(rest).length > 0 ? rest : name;
 }
 
 /** "zur Heide" is found by "Heide"; only a surname like "Le" is nothing but a particle. */
@@ -879,12 +891,13 @@ export class SubmissionPseudonymizer {
     if ((isOfAssignment && word.isPart) || (!inPath && isPartOfId(text, word))) {
       return undefined;
     }
-    const beside = [-1, 1].flatMap((step) => {
-      const other = nameBeside(text, words, position, step);
-      return other !== undefined && isPair(text, word, other, inPath)
-        ? other.entries.map(({ person }) => ({ person, comma: textBetween(text, word, other).includes(",") }))
-        : [];
-    });
+    const beside = [-1, 1]
+      .flatMap((step) => namesBeside(text, words, position, step))
+      .filter((other) => isPair(text, word, other, inPath))
+      .flatMap((other) => {
+        const comma = textBetween(text, word, other).includes(",");
+        return other.entries.map(({ person }) => ({ person, comma }));
+      });
     const isBeside = (entry: NameEntry) => beside.some(({ person }) => person === entry.person);
     const initialsOf = (entry: NameEntry) =>
       ([-1, 1] as const)
@@ -989,28 +1002,30 @@ function isPair(text: string, word: Word, other: Word, inPath: boolean): boolean
   );
 }
 
-/** The next word of the same name, as the Schmidt of "Anna Schmidt" and the Berg of "Anna von Berg". */
-function nameBeside(
+/** The next words that may belong to the same name: of "Anna" in "Anna-Lena von Berg" Lena and Berg. */
+function namesBeside(
   text: string,
   words: readonly Word[],
   position: number,
   step: number,
-): Word | undefined {
+): readonly Word[] {
+  const names: Word[] = [];
   let previous = words[position]!;
   for (let distance = 1; distance <= 3; distance += 1) {
     const other = words[position + step * distance];
-    if (other === undefined || !(step > 0 ? isNameGap(text, previous, other) : isNameGap(text, other, previous))) {
-      return undefined;
+    if (
+      other === undefined ||
+      !(step > 0 ? isNameGap(text, previous, other) : isNameGap(text, other, previous)) ||
+      (other.entries.length === 0 && !NAME_PARTICLES.has(fold(other.raw)))
+    ) {
+      break;
     }
     if (other.entries.length > 0) {
-      return other;
-    }
-    if (!NAME_PARTICLES.has(fold(other.raw))) {
-      return undefined;
+      names.push(other);
     }
     previous = other;
   }
-  return undefined;
+  return names;
 }
 
 /** True inside hashes and colours: the "ada" of `7f1ada20c9`, but not that of `ada2008`. */
