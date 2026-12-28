@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -8,6 +8,7 @@ import {
 } from "@oide/contracts";
 import { DownloadIcon } from "@oide/ui";
 import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
+import { useLoaded, type Loaded } from "./use-loaded.js";
 
 export interface ExamListItem {
   readonly id: string;
@@ -31,6 +32,7 @@ export interface ExamControlPanelProps {
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -75,12 +77,29 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     selectedCourseId,
     onSelectCourse,
     assignments,
+    sessionExpired,
     apiFetch,
     onNotice,
     onError,
   } = props;
 
-  const [exams, setExams] = useState<readonly ExamListItem[]>([]);
+  const [loaded, setLoaded] = useState<Loaded<readonly ExamListItem[]> | null>(null);
+  const {
+    data: exams,
+    loading,
+    reload,
+  } = useLoaded({
+    loaded,
+    setLoaded,
+    apiFetch,
+    url:
+      selectedCourseId.length > 0
+        ? `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/exams`
+        : null,
+    sessionExpired,
+    failureDe: "Prüfungen konnten nicht geladen werden",
+    onError,
+  });
   const [title, setTitle] = useState<string>("");
   const [moduleKind, setModuleKind] = useState<ModuleKind>("java");
   const [examMode, setExamMode] = useState<"test" | "klausur">("klausur");
@@ -90,29 +109,6 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
   );
   const [sourceAssignmentSlug, setSourceAssignmentSlug] = useState<string>("");
   const [busyExamId, setBusyExamId] = useState<string | null>(null);
-
-  const loadExams = useCallback(
-    async (courseId: string) => {
-      if (courseId.length === 0) {
-        setExams([]);
-        return;
-      }
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/exams`,
-      );
-      if (!res.ok) {
-        throw new Error(`Prüfungen konnten nicht geladen werden (HTTP ${res.status})`);
-      }
-      setExams((await res.json()) as ExamListItem[]);
-    },
-    [apiFetch],
-  );
-
-  useEffect(() => {
-    void loadExams(selectedCourseId).catch((err: unknown) => {
-      onError(err instanceof Error ? err.message : "Fehler beim Laden der Prüfungen");
-    });
-  }, [loadExams, onError, selectedCourseId]);
 
   const handleCreateExam = async (event: Event) => {
     event.preventDefault();
@@ -160,7 +156,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     }
     const created = (await res.json()) as ExamListItem;
     setTitle("");
-    await loadExams(selectedCourseId);
+    await reload();
     onNotice(
       `Prüfung „${created.title}“ angelegt (Startcode: ${created.startCode ?? "—"}).`,
     );
@@ -197,7 +193,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
           errBody.message ?? `Statuswechsel fehlgeschlagen (HTTP ${res.status})`,
         );
       }
-      await loadExams(selectedCourseId);
+      await reload();
       onNotice(`Prüfung „${exam.title}“ ist jetzt im Status „${targetState}“.`);
     } catch (err: unknown) {
       onError(err instanceof Error ? err.message : "Fehler beim Statuswechsel");
@@ -375,7 +371,15 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
       </form>
 
       <div class="oide-ctrl-list">
-        {exams.length === 0 ? (
+        {exams === null && selectedCourseId.length > 0 ? (
+          <div class="oide-ctrl-empty">
+            {sessionExpired
+              ? "Die Prüfungen erscheinen wieder, sobald du angemeldet bist."
+              : loading
+                ? "Prüfungen werden geladen…"
+                : "Die Prüfungen sind gerade nicht verfügbar."}
+          </div>
+        ) : exams === null || exams.length === 0 ? (
           <div class="oide-ctrl-empty">
             Keine Prüfungen in diesem Kurs vorhanden.
           </div>
