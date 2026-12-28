@@ -132,6 +132,7 @@ import { canManageCourse } from "../course-permissions.js";
 import {
   buildSchoolLoginHref,
   describeLoginError,
+  isSharedAppDevice,
   LOGOUT_FAILED_DE,
   wasSignedInByCode,
   type SignInHistoryState,
@@ -592,7 +593,7 @@ function readAuthHandoff(): {
   };
 }
 
-function IdeApp() {
+function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const initialRoute = useMemo(() => {
     const { pathname, search } = readAuthHandoff()?.target ?? window.location;
     return parseIdeRoute(pathname, search);
@@ -640,8 +641,11 @@ function IdeApp() {
   const [beamerOptOut, setBeamerOptOut] = useState<boolean>(false);
   const [bugModalOpen, setBugModalOpen] = useState<boolean>(false);
   const [iceFingerprint, setIceFingerprint] = useState<string | null>(null);
-  const [sharedDevice, setSharedDevice] = useState<boolean>(false);
-  const [devSharedDeviceChecked, setDevSharedDeviceChecked] = useState<boolean>(false);
+  const [isSharedSession, setSharedDevice] = useState<boolean>(false);
+  const sharedDevice = isSharedApp || isSharedSession;
+  /** Outlives signing out, so that the next person at a shared device finds the box ticked. */
+  const [sharedDeviceTicked, setDevSharedDeviceChecked] = useState<boolean>(false);
+  const devSharedDeviceChecked = isSharedApp || sharedDeviceTicked;
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -1331,6 +1335,9 @@ function IdeApp() {
       lastPrincipalUserIdRef.current = nextUserId;
 
       setSharedDevice(state.sharedDevice);
+      if (state.principal !== null) {
+        setDevSharedDeviceChecked(state.sharedDevice);
+      }
       setPrincipal(state.principal);
       setAuthPending(false);
       if (nextUserId !== null && nextUserId !== prevUserId) {
@@ -4457,6 +4464,11 @@ function IdeApp() {
   ]);
 
   const handleLogout = useCallback(() => {
+    if (isSharedApp) {
+      // The app still holds the cookies of the school login, which only a wipe removes.
+      handleSharedWipe();
+      return;
+    }
     // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
     loggingOutRef.current = true;
     coursesAbortRef.current?.abort();
@@ -4512,6 +4524,8 @@ function IdeApp() {
   }, [
     authClient,
     clearAllFreeDrafts,
+    handleSharedWipe,
+    isSharedApp,
     nativeHost,
     resetGradeState,
     resetHistoryState,
@@ -6302,6 +6316,7 @@ function IdeApp() {
               <input
                 type="checkbox"
                 checked={devSharedDeviceChecked}
+                disabled={isSharedApp}
                 onChange={(e) => setDevSharedDeviceChecked(e.currentTarget.checked)}
               />
               <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
@@ -8592,6 +8607,8 @@ function IdeApp() {
 if (typeof document !== "undefined") {
   const root = document.getElementById("app");
   if (root !== null) {
-    render(<IdeApp />, root);
+    void isSharedAppDevice().then((isSharedApp) =>
+      render(<IdeApp isSharedApp={isSharedApp} />, root),
+    );
   }
 }
