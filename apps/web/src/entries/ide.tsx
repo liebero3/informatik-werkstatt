@@ -806,7 +806,8 @@ function IdeApp() {
   // Pure in-memory RAM drafts for free workshops (#96, 0 bytes browser storage)
   const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
   const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
-  const [freeDraftResets, setFreeDraftResets] = useState<number>(0);
+  /** Counts replaced projects: undo steps of the old one must not reach the new one. */
+  const [projectReplacements, setProjectReplacements] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
 
@@ -2012,7 +2013,7 @@ function IdeApp() {
       }
       freeDraftsRef.current.delete(moduleKind);
       setFreeDraftRevision((rev) => rev + 1);
-      setFreeDraftResets((count) => count + 1);
+      setProjectReplacements((count) => count + 1);
       setResetDraftConfirmOpen(false);
       const spec = getDefaultWorkshopSpec(moduleKind);
       setActiveFilePath(spec.filePath);
@@ -5945,6 +5946,7 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             onChange={handleContentChange}
+            onProjectReplaced={() => setProjectReplacements((count) => count + 1)}
             onEditorReady={handleWebEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -7175,7 +7177,7 @@ function IdeApp() {
         theme={theme}
         module={activeModule}
         activeFilePath={effectiveEditorFilePath}
-        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}:${freeDraftResets}`}
+        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}:${projectReplacements}`}
         editorFileKey={activeFile?.id ?? String(guestJavaFiles.find((f) => f.path === activeFilePath)?.id ?? activeFilePath)}
         topBarActions={toolbarActions}
         commands={paletteCommands}

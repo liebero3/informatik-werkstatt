@@ -122,6 +122,11 @@ test("Web assignment: learners get the files of the teacher and save each one", 
   // Another tab shows the same project and leaves the running page alone.
   await tabs(page).filter({ hasText: "style.css" }).click();
   await expect(editor(page, "style.css")).toContainText("rgb(4, 5, 6)");
+  // Each file still has its own undo steps.
+  await editor(page, "style.css").press("ControlOrMeta+z");
+  await expect(editor(page, "style.css")).toHaveText(STYLE);
+  await editor(page, "style.css").press("ControlOrMeta+Shift+Z");
+  await expect(editor(page, "style.css")).toContainText("rgb(4, 5, 6)");
   await page.waitForTimeout(600);
   await expect(heading(page)).toHaveText("Skript läuft");
   await expect(

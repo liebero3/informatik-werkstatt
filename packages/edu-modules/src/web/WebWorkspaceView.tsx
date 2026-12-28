@@ -57,6 +57,8 @@ export interface WebWorkspaceViewProps {
   /** Optional Zone-4 sandbox bootstrap URL or relative path. @default `resolveSandboxUrl()` */
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
+  /** A template has replaced all files: their undo steps end. */
+  readonly onProjectReplaced?: () => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Sandbox Preview & Console into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
@@ -449,6 +451,7 @@ export function WebWorkspaceView({
   tabSize,
   sandboxUrl = resolveSandboxUrl(),
   onChange,
+  onProjectReplaced,
   onEditorReady,
   onSecondarySlotChange,
 }: WebWorkspaceViewProps) {
@@ -1036,8 +1039,9 @@ export function WebWorkspaceView({
       setStoredActivePath(preset.document.entryHtml);
       resetPreview(preset.document);
       commitStored(preset.document);
+      onProjectReplaced?.();
     },
-    [commitStored, resetPreview],
+    [commitStored, onProjectReplaced, resetPreview],
   );
 
   const handleRequestLoadPreset = useCallback(
@@ -1880,7 +1884,8 @@ export function WebWorkspaceView({
           theme={theme}
           language={activeLanguage}
           filePath={effectiveActiveFile.path}
-          fileKey={effectiveActiveFile.path}
+          // Files of a stored project have no id, so the shell only knows the project as a whole.
+          {...(stored !== null ? { fileKey: effectiveActiveFile.path } : {})}
           readOnly={isActiveReadOnly}
           extraExtensions={sizeLimit}
           ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}

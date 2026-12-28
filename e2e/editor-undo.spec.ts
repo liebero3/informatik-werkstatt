@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { trackPageErrors, VIEWPORTS } from "./helpers.js";
 
 /** Ctrl+Z takes back the last change of the shown file, and only of that file. */
@@ -69,6 +69,23 @@ async function renameFile(page: Page, from: string, to: string): Promise<void> {
 async function deleteLine(page: Page, text: string): Promise<void> {
   await page.locator(".cm-line", { hasText: text }).click();
   await page.keyboard.press("ControlOrMeta+Shift+K");
+}
+
+/** Types and takes it back, so that only the undo steps tell the file from an untouched one. */
+async function typeAndUndo(target: Locator): Promise<void> {
+  const before = await target.innerText();
+  await target.click();
+  await target.page().keyboard.insertText("weg");
+  await expect(target).toContainText("weg");
+  await target.page().keyboard.press("ControlOrMeta+z");
+  expect(await target.innerText()).toBe(before);
+}
+
+async function expectNothingLeft(target: Locator, key: string): Promise<void> {
+  const before = await target.innerText();
+  await target.focus();
+  await target.page().keyboard.press(key);
+  expect(await target.innerText()).toBe(before);
 }
 
 test.describe("Undo stays in its file", () => {
@@ -163,23 +180,6 @@ test.describe("Undo stays in its file", () => {
   });
 
   test.describe("a new file does not take over the steps of a deleted one with the same name", () => {
-    /** Types and takes it back, so that only the undo steps tell the old file from a new one. */
-    async function typeAndUndo(page: Page): Promise<void> {
-      const before = await editor(page).innerText();
-      await editor(page).click();
-      await page.keyboard.insertText("weg");
-      await expect(editor(page)).toContainText("weg");
-      await page.keyboard.press("ControlOrMeta+z");
-      expect(await editor(page).innerText()).toBe(before);
-    }
-
-    async function expectNothingToRedo(page: Page): Promise<void> {
-      const before = await editor(page).innerText();
-      await editor(page).focus();
-      await page.keyboard.press("ControlOrMeta+Shift+Z");
-      expect(await editor(page).innerText()).toBe(before);
-    }
-
     test("java", async ({ page }) => {
       await openWorkshop(page, "java");
       const addFile = async () => {
@@ -189,7 +189,7 @@ test.describe("Undo stays in its file", () => {
         await expect(editor(page)).toContainText("class Hund");
       };
       await addFile();
-      await typeAndUndo(page);
+      await typeAndUndo(editor(page));
       await page.getByRole("button", { name: "Hund.java löschen" }).click();
       await page
         .getByRole("region", { name: "Datei löschen bestätigen" })
@@ -197,7 +197,7 @@ test.describe("Undo stays in its file", () => {
         .click();
       await expect(editor(page)).toContainText("class Main");
       await addFile();
-      await expectNothingToRedo(page);
+      await expectNothingLeft(editor(page), "ControlOrMeta+Shift+Z");
     });
 
     test("web", async ({ page }) => {
@@ -210,12 +210,12 @@ test.describe("Undo stays in its file", () => {
         await expect(newFile).toBeVisible();
       };
       await addFile();
-      await typeAndUndo(page);
+      await typeAndUndo(editor(page));
       await page.getByRole("button", { name: "neu.css löschen" }).click();
       await page.getByRole("button", { name: "Datei löschen", exact: true }).click();
       await expect(newFile).toHaveCount(0);
       await addFile();
-      await expectNothingToRedo(page);
+      await expectNothingLeft(editor(page), "ControlOrMeta+Shift+Z");
     });
   });
 
@@ -234,11 +234,32 @@ test.describe("Undo stays in its file", () => {
         .click();
       await expect(editor(page)).not.toContainText("weg");
       expect(await editor(page).innerText()).toBe(template);
-      await editor(page).focus();
-      await page.keyboard.press("ControlOrMeta+z");
-      expect(await editor(page).innerText()).toBe(template);
+      await expectNothingLeft(editor(page), "ControlOrMeta+z");
     });
   }
+
+  test("after loading a web template there is nothing to undo or redo from the previous project", async ({ page }) => {
+    await openWorkshop(page, "web");
+    const template = page.getByRole("combobox", { name: "Web-Vorlage auswählen" });
+    const files = page.getByRole("tablist", { name: "Projektdateien" });
+    const css = page.getByRole("textbox", { name: "Quelltext von style.css" });
+    await files.getByRole("tab", { name: "style.css" }).click();
+    await typeAndUndo(css);
+    await files.getByRole("tab", { name: "index.html" }).click();
+
+    const first = await template.inputValue();
+    const values = await template
+      .locator("option")
+      .evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
+    await template.selectOption(values.find((value) => value !== "" && value !== first)!);
+    await expect(editor(page)).not.toContainText("Kim Beispiel");
+    await expectNothingLeft(editor(page), "ControlOrMeta+z");
+
+    await template.selectOption(first);
+    await expect(editor(page)).toContainText("Kim Beispiel");
+    await files.getByRole("tab", { name: "style.css" }).click();
+    await expectNothingLeft(css, "ControlOrMeta+Shift+Z");
+  });
 
   test("leaving a task takes its undo steps along", async ({ page }) => {
     await openProject(page, { "Main.java": MAIN });
