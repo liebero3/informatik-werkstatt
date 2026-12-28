@@ -691,8 +691,19 @@
     display: none;
   }
 
+  /* Room for .oide-symbol-bar, also when the browser scrolls the active line into view. */
+  .oide-shell[data-keyboard-open="true"] {
+    --oide-symbolbar-room: calc(52px + var(--oide-kb-overlap, 0px));
+  }
+
   .oide-shell[data-keyboard-open="true"] .oide-cm6-host .cm-scroller {
-    padding-bottom: 52px;
+    padding-bottom: var(--oide-symbolbar-room);
+    scroll-padding-bottom: var(--oide-symbolbar-room);
+  }
+
+  /* On landscape phones the whole pane scrolls, not only the editor. */
+  .oide-shell[data-keyboard-open="true"] .oide-workspace-pane {
+    scroll-padding-bottom: var(--oide-symbolbar-room);
   }
 
   @media (max-width: 839px) {
@@ -1285,8 +1296,15 @@
   .oide-markdown p,
   .oide-markdown ul,
   .oide-markdown ol,
-  .oide-markdown pre {
+  .oide-markdown pre,
+  .oide-markdown blockquote {
     margin: 0.5em 0;
+  }
+
+  .oide-markdown blockquote {
+    padding-left: 12px;
+    border-left: 3px solid var(--oide-border);
+    color: var(--oide-fg-muted);
   }
 
   .oide-markdown pre {

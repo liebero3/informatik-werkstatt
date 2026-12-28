@@ -1,3 +1,5 @@
+import { inlineMarkdownToText, listMarkdownTextBlocks } from "../markdown.js";
+
 export type TaskStepKind = "heading" | "numbered" | "lettered" | "bullet" | "paragraph";
 
 export interface TaskStep {
@@ -13,35 +15,9 @@ export interface TaskStep {
 const MAX_SUMMARY_CHARS = 140;
 const MAX_FULL_CHARS = 480;
 
-/**
- * Strips common inline Markdown markers (`**`, `*`, `__`, `_`, `` ` ``, `[label](url)`)
- * in linear time without backtracking regexes.
- */
+/** Plain text of a Markdown line: formatting markers disappear, code stays as written. */
 export function stripInlineMarkdown(raw: string): string {
-  let out = "";
-  let i = 0;
-  const len = raw.length;
-  while (i < len) {
-    const ch = raw[i]!;
-    if (ch === "[") {
-      const closeBracket = raw.indexOf("]", i + 1);
-      if (closeBracket !== -1 && raw[closeBracket + 1] === "(") {
-        const closeParen = raw.indexOf(")", closeBracket + 2);
-        if (closeParen !== -1) {
-          out += raw.slice(i + 1, closeBracket);
-          i = closeParen + 1;
-          continue;
-        }
-      }
-    }
-    if (ch === "`" || ch === "*" || ch === "_") {
-      i += 1;
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out.replace(/\s+/g, " ").trim();
+  return inlineMarkdownToText(raw).replace(/\s+/g, " ").trim();
 }
 
 function truncateText(text: string, maxChars: number): string {
@@ -51,170 +27,59 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
-function isCodeFenceLine(trimmed: string): boolean {
-  return trimmed.startsWith("```") || trimmed.startsWith("~~~");
+interface RawStep {
+  readonly label: string;
+  readonly kind: TaskStepKind;
+  readonly lineNumber: number;
+  readonly lines: string[];
 }
 
-function isHorizontalRule(trimmed: string): boolean {
-  if (trimmed.length < 3) {
-    return false;
-  }
-  const ch = trimmed[0]!;
-  if (ch !== "-" && ch !== "*" && ch !== "_") {
-    return false;
-  }
-  for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed[i] !== ch && trimmed[i] !== " ") {
-      return false;
+/** Sub-tasks such as `a)`, `a.` and `1)`; the task text shows their markers as text. */
+const SUBTASK_RE = /^([a-zA-Z][.)]|\d+\))\s+(.+)$/;
+
+/** Splits the lines of a paragraph or list item at its sub-tasks. */
+function splitSubtasks(first: RawStep, lines: readonly string[]): RawStep[] {
+  const steps = [first];
+  lines.forEach((line, index) => {
+    // `1. a) …` keeps its number.
+    const match = index === 0 && first.kind !== "paragraph" ? null : SUBTASK_RE.exec(line);
+    if (match === null) {
+      steps.at(-1)!.lines.push(line);
+    } else {
+      const [, label = "", text = ""] = match;
+      const kind = /^\d/.test(label) ? "numbered" : "lettered";
+      steps.push({ label, kind, lineNumber: first.lineNumber + index, lines: [text] });
     }
-  }
-  return true;
+  });
+  return steps;
 }
 
 /**
  * Deterministically extracts selectable work steps (headings, numbered items `1.`,
  * lettered sub-tasks `a)`, bullet points, and paragraphs) from task Markdown (#119).
- * Ignores fenced code blocks and empty lines.
+ * Reads the same blocks as the task text and ignores code blocks.
  */
 export function extractTaskSteps(markdown: string): readonly TaskStep[] {
-  if (markdown.trim().length === 0) {
-    return [];
-  }
-
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  const rawSteps: Array<{
-    readonly label: string;
-    readonly text: string;
-    readonly kind: TaskStepKind;
-    readonly lineNumber: number;
-  }> = [];
-
-  let inCodeFence = false;
-  let paragraphLines: string[] = [];
-  let paragraphStartLine = 0;
+  const rawSteps: Array<Omit<RawStep, "lines"> & { readonly text: string }> = [];
   let topHeadingCandidate: { readonly text: string; readonly lineNumber: number } | null = null;
 
-  const flushParagraph = () => {
-    if (paragraphLines.length === 0) {
-      return;
-    }
-    const cleaned = stripInlineMarkdown(paragraphLines.join(" "));
-    if (cleaned.length > 0) {
-      rawSteps.push({
-        label: "",
-        text: cleaned,
-        kind: "paragraph",
-        lineNumber: paragraphStartLine,
-      });
-    }
-    paragraphLines = [];
-    paragraphStartLine = 0;
-  };
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineNum = i + 1;
-    const rawLine = lines[i]!;
-    const trimmed = rawLine.trim();
-
-    if (isCodeFenceLine(trimmed)) {
-      flushParagraph();
-      inCodeFence = !inCodeFence;
-      continue;
-    }
-    if (inCodeFence) {
-      continue;
-    }
-
-    if (trimmed.length === 0 || isHorizontalRule(trimmed)) {
-      flushParagraph();
-      continue;
-    }
-
-    // Markdown headings
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
-    if (headingMatch !== null) {
-      flushParagraph();
-      const level = headingMatch[1]!.length;
-      const headingText = stripInlineMarkdown(headingMatch[2]!);
-      if (headingText.length === 0) {
+  for (const { type, label, headingLevel, lines, lineNumber } of listMarkdownTextBlocks(markdown)) {
+    const blockKind = type === "item" ? "bullet" : type;
+    const first: RawStep = { label, kind: label === "" ? blockKind : "numbered", lineNumber, lines: [] };
+    for (const step of splitSubtasks(first, lines)) {
+      const text = stripInlineMarkdown(step.lines.join(" "));
+      if (text.length === 0) {
         continue;
       }
-      if (level === 1 && topHeadingCandidate === null && rawSteps.length === 0) {
-        topHeadingCandidate = { text: headingText, lineNumber: lineNum };
+      if (step.kind !== "heading") {
+        rawSteps.push({ label: step.label, text, kind: step.kind, lineNumber: step.lineNumber });
+      } else if (headingLevel === 1 && topHeadingCandidate === null && rawSteps.length === 0) {
+        topHeadingCandidate = { text, lineNumber };
       } else {
-        rawSteps.push({
-          label: headingText,
-          text: headingText,
-          kind: "heading",
-          lineNumber: lineNum,
-        });
+        rawSteps.push({ label: text, text, kind: "heading", lineNumber });
       }
-      continue;
     }
-
-    // Numbered task items: `1. ...` or `1) ...`
-    const numberedMatch = /^(\d+[.)])\s+(.+)$/.exec(trimmed);
-    if (numberedMatch !== null) {
-      flushParagraph();
-      const marker = numberedMatch[1]!;
-      const body = stripInlineMarkdown(numberedMatch[2]!);
-      if (body.length > 0) {
-        rawSteps.push({
-          label: marker,
-          text: body,
-          kind: "numbered",
-          lineNumber: lineNum,
-        });
-      }
-      continue;
-    }
-
-    // Lettered sub-tasks: `a) ...` or `a. ...`
-    const letteredMatch = /^([a-zA-Z][.)])\s+(.+)$/.exec(trimmed);
-    if (letteredMatch !== null) {
-      flushParagraph();
-      const marker = letteredMatch[1]!;
-      const body = stripInlineMarkdown(letteredMatch[2]!);
-      if (body.length > 0) {
-        rawSteps.push({
-          label: marker,
-          text: body,
-          kind: "lettered",
-          lineNumber: lineNum,
-        });
-      }
-      continue;
-    }
-
-    // Bullet points: `- ...`, `* ...`, `+ ...`
-    const bulletMatch = /^[-*+]\s+(.+)$/.exec(trimmed);
-    if (bulletMatch !== null) {
-      flushParagraph();
-      const body = stripInlineMarkdown(bulletMatch[1]!);
-      if (body.length > 0) {
-        rawSteps.push({
-          label: "",
-          text: body,
-          kind: "bullet",
-          lineNumber: lineNum,
-        });
-      }
-      continue;
-    }
-
-    // Blockquote prefix stripping for paragraph text
-    const unquoted = trimmed.startsWith(">") ? trimmed.replace(/^>+\s?/, "") : trimmed;
-    if (unquoted.length === 0) {
-      flushParagraph();
-      continue;
-    }
-    if (paragraphLines.length === 0) {
-      paragraphStartLine = lineNum;
-    }
-    paragraphLines.push(unquoted);
   }
-
-  flushParagraph();
 
   if (rawSteps.length === 0 && topHeadingCandidate !== null) {
     rawSteps.push({

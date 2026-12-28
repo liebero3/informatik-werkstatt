@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { StageMode, StageOpCode } from "@oide/contracts/stage-protocol";
-import { decodeCommandBatch } from "@oide/stage/core";
+import {
+  decodeCommandBatch,
+  exportTurtleSvg,
+  parseColor,
+  turtleItemsInDrawOrder,
+} from "@oide/stage/core";
 import { HeadlessStage } from "@oide/stage/headless";
+import { TimelineHistory } from "@oide/stage/renderer";
 import { DEFAULT_PYTHON_SOURCE } from "../meta/index.js";
 import { STAGE_API_SPEC_V1 } from "@oide/stage/spec";
 import {
@@ -128,6 +134,103 @@ print(t.get_x(), t.get_y(), t.get_heading())
 `);
     expect(aliasRes.exitStatus).toBe("ok");
     expect(aliasRes.stdout.trim()).toBe("50.0 0.0 0.0");
+  });
+
+  describe("with several turtles", () => {
+    const BLUE = parseColor("#0000FF");
+    const YELLOW = parseColor("#FFFF00");
+    const BLACK = parseColor("#000000");
+
+    function paintedColors(packets: Parameters<typeof exportTurtleSvg>[0]): string[] {
+      return [...exportTurtleSvg(packets).matchAll(/^ {2}<(?!rect)(\w+).* (?:fill|stroke)="(#\w+)"/gm)].map(
+        (m) => `${m[1]} ${m[2]!.toUpperCase()}`,
+      );
+    }
+
+    it("keeps a line of the first turtle on top of a later created turtle's fill", () => {
+      const res = runPython(`
+from werkstatt import Turtle
+stift = Turtle()
+hintergrund = Turtle()
+hintergrund.set_color("#FFFF00")
+hintergrund.begin_fill()
+hintergrund.move_to(200, 0)
+hintergrund.move_to(200, 150)
+hintergrund.end_fill()
+stift.move_to(100, 100)
+hintergrund.dot(5)
+stift.set_color("#000000")
+stift.dot(5)
+`);
+      expect(res.exitStatus).toBe("ok");
+      expect(paintedColors(res.stagePackets)).toEqual([
+        "polygon #FFFF00",
+        "polyline #FFFF00",
+        "line #0072B2",
+        "circle #FFFF00",
+        "circle #000000",
+      ]);
+    });
+
+    it("does not mix up two fills that are open at the same time", () => {
+      const res = runPython(`
+from werkstatt import Turtle
+a = Turtle()
+b = Turtle()
+c = Turtle()
+a.set_color("#0000FF")
+b.set_color("#FFFF00")
+c.set_color("#000000")
+a.begin_fill()
+c.forward(100)
+b.begin_fill()
+for t in [a, b]:
+    t.pen_up()
+    t.move_to(100, 0)
+    t.move_to(100, 100)
+b.end_fill()
+a.end_fill()
+`);
+      expect(res.exitStatus).toBe("ok");
+      const history = new TimelineHistory(1);
+      for (const pkt of res.stagePackets) history.appendBatch(pkt);
+      const order = turtleItemsInDrawOrder(history.currentLatestState).map((item) => item.rgba);
+      expect(order).toEqual([BLUE, BLACK, YELLOW]);
+    });
+
+    it("scrubs through alternating turtles step by step, with the right source lines", () => {
+      const res = runPython(`
+from werkstatt import Turtle
+a = Turtle()
+b = Turtle()
+b.left(90)
+for i in range(1500):
+    a.forward(1)
+    b.forward(1)
+`);
+      expect(res.exitStatus).toBe("ok");
+      expect(res.stagePackets.length).toBeGreaterThan(1);
+
+      const history = new TimelineHistory(7);
+      for (const pkt of res.stagePackets) history.appendBatch(pkt);
+      expect(history.maxSeq).toBe(history.commandCount);
+      const total = history.currentLatestState.segments.length;
+      expect(total).toBe(3000);
+      for (const missing of [0, 1, 2, 999, 2999]) {
+        const state = history.seekToSeq(history.maxSeq - missing);
+        expect(state.segments).toHaveLength(total - missing);
+        expect(state.segments.at(-1)?.anchor?.line).toBe(missing % 2 === 0 ? 8 : 7);
+        expect(state.turtles.get(0)).toMatchObject({ x: 1500 - Math.floor(missing / 2), y: 0 });
+        expect(state.turtles.get(1)?.y).toBeCloseTo(1500 - Math.ceil(missing / 2));
+      }
+    });
+
+    it("shows the stage that was created last when turtles and pixels are mixed", () => {
+      const lastMode = (code: string) => runPython(code).stagePackets.at(-1)?.mode;
+      const head = "from werkstatt import Turtle, PixelCanvas\nt = Turtle()\nt.forward(5)\nimg = PixelCanvas(4, 4)\n";
+      expect(lastMode(head)).toBe(StageMode.PixelCanvas);
+      expect(lastMode(`${head}u = Turtle()\nu.forward(5)\n`)).toBe(StageMode.Turtle);
+    });
   });
 
   it("bridges werkstatt.PixelCanvas with img[x, y] = (r, g, b), grayscale loop, and PixelBlitRect batch", () => {

@@ -54,6 +54,7 @@ import {
   ParsonsWidget,
   PlayIcon,
   PrimmPhaseStepper,
+  SafeInlineMarkdown,
   SafeMarkdown,
   TaskStepPinBar,
   TieredHintsPanel,
@@ -517,6 +518,9 @@ const HELP_TOPICS: readonly { readonly id: HelpTopicTag; readonly label: string 
   { id: "understanding", label: "Verständnis" },
   { id: "other", label: "Sonstiges" },
 ];
+
+const COLLAB_UNSAVED_MESSAGE =
+  "Es ist noch nicht alles gespeichert. Versuche es noch einmal, sobald „Gespeichert“ angezeigt wird.";
 
 /** How long leaving a workspace waits for its last changes to be saved before it asks. */
 const LEAVE_SAVE_TIMEOUT_MS = 3_000;
@@ -2520,13 +2524,18 @@ function IdeApp() {
 
     try {
       // Flush any pending solo SaveEngine edits before handing authority to CollabAuthority.
-      await saveEngine.flushAll().catch(() => {});
+      const saved = await saveEngine.flushAll(targetWsId).catch(() => null);
       if (
         collabLifecycleGenRef.current !== gen ||
         activeWorkspaceIdRef.current !== targetWsId
       ) {
         return;
       }
+      // A solo save that is still due would later overwrite the shared text.
+      if (saved?.ok !== true) {
+        throw new Error(COLLAB_UNSAVED_MESSAGE);
+      }
+      const savedSeq = saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq;
 
       // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
       const collabMod = await import("./collab-client.js");
@@ -2845,6 +2854,14 @@ function IdeApp() {
         return;
       }
 
+      // Something was typed while joining; even if it is saved by now, fileState may lack it.
+      if (
+        saveEngine.hasPendingOrFailedChanges(targetWsId) ||
+        saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq !== savedSeq
+      ) {
+        throw new Error(COLLAB_UNSAVED_MESSAGE);
+      }
+
       setSource(fileState.content);
       setWorkspaceFiles((prev) =>
         prev.map((f) =>
@@ -2880,7 +2897,12 @@ function IdeApp() {
         const failedClient = collabClientRef.current;
         collabClientRef.current = null;
         if (failedClient !== null) {
-          void failedClient.destroy().catch(() => {});
+          // A new attempt has to wait: until the server has ended this session, it answers with the
+          // old text, and leaving late would end the new session.
+          await failedClient.destroy().catch(() => {});
+          if (collabLifecycleGenRef.current !== gen) {
+            return;
+          }
         }
         const message =
           err instanceof Error && err.message.length > 0
@@ -5139,7 +5161,7 @@ function IdeApp() {
 
               <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
-                  Vorhersage (Predict): {entry.predictQuestionDe}
+                  Vorhersage (Predict): <SafeInlineMarkdown markdown={entry.predictQuestionDe} />
                 </span>
                 <input
                   type="text"
@@ -5259,7 +5281,7 @@ function IdeApp() {
                           color: "var(--oide-fg-muted)",
                         }}
                       >
-                        {entry.expectedResultDe}
+                        <SafeInlineMarkdown markdown={entry.expectedResultDe} />
                       </p>
                     ) : null}
                   </div>
@@ -5327,10 +5349,10 @@ function IdeApp() {
                     }}
                   >
                     <summary style={{ cursor: "pointer", fontWeight: 500 }}>
-                      {item.promptDe}
+                      <SafeInlineMarkdown markdown={item.promptDe} />
                     </summary>
                     <p style={{ margin: "6px 0 0", color: "var(--oide-fg-muted)" }}>
-                      {item.answerDe}
+                      <SafeInlineMarkdown markdown={item.answerDe} />
                     </p>
                   </details>
                 ))}
@@ -5749,6 +5771,7 @@ function IdeApp() {
           <WebView
             source={source}
             theme={theme}
+            sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
@@ -8153,7 +8176,7 @@ function IdeApp() {
       {parsonsHandoffModal}
 
       <CodeSymbolBar
-        keyboardInsetPx={viewport.keyboardInsetPx}
+        isKeyboardOpen={viewport.isKeyboardOpen}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
         tabSize={editorTabSize}
         enabled={shouldEnableCodeSymbolBar({

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 import {
   VIEWPORTS,
   assertNoHorizontalOverflow,
@@ -190,6 +190,19 @@ async function hold(page: Page, url: string): Promise<() => void> {
     await route.fallback();
   });
   return held.resolve;
+}
+
+const refuseSave = (route: Route) => route.fulfill({ status: 503, json: {} });
+
+/**
+ * Ends the server error of `refuseSave` and tries to leave again. Saves are held back until the
+ * click, because the automatic retry could otherwise settle the question before it.
+ */
+async function tryAgainWithServerUp(page: Page): Promise<void> {
+  const release = await hold(page, SAVE_URL);
+  await page.unroute(SAVE_URL, refuseSave);
+  await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+  release();
 }
 
 const OPEN_URL = "**/api/v2/assignments/*/open";
@@ -547,7 +560,7 @@ test.describe("Assignments in exam mode (#212)", () => {
     const { id } = workspaces.find((workspace) => workspace.title === task.title)!;
     await learner.send("POST", `/workspaces/${id}/snapshots`, { label: "Stand 1" });
 
-    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    await page.route(SAVE_URL, refuseSave);
     await type(page, "# noch offen");
     await goHome(page);
     await expect(unsaved(page)).toBeVisible();
@@ -560,8 +573,7 @@ test.describe("Assignments in exam mode (#212)", () => {
     await expect(page.getByText(/Kopie angelegt/).first()).toBeVisible();
     await expect(unsaved(page)).toBeVisible();
 
-    await page.unroute(SAVE_URL);
-    await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+    await tryAgainWithServerUp(page);
     await expect(homeView(page)).toBeVisible();
     const { files } = await learner.get<{ files: { path: string; content: string }[] }>(
       `/workspaces/${id}`,
@@ -638,13 +650,15 @@ test.describe("Assignments in exam mode (#212)", () => {
       await expect(editor(page)).toContainText("# unterwegs");
     });
 
-    await test.step("offline: asks, and works again afterwards", async () => {
+    await test.step("offline: asks, and saves on its own once the connection is back", async () => {
       await type(page, "# ohne Netz");
       await context.setOffline(true);
       await goHome(page);
       await expect(unsaved(page)).toBeVisible();
       await context.setOffline(false);
-      await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+      await expect(unsaved(page)).toHaveCount(0);
+      await expect(editor(page)).toContainText("# ohne Netz");
+      await goHome(page);
       await expect(homeView(page)).toBeVisible();
       await page.goBack();
       await expect(editor(page)).toContainText("# ohne Netz");
@@ -763,7 +777,7 @@ test.describe("Assignments in exam mode (#212)", () => {
     await expect(banner(page)).toContainText("Klausuraufgabe");
     await expect(editor(page)).toContainText("public class Main");
     await expect(page.getByText(/GeheimTest/)).toHaveCount(0);
-    await page.route(SAVE_URL, (route) => route.fulfill({ status: 503, json: {} }));
+    await page.route(SAVE_URL, refuseSave);
     await type(page, "// eigener Text");
 
     await page.getByRole("tab", { name: /Zahl\.java/ }).click();
@@ -776,8 +790,7 @@ test.describe("Assignments in exam mode (#212)", () => {
     await note.getByRole("button", { name: "Zu meiner Datei" }).click();
     await expect(editor(page)).toContainText("// eigener Text");
 
-    await page.unroute(SAVE_URL);
-    await unsaved(page).getByRole("button", { name: "Erneut versuchen" }).click();
+    await tryAgainWithServerUp(page);
     await expect(homeView(page)).toBeVisible();
     await page.goBack();
     await expect(editor(page)).toContainText("// eigener Text");
