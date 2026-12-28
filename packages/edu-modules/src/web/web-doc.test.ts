@@ -17,6 +17,7 @@ import {
   type WebWorkspaceFile,
 } from "./web-doc.js";
 import { WEB_PRESETS, getWebPreset } from "./examples.js";
+import { setModuleOptOut } from "../meta/index.js";
 
 describe("Diffkurs Web Document Model & Zone-4 Sandbox Handshake", () => {
   it("parses and validates all built-in Diffkurs starter presets", () => {
@@ -85,6 +86,15 @@ describe("Diffkurs Web Document Model & Zone-4 Sandbox Handshake", () => {
     expect(hasWebOptOut(optedOut)).toBe(true);
     const cleared = setWebOptOut(optedOut, false);
     expect(hasWebOptOut(cleared)).toBe(false);
+  });
+
+  it("puts the Beamer opt-out only into intact projects", () => {
+    const raw = serializeWebProjectDocument(getWebPreset("business-card").document);
+    expect(hasWebOptOut(setModuleOptOut("web", raw, true))).toBe(true);
+    const damaged = raw.replace('"entryHtml": "index.html"', '"entryHtml": "fehlt.html"');
+    for (const text of [damaged, '{"name":"Kim","score":10}', "<h1>Hi</h1>"]) {
+      expect(setModuleOptOut("web", text, true)).toBe(text);
+    }
   });
 
   it("builds valid Zone-4 sandbox URLs for both relative paths and dedicated Zone-4 origins", () => {

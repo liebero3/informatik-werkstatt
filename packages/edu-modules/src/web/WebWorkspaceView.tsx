@@ -49,8 +49,6 @@ export interface WebWorkspaceViewProps {
   readonly onCreateFile?: (path: string, content: string) => Promise<void>;
   readonly onDeleteFile?: (path: string) => Promise<void>;
   readonly theme?: ThemeId;
-  /** Workspace identity; a change ends the running page even if both projects have equal files. */
-  readonly sessionKey?: string;
   /** The open file must not be changed. */
   readonly readOnly?: boolean;
   readonly fontSizePx?: number;
@@ -445,7 +443,6 @@ export function WebWorkspaceView({
   onCreateFile,
   onDeleteFile,
   theme = "light",
-  sessionKey,
   readOnly = false,
   fontSizePx,
   wordWrap,
@@ -837,22 +834,19 @@ export function WebWorkspaceView({
   // Files that were not edited here are another project or version. Another page also starts anew.
   // The layout effect runs before the next keystroke can replace `ownDocRef`.
   const ownDocRef = useRef<WebProjectDocument | null>(null);
-  const previousRef = useRef({ doc, sessionKey });
+  const previousDocRef = useRef(doc);
   useLayoutEffect(() => {
-    const previous = previousRef.current;
-    previousRef.current = { doc, sessionKey };
+    const previousDoc = previousDocRef.current;
+    previousDocRef.current = doc;
     const own = ownDocRef.current;
-    // Equal files in one workspace mean that only another file was opened or metadata such as the
-    // Beamer opt-out was changed.
-    if (
-      previous.sessionKey === sessionKey &&
-      (hasSameFiles(previous.doc, doc) || (own !== null && hasSameFiles(own, doc)))
-    ) {
+    // Equal files mean that only another file was opened or metadata such as the Beamer opt-out
+    // was changed.
+    if (hasSameFiles(previousDoc, doc) || (own !== null && hasSameFiles(own, doc))) {
       return;
     }
     ownDocRef.current = null;
     resetPreview(doc);
-  }, [doc, resetPreview, sessionKey]);
+  }, [doc, resetPreview]);
 
   /** Shows the open file with a new text. */
   const commitSource = useCallback(

@@ -1,7 +1,11 @@
-import { EditorState, type Extension } from "@codemirror/state";
+import { EditorState, type Extension, type Text } from "@codemirror/state";
 import { externalSyncAnnotation } from "./CodeEditorCm6.js";
 
 const utf8Encoder = new TextEncoder();
+
+function byteLength(doc: Text): number {
+  return utf8Encoder.encode(doc.toString()).byteLength;
+}
 
 /**
  * Refuses an edit that makes the text larger than `maxBytes` (UTF-8) before it reaches the
@@ -13,10 +17,9 @@ export function createSizeLimit(maxBytes: number, onRefused: () => void): Extens
     if (
       !tr.docChanged ||
       tr.annotation(externalSyncAnnotation) === true ||
-      tr.newDoc.length <= tr.startState.doc.length ||
       // A UTF-16 unit takes at most three bytes.
       tr.newDoc.length * 3 <= maxBytes ||
-      utf8Encoder.encode(tr.newDoc.toString()).byteLength <= maxBytes
+      byteLength(tr.newDoc) <= Math.max(maxBytes, byteLength(tr.startState.doc))
     ) {
       return tr;
     }

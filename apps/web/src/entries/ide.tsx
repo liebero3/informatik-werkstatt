@@ -5782,7 +5782,7 @@ function IdeApp() {
               ? { onCreateFile: handleCreateJavaFile, onDeleteFile: handleDeleteJavaFile }
               : {})}
             theme={theme}
-            sessionKey={workspaceSessionKey}
+            key={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}

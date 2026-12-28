@@ -112,6 +112,8 @@ describe("ide-integration-helpers", () => {
       const damagedDocs = [
         SAMPLE_WEB_DOC.slice(0, -5),
         SAMPLE_WEB_DOC.replace('"entryHtml": "index.html"', '"entryHtml": "fehlt.html"'),
+        SAMPLE_WEB_DOC.replaceAll('"index.html"', '"../index.html"'),
+        SAMPLE_WEB_DOC.replace('"title": "Demo"', '"title": 42'),
       ];
       for (const damaged of damagedDocs) {
         const files = buildSearchableProjectFiles({
@@ -131,6 +133,17 @@ describe("ide-integration-helpers", () => {
           ["style.css", false],
         ]);
         expect(applyUpdatedWebProjectFiles(damaged, files)).toBeNull();
+
+        const [draft] = buildSearchableProjectFiles({
+          moduleKind: "web",
+          source: damaged,
+          activeFilePath: "project.web.json",
+          activeFileId: null,
+          workspaceFiles: [],
+          guestJavaFiles: [],
+          isWorkspaceFrozen: false,
+        });
+        expect(draft?.isLocked).toBe(true);
       }
     });
 

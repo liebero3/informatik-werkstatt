@@ -266,6 +266,33 @@ test("Web: a project stored in index.html stays readable next to the starter fil
   ]);
 });
 
+test("Web: undo, question and input of one project do not reach the next", async ({ page }) => {
+  await openWorkspace(page, [
+    { path: "index.html", content: PAGE },
+    { path: "alt.js", content: "// ALT" },
+    { path: "eigen.css", content: STYLE },
+  ]);
+  await tabs(page).filter({ hasText: "alt.js" }).click();
+  await page.getByRole("button", { name: "alt.js löschen" }).click();
+  await page.getByRole("button", { name: "Datei löschen", exact: true }).last().click();
+  const undo = page.getByRole("button", { name: "Rückgängig", exact: true });
+  await expect(undo).toBeVisible();
+  await tabs(page).filter({ hasText: "eigen.css" }).click();
+  await page.getByRole("button", { name: "eigen.css löschen" }).click();
+  const confirm = page.getByRole("button", { name: "Datei löschen", exact: true });
+  await expect(confirm.last()).toBeVisible();
+  await page.getByLabel("Neuer Dateiname").fill("neu.css");
+
+  await page.evaluate(() => {
+    history.pushState(null, "", "/app/werkstatt/web");
+    dispatchEvent(new PopStateEvent("popstate"));
+  });
+  await expect(tabs(page)).toHaveText(["index.html", "style.css", "app.js"]);
+  await expect(confirm).toHaveCount(0);
+  await expect(undo).toHaveCount(0);
+  await expect(page.getByLabel("Neuer Dateiname")).toHaveValue("");
+});
+
 test("Web: a damaged project is shown as text and never replaced", async ({ page }) => {
   await installVirtualKeyboardMock(page);
   const damaged = storedProject([{ path: "index.html", content: PAGE }]).slice(0, -20);

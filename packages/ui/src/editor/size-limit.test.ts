@@ -24,6 +24,16 @@ describe("createSizeLimit", () => {
     expect(onRefused).toHaveBeenCalledOnce();
   });
 
+  it("counts bytes even if the number of characters stays the same", () => {
+    const atLimit = open("a".repeat(10));
+    const replaceAll = (insert: string) => ({ changes: { from: 0, to: 10, insert } });
+    expect(atLimit.state.update(replaceAll("€".repeat(10))).state.doc.toString()).toBe("a".repeat(10));
+    expect(atLimit.onRefused).toHaveBeenCalledOnce();
+    const tooLarge = open("a".repeat(20));
+    expect(tooLarge.state.update(replaceAll("€".repeat(9))).state.doc.toString()).toBe("a".repeat(20));
+    expect(tooLarge.onRefused).toHaveBeenCalledOnce();
+  });
+
   it("allows shortening a text that is too large and loading one from outside", () => {
     const { state, onRefused } = open("x".repeat(20));
     expect(state.update({ changes: { from: 0, to: 1 } }).state.doc.length).toBe(19);
