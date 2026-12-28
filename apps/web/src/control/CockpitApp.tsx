@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -434,7 +434,7 @@ function AccountCockpit({
   }, []);
 
   // Accessible focus trap + Escape handling for "Mehr" menu dialog
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!moreMenuOpen) {
       return;
     }

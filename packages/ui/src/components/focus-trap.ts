@@ -139,6 +139,11 @@ export interface UseDialogFocusTrapOptions {
   readonly onEscape?: () => void;
 }
 
+/** Dialogs that are open now, the one opened last at the end. Only that one gets keys and focus. */
+const openDialogs: { returnFocusTo: HTMLElement | null }[] = [];
+
+export const hasOpenDialog = (): boolean => openDialogs.length > 0;
+
 /**
  * Zero-dependency Preact hook enforcing modal keyboard focus trapping (`Tab`/`Shift+Tab`),
  * `focusin` containment, `Escape` dismissal, and previous-focus restoration (#113).
@@ -151,14 +156,16 @@ export function useDialogFocusTrap(
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  // Before the dialog can be seen: a key pressed right then must already count.
+  // Before the browser paints: whoever sees the dialog can already close it with Escape.
   useLayoutEffect(() => {
     if (!open || typeof document === "undefined") {
       return;
     }
-
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const entry = {
+      returnFocusTo: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    openDialogs.push(entry);
+    const isOnTop = () => openDialogs.at(-1) === entry;
 
     const focusInitial = () => {
       const preferred = optionsRef.current.initialFocusRef?.current;
@@ -175,17 +182,12 @@ export function useDialogFocusTrap(
       }
     };
 
-    const frame =
-      typeof requestAnimationFrame === "function"
-        ? requestAnimationFrame(focusInitial)
-        : null;
-    if (frame === null) {
-      focusInitial();
-    }
+    // At once: until then, keys would still go to the element below the dialog.
+    focusInitial();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const dialogEl = dialogRef.current;
-      if (dialogEl === null) {
+      if (dialogEl === null || !isOnTop()) {
         return;
       }
       if (event.key === "Escape" && optionsRef.current.onEscape !== undefined) {
@@ -201,7 +203,7 @@ export function useDialogFocusTrap(
 
     const handleFocusIn = (event: FocusEvent) => {
       const dialogEl = dialogRef.current;
-      if (dialogEl === null) {
+      if (dialogEl === null || !isOnTop()) {
         return;
       }
       const target = event.target;
@@ -227,13 +229,17 @@ export function useDialogFocusTrap(
     document.addEventListener("focusin", handleFocusIn);
 
     return () => {
-      if (frame !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(frame);
-      }
+      const above = openDialogs[openDialogs.indexOf(entry) + 1];
+      openDialogs.splice(openDialogs.indexOf(entry), 1);
       document.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("focusin", handleFocusIn);
 
-      const restoreTarget = optionsRef.current.restoreFocusRef?.current ?? previouslyFocused;
+      const restoreTarget = optionsRef.current.restoreFocusRef?.current ?? entry.returnFocusTo;
+      if (above !== undefined) {
+        // The dialog above keeps the focus. It came out of this one, which is gone when it closes.
+        above.returnFocusTo = restoreTarget;
+        return;
+      }
       if (
         restoreTarget !== null &&
         restoreTarget !== undefined &&
