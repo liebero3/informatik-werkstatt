@@ -25,7 +25,9 @@
  */
 
 import {
+  OpCode,
   findInnermostSourceFrame,
+  findTrapLocation,
   lookupSourceLocation,
   type SourceLocation,
   type SourceStepPoint,
@@ -52,7 +54,7 @@ import {
   detectJavaCompilationMode,
 } from "@oide/java-engine/stdlib";
 import type { CompilationUnitMode, Diagnostic } from "@oide/java-engine/contracts";
-import type { SourceFileInput } from "@oide/java-engine/semantics";
+import { withQualifiedThrowables, type SourceFileInput } from "@oide/java-engine/semantics";
 import type { HeapStats, RegisterVm, VmTrap } from "@oide/java-engine/vm";
 import { TurtleEngine } from "@oide/stage/core";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
@@ -99,6 +101,8 @@ export interface DebugStepRecord {
   readonly isInternalVmFrame: boolean;
   readonly halted: boolean;
   readonly trap: VmTrap | null;
+  /** Line that caused `trap`. */
+  readonly trapLocation: SourceLocation | null;
   readonly heapStats: HeapStats;
   readonly heapSnapshot: HeapSnapshot;
   readonly pointerIncidents: readonly PointerIncident[];
@@ -106,6 +110,8 @@ export interface DebugStepRecord {
   readonly heapDiffs: readonly HeapObjectDiff[];
   /** Length of the program's output so far; see `getJavaDebugStdout`. */
   readonly stdoutLength: number;
+  /** The same for `printStackTrace()`; see `getJavaDebugStderr`. */
+  readonly stderrLength: number;
   /** Number of stage packets so far; see `getJavaDebugStagePackets`. */
   readonly stagePacketCount: number;
   /** `true` once the program has drawn something. */
@@ -130,6 +136,8 @@ const MAX_VM_STEPS_PER_SOURCE_STEP = 250_000;
 const MAX_VM_STEPS_FOR_CONTINUE = 250_000;
 /** Oldest steps are dropped beyond this; "Bis Haltepunkt" also pauses after as many steps. */
 const MAX_RECORDED_SOURCE_STEPS = 2_000;
+/** Every step looks at all objects: with very many of them, "Bis Haltepunkt" pauses earlier. */
+const MAX_OBJECTS_FOR_CONTINUE = 5_000_000;
 
 function splitLines(source: string): string[] {
   return source.split(/\r\n|\r|\n/);
@@ -347,7 +355,7 @@ export interface JavaDebugSession {
   readonly lines: LineEntryTracker;
   readonly artifact: CompiledJavaArtifact;
   readonly readString: ((objId: number) => string | null) | undefined;
-  readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr"> | undefined;
+  readonly runtime: Pick<JavaHostRuntime, "getStdout" | "getStdoutLength" | "getStderr" | "getStderrLength"> | undefined;
   readonly turtleEngine: TurtleEngine;
   /** Source lines of the learner's files as they were compiled, by URI. */
   readonly sources: ReadonlyMap<string, readonly string[]>;
@@ -448,12 +456,14 @@ function recordStep(
     showVmDetails: options.showVmDetails,
   });
 
+  const trapLocation =
+    vm.trap !== null ? findTrapLocation(artifact.lineTable, vm.trap, vm.getCallStackSnapshot()) : null;
   const record: DebugStepRecord = {
     sourceStepIndex: (prev?.sourceStepIndex ?? 0) + 1,
     vmStepIndex: vm.executedSteps,
     pc: vm.currentPc,
     functionId,
-    functionName,
+    functionName: withQualifiedThrowables(functionName),
     displayMethodName:
       location === null && vm.isHalted
         ? "Programm"
@@ -471,12 +481,14 @@ function recordStep(
     isInternalVmFrame: lookupSourceLocation(artifact.lineTable, functionId, vm.currentPc) === null,
     halted: vm.isHalted,
     trap: vm.trap,
+    trapLocation,
     heapStats: vm.heap.getStats(),
     heapSnapshot,
-    pointerIncidents: detectIncidentsWithOrigin(prev, heapSnapshot, vm.trap, location),
+    pointerIncidents: detectIncidentsWithOrigin(prev, heapSnapshot, vm.trap, trapLocation),
     variableDiffs,
     heapDiffs,
     stdoutLength: session.runtime?.getStdoutLength() ?? 0,
+    stderrLength: session.runtime?.getStderrLength() ?? 0,
     stagePacketCount: turtleEngine.getPackets().length,
     hasStageOutput:
       turtleEngine.drawnSegments.length > 0 ||
@@ -502,15 +514,15 @@ function detectIncidentsWithOrigin(
   prev: DebugStepRecord | null,
   snapshot: HeapSnapshot,
   trap: VmTrap | null,
-  location: UserFrame | null,
+  trapLocation: SourceLocation | null,
 ): readonly PointerIncident[] {
   const incidents = detectPointerIncidents(prev?.heapSnapshot ?? null, snapshot, {
-    ...(trap !== null ? { runtimeError: `${trap.kind}: ${trap.message}` } : {}),
+    ...(trap !== null ? { runtimeError: [trap.kind, trap.message].filter(Boolean).join(": ") } : {}),
   });
   return incidents.map((incident) => {
     const isRuntimeError = incident.kind === "NULL_DEREF_IMMINENT" || incident.kind === "ARRAY_OOB";
     const origin = isRuntimeError
-      ? location
+      ? trapLocation
       : (prev?.pointerIncidents.find(
           (p) =>
             p.kind === incident.kind &&
@@ -542,7 +554,6 @@ function advanceToNextStep(
     session.steps[session.steps.length - 1] = { ...from, enteredLines };
   };
   let minCallDepth = from.frameDepth;
-  let depth = session.vm.currentCallDepth;
   let callLine: number | null = null;
 
   // The instruction in front of which the program stands may have reached another line.
@@ -552,12 +563,14 @@ function advanceToNextStep(
   if (others.length > 0) pass(others);
 
   for (let guard = 0; guard < MAX_VM_STEPS_PER_SOURCE_STEP; guard += 1) {
+    const opcodeBefore = artifact.program.functions[vm.currentFunctionId]!.code[vm.currentPc]! & 0xff;
     runInstruction(session);
     if (vm.isHalted) {
       break;
     }
-    const hasReturned = vm.currentCallDepth < depth;
-    depth = vm.currentCallDepth;
+    // An exception also ends calls, but leaves no work on the line that made them.
+    const hasReturned = opcodeBefore === OpCode.RET || opcodeBefore === OpCode.RET_VOID;
+    const depth = vm.currentCallDepth;
     const functionId = vm.currentFunctionId;
     minCallDepth = Math.min(minCallDepth, depth);
     if (artifact.startValueFunctionIds.includes(functionId)) {
@@ -599,6 +612,11 @@ function advanceToNextStep(
 /** Output of the program up to and including step `rec`. */
 export function getJavaDebugStdout(session: JavaDebugSession, rec: DebugStepRecord): string {
   return session.runtime?.getStdout().slice(0, rec.stdoutLength) ?? "";
+}
+
+/** Traces printed by `printStackTrace()` up to and including step `rec`. */
+export function getJavaDebugStderr(session: JavaDebugSession, rec: DebugStepRecord): string {
+  return session.runtime?.getStderr().slice(0, rec.stderrLength) ?? "";
 }
 
 /** Everything drawn up to and including step `rec`. */
@@ -819,7 +837,7 @@ export interface JavaDebugContinueResult {
 
 /**
  * Continues until a breakpoint line is reached or the program ends. Very long runs pause after
- * `MAX_RECORDED_SOURCE_STEPS` steps and can be continued from there.
+ * `MAX_RECORDED_SOURCE_STEPS` steps, or earlier with very many objects, and can be continued from there.
  */
 export function continueJavaDebugSession(
   session: JavaDebugSession,
@@ -831,12 +849,14 @@ export function continueJavaDebugSession(
   const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
   const firstVmStep = session.vm.executedSteps;
   let step = session.steps[session.currentIndex]!;
+  let objects = 0;
 
-  for (let n = 0; n < MAX_RECORDED_SOURCE_STEPS && !step.halted; n += 1) {
+  for (let n = 0; n < MAX_RECORDED_SOURCE_STEPS && !step.halted && objects < MAX_OBJECTS_FOR_CONTINUE; n += 1) {
     if (session.vm.executedSteps - firstVmStep >= MAX_VM_STEPS_FOR_CONTINUE) {
       break;
     }
     step = stepJavaDebugForward(session, { ...options, breakpoints });
+    objects += step.heapSnapshot.totalLiveObjects;
     // While repeating recorded steps, a line in the middle of a statement stops at that statement.
     if (step.enteredLines.some((where) => hasBreakpoint(breakpoints, where))) {
       return { step, paused: false };

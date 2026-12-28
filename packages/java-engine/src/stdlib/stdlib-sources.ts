@@ -5,12 +5,14 @@
  * Clean-room MIT implementation. Zero external dependencies.
  */
 
-import type { SourceFileInput } from "../semantics/index.js";
+import type { CompilationUnitMode } from "../contracts/index.js";
+import { throwableClassName, usesAssertThrows, type SourceFileInput } from "../semantics/index.js";
 import { getDatabaseStdlibSources } from "./db-bridge.js";
 import { getGridStdlibSources } from "./grid-bridge.js";
-import { JUNIT_ASSERTIONS_SOURCE } from "./junit5-assertions.js";
+import { getAssertionsSource, getExecutableSource } from "./junit5-assertions.js";
 import { getNetStdlibSources } from "./net-bridge.js";
 import { getNrwStdlibSources } from "./nrw-sources.js";
+import { fitLibraryToOwnClasses } from "./own-classes.js";
 import { getPixelStdlibSource } from "./pixel-bridge.js";
 import { getPlotStdlibSource } from "./plot-bridge.js";
 import { getQ2StdlibSources } from "./q2-sources.js";
@@ -39,47 +41,54 @@ export interface StdlibInclusionOptions {
   readonly includeScanner?: boolean;
   /** Include JUnit `Assertions` class automatically (default: `true`). */
   readonly includeAssertions?: boolean;
+  /** How the files of the user are parsed (default: `"standard"`). */
+  readonly compilationMode?: CompilationUnitMode;
 }
 
 /**
- * Returns all enabled stdlib `SourceFileInput[]` entries, automatically omitting any class
- * explicitly declared in `userFiles` (lexer-backed scan; comments & string literals ignored).
+ * Returns all enabled stdlib `SourceFileInput[]` entries. Classes declared in `userFiles` take the
+ * place of library classes.
  */
 export function getStdlibSources(
   userFiles: readonly SourceFileInput[] = [],
   options: StdlibInclusionOptions = {},
 ): readonly SourceFileInput[] {
-  const declaredTypes = extractDeclaredTypeNames(userFiles);
+  const declaredTypes = extractDeclaredTypeNames(userFiles, options.compilationMode);
   const stdlibFiles: SourceFileInput[] = [];
   if (options.includeNrwStdlib !== false) {
-    stdlibFiles.push(...getNrwStdlibSources(userFiles));
+    stdlibFiles.push(...getNrwStdlibSources());
   }
   if (options.includeQ2Stdlib !== false) {
-    stdlibFiles.push(...getQ2StdlibSources(userFiles));
+    stdlibFiles.push(...getQ2StdlibSources());
   }
   if (options.includeDatabase !== false) {
-    stdlibFiles.push(...getDatabaseStdlibSources(userFiles));
+    stdlibFiles.push(...getDatabaseStdlibSources());
   }
   if (options.includeNetwork !== false) {
     stdlibFiles.push(...getNetStdlibSources(userFiles));
   }
-  if (options.includeTurtle !== false && !declaredTypes.has("Turtle")) {
+  if (options.includeTurtle !== false) {
     stdlibFiles.push(getTurtleStdlibSource());
   }
   if (options.includeGrid !== false) {
-    stdlibFiles.push(...getGridStdlibSources(userFiles));
+    stdlibFiles.push(...getGridStdlibSources());
   }
-  if (options.includePixel !== false && !declaredTypes.has("PixelCanvas")) {
+  if (options.includePixel !== false) {
     stdlibFiles.push(getPixelStdlibSource());
   }
-  if (options.includePlot !== false && !declaredTypes.has("Plot")) {
+  if (options.includePlot !== false) {
     stdlibFiles.push(getPlotStdlibSource());
   }
   if (options.includeScanner !== false) {
-    stdlibFiles.push(...getScannerStdlibSources(userFiles));
+    stdlibFiles.push(...getScannerStdlibSources());
   }
-  if (options.includeAssertions !== false && !declaredTypes.has("Assertions")) {
-    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: JUNIT_ASSERTIONS_SOURCE });
+  if (options.includeAssertions !== false) {
+    const hasAssertThrows = userFiles.some((f) => usesAssertThrows(f.source));
+    const throwable = hasAssertThrows ? throwableClassName("Throwable", declaredTypes) : null;
+    stdlibFiles.push({ uri: "stdlib:///junit/Assertions.java", source: getAssertionsSource(throwable) });
+    if (throwable !== null) {
+      stdlibFiles.push({ uri: "stdlib:///junit/Executable.java", source: getExecutableSource(throwable) });
+    }
   }
-  return stdlibFiles;
+  return fitLibraryToOwnClasses(stdlibFiles, userFiles, declaredTypes, options.compilationMode);
 }

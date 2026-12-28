@@ -17,7 +17,6 @@
  */
 
 import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
 
 export const NRW_LIST_SOURCE = `public class List<ContentType> {
   private static class ListNode<T> {
@@ -745,17 +744,7 @@ export const NRW_STDLIB_MODULES: readonly NrwStdlibModule[] = [
   { className: "Graph", fileName: "Graph.java", source: NRW_GRAPH_SOURCE },
 ];
 
-/**
- * Returns `SourceFileInput[]` for all 9 NRW Abitur data structures, automatically
- * omitting any class that the user already defined in `userFiles` (so student
- * custom overrides never collide).
- */
-export function getNrwStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclaredNames = extractDeclaredTypeNames(userFiles);
-  return NRW_STDLIB_MODULES.filter((mod) => !userDeclaredNames.has(mod.className)).map((mod) => ({
-    uri: `stdlib:///nrw/${mod.fileName}`,
-    source: mod.source,
-  }));
+/** Returns `SourceFileInput[]` for all 9 NRW Abitur data structures. */
+export function getNrwStdlibSources(): readonly SourceFileInput[] {
+  return NRW_STDLIB_MODULES.map((mod) => ({ uri: `stdlib:///nrw/${mod.fileName}`, source: mod.source }));
 }

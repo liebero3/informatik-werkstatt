@@ -25,6 +25,7 @@ import {
   isClassItself,
   substituteTypeParams,
   typeWithMembersOf,
+  withQualifiedThrowables,
   type ClassSymbol,
   type FieldSymbol,
   type JavaType,
@@ -488,7 +489,7 @@ export function formatJavaType(t: JavaType): string {
     }
     case "class": {
       const typeArgs = t.typeArgs?.length ? `<${t.typeArgs.map(formatTypeArg).join(", ")}>` : "";
-      return [`${t.name}${typeArgs}`, ...(t.alsoIs ?? []).map(formatJavaType)].join(" & ");
+      return [`${withQualifiedThrowables(t.name)}${typeArgs}`, ...(t.alsoIs ?? []).map(formatJavaType)].join(" & ");
     }
   }
 }
@@ -804,7 +805,7 @@ export class JavaLanguageService {
       return { model: this.lastCache.model, root: this.lastCache.root };
     }
 
-    const files = this.buildWorkspaceFiles(uri, source, options);
+    const files = this.buildWorkspaceFiles(uri, source, { ...options, compilationMode });
     const model = analyzeProgram(files, { compilationMode });
     const unit = model.files.find((f) => f.uri === uri);
     const root = unit ? unit.parseResult.root : model.files[model.files.length - 1]!.parseResult.root;
@@ -1258,7 +1259,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
         return {
           span: token.span,
-          signature: `${sym.symbol.className}.${sig}`,
+          signature: `${withQualifiedThrowables(sym.symbol.className)}.${sig}`,
           typeName: retType,
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1464,7 +1465,7 @@ export class JavaLanguageService {
         const doc = SYMBOL_DOCS_DE[`${sym.symbol.className}.${sym.symbol.name}`];
         return {
           span,
-          signature: `${sym.symbol.className}.${formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params)}`,
+          signature: `${withQualifiedThrowables(sym.symbol.className)}.${formatMethodSignature(sym.symbol.name, sym.symbol.returnType, sym.symbol.params)}`,
           typeName: formatJavaType(sym.symbol.returnType),
           ...(doc !== undefined ? { documentationDe: doc } : {}),
         };
@@ -1575,7 +1576,7 @@ export class JavaLanguageService {
         return {
           uri: sym.symbol.uri,
           span: sym.symbol.span,
-          name: sym.symbol.className,
+          name: withQualifiedThrowables(sym.symbol.className),
           kind: "constructor",
         };
       }
@@ -1612,7 +1613,7 @@ export class JavaLanguageService {
           return {
             uri: sym.symbol.uri,
             span: sym.symbol.span,
-            name: sym.symbol.className,
+            name: withQualifiedThrowables(sym.symbol.className),
             kind: "constructor",
           };
         case "class_ref": {
@@ -1789,7 +1790,7 @@ export class JavaLanguageService {
             return { label: `${tn} ${p.name}`, name: p.name, typeName: tn };
           });
           signatures.push({
-            label: `${cls.name}(${params.map((p) => p.label).join(", ")})`,
+            label: `${withQualifiedThrowables(cls.name)}(${params.map((p) => p.label).join(", ")})`,
             parameters: params,
           });
         }
