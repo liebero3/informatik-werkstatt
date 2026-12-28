@@ -364,6 +364,12 @@ export function CommandPalette({
   }
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      return;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (orderedItems.length > 0) {

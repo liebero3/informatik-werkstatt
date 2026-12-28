@@ -11,7 +11,6 @@ import {
 } from "@oide/contracts";
 import {
   BookIcon,
-  DialogBox,
   EyeIcon,
   FlaskIcon,
   HistoryIcon,
@@ -309,6 +308,24 @@ export function HomeStartView({
       setWipeConfirmOpen(false);
     }
   }, [principal, sharedDevice]);
+
+  useEffect(() => {
+    if (!wipeConfirmOpen) {
+      return;
+    }
+    wipeCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setWipeConfirmOpen(false);
+        wipeTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [wipeConfirmOpen]);
 
   const filteredCourses = useMemo(
     () => filterCoursesByQuery(courses, filterQuery),
@@ -1893,12 +1910,10 @@ export function HomeStartView({
             }
           }}
         >
-          <DialogBox
-            initialFocusRef={wipeCancelRef}
-            restoreFocusRef={wipeTriggerRef}
-            onEscape={() => setWipeConfirmOpen(false)}
+          <div
             class="oide-modal"
             role="alertdialog"
+            aria-modal="true"
             aria-labelledby="oide-home-wipe-confirm-title"
             aria-describedby="oide-home-wipe-confirm-desc"
           >
@@ -1960,7 +1975,7 @@ export function HomeStartView({
                 Ja, iPad leeren
               </button>
             </div>
-          </DialogBox>
+          </div>
         </div>
       ) : null}
     </div>

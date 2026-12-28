@@ -1,5 +1,5 @@
 import { render, type ComponentType } from "preact";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
@@ -43,7 +43,6 @@ import {
   CloseIcon,
   LockIcon,
   CodeSymbolBar,
-  DialogBox,
   DEFAULT_EDITOR_FONT_SIZE_PX,
   DEFAULT_EDITOR_TAB_SIZE,
   DEFAULT_EDITOR_WORD_WRAP,
@@ -1202,40 +1201,69 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     }
   }, [isPracticeHidden]);
 
+  useEffect(() => {
+    if (!resetDraftConfirmOpen || typeof document === "undefined") {
+      return;
+    }
+    resetDraftCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setResetDraftConfirmOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [resetDraftConfirmOpen]);
+
+  useEffect(() => {
+    if (pendingParsonsHandoff === null || typeof document === "undefined") {
+      return;
+    }
+    parsonsCancelRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setPendingParsonsHandoff(null);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [pendingParsonsHandoff]);
+
+  useEffect(() => {
+    if (!practiceOpen || pendingParsonsHandoff !== null || typeof document === "undefined") {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPracticeOpen(false);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [pendingParsonsHandoff, practiceOpen]);
+
   // Execute deferred diagnostic jump after switching to another Java file (#115).
   useEffect(() => {
     const pending = pendingDiagnosticJumpRef.current;
     if (pending === null || pending.path !== activeFilePath) {
-      pendingDiagnosticJumpRef.current = null;
       return;
     }
-    // The editor shows the file only after its own effects.
+    pendingDiagnosticJumpRef.current = null;
     const rafId = requestAnimationFrame(() => {
-      if (pendingDiagnosticJumpRef.current === pending) {
-        pendingDiagnosticJumpRef.current = null;
-        editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
-      }
+      editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
     });
     return () => {
       cancelAnimationFrame(rafId);
     };
   }, [activeFilePath]);
-
-  // On a slow device that takes a while. Whoever types or clicks until then is not moved any more.
-  useEffect(() => {
-    const dropPendingJump = () => {
-      pendingDiagnosticJumpRef.current = null;
-    };
-    const inputEvents = ["pointerdown", "keydown", "beforeinput"] as const;
-    for (const type of inputEvents) {
-      document.addEventListener(type, dropPendingJump, true);
-    }
-    return () => {
-      for (const type of inputEvents) {
-        document.removeEventListener(type, dropPendingJump, true);
-      }
-    };
-  }, []);
 
   // Clear wipe handover notice once the user leaves the Startseite (#101).
   useEffect(() => {
@@ -2094,9 +2122,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
   );
 
-  // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
-  // sees the exam can no longer leave it, and no step back gets lost while the page starts.
-  useLayoutEffect(() => {
+  // Sync browser Back/Forward navigation cleanly via popstate.
+  useEffect(() => {
     const handlePopState = () => navigateToRoute(readLocationRoute());
     window.addEventListener("popstate", handlePopState);
     return () => {
@@ -6837,10 +6864,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [activeWorkspace, freeDraftRevision, moduleKind]);
 
   const practiceModal = practiceOpen && !isPracticeHidden ? (
-    <DialogBox
-      onEscape={() => setPracticeOpen(false)}
+    <div
       class="oide-modal-backdrop"
       role="dialog"
+      aria-modal="true"
       aria-label="Üben (PRIMM & Parsons)"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
@@ -6871,7 +6898,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         </div>
         {practiceInspectorTab.render()}
       </div>
-    </DialogBox>
+    </div>
   ) : null;
 
   const isLeaveBlocked = blockedLeave !== null && blockedLeave.workspaceId === activeWorkspace?.id;
@@ -6945,11 +6972,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }
         }}
       >
-        <DialogBox
-          initialFocusRef={parsonsCancelRef}
-          onEscape={() => setPendingParsonsHandoff(null)}
+        <div
           class="oide-modal"
           role="alertdialog"
+          aria-modal="true"
           aria-labelledby="oide-parsons-handoff-title"
           aria-describedby="oide-parsons-handoff-desc"
         >
@@ -6994,7 +7020,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               Freien Entwurf ersetzen
             </button>
           </div>
-        </DialogBox>
+        </div>
       </div>
     ) : null;
 
@@ -8202,11 +8228,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }
           }}
         >
-          <DialogBox
-            initialFocusRef={resetDraftCancelRef}
-            onEscape={() => setResetDraftConfirmOpen(false)}
+          <div
             class="oide-modal"
             role="alertdialog"
+            aria-modal="true"
             aria-labelledby="oide-reset-draft-title"
             aria-describedby="oide-reset-draft-desc"
           >
@@ -8236,7 +8261,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 Auf Vorlage zurücksetzen
               </button>
             </div>
-          </DialogBox>
+          </div>
         </div>
       ) : null}
 
@@ -8340,10 +8365,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }
           }}
         >
-          <DialogBox
-            onEscape={() => setHistoryModalOpen(false)}
+          <div
             class="oide-modal oide-history-modal"
             role="dialog"
+            aria-modal="true"
             aria-label="Verlauf & Vergleich"
           >
             <div class="oide-empty-state" role={historyChunkError !== null ? "alert" : "status"}>
@@ -8371,7 +8396,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 "Verlaufsansicht wird geladen…"
               )}
             </div>
-          </DialogBox>
+          </div>
         </div>
       ) : null}
       {projectSearchOpen && ProjectSearchModalComp !== null ? (
@@ -8403,10 +8428,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }
           }}
         >
-          <DialogBox
-            onEscape={() => setProjectSearchOpen(false)}
+          <div
             class="oide-modal oide-search-modal"
             role="dialog"
+            aria-modal="true"
             aria-label="Suchen & Ersetzen"
           >
             <div
@@ -8437,7 +8462,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 "Suchdialog wird geladen…"
               )}
             </div>
-          </DialogBox>
+          </div>
         </div>
       ) : null}
     </>
