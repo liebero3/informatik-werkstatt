@@ -38,7 +38,7 @@ import {
   SplitHandle,
   clampSplitPercent,
 } from "./SplitHandle.js";
-import { useDialogFocusTrap } from "./focus-trap.js";
+import { hasOpenDialog, useDialogFocusTrap } from "./focus-trap.js";
 
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
@@ -1080,6 +1080,7 @@ export function WorkbenchShell({
       if (
         event.key === "Escape" &&
         !event.defaultPrevented &&
+        !hasOpenDialog() &&
         fullscreen !== "none" &&
         !paletteOpen &&
         !shortcutsOpen &&

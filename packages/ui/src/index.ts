@@ -28,6 +28,7 @@ export * from "./components/glossary-data.js";
 export * from "./components/GlossaryDrawer.js";
 export * from "./components/EditorSettingsControls.js";
 export * from "./components/CommandPalette.js";
+export { useDialogFocusTrap } from "./components/focus-trap.js";
 export * from "./components/ShortcutHelpModal.js";
 export * from "./components/WorkshopSkeleton.js";
 export * from "./components/EmptyState.js";

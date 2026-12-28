@@ -139,8 +139,10 @@ export interface UseDialogFocusTrapOptions {
   readonly onEscape?: () => void;
 }
 
-/** Dialogs that are open now, the one opened last at the end. Only that one gets the keys. */
+/** Dialogs that are open now, the one opened last at the end. Only that one gets keys and focus. */
 const openDialogs: object[] = [];
+
+export const hasOpenDialog = (): boolean => openDialogs.length > 0;
 
 /**
  * Zero-dependency Preact hook enforcing modal keyboard focus trapping (`Tab`/`Shift+Tab`),
@@ -160,11 +162,15 @@ export function useDialogFocusTrap(
       return;
     }
     openDialogs.push(dialogRef);
+    const isOnTop = () => openDialogs.at(-1) === dialogRef;
 
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const focusInitial = () => {
+      if (!isOnTop()) {
+        return;
+      }
       const preferred = optionsRef.current.initialFocusRef?.current;
       if (preferred !== null && preferred !== undefined && isElementVisibleFocusable(preferred)) {
         preferred.focus();
@@ -189,7 +195,7 @@ export function useDialogFocusTrap(
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const dialogEl = dialogRef.current;
-      if (dialogEl === null || openDialogs.at(-1) !== dialogRef) {
+      if (dialogEl === null || !isOnTop()) {
         return;
       }
       if (event.key === "Escape" && optionsRef.current.onEscape !== undefined) {
@@ -205,7 +211,7 @@ export function useDialogFocusTrap(
 
     const handleFocusIn = (event: FocusEvent) => {
       const dialogEl = dialogRef.current;
-      if (dialogEl === null) {
+      if (dialogEl === null || !isOnTop()) {
         return;
       }
       const target = event.target;

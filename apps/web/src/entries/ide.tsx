@@ -66,6 +66,7 @@ import {
   normalizeEditorTabSize,
   resolveEffectiveUiConfig,
   resolveShellMotionMode,
+  useDialogFocusTrap,
   useVisualViewport,
   type CodeEditorApi,
   type CollabEditorReceiver,
@@ -713,6 +714,8 @@ function IdeApp() {
 
   // Project-wide Search & Replace modal state (#120, lazy-loaded chunk to protect Zone-1 budget)
   const [projectSearchOpen, setProjectSearchOpen] = useState<boolean>(false);
+  const historyLoadingRef = useRef<HTMLDivElement | null>(null);
+  const searchLoadingRef = useRef<HTMLDivElement | null>(null);
   const [ProjectSearchModalComp, setProjectSearchModalComp] = useState<
     ComponentType<ProjectSearchModalProps> | null
   >(() => cachedProjectSearchModal);
@@ -801,6 +804,7 @@ function IdeApp() {
   const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
   const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
+  const resetDraftDialogRef = useRef<HTMLDivElement | null>(null);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
 
   // Safe Parsons-to-editor handoff state (#98, strictly ephemeral in RAM)
@@ -812,6 +816,8 @@ function IdeApp() {
     readonly code: string;
     readonly hasCollision: boolean;
   } | null>(null);
+  const practiceDialogRef = useRef<HTMLDivElement | null>(null);
+  const parsonsDialogRef = useRef<HTMLDivElement | null>(null);
   const parsonsCancelRef = useRef<HTMLButtonElement | null>(null);
   const parsonsHandoffInFlightRef = useRef<boolean>(false);
   const pendingDiagnosticJumpRef = useRef<{
@@ -1221,76 +1227,24 @@ function IdeApp() {
     }
   }, [isPracticeHidden]);
 
-  // The keys of all dialogs work before the browser paints: whoever sees one can already close it.
-  useLayoutEffect(() => {
-    if (!resetDraftConfirmOpen || typeof document === "undefined") {
-      return;
-    }
-    resetDraftCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setResetDraftConfirmOpen(false);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [resetDraftConfirmOpen]);
-
-  useLayoutEffect(() => {
-    if (pendingParsonsHandoff === null || typeof document === "undefined") {
-      return;
-    }
-    parsonsCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setPendingParsonsHandoff(null);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [pendingParsonsHandoff]);
-
-  useLayoutEffect(() => {
-    if (!practiceOpen || pendingParsonsHandoff !== null || typeof document === "undefined") {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setPracticeOpen(false);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [pendingParsonsHandoff, practiceOpen]);
-
+  useDialogFocusTrap(resetDraftConfirmOpen, resetDraftDialogRef, {
+    initialFocusRef: resetDraftCancelRef,
+    onEscape: () => setResetDraftConfirmOpen(false),
+  });
+  useDialogFocusTrap(practiceOpen && !isPracticeHidden, practiceDialogRef, {
+    onEscape: () => setPracticeOpen(false),
+  });
+  useDialogFocusTrap(pendingParsonsHandoff !== null && !isExamMode, parsonsDialogRef, {
+    initialFocusRef: parsonsCancelRef,
+    onEscape: () => setPendingParsonsHandoff(null),
+  });
   // History and search as long as their code is still being loaded.
-  const isDialogLoading =
-    (historyModalOpen && HistoryModalComp === null) ||
-    (projectSearchOpen && ProjectSearchModalComp === null);
-  useLayoutEffect(() => {
-    if (!isDialogLoading || typeof document === "undefined") {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setHistoryModalOpen(false);
-        setProjectSearchOpen(false);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [isDialogLoading]);
+  useDialogFocusTrap(historyModalOpen && HistoryModalComp === null, historyLoadingRef, {
+    onEscape: () => setHistoryModalOpen(false),
+  });
+  useDialogFocusTrap(projectSearchOpen && ProjectSearchModalComp === null, searchLoadingRef, {
+    onEscape: () => setProjectSearchOpen(false),
+  });
 
   // Execute deferred diagnostic jump after switching to another Java file (#115).
   useEffect(() => {
@@ -6943,6 +6897,7 @@ function IdeApp() {
 
   const practiceModal = practiceOpen && !isPracticeHidden ? (
     <div
+      ref={practiceDialogRef}
       class="oide-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -7047,6 +7002,7 @@ function IdeApp() {
         }}
       >
         <div
+          ref={parsonsDialogRef}
           class="oide-modal"
           role="alertdialog"
           aria-modal="true"
@@ -8391,6 +8347,7 @@ function IdeApp() {
           }}
         >
           <div
+            ref={resetDraftDialogRef}
             class="oide-modal"
             role="alertdialog"
             aria-modal="true"
@@ -8528,6 +8485,7 @@ function IdeApp() {
           }}
         >
           <div
+            ref={historyLoadingRef}
             class="oide-modal oide-history-modal"
             role="dialog"
             aria-modal="true"
@@ -8591,6 +8549,7 @@ function IdeApp() {
           }}
         >
           <div
+            ref={searchLoadingRef}
             class="oide-modal oide-search-modal"
             role="dialog"
             aria-modal="true"

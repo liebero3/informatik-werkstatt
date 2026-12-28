@@ -8,6 +8,7 @@ import { openNewAssignment } from "./save-helpers.js";
  */
 async function pressEscapeOnceOpen(page: Page, name: string): Promise<() => Promise<boolean>> {
   await page.evaluate((label) => {
+    Object.assign(window, { wasEscapePressed: false });
     new MutationObserver((_changes, observer) => {
       const dialogs = [...document.querySelectorAll('[aria-modal="true"]')];
       const isOpen = dialogs.some((dialog) => {
@@ -49,39 +50,74 @@ test.describe("Escape right after a dialog has opened", () => {
       await page.setViewportSize(VIEWPORTS.laptop);
       await openNewAssignment(page, "start = 1\n");
       const trigger = page.getByRole("button", { name: "Suchen öffnen" });
-      // The first time some dialogs are still being loaded, the second time they open at once.
-      for (const _time of ["first", "second"]) {
+      const closeAtOnce = async () => {
         await trigger.focus();
         const wasPressed = await pressEscapeOnceOpen(page, name);
         await open(page);
         await expect.poll(wasPressed).toBe(true);
         await expect(anyDialog(page)).toHaveCount(0);
         await expect(trigger).toBeFocused();
-        await page.waitForLoadState("networkidle");
-        await expect(anyDialog(page)).toHaveCount(0);
-      }
+      };
+      // Some dialogs are still being loaded now.
+      await closeAtOnce();
+
+      await open(page);
+      await expect(anyDialog(page).locator(":focus")).toHaveCount(1);
+      await page.keyboard.press("Escape");
+      await expect(anyDialog(page)).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+
+      // Now all of them open at once.
+      await closeAtOnce();
     });
   }
 
-  test("closes only the upper one of two dialogs", async ({ page }) => {
+  const search = { name: "Suchen & Ersetzen", open: "ControlOrMeta+Shift+f" };
+  const palette = { name: "Befehlspalette", open: "ControlOrMeta+k" };
+  const practice = { name: "Üben (PRIMM & Parsons)", open: "" };
+  for (const [lower, upper] of [
+    [search, palette],
+    [palette, search],
+    [practice, search],
+    [practice, palette],
+  ] as const) {
+    test(`closes only „${upper.name}“ above „${lower.name}“`, async ({ page }) => {
+      await page.setViewportSize(VIEWPORTS.laptop);
+      await openNewAssignment(page, "start = 1\n");
+      const trigger = page.getByRole("button", { name: "Suchen öffnen" });
+      await trigger.focus();
+      if (lower === practice) {
+        await chooseCommand(page, "Üben (PRIMM & Parsons) öffnen");
+      } else {
+        await page.keyboard.press(lower.open);
+      }
+      const lowerDialog = page.getByRole("dialog", { name: lower.name });
+      await expect(lowerDialog.locator(":focus")).toHaveCount(1);
+
+      const wasPressed = await pressEscapeOnceOpen(page, upper.name);
+      await page.keyboard.press(upper.open);
+      await expect.poll(wasPressed).toBe(true);
+      await expect(page.getByRole("dialog", { name: upper.name })).toHaveCount(0);
+      await expect(lowerDialog.locator(":focus")).toHaveCount(1);
+
+      await page.keyboard.press("Escape");
+      await expect(anyDialog(page)).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+    });
+  }
+
+  test("closes the dialog and leaves the fullscreen as it is", async ({ page }) => {
     await page.setViewportSize(VIEWPORTS.laptop);
     await openNewAssignment(page, "start = 1\n");
-    const trigger = page.getByRole("button", { name: "Suchen öffnen" });
-    await trigger.focus();
+    await page.getByRole("button", { name: "Arbeitsbereich im Vollbild" }).click();
+    const leaveFullscreen = page.getByRole("button", { name: "Vollbild beenden" });
+    await expect(leaveFullscreen).toBeVisible();
     await page.keyboard.press("ControlOrMeta+Shift+f");
-    const search = page.getByRole("dialog", { name: "Suchen & Ersetzen" });
-    const query = search.getByLabel("Suchbegriff");
-    await expect(query).toBeFocused();
-
-    const wasPressed = await pressEscapeOnceOpen(page, "Befehlspalette");
-    await page.keyboard.press("ControlOrMeta+k");
-    await expect.poll(wasPressed).toBe(true);
-    await expect(page.getByRole("dialog", { name: "Befehlspalette" })).toHaveCount(0);
-    await expect(search).toBeVisible();
-    await expect(query).toBeFocused();
-
+    await expect(anyDialog(page).locator(":focus")).toHaveCount(1);
     await page.keyboard.press("Escape");
     await expect(anyDialog(page)).toHaveCount(0);
-    await expect(trigger).toBeFocused();
+    await expect(leaveFullscreen).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(leaveFullscreen).toHaveCount(0);
   });
 });
