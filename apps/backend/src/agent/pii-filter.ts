@@ -128,12 +128,21 @@ const HOME_FOLDER_RE = /(?<![\p{L}\p{N}])(?:users|benutzer|home)(?:\/|\\{1,2})([
  */
 const WINDOWS_PATH_RE =
   /(?:(?:(?<![\p{L}\p{N}.])(?:\p{L}:|\.{1,2}|~)|(?<![\p{L}\p{N}\\])\\(?:users|benutzer|home|\\[\p{L}\p{N}][\p{L}\p{N}._-]+))\\[^\n"'`<>|]*|\\\\)$/iu;
-/** Whether the n belongs to "\n". In `C:\nina` it does not. */
+/** The rest of a relative path: the `nina\a.py` of `src\nina\a.py`. */
+const PATH_REST_RE = new RegExp(
+  String.raw`^(?:[\p{L}\p{M}\p{N}._-]{1,80}[\\/]{1,2}){0,6}[\p{L}\p{M}\p{N}._-]{1,80}${FILE_EXTENSION}(?![\p{L}\p{M}\p{N}_])`,
+  "iu",
+);
+/** Whether the n belongs to "\n". In `C:\nina` and `bilder\nina.png` it does not. */
 function isEscapeLetter(text: string, position: number): boolean {
   return (
     text.charAt(position - 1) === "\\" &&
     /[abfnrtv]/.test(text.charAt(position)) &&
-    !WINDOWS_PATH_RE.test(text.slice(Math.max(0, position - 200), position))
+    !WINDOWS_PATH_RE.test(text.slice(Math.max(0, position - 200), position)) &&
+    !(
+      /[\p{L}\p{M}\p{N}_-]/u.test(text.charAt(position - 2)) &&
+      PATH_REST_RE.test(text.slice(position, position + 600))
+    )
   );
 }
 /** In the form `readable` gives JSON. */
@@ -255,7 +264,11 @@ export class NameIndex {
   }
 
   private addPerson(person: PersonIdentity): void {
-    const words = lettersIn(person.display_name.replace(/\([^()]*\)/g, " ")).filter((word) => !isAnd(word));
+    const displayName = person.display_name
+      .replace(/\([^()]*\)/g, " ")
+      // "Müller, Jürgen"
+      .replace(/^([^,]+),(.+)$/, "$2 $1");
+    const words = lettersIn(displayName).filter((word) => !isAnd(word));
     const hasTitle = words.length > 0 && TITLES.has(fold(words[0]!));
     while (words.length > 0 && TITLES.has(fold(words[0]!))) {
       words.shift();
@@ -280,14 +293,14 @@ export class NameIndex {
     }
 
     // "Anna-Lena" is also written "Annalena", and "García López" "GarciaLopez".
-    [...given, given.join("")].forEach((word) => this.addName(person.id, word, "given"));
-    [...family, family.join("")].forEach((word) => this.addName(person.id, word, "family"));
+    [...withoutParticles(given), given.join("")].forEach((word) => this.addName(person.id, word, "given"));
+    [...withoutParticles(family), family.join("")].forEach((word) => this.addName(person.id, word, "family"));
     if (given.length > 0 && family.length > 0) {
       const [first, all] = [given[0]!, given.join("")];
       // "annaschmidt.py", "SchmidtAnna", "annaberg"; shorter ones may be words ("Al So").
       for (const last of [
         family.join(""),
-        family.filter((word) => !NAME_PARTICLES.has(fold(word))).join(""),
+        withoutParticles(family).join(""),
       ]) {
         for (const joined of [first + last, last + first, all + last]) {
           if (last.length > 1 && joined.length >= 6) {
@@ -339,7 +352,7 @@ export class NameIndex {
   }
 
   private addName(person: number, word: string, kind: NameKind): void {
-    if (word.length < 2 || (isGeneric(word) && NAME_PARTICLES.has(fold(word)))) {
+    if (word.length < 2) {
       return;
     }
     for (const spelling of spellings(word)) {
@@ -353,6 +366,12 @@ export class NameIndex {
       }
     }
   }
+}
+
+/** "zur Heide" is found by "Heide"; only a surname like "Le" is nothing but a particle. */
+function withoutParticles(words: readonly string[]): readonly string[] {
+  const others = words.filter((word) => !NAME_PARTICLES.has(fold(word)));
+  return others.length > 0 ? others : words.slice(0, 1);
 }
 
 function isAnd(word: string): boolean {
@@ -690,7 +709,8 @@ export class SubmissionPseudonymizer {
     const normalized = path.normalize("NFC");
     const name = readable(normalized, "");
     addRuns(this.pathRuns, name.text);
-    const result = applyEdits(normalized, toStored(this.findEdits(name.text, ""), name));
+    // There are no escape sequences in a path.
+    const result = applyEdits(normalized, toStored(this.findEdits(name.text.replaceAll("\\", "/"), ""), name));
     return result === normalized ? path : result;
   }
 
@@ -805,7 +825,22 @@ export class SubmissionPseudonymizer {
     entry: NameEntry,
   ): Word | undefined {
     const word = words[position]!;
-    const other = words[position + step];
+    let near = word;
+    let other = words[position + step];
+    // "A. von Berg", "A. O'Neil"
+    for (let distance = 2; step === -1 && entry.kind === "family" && distance <= 4; distance += 1) {
+      if (
+        other === undefined ||
+        other.entries.length > 0 ||
+        !NAME_PARTICLES.has(fold(other.raw)) ||
+        (this.index.isInitial(other.raw, entry) && isInitialGap(textBetween(text, near, other), other)) ||
+        !isNameGap(text, other, near)
+      ) {
+        break;
+      }
+      near = other;
+      other = words[position - distance];
+    }
     if (
       other === undefined ||
       !/^\p{Lu}\p{M}*$/u.test(other.raw) ||
@@ -814,9 +849,20 @@ export class SubmissionPseudonymizer {
     ) {
       return undefined;
     }
-    const gap = step === 1 ? text.slice(word.end, other.start) : text.slice(other.end, word.start);
-    const isReversed = step === 1 && entry.kind === "family";
-    return isInitialGap(isReversed ? gap.replace(",", "") : gap, other) ? other : undefined;
+    let gap = textBetween(text, near, other);
+    if (step === 1 && entry.kind === "family" && gap.startsWith(",")) {
+      // In "Bauer, A. Schmidt" the A belongs to the next person.
+      const next = words[position + 2];
+      if (
+        next !== undefined &&
+        (next.entries.length > 0 || NAME_PARTICLES.has(fold(next.raw))) &&
+        isInitialGap(textBetween(text, other, next), next)
+      ) {
+        return undefined;
+      }
+      gap = gap.slice(1);
+    }
+    return isInitialGap(gap, other) ? other : undefined;
   }
 
   /** Whom the word means here, if it is a name at all. */
@@ -829,19 +875,32 @@ export class SubmissionPseudonymizer {
     }
     const beside = [-1, 1].flatMap((step) => {
       const other = nameBeside(text, words, position, step);
-      return other !== undefined && isPair(text, word, other, inPath) ? other.entries : [];
+      return other !== undefined && isPair(text, word, other, inPath)
+        ? other.entries.map(({ person }) => ({ person, comma: textBetween(text, word, other).includes(",") }))
+        : [];
     });
     const isBeside = (entry: NameEntry) => beside.some(({ person }) => person === entry.person);
+    const hasInitial = (entry: NameEntry, comma: boolean) =>
+      ([-1, 1] as const).some((step) => {
+        const initial = this.initialBeside(text, words, position, step, entry);
+        return initial !== undefined && textBetween(text, word, initial).includes(",") === comma;
+      });
+    /** Two letters are too few on their own, but not in "Bo K." and "A. Li". */
+    const isShort = /^\p{Lu}\p{L}$/u.test(word.raw) && !EVERYDAY_WORDS.has(fold(word.raw));
     const candidates = word.entries.filter(
-      (entry) => isBeside(entry) || (!isOfAssignment && isNameAlone(word, entry, inPath)),
+      (entry) =>
+        isBeside(entry) ||
+        (!isOfAssignment &&
+          (isNameAlone(word, entry, inPath) || (isShort && hasInitial(entry, false)))),
     );
     // "Martin" may be the first name of one person and the surname of another. Several people may
     // share a first name; without a surname or an initial the owner is the most likely one.
+    // "Bauer, Anna" is one person, but in "Ben Bauer, Anna Schmidt" the comma separates two.
     return (
+      candidates.find((entry) => beside.some(({ person, comma }) => !comma && person === entry.person)) ??
+      candidates.find((entry) => hasInitial(entry, false)) ??
       candidates.find(isBeside) ??
-      candidates.find((entry) =>
-        ([-1, 1] as const).some((step) => this.initialBeside(text, words, position, step, entry)),
-      ) ??
+      candidates.find((entry) => hasInitial(entry, true)) ??
       candidates.find((entry) => entry.person === this.ownerId) ??
       candidates[0]
     );
@@ -900,6 +959,11 @@ function isInitialGap(gap: string, initial: Word): boolean {
   return gap === "" || (!initial.isPart && /^[ \t\u00a0._-]{1,3}$/.test(gap));
 }
 
+/** In either order. */
+function textBetween(text: string, word: Word, other: Word): string {
+  return text.slice(Math.min(word.end, other.end), Math.max(word.start, other.start));
+}
+
 function isNameGap(text: string, left: Word, right: Word): boolean {
   return right.start - left.end <= 3 && NAME_GAP_RE.test(text.slice(left.end, right.start));
 }
@@ -913,9 +977,8 @@ function isPair(text: string, word: Word, other: Word, inPath: boolean): boolean
     return true;
   }
   // "max lang" and "anna li" are names, `max, lang = 1, 2` and "anna so wie" are not.
-  const between = text.slice(Math.min(word.end, other.end), Math.max(word.start, other.start));
   return (
-    !between.includes(",") &&
+    !textBetween(text, word, other).includes(",") &&
     [word.raw, other.raw].every((raw) => raw.length > 2 || !EVERYDAY_WORDS.has(fold(raw)))
   );
 }

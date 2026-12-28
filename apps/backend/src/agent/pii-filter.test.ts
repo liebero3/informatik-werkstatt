@@ -977,7 +977,72 @@ describe("pseudonymising submissions", () => {
     const people = [person(1, "Anna", "Albers"), person(2, "Lara", "zur Heide")];
     expect(
       redactAll([{ path: "A.java", content: "// Zur Aufgabe von Lara zur Heide\nclass Zur {}" }], 1, people)[0]!.content,
-    ).toBe("// Zur Aufgabe von Person2 nachname2 Nachname2\nclass Zur {}");
+    ).toBe("// Zur Aufgabe von Person2 zur Nachname2\nclass Zur {}");
+  });
+
+  it("leaves the particle of a surname alone next to the first name", () => {
+    const people = [
+      person(1, "Lara", "zur Heide"),
+      person(2, "Tim", "de Vries"),
+      person(3, "", "", { display_name: "Max zu Guttenberg" }),
+      person(4, "Al", "Amin"),
+      person(5, "Mai", "Le"),
+    ];
+    for (const [content, shown] of [
+      ["Lösung von Lara zur Aufgabe 1. Tim de facto. Max. Zu Aufgabe 2", "Lösung von Person1 zur Aufgabe 1. Person2 de facto. Person3. Zu Aufgabe 2"],
+      ["Lara zur Heide, Tim de Vries, Max zu Guttenberg, timdevries", "Person1 zur Nachname1, Person2 de Nachname2, Person3 zu Nachname3, person2"],
+      ["Al Amin, Mai Le", "Person2 Nachname2, Person3 Nachname3"],
+      ["T. de Vries, Al A., A. Amin", "Nachname2, Person3., Nachname3"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("finds names in relative Windows paths", () => {
+    const people = [person(1, "Anna", "Bauer", { username: "anna.bauer" }), person(2, "Ben", "B."), person(3, "Nina", "Kern", { username: "nina.kern" }), person(4, "Tim", "Albers")];
+    for (const [path, content, shown] of [
+      ["A.java", "// siehe abgabe\\anna\\Main.java", "// siehe abgabe\\person1\\Main.java"],
+      ["A.java", "// siehe abgabe\\anna.bauer\\Main.java, x\\ben.py", "// siehe abgabe\\person1\\Main.java, x\\person2.py"],
+      ["a.html", '<img src="bilder\\nina.png">', '<img src="bilder\\person2.png">'],
+      ["a.py", 'p = r"src\\nina.kern\\app.py"', 'p = r"src\\person2\\app.py"'],
+      ["a.py", '"Hallo\\nanna.txt Wert:\\tim Bereich"', '"Hallo\\nperson1.txt Wert:\\tim Bereich"'],
+    ] as const) {
+      expect(redactAll([{ path, content }], 1, people)[0]!.content).toBe(shown);
+    }
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(people), 1);
+    expect(["abgabe\\anna.java", "src\\ben\\Main.java", "tim\\nina.kern"].map((path) => pseudonymizer.redactPath(path))).toEqual([
+      "abgabe\\person1.java",
+      "src\\person2\\Main.java",
+      "person4\\person3",
+    ]);
+  });
+
+  it("does not mix up people in a list with commas", () => {
+    const show = (content: string, owner: number, ...names: readonly (readonly [string, string])[]) =>
+      redactAll([{ path: "a.txt", content }], owner, names.map(([first, last], index) => person(index + 1, first, last)))[0]!.content;
+    expect(show("B. Bauer, A. Bauer", 1, ["Anna", "Bauer"], ["Ben", "Bauer"])).toBe("Nachname2, Nachname1");
+    expect(show("A. Bauer, A. Bauer", 1, ["Anna", "Bauer"])).toBe("Nachname1, Nachname1");
+    expect(show("B. O'Neil, B. O'Neil; Al B., A. Bauer", 1, ["Ben", "O'Neil"], ["Al", "Bauer"])).toBe(
+      "Nachname1, Nachname1; Person2., Nachname2",
+    );
+    expect(show("B. Bauer, Anna Bauer", 1, ["Anna", "Bauer"], ["Ben", "Bauer"])).toBe("Nachname2, Person1 Nachname1");
+    expect(show("Anna Albers, Anna Müller", 2, ["Anna", "Albers"], ["Anna", "Müller"])).toBe(
+      "Person2 Nachname2, Person1 Nachname1",
+    );
+    expect(show("Bauer, A. Schmidt, Max Schmidt", 3, ["Anna", "Bauer"], ["Anton", "Schmidt"], ["Max", "Schmidt"])).toBe(
+      "Nachname2, Nachname3, Person1 Nachname1",
+    );
+  });
+
+  it("reads display names that start with the surname", () => {
+    const people = [
+      person(1, "", "", { display_name: "Müller, Jürgen" }),
+      person(2, "", "", { display_name: "Klein, Max (Q1)" }),
+      person(3, "", "", { display_name: "von Berg, Lea" }),
+    ];
+    expect(
+      redactAll([{ path: "a.txt", content: "jürgen, Jürgen Müller; Max Klein; int klein = 1; Lea von Berg" }], 1, people)[0]!.content,
+    ).toBe("person1, Person1 Nachname1; Person2 Nachname2; int klein = 1; Person3 von Nachname3");
   });
 
   it("keeps code that looks like the label of an author", () => {
@@ -1041,6 +1106,14 @@ describe("pseudonymising submissions", () => {
       "class Bauer { }",
       "new Bauer(); // Person2 Nachname2, @author Bauer",
     ]);
+  });
+
+  it("does not rename types because of a variable that looks like an initial", () => {
+    const people = [person(1, "Max", "Bauer"), person(2, "Ida", "List")];
+    const code = "Bauer M = new Bauer(); List I = null; // A List";
+    expect(
+      redactAll([{ path: "Bauer.java", content: "", keepPath: true }, { path: "A.java", content: code }], 1, people)[1]!.content,
+    ).toBe(code);
   });
 
   it("finds the stored form of an id", () => {
