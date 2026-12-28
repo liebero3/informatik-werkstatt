@@ -58,6 +58,16 @@ export interface ClassType {
   readonly isMixture?: boolean;
   /** The values can be used like all others of this class, but the exact type is unknown. */
   readonly captured?: Capture;
+  /** Only while an expression is checked: see `CallResult`. */
+  readonly result?: CallResult;
+}
+
+/** Where the type of a call comes from that finds its types by its arguments (see `seenBy`). */
+export interface CallResult {
+  /** For a result `T`: the types `T` was found from. */
+  readonly values: readonly JavaType[];
+  /** Whether other types it was found from are inside of it: `ArrayList<T> sameList(ArrayList<T> list)`. */
+  readonly isInferred: boolean;
 }
 
 export interface OpenCallType {
@@ -247,11 +257,21 @@ export function withoutCaptures(type: JavaType): JavaType {
   return typeArgs.every((arg, i) => arg === type.typeArgs![i]) ? type : { ...type, typeArgs };
 }
 
-/** The class of a value without the fact that its exact type is unknown. */
+/**
+ * The class of a value without the fact that its exact type is unknown. For the result `T` of a call,
+ * Java remembers it: `Box<? extends Integer>` in `of(box.get()).set(5)` works, `of(first(box)).set(5)` does not.
+ */
 export function usableType(type: JavaType): JavaType {
-  if (captureOf(type) === undefined || (type.kind !== "class" && type.kind !== "array")) return type;
+  if (type.kind !== "class" && type.kind !== "array") return type;
+  if (type.choices !== undefined) return { ...type, choices: type.choices.map(usableType) };
+  if (type.captured === undefined || (type.kind === "class" && type.result !== undefined)) return type;
   const { captured: _captured, ...usable } = type;
   return usable;
+}
+
+/** Whether type argument `i` of an open call is a `?` in any case, as in `ArrayList<? extends T> view(ArrayList<T> list)`. */
+export function isDeclaredUnknown({ name, call }: ClassType, i: number): boolean {
+  return call?.declared.name === name && call.declared.typeArgs?.[i]?.kind === "wildcard";
 }
 
 /** How far the place of `type` can still change its type argument `i` as an object of the class `name`; `null` if not at all. */
@@ -259,14 +279,40 @@ export function opennessAt(type: ClassType, name: string, i: number, rel: Pick<T
   if (type.openness === undefined) return null;
   const declared = type.call === undefined ? undefined : rel.asSuper(type.call.declared, name)?.typeArgs?.[i];
   if (type.call === undefined || declared === undefined) return type.openness;
+  if (declared.kind === "wildcard") return null;
   const found = [...type.call.openness].flatMap(([key, openness]) => (mentionsTypeParam(declared, new Set([key])) ? [openness] : []));
   return (["unknown", "limited", "adjustable"] as const).find((openness) => found.includes(openness)) ?? null;
+}
+
+/**
+ * `type` as a place of type `place` sees it. Every value the result `T` of a call was found from has
+ * to fit there on its own. Only if they differ in their type arguments, Java first looks for the type
+ * they have in common, with a `?`; but not for a place with a `?` of its own or if one of the types
+ * was not known yet (JLS §18.5.2.1).
+ */
+export function seenBy(place: JavaType, type: JavaType): JavaType {
+  if (type.kind !== "class" || type.result === undefined || type.choices !== undefined || type.result.values.length === 0) return type;
+  const { result, ...settled } = type;
+  // `long n = pick(1, 2L)`: the common type is what Java would have to unbox.
+  if (place.kind === "primitive") return settled;
+  const isFirst =
+    !result.isInferred && place.kind === "class" &&
+    (place.typeParam !== undefined ? type.typeArgs !== undefined : place.typeArgs?.every((arg) => arg.kind !== "wildcard") === true);
+  return isFirst ? settled : { ...settled, choices: result.values };
+}
+
+/** The type without what is only known about it as the result of a call. */
+export function withoutResult(type: JavaType): JavaType {
+  if (type.kind !== "class" || type.result === undefined) return type;
+  const { result: _result, ...known } = type;
+  return known;
 }
 
 /** The type without what only matters while its expression is checked. */
 export function settledType(type: JavaType): JavaType {
   if (type.kind === "primitive") return type.choices === undefined ? type : PRIMITIVE_TYPES[type.name];
   if (type.kind !== "class" && type.kind !== "array") return type;
+  if (type.kind === "class" && type.result !== undefined) return settledType(withoutResult(type));
   if (type.openness === undefined && type.choices === undefined) return type;
   const { openness: _openness, choices: _choices, call: _call, ...settled } = type;
   return settled;
@@ -499,7 +545,7 @@ export function containsTypeArg(target: JavaType, source: JavaType, rel: TypeRel
 export function isAssignableStrict(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
   if (target.kind === "error" || source.kind === "error") return true;
   if (source.kind === "function") return source.suits(target);
-  const choices = choicesOf(source);
+  const choices = choicesOf(seenBy(target, source));
   if (choices !== undefined) return choices.every((choice) => isAssignableStrict(target, choice, rel));
   if (target.kind === "primitive" && source.kind === "primitive") {
     return target.name === source.name || WIDER_TYPES[source.name].includes(target.name);
@@ -557,7 +603,7 @@ export function canReplaceReturnType(own: JavaType, wanted: JavaType, rel: TypeR
  */
 export function isAssignable(target: JavaType, source: JavaType, rel: TypeRelations): boolean {
   if (isAssignableStrict(target, source, rel)) return true;
-  const choices = choicesOf(source);
+  const choices = choicesOf(seenBy(target, source));
   if (choices !== undefined) return choices.every((choice) => isAssignable(target, choice, rel));
   if (source.kind === "primitive") return isReferenceType(target) && isAssignableStrict(target, boxedType(source), rel);
   if (target.kind !== "primitive" || source.kind !== "class") return false;

@@ -151,6 +151,7 @@ import {
   canCast,
   isAssignable,
   isAssignableStrict,
+  isDeclaredUnknown,
   isBooleanType,
   isCharArrayType,
   isErrorType,
@@ -201,6 +202,7 @@ import {
   TYPE_NUMBER,
   WRAPPER_TYPES,
   type ClassType,
+  type CallResult,
   type OpenCallType,
   type FunctionType,
   type JavaType,
@@ -353,6 +355,11 @@ function withoutGuesses(param: JavaType, guessed: ReadonlySet<string>): JavaType
     return isLimit ? { ...arg, bound: withoutGuesses(arg.bound!, guessed) } : { kind: "wildcard", bound: null, isLower: false };
   });
   return makeClassType(param.name, typeArgs, param.typeParam);
+}
+
+/** The type of a call that finds its types by its arguments. */
+function withResult({ returnType, result }: Pick<InstantiatedCall, "returnType" | "result">): JavaType {
+  return returnType.kind === "class" && result !== null ? { ...returnType, result } : returnType;
 }
 
 /** Makes `+` put texts together. A `T extends String` does not (JLS §15.18.1). */
@@ -1402,6 +1409,8 @@ interface InstantiatedCall {
   readonly guesses: readonly (JavaType | null)[];
   /** See `ClassType.call`; `null` if the place cannot change type arguments. */
   readonly call: OpenCallType | null;
+  /** See `ClassType.result`; `null` if the arguments say nothing about the type. */
+  readonly result: CallResult | null;
 }
 
 interface ResolvedCall<T> {
@@ -4851,7 +4860,7 @@ class SemanticAnalyzer {
         }
         this.checkFieldIsReady(field, node);
         this.setResolvedSymbol(node.id, { kind: "field", symbol: field });
-        return this.typeInObject(this.captured(targetType, makeNodeKey(this.currentUri, node.id)), field.className, field.type);
+        return this.typeInObject(this.captured(targetType, makeNodeKey(this.currentUri, targetNode.id)), field.className, field.type);
       }
     }
 
@@ -5175,7 +5184,7 @@ class SemanticAnalyzer {
             return TYPE_ERROR;
           }
           const typeArgsNode = findDirectChild(callee, SyntaxKind.TypeArgumentList);
-          const receiver = this.captured(recvType, makeNodeKey(this.currentUri, node.id));
+          const receiver = this.captured(recvType, makeNodeKey(this.currentUri, recvNode.id));
           const call = this.resolveCall(
             candidates,
             (m) => this.methodSignature(receiver, m),
@@ -5909,10 +5918,11 @@ class SemanticAnalyzer {
 
   /** Gives every `?` of an object a type of its own that nothing else has (JLS §5.1.10). */
   private captured(type: JavaType, place?: string): JavaType {
-    if (type.kind !== "class" || type.openness !== undefined || !type.typeArgs?.some((arg) => arg.kind === "wildcard")) return type;
+    if (type.kind !== "class" || !type.typeArgs?.some((arg) => arg.kind === "wildcard")) return type;
     const typeParams = this.classes.get(type.name)?.typeParams ?? [];
     const capture = (arg: JavaType, bound: JavaType, id: number): JavaType => {
-      if (arg.kind !== "wildcard") return arg;
+      // Another `?` only means that the call this type comes from still looks for the type there.
+      if (arg.kind !== "wildcard" || (type.openness !== undefined && !isDeclaredUnknown(type, id - first))) return arg;
       const own = upperBound(arg);
       const isLess = !isAssignableStrict(bound, own, this.hierarchy) && isAssignableStrict(own, bound, this.hierarchy);
       const upper = isLess ? bound : own;
@@ -5933,6 +5943,30 @@ class SemanticAnalyzer {
       capture(arg, substituteTypeParams(typeParams[i]?.bound ?? TYPE_OBJECT, types), first + i),
     );
     return { ...type, typeArgs };
+  }
+
+  /**
+   * `captured` for the value of `node`, which has one type no matter how often it is asked for: when
+   * Java looks for the types of a call, when it chooses a method and when the value goes to its place.
+   */
+  private capturedValue(node: SyntaxNode, type: JavaType): JavaType {
+    if (node.kind === SyntaxKind.ParenthesizedExpr) return this.capturedValue(node.children()[0]!, type);
+    const key = makeNodeKey(this.currentUri, node.id);
+    const branches = choicesOf(type) === undefined ? undefined : this.branchesOf.get(key);
+    if (branches === undefined) return this.capturedResult(type, key);
+    // Every branch gives its value to the place on its own (JLS §15.25.3).
+    return { ...type, choices: branches.map((b) => this.capturedValue(b.node, b.type)) } as JavaType;
+  }
+
+  /** `capturedValue` for what a function gives: Java leaves a type without a name as it is there. */
+  private capturedOutside(node: SyntaxNode, type: JavaType): JavaType {
+    return captureOf(type) === undefined ? this.capturedValue(node, type) : type;
+  }
+
+  /** `captured` for what a call gives. A `T` that turned out to be a type without a name stays just that. */
+  private capturedResult(type: JavaType, place: string): JavaType {
+    const isUnnamed = type.kind === "class" && type.result !== undefined && type.captured !== undefined;
+    return isUnnamed ? type : this.captured(type, place);
   }
 
   private paramTypes(receiver: JavaType, method: MethodSymbol): readonly JavaType[] {
@@ -6037,7 +6071,7 @@ class SemanticAnalyzer {
     if (params === null || params.length !== argTypes.length) return null;
     const last = signature.params.at(-1) ?? TYPE_ERROR;
     if (typeParams.length === 0) {
-      return { params, last, returnType, call: null, openness: null, outside: null, guesses: params.map(() => null) };
+      return { params, last, returnType, call: null, result: null, openness: null, outside: null, guesses: params.map(() => null) };
     }
     // `Main.<String, Integer>one("a")` cannot mean a method with one type parameter (JLS §15.12.2.1).
     if (typeArgs !== undefined && typeArgs.length !== typeParams.length) return null;
@@ -6054,7 +6088,10 @@ class SemanticAnalyzer {
     const open = new Set([...guessed, ...mixed]);
     const placeFor = (p: JavaType, arg: JavaType): JavaType =>
       substituteTypeParams((choicesOf(arg) ?? [arg]).some((t) => t.kind === "function") ? p : withoutGuesses(p, mixed), inferred.forArguments ?? types);
+    const values = inferred.values ?? [];
+    const isInside = returnType.kind === "class" && returnType.typeArgs !== undefined;
     return {
+      result: { values, isInferred: isInside || values.some((t) => t.kind === "class" && t.result?.isInferred === true) },
       call:
         returnType.kind === "class" && returnType.typeArgs !== undefined
           ? { declared: returnType, alone: isNamed ? null : alone, isUnnamed: !isNamed, openness: openParams, vague }
@@ -6114,7 +6151,10 @@ class SemanticAnalyzer {
     nodeId: number,
     typeArgs?: readonly JavaType[],
   ): ResolvedCall<T> | null {
-    const argTypes = givenTypes.map((type, i) => this.captured(type, `${makeNodeKey(this.currentUri, nodeId)} ${i}`));
+    const callKey = makeNodeKey(this.currentUri, nodeId);
+    const argTypes = givenTypes.map((type, i) =>
+      argNodes[i] === undefined ? this.captured(type, `${callKey} ${i}`) : this.capturedValue(argNodes[i], type),
+    );
     const signatures = new Map(candidates.map((c) => [c, signatureOf(c)]));
     const instantiated = (c: T, isExpanded: boolean, isForChoice = false): InstantiatedCall | null =>
       instantiateFor(signatures.get(c)!, null, isExpanded, isForChoice);
@@ -6213,7 +6253,7 @@ class SemanticAnalyzer {
       const fitting = instantiateFor(signature, target, isExpanded, isForChoice);
       return fitting !== null &&
         fitting.outside === null &&
-        isAssignable(target, fitting.returnType, this.hierarchy) &&
+        isAssignable(target, this.capturedResult(withResult(fitting), callKey), this.hierarchy) &&
         argTypes.every((type, i) => this.takesWritten(type, fitting.params[i]!)) &&
         this.canGiveAll(argNodes, this.decidingTypes(signature, argTypes, isExpanded, typeArgs), fitting.params, isAssignable, fitting.guesses)
         ? fitting
@@ -6250,19 +6290,18 @@ class SemanticAnalyzer {
     };
     const isForPlace = typeArgs === undefined && mentionsTypeParam(signature.returnType, new Set(signature.typeParams.map((tp) => tp.key)));
     // A lambda expression can only be checked once, when all types are known.
-    const { returnType, openness, call: open } =
+    const { returnType, openness, call: open, result } =
       isForPlace && isWaiting ? call : complete(null);
     const packing = isExpanded ? { packed } : {};
-    if (isForPlace) {
-      const key = makeNodeKey(this.currentUri, nodeId);
+    if (isForPlace && (isWaiting || openness !== null)) {
       const completeFor = (target: JavaType): JavaType => {
         // From now on, also what its lambda expressions and method references give counts.
-        this.openCalls.set(key, { complete: completeFor, fits: (t) => forTarget(t) !== null });
+        this.openCalls.set(callKey, { complete: completeFor, fits: (t) => forTarget(t) !== null });
         return complete(target).returnType;
       };
-      this.openCalls.set(key, { complete: completeFor, fits });
+      this.openCalls.set(callKey, { complete: completeFor, fits });
       if (isWaiting) {
-        this.unsettled.set(key, (target) => {
+        this.unsettled.set(callKey, (target) => {
           if (target !== null) return completeFor(target);
           const chosen = complete(null);
           return chosen.call?.alone ?? chosen.returnType;
@@ -6278,7 +6317,7 @@ class SemanticAnalyzer {
       return fitting === null || fitting.openness === "unknown" ? null : fitting.returnType;
     };
     const isSettled = openness === null || (openness === "adjustable" && returnType.typeArgs === undefined);
-    if (isSettled) return { symbol, returnType, packing };
+    if (isSettled) return { symbol, returnType: withResult({ returnType, result }), packing };
     const gives = (target: JavaType): boolean => {
       const params = forTarget(target)?.params;
       return params !== undefined && argTypes.every((type, i) => this.gives(type, params[i]!));
@@ -6321,8 +6360,9 @@ class SemanticAnalyzer {
     const branches = choicesOf(type) === undefined ? undefined : this.branchesOf.get(key);
     if (branches !== undefined) return branches.every((b) => this.canGive(b.node, b.type, target, fits));
     const call = this.openCalls.get(key);
+    const given = this.capturedValue(node, type);
     // `show(last(circle, square))`: next to their common class, the result is also all interfaces both have.
-    const isPossible = fits(target, type, this.hierarchy) || (call !== undefined && target.kind === "class");
+    const isPossible = fits(target, given, this.hierarchy) || (call !== undefined && target.kind === "class");
     // A `? super A` takes every `A`.
     const lower = captureOf(target)?.lower ?? null;
     return isPossible && (call === undefined || call.fits(target) || (lower !== null && call.fits(lower)));
@@ -6361,9 +6401,11 @@ class SemanticAnalyzer {
       if (node === undefined || type === undefined) return;
       this.argumentPlaces.set(makeNodeKey(this.currentUri, node.id), erasedType(param));
       const place = type.kind === "function" ? param : (captureOf(param)?.lower ?? param);
-      const fitted = settledType(this.fitToTarget(node, type, place));
+      const found = this.fitToTarget(node, type, place);
+      const fitted = settledType(found);
+      const given = withResult({ returnType: fitted, result: (found.kind === "class" && found.result) || null });
       const isReported = this.diagnostics.some((d) => d.nodeId === node.id && d.uri === this.currentUri);
-      const fits = this.canGive(node, fitted, place, isAssignable) || this.canGive(node, fitted, param, isAssignable);
+      const fits = this.canGive(node, given, place, isAssignable) || this.canGive(node, given, param, isAssignable);
       if (!fits && !isReported) this.reportMismatch(node, param, fitted);
     });
   }
@@ -6464,7 +6506,10 @@ class SemanticAnalyzer {
           result.every((r) => this.canGive(r.node, r.type, returnType, isAssignable) || this.isFittingConstant(r.node, returnType)),
         );
       },
-      resultsFor: (types) => resultsFor(written ?? types).result.map((r) => r.type),
+      resultsFor: (types) => {
+        const { result, again } = resultsFor(written ?? types);
+        return again(() => result.map((r) => this.capturedOutside(r.node, r.type)));
+      },
     };
     this.unsettled.set(makeNodeKey(this.currentUri, node.id), (target) => {
       let signature = this.functionFor(node, target, written, true);
@@ -6821,7 +6866,9 @@ class SemanticAnalyzer {
       for (const symbol of [...params, ...(receiver === null ? [] : [receiver])]) inner.vars.set(symbol.name, symbol);
       const reported = this.diagnostics.length;
       const given = this.inGeneratedCode(code, () =>
-        isVoidType(returnType) ? this.checkExpression(code.node, inner) : this.checkExpressionFor(code.node, returnType, inner),
+        isVoidType(returnType)
+          ? this.checkExpression(code.node, inner)
+          : this.capturedValue(code.node, this.checkExpressionFor(code.node, returnType, inner)),
       );
       this.diagnostics.length = reported;
       if (!isVoidType(returnType) && !isAssignable(returnType, given, this.hierarchy)) {
@@ -6898,7 +6945,7 @@ class SemanticAnalyzer {
       for (const symbol of [...params, ...(receiver === null ? [] : [receiver])]) scope.vars.set(symbol.name, symbol);
       return this.speculate(() => {
         const reported = this.diagnostics.length;
-        const type = this.inGeneratedCode(code, () => this.checkOpen(code.node, scope));
+        const type = this.inGeneratedCode(code, () => this.capturedOutside(code.node, this.checkOpen(code.node, scope)));
         const problems = this.diagnostics.slice(reported);
         if (problems.length > 0 || isErrorType(type)) return problems;
         const symbol = this.resolvedSymbols.get(makeNodeKey(code.uri, code.node.id));

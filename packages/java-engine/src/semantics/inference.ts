@@ -8,6 +8,7 @@
 
 import {
   boxedType,
+  captureOf,
   choicesOf,
   erasedType,
   isAssignableStrict,
@@ -24,7 +25,9 @@ import {
   TYPE_NULL,
   TYPE_OBJECT,
   upperBound,
+  seenBy,
   withoutCaptures,
+  withoutResult,
   type ClassType,
   type FunctionType,
   type JavaType,
@@ -130,6 +133,8 @@ export interface InferredTypes {
   readonly forArguments?: ReadonlyMap<string, JavaType>;
   /** Keys of the parameters with such an object. */
   readonly mixed?: ReadonlySet<string>;
+  /** Only for a result `T`: the types `T` was found from, if they are settled. */
+  readonly values?: readonly JavaType[];
   /** Type parameters without a type that has a name: `T extends Comparable<T>` and nothing else is known. */
   readonly unnamed: ReadonlySet<string>;
   /**
@@ -161,6 +166,13 @@ interface OpenFunction {
   resultsFor(types: ReadonlyMap<string, JavaType>): readonly JavaType[];
 }
 
+/** `result` of a lambda expression without types: Java finds the other types of a call before it knows this one. */
+function lateResult(result: JavaType): JavaType {
+  if (result.kind !== "class" || result.openness !== undefined) return result;
+  if (result.choices !== undefined) return { ...result, choices: result.choices.map(lateResult) };
+  return { ...result, result: { values: result.result?.values ?? [], isInferred: true } };
+}
+
 class Inference {
   private readonly bounds = new Map<string, Bounds>();
   private readonly notUnboxed = new Set<string>();
@@ -184,6 +196,8 @@ class Inference {
   private readonly unclear = new Set<string>();
   /** Parameters that have to be the same as a type that has no name. Without a value for them, Java finds no type. */
   private readonly sameAsUnnamed = new Set<string>();
+  /** Parameters that would have to be the same as a `?`, which is no type. */
+  private readonly sameAsQuestion = new Set<string>();
   /** Only what the arguments say by themselves counts, not what follows from the parameter types. */
   private readonly isForChoice: boolean;
 
@@ -199,7 +213,8 @@ class Inference {
   }
 
   /** Notes what follows from `sub` having to fit into `sup`. */
-  below(sub: JavaType, sup: JavaType): void {
+  below(value: JavaType, sup: JavaType): void {
+    const sub = seenBy(sup, value);
     const choices = choicesOf(sub);
     if (choices !== undefined) {
       const places = this.boundsOf(sup);
@@ -271,6 +286,7 @@ class Inference {
       if (openness === "adjustable" && own.kind === "wildcard" && own.bound === null) return;
       // `join(listOf(1), listOf(2.5))`: both lists may still become a `List<Number>`.
       if (openness === "adjustable" && this.boundsOf(arg) !== undefined) this.below(upperBound(own), arg);
+      else if (openness === null && own.kind === "wildcard" && this.boundsOf(arg) !== undefined) this.sameAsQuestion.add((arg as ClassType).typeParam!);
       else this.contained(own, arg);
     });
   }
@@ -417,7 +433,7 @@ class Inference {
           if (isGuess) this.unsure.add(key);
         }
       }
-      for (const result of next.resultsFor(types)) this.below(result, next.shape.returnType);
+      for (const result of next.resultsFor(types)) this.below(next.needsTypes ? lateResult(result) : result, next.shape.returnType);
     }
   }
 
@@ -570,11 +586,12 @@ class Inference {
     const guessed = new Set<string>();
     let openness: InferredTypes["openness"] = null;
     let call: OpenCallType | null = null;
+    let values: readonly JavaType[] | undefined;
     const openParams = new Map<string, Openness>();
     const forArguments = new Map<string, JavaType>();
     const partlyGuessed = new Map<string, JavaType>();
     const intersections = new Set<string>();
-    const unsolved = new Set(this.notUnboxed);
+    const unsolved = new Set([...this.notUnboxed, ...this.sameAsQuestion]);
     const unnamed = new Set<string>();
     for (const { key, bound } of this.params) {
       const { equal, lower: given, open } = this.bounds.get(key)!;
@@ -585,6 +602,7 @@ class Inference {
       const takers = [...this.takersOf(key)];
       const upper = takers.flatMap((k) => this.bounds.get(k)!.upper).filter((t) => !mentionsTypeParam(t, keys));
       const exact = equal.find((t) => !mentionsTypeParam(t, keys));
+      if (result.kind === "class" && result.typeParam === key) values = lower.some(isOpenType) ? undefined : exact !== undefined ? [exact] : lower;
       if (exact !== undefined) {
         types.set(key, exact);
         if (this.assumed.has(key)) {
@@ -611,6 +629,9 @@ class Inference {
         if (isResult && lower.some(isOpenType)) call = this.callBehind(lower, result, alone);
         const place = isResult ? this.otherCommonType(common, lower, upper, keys) : undefined;
         if (place !== undefined && lower.every((l) => isAssignableStrict(bound, l, this.hierarchy))) intersections.add(key);
+        // `tagged(pick(circle, square))` with `<T extends Tag>`: the type in common is also a `Tag`.
+        const isPlain = bound.kind === "class" && bound.typeArgs === undefined && !sameType(bound, TYPE_OBJECT);
+        if (isPlain && lower.length > 1 && lower.every((l) => !isOpenType(l) && isAssignableStrict(bound, l, this.hierarchy))) intersections.add(key);
         types.set(key, place ?? common);
         const isAdjustable = isResult ? lower.some(isOpenType) : isInResult;
         const isUnknown = (t: JavaType): boolean => isOpenType(t) && t.openness === "unknown";
@@ -657,7 +678,9 @@ class Inference {
           forArguments.set(key, upperBound(places[0]!));
           continue;
         }
-        types.set(key, upperBound(both ?? place ?? least));
+        // A type without a name still takes what its `? super Dog` allows.
+        const inner = places.map((t) => captureOf(t)?.lower).find((t) => t != null && places.every((p) => isAssignableStrict(p, t, this.hierarchy)));
+        types.set(key, upperBound(both ?? place ?? inner ?? least));
       }
     }
     // A bound or a value may name other parameters: `<A, B extends A>`.
@@ -669,8 +692,9 @@ class Inference {
         if (equal.length === 0 && lower.length > 0 && lower.every(isGuess)) guessed.add(key);
       }
     }
+    for (const [key, type] of types) types.set(key, withoutResult(type));
     const both = forArguments.size === 0 ? {} : { forArguments: new Map([...types, ...forArguments]), mixed: new Set(forArguments.keys()) };
-    return { types, openness, openParams, vague: this.vague, call, guessed, unnamed, intersections, unsolved, partlyGuessed, ...both };
+    return { types, openness, openParams, vague: this.vague, call, guessed, unnamed, intersections, unsolved, partlyGuessed, ...(values === undefined ? {} : { values }), ...both };
   }
 }
 

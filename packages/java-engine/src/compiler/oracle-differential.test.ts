@@ -5348,6 +5348,38 @@ const GENERICS_COMPILE_ERROR_CASES: readonly (readonly [name: string, source: st
   ["Map.Entry next to an own Map", `public class Main { public static void main(String[] args) { Map.Entry<String, String> e = null; } } class Map { }`],
 ];
 
+/** Statements with results like `ArrayList<?>` that neither Java nor the workshop accept. */
+const UNKNOWN_TYPE_COMPILE_ERRORS: readonly string[] = [
+  "var both = pick(strings, ints); pair(both, both);",
+  "pair(pick(strings, ints), pick(strings, ints));",
+  "pair(same(any), same(any));",
+  "Runnable r = () -> pair(call(anyList), call(anyList));",
+  "size(strings.isEmpty() ? some : call(someAnimals));",
+  'same(any).add("a");',
+  "same(some).add(dog);",
+  "pick(dogs, cats).add(dog);",
+  'open(of(any)).add("a");',
+  'put(call(anyList), "a");',
+  "put(same(some), dog);",
+  "first(pick(strings, ints)).length();",
+  "Dog d = first(pick(dogs, cats));",
+  "ArrayList<Animal> l = sameList(pick(dogs, cats));",
+  "ArrayList<Animal> l = same(call(someAnimals));",
+  "ArrayList<? extends Animal> l = sameList(pick(dogs, strings));",
+  "ArrayList<Dog> l = view(dogs);",
+  "view(dogs).add(dog);",
+  "animals(pick(dogs, strings));",
+  "animals(call(anyList));",
+  "size(pick(dogs, sameList(cats)));",
+  "Box<?> box = same(number); box.set(box.get());",
+  "same(number).set(5);",
+  "of(open(number)).set(5);",
+  "of(5).set(pick(5, 2.5));",
+  "Box<ArrayList<Object>> box = of(pick(strings, ints));",
+  "Comparator<String> c = back(pick(byText, byNumber));",
+  "long n = pick(1, 2L);",
+];
+
 const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
   ...DIFFERENTIAL_CASES,
   ...TEXT_DIFFERENTIAL_CASES,
@@ -5416,6 +5448,41 @@ const ALL_DIFFERENTIAL_CASES: readonly DifferentialCase[] = [
             static <A, B> Function<A, B> wrap(Function<A, B> f) { return f; }
             static <A, B> B run(A a, Function<? super A, ? extends B> f) { return f.apply(a); }
             static <A, B> ArrayList<B> all(ArrayList<A> l, Function<A, B> f) { return new ArrayList<B>(); }
+            public static void main(String[] args) { ${statements} }
+          }`,
+      },
+    ],
+    expectCompileError: true,
+    withLibrary: true,
+  })),
+  ...UNKNOWN_TYPE_COMPILE_ERRORS.map((statements) => ({
+    name: `unknown types: ${statements} does not compile`,
+    files: [
+      {
+        name: "Main.java",
+        source: `import java.util.*; import java.util.function.*;
+          class Animal { }
+          class Dog extends Animal { }
+          class Cat extends Animal { }
+          class Box<T> { T value; Box(T value) { this.value = value; } T get() { return value; } void set(T value) { this.value = value; } }
+          public class Main {
+            static ArrayList<String> strings; static ArrayList<Integer> ints; static ArrayList<Dog> dogs; static ArrayList<Cat> cats;
+            static ArrayList<?> any; static ArrayList<? extends Animal> some; static Box<? extends Integer> number; static Dog dog;
+            static Supplier<ArrayList<?>> anyList; static Supplier<ArrayList<? extends Animal>> someAnimals;
+            static Comparator<String> byText; static Comparator<Integer> byNumber;
+            static <T> T pick(T a, T b) { return b; }
+            static <T> T same(T x) { return x; }
+            static <T> T call(Supplier<T> s) { return s.get(); }
+            static <T> Box<T> of(T x) { return new Box<>(x); }
+            static <T> T open(Box<T> box) { return box.get(); }
+            static <T> T first(ArrayList<T> l) { return l.get(0); }
+            static <T> ArrayList<T> sameList(ArrayList<T> l) { return l; }
+            static <T> ArrayList<? extends T> view(ArrayList<T> l) { return l; }
+            static <T> Comparator<T> back(Comparator<T> c) { return c.reversed(); }
+            static <T> void size(ArrayList<T> l) { }
+            static <T extends Animal> void animals(ArrayList<T> l) { }
+            static <T> void pair(ArrayList<T> a, ArrayList<T> b) { }
+            static <T> void put(ArrayList<T> l, T x) { }
             public static void main(String[] args) { ${statements} }
           }`,
       },
