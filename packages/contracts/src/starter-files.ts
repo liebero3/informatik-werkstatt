@@ -42,6 +42,30 @@ export function hasEditableProgram(
   );
 }
 
+/**
+ * Whether a file holds a whole web project (`oide.web.v1`) instead of a single page, style sheet or
+ * script. Also true for a damaged project, which must not be mistaken for a normal text file.
+ */
+export function isStoredWebProject(content: string): boolean {
+  return /^\s*\{[^]*"schema"\s*:\s*"oide\.web\.v1"/.test(content);
+}
+
+export function isHtmlPath(path: string): boolean {
+  return /\.html?$/i.test(path);
+}
+
+/** The page a web project starts with: `index.html`, else the first one learners can edit. */
+export function findWebStartPage<T extends { readonly path: string; readonly readOnly?: boolean }>(
+  files: readonly T[],
+): T | undefined {
+  const pages = files.filter((f) => isHtmlPath(f.path));
+  return (
+    pages.find((f) => /^index\.html?$/i.test(f.path)) ??
+    pages.find((f) => f.readOnly !== true) ??
+    pages[0]
+  );
+}
+
 /** The closing sign is optional: searching for a missing one again and again takes minutes. */
 const JAVA_TEXT_AND_COMMENTS =
   /"""(?:\\[\s\S]|[^\\])*?(?:"""|\\?$)|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|\/\/.*|\/\*[\s\S]*?(?:\*\/|$)/g;

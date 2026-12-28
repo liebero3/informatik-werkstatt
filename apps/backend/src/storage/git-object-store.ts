@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
 import { access, link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
@@ -350,6 +351,23 @@ export class GitObjectStore {
         this.refLocks.delete(key);
       }
     }
+  }
+
+  /** The highest workspace id that has a Git folder, or 0. */
+  highestWorkspaceId(): number {
+    if (!existsSync(this.gitRootDir)) {
+      return 0;
+    }
+    let highest = 0;
+    for (const shard of readdirSync(this.gitRootDir, { withFileTypes: true })) {
+      if (!shard.isDirectory()) {
+        continue;
+      }
+      for (const name of readdirSync(path.join(this.gitRootDir, shard.name))) {
+        highest = Math.max(highest, Number(/^(\d+)\.git$/.exec(name)?.[1] ?? 0));
+      }
+    }
+    return highest;
   }
 
   getRepoDir(workspaceId: number): string {

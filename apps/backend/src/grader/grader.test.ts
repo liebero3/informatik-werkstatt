@@ -347,6 +347,39 @@ print("HEXAGON_OK")
     expect(res.totalTests).toBeGreaterThanOrEqual(4);
   });
 
+  it("Python: has the limits of the workbench and names the reason when one is reached", async () => {
+    const patientGrader = new UnifiedGraderService({
+      maxConcurrent: 2,
+      defaultTimeoutMs: 20_000,
+      maxTimeoutMs: 20_000,
+    });
+    const run = (source: string) => patientGrader.grade({ engine: "python", source });
+
+    const [ordinary, drawing] = await Promise.all([
+      run(`
+def summe(n):
+    if n == 0:
+        return 0
+    else:
+        return n + summe(n - 1)
+s = 0
+for i in range(1000000):
+    s += i
+print(summe(150), s)
+`),
+      run(`
+from werkstatt import Turtle
+t = Turtle()
+while True:
+    t.forward(1)
+`),
+    ]);
+    expect(ordinary.stdout).toBe("11325 499999500000\n");
+    expect(ordinary.passed).toBe(true);
+    expect(drawing.passed).toBe(false);
+    expect(drawing.tests[0]?.message).toContain("mehr als 250.000 Befehle für die Bühne");
+  }, 30_000);
+
   it("Blocks AST-VM: verifies buntes-sechseck JSON draws 6 segments & closed polygon via HeadlessStage", async () => {
     const hexagonPreset = getBlocksPreset("hexagon");
     const res = await grader.grade({

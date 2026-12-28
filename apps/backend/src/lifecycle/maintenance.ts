@@ -4,7 +4,8 @@ import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import { backupBlobs, backupGitRepos, pruneBackupBlobs } from "../storage/file-backup.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
-import { runVacuumBackup, scheduleDaily } from "../storage/vacuum-backup.js";
+import { readLastBackupAt, runVacuumBackup, scheduleDaily } from "../storage/vacuum-backup.js";
+import { isStorageFull } from "./storage-health.js";
 
 /** Keeps expired auth rows for a while so support can still trace a recent login problem. */
 const EXPIRED_AUTH_GRACE_DAYS = 7;
@@ -70,6 +71,13 @@ export function purgeExpiredAuth(
   }, "maintenance:purge-expired-auth");
 }
 
+function logFullStorage({ dbManager, log }: MaintenanceOptions): void {
+  const dataDir = path.dirname(dbManager.dbPath);
+  if (isStorageFull(dataDir)) {
+    log.error({ dataDir }, "The disk is almost full; saving and backups will fail");
+  }
+}
+
 /**
  * One maintenance pass. Cleanup only runs after the backup succeeded, so nothing is
  * deleted on a night without a complete, fresh backup.
@@ -79,6 +87,7 @@ export async function runMaintenance(
   signal: AbortSignal = new AbortController().signal,
 ): Promise<void> {
   const { dbManager, casStore, gitStore, backupDir, log } = options;
+  logFullStorage(options);
 
   const step = async (name: string, fn: () => Promise<object> | object): Promise<boolean> => {
     try {
@@ -145,14 +154,19 @@ export function assertSeparateBackupDir(dirs: {
   }
 }
 
-/** Schedules `runMaintenance` daily at 03:00 UTC. */
+/** Schedules `runMaintenance` daily at 03:00 UTC and catches up on a missed run. */
 export function startMaintenance(options: MaintenanceOptions): MaintenanceHandle {
+  const { backupDir, log } = options;
+  const lastBackupAt = readLastBackupAt(backupDir);
+  log.info({ lastBackupAt: lastBackupAt?.toISOString() ?? null }, "Last backup");
+  logFullStorage(options);
+
   const abort = new AbortController();
   let running: Promise<void> = Promise.resolve();
   const schedule = scheduleDaily(() => {
     running = runMaintenance(options, abort.signal);
     return running;
-  });
+  }, lastBackupAt);
   return {
     stop: async () => {
       schedule.stop();

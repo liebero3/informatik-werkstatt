@@ -1607,16 +1607,14 @@ export function registerExamRoutes(
         });
       }
 
-      // Read frozen files from GitObjectStore (refs/oide/exam-frozen) outside writeTx.
+      // Read frozen files from GitObjectStore outside writeTx. Without a recorded commit the saved
+      // files count: a frozen ref alone may be left over from another workspace after a restore.
       const archiveAttempts: ExamArchiveAttemptInput[] = [];
       for (const a of examData.attempts) {
         let files = new Map<string, Buffer>();
         if (a.workspace_id !== null) {
-          const frozenOid =
-            a.frozen_commit_oid ??
-            (await gitStore.readRef(a.workspace_id, "refs/oide/exam-frozen"));
-          if (frozenOid !== null) {
-            files = await gitStore.readCommitFiles(a.workspace_id, frozenOid);
+          if (a.frozen_commit_oid !== null) {
+            files = await gitStore.readCommitFiles(a.workspace_id, a.frozen_commit_oid);
           } else {
             const dbFiles = dbManager.read((db) => {
               return db

@@ -424,9 +424,13 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
     ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
   });
 
+  const execPassed = run.exitStatus === "ok";
   const stage = new HeadlessStage();
-  for (const pkt of run.stagePackets) {
-    stage.applyBatch(pkt);
+  if (execPassed) {
+    // The drawing of an endless loop is not graded and would only fill the memory of the worker.
+    for (const pkt of run.stagePackets) {
+      stage.applyBatch(pkt);
+    }
   }
 
   const diagnostics: UnifiedGraderDiagnostic[] = run.diagnostics.map((d) => ({
@@ -437,7 +441,6 @@ function gradePython(request: PythonGradeRequest, startedAt: number): UnifiedGra
   }));
 
   const rawTests: UnifiedGraderTestResult[] = [];
-  const execPassed = run.exitStatus === "ok";
   rawTests.push({
     name: "Python-Ausführung ohne Fehler",
     hidden: false,

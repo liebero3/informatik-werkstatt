@@ -251,6 +251,10 @@ function exitStatusLabelDe(status: PythonExitStatus | "idle" | "cancelled" | "aw
       return "Rekursionstiefe überschritten";
     case "memory_limit":
       return "Speicherlimit erreicht";
+    case "output_limit":
+      return "Zu viel Ausgabe (Endlosschleife?)";
+    case "stage_limit":
+      return "Zu viel auf der Bühne (Endlosschleife?)";
   }
 }
 
@@ -905,6 +909,9 @@ export function PythonWorkspaceView({
     exitStatus !== "awaiting_input";
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
+  const statusText =
+    exitStatusLabelDe(exitStatus) +
+    (showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : "");
   const handleRunFast = useCallback(() => {
     executePython(value, false);
   }, [executePython, value]);
@@ -1759,6 +1766,13 @@ export function PythonWorkspaceView({
                 ) : null}
               </span>
             </div>
+            {stepsExecuted > traceFrames.length ? (
+              <p style={{ margin: 0, fontSize: "12.5px", color: "var(--oide-fg-muted)" }}>
+                Aufgezeichnet sind nur die ersten {traceFrames.length.toLocaleString("de-DE")} Schritte.
+                Danach lief das Programm ohne Aufzeichnung und ohne Haltepunkte weiter. Die ganze
+                Ausgabe siehst du nach „Stopp“ in der Konsole.
+              </p>
+            ) : null}
 
             {/* Compact Source Preview around active line (phone-friendly, color-independent) */}
             {sourcePreviewLines.length > 0 ? (
@@ -1939,6 +1953,7 @@ export function PythonWorkspaceView({
       programChanged,
       showVmDetails,
       sourcePreviewLines,
+      stepsExecuted,
       traceFrames.length,
       traceIndex,
       value,
@@ -2097,7 +2112,8 @@ export function PythonWorkspaceView({
         <span
           role={showRunningUi ? "status" : undefined}
           aria-live={showRunningUi ? "polite" : undefined}
-          class="oide-toolbar-meta"
+          class="oide-toolbar-meta oide-toolbar-meta--status"
+          title={showRunningUi ? undefined : statusText}
         >
           {showRunningUi ? (
             <>
@@ -2105,10 +2121,7 @@ export function PythonWorkspaceView({
               <span>Läuft… {formatElapsedDe(elapsedMs)}</span>
             </>
           ) : (
-            <>
-              {exitStatusLabelDe(exitStatus)}
-              {showVmMetrics && stepsExecuted > 0 ? ` · ${stepsExecuted} Schritte` : ""}
-            </>
+            statusText
           )}
         </span>
       </div>

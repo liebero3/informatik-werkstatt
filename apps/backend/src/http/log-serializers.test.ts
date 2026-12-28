@@ -84,7 +84,7 @@ describe("server log", () => {
     const state = new URL(String(login.headers.location)).searchParams.get("state") ?? "";
     const callback = await get(`/api/v2/auth/oidc/callback?code=abc&state=${state}`);
 
-    expect(callback.statusCode).toBe(401);
+    expect(callback.headers.location).toBe("/app#login_error=failed");
     expect(log).toContain("ERR_JWT_CLAIM_VALIDATION_FAILED");
     expect(log).not.toContain("Hopper");
     expect(log).not.toContain("g@school.example");
