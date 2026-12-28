@@ -13,6 +13,7 @@ function createTestBackend(): { readonly backend: BackendApp; readonly dir: stri
     OIDE_IDE_HOST: "localhost",
     OIDE_DEV_AUTH_ENABLED: "true",
     OIDE_LOG_LEVEL: "silent",
+    OIDE_APP_BUILD_SHA: "server42",
   });
   return { backend: createApp(config), dir };
 }
@@ -75,6 +76,47 @@ describe("1-Click Bug Report MVP, PII Scrubbing, 5-s Undo & Exam Quarantine", ()
     }
     while (cleanupDirs.length > 0) {
       rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("records the server version when the client does not know its own", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    const login = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: { host: "localhost" },
+      payload: { username: "version-student", role: "student" },
+    });
+    const { accessToken } = login.json() as { accessToken: string };
+
+    const { env } = makeSampleBugPayload();
+    for (const [sent, stored] of [
+      ["dev", "server42"],
+      ["abc1234", "abc1234"],
+    ]) {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/bug-reports",
+        headers: { host: "localhost", authorization: `Bearer ${accessToken}` },
+        payload: makeSampleBugPayload({ env: { ...env, appBuildSha: sent } }),
+      });
+      expect(res.statusCode).toBe(201);
+      const row = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            `SELECT r.app_build_sha, c.first_seen_build_sha, c.last_seen_build_sha
+               FROM bug_reports r JOIN bug_clusters c ON c.id = r.cluster_id
+              ORDER BY r.id DESC LIMIT 1`,
+          )
+          .get(),
+      );
+      expect(row).toEqual({
+        app_build_sha: stored,
+        first_seen_build_sha: "server42",
+        last_seen_build_sha: stored,
+      });
     }
   });
 

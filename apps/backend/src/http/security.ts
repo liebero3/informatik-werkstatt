@@ -652,7 +652,7 @@ export function registerSecurityLayer(
         if (reply.getHeader("set-cookie") !== undefined) {
           reply.removeHeader("set-cookie");
           request.log.error(
-            { zone, url: request.url },
+            { zone, route: request.routeOptions.url },
             "SECURITY_VIOLATION: Attempted to emit Set-Cookie on cookieless zone; header stripped",
           );
           onZoneCookieViolation?.({ zone, url: request.url });
