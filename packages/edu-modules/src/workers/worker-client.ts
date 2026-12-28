@@ -711,6 +711,7 @@ export function createJavaLspEditorProvider(
   };
   return {
     ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
+    completionTriggers: [".", "::"],
     async complete(
       source: string,
       offset: number,

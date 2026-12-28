@@ -519,6 +519,46 @@ describe("exceptions in JUnit tests", { timeout: 30_000 }, () => {
     });
   });
 
+  it("assertThrows accepts lambda expressions and method references, also with checked exceptions", () => {
+    expect(
+      outcomes(`
+      int stand = 1;
+      void lesen() throws java.io.IOException { throw new java.io.IOException("kaputt"); }
+      @Test void gefangen() {
+        int betrag = 11;
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new Abheben(betrag).execute());
+        assertEquals("Zu wenig Geld", e.getMessage());
+      }
+      @Test void block() { assertThrows(ArithmeticException.class, () -> { stand = 5; stand = stand / 0; }); }
+      @Test void geprueft() { assertEquals("kaputt", assertThrows(java.io.IOException.class, () -> lesen()).getMessage()); }
+      @Test void verweis() { assertThrows(java.io.IOException.class, this::lesen); }
+      @Test void variable() { Executable e = () -> lesen(); assertThrows(Exception.class, e); }
+      @Test void nichts() { assertThrows(IllegalArgumentException.class, () -> stand++, "Text"); }
+      @Test void andere() { assertThrows(IllegalStateException.class, this::lesen); }`),
+    ).toEqual({
+      gefangen: "passed: ",
+      block: "passed: ",
+      geprueft: "passed: ",
+      verweis: "passed: ",
+      variable: "passed: ",
+      nichts: "failed: Text ==> Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.",
+      andere: "failed: Unexpected exception type thrown, expected: <java.lang.IllegalStateException> but was: <java.io.IOException>",
+    });
+  });
+
+  it("assertThrows says what does not fit in a lambda expression", () => {
+    const messageOf = (args: string): string =>
+      runJUnitTests([
+        { uri: "ws:///KontoTest.java", source: `${CLASSES}\nclass KontoTest { @Test void t() { assertThrows(RuntimeException.class, ${args}); } }` },
+      ]).diagnostics.map((d) => d.headline).join();
+    expect(messageOf("x -> { }")).toBe("Dieser Lambda-Ausdruck hat einen Parameter, nötig ist keiner.");
+    expect(messageOf("() -> 5")).toBe("Dieser Lambda-Ausdruck darf keinen Wert liefern.");
+    // Java has a variant that creates the message only when it needs it.
+    expect(messageOf('() -> { }, () -> "Text"')).toBe(
+      "Die Werkstatt unterstützt 'assertThrows' nicht mit diesen Angaben (Class, Lambda-Ausdruck, Lambda-Ausdruck).",
+    );
+  });
+
   it("shows only the error of the test for each name that needs the exception classes", () => {
     for (const statement of ["assertThrows(A.class, null);", "assertThrowsExactly(A.class, null);", "Executable e = null;"]) {
       const source = `import org.junit.jupiter.api.Test;

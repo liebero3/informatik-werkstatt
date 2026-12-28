@@ -11,6 +11,7 @@ import { SyntaxKind, TokenKind, withoutParentheses, type SyntaxNode } from "../s
 import type {
   ClassSymbol,
   ConstructorSymbol,
+  FunctionSymbol,
   LocalVarSymbol,
   MethodSymbol,
   ResolvedSymbol,
@@ -194,6 +195,11 @@ export class CheckedExceptionRules {
   /** Checked exceptions that can leave `node`; also checks every `try` inside. */
   private thrownBy(node: SyntaxNode): ThrownException[] {
     if (node.kind === SyntaxKind.TryStmt) return this.thrownByTry(node);
+    const own = this.context.symbolOf(this.uri, node);
+    if (own?.kind === "function") {
+      this.checkFunction(node, own.symbol);
+      return own.symbol.isLambda ? [] : node.children().flatMap((c) => this.thrownBy(c));
+    }
     const thrown = node.children().flatMap((c) => this.thrownBy(c));
     if (node.kind === SyntaxKind.ThrowStmt) {
       const value = node.children()[0];
@@ -204,8 +210,24 @@ export class CheckedExceptionRules {
     return thrown.filter(({ type }) => this.isChecked(type));
   }
 
-  private announcedBy(call: SourcePlace): ThrownException[] {
-    const types = this.context.throwsOfCall(this.uri, call);
+  /** A function runs later, so the method of the interface has to announce what it throws (JLS §11.2.3). */
+  private checkFunction(node: SyntaxNode, { isLambda, body, uri, method, throws, interfaceType }: FunctionSymbol): void {
+    const thrown = isLambda ? this.thrownBy(body) : this.announcedBy(body, uri).map(({ type }) => ({ type, place: node }));
+    for (const { type, place } of thrown) {
+      if (this.isCovered(type, throws)) continue;
+      this.context.report(this.uri, place, {
+        kind: "unreportedInFunction",
+        exception: describeType(type),
+        isLambda,
+        method: method.name,
+        interfaceName: interfaceType.name,
+        isOwnInterface: this.context.classes.get(method.className)?.uri.startsWith("stdlib:") === false,
+      });
+    }
+  }
+
+  private announcedBy(call: SourcePlace, uri = this.uri): ThrownException[] {
+    const types = this.context.throwsOfCall(uri, call);
     return types.filter((type) => this.isChecked(type)).map((type) => ({ type, place: call }));
   }
 
@@ -293,8 +315,9 @@ export function commonThrows(
   return inAll.filter((type, i) => inAll.findIndex((other) => sameType(type, other)) === i);
 }
 
-/** Whether `throw` appears somewhere in `node`. */
+/** Whether `node` itself can run a `throw`; the code of a lambda expression runs later. */
 export function containsThrow(node: SyntaxNode): boolean {
+  if (node.kind === SyntaxKind.LambdaExpr) return false;
   return node.kind === SyntaxKind.ThrowStmt || node.children().some(containsThrow);
 }
 

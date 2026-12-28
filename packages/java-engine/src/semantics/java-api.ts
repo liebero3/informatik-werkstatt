@@ -362,6 +362,19 @@ const JAVA_METHODS: ReadonlyMap<string, JavaMethodNames> = new Map([
     },
   ],
   [
+    // JUnit
+    "Assertions",
+    {
+      ofObjects: names(""),
+      ofClass: names(`
+        assertAll assertArrayEquals assertDoesNotThrow assertEquals assertFalse
+        assertInstanceOf assertIterableEquals assertLinesMatch assertNotEquals
+        assertNotNull assertNotSame assertNull assertSame assertThrows
+        assertThrowsExactly assertTimeout assertTimeoutPreemptively assertTrue fail
+      `),
+    },
+  ],
+  [
     "Enum",
     {
       ofObjects: names(`
@@ -387,12 +400,13 @@ const NRW_METHOD_NAMES: ReadonlyMap<string, ReadonlyMap<string, string>> = new M
 /** Library classes learners meet in textbooks and online examples. */
 const JAVA_CLASSES = names(`
   AbstractList AbstractMap ArrayDeque ArrayList Arrays AtomicInteger AtomicLong BiConsumer
-  BiFunction BigDecimal BigInteger Boolean BufferedReader BufferedWriter Byte CharSequence
+  BiFunction BigDecimal BigInteger Boolean BufferedReader BufferedWriter Byte Callable CharSequence
   Character Charset Class Collection Collections Collectors Comparable Comparator Consumer
-  Date DateTimeFormatter DecimalFormat Deque Double Duration EnumMap File FileReader
+  Date DateTimeFormatter DecimalFormat Deque Double DoubleStream Duration EnumMap ExecutorService
+  Executors File FileReader
   FileWriter Files Float Function HashMap HashSet Hashtable InputStreamReader Instant
   IntFunction IntStream Integer Iterable Iterator LinkedHashMap LinkedHashSet LinkedList
-  List ListIterator LocalDate LocalDateTime LocalTime Locale Long Map Matcher Math Number
+  List ListIterator LocalDate LocalDateTime LocalTime Locale Long LongStream Map Matcher Math Number
   NumberFormat Objects Optional OutputStream Path Paths Pattern Predicate PrintStream
   PrintWriter PriorityQueue Properties Queue Random Readable ReadableByteChannel
   ResourceBundle Runnable Runtime Scanner SecurityManager Set Short SimpleDateFormat Stack
@@ -535,4 +549,69 @@ export function isJavaApiClass(className: string): boolean {
 
 export function primitiveTypeForWrapper(className: string): string | null {
   return PRIMITIVE_BY_WRAPPER.get(simpleNameOfJavaClass(className)) ?? null;
+}
+
+/**
+ * Methods of which Java has several variants or that take any number of values, although the
+ * workshop may have only one variant. It matters for method references: `String::length` says what
+ * it takes, `String::toUpperCase` does not (JLS §15.13.1). Behind the name stands how many
+ * parameters the variants have, `s` for `static` ones and `+` if more values may follow; `new`
+ * means the constructors. Public API of Java 25; a test compares it with `java-overloads.json`.
+ */
+const SEVERAL_VARIANTS: Readonly<Record<string, string>> = {
+  String: `
+    contentEquals 1; copyValueOf s1 s3; format s1+ s2+; formatted 0+; getBytes 0 1 4; indexOf 1 2 3; join s1+
+    s2; lastIndexOf 1 2; new 0 1 2 3 4; regionMatches 4 5; replace 2; split 1 2; startsWith 1 2; substring 1 2;
+    toLowerCase 0 1; toUpperCase 0 1; valueOf s1 s3`,
+  Character: `
+    codePointAt s2 s3; codePointBefore s2 s3; codePointCount s3; digit s2; getDirectionality s1; getNumericValue
+    s1; getType s1; hashCode 0 s1; isDefined s1; isDigit s1; isISOControl s1; isIdentifierIgnorable s1;
+    isJavaIdentifierPart s1; isJavaIdentifierStart s1; isLetter s1; isLetterOrDigit s1; isLowerCase s1;
+    isMirrored s1; isSpaceChar s1; isTitleCase s1; isUnicodeIdentifierPart s1; isUnicodeIdentifierStart s1;
+    isUpperCase s1; isWhitespace s1; offsetByCodePoints s3 s5; toChars s1 s3; toLowerCase s1; toString 0 s1;
+    toTitleCase s1; toUpperCase s1`,
+  Byte: "hashCode 0 s1; new 1; parseByte s1 s2; toString 0 s1; valueOf s1 s2",
+  Short: "hashCode 0 s1; new 1; parseShort s1 s2; toString 0 s1; valueOf s1 s2",
+  Integer: `
+    getInteger s1 s2; hashCode 0 s1; new 1; parseInt s1 s2 s4; parseUnsignedInt s1 s2 s4; toString 0 s1 s2;
+    toUnsignedString s1 s2; valueOf s1 s2`,
+  Long: `
+    getLong s1 s2; hashCode 0 s1; new 1; parseLong s1 s2 s4; parseUnsignedLong s1 s2 s4; toString 0 s1 s2;
+    toUnsignedString s1 s2; valueOf s1 s2`,
+  Double: "hashCode 0 s1; isInfinite 0 s1; isNaN 0 s1; new 1; toString 0 s1; valueOf s1",
+  Boolean: "hashCode 0 s1; new 1; toString 0 s1; valueOf s1",
+  Math: `
+    abs s1; absExact s1; addExact s2; ceilDiv s2; ceilDivExact s2; ceilMod s2; clamp s3; copySign s2;
+    decrementExact s1; divideExact s2; floorDiv s2; floorDivExact s2; floorMod s2; fma s3; getExponent s1;
+    incrementExact s1; max s2; min s2; multiplyExact s2; negateExact s1; nextAfter s2; nextDown s1; nextUp s1;
+    powExact s2; round s1; scalb s2; signum s1; subtractExact s2; ulp s1; unsignedMultiplyExact s2;
+    unsignedPowExact s2`,
+  System: "getLogger s1 s2; getProperty s1 s2; getenv s0 s1",
+  IO: "println s0 s1; readln s0 s1",
+  StringBuilder: "append 1 3; indexOf 1 2; insert 2 4; lastIndexOf 1 2; new 0 1; repeat 2; substring 1 2",
+  PrintStream: "append 1 3; format 1+ 2+; new 1 2 3; print 1; printf 1+ 2+; println 0 1; write 1 3",
+  ArrayList: "add 1 2; addAll 1 2; listIterator 0 1; new 0 1; remove 1; toArray 0 1",
+  HashMap: "new 0 1 2; remove 1 2; replace 2 3",
+  Map: "of s0 s10 s12 s14 s16 s18 s2 s20 s4 s6 s8; ofEntries s0+; remove 1 2; replace 2 3",
+  Entry: "comparingByKey s0 s1; comparingByValue s0 s1",
+  Collection: "toArray 0 1",
+  Set: "of s0 s0+ s1 s10 s2 s3 s4 s5 s6 s7 s8 s9; toArray 0 1",
+  Scanner: `
+    findAll 1; findInLine 1; findWithinHorizon 2; hasNext 0 1; hasNextBigInteger 0 1; hasNextByte 0 1;
+    hasNextInt 0 1; hasNextLong 0 1; hasNextShort 0 1; new 1 2; next 0 1; nextBigInteger 0 1; nextByte 0 1;
+    nextInt 0 1; nextLong 0 1; nextShort 0 1; skip 1; useDelimiter 1`,
+};
+
+export interface JavaVariant {
+  readonly isStatic: boolean;
+  readonly count: number;
+  readonly isVarargs: boolean;
+}
+
+/** All variants of the method in the library class of this name; none if there is only one. */
+export function javaVariants(className: string, methodName: string): readonly JavaVariant[] {
+  const name = simpleNameOfJavaClass(className);
+  const methods = Object.hasOwn(SEVERAL_VARIANTS, name) ? SEVERAL_VARIANTS[name]!.split(";") : [];
+  const [, ...variants] = methods.map((m) => m.trim().split(/\s+/)).find(([own]) => own === methodName) ?? [];
+  return variants.map((v) => ({ isStatic: v.startsWith("s"), count: Number.parseInt(v.replace("s", ""), 10), isVarargs: v.endsWith("+") }));
 }

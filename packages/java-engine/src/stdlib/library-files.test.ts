@@ -58,6 +58,10 @@ const PROGRAMS: Readonly<Record<string, string>> = {
     "class Exception { int code = 7; }",
   ),
   "own Comparable": main(`Comparable c = new Comparable(); System.out.println(c.x); ${LISTS}`, "class Comparable { int x = 5; }"),
+  functions: main(
+    `ArrayList<String> list = new ArrayList<>(); list.add("bb"); list.add("a"); list.sort(Comparator.comparing(String::length)); list.forEach(s -> System.out.println(s));`,
+    "import java.util.function.*;",
+  ),
   "wrong types": main(`ArrayList<Integer> list = new ArrayList<>(); list.add("text"); int n = list;`),
   "checked exception": main(`throw new Exception("not announced");`),
 };

@@ -40,6 +40,14 @@ function redact(path: string, content: string, ownerId = 1): string {
   return redactAll([{ path, content }], ownerId)[0]!.content;
 }
 
+function redactReport(pseudonymizer: SubmissionPseudonymizer, text: string): string {
+  return pseudonymizer.createReportFilter([text], []).text(text);
+}
+
+function redactReportPath(pseudonymizer: SubmissionPseudonymizer, path: string): string {
+  return pseudonymizer.createReportFilter([], [path]).path(path);
+}
+
 describe("pseudonymising submissions", () => {
   it("replaces names, account names and addresses of the course", () => {
     expect(
@@ -678,6 +686,111 @@ describe("pseudonymising submissions", () => {
       "Nachname2 Person2.txt",
     );
     expect(redact("A.java", '"\\nanna@preview.local"')).toBe('"\\nperson1@example.invalid"');
+  });
+
+  it("names classes in reports the way the files do", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    const [file] = pseudonymizer.redactFiles([
+      { path: "AnnaLoesung.java", content: "class AnnaLoesung { MaxHeap heap; BauerListe b; }" },
+    ]);
+    expect(file!.content).toBe("class Person1Loesung { Person2Heap heap; BauerListe b; }");
+    expect(redactReport(pseudonymizer, "AnnaLoesung.test1: 'MaxHeap' und \"\\nBauerListe\" fehlen")).toBe(
+      "Person1Loesung.test1: 'Person2Heap' und \"\\nBauerListe\" fehlen",
+    );
+    expect(pseudonymizer.redactText("Siehe AnnaLoesung")).toBe("Siehe Person1Loesung");
+    // The file of this class has been deleted since. "max" alone may be anything.
+    expect(redactReport(pseudonymizer, "BenLoesung.test1: max, Anna, AnnaLoesung.java")).toBe(
+      "Person3Loesung.test1: max, Person1, Person1Loesung.java",
+    );
+  });
+
+  it("hides a class in reports that the files only mention in replaced form", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    const [main] = pseudonymizer.redactFiles([
+      { path: "Main.java", content: "// vorher in AnnaLoesung.java\nclass Main {}" },
+    ]);
+    expect(main!.content).toContain("Person1Loesung.java");
+    expect(redactReport(pseudonymizer, "AnnaLoesung.test1")).toBe("Person1Loesung.test1");
+  });
+
+  it("knows a deleted file in every part of a report, whatever comes first", () => {
+    const filter = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1).createReportFilter(
+      ["package bauer", "package mueller", "in mueller/Stack.java"],
+      ["bauer/Queue.java"],
+    );
+    expect(filter.text("package bauer")).toBe("package nachname2");
+    expect(filter.text("package mueller")).toBe("package nachname3");
+    expect(filter.path("bauer/Queue.java")).toBe("nachname2/Queue.java");
+  });
+
+  it("hides deleted classes that begin with a name in capitals", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    expect(redactReport(pseudonymizer, "BAUERLoesung.test1")).toBe("NACHNAME2Loesung.test1");
+    expect(redactReport(pseudonymizer, 'erwartet "\\nMuellerLoesung", "\\tBAUERLoesung"')).toBe(
+      'erwartet "\\nNachname3Loesung", "\\tNACHNAME2Loesung"',
+    );
+  });
+
+  it("hides deleted classes with a name without capitals", () => {
+    const names = ["حدادLoesung", "Loesungحداد", "LOESUNGحداد", "حدادloesung"];
+    const filter = () => new SubmissionPseudonymizer(new NameIndex([person(1, "يوسف", "حداد")]), 1);
+    // The way the file itself would be shown.
+    const shown = names.map((name) => filter().redactFiles([{ path: `${name}.java`, content: "" }])[0]!.path);
+    expect(shown).toEqual([
+      "nachname1Loesung.java",
+      "Loesungnachname1.java",
+      "LOESUNGnachname1.java",
+      "nachname1loesung.java",
+    ]);
+    expect(names.map((name) => redactReport(filter(), `${name}.java`))).toEqual(shown);
+    expect(names.map((name) => redactReport(filter(), `${name}.test1`))).toEqual(
+      shown.map((path) => path.replace(".java", ".test1")),
+    );
+  });
+
+  it("hides deleted classes whose name is written with escapes", () => {
+    for (const name of ["Müller", "M\\u00fcller", "M&uuml;ller"]) {
+      const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+      expect(redactReport(pseudonymizer, `expected ${name}Loesung`)).toBe(
+        "expected Nachname2Loesung",
+      );
+    }
+  });
+
+  it("stays fast on long reports about long files", () => {
+    for (const [content, words] of [
+      ["a".repeat(500_000), () => "aB"],
+      ["int wertA = 1; ".repeat(33_000), (index: number) => `wertX${index}`],
+      ["a".repeat(500_000), (index: number) => `BenX${index}`],
+    ] as const) {
+      const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+      pseudonymizer.redactFiles([{ path: "Main.java", content }]);
+      const start = performance.now();
+      // The limits of a stored check: 200 tests with name and message, 50 diagnostics.
+      const texts = Array.from({ length: 450 }, (_, part) =>
+        Array.from({ length: 330 }, (_, word) => words(part * 330 + word)).join(" ").slice(0, 1000),
+      );
+      texts.map(pseudonymizer.createReportFilter(texts, []).text);
+      expect(performance.now() - start).toBeLessThan(5_000);
+    }
+  }, 30_000);
+
+  it("names files in reports the way the list does, and hides those that are gone", () => {
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
+    const paths = ["Anna/Main.java", "anna/Main.java", "Queue.java"];
+    const files = pseudonymizer.redactFiles([
+      ...paths.map((path) => ({ path, content: "" })),
+      { path: "mueller/MaxHeap.java", content: "", keepPath: true },
+    ]);
+    expect(paths.map((path) => redactReportPath(pseudonymizer, path))).toEqual(
+      files.slice(0, 3).map((file) => file.path),
+    );
+    expect(redactReportPath(pseudonymizer, "mueller/MaxHeap.java")).toBe("mueller/MaxHeap.java");
+    expect(redactReportPath(pseudonymizer, "bauer/Queue.java")).toBe("nachname2/Queue.java");
+    // Classes that have been deleted.
+    expect(redactReport(pseudonymizer, "BauerLoesung.test1, MaxLoesung.test1, MaxHeap")).toBe(
+      "Nachname2Loesung.test1, Person2Loesung.test1, MaxHeap",
+    );
   });
 
   it("knows a surname in the spelling of everybody who has it", () => {

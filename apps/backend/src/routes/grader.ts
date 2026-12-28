@@ -22,6 +22,7 @@ import {
 import {
   countFailedCheck,
   isFailedCheck,
+  isGraderProblem,
   readWorkspaceHelp,
 } from "../courses/assignment-hints.js";
 import { getAssignment } from "../courses/assignment-store.js";
@@ -36,6 +37,7 @@ import {
 } from "../grader/index.js";
 import { readHiddenTests } from "../grader/hidden-spec.js";
 import { isGraderEngine } from "../grader/types.js";
+import { readWorkspaceState, recordVerificationRun } from "../grader/verification-runs.js";
 import { abortOnDisconnect } from "../grader/worker-slot-queue.js";
 import { INSTAHUB_SEED_SQL, SlidingWindowRateLimiter } from "./sql.js";
 
@@ -672,6 +674,7 @@ export function registerGraderRoutes(
       if (files === "hidden_tests_missing") {
         return reply.code(409).send(HIDDEN_TESTS_MISSING_ERROR);
       }
+      const state = dbManager.read((db) => readWorkspaceState(db, ws.id));
 
       // Learners must not hold a worker slot longer than the server allows by default.
       const { timeoutMs: _timeoutMs, maxSteps: _maxSteps, ...learnerBody } = request.body ?? {};
@@ -728,6 +731,24 @@ export function registerGraderRoutes(
           code: "grade_payload_too_large",
           message: result.errorMessage ?? result.summary,
         });
+      }
+
+      // Expectations from the browser say nothing about the assignment; hidden tests replace them.
+      const { entryFile: _entryFile, profile: _profile, ...expectations } = learnerBody;
+      const checksAssignment =
+        Object.keys(expectations).length === 0 || files.some((f) => f.is_hidden_test === 1);
+      if (checksAssignment && !isGraderProblem(result)) {
+        try {
+          recordVerificationRun(dbManager, {
+            workspaceId: ws.id,
+            state,
+            userId: Number.parseInt(principal.userId, 10),
+            result,
+          });
+        } catch (err) {
+          // Learners get their result even if it cannot be stored for the agent.
+          request.log.error({ err, workspaceId: ws.id }, "Storing the check result failed");
+        }
       }
 
       if (isFailedCheck(result)) {
