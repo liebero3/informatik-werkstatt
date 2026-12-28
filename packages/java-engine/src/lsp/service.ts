@@ -24,6 +24,8 @@ import {
   analyzeProgram,
   describeType,
   displayThrowableName,
+  functionInterfaceHeaders,
+  lambdaParameters,
   isNumberClass,
   libraryConstantsOf,
   numberClassNamed,
@@ -31,6 +33,7 @@ import {
   substituteTypeParams,
   typeToString,
   upperBound,
+  withoutCaptures,
   withQualifiedNames,
   WRAPPER_TYPES,
   type ClassSymbol,
@@ -49,6 +52,8 @@ import {
   getStdlibSources,
 } from "../stdlib/index.js";
 import {
+  isIdentifierPart,
+  isIdentifierStart,
   lexJava,
   SyntaxKind,
   SyntaxNode,
@@ -70,6 +75,8 @@ import type {
 } from "./types.js";
 
 const SPECULATIVE_PLACEHOLDER = "__oide_comp__";
+/** Words that bring the parts of the library with them that a program otherwise only gets if it uses them. */
+const ALL_LIBRARY_PARTS = "\n// forEach sort Comparator";
 
 // ---------------------------------------------------------------------------
 // Didactic German Documentation Catalog (NRW Stdlib, Turtle, Core Builtins)
@@ -138,6 +145,11 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "ArrayList.clear": "Entfernt alle Elemente aus der Liste.",
   "ArrayList.toString": "Formatiert die Liste als `[a, b, c]`.",
 
+  "ArrayList.forEach": "Führt die angegebene Funktion mit jedem Element aus, zum Beispiel `liste.forEach(x -> System.out.println(x));`.",
+  "ArrayList.removeIf": "Entfernt alle Elemente, für die die Bedingung `true` ergibt. Liefert `true`, wenn etwas entfernt wurde.",
+  "ArrayList.replaceAll": "Ersetzt jedes Element durch das Ergebnis der angegebenen Funktion.",
+  "ArrayList.sort":
+    "Sortiert die Liste. Der `Comparator` sagt, welches von zwei Elementen zuerst kommt, zum Beispiel `liste.sort(Comparator.naturalOrder());`.",
   "ArrayList.iterator": "Liefert einen `Iterator`, der die Elemente der Reihe nach durchgeht.",
 
   "HashMap": "Schlüssel-Wert-Zuordnung (`put`, `get`, `containsKey`, `remove`) mit durchschnittlich O(1)-Zugriff.",
@@ -153,12 +165,20 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "HashMap.keySet": "Zeigt alle Schlüssel, zum Beispiel für `for (String key : map.keySet())`.",
   "HashMap.values": "Zeigt alle Werte, zum Beispiel für `for (Integer value : map.values())`.",
   "HashMap.entrySet": "Zeigt alle Einträge. Jeder hat `getKey()` und `getValue()`.",
+  "HashMap.forEach": "Führt die angegebene Funktion mit jedem Schlüssel und seinem Wert aus.",
+  "HashMap.replaceAll": "Ersetzt jeden Wert durch das Ergebnis der angegebenen Funktion.",
+  "HashMap.compute": "Berechnet den neuen Wert aus Schlüssel und bisherigem Wert (`null`, falls der Schlüssel fehlt).",
+  "HashMap.computeIfAbsent": "Berechnet und speichert den Wert, falls der Schlüssel noch fehlt. Liefert den Wert zum Schlüssel.",
+  "HashMap.computeIfPresent": "Berechnet den Wert neu, falls der Schlüssel vorhanden ist.",
+  "HashMap.merge": "Speichert den Wert oder verbindet ihn mit dem vorhandenen, zum Beispiel `map.merge(wort, 1, Integer::sum);` zum Zählen.",
   "Entry.getKey": "Liefert den Schlüssel des Eintrags.",
   "Entry.getValue": "Liefert den Wert des Eintrags.",
   "Entry.setValue": "Ersetzt den Wert des Eintrags und gibt den bisherigen zurück.",
 
   "Iterable": "Klassen mit diesem Interface lassen sich mit `for (... : ...)` durchlaufen.",
   "Iterable.iterator": "Liefert einen neuen `Iterator`, der vorne beginnt.",
+  "Iterable.forEach": "Führt die angegebene Funktion mit jedem Element aus.",
+  "Collection.removeIf": "Entfernt alle Elemente, für die die Bedingung `true` ergibt.",
   "Iterator": "Geht Elemente der Reihe nach durch (`hasNext`, `next`).",
   "Iterator.hasNext": "Prüft, ob noch ein Element kommt.",
   "Iterator.next": "Liefert das nächste Element.",
@@ -166,6 +186,43 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Comparable": "Objekte von Klassen mit diesem Interface haben eine Reihenfolge (`compareTo`).",
   "Comparable.compareTo":
     "Vergleicht zwei Werte: negativ, wenn dieser zuerst kommt, `0` bei Gleichheit, sonst positiv.",
+
+  "Runnable": "Eine Funktion ohne Parameter und ohne Ergebnis: `() -> tuEtwas()`.",
+  "Runnable.run": "Führt die Funktion aus.",
+  "Supplier": "Eine Funktion ohne Parameter, die einen Wert liefert: `() -> 42`.",
+  "Supplier.get": "Führt die Funktion aus und liefert ihr Ergebnis.",
+  "Consumer": "Eine Funktion, die einen Wert verarbeitet und nichts liefert: `x -> System.out.println(x)`.",
+  "Consumer.accept": "Führt die Funktion mit diesem Wert aus.",
+  "Consumer.andThen": "Liefert eine Funktion, die erst diese und dann `after` ausführt.",
+  "BiConsumer": "Eine Funktion, die zwei Werte verarbeitet und nichts liefert: `(a, b) -> tuEtwas(a, b)`.",
+  "BiConsumer.accept": "Führt die Funktion mit diesen Werten aus.",
+  "Predicate": "Eine Bedingung für einen Wert: `x -> x > 3`.",
+  "Predicate.test": "Prüft, ob die Bedingung für diesen Wert gilt.",
+  "Predicate.negate": "Liefert die umgekehrte Bedingung.",
+  "Predicate.and": "Liefert die Bedingung, dass beide gelten.",
+  "Predicate.or": "Liefert die Bedingung, dass mindestens eine von beiden gilt.",
+  "BiPredicate": "Eine Bedingung für zwei Werte: `(a, b) -> a > b`.",
+  "Function": "Eine Funktion mit einem Parameter vom Typ `T` und einem Ergebnis vom Typ `R`: `x -> x * 2`.",
+  "Function.apply": "Führt die Funktion mit diesem Wert aus und liefert ihr Ergebnis.",
+  "Function.andThen": "Liefert eine Funktion, die erst diese und mit deren Ergebnis dann `after` ausführt.",
+  "Function.compose": "Liefert eine Funktion, die erst `before` und mit deren Ergebnis dann diese ausführt.",
+  "Function.identity": "Liefert die Funktion `x -> x`.",
+  "BiFunction": "Eine Funktion mit zwei Parametern und einem Ergebnis: `(a, b) -> a + b`.",
+  "BiFunction.apply": "Führt die Funktion mit diesen Werten aus und liefert ihr Ergebnis.",
+  "UnaryOperator": "Eine `Function`, deren Parameter und Ergebnis denselben Typ haben.",
+  "BinaryOperator": "Eine `BiFunction`, deren Parameter und Ergebnis denselben Typ haben.",
+  "Comparator": "Legt eine Reihenfolge fest: `(a, b) -> a - b` ergibt eine negative Zahl, wenn `a` zuerst kommt, und `0` bei Gleichheit.",
+  "Comparator.compare": "Vergleicht zwei Werte: negativ, wenn `o1` zuerst kommt, `0` bei Gleichheit, sonst positiv.",
+  "Comparator.comparing": "Vergleicht nach einer Eigenschaft, zum Beispiel `Comparator.comparing(Person::getName)`.",
+  "Comparator.comparingInt": "Vergleicht nach einer ganzen Zahl, zum Beispiel `Comparator.comparingInt(Person::getAlter)`.",
+  "Comparator.comparingLong": "Vergleicht nach einer langen ganzen Zahl.",
+  "Comparator.comparingDouble": "Vergleicht nach einer Kommazahl.",
+  "Comparator.thenComparing": "Vergleicht bei Gleichheit nach einer weiteren Eigenschaft.",
+  "Comparator.reversed": "Liefert die umgekehrte Reihenfolge.",
+  "Comparator.naturalOrder": "Die übliche Reihenfolge: Zahlen aufsteigend, Texte nach dem Alphabet (Großbuchstaben vor Kleinbuchstaben).",
+  "Comparator.reverseOrder": "Die umgekehrte übliche Reihenfolge.",
+  "Comparator.nullsFirst": "Wie `comparator`, aber `null` kommt zuerst.",
+  "Comparator.nullsLast": "Wie `comparator`, aber `null` kommt zuletzt.",
 
   "Byte": "Eine ganze Zahl von -128 bis 127 als Objekt.",
   "Short": "Eine ganze Zahl von -32768 bis 32767 als Objekt.",
@@ -181,6 +238,7 @@ const SYMBOL_DOCS_DE: Readonly<Record<string, string>> = {
   "Double.parseDouble": "Macht aus einem Text wie `\"1.5\"` eine Kommazahl.",
   "Boolean.parseBoolean": "Liefert `true`, wenn der Text `true` lautet (Groß- und Kleinschreibung egal), sonst `false`.",
   "Wrapper.valueOf": "Liefert den Wert als Objekt.",
+  "Wrapper.sum": "Addiert zwei Zahlen.",
   "Wrapper.compare": "Vergleicht zwei Werte: negativ, wenn der erste kleiner ist, `0` bei Gleichheit, sonst positiv.",
   "Number.intValue": "Liefert den Wert als `int`. Nachkommastellen fallen weg.",
   "Number.byteValue": "Liefert den Wert als `byte`. Von großen Zahlen bleiben nur die letzten 8 Bit.",
@@ -466,6 +524,7 @@ function numberClassMembers(simple: string): readonly BuiltinMemberSpec[] {
   return [
     method("min", simple, values, "Math.min"),
     method("max", simple, values, "Math.max"),
+    method("sum", simple, values, "Wrapper.sum"),
     toStringMember(simple),
   ];
 }
@@ -576,7 +635,7 @@ const JAVA_KEYWORDS: readonly string[] = [
 
 /** Format a `JavaType` including generic type arguments (e.g. `Queue<String>`). */
 export function formatJavaType(t: JavaType): string {
-  return withQualifiedNames(describeType(t));
+  return withQualifiedNames(describeType(withoutCaptures(t)));
 }
 
 /** Standard Wagner-Fischer Levenshtein edit distance (O(m*n), pure TS). */
@@ -618,15 +677,7 @@ function countSharedEnds(a: string, b: string): number {
 }
 
 function isIdentChar(ch: string): boolean {
-  if (ch.length === 0) return false;
-  const c = ch.charCodeAt(0);
-  return (
-    (c >= 0x41 && c <= 0x5a) || // A-Z
-    (c >= 0x61 && c <= 0x7a) || // a-z
-    (c >= 0x30 && c <= 0x39) || // 0-9
-    c === 0x5f || // _
-    c === 0x24 // $
-  );
+  return ch.length > 0 && isIdentifierPart(ch.charCodeAt(0));
 }
 
 function scoreCandidate(candidate: string, prefix: string, baseBoost = 0): number {
@@ -745,10 +796,11 @@ function findDeepestTokenAtOffset(root: SyntaxNode, offset: number): SyntaxToken
   }
 }
 
-function walkCst(node: SyntaxNode, visitor: (n: SyntaxNode) => void): void {
+function walkCst(node: SyntaxNode, visitor: (n: SyntaxNode) => void, isSkipped?: (n: SyntaxNode) => boolean): void {
+  if (isSkipped?.(node) === true) return;
   visitor(node);
   for (const child of node.children()) {
-    walkCst(child, visitor);
+    walkCst(child, visitor, isSkipped);
   }
 }
 
@@ -939,7 +991,8 @@ export class JavaLanguageService {
       dotSearch--;
     }
 
-    if (dotSearch >= 0 && source[dotSearch] === ".") {
+    const isReference = source.slice(Math.max(0, dotSearch - 1), dotSearch + 1) === "::";
+    if (isReference || (dotSearch >= 0 && source[dotSearch] === ".")) {
       return this.getDotCompletions(uri, source, dotSearch, prefixStart, clampedOffset, prefix, options);
     }
 
@@ -963,7 +1016,7 @@ export class JavaLanguageService {
       trimmedAfter.startsWith("}") ||
       trimmedAfter.startsWith("//") ||
       trimmedAfter.startsWith("/*") ||
-      /^[A-Za-z_]/.test(trimmedAfter);
+      isIdentifierStart(trimmedAfter.charCodeAt(0));
     const needsLineBreakCheck = afterCursor.indexOf("\n");
     const sameLineRest =
       needsLineBreakCheck >= 0 ? afterCursor.slice(0, needsLineBreakCheck).trim() : trimmedAfter;
@@ -973,7 +1026,8 @@ export class JavaLanguageService {
       source.slice(0, prefixStart) +
       SPECULATIVE_PLACEHOLDER +
       (appendSemi ? ";" : "") +
-      afterCursor;
+      afterCursor +
+      ALL_LIBRARY_PARTS;
 
     const { model, root } = this.analyzeDocument(uri, patchedSource, options, true);
 
@@ -1000,6 +1054,14 @@ export class JavaLanguageService {
       });
     }
 
+    // `Name::` or `value::`
+    const isReference = source[dotOffset] === ":";
+    walkCst(root, (n) => {
+      if (isReference && n.kind === SyntaxKind.MethodRefExpr && n.tokens().some((t) => t.text === SPECULATIVE_PLACEHOLDER)) {
+        targetMemberExpr = n;
+      }
+    });
+
     if (targetMemberExpr === null) {
       return [];
     }
@@ -1023,7 +1085,7 @@ export class JavaLanguageService {
       boost = 0,
     ) => {
       const dedupeKey = `${kind}:${label}:${detail}`;
-      if (seen.has(dedupeKey)) return;
+      if (seen.has(dedupeKey) || (isReference && kind === "field")) return;
       const score = scoreCandidate(label, prefix, boost);
       if (score < 0) return;
       seen.add(dedupeKey);
@@ -1032,7 +1094,7 @@ export class JavaLanguageService {
         label,
         kind,
         detail,
-        insertText,
+        insertText: isReference ? label : insertText,
         ...(doc !== undefined ? { documentationDe: doc } : {}),
         score,
       });
@@ -1056,6 +1118,23 @@ export class JavaLanguageService {
     };
 
     const enclosingClass = findEnclosingClass(model, root, dotOffset);
+
+    // `Name::` also leads to the constructors and to the methods of the objects.
+    const isClass = recvSym?.kind === "class_ref" || recvSym?.kind === "builtin_class";
+    if (isReference && (isClass || recvNode.kind === SyntaxKind.ArrayType)) {
+      const name = isClass ? recvSym.className : "";
+      const cls = model.classes.get(name);
+      if (cls !== undefined) {
+        this.collectClassMembers(model, cls, enclosingClass, undefined, true, addItem);
+        this.collectClassMembers(model, cls, enclosingClass, undefined, false, addItem);
+      } else if (isClass) {
+        addBuiltinSpecs(STATIC_MEMBERS_BY_CLASS.get(name) ?? []);
+        addBuiltinSpecs(name === "Math" || name === "IO" || name === "System" ? [] : objectMembers(numberClassNamed(name) ?? { kind: "class", name }));
+      }
+      const isCreatable = cls === undefined ? !isClass || name === "String" : !cls.isInterface && cls.isEnum !== true && cls.isAbstract !== true;
+      if (isCreatable) addItem("new", "keyword", `${recvNode.text().trim()}::new`, "new", undefined, 25);
+      return sortCompletions(rawItems);
+    }
 
     // Builtin static/special receivers
     if (recvSym?.kind === "system_out") {
@@ -1218,6 +1297,24 @@ export class JavaLanguageService {
         n.kind === SyntaxKind.ConstructorDecl ||
         n.kind === SyntaxKind.InitializerBlock,
     );
+    const addVariable = (name: string, nodeId: number, boost: number, unknownType: string): void => {
+      const sym = model.resolvedSymbols.get(model.nodeKey(uri, nodeId));
+      const typeName = sym?.kind === "local" ? formatJavaType(sym.symbol.type) : unknownType;
+      addItem(name, "variable", `${typeName} ${name}`, name, undefined, boost);
+    };
+    // Variables of a lambda expression only exist inside of it.
+    const isElsewhere = (n: SyntaxNode): boolean =>
+      n.kind === SyntaxKind.LambdaExpr && !(offset > n.span.from && offset <= n.fullSpan.to);
+    walkCst(root, (n) => {
+      if (n.kind !== SyntaxKind.LambdaExpr || isElsewhere(n)) return;
+      const sym = model.resolvedSymbols.get(model.nodeKey(uri, n.id));
+      lambdaParameters(n).forEach(({ nameToken: { text }, node }, i) => {
+        const type = sym?.kind === "function" ? sym.symbol.params[i]?.type : undefined;
+        if (type === undefined) addVariable(text, node.id, 65, "var");
+        else addItem(text, "variable", `${formatJavaType(type)} ${text}`, text, undefined, 65);
+      });
+    }, isElsewhere);
+    const variablesRoot = enclosingMethod ?? findEnclosingNode(root, offset, (n) => n.kind === SyntaxKind.LambdaExpr);
     if (enclosingMethod !== null) {
       // Parameters
       for (const child of enclosingMethod.children()) {
@@ -1225,34 +1322,20 @@ export class JavaLanguageService {
           for (const param of child.children()) {
             if (param.kind !== SyntaxKind.Parameter) continue;
             const nameTok = findDirectToken(param, TokenKind.Identifier);
-            const sym = model.resolvedSymbols.get(model.nodeKey(uri, param.id));
-            if (nameTok) {
-              const typeStr =
-                sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "Object";
-              addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 60);
-            }
+            if (nameTok) addVariable(nameTok.text, param.id, 60, "Object");
           }
         }
       }
+    }
 
+    if (variablesRoot !== null) {
       // Local variable declarations & instanceof pattern variables before offset
-      walkCst(enclosingMethod, (n) => {
-        if (n.kind === SyntaxKind.VariableDeclarator && n.span.from <= offset) {
-          const nameTok = findDirectToken(n, TokenKind.Identifier);
-          if (!nameTok) return;
-          const sym = model.resolvedSymbols.get(model.nodeKey(uri, n.id));
-          const typeStr =
-            sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "var";
-          addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 55);
-        } else if (n.kind === SyntaxKind.TypePattern && n.span.from <= offset) {
-          const nameTok = findDirectToken(n, TokenKind.Identifier);
-          if (!nameTok) return;
-          const sym = model.resolvedSymbols.get(model.nodeKey(uri, n.id));
-          const typeStr =
-            sym?.kind === "local" ? formatJavaType(sym.symbol.type) : "Object";
-          addItem(nameTok.text, "variable", `${typeStr} ${nameTok.text}`, nameTok.text, undefined, 55);
-        }
-      });
+      walkCst(variablesRoot, (n) => {
+        const isPattern = n.kind === SyntaxKind.TypePattern;
+        if ((n.kind !== SyntaxKind.VariableDeclarator && !isPattern) || n.span.from > offset) return;
+        const nameTok = findDirectToken(n, TokenKind.Identifier);
+        if (nameTok) addVariable(nameTok.text, n.id, 55, isPattern ? "Object" : "var");
+      }, isElsewhere);
     }
 
     // 2. Enclosing class / record / enum fields & methods
@@ -1284,6 +1367,10 @@ export class JavaLanguageService {
       addItem(builtinClass, "class", `class ${builtinClass}`, builtinClass, builtinClass, 20);
     }
 
+    for (const [name, header] of functionInterfaceHeaders()) {
+      if (!model.classes.has(name)) addItem(name, "class", header, name, name, 15);
+    }
+
     // 4. Java keywords
     for (const kw of JAVA_KEYWORDS) {
       addItem(kw, "keyword", "Schlüsselwort", kw, undefined, 0);
@@ -1312,8 +1399,11 @@ export class JavaLanguageService {
     const grandParent = parent.parent;
 
     // 1. Check CallExpr if hovering over method name in `recv.foo(...)` or `foo(...)`
-    const callNode =
-      parent.kind === SyntaxKind.CallExpr
+    const reference = this.findReferencedCall(model, uri, token);
+    const callUri = reference?.uri ?? uri;
+    const callNode = reference !== null
+      ? reference.call
+      : parent.kind === SyntaxKind.CallExpr
         ? parent
         : grandParent?.kind === SyntaxKind.CallExpr && parent.kind === SyntaxKind.MemberAccessExpr
           ? grandParent
@@ -1322,15 +1412,16 @@ export class JavaLanguageService {
             : null;
 
     if (callNode !== null) {
-      const sym = model.resolvedSymbols.get(model.nodeKey(uri, callNode.id));
-      const callType = model.exprTypes.get(model.nodeKey(uri, callNode.id));
+      const sym = model.resolvedSymbols.get(model.nodeKey(callUri, callNode.id));
+      const callType = model.exprTypes.get(model.nodeKey(callUri, callNode.id));
+      const callee = reference === null ? parent : callNode.children()[0]!;
       if (sym?.kind === "method") {
         // Compute generic substitution if called on a parameterized receiver
         let subst: ReadonlyMap<string, JavaType> | undefined;
-        if (parent.kind === SyntaxKind.MemberAccessExpr) {
-          const recv = parent.children()[0];
+        if (callee.kind === SyntaxKind.MemberAccessExpr) {
+          const recv = callee.children()[0];
           if (recv) {
-            const rt = model.exprTypes.get(model.nodeKey(uri, recv.id));
+            const rt = model.exprTypes.get(model.nodeKey(callUri, recv.id));
             if (rt?.kind === "class") {
               const cls = model.classes.get(sym.symbol.className);
               if (cls) subst = typeArgsFor(model, rt, cls);
@@ -1355,12 +1446,12 @@ export class JavaLanguageService {
           .replace(/\d+$/, "")
           .replace(/^(String\.(?:indexOf|lastIndexOf|replace))Char$/, "$1");
         // All wrapper classes share these: the program says which class and which name is meant.
-        const receiver = parent.kind === SyntaxKind.MemberAccessExpr ? parent.children()[0] : undefined;
-        const receiverType = receiver && model.exprTypes.get(model.nodeKey(uri, receiver.id));
+        const receiver = callee.kind === SyntaxKind.MemberAccessExpr ? callee.children()[0] : undefined;
+        const receiverType = receiver && model.exprTypes.get(model.nodeKey(callUri, receiver.id));
         const isShared = builtin.startsWith("Wrapper.") && receiverType !== undefined;
-        const methodName = findDirectToken(parent, TokenKind.Identifier)?.text ?? "";
+        const methodName = findDirectToken(callee, TokenKind.Identifier)?.text ?? "";
         // `Integer.max` is the method of `Math` with another name.
-        const receiverSym = receiver && model.resolvedSymbols.get(model.nodeKey(uri, receiver.id));
+        const receiverSym = receiver && model.resolvedSymbols.get(model.nodeKey(callUri, receiver.id));
         const isRenamed = builtin.startsWith("Math.") && receiverSym?.kind === "builtin_class";
         const name = isShared ? `${typeToString(receiverType)}.${methodName}` : isRenamed ? `${receiverSym.className}.${methodName}` : builtin;
         const docKeys = [name, builtin, `Wrapper.${methodName}`, ...(methodName === "compareTo" ? ["Comparable.compareTo"] : [])];
@@ -1375,7 +1466,7 @@ export class JavaLanguageService {
     }
 
     // 2. Check resolved symbol on parent node (IdentifierExpr, MemberAccessExpr, VariableDeclarator, etc.)
-    const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
+    const sym = this.symbolAt(model, uri, token);
     if (sym !== undefined) {
       const hover = this.hoverFromResolvedSymbol(model, sym, token.span, model.exprTypes.get(model.nodeKey(uri, parent.id)));
       if (hover !== null) {
@@ -1531,6 +1622,26 @@ export class JavaLanguageService {
     return null;
   }
 
+  /** The call a method reference stands for, if `token` is the name behind `::`. */
+  private findReferencedCall(
+    model: SemanticModel,
+    uri: FileUri,
+    token: SyntaxToken,
+  ): { readonly uri: FileUri; readonly call: SyntaxNode } | null {
+    if (token.parent.kind !== SyntaxKind.MethodRefExpr) return null;
+    const sym = model.resolvedSymbols.get(model.nodeKey(uri, token.parent.id));
+    return sym?.kind === "function" ? { uri: sym.symbol.uri, call: sym.symbol.body } : null;
+  }
+
+  private symbolAt(model: SemanticModel, uri: FileUri, token: SyntaxToken): ResolvedSymbol | undefined {
+    const { parent } = token;
+    const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
+    if (sym?.kind !== "function") return sym;
+    // `x -> ...`: the parameter has no node of its own.
+    const param = sym.symbol.isLambda ? sym.symbol.params.find((p) => p.span.from === token.span.from) : undefined;
+    return param === undefined ? undefined : { kind: "local", symbol: param };
+  }
+
   /** `type`: what a field is in this place, `String` for the `T value` of a `Box<String>`. */
   private hoverFromResolvedSymbol(
     model: SemanticModel,
@@ -1640,8 +1751,10 @@ export class JavaLanguageService {
     const grandParent = parent.parent;
 
     // 1. CallExpr -> MethodSymbol or Constructor
-    const callNode =
-      parent.kind === SyntaxKind.CallExpr
+    const reference = this.findReferencedCall(model, uri, token);
+    const callNode = reference !== null
+      ? reference.call
+      : parent.kind === SyntaxKind.CallExpr
         ? parent
         : grandParent?.kind === SyntaxKind.CallExpr &&
             (parent.kind === SyntaxKind.MemberAccessExpr || parent.kind === SyntaxKind.IdentifierExpr)
@@ -1649,7 +1762,7 @@ export class JavaLanguageService {
           : null;
 
     if (callNode !== null) {
-      const sym = model.resolvedSymbols.get(model.nodeKey(uri, callNode.id));
+      const sym = model.resolvedSymbols.get(model.nodeKey(reference?.uri ?? uri, callNode.id));
       if (sym?.kind === "method") {
         return {
           uri: sym.symbol.uri,
@@ -1680,11 +1793,12 @@ export class JavaLanguageService {
     }
 
     // 3. Direct resolved symbol on parent
-    const sym = model.resolvedSymbols.get(model.nodeKey(uri, parent.id));
+    const sym = this.symbolAt(model, uri, token);
     if (sym !== undefined) {
       switch (sym.kind) {
         case "local": {
-          const kind = this.isParameterSpan(model, uri, sym.symbol) ? "parameter" : "local";
+          const isParameter = this.isParameterSpan(model, uri, sym.symbol) || this.isLambdaParameter(root, sym.symbol);
+          const kind = isParameter ? "parameter" : "local";
           return {
             uri,
             span: sym.symbol.span,
@@ -1744,6 +1858,11 @@ export class JavaLanguageService {
     }
 
     return null;
+  }
+
+  private isLambdaParameter(root: SyntaxNode, { span }: LocalVarSymbol): boolean {
+    const lambda = findEnclosingNode(root, span.from, (n) => n.kind === SyntaxKind.LambdaExpr);
+    return lambda !== null && lambdaParameters(lambda).some((p) => p.nameToken.span.from === span.from);
   }
 
   private isParameterSpan(
@@ -2146,7 +2265,7 @@ export class JavaLanguageService {
       // 3. `J202` (`UNRESOLVED_SYMBOL`): Levenshtein typo suggestion
       if (diag.code === "J202" || diag.category === "UNRESOLVED_SYMBOL") {
         const unknownName = source.slice(diag.span.from, diag.span.to).trim();
-        if (unknownName.length > 0 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(unknownName)) {
+        if (unknownName.length > 0 && [...unknownName].every(isIdentChar)) {
           const candidates = this.getCompletions(uri, source, diag.span.to, options);
           let bestCandidate: string | null = null;
           let bestDist = Infinity;
@@ -2296,6 +2415,7 @@ function getBuiltinParamNames(builtin: string, argc: number): readonly string[] 
       return ["oldChar", "newChar"];
     case "Math.min":
     case "Math.max":
+    case "Wrapper.sum":
       return ["a", "b"];
     case "Math.pow":
       return ["base", "exponent"];
