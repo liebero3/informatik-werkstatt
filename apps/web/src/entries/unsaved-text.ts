@@ -9,8 +9,9 @@ export interface UnsavedText {
   readonly fileId: string;
   readonly path: string;
   readonly content: string;
-  /** The version of the server the text was based on. */
+  /** The version of the server the text was based on, and its text. */
   readonly expectedVersion: number;
+  readonly savedContent: string;
   readonly typedAt: number;
   /** Put back without a question, so the learner is told. A conflict has a dialog of its own. */
   readonly isAnnounced: boolean;
@@ -56,6 +57,9 @@ export async function readUnsavedText(
         path: file.path,
         content: entry.content,
         expectedVersion: entry.expectedVersion,
+        // Without a base, a pair session puts both texts one behind the other. Nothing gets lost.
+        savedContent:
+          entry.savedContent ?? (entry.expectedVersion === file.version ? file.content : ""),
         typedAt: entry.updatedAt,
         isAnnounced: entry.expectedVersion === file.version,
       },
@@ -86,6 +90,7 @@ export function collectNewerText(
         path: file.path,
         content: state.content,
         expectedVersion: state.expectedVersion,
+        savedContent: state.savedContent,
         typedAt: Date.now(),
         isAnnounced: false,
       },

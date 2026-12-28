@@ -5,6 +5,8 @@ export interface DirtyJournalEntry {
   readonly workspaceId: string;
   readonly fileId: string;
   readonly content: string;
+  /** The text of the server at `expectedVersion`; missing in entries of older versions. */
+  readonly savedContent?: string;
   readonly expectedVersion: number;
   readonly clientSessionId: string;
   readonly clientSeq: number;
@@ -132,6 +134,7 @@ function stripKey(record: StoredDirtyRecord): DirtyJournalEntry {
     workspaceId: record.workspaceId,
     fileId: record.fileId,
     content: record.content,
+    ...(record.savedContent !== undefined ? { savedContent: record.savedContent } : {}),
     expectedVersion: record.expectedVersion,
     clientSessionId: record.clientSessionId,
     clientSeq: record.clientSeq,

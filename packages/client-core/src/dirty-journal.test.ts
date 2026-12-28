@@ -126,6 +126,7 @@ const SAMPLE_ENTRY: DirtyJournalEntry = {
   workspaceId: "ws_1",
   fileId: "file_main",
   content: "public class Main {}",
+  savedContent: "public class Main",
   expectedVersion: 3,
   clientSessionId: "sess_1",
   clientSeq: 1,

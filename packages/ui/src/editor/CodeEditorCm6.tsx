@@ -80,6 +80,7 @@ export interface CodeEditorCm6Props {
   readonly value: string;
   readonly theme: ThemeId;
   readonly language?: EditorLanguage;
+  /** Required if the editor shows several files: it keeps their texts apart while switching. */
   readonly filePath?: string;
   readonly readOnly?: boolean;
   readonly diagnostics?: readonly EditorDiagnosticInput[];
@@ -617,8 +618,10 @@ export function CodeEditorCm6({
   const valueRef = useRef(value);
   valueRef.current = value;
   const didMountCollabEffectRef = useRef(false);
-  /** The shared document whose text the editor shows; follows `collab` with the next effect. */
-  const shownDocumentRef = useRef(collab?.document);
+  const filePathRef = useRef(filePath);
+  filePathRef.current = filePath;
+  /** The file whose text the editor shows; follows `filePath` with the next effect. */
+  const shownFilePathRef = useRef(filePath);
   const pendingEmitsRef = useRef<string[]>([]);
 
   const resolvedLanguage = useMemo(
@@ -662,15 +665,9 @@ export function CodeEditorCm6({
       if (!handler) {
         return;
       }
-      const shownDocument = shownDocumentRef.current;
-      const nextDocument = collabRef.current?.document;
-      if (
-        shownDocument !== undefined &&
-        nextDocument !== undefined &&
-        shownDocument !== nextDocument
-      ) {
-        // The owner has already moved on to another file, but this text belongs to the old one. The
-        // shared document reports it itself.
+      if (shownFilePathRef.current !== filePathRef.current) {
+        // The owner has already moved on to another file, but this text belongs to the old one. In a
+        // pair session the shared document reports it itself.
         return;
       }
       const nextDoc = update.state.doc.toString();
@@ -693,7 +690,7 @@ export function CodeEditorCm6({
       ]),
     );
 
-    shownDocumentRef.current = collabRef.current?.document;
+    shownFilePathRef.current = filePathRef.current;
     const state = EditorState.create({
       doc: collabRef.current?.document.text ?? value,
       extensions: [
@@ -900,7 +897,6 @@ export function CodeEditorCm6({
       return;
     }
     const currentCollab = collabRef.current;
-    shownDocumentRef.current = currentCollab?.document;
     syncAndReconfigureCollab(
       view,
       valueRef.current,
@@ -1003,7 +999,6 @@ export function CodeEditorCm6({
   }, [activeDebugLine, debugEnabled]);
 
   // Synchronize external value changes without overwriting newer local input or polluting undo history
-  const shownFilePathRef = useRef(filePath);
   useEffect(() => {
     const isOtherFile = shownFilePathRef.current !== filePath;
     shownFilePathRef.current = filePath;

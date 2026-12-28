@@ -167,7 +167,7 @@ export async function resolveSaveConflict(options: ResolveConflictOptions): Prom
   }
 
   if (choice === "mine") {
-    saveEngine.resolveConflict(workspaceId, fileId, latestText, serverVersion);
+    saveEngine.resolveConflict(workspaceId, fileId, latestText, serverVersion, serverContent);
     void saveEngine.flushFile(workspaceId, fileId);
     return true;
   }

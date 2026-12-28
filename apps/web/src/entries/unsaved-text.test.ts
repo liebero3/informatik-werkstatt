@@ -60,6 +60,17 @@ describe("readUnsavedText", () => {
     ]);
   });
 
+  it("knows the text the unsaved one is based on, if possible", async () => {
+    const journal = await journalWith(
+      entry({ savedContent: "before", expectedVersion: 2 }),
+      entry({ fileId: "sameVersion" }),
+      entry({ fileId: "unknown", expectedVersion: 2 }),
+    );
+    const files = ["a", "sameVersion", "unknown"].map((id) => file(id, "server"));
+    const unsaved = await readUnsavedText(journal, { id: "ws", files });
+    expect(unsaved.map(({ savedContent }) => savedContent)).toEqual(["before", "server", ""]);
+  });
+
   it("drops text that reached the server after all", async () => {
     const journal = await journalWith(entry({ content: "server" }));
     expect(await readUnsavedText(journal, { id: "ws", files: [file("a", "server", 4)] })).toEqual(
@@ -136,6 +147,7 @@ describe("describeUnsavedText", () => {
     path: "a.py",
     content: "own",
     expectedVersion: 3,
+    savedContent: "server",
     typedAt: TYPED_AT,
     isAnnounced: true,
   };

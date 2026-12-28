@@ -453,6 +453,7 @@ export class SharedFileSet implements SharedFiles {
         workspaceId: this.workspaceId,
         fileId: file.fileId,
         content: file.content,
+        savedContent: file.savedContent,
         expectedVersion: file.version,
         clientSessionId: this.sessionId,
         clientSeq: 0,

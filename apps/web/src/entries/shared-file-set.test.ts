@@ -120,7 +120,7 @@ describe("SharedFileSet", () => {
     await vi.advanceTimersByTimeAsync(UNCONFIRMED_GRACE_MS);
     expect(files.state).toBe(state);
     expect(await journal.listForWorkspace("ws")).toMatchObject([
-      { fileId: "1", content: "start!\n", expectedVersion: 1 },
+      { fileId: "1", content: "start!\n", savedContent: "start\n", expectedVersion: 1 },
     ]);
 
     status = 200;

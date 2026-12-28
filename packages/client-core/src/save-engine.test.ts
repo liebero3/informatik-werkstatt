@@ -1372,7 +1372,12 @@ describe("SaveEngine recovery", () => {
     await vi.advanceTimersByTimeAsync(4_000 + 8_000);
     expect(engine.getFileState("ws", "f")?.lastFailureKind).toBe("conflict");
 
-    engine.resolveConflict("ws", "f", "merged", 9);
+    engine.resolveConflict("ws", "f", "merged", 9, "server");
+    expect(engine.getFileState("ws", "f")).toMatchObject({
+      content: "merged",
+      savedContent: "server",
+      expectedVersion: 9,
+    });
     const event = new Event("beforeunload", { cancelable: true });
     pageEvents.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(false);

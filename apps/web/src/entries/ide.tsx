@@ -1783,6 +1783,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   /** Helpers who open a module without shared typing watch the learner's saved work. */
   const isWatching = activeWorkspace !== null && isWatchedWorkspace(route, activeWorkspace);
 
+  // Whoever has left a pair session works alone until the end of the visit.
+  useEffect(() => {
+    soloWorkspaceIdRef.current = null;
+  }, [principal?.userId, route]);
+
   const applyLoadedWorkspace = useCallback(
     (
       loaded: WorkspaceDetail,
@@ -1806,11 +1811,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setSaveState(ws.frozen ? "exam_frozen" : "saved");
 
       saveEngine.resetFiles();
+      const bases = new Map(unsaved.map((item) => [item.fileId, item.savedContent]));
       for (const f of ws.files) {
         saveEngine.registerFile({
           workspaceId: ws.id,
           fileId: f.id,
-          content: f.content,
+          content: bases.get(f.id) ?? f.content,
           version: f.version,
           priority: ws.frozen ? "exam_code" : "practice_code",
         });
@@ -2789,7 +2795,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (isOutdated()) {
         return false;
       }
-      client.files.start(detail.files, activeFileIdRef.current);
+      // Files that are not open here yet are added by the refresh below.
+      const openIds = new Set(workspaceFilesRef.current.map((f) => f.id));
+      client.files.start(
+        detail.files.filter((f) => openIds.has(f.id)),
+        activeFileIdRef.current,
+      );
 
       const nextSession: ActiveCollabSession = {
         workspaceId: targetWsId,
@@ -5507,6 +5518,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         PrimaryView: (ctx) => (
           <SqlView
             value={source}
+            activeFilePath={activeFilePath}
             theme={theme}
             sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
@@ -5616,6 +5628,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         PrimaryView: (ctx) => (
           <PythonView
             value={source}
+            activeFilePath={activeFilePath}
             theme={theme}
             sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true}

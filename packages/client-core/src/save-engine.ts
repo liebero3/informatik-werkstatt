@@ -635,6 +635,7 @@ export class SaveEngine {
         workspaceId,
         fileId,
         content,
+        savedContent: state.savedContent,
         expectedVersion: state.expectedVersion,
         clientSessionId: this.clientSessionId,
         clientSeq: state.clientSeq,
@@ -656,24 +657,27 @@ export class SaveEngine {
 
   /**
    * Resolves a previously reported 3-way merge conflict by updating the expected server
-   * version and marking the merged content dirty for the next save.
+   * version and marking the merged content dirty for the next save. `serverContent` is the text the
+   * server has at this version.
    */
   resolveConflict(
     workspaceId: string,
     fileId: string,
     resolvedContent: string,
     newExpectedVersion: number,
+    serverContent: string,
   ): void {
     const key = makeFileKey(workspaceId, fileId);
     const state = this.files.get(key);
     if (state !== undefined) {
       state.expectedVersion = newExpectedVersion;
+      state.savedContent = serverContent;
       state.lastFailureKind = null;
     } else {
       this.registerFile({
         workspaceId,
         fileId,
-        content: resolvedContent,
+        content: serverContent,
         version: newExpectedVersion,
       });
     }

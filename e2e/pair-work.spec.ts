@@ -193,6 +193,16 @@ test.describe("Pair work", () => {
       await expect.poll(task.savedText).toContain("ende = 3 # Tipp!");
       await expect(editor(teacher)).toContainText("ende = 3 # Tipp!");
       await expect(child.getByRole("dialog")).toHaveCount(0);
+
+      // The choice to work alone ends with the visit.
+      await child.getByRole("banner").getByRole("button", { name: "Startseite" }).click();
+      await expect(editor(child)).toHaveCount(0);
+      await child.goBack();
+      await expect(editor(child)).toContainText("ende = 3 # Tipp!");
+      await goToLine(child, 2);
+      await child.keyboard.type("?");
+      await expectSynced(child);
+      await expect.poll(task.savedText).toContain("getippt?");
     });
   });
 
@@ -287,6 +297,74 @@ test.describe("Pair work", () => {
     await expect.poll(task.savedText).toContain("start = 1 # ungesendet");
     await expect(statusBar(page)).toContainText("Gespeichert");
   });
+
+  test("unsent text is merged after the page was closed", async ({ page, browser, context }) => {
+    const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+    await open(page, task, "Schüler", "?collab=join");
+    await expectSynced(page);
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await page.route(/\/updates$/, (route) => route.abort());
+      await goToLine(page, 1);
+      await page.keyboard.type(" # ungesendet");
+      await expect(statusBar(page)).toContainText("Speicherfehler");
+      await page.close();
+      await goToLine(teacher, 3);
+      await teacher.keyboard.type(" # Tipp");
+      await expect.poll(task.savedText).toContain("# Tipp");
+
+      const again = await context.newPage();
+      await open(again, task, "Schüler");
+      const text = "start = 1 # ungesendet\nmitte = 2\nende = 3 # Tipp\n";
+      await expect.poll(task.savedText).toBe(text);
+      await expectSynced(again);
+      for (const page of [again, teacher]) {
+        await expect.poll(() => editorText(page)).toBe(text);
+      }
+      await expect(again.getByRole("dialog")).toHaveCount(0);
+    });
+  });
+
+  for (const [moduleKind, first, second] of [
+    ["java", { path: "Main.java", content: "class Main {}\n" }, { path: "Neu.java", content: "class Neu {}\n" }],
+    ["python", { path: "main.py", content: "a = 1\n" }, { path: "neu.py", content: "b = 2\n" }],
+    ["sql", { path: "a.sql", content: "SELECT 1;\n" }, { path: "b.sql", content: "SELECT 2;\n" }],
+  ] as const) {
+    for (const query of ["", "?collab=join"]) {
+      test(`a key pressed while another file opens changes only one file (${moduleKind}${query})`, async ({
+        page,
+      }) => {
+        const task = await createTask(page, moduleKind, [first, second]);
+        await open(page, task, "Schüler", query);
+        await page.getByRole("tab", { name: "Projektdateien" }).click();
+        const fileButton = (path: string) =>
+          page.getByRole("complementary").getByRole("button", { name: path }).first();
+        await fileButton(first.path).click();
+        await expect.poll(() => editorText(page)).toBe(first.content);
+        if (query !== "") {
+          await expectSynced(page);
+        }
+        // Between drawing the page and telling the editor about the other file.
+        await fileButton(second.path).evaluate(async (button: HTMLElement) => {
+          const content = document.querySelector<HTMLElement>(".cm-editor .cm-content")!;
+          content.focus();
+          button.click();
+          for (let i = 0; i < 20; i += 1) {
+            await Promise.resolve();
+          }
+          document.execCommand("insertText", false, "x");
+        });
+        await expect.poll(() => editorText(page)).toBe(second.content);
+        await editor(page).press("ControlOrMeta+End");
+        await page.keyboard.type("y");
+        await expect
+          .poll(async () => (await task.readFiles())[second.path])
+          .toBe(`${second.content}y`);
+        expect((await task.readFiles())[first.path]!.replace("x", "")).toBe(first.content);
+      });
+    }
+  }
 
   test("a long pasted text and work done alone in between are kept", async ({ page, context }) => {
     const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
@@ -448,6 +526,45 @@ test.describe("Pair work", () => {
         .toMatch(/^\/\/ Kind \/\/ Tipp /);
       const text = await editorText(child);
       await expect.poll(() => editorText(teacher)).toBe(text);
+    });
+  });
+
+  test("a file added before joining is up to date although its first answer is old", async ({
+    page: child,
+    browser,
+  }) => {
+    const task = await createTask(child, "java", [{ path: "Main.java", content: "class Main {}\n" }]);
+    await open(child, task, "Schüler");
+    await expect(editor(child)).toContainText("class Main");
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await task.send("POST", "/files", { path: "Neu.java", content: "class Neu {}\n" });
+      await teacher.getByRole("tab", { name: /Neu\.java/ }).click();
+      await expect(editor(teacher)).toContainText("class Neu");
+
+      // The child joins and asks for the files twice; the second answer arrives late.
+      const typed = Promise.withResolvers<void>();
+      let answers = 0;
+      await child.route(new RegExp(`/workspaces/${task.id}$`), async (route) => {
+        const response = await route.fetch();
+        answers += 1;
+        if (answers === 2) {
+          await typed.promise;
+        }
+        await route.fulfill({ response });
+      });
+      await child.keyboard.press("ControlOrMeta+k");
+      await child.getByRole("combobox", { name: "Befehl suchen" }).fill("Partnerarbeit");
+      await child.keyboard.press("Enter");
+      await expect.poll(() => answers).toBe(2);
+      await editor(teacher).press("ControlOrMeta+Home");
+      await teacher.keyboard.type("// Tipp ");
+      const text = "// Tipp class Neu {}\n";
+      await expect.poll(async () => (await task.readFiles())["Neu.java"]).toBe(text);
+      typed.resolve();
+      await child.getByRole("tab", { name: /Neu\.java/ }).click();
+      await expect.poll(() => editorText(child)).toBe(text);
     });
   });
 
