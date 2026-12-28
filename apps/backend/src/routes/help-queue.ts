@@ -2,7 +2,9 @@ import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
   ApiErrorSchema,
+  ModuleKindSchema,
   OIDE_API_PREFIX,
+  type ModuleKind,
   type Principal,
   type RealtimeEvent,
 } from "@oide/contracts";
@@ -50,6 +52,7 @@ const HelpRequestItemSchema = Type.Object(
     topicTag: HelpTopicTagSchema,
     note: Type.Optional(Type.String({ maxLength: MAX_HELP_NOTE_LENGTH })),
     workspaceId: Type.Optional(Type.String({ minLength: 1 })),
+    workspaceKind: Type.Optional(ModuleKindSchema),
     status: Type.Union([
       Type.Literal("open"),
       Type.Literal("claimed"),
@@ -59,6 +62,25 @@ const HelpRequestItemSchema = Type.Object(
     claimedByDisplayName: Type.Optional(Type.String({ minLength: 1 })),
     createdAt: Type.String({ minLength: 1 }),
     updatedAt: Type.String({ minLength: 1 }),
+  },
+  { additionalProperties: false },
+);
+
+const OwnHelpRequestResponseSchema = Type.Object(
+  {
+    request: Type.Union([
+      Type.Null(),
+      Type.Object(
+        {
+          id: Type.String({ minLength: 1 }),
+          status: Type.Union([Type.Literal("open"), Type.Literal("claimed")]),
+          topicTag: HelpTopicTagSchema,
+          note: Type.Optional(Type.String({ maxLength: MAX_HELP_NOTE_LENGTH })),
+          position: Type.Optional(Type.Integer({ minimum: 1 })),
+        },
+        { additionalProperties: false },
+      ),
+    ]),
   },
   { additionalProperties: false },
 );
@@ -243,7 +265,9 @@ export function registerHelpQueueRoutes(
 
       const body = request.body as RaiseHandBody;
 
-      let validatedWorkspaceId: string | undefined;
+      let validatedWorkspace:
+        | { readonly workspaceId: string; readonly workspaceKind: ModuleKind }
+        | undefined;
       if (body.workspaceId !== undefined) {
         const parsedWorkspaceId = parsePositiveIntId(body.workspaceId);
         if (parsedWorkspaceId === null) {
@@ -256,10 +280,10 @@ export function registerHelpQueueRoutes(
         const ws = dbManager.read((db) => {
           return db
             .prepare(
-              "SELECT id, owner_id, course_id FROM workspaces WHERE id = ?",
+              "SELECT id, owner_id, course_id, kind FROM workspaces WHERE id = ?",
             )
             .get(parsedWorkspaceId) as
-            | { id: number; owner_id: number; course_id: number | null }
+            | { id: number; owner_id: number; course_id: number | null; kind: ModuleKind }
             | undefined;
         });
         if (
@@ -272,7 +296,7 @@ export function registerHelpQueueRoutes(
             message: "Workspace does not belong to this student in this course",
           });
         }
-        validatedWorkspaceId = String(ws.id);
+        validatedWorkspace = { workspaceId: String(ws.id), workspaceKind: ws.kind };
       }
 
       try {
@@ -282,9 +306,7 @@ export function registerHelpQueueRoutes(
           studentDisplayName: principal.displayName,
           topicTag: body.topicTag,
           ...(body.note !== undefined ? { note: body.note } : {}),
-          ...(validatedWorkspaceId !== undefined
-            ? { workspaceId: validatedWorkspaceId }
-            : {}),
+          ...validatedWorkspace,
         });
 
         const snapshot = helpQueueService.listCourseQueue(String(course.id));
@@ -305,6 +327,61 @@ export function registerHelpQueueRoutes(
         }
         throw err;
       }
+    },
+  );
+
+  // GET /api/v2/courses/:courseId/help-requests/mine (Zone 1 IDE — status of the own request)
+  app.get(
+    `${OIDE_API_PREFIX}/courses/:courseId/help-requests/mine`,
+    {
+      config: {
+        policy: {
+          zones: ["ide"],
+          auth: "user",
+        },
+      },
+      schema: {
+        response: {
+          200: OwnHelpRequestResponseSchema,
+          400: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { courseId: string };
+      const courseId = parsePositiveIntId(params.courseId);
+      if (courseId === null) {
+        return reply.code(400).send({
+          code: "invalid_course_id",
+          message: "Invalid courseId",
+        });
+      }
+
+      const course = dbManager.read((db) => {
+        return db
+          .prepare("SELECT id, school_id FROM courses WHERE id = ?")
+          .get(courseId) as { id: number; school_id: number } | undefined;
+      });
+      if (course === undefined) {
+        return reply.code(404).send({
+          code: "course_not_found",
+          message: "Course not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!isEnrolledInCourse(dbManager, principal, course.id, course.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not enrolled in this course",
+        });
+      }
+
+      return reply.code(200).send({
+        request: helpQueueService.getOwnRequest(String(course.id), principal.userId),
+      });
     },
   );
 

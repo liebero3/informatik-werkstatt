@@ -158,6 +158,10 @@ import {
   workshopRegistry,
   type LoadedWorkshopExports,
 } from "./module-loader.js";
+import { COLLAB_SUPPORTED_MODULES } from "../collab-modules.js";
+import { usePolling } from "../use-polling.js";
+import { HELP_HAND_LABELS_DE, HelpHandPanel, useHelpHand } from "./HelpHandPanel.js";
+import { isWatchedWorkspace, lockIfWatched, WatchingNotice } from "./watched-workspace.js";
 import type * as CollabClientModule from "./collab-client.js";
 import type {
   CollabClient,
@@ -236,12 +240,6 @@ interface MissingAssignment {
   /** Time of the latest look after a manual retry, `null` before that. */
   readonly recheckedAt: Date | null;
 }
-
-const COLLAB_SUPPORTED_MODULES: ReadonlySet<ModuleKind> = new Set([
-  "java",
-  "python",
-  "sql",
-]);
 
 /** Okabe-Ito colorblind-safe 8-slot stroke palette for collaborator dots (keeps collab-extension lazy). */
 const COLLAB_DOT_COLORS: readonly string[] = [
@@ -529,23 +527,6 @@ const PROFILES: readonly { readonly id: UiProfileId; readonly label: string }[] 
   { id: "sek2", label: "Sek II / Abitur" },
 ];
 
-type HelpTopicTag =
-  | "syntax"
-  | "logic"
-  | "pointers"
-  | "sql"
-  | "understanding"
-  | "other";
-
-const HELP_TOPICS: readonly { readonly id: HelpTopicTag; readonly label: string }[] = [
-  { id: "syntax", label: "Syntax" },
-  { id: "logic", label: "Logik" },
-  { id: "pointers", label: "Zeiger" },
-  { id: "sql", label: "SQL" },
-  { id: "understanding", label: "Verständnis" },
-  { id: "other", label: "Sonstiges" },
-];
-
 const COLLAB_UNSAVED_MESSAGE =
   "Es ist noch nicht alles gespeichert. Versuche es noch einmal, sobald „Gespeichert“ angezeigt wird.";
 
@@ -784,11 +765,6 @@ function IdeApp() {
 
   // Quiet Live-Help Queue state (strictly ephemeral in RAM, 0 local browser storage)
   const [helpPanelOpen, setHelpPanelOpen] = useState<boolean>(false);
-  const [helpRaised, setHelpRaised] = useState<boolean>(false);
-  const [helpTopic, setHelpTopic] = useState<HelpTopicTag>("understanding");
-  const [helpNote, setHelpNote] = useState<string>("");
-  const [helpBusy, setHelpBusy] = useState<boolean>(false);
-  const [helpStatus, setHelpStatus] = useState<string | null>(null);
 
   // Zone-1 server-grader state (strictly ephemeral in RAM)
   const [gradeBusy, setGradeBusy] = useState<boolean>(false);
@@ -1793,6 +1769,9 @@ function IdeApp() {
     [authClient, devSharedDeviceChecked],
   );
 
+  /** Helpers who open a module without shared typing watch the learner's saved work. */
+  const isWatching = activeWorkspace !== null && isWatchedWorkspace(route, activeWorkspace);
+
   const applyLoadedWorkspace = useCallback(
     (
       loaded: WorkspaceDetail,
@@ -1907,7 +1886,10 @@ function IdeApp() {
   // Fetches read-only files the teacher changed while this workspace was open (#186).
   const refreshTaskFiles = useCallback(async (): Promise<void> => {
     const wsId = activeWorkspaceIdRef.current;
-    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
+    if (
+      wsId === null ||
+      (!isWatching && (activeWorkspace?.assignmentId === undefined || hasActiveExamSession))
+    ) {
       return;
     }
     const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
@@ -1916,7 +1898,7 @@ function IdeApp() {
     if (!res.ok) {
       return;
     }
-    const detail = (await res.json()) as WorkspaceDetail;
+    const detail = lockIfWatched(routeRef.current, (await res.json()) as WorkspaceDetail);
     if (activeWorkspaceIdRef.current !== wsId) {
       return;
     }
@@ -1937,10 +1919,17 @@ function IdeApp() {
     if (activeWorkspaceIdRef.current !== wsId) {
       return;
     }
-    if (notice !== null) {
+    if (notice !== null && !isWatching) {
       setTaskFileNotice(notice);
     }
-  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine, showWorkspaceFiles]);
+  }, [
+    activeWorkspace?.assignmentId,
+    apiFetch,
+    hasActiveExamSession,
+    isWatching,
+    saveEngine,
+    showWorkspaceFiles,
+  ]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
   const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -1951,6 +1940,7 @@ function IdeApp() {
       .catch(() => {});
     return refreshTaskFilesQueueRef.current;
   };
+  usePolling(useCallback(() => refreshTaskFilesRef.current(), []), isWatching);
 
   const applyFreeWorkshop = useCallback(
     (kind: ModuleKind) => {
@@ -2238,7 +2228,9 @@ function IdeApp() {
             return;
           }
           const ws = (await res.json()) as WorkspaceDetail;
-          const unsaved = await readUnsavedText(dirtyJournal, ws);
+          const unsaved = isWatchedWorkspace(route, ws)
+            ? []
+            : await readUnsavedText(dirtyJournal, ws);
           if (navSeqRef.current !== seq) {
             return;
           }
@@ -2246,9 +2238,9 @@ function IdeApp() {
           setRouteStatusNotice(null);
           resetGradeState();
           applyLoadedWorkspace(
-            ws,
+            lockIfWatched(route, ws),
             `Arbeitsbereich „${ws.title}“ geladen.`,
-            undefined,
+            pickInitialFile(ws.files, ws.moduleKind)?.path,
             unsaved,
           );
         } catch {
@@ -4318,59 +4310,13 @@ function IdeApp() {
     }
   }, [activeFilePath, activeWorkspace, apiFetch, moduleKind, principal, saveEngine]);
 
-  const handleRaiseHand = useCallback(async () => {
-    setHelpBusy(true);
-    try {
-      const trimmedNote = helpNote.trim().slice(0, 200);
-      if (principal !== null && selectedCourseId.length > 0) {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              topicTag: helpTopic,
-              ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
-              ...(activeWorkspace !== null &&
-              activeWorkspace.courseId === selectedCourseId
-                ? { workspaceId: activeWorkspace.id }
-                : {}),
-            }),
-          },
-        );
-        if (!res.ok) {
-          setHelpStatus(`Meldung fehlgeschlagen (HTTP ${res.status}).`);
-          return;
-        }
-        setHelpRaised(true);
-        setHelpStatus("Ruhig gemeldet — Lehrkraft sieht deine Anfrage.");
-      } else {
-        setHelpRaised(true);
-        setHelpStatus("Hand lokal gehoben (Offline-/Vorschau-Modus).");
-      }
-    } catch {
-      setHelpRaised(true);
-      setHelpStatus("Hand lokal gehoben (Server nicht erreichbar).");
-    } finally {
-      setHelpBusy(false);
-    }
-  }, [activeWorkspace, apiFetch, helpNote, helpTopic, principal, selectedCourseId]);
-
-  const handleLowerHand = useCallback(async () => {
-    setHelpBusy(true);
-    try {
-      if (principal !== null && selectedCourseId.length > 0) {
-        await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests/mine`,
-          { method: "DELETE" },
-        ).catch(() => {});
-      }
-      setHelpRaised(false);
-      setHelpNote("");
-      setHelpStatus("Meldung zurückgezogen.");
-    } finally {
-      setHelpBusy(false);
-    }
-  }, [apiFetch, principal, selectedCourseId]);
+  const helpCourseId = activeWorkspace?.courseId ?? selectedCourseId;
+  const helpHand = useHelpHand({
+    apiFetch,
+    userId: principal?.userId ?? null,
+    courseId: helpCourseId.length > 0 ? helpCourseId : null,
+    workspaceId: activeWorkspace?.courseId !== undefined ? activeWorkspace.id : null,
+  });
 
   const handleSharedWipe = useCallback(() => {
     // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
@@ -4426,10 +4372,7 @@ function IdeApp() {
     setActiveFilePath("Main.java");
     setSource(DEFAULT_JAVA_SOURCE);
     setSaveState("idle");
-    setHelpRaised(false);
     setHelpPanelOpen(false);
-    setHelpNote("");
-    setHelpStatus(null);
     setGlossaryOpen(false);
     setPracticeOpen(false);
     setPrimmPhase("predict");
@@ -4491,6 +4434,7 @@ function IdeApp() {
     setPrimmPhase("predict");
     setPrimmPrediction("");
     setPrimmSavedPrediction(null);
+    setHelpPanelOpen(false);
     setPrimmSelfCheckOpen(false);
     setHomeSummary(null);
     setHomeSummaryError(null);
@@ -4983,14 +4927,15 @@ function IdeApp() {
         icon: beamerOptOut ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />,
         priority: "secondary",
         pressed: beamerOptOut,
+        disabled: isWatching,
         onClick: handleToggleBeamerOptOut,
       },
       {
         id: "help-hand",
-        labelDe: helpRaised ? "Hand gehoben" : "Hand heben",
+        labelDe: HELP_HAND_LABELS_DE[helpHand.status],
         icon: <HandIcon size={15} />,
         priority: "secondary",
-        pressed: helpRaised,
+        pressed: helpHand.status !== "lowered",
         onClick: () => setHelpPanelOpen((prev) => !prev),
       },
       {
@@ -5046,7 +4991,7 @@ function IdeApp() {
         labelDe: "Snapshot speichern",
         icon: <HistoryIcon size={15} />,
         priority: "overflow",
-        disabled: activeWorkspace === null,
+        disabled: activeWorkspace === null || isWatching,
         onClick: () => void handleCreateSnapshot(),
       },
     ],
@@ -5067,9 +5012,10 @@ function IdeApp() {
       handleRun,
       handleServerGrade,
       handleToggleBeamerOptOut,
-      helpRaised,
+      helpHand.status,
       isExamMode,
       isNavigationLocked,
+      isWatching,
       moduleKind,
       navigateToRoute,
       usesSelfContainedView,
@@ -5928,7 +5874,7 @@ function IdeApp() {
             {...(activeFile !== null
               ? { files: workspaceFiles, activeFilePath: activeFile.path, onSelectFile: handleSelectJavaFile }
               : {})}
-            {...(activeFile !== null && activeWorkspace?.frozen !== true
+            {...(activeFile !== null && activeWorkspace?.frozen !== true && !isWatching
               ? { onCreateFile: handleCreateJavaFile, onDeleteFile: handleDeleteJavaFile }
               : {})}
             theme={theme}
@@ -6017,6 +5963,7 @@ function IdeApp() {
     activeFile?.readOnly,
     activeFilePath,
     activeWorkspace?.frozen,
+    isWatching,
     activeWorkspace?.title,
     config.showVmMetrics,
     consoleOutput,
@@ -6943,7 +6890,10 @@ function IdeApp() {
     saveState === "conflict" &&
     !saveEngine.hasRetryableDirtyChanges(blockedLeave.workspaceId);
   const isTaskFileReadOnly =
-    activeWorkspace !== null && !activeWorkspace.frozen && activeFile?.readOnly === true;
+    activeWorkspace !== null &&
+    !activeWorkspace.frozen &&
+    !isWatching &&
+    activeFile?.readOnly === true;
   const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
     isExamMode ||
@@ -6953,6 +6903,7 @@ function IdeApp() {
     collabNotice !== null ||
     taskFileNotice !== null ||
     isTaskFileReadOnly ||
+    isWatching ||
     authError !== null ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
@@ -7776,6 +7727,7 @@ function IdeApp() {
                 </button>
               </div>
             ) : null}
+            {isWatching ? <WatchingNotice /> : null}
             {isTaskFileReadOnly ? (
               <div
                 role="note"
@@ -7878,97 +7830,7 @@ function IdeApp() {
               onDismiss={() => setIceFingerprint(null)}
             />
             {helpPanelOpen ? (
-              <div
-                role="region"
-                aria-label="Ruhig Hand heben"
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  gap: "8px",
-                  padding: "8px 12px",
-                  borderBottom: "1px solid var(--oide-border)",
-                  background: helpRaised
-                    ? "var(--oide-warning-soft)"
-                    : "var(--oide-surface-raised)",
-                }}
-              >
-                <strong
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontSize: "13px",
-                  }}
-                >
-                  <HandIcon size={15} />
-                  <span>Ruhige Live-Hilfe</span>
-                </strong>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                  <span class="oide-sr-only">Thema der Frage</span>
-                  <select
-                    aria-label="Thema der Frage"
-                    class="oide-select"
-                    value={helpTopic}
-                    onChange={(e) => setHelpTopic(e.currentTarget.value as HelpTopicTag)}
-                  >
-                    {HELP_TOPICS.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <input
-                  type="text"
-                  maxLength={200}
-                  aria-label="Kurze Notiz (optional)"
-                  placeholder="Optional: kurze Stichworte (max. 200 Zeichen)"
-                  value={helpNote}
-                  onInput={(e) => setHelpNote(e.currentTarget.value)}
-                  style={{
-                    flex: "1 1 180px",
-                    height: "32px",
-                    padding: "0 10px",
-                    borderRadius: "8px",
-                    border: "1px solid var(--oide-border)",
-                    background: "var(--oide-surface)",
-                    color: "var(--oide-fg)",
-                    fontSize: "13px",
-                  }}
-                />
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--primary oide-btn--compact"
-                  disabled={helpBusy}
-                  onClick={() => void handleRaiseHand()}
-                >
-                  {helpRaised ? "Aktualisieren" : "Hand heben"}
-                </button>
-                {helpRaised ? (
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    disabled={helpBusy}
-                    onClick={() => void handleLowerHand()}
-                  >
-                    Erledigt
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                  aria-label="Hilfeleiste schließen"
-                  onClick={() => setHelpPanelOpen(false)}
-                >
-                  <CloseIcon size={14} />
-                </button>
-                {helpStatus !== null ? (
-                  <span role="status" style={{ fontSize: "12.5px", fontWeight: 500 }}>
-                    {helpStatus}
-                  </span>
-                ) : null}
-              </div>
+              <HelpHandPanel help={helpHand} onClose={() => setHelpPanelOpen(false)} />
             ) : null}
             {gradePanelOpen && (gradeBusy || gradeOutcome !== null) ? (
               <section
@@ -8447,7 +8309,7 @@ function IdeApp() {
           currentFiles={currentFilesMap}
           workspaceKey={activeWorkspace?.id ?? "none"}
           initialFilePath={activeFilePath}
-          readOnly={isExamMode || activeWorkspace?.frozen === true}
+          readOnly={isExamMode || activeWorkspace?.frozen === true || isWatching}
           restoring={historyRestoring}
           hasUnsavedChanges={
             activeWorkspace !== null

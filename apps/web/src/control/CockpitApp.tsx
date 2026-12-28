@@ -77,7 +77,7 @@ import { SpeedGraderPanel } from "./SpeedGraderPanel.js";
 import { useGradingState } from "./grading-drafts.js";
 import { SessionExpiredBanner } from "./SessionExpiredBanner.js";
 import { ExamControlPanel } from "./ExamControlPanel.js";
-import { HelpQueuePanel } from "./HelpQueuePanel.js";
+import { HelpCountBadge, HelpQueuePanel, useHelpQueue } from "./HelpQueuePanel.js";
 import { OralExamPanel } from "./OralExamPanel.js";
 import "./control.css";
 
@@ -157,6 +157,8 @@ async function isSignInOver(res: Response): Promise<boolean> {
   // Another account that signed in in another tab has taken over the cookie, but not the token.
   return res.status === 403 ? code === "csrf_invalid" : code !== INVALID_BEAMER_TOKEN;
 }
+
+function ignoreError(): void {}
 
 /** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
 function reportFailure(
@@ -309,7 +311,6 @@ function AccountCockpit({
   };
   const grading = useGradingState();
   const [sessionExpired, setSessionExpired] = useState<boolean>(false);
-  const [openHelpCount, setOpenHelpCount] = useState<number>(0);
   // The open editor survives switching tabs or courses, so nothing typed gets lost.
   const [editing, setEditing] = useState<{
     readonly assignmentId: string;
@@ -527,31 +528,14 @@ function AccountCockpit({
     [apiFetch],
   );
 
-  const loadOpenHelpCount = useCallback(
-    async (courseId: string) => {
-      if (courseId.length === 0) {
-        setOpenHelpCount(0);
-        return;
-      }
-      try {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`,
-        );
-        if (!res.ok) {
-          return;
-        }
-        const data = (await res.json()) as {
-          requests?: readonly unknown[];
-        };
-        if (courseId === selectedCourseIdRef.current) {
-          setOpenHelpCount(data.requests?.length ?? 0);
-        }
-      } catch {
-        // Ignore transient background count errors
-      }
-    },
-    [apiFetch],
-  );
+  const helpQueue = useHelpQueue({
+    courseId: principal !== null ? selectedCourseId : "",
+    sessionExpired,
+    apiFetch,
+    // Elsewhere a failure may not cover other messages; the next attempt follows in seconds.
+    onError: tab === "help" ? setErrorMsg : ignoreError,
+  });
+  const openHelpCount = helpQueue.count ?? 0;
 
   const loadBugClusters = useCallback(async () => {
     const res = await apiFetch(`${OIDE_API_PREFIX}/cockpit/bug-clusters`);
@@ -753,16 +737,14 @@ function AccountCockpit({
   useEffect(() => {
     if (principal === null || selectedCourseId.length === 0) {
       setAssignments([]);
-      setOpenHelpCount(0);
       return;
     }
-    void loadOpenHelpCount(selectedCourseId);
     return reportFailure(
       loadAssignments(selectedCourseId),
       "Fehler beim Laden der Aufgaben",
       setErrorMsg,
     );
-  }, [loadAssignments, loadOpenHelpCount, principal, selectedCourseId]);
+  }, [loadAssignments, principal, selectedCourseId]);
 
   useEffect(() => {
     if (principal === null || tab !== "bugs") {
@@ -1622,24 +1604,12 @@ function AccountCockpit({
                               <span class="oide-ctrl-badge">
                                 {getPresetLabelDe(effectiveAssignment.preset)}
                               </span>
-                              <span
-                                class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
-                              >
-                                {openHelpCount === 0
-                                  ? "Keine offenen Hilferufe"
-                                  : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
-                              </span>
+                              <HelpCountBadge count={helpQueue.count} />
                             </div>
                           </div>
                         ) : (
                           <div class="oide-ctrl-row" style={{ marginTop: "6px" }}>
-                            <span
-                              class={`oide-ctrl-badge${openHelpCount > 0 ? " oide-ctrl-badge--warning" : " oide-ctrl-badge--success"}`}
-                            >
-                              {openHelpCount === 0
-                                ? "Keine offenen Hilferufe"
-                                : `${openHelpCount} offene${openHelpCount === 1 ? "r Hilferuf" : " Hilferufe"}`}
-                            </span>
+                            <HelpCountBadge count={helpQueue.count} />
                           </div>
                         )}
                       </div>
@@ -1990,12 +1960,12 @@ function AccountCockpit({
 
               {tab === "help" ? (
                 <HelpQueuePanel
+                  helpQueue={helpQueue}
                   courses={courses}
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   selectedAssignmentTitle={effectiveAssignment?.title ?? null}
                   onOpenAssignment={() => handleSelectTab("lesson")}
-                  onQueueCountChange={setOpenHelpCount}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
