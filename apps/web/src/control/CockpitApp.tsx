@@ -158,8 +158,6 @@ async function isSignInOver(res: Response): Promise<boolean> {
   return res.status === 403 ? code === "csrf_invalid" : code !== INVALID_BEAMER_TOKEN;
 }
 
-function ignoreError(): void {}
-
 /** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
 function reportFailure(
   loading: Promise<void>,
@@ -532,8 +530,6 @@ function AccountCockpit({
     courseId: principal !== null ? selectedCourseId : "",
     sessionExpired,
     apiFetch,
-    // Elsewhere a failure may not cover other messages; the next attempt follows in seconds.
-    onError: tab === "help" ? setErrorMsg : ignoreError,
   });
   const openHelpCount = helpQueue.count ?? 0;
 

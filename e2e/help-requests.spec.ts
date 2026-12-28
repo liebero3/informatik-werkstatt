@@ -8,8 +8,8 @@ type Headers = Record<string, string>;
 
 // The queue belongs to a course, so the tests take turns; each browser project has its own course.
 // Not the course of year 6: other specs open the first task listed there.
-// They wait for several polls of 5 seconds each, hence the longer timeout.
-test.describe.configure({ mode: "default", timeout: 60_000 });
+// They wait for several polls of 5 seconds each, one even for a hanging answer, hence the longer timeout.
+test.describe.configure({ mode: "default", timeout: 90_000 });
 
 async function signIn(page: Page, role: "teacher" | "student", username: string): Promise<Headers> {
   const res = await page.request.post("/api/v2/auth/dev-login", {
@@ -135,7 +135,7 @@ test("without a connection the hand is not raised, and the request follows by it
   await page.context().setOffline(true);
   await helpBar(page).getByRole("button", { name: "Hand heben" }).click();
   await expect(helpBar(page).getByRole("status")).toContainText("Noch nicht gesendet");
-  await expect(handButton(page, "Nicht gesendet")).toBeVisible();
+  await expect(handButton(page, "Nicht gesendet")).toHaveAttribute("aria-pressed", "false");
   await page.context().setOffline(false);
   await expect(handButton(page, "Hand gehoben")).toBeVisible();
   expect(await readQueue()).toHaveLength(1);
@@ -215,6 +215,11 @@ test("the cockpit counts requests in every tab and in the window title", async (
   await page.getByRole("tab", { name: "Hilfe" }).click();
   const failure = page.getByText("Live-Hilfe-Queue konnte nicht geladen werden");
   await expect(failure).toBeVisible();
+  await page.getByRole("tab", { name: "Unterricht" }).click();
+  await expect(page.getByText("Hilferufe gerade nicht bekannt")).toBeVisible();
+  await expect(failure).toHaveCount(0);
+  await page.getByRole("tab", { name: "Hilfe" }).click();
+  await expect(failure).toBeVisible();
   await page.unroute("**/help-requests");
   await expect(page.getByText("Aktuell keine offenen Hilfe-Anfragen in diesem Kurs.")).toBeVisible();
   await expect(failure).toHaveCount(0);
@@ -249,8 +254,21 @@ test("helpers watch a blocks program instead of editing it", async ({ page }) =>
   await expect(program(teacher)).toBeVisible();
   await expect(teacher.getByLabel("Block-Vorlage auswählen")).toBeDisabled();
   await expect(paletteButton(teacher, "gehe")).toHaveCount(0);
+  await teacher.keyboard.press("Control+k");
+  const commands = teacher.getByRole("dialog", { name: "Befehlspalette" });
+  for (const name of [/Manuellen Snapshot speichern/, /Beamer-Schutz aktivieren/]) {
+    await expect(commands.getByRole("option", { name })).toBeDisabled();
+  }
+  await teacher.keyboard.press("Escape");
 
-  // The learner saves, and the helper sees it without doing anything.
+  // The learner saves, and the helper sees it without doing anything, even if one answer never comes.
+  let isHanging = false;
+  await teacher.route(`**/api/v2/workspaces/${workspaceId}`, async (route) => {
+    if (isHanging) {
+      await route.continue();
+    }
+    isHanging = true;
+  });
   const student = await signIn(page, "student", STUDENT);
   const detail = (await (
     await page.request.get(`/api/v2/workspaces/${workspaceId}`, { headers: student })
@@ -278,7 +296,7 @@ test("helpers watch a blocks program instead of editing it", async ({ page }) =>
     },
   });
   expect(saved.status()).toBe(200);
-  await expect(program(teacher)).toContainText("77");
+  await expect(program(teacher)).toContainText("77", { timeout: 30_000 });
   expect(writes).toEqual([]);
   expect(pageErrors).toEqual([]);
   await lowerByApi();

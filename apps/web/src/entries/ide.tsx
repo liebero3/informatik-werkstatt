@@ -159,7 +159,7 @@ import {
   type LoadedWorkshopExports,
 } from "./module-loader.js";
 import { COLLAB_SUPPORTED_MODULES } from "../collab-modules.js";
-import { usePolling } from "../use-polling.js";
+import { POLL_REQUEST_TIMEOUT_MS, usePolling } from "../use-polling.js";
 import { HELP_HAND_LABELS_DE, HelpHandPanel, useHelpHand } from "./HelpHandPanel.js";
 import { isWatchedWorkspace, lockIfWatched, WatchingNotice } from "./watched-workspace.js";
 import type * as CollabClientModule from "./collab-client.js";
@@ -1894,7 +1894,7 @@ function IdeApp() {
     }
     const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
     const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
-    const res = await apiFetch(filesUrl);
+    const res = await apiFetch(filesUrl, { signal: AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS) });
     if (!res.ok) {
       return;
     }
@@ -4935,7 +4935,7 @@ function IdeApp() {
         labelDe: HELP_HAND_LABELS_DE[helpHand.status],
         icon: <HandIcon size={15} />,
         priority: "secondary",
-        pressed: helpHand.status !== "lowered",
+        pressed: helpHand.status === "open" || helpHand.status === "claimed",
         onClick: () => setHelpPanelOpen((prev) => !prev),
       },
       {
@@ -6719,7 +6719,7 @@ function IdeApp() {
         labelDe: "Manuellen Snapshot speichern",
         group: "action",
         keywords: ["snapshot", "sichern", "speichern", "commit"],
-        disabled: activeWorkspace === null,
+        disabled: activeWorkspace === null || isWatching,
         onSelect: () => void handleCreateSnapshot(),
       },
       {
@@ -6727,6 +6727,7 @@ function IdeApp() {
         labelDe: beamerOptOut ? "Beamer-Schutz deaktivieren" : "Beamer-Schutz aktivieren",
         group: "action",
         keywords: ["beamer", "schutz", "nicht zeigen", "opt-out"],
+        disabled: isWatching,
         onSelect: handleToggleBeamerOptOut,
       },
       {
@@ -6784,6 +6785,7 @@ function IdeApp() {
     isExamMode,
     isNavigationLocked,
     isPracticeHidden,
+    isWatching,
     moduleKind,
     navigateToRoute,
     principal,

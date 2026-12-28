@@ -1,4 +1,5 @@
 import { OIDE_API_PREFIX } from "@oide/contracts";
+import { POLL_REQUEST_TIMEOUT_MS } from "../use-polling.js";
 
 export type HelpTopicTag = "syntax" | "logic" | "pointers" | "sql" | "understanding" | "other";
 
@@ -48,7 +49,6 @@ export const LOWERED_HAND: HelpHandState = {
   draft: EMPTY_DRAFT,
 };
 
-const REQUEST_TIMEOUT_MS = 10_000;
 const UNSENT_DE =
   "Noch nicht gesendet. Deine Meldung geht von selbst raus, sobald die Verbindung wieder da ist.";
 const NOT_WITHDRAWN_DE =
@@ -255,7 +255,7 @@ export class HelpHand {
         `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests${path}`,
         {
           method,
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          signal: AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS),
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         },
       );

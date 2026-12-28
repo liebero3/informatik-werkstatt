@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useState } from "preact/hooks";
 import { OIDE_API_PREFIX, type CourseSummary, type ModuleKind } from "@oide/contracts";
 import { CheckIcon, HistoryIcon } from "@oide/ui";
 import { COLLAB_SUPPORTED_MODULES } from "../collab-modules.js";
-import { usePolling } from "../use-polling.js";
+import { POLL_REQUEST_TIMEOUT_MS, usePolling } from "../use-polling.js";
 import { useLoaded, type Loaded } from "./use-loaded.js";
 
 export type HelpTopicTag =
@@ -51,8 +51,6 @@ const TOPIC_LABELS_DE: Readonly<Record<HelpTopicTag, string>> = {
   other: "Sonstiges",
 };
 
-/** A hanging request counts as failed before the next one replaces it. */
-const REQUEST_TIMEOUT_MS = 8_000;
 const FAILURE_DE = "Live-Hilfe-Queue konnte nicht geladen werden";
 
 export interface UseHelpQueueOptions {
@@ -60,55 +58,41 @@ export interface UseHelpQueueOptions {
   readonly courseId: string;
   readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
-  readonly onError: (message: string | null) => void;
 }
 
 /** The help requests of a course, kept up to date in every tab of the cockpit. */
-export function useHelpQueue({
-  courseId,
-  sessionExpired,
-  apiFetch,
-  onError,
-}: UseHelpQueueOptions) {
+export function useHelpQueue({ courseId, sessionExpired, apiFetch }: UseHelpQueueOptions) {
   const [loaded, setLoaded] = useState<Loaded<HelpQueueResponseDto> | null>(null);
-  const [hasFailed, setHasFailed] = useState<boolean>(false);
-  const isFailureShownRef = useRef<boolean>(false);
+  /** The address the last request failed for. */
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const url =
+    courseId.length > 0
+      ? `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`
+      : null;
   const { data, loading, reload, refresh } = useLoaded({
     loaded,
-    setLoaded: useCallback(
-      (next: Loaded<HelpQueueResponseDto>) => {
-        setLoaded(next);
-        setHasFailed(false);
-        if (isFailureShownRef.current) {
-          isFailureShownRef.current = false;
-          onError(null);
-        }
-      },
-      [onError],
-    ),
+    setLoaded: useCallback((next: Loaded<HelpQueueResponseDto>) => {
+      setLoaded(next);
+      setFailedUrl(null);
+    }, []),
     apiFetch: useCallback(
-      (path: string) => apiFetch(path, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }),
+      (path: string) => apiFetch(path, { signal: AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS) }),
       [apiFetch],
     ),
-    url:
-      courseId.length > 0
-        ? `${OIDE_API_PREFIX}/courses/${encodeURIComponent(courseId)}/help-requests`
-        : null,
+    url,
     sessionExpired,
     failureDe: FAILURE_DE,
+    // Only an answer ends a failure, not the next attempt.
     onError: useCallback(
       (message: string | null) => {
-        isFailureShownRef.current = message !== null;
-        if (message === null) {
-          onError(null);
-        } else {
-          setHasFailed(true);
-          onError(FAILURE_DE);
+        if (message !== null) {
+          setFailedUrl(url);
         }
       },
-      [onError],
+      [url],
     ),
   });
+  const hasFailed = url !== null && failedUrl === url;
   usePolling(refresh, courseId.length > 0 && !sessionExpired);
 
   // Nobody can tell whether a queue is still empty while it cannot be loaded.
@@ -131,6 +115,7 @@ export function useHelpQueue({
     queue,
     /** `null`: not known yet. */
     count,
+    hasFailed,
     loading,
     reload,
   };
@@ -166,7 +151,7 @@ export interface HelpQueuePanelProps {
 }
 
 export function HelpQueuePanel({
-  helpQueue: { queue, loading, reload },
+  helpQueue: { queue, hasFailed, loading, reload },
   courses,
   selectedCourseId,
   onSelectCourse,
@@ -275,6 +260,12 @@ export function HelpQueuePanel({
         <div class="oide-ctrl-context-strip">
           <span class="oide-ctrl-context-label">Aktive Aufgabe:</span>
           <span class="oide-ctrl-context-title">{selectedAssignmentTitle}</span>
+        </div>
+      ) : null}
+
+      {hasFailed && !sessionExpired ? (
+        <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
+          <span>{FAILURE_DE}</span>
         </div>
       ) : null}
 
