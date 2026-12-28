@@ -357,8 +357,12 @@ test.describe("Pair work", () => {
       await expect
         .poll(() =>
           caret.first().evaluate((element) => {
+            const line = element.closest(".cm-line");
+            if (line === null) {
+              return null; // Just replaced by the next position.
+            }
             const range = document.createRange();
-            range.selectNodeContents(element.closest(".cm-line")!);
+            range.selectNodeContents(line);
             range.setEndBefore(element);
             return range.toString();
           }),

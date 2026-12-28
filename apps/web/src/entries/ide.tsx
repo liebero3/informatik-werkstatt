@@ -1855,7 +1855,12 @@ function IdeApp() {
       const gone = workspaceFilesRef.current.find((f) => f.id === activeId);
       if (gone !== undefined && active !== null && active.id !== activeId) {
         // Whoever is typing must not go on in the other file without noticing.
-        document.activeElement?.closest<HTMLElement>(".cm-content")?.blur();
+        const editor = document.activeElement?.closest<HTMLElement>(".cm-content");
+        if (editor) {
+          editor.blur();
+          // Safari goes on typing where the selection is, even without the focus.
+          document.getSelection()?.removeAllRanges();
+        }
         setTaskFileNotice(`„${gone.path}“ wurde gelöscht. Jetzt ist „${active.path}“ geöffnet.`);
       }
       workspaceFilesRef.current = files;
