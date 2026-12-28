@@ -1089,7 +1089,7 @@ export class SaveEngine {
           () => request.abort(new Error("File save timed out")),
           SAVE_REQUEST_TIMEOUT_MS + body.length / SLOW_UPLOAD_CHARS_PER_MS,
         );
-        const { csrfToken } = this.authClient.getState();
+        const { csrfToken, principal } = this.authClient.getState();
         let response: Response;
         let parsedBody: unknown;
         try {
@@ -1137,6 +1137,9 @@ export class SaveEngine {
           (await this.authClient.renewCsrfToken(csrfToken).catch(() => false))
         ) {
           continue;
+        }
+        if (response.status === 401) {
+          this.authClient.reportUnauthorized(principal);
         }
 
         if (this.files.get(key) !== state) {

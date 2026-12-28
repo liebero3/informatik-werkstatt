@@ -1,6 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthMeResponse, Principal, TokenExchangeResponse } from "@oide/contracts";
-import { AuthClient, AuthClientError, type AuthState, type FetchLike } from "./auth-client.js";
+import {
+  AuthClient,
+  AuthClientError,
+  isConnectionError,
+  type AuthState,
+  type FetchLike,
+} from "./auth-client.js";
 
 const SAMPLE_PRINCIPAL: Principal = {
   userId: "usr_42",
@@ -184,6 +190,37 @@ describe("AuthClient", () => {
       expect(sent).toEqual(["second"]);
     });
 
+    it("notices another account and sends nothing until the first one is back", async () => {
+      const { session, client } = makeBrowser();
+      await client.fetchMe();
+      const send = vi.fn(async () => new Response(null, { status: 200 }));
+
+      Object.assign(session, { userId: "usr_43", csrfToken: "second" });
+      expect(await client.renewCsrfToken("first")).toBe(false);
+      expect(client.getState()).toMatchObject({
+        sessionEnd: "other_account",
+        principal: { userId: "usr_42" },
+      });
+      expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(401);
+      expect(await client.signInAgain(null)).toBe(false);
+      expect(client.getState().sessionEnd).toBe("other_account");
+      expect(send).not.toHaveBeenCalled();
+
+      Object.assign(session, { userId: "usr_42", csrfToken: "third" });
+      expect(await client.signInAgain(null)).toBe(true);
+      expect(client.getState()).toMatchObject({ sessionEnd: null, csrfToken: "third" });
+      expect((await client.sendWithCurrentCsrfToken(send)).status).toBe(200);
+    });
+
+    it("does not come back when somebody signed out here in the meantime", async () => {
+      const { client } = makeBrowser();
+      await client.fetchMe();
+      const again = client.signInAgain(null);
+      client.clearSession();
+      expect(await again).toBe(false);
+      expect(client.getState().status).toBe("anonymous");
+    });
+
     it("still signs the browser out", async () => {
       const { session, client } = makeBrowser();
       await client.fetchMe();
@@ -286,6 +323,100 @@ describe("AuthClient", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("when the session has ended", () => {
+    const loginOf = (userId: string): TokenExchangeResponse => ({
+      accessToken: `oides_new_token_of_${userId}`,
+      tokenType: "Bearer",
+      expiresAt: "2026-12-28T20:00:00.000Z",
+      principal: { ...SAMPLE_PRINCIPAL, userId },
+    });
+
+    it("keeps the account and takes back only the same one", async () => {
+      const fetchMock = vi.fn<FetchLike>(async () => new Response(null, { status: 204 }));
+      const client = new AuthClient({
+        fetch: fetchMock,
+        initialAccessToken: "oides_ended_token_123456",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+      client.reportUnauthorized(client.getPrincipal());
+      expect(client.getState()).toMatchObject({
+        status: "authenticated",
+        sessionEnd: "expired",
+      });
+
+      // Nobody uses the session of the other account, so it must not stay open.
+      expect(await client.signInAgain(loginOf("usr_43"))).toBe(false);
+      expect(client.getPrincipal()?.userId).toBe("usr_42");
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe("/api/v2/auth/logout");
+      expect(init?.credentials).toBe("omit");
+      expect(new Headers(init?.headers).get("Authorization")).toBe(
+        "Bearer oides_new_token_of_usr_43",
+      );
+
+      const sentBefore = client.getPrincipal();
+      expect(await client.signInAgain(loginOf("usr_42"))).toBe(true);
+      expect(client.getState().sessionEnd).toBeNull();
+      expect(client.getAccessToken()).toBe("oides_new_token_of_usr_42");
+      // A late answer to the old session.
+      client.reportUnauthorized(sentBefore);
+      expect(client.getState().sessionEnd).toBeNull();
+    });
+
+    it("ends its own session without touching the cookie", async () => {
+      const fetchMock = vi.fn<FetchLike>(async () => new Response(null, { status: 204 }));
+      const client = new AuthClient({
+        fetch: fetchMock,
+        initialAccessToken: "oides_own_token_1234567",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+      await client.endOwnSession();
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0]![1]).toMatchObject({ method: "POST", credentials: "omit" });
+      expect(client.getState()).toMatchObject({ status: "authenticated", sessionEnd: "expired" });
+    });
+  });
+
+  describe("during an outage", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("asks again before it gives up", async () => {
+      vi.useFakeTimers();
+      const me = { principal: SAMPLE_PRINCIPAL, protocolVersion: 1, serverTime: "" };
+      const fetchMock = vi
+        .fn<FetchLike>()
+        .mockRejectedValueOnce(new TypeError("network down"))
+        .mockResolvedValueOnce(new Response(null, { status: 502 }))
+        .mockResolvedValueOnce(Response.json(me));
+      const client = new AuthClient({ fetch: fetchMock });
+      const asked = client.fetchMe();
+      await vi.runAllTimersAsync();
+      expect((await asked)?.principal.userId).toBe("usr_42");
+
+      fetchMock.mockRejectedValue(new TypeError("network down"));
+      const code = client.redeemOneTimeCode("code_1234567890123456").catch((err: unknown) => err);
+      await vi.runAllTimersAsync();
+      expect(isConnectionError(await code)).toBe(true);
+      // Nothing is known about the account, so it stays.
+      expect(client.getState().status).toBe("authenticated");
+    });
+
+    it("tells a refused code from a lost connection", async () => {
+      vi.useFakeTimers();
+      const fetchMock = vi
+        .fn<FetchLike>(async () => new Response(null, { status: 401 }))
+        // The server took the code, only the answer got lost.
+        .mockRejectedValueOnce(new TypeError("network down"));
+      const client = new AuthClient({ fetch: fetchMock });
+      const code = client.exchangeOneTimeCode("code_1234567890123456").catch((err: unknown) => err);
+      await vi.runAllTimersAsync();
+      expect(isConnectionError(await code)).toBe(false);
+      expect(client.getState().status).toBe("anonymous");
+    });
   });
 
   it("throws AuthClientError on failed code exchange", async () => {

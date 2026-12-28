@@ -33,6 +33,7 @@ import {
   type HomeSummaryResponse,
   type WorkStatusBadgeMeta,
 } from "./home-start-helpers.js";
+import type { SchoolLoginLink } from "./session-expired.js";
 
 export interface HomeStartViewProps {
   readonly principal: Principal | null;
@@ -40,7 +41,9 @@ export interface HomeStartViewProps {
   readonly devSharedDeviceChecked: boolean;
   readonly devAuthEnabled?: boolean;
   readonly authError: string | null;
-  readonly schoolLoginHref: string;
+  readonly schoolLogin: SchoolLoginLink;
+  /** Nobody can sign in for now, and it is not known whether somebody still is. */
+  readonly isConnectionLost: boolean;
   readonly pendingRouteNotice: string | null;
   /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
   readonly pendingRoutePanel?: ComponentChildren;
@@ -232,7 +235,8 @@ export function HomeStartView({
   devSharedDeviceChecked,
   devAuthEnabled = true,
   authError,
-  schoolLoginHref,
+  schoolLogin,
+  isConnectionLost,
   pendingRouteNotice,
   pendingRoutePanel = null,
   hasPendingDrafts = false,
@@ -764,7 +768,7 @@ export function HomeStartView({
           ))}
         </nav>
 
-        {principal === null ? (
+        {principal === null && isConnectionLost ? null : principal === null ? (
           <section
             aria-label="Anmeldung"
             style={{
@@ -809,7 +813,7 @@ export function HomeStartView({
               }}
             >
               <a
-                href={schoolLoginHref}
+                {...schoolLogin}
                 class="oide-btn oide-btn--primary"
               >
                 Schul-Login (OIDC)

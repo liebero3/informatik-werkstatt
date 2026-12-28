@@ -25,6 +25,8 @@ export interface SchoolLoginOptions {
   readonly returnTo: string;
   /** Nothing stays on a shared device, so a reload signs out there. */
   readonly sharedDevice: boolean;
+  /** Even if the sign-on server still knows somebody, it asks who signs in. */
+  readonly asksWho?: boolean;
   /** Detected by default. */
   readonly inNativeApp?: boolean;
 }
@@ -33,6 +35,9 @@ export function buildSchoolLoginHref(options: SchoolLoginOptions): string {
   const params = new URLSearchParams({ redirectTo: options.returnTo });
   if (options.sharedDevice) {
     params.set("sharedDevice", "true");
+  }
+  if (options.asksWho === true) {
+    params.set("prompt", "login");
   }
   if (options.inNativeApp ?? isInNativeApp()) {
     params.set("mode", "bearer");
@@ -43,6 +48,12 @@ export function buildSchoolLoginHref(options: SchoolLoginOptions): string {
 export const LOGOUT_FAILED_DE =
   "Abmelden hat nicht geklappt. Bitte lade die Seite neu und melde dich noch einmal ab.";
 
+export const LOGIN_FAILED_DE =
+  "Die Anmeldung hat nicht geklappt oder zu lange gedauert. Bitte melde dich noch einmal an.";
+
+export const CONNECTION_LOST_DE =
+  "Keine Verbindung zum Server. Prüfe das WLAN und versuche es noch einmal.";
+
 /** Explains why a school login came back without signing in; `null` if the fragment names no error. */
 export function describeLoginError(fragment: string): string | null {
   const reason = new URLSearchParams(fragment.replace(/^#/, "")).get("login_error");
@@ -51,5 +62,5 @@ export function describeLoginError(fragment: string): string | null {
   }
   return reason === "cancelled"
     ? "Die Anmeldung wurde abgebrochen. Du kannst dich jederzeit neu anmelden."
-    : "Die Anmeldung hat nicht geklappt oder zu lange gedauert. Bitte melde dich noch einmal an.";
+    : LOGIN_FAILED_DE;
 }

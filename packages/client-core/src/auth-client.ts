@@ -18,6 +18,13 @@ export type FetchLike = (
 ) => Promise<Response>;
 
 /**
+ * Why the server takes nothing more from this page although it still shows an account:
+ * - `expired`: the session has ended, by itself or by signing out elsewhere
+ * - `other_account`: somebody else has signed in in this browser; both share the session cookie
+ */
+export type SessionEnd = "expired" | "other_account";
+
+/**
  * Snapshot of the in-memory authentication state.
  * Never persisted by scripts. Only the server may keep a session, in an `HttpOnly` cookie.
  */
@@ -28,6 +35,8 @@ export interface AuthState {
   readonly expiresAt: string | null;
   readonly csrfToken: string | null;
   readonly sharedDevice: boolean;
+  /** Set until the account signs in again; the page keeps its content meanwhile. */
+  readonly sessionEnd: SessionEnd | null;
 }
 
 export type AuthChangeListener = (state: AuthState) => void;
@@ -49,6 +58,8 @@ export interface BuildAuthHeadersOptions {
 const HANDOFF_CODE_BYTES = 24;
 const EXCHANGE_RETRY_DELAY_MS = 1000;
 const LOGOUT_TIMEOUT_MS = 5000;
+/** Waits between the attempts to sign in; each gets up to twice as long. */
+const OUTAGE_RETRY_DELAYS_MS = [1000, 2500] as const;
 
 /**
  * Typed error raised when an authentication HTTP call fails.
@@ -63,6 +74,31 @@ export class AuthClientError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+/** Timeouts, rate limits and server errors say nothing about the request itself. */
+function isOutageStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+/** Whether signing in failed without an answer about the account or the code. */
+export function isConnectionError(error: unknown): boolean {
+  return !(error instanceof AuthClientError) || isOutageStatus(error.status);
+}
+
+/**
+ * Bridges a short outage while signing in. The random part keeps a whole class from asking again at
+ * the same moment.
+ */
+async function retryOutage(send: () => Promise<Response>): Promise<Response> {
+  for (const delayMs of OUTAGE_RETRY_DELAYS_MS) {
+    const response = await send().catch(() => null);
+    if (response !== null && !isOutageStatus(response.status)) {
+      return response;
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs * (1 + Math.random())));
+  }
+  return send();
 }
 
 function normalizeBaseUrl(baseUrl: string | undefined): string {
@@ -89,6 +125,7 @@ export class AuthClient {
   private expiresAt: string | null = null;
   private principal: Principal | null = null;
   private csrfToken: string | null = null;
+  private sessionEnd: SessionEnd | null = null;
 
   constructor(options: AuthClientOptions = {}) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
@@ -110,6 +147,7 @@ export class AuthClient {
       expiresAt: this.expiresAt,
       csrfToken: this.csrfToken,
       sharedDevice: this.principal?.sharedDevice ?? false,
+      sessionEnd: this.sessionEnd,
     };
   }
 
@@ -182,21 +220,30 @@ export class AuthClient {
     code: string,
     deviceKind?: DeviceKind,
   ): Promise<TokenExchangeResponse> {
+    const session = await this.redeemOneTimeCode(code, deviceKind);
+    this.adoptSession(session);
+    return session;
+  }
+
+  /** Like `exchangeOneTimeCode`, but leaves this page as it is. */
+  async redeemOneTimeCode(code: string, deviceKind?: DeviceKind): Promise<TokenExchangeResponse> {
     const payload: TokenExchangeRequest =
       deviceKind !== undefined
         ? { exchangeToken: code, deviceKind }
         : { exchangeToken: code };
 
     const requestExchange = () =>
-      this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/exchange`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        credentials: "omit",
-        body: JSON.stringify(payload),
-      });
+      retryOutage(() =>
+        this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/exchange`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          credentials: "omit",
+          body: JSON.stringify(payload),
+        }),
+      );
 
     let response = await requestExchange();
     if (response.status === 401) {
@@ -213,13 +260,104 @@ export class AuthClient {
       );
     }
 
-    const data = (await response.json()) as TokenExchangeResponse;
-    this.accessToken = data.accessToken;
-    this.expiresAt = data.expiresAt;
-    this.principal = data.principal;
+    return (await response.json()) as TokenExchangeResponse;
+  }
+
+  private adoptSession({ accessToken, expiresAt, principal }: TokenExchangeResponse): void {
+    this.accessToken = accessToken;
+    this.expiresAt = expiresAt;
+    this.principal = principal;
     this.csrfToken = null;
+    this.sessionEnd = null;
     this.notify();
-    return data;
+  }
+
+  /**
+   * Signs this page in with a session from another window, or with the cookie if that is `null`.
+   * A page that already shows an account only takes that account back and returns `false` for any
+   * other, because what is open here belongs to the first one.
+   */
+  async signInAgain(session: TokenExchangeResponse | null): Promise<boolean> {
+    if (session !== null) {
+      if (this.principal !== null && this.principal.userId !== session.principal.userId) {
+        await this.revokeToken(session.accessToken);
+        return false;
+      }
+      this.adoptSession(session);
+      return true;
+    }
+
+    const shownUserId = this.principal?.userId;
+    const response = await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/me`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      credentials: "include",
+    });
+    if (!response.ok) {
+      throw new AuthClientError(
+        `No session to sign in with (HTTP ${response.status})`,
+        response.status,
+        "sign_in_failed",
+      );
+    }
+    const { principal, csrfToken } = (await response.json()) as AuthMeResponse;
+    if (this.principal?.userId !== shownUserId) {
+      // Signed in or out here in the meantime.
+      return false;
+    }
+    if (shownUserId !== undefined && shownUserId !== principal.userId) {
+      this.setSessionEnd("other_account");
+      return false;
+    }
+    this.accessToken = null;
+    this.expiresAt = null;
+    this.principal = principal;
+    this.csrfToken = csrfToken ?? null;
+    this.sessionEnd = null;
+    this.notify();
+    return true;
+  }
+
+  /**
+   * To be called when the server answered `401` to a request that was sent while `sentAs` was signed
+   * in here. A late answer to an earlier session says nothing about the current one.
+   */
+  reportUnauthorized(sentAs: Principal | null): void {
+    if (sentAs !== null && sentAs === this.principal) {
+      this.setSessionEnd("expired");
+    }
+  }
+
+  /**
+   * Ends the session of this page but keeps showing its account, so that unsaved text can still be
+   * signed in for. The cookie may belong to somebody else by now and is left alone.
+   */
+  async endOwnSession(): Promise<void> {
+    const { accessToken, principal } = this;
+    if (principal === null) {
+      return;
+    }
+    this.setSessionEnd("expired");
+    if (accessToken !== null) {
+      await this.revokeToken(accessToken);
+    }
+  }
+
+  /** If this fails, nobody knows the token any more, and the session runs out by itself. */
+  private async revokeToken(accessToken: string): Promise<void> {
+    await this.fetchImpl(`${this.baseUrl}${OIDE_API_PREFIX}/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      credentials: "omit",
+      signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
+    }).catch(() => {});
+  }
+
+  private setSessionEnd(sessionEnd: SessionEnd | null): void {
+    if (this.sessionEnd !== sessionEnd) {
+      this.sessionEnd = sessionEnd;
+      this.notify();
+    }
   }
 
   /**
@@ -227,7 +365,7 @@ export class AuthClient {
    * Returns `null` and clears RAM state on `401` / `403`.
    */
   async fetchMe(): Promise<AuthMeResponse | null> {
-    const response = await this.requestMe();
+    const response = await retryOutage(() => this.requestMe());
 
     if (response.status === 401 || response.status === 403) {
       this.clearSession();
@@ -245,6 +383,7 @@ export class AuthClient {
     const data = (await response.json()) as AuthMeResponse;
     this.principal = data.principal;
     this.csrfToken = data.csrfToken ?? null;
+    this.sessionEnd = null;
     this.notify();
     return data;
   }
@@ -278,22 +417,29 @@ export class AuthClient {
       return false;
     }
     const { principal, csrfToken } = (await response.json()) as AuthMeResponse;
-    if (
-      csrfToken === undefined ||
-      csrfToken === refusedToken ||
-      principal.userId !== this.principal?.userId
-    ) {
+    if (principal.userId !== this.principal?.userId) {
+      if (this.principal !== null) {
+        this.setSessionEnd("other_account");
+      }
       return false;
     }
-    this.csrfToken = csrfToken;
-    return true;
+    const isRenewed = csrfToken !== undefined && csrfToken !== refusedToken;
+    if (isRenewed) {
+      this.csrfToken = csrfToken;
+    }
+    this.setSessionEnd(null);
+    return isRenewed;
   }
 
   /**
    * Sends a request again once if it was refused because of an outdated CSRF token.
-   * `send` has to call `buildAuthHeaders` each time.
+   * `send` has to call `buildAuthHeaders` each time. While the cookie belongs to another account,
+   * nothing is sent: the answer would show here what is not for this one.
    */
   async sendWithCurrentCsrfToken(send: () => Promise<Response>): Promise<Response> {
+    if (this.sessionEnd === "other_account") {
+      return new Response(null, { status: 401 });
+    }
     const { csrfToken } = this;
     const response = await send();
     return response.status === 403 && (await this.renewCsrfToken(csrfToken).catch(() => false))
@@ -398,6 +544,7 @@ export class AuthClient {
     this.expiresAt = null;
     this.principal = null;
     this.csrfToken = null;
+    this.sessionEnd = null;
 
     if (changed) {
       this.notify();

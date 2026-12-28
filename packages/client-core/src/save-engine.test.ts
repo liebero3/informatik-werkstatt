@@ -36,6 +36,52 @@ describe("SaveEngine", () => {
     vi.useRealTimers();
   });
 
+  it("keeps the text of an ended session and saves it after signing in again", async () => {
+    const principal = {
+      userId: "7",
+      schoolId: "1",
+      username: "lena",
+      displayName: "Lena",
+      schoolRole: "student",
+      authMethod: "oidc",
+      sharedDevice: true,
+      deviceKind: "web",
+      sessionScope: { kind: "full" },
+    } as const;
+    const authClient = new AuthClient({
+      initialAccessToken: "oides_ended_token_123456",
+      initialPrincipal: principal,
+    });
+    const engine = new SaveEngine({
+      sharedDevice: true,
+      authClient,
+      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      keepaliveScheduler: new KeepaliveBudgetScheduler({ sendKeepalive: vi.fn() }),
+      fetch: async (_url, init) =>
+        new Headers(init?.headers).get("Authorization") === "Bearer oides_new_token_1234567"
+          ? jsonResponse({
+              outcome: "saved",
+              version: 2,
+              contentSha256: SHA,
+              showcaseOptOut: false,
+            })
+          : new Response(null, { status: 401 }),
+    });
+    engine.registerFile({ workspaceId: "ws", fileId: "1", content: "", version: 1 });
+    engine.markDirty("ws", "1", "typed");
+    expect((await engine.flushAll("ws")).ok).toBe(false);
+    expect(authClient.getState().sessionEnd).toBe("expired");
+
+    await authClient.signInAgain({
+      accessToken: "oides_new_token_1234567",
+      tokenType: "Bearer",
+      expiresAt: "2026-12-29T08:00:00.000Z",
+      principal,
+    });
+    expect((await engine.flushAll("ws")).ok).toBe(true);
+    expect(engine.getFileState("ws", "1")).toMatchObject({ content: "typed", dirty: false });
+  });
+
   it("has nothing pending any more when it reports the last save", async () => {
     const pending: boolean[] = [];
     const engine: SaveEngine = new SaveEngine({

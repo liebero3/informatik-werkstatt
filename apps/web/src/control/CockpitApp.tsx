@@ -13,7 +13,12 @@ import {
   type RealtimeEvent,
   type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient, FetchSSEClient, NativeHostAdapter } from "@oide/client-core";
+import {
+  AuthClient,
+  FetchSSEClient,
+  NativeHostAdapter,
+  isConnectionError,
+} from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -60,7 +65,9 @@ import {
 import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
 import { formatIdeRoute } from "../entries/ide-router.js";
+import { announceCookieLogin, listenToOtherTabs, tellOtherTabs } from "../account-tabs.js";
 import {
+  CONNECTION_LOST_DE,
   buildSchoolLoginHref,
   describeLoginError,
   isInNativeApp,
@@ -208,22 +215,36 @@ export function CockpitApp() {
       }
       return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
     };
-    void findSession()
-      .then((session) => {
-        if (session === null) {
-          showLoginError(hash);
-        }
-      })
-      .catch(() => showLoginError(code !== null ? "#login_error=failed" : hash))
-      .finally(() => setAuthPending(false));
+    const signIn = () => {
+      setAuthPending(true);
+      setSignInMessage(null);
+      void findSession()
+        .then((session) => {
+          if (session === null) {
+            showLoginError(hash);
+          }
+        })
+        .catch((error: unknown) => {
+          if (isConnectionError(error)) {
+            // A reload would not help: the address has lost the one-time code.
+            setSignInMessage({ kind: "error", textDe: CONNECTION_LOST_DE, onRetry: signIn });
+          } else {
+            showLoginError(code !== null ? "#login_error=failed" : hash);
+          }
+        })
+        .finally(() => setAuthPending(false));
+    };
+    signIn();
     return unsubscribe;
   }, [authClient]);
 
   useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+  useEffect(() => announceCookieLogin(authClient), [authClient]);
 
   const handleLogout = () => {
     // A reload may find a session in the cookie that is still to be ended.
     window.history.replaceState(null, "");
+    tellOtherTabs({ kind: "signed-out", isWipe: false });
     // The iPad app still keeps the token of the IDE for saving in the background.
     new NativeHostAdapter().setAuthToken(null);
     void authClient.logout().then(
@@ -253,6 +274,7 @@ export function CockpitApp() {
 interface SignInMessage {
   readonly kind: "notice" | "error";
   readonly textDe: string;
+  readonly onRetry?: () => void;
 }
 
 interface AccountCockpitProps {
@@ -814,9 +836,34 @@ function AccountCockpit({
     setMoreMenuOpen(false);
   }, []);
 
+  const hasUnsavedInput = () => editorDirtyRef.current || grading.hasDrafts;
+  // Somebody signed out in another tab. Unsaved input waits for its account, unless the device is
+  // for everybody.
+  const followSignOutRef = useRef<() => void>(() => {});
+  followSignOutRef.current = () => {
+    if (principal === null) {
+      return;
+    }
+    void authClient.endOwnSession();
+    if (sharedDeviceChecked || !hasUnsavedInput()) {
+      authClient.clearSession();
+    } else {
+      setSessionExpired(true);
+    }
+  };
+  useEffect(
+    () =>
+      listenToOtherTabs((message) => {
+        if (message.kind === "signed-out") {
+          followSignOutRef.current();
+        }
+      }),
+    [],
+  );
+
   const confirmAccount = (nextUserId: string) =>
     nextUserId === userId ||
-    !(editorDirtyRef.current || grading.hasDrafts) ||
+    !hasUnsavedInput() ||
     window.confirm(
       "Das ist ein anderes Konto. Deine nicht gespeicherten Eingaben gehen dabei verloren. Trotzdem wechseln?",
     );
@@ -1392,6 +1439,15 @@ function AccountCockpit({
           ) : shownError !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
               <span>{shownError}</span>
+              {errorMsg === null && signInMessage?.onRetry !== undefined ? (
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={signInMessage.onRetry}
+                >
+                  Erneut versuchen
+                </button>
+              ) : null}
             </div>
           ) : null}
 

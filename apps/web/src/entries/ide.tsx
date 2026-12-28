@@ -17,6 +17,7 @@ import {
   type Principal,
   type SchoolRole,
   type ThemeId,
+  type TokenExchangeResponse,
   type UiProfileId,
   type UserUiPreferences,
   type WorkspaceDetail,
@@ -33,6 +34,7 @@ import {
   ReproCaptureService,
   SaveEngine,
   createDirtyJournal,
+  isConnectionError,
   type IndexedDbFactoryLike,
   type KnownPiiIdentifiers,
 } from "@oide/client-core";
@@ -129,8 +131,9 @@ import {
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
 import { canManageCourse } from "../course-permissions.js";
+import { tellOtherTabs } from "../account-tabs.js";
 import {
-  buildSchoolLoginHref,
+  CONNECTION_LOST_DE,
   describeLoginError,
   LOGOUT_FAILED_DE,
   wasSignedInByCode,
@@ -180,6 +183,15 @@ import {
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
 import { useUnloadQuestion } from "./leave-guard.js";
+import {
+  ConnectionLostBanner,
+  LoginWindow,
+  OTHER_ACCOUNT_LOGIN_DE,
+  SessionExpiredBanner,
+  buildSchoolLoginLink,
+  readLoginWindow,
+  useAccountTabs,
+} from "./session-expired.js";
 import {
   SaveConflictPanel,
   findOpenConflict,
@@ -605,6 +617,8 @@ function IdeApp() {
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
   /** Until the first answer about the session, a link to a task shows neither login nor editor. */
   const [authPending, setAuthPending] = useState<boolean>(true);
+  /** Set when the server could not be asked who is signed in; asks again. */
+  const [retrySignIn, setRetrySignIn] = useState<(() => void) | null>(null);
   /** Set while the course of an assignment route lacks that assignment (#182). */
   const [missingAssignment, setMissingAssignment] = useState<MissingAssignment | null>(null);
   /** Bumped to look for a missing assignment again. */
@@ -1045,6 +1059,16 @@ function IdeApp() {
     [],
   );
 
+  const hasAnyPendingFreeDraft = useMemo(() => {
+    void freeDraftRevision;
+    for (const draft of freeDraftsRef.current.values()) {
+      if (draft.dirty) {
+        return true;
+      }
+    }
+    return false;
+  }, [freeDraftRevision]);
+
   const clearAllFreeDrafts = useCallback(() => {
     freeDraftsRef.current.clear();
     setFreeDraftRevision((rev) => rev + 1);
@@ -1305,6 +1329,7 @@ function IdeApp() {
       const prevUserId = lastPrincipalUserIdRef.current;
       if (nextUserId !== null) {
         setWipeHandoverNotice(null);
+        setRetrySignIn(null);
       }
       if (prevUserId !== null && prevUserId !== nextUserId) {
         // What the previous account's link and course role revealed is not for the next one.
@@ -1371,15 +1396,30 @@ function IdeApp() {
         suggestions: parseAssignmentSuggestions(params),
       };
       setUnusableLink(parseUnusableLink(params));
-      void authClient
-        .exchangeOneTimeCode(handoff.code)
-        .catch(() => {
-          // Without a valid code nothing vouches for the rest of the fragment.
-          launchSuggestionsRef.current = null;
-          setUnusableLink(null);
-          setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
-        })
-        .finally(() => setAuthPending(false));
+      const redeemCode = () => {
+        setAuthPending(true);
+        void authClient
+          .exchangeOneTimeCode(handoff.code)
+          .catch((error: unknown) => {
+            if (isConnectionError(error)) {
+              setRetrySignIn(() => redeemCode);
+              return;
+            }
+            setRetrySignIn(null);
+            // Without a valid code nothing vouches for the rest of the fragment.
+            launchSuggestionsRef.current = null;
+            setUnusableLink(null);
+            setAuthError(
+              `Einmal-Anmeldecode ungültig oder abgelaufen. ${
+                cameFromLms()
+                  ? "Öffne die Aufgabe bitte neu aus Moodle."
+                  : "Bitte melde dich noch einmal an."
+              }`,
+            );
+          })
+          .finally(() => setAuthPending(false));
+      };
+      redeemCode();
       return unsubscribe;
     }
 
@@ -1394,21 +1434,27 @@ function IdeApp() {
       return unsubscribe;
     }
 
-    void authClient
-      .fetchMe()
-      .then((me) => {
-        if (me === null) {
+    const findSession = () => {
+      setAuthPending(true);
+      void authClient
+        .fetchMe()
+        .then((me) => {
+          setRetrySignIn(null);
+          if (me === null) {
+            setAuthError(loginError);
+          } else if (!me.principal.sharedDevice) {
+            hydratedUserIdRef.current = me.principal.userId;
+            applyHydratedPreferences(me.preferences);
+          }
+        })
+        .catch(() => {
+          // The free workshops remain usable meanwhile.
           setAuthError(loginError);
-        } else if (!me.principal.sharedDevice) {
-          hydratedUserIdRef.current = me.principal.userId;
-          applyHydratedPreferences(me.preferences);
-        }
-      })
-      .catch(() => {
-        // Offline / unauthenticated standalone mode remains usable.
-        setAuthError(loginError);
-      })
-      .finally(() => setAuthPending(false));
+          setRetrySignIn(() => findSession);
+        })
+        .finally(() => setAuthPending(false));
+    };
+    findSession();
     return unsubscribe;
   }, [
     applyHydratedPreferences,
@@ -1424,6 +1470,7 @@ function IdeApp() {
 
   const apiFetch = useCallback(
     (path: string, init: RequestInit = {}) => authClient.sendWithCurrentCsrfToken(async () => {
+      const sentAs = authClient.getPrincipal();
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -1431,11 +1478,15 @@ function IdeApp() {
           ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
         },
       });
-      return fetch(path, {
+      const response = await fetch(path, {
         ...init,
         headers,
         credentials: authClient.getCredentialsMode(),
       });
+      if (response.status === 401) {
+        authClient.reportUnauthorized(sentAs);
+      }
+      return response;
     }),
     [authClient],
   );
@@ -1567,6 +1618,7 @@ function IdeApp() {
         return;
       }
       setCourses(list);
+      setCoursesLoaded(true);
       setSelectedCourseId((prev) =>
         prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
       );
@@ -1577,7 +1629,6 @@ function IdeApp() {
     } finally {
       if (seq === coursesReqSeqRef.current && !loggingOutRef.current) {
         setCoursesLoading(false);
-        setCoursesLoaded(true);
       }
     }
   }, [apiFetch]);
@@ -1760,6 +1811,8 @@ function IdeApp() {
     };
   }, [practiceCatalog, practiceCatalogRetryTick, practiceOpen, route.kind]);
 
+  /** Signing in again after the session has ended is for the same kind of device. */
+  const isSharedLogin = principal !== null ? sharedDevice : devSharedDeviceChecked;
   const handleDevLogin = useCallback(
     async (role: SchoolRole) => {
       setAuthError(null);
@@ -1771,7 +1824,7 @@ function IdeApp() {
           username: role === "teacher" ? "demo-teacher" : "demo-student",
           displayName: role === "teacher" ? "Lehrkraft (Dev)" : "Schüler:in (Dev)",
           role,
-          sharedDevice: devSharedDeviceChecked,
+          sharedDevice: isSharedLogin,
           mode: "bearer",
         }),
       });
@@ -1783,14 +1836,11 @@ function IdeApp() {
         setAuthError(`Dev-Login fehlgeschlagen (HTTP ${res.status})`);
         return;
       }
-      const data = (await res.json()) as {
-        accessToken: string;
-        expiresAt: string;
-      };
-      authClient.setAccessToken(data.accessToken, data.expiresAt);
-      await authClient.fetchMe();
+      if (!(await authClient.signInAgain((await res.json()) as TokenExchangeResponse))) {
+        setAuthError(OTHER_ACCOUNT_LOGIN_DE);
+      }
     },
-    [authClient, devSharedDeviceChecked],
+    [authClient, isSharedLogin],
   );
 
   const applyLoadedWorkspace = useCallback(
@@ -2203,11 +2253,13 @@ function IdeApp() {
         return;
       }
       setRouteStatusNotice(
-        cameFromLms()
-          ? "Du bist hier nicht mehr angemeldet. Öffne die Aufgabe bitte neu aus Moodle."
-          : route.kind === "workspace"
-            ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
-            : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
+        retrySignIn !== null
+          ? CONNECTION_LOST_DE
+          : cameFromLms()
+            ? "Du bist hier nicht mehr angemeldet. Öffne die Aufgabe bitte neu aus Moodle."
+            : route.kind === "workspace"
+              ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
+              : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
       );
       return;
     }
@@ -2267,6 +2319,11 @@ function IdeApp() {
       return;
     }
     closeActiveWorkspace();
+    if (coursesError !== null) {
+      setRouteStatusNotice(
+        "Die Aufgabe konnte nicht geladen werden, weil deine Kurse fehlen. Prüfe die Verbindung und tippe bei den Kursen auf „Erneut versuchen“.",
+      );
+    }
     if (!coursesLoaded) {
       return;
     }
@@ -2359,12 +2416,14 @@ function IdeApp() {
     authPending,
     closeActiveWorkspace,
     courses,
+    coursesError,
     coursesLoaded,
     dirtyJournal,
     principal,
     resetGradeState,
     resetHistoryState,
     resetMissingAssignment,
+    retrySignIn,
     route,
     routeRetryTick,
     saveEngine,
@@ -4372,7 +4431,11 @@ function IdeApp() {
     }
   }, [apiFetch, principal, selectedCourseId]);
 
-  const handleSharedWipe = useCallback(() => {
+  /** `isFollowing`: another tab has signed this browser out, only this page is left to clear. */
+  const handleSharedWipe = useCallback((isFollowing: boolean) => {
+    if (!isFollowing) {
+      tellOtherTabs({ kind: "signed-out", isWipe: true });
+    }
     // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
     loggingOutRef.current = true;
     coursesAbortRef.current?.abort();
@@ -4407,7 +4470,7 @@ function IdeApp() {
       }),
     ])
       .catch(() => {})
-      .then(() => authClient.logout())
+      .then(() => (isFollowing ? authClient.clearSession() : authClient.logout()))
       .then(
         () =>
           setWipeHandoverNotice(
@@ -4456,7 +4519,10 @@ function IdeApp() {
     teardownCollabSession,
   ]);
 
-  const handleLogout = useCallback(() => {
+  const handleLogout = useCallback((isFollowing: boolean) => {
+    if (!isFollowing) {
+      tellOtherTabs({ kind: "signed-out", isWipe: false });
+    }
     // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
     loggingOutRef.current = true;
     coursesAbortRef.current?.abort();
@@ -4503,6 +4569,10 @@ function IdeApp() {
         setTimeout(resolve, 800);
       }),
     ]).finally(() => {
+      if (isFollowing) {
+        authClient.clearSession();
+        return;
+      }
       void authClient.logout().catch(() => setAuthError(LOGOUT_FAILED_DE));
     });
     nativeHost.setAuthToken(null);
@@ -4671,6 +4741,42 @@ function IdeApp() {
     }
   }, [activeWorkspace, openSaveConflicts, saveEngine]);
 
+  /** The person at the other tab is done, but text that could not be saved waits for its account. */
+  const followSignOut = async (isWipe: boolean) => {
+    if (principal === null) {
+      if (isWipe) {
+        handleSharedWipe(true);
+      }
+      return;
+    }
+    const workspaceId = activeWorkspace?.id;
+    await Promise.race([
+      saveEngine.flushAll().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS)),
+    ]);
+    void authClient.endOwnSession();
+    if (sharedDevice) {
+      handleSharedWipe(true);
+    } else if (
+      !hasAnyPendingFreeDraft &&
+      (workspaceId === undefined || !hasTextToDecide(workspaceId))
+    ) {
+      handleLogout(true);
+    }
+  };
+  const sessionEnd = useAccountTabs({
+    authClient,
+    onResumed: () => {
+      setAuthError(null);
+      if (coursesError !== null) {
+        void loadCourses();
+      }
+      setRouteRetryTick((tick) => tick + 1);
+      void handleManualSave();
+    },
+    onSignedOut: (isWipe) => void followSignOut(isWipe),
+    onLoginMessage: setAuthError,
+  });
   const settleSaveConflict = saveConflicts.settle;
   const handleConflictSettled = useCallback(
     (conflict: SaveConflict) => {
@@ -5627,10 +5733,25 @@ function IdeApp() {
   );
 
   const isGuestUser = principal === null;
-  const schoolLoginHref = buildSchoolLoginHref({
+  const schoolLogin = buildSchoolLoginLink({
     returnTo: formatIdeRoute(route),
-    sharedDevice: devSharedDeviceChecked,
+    sharedDevice: isSharedLogin,
+    keepsPageOpen: principal !== null || hasAnyPendingFreeDraft,
+    asksWho: principal !== null,
   });
+  const accountBanner =
+    principal !== null && sessionEnd !== null ? (
+      <SessionExpiredBanner
+        sessionEnd={sessionEnd}
+        principal={principal}
+        loginLink={cameFromLms() || principal.authMethod.startsWith("lti") ? null : schoolLogin}
+        onDevLogin={() =>
+          void handleDevLogin(principal.schoolRole === "student" ? "student" : "teacher")
+        }
+      />
+    ) : principal === null && retrySignIn !== null ? (
+      <ConnectionLostBanner isRetrying={authPending} onRetry={retrySignIn} />
+    ) : null;
   const handleRequestLogin = useCallback(() => {
     navigateToRoute({ kind: "home" }, "push");
   }, [navigateToRoute]);
@@ -6284,7 +6405,7 @@ function IdeApp() {
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
-                onClick={() => leaveWorkspace(handleLogout)}
+                onClick={() => leaveWorkspace(() => handleLogout(false))}
               >
                 Abmelden
               </button>
@@ -6293,7 +6414,7 @@ function IdeApp() {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <a
-              href={schoolLoginHref}
+              {...schoolLogin}
               class="oide-btn oide-btn--primary"
             >
               Schul-Login (OIDC)
@@ -6881,16 +7002,6 @@ function IdeApp() {
     return [{ path: activeFilePath, content: source, isActive: true }];
   }, [activeFile?.id, activeFilePath, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
-  const hasAnyPendingFreeDraft = useMemo(() => {
-    void freeDraftRevision;
-    for (const draft of freeDraftsRef.current.values()) {
-      if (draft.dirty) {
-        return true;
-      }
-    }
-    return false;
-  }, [freeDraftRevision]);
-
   useUnloadQuestion(hasAnyPendingFreeDraft);
 
   const currentFreeDraftDirty = useMemo(() => {
@@ -6947,6 +7058,7 @@ function IdeApp() {
   const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
     isExamMode ||
+    accountBanner !== null ||
     isLeaveBlocked ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
     collabSession !== null ||
@@ -7086,9 +7198,10 @@ function IdeApp() {
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}
           authError={authError}
-          schoolLoginHref={schoolLoginHref}
+          schoolLogin={schoolLogin}
+          isConnectionLost={retrySignIn !== null}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
-          pendingRoutePanel={missingAssignmentPanel ?? unusableLinkPanel}
+          pendingRoutePanel={accountBanner ?? missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           coursesLoading={coursesLoading}
@@ -7144,8 +7257,8 @@ function IdeApp() {
           }}
           onDevSharedDeviceChange={setDevSharedDeviceChecked}
           onDevLogin={(role) => void handleDevLogin(role)}
-          onLogout={handleLogout}
-          onSharedWipe={handleSharedWipe}
+          onLogout={() => handleLogout(false)}
+          onSharedWipe={() => handleSharedWipe(false)}
           onThemeChange={(nextTheme) => {
             setTheme(nextTheme);
             schedulePreferencesSave({ theme: nextTheme });
@@ -7232,6 +7345,7 @@ function IdeApp() {
                   </span>
                 </div>
               ) : null}
+              {accountBanner}
               {isLeaveBlocked ? (
                 <div
                   role="alert"
@@ -7830,7 +7944,7 @@ function IdeApp() {
                 <span role="alert">{authError}</span>
                 <div style={{ display: "inline-flex", gap: "6px" }}>
                   {principal === null ? (
-                    <a href={schoolLoginHref} class="oide-btn oide-btn--primary oide-btn--compact">
+                    <a {...schoolLogin} class="oide-btn oide-btn--primary oide-btn--compact">
                       Erneut anmelden
                     </a>
                   ) : null}
@@ -8330,7 +8444,7 @@ function IdeApp() {
           </>
         }
         onBugReportClick={() => setBugModalOpen(true)}
-        onSharedWipeClick={() => leaveWorkspace(handleSharedWipe)}
+        onSharedWipeClick={() => leaveWorkspace(() => handleSharedWipe(false))}
       />
 
       {practiceModal}
@@ -8591,6 +8705,7 @@ function IdeApp() {
 if (typeof document !== "undefined") {
   const root = document.getElementById("app");
   if (root !== null) {
-    render(<IdeApp />, root);
+    const loginWindow = readLoginWindow(window.location);
+    render(loginWindow !== null ? <LoginWindow {...loginWindow} /> : <IdeApp />, root);
   }
 }
