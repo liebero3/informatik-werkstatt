@@ -26,6 +26,14 @@ describe("messages about files, blocked content and links of the web preview", (
     expect(load("app.js")).toContain("gibt es im Projekt, aber");
   });
 
+  it("explains imports of files that are not JavaScript", () => {
+    expect(load("css/style.css", "script-src-elem")).toBe(
+      "JavaScript kann nur JavaScript-Dateien importieren, nicht „css/style.css“.",
+    );
+    expect(load("app.js", "script-src-elem")).toContain("gibt es im Projekt, aber");
+    expect(load("", "script-src-elem", "")).toBe("Die Datei „./“ gibt es im Projekt nicht.");
+  });
+
   it("explains blocked content", () => {
     expect(load(null, "img-src")).toBe(
       "Inhalte aus dem Internet sind in der Vorschau gesperrt: https://example.org/x.png",

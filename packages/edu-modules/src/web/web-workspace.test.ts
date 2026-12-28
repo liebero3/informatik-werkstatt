@@ -191,6 +191,10 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     expect(jsError.file).toBe("app.js");
     expect(jsError.message).toContain("at app.js:14:5");
     expect(jsError.message).not.toContain("blob:null/");
+    // The colon is part of the file name here, not the end of a protocol.
+    const colon = { "data:text/javascript,x": "teil1:app.js" };
+    expect(mapSandboxConsoleSource("teil1:app.js", 1, "x", colon, "index.html").file).toBe("teil1:app.js");
+    expect(mapSandboxConsoleSource("chrome:app.js", 1, "x", colon, "index.html").file).toBe("");
 
     const inlineHtmlError = mapSandboxConsoleSource(
       "about:srcdoc",

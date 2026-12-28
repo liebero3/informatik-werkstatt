@@ -623,20 +623,25 @@ test("Web: missing files and blocked content are explained and disappear once co
     page,
     `<!doctype html><html><head><link rel="stylesheet" href="styles.css"></head><body><h1>Titel</h1>
 <img src="https://example.org/bild.png"><script type="module" src="app.js"></script></body></html>`,
-    'import { a } from "./hlife.js";',
+    'import { a } from "./hlife.js";\nimport "./style.css";',
     { "hilfe.js": "export const a = 1;" },
   );
   await showTab(page, "Konsole");
   await expect(output).toContainText("„styles.css“ gibt es im Projekt nicht. Meinst du „style.css“?");
   await expect(output).toContainText("„hlife.js“ gibt es im Projekt nicht. Meinst du „hilfe.js“?");
+  await expect(output).toContainText("nur JavaScript-Dateien importieren, nicht „style.css“");
   await expect(output).toContainText("aus dem Internet sind in der Vorschau gesperrt: https://example.org/bild.png");
 
   // The page is also checked while typing.
   await replaceFile(page, "index.html", '<h1>Titel</h1><img src="logo.png">');
   await expect(output).toContainText("„logo.png“ gibt es im Projekt nicht.");
   await expect(output).not.toContainText("styles.css");
+  const manyImages = [...Array(101)].map((_, nr) => `<img src="bild${nr}.png">`).join("");
+  await replaceFile(page, "index.html", `<h1>Titel</h1>${manyImages}`);
+  await expect(output).toContainText("Ausgaben begrenzt");
   await replaceFile(page, "index.html", "<h1>Titel</h1>");
-  await expect(output).not.toContainText("logo.png");
+  await expect(output).not.toContainText(".png");
+  await expect(output).not.toContainText("Ausgaben begrenzt");
 });
 
 test("Web: pages in folders name the files that they mean, and folder links open index.html", async ({

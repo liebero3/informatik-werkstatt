@@ -322,7 +322,10 @@ export function mapSandboxConsoleSource(
   }
   if (!file && rawFile && rawFile !== "about:srcdoc") {
     const normalized = rawFile.replace(/^\.?\//, "");
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+    if (
+      Object.values(urlMap).includes(normalized) ||
+      !/^[a-z][a-z0-9+.-]*:/i.test(normalized)
+    ) {
       file = normalized;
     }
   }
@@ -724,7 +727,13 @@ export function WebWorkspaceView({
               requestedRunRef.current = null;
             }
           } else {
-            setConsoleEntries((prev) => prev.filter((e) => e.isAboutPage !== true));
+            setConsoleEntries((prev) => {
+              const remaining = prev.filter((e) => e.isAboutPage !== true);
+              if (remaining.length === 0) {
+                setConsoleTruncated(false);
+              }
+              return remaining;
+            });
           }
           return;
         }
@@ -772,6 +781,14 @@ export function WebWorkspaceView({
         }
         const started = startedRenderRef.current;
         const { path } = parsedMsg;
+        // Pupils do not know the addresses that the preview uses for the files of the project.
+        const { message: address } = mapSandboxConsoleSource(
+          "",
+          0,
+          parsedMsg.address,
+          sandboxUrlMapRef.current,
+          "",
+        );
         const shownDoc = started?.doc ?? docRef.current;
         const isLink = parsedMsg.type === "link";
         if (
@@ -790,8 +807,8 @@ export function WebWorkspaceView({
         appendEntry({
           level: isLink ? "warn" : "error",
           message: isLink
-            ? describeDeadLink(parsedMsg, shownDoc.files)
-            : describeLoadProblem(parsedMsg, parsedMsg.directive, shownDoc.files),
+            ? describeDeadLink({ address, path }, shownDoc.files)
+            : describeLoadProblem({ address, path }, parsedMsg.directive, shownDoc.files),
           file: "",
           line: 0,
           col: 0,

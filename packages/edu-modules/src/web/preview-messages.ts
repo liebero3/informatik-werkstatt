@@ -56,9 +56,13 @@ export function describeLoadProblem(
     return `Inhalte aus dem Internet sind in der Vorschau gesperrt: ${address}`;
   }
   if (!files.some((f) => f.path === path)) {
-    return describeMissingFile(path || address, files);
+    return describeMissingFile(path || address || "./", files);
   }
-  return /\.m?js$/i.test(path)
+  const isScript = /\.m?js$/i.test(path);
+  if (!isScript && directive.startsWith("script-src")) {
+    return `JavaScript kann nur JavaScript-Dateien importieren, nicht „${path}“.`;
+  }
+  return isScript
     ? `Die Datei „${path}“ gibt es im Projekt, aber die Vorschau kann sie an dieser Stelle nicht laden. Binde sie direkt in der HTML-Datei ein.`
     : `Die Datei „${path}“ gibt es im Projekt. Die Vorschau findet sie aber nur, wenn ihr Name direkt hinter src= oder href= steht, zum Beispiel src="${address}".`;
 }
