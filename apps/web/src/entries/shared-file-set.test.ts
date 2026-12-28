@@ -89,6 +89,48 @@ describe("SharedFileSet", () => {
     expect(files.get("1")).toMatchObject({ content: "start\nneu\n", version: 2 });
   });
 
+  it("has typed text in the journal at once when the page may be closed", async () => {
+    const files = create({
+      heldFiles: [held("1", "start\n", "start\n")],
+      apiFetch: () => new Promise(() => {}),
+    });
+    files.setText("1", "start\nwaehrend\n");
+    void files.flush();
+    expect(await journal.listForWorkspace("ws")).toMatchObject([{ content: "start\nwaehrend\n" }]);
+    files.start([file("1", server.text)], null);
+    files.setText("1", "start\nwaehrend\ndanach\n");
+    void files.flush();
+    expect(await journal.listForWorkspace("ws")).toMatchObject([
+      { content: "start\nwaehrend\ndanach\n" },
+    ]);
+    files.close();
+  });
+
+  it.each(["<html>Bitte im WLAN anmelden</html>", "{}"])(
+    "does not take a page of the network for the answer of the server: %s",
+    async (page) => {
+      let isOnline = false;
+      const online = create();
+      const files = create({
+        apiFetch: async (path, init) =>
+          isOnline ? online["options"].apiFetch(path, init) : new Response(page),
+      });
+      files.start([file("1", server.text)], null);
+      files.setText("1", "start!\n");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(files.state).toBe("retrying");
+      expect(files.get("1")).toMatchObject({ unsent: true, failed: true });
+      expect(await journal.listForWorkspace("ws")).toMatchObject([{ content: "start!\n" }]);
+      await files.catchUpAll();
+      expect(files.get("1")).toMatchObject({ unsent: true });
+
+      isOnline = true;
+      await files.flush();
+      expect(server.text).toBe("start!\n");
+      expect(files.state).toBe("synced");
+    },
+  );
+
   it("sends a long pasted text and hundreds of waiting updates in parts", async () => {
     const files = create();
     files.start([file("1", server.text)], null);

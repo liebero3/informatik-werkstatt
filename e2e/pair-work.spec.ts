@@ -613,6 +613,39 @@ test.describe("Pair work", () => {
     expect(await task.savedText()).toBe(START);
   });
 
+  for (const [kind, path] of [
+    ["java", "Main.java"],
+    ["web", "index.html"],
+  ] as const) {
+    test(`whoever only watches cannot add, delete or restore files (${kind})`, async ({ page }) => {
+      const task = await createTask(page, kind, [
+        { path, content: START },
+        { path: `Zweite.${path.split(".")[1]}`, content: START },
+      ]);
+      await open(page, task, "Schüler", "?collab=join");
+      await expectSynced(page);
+      const fileActions = page.getByRole("button", {
+        name: /^\+ (Neue )?Datei$| (umbenennen|löschen)$/,
+      });
+      await expect(fileActions).not.toHaveCount(0);
+      await page.keyboard.press("Control+K");
+      await page.getByRole("combobox", { name: "Befehl suchen" }).fill("Verlauf");
+      await page.getByRole("option", { name: "Verlauf / Snapshots öffnen" }).click();
+      const history = page.getByRole("dialog", { name: /Verlauf/ });
+      await expect(history).toBeVisible();
+      await expect(history.getByText("Nur lesend")).toHaveCount(0);
+      await history.getByRole("button", { name: "Verlauf schließen" }).click();
+
+      await panel(page).getByRole("button", { name: /wechseln zu Schaut zu/ }).click();
+      await expect(panel(page)).toContainText("Du: Schaut zu");
+      await expect(fileActions).toHaveCount(0);
+      await page.keyboard.press("Control+K");
+      await page.getByRole("combobox", { name: "Befehl suchen" }).fill("Verlauf");
+      await page.getByRole("option", { name: "Verlauf / Snapshots öffnen" }).click();
+      await expect(history.getByText("Nur lesend")).toBeVisible();
+    });
+  }
+
   test("switching files while the partner types never mixes their texts", async ({
     page: child,
     browser,

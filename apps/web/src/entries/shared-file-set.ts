@@ -255,13 +255,11 @@ export class SharedFileSet implements SharedFiles {
   }
 
   async flush(): Promise<void> {
+    for (const entry of this.entries.values()) {
+      this.keepInJournal(entry);
+    }
     await this.started.promise;
-    await Promise.all(
-      [...this.entries.values()].map((entry) => {
-        this.keepInJournal(entry);
-        return this.send(entry);
-      }),
-    );
+    await Promise.all([...this.entries.values()].map((entry) => this.send(entry)));
   }
 
   get state(): SharedFilesState {
@@ -341,7 +339,7 @@ export class SharedFileSet implements SharedFiles {
           method: "POST",
           body: JSON.stringify({ version, updates }),
         });
-        body = await response.json().catch(() => null);
+        body = await readAnswer(response);
       } catch {
         this.planRetry(entry);
         return;
@@ -426,7 +424,7 @@ export class SharedFileSet implements SharedFiles {
     if (!response.ok || !this.isActive(entry)) {
       return false;
     }
-    const { version, updates, content } = (await response.json()) as CollabFileStateResponse;
+    const { version, updates, content } = (await readAnswer(response)) as CollabFileStateResponse;
     const isReceived = updates !== undefined && tryReceive(document, version, updates);
     if (!isReceived && (version > document.version || version < since)) {
       // The second case: the server had to go back to an older state, e.g. a backup.
@@ -507,14 +505,14 @@ function isShareable(file: WorkspaceFile): boolean {
   return file.readOnly !== true && file.hiddenFromStudents !== true;
 }
 
-function describeEntry({ fileId, held, document, failure }: Entry): SharedFile {
+function describeEntry({ fileId, held, document, failure, isInJournal }: Entry): SharedFile {
   return document === null
     ? {
         fileId,
         content: held.content,
         savedContent: held.savedContent,
         version: held.version,
-        unsent: held.isInJournal === true || held.content !== held.savedContent,
+        unsent: isInJournal || held.content !== held.savedContent,
         failed: false,
       }
     : {
@@ -538,6 +536,15 @@ function tryReceive(
   } catch {
     return false;
   }
+}
+
+/** Throws if something else answered for the server, e.g. the login page of a school network. */
+async function readAnswer(response: Response): Promise<unknown> {
+  const body: unknown = await response.json().catch(() => null);
+  if (response.ok && !Number.isInteger((body as { version?: unknown } | null)?.version)) {
+    throw new Error("Unexpected answer of the server");
+  }
+  return body;
 }
 
 function readConflict(body: unknown):

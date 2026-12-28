@@ -21,7 +21,10 @@ export interface SharedFiles {
   list(): readonly SharedFile[];
   get(fileId: string): SharedFile | undefined;
   setText(fileId: string, content: string): void;
-  /** Sends everything now and resolves when all of it is confirmed or has failed. */
+  /**
+   * Puts unsent text into the journal at once, because the page may be closed, and sends it.
+   * Resolves when all of it is confirmed or has failed.
+   */
   flush(): Promise<void>;
   /** The file is saved alone again, or is gone. */
   remove(fileId: string): void;

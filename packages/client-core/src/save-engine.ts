@@ -732,6 +732,7 @@ export class SaveEngine {
         continue;
       }
       if (
+        !state.inFlight &&
         isHalted(state) &&
         !(options?.retryConflicts === true && state.lastFailureKind === "conflict")
       ) {
@@ -792,6 +793,7 @@ export class SaveEngine {
   async flushPagehide(
     extraItems: readonly KeepaliveItem[] = [],
   ): Promise<KeepaliveFlushResult> {
+    void this.sharedFiles?.flush();
     const items = [...this.buildKeepaliveItems(), ...extraItems];
     const burst = this.keepaliveScheduler.flushPagehide(items);
     this.saveNormally(this.keepaliveScheduler.planPagehide(items).droppedByBudget);

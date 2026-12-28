@@ -2478,6 +2478,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** The server refuses text of somebody with the role „Schaut zu“. */
   const isWatchingPartner = collabSession?.role === "navigator";
+  const canChangeFiles = !isWatching && !isWatchingPartner;
   const handleContentChange = useCallback(
     (nextValue: string) => {
       if (activeWorkspace !== null && activeFile?.readOnly === true) {
@@ -5599,7 +5600,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             {...(activeFile !== null
               ? { files: workspaceFiles, activeFilePath: activeFile.path, onSelectFile: handleSelectJavaFile }
               : {})}
-            {...(activeFile !== null && activeWorkspace?.frozen !== true && !isWatching
+            {...(activeFile !== null && activeWorkspace?.frozen !== true && canChangeFiles
               ? { onCreateFile: handleCreateJavaFile, onDeleteFile: handleDeleteJavaFile }
               : {})}
             theme={theme}
@@ -5675,9 +5676,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           projectFiles={javaProjectFiles}
           activeFilePath={activeFilePath}
           onSelectFile={handleSelectJavaFile}
-          onCreateFile={handleCreateJavaFile}
-          onRenameFile={handleRenameJavaFile}
-          onDeleteFile={handleDeleteJavaFile}
+          {...(canChangeFiles
+            ? {
+                onCreateFile: handleCreateJavaFile,
+                onRenameFile: handleRenameJavaFile,
+                onDeleteFile: handleDeleteJavaFile,
+              }
+            : {})}
           {...(ctx.registerSecondarySlot !== undefined
             ? { onSecondarySlotChange: ctx.registerSecondarySlot }
             : {})}
@@ -5690,7 +5695,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeFile?.readOnly,
     activeFilePath,
     activeWorkspace?.frozen,
-    isWatching,
+    canChangeFiles,
     activeWorkspace?.title,
     config.showVmMetrics,
     consoleOutput,
@@ -8033,7 +8038,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           currentFiles={currentFilesMap}
           workspaceKey={activeWorkspace?.id ?? "none"}
           initialFilePath={activeFilePath}
-          readOnly={isExamMode || activeWorkspace?.frozen === true || isWatching}
+          readOnly={isExamMode || activeWorkspace?.frozen === true || !canChangeFiles}
           restoring={historyRestoring}
           hasUnsavedChanges={
             activeWorkspace !== null

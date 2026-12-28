@@ -1426,6 +1426,46 @@ describe("SaveEngine recovery", () => {
     engine.dispose();
   });
 
+  it("waits for a conflict that is just being tried again", async () => {
+    let answer = Promise.withResolvers<Response>();
+    const { engine } = setupEngine(() => answer.promise);
+    const conflict = () =>
+      jsonResponse(
+        { outcome: "conflict", version: 9, contentSha256: SHA, showcaseOptOut: false },
+        409,
+      );
+    engine.markDirty("ws", "f", "v1");
+    answer.resolve(conflict());
+    await engine.flushAll("ws");
+
+    answer = Promise.withResolvers<Response>();
+    const retry = engine.flushAll("ws", { retryConflicts: true });
+    const isDone = vi.fn();
+    const other = engine.flushAll("ws").then(isDone);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(isDone).not.toHaveBeenCalled();
+    answer.resolve(conflict());
+    await Promise.all([retry, other]);
+    expect(engine.getFileState("ws", "f")?.inFlight).toBe(false);
+    engine.dispose();
+  });
+
+  it("keeps the text of a pair session when the page goes into the background", async () => {
+    const { engine } = setupEngine(async () => new Response("", { status: 500 }));
+    const flush = vi.fn(async () => {});
+    engine.setSharedFiles({
+      workspaceId: "ws",
+      list: () => [],
+      get: () => undefined,
+      setText: () => {},
+      flush,
+      remove: () => {},
+    });
+    await engine.flushPagehide();
+    expect(flush).toHaveBeenCalledOnce();
+    engine.dispose();
+  });
+
   it("reports during a conflict that the file is locked or gone, but keeps the conflict", async () => {
     let isLocked = false;
     const onError = vi.fn();
