@@ -793,6 +793,9 @@ export function CodeEditorCm6({
 
     onEditorReady?.({
       insertText: (text: string) => {
+        if (view.state.readOnly) {
+          return;
+        }
         const clean = normalizeSmartQuotes(text);
         const sel = view.state.selection.main;
         view.dispatch({

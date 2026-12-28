@@ -15,7 +15,7 @@ import {
   type VmRunResult,
   type VmTrap,
 } from "../vm/index.js";
-import { compileToBytecode, type CompiledJavaArtifact } from "./compiler.js";
+import { compileToBytecode, UntranslatableProgramError, type CompiledJavaArtifact } from "./compiler.js";
 import {
   createJavaHostRuntime,
   type JavaDatabasePort,
@@ -166,7 +166,8 @@ export function compileAndRunJava(
     const msg = err instanceof Error ? err.message : String(err);
     return {
       compiled: false,
-      diagnostics: model.diagnostics,
+      diagnostics:
+        err instanceof UntranslatableProgramError ? [...model.diagnostics, err.diagnostic] : model.diagnostics,
       stdout: "",
       stderr: msg,
       exitStatus: "compile_error",

@@ -13,7 +13,7 @@ import {
   type RealtimeEvent,
   type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient, FetchSSEClient } from "@oide/client-core";
+import { AuthClient, FetchSSEClient, NativeHostAdapter } from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -59,6 +59,16 @@ import {
 } from "./assignment-editor-helpers.js";
 import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
+import { formatIdeRoute } from "../entries/ide-router.js";
+import {
+  buildSchoolLoginHref,
+  describeLoginError,
+  isInNativeApp,
+  LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
+} from "../school-login.js";
+import { keepLinksSignedIn } from "../signed-in-links.js";
 import {
   buildAssignmentCanonicalSlug,
   buildCourseCanonicalSlug,
@@ -138,6 +148,16 @@ async function readErrorBody(
   return res.json().catch(() => ({}));
 }
 
+/** Whether the answer shows that this page is not signed in any more. */
+async function isSignInOver(res: Response): Promise<boolean> {
+  if (res.status !== 401 && res.status !== 403) {
+    return false;
+  }
+  const { code } = await readErrorBody(res.clone());
+  // Another account that signed in in another tab has taken over the cookie, but not the token.
+  return res.status === 403 ? code === "csrf_invalid" : code !== INVALID_BEAMER_TOKEN;
+}
+
 /** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
 function reportFailure(
   loading: Promise<void>,
@@ -158,14 +178,59 @@ function reportFailure(
 export function CockpitApp() {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
+  /** Until the first answer about the session, the page does not ask to sign in. */
+  const [authPending, setAuthPending] = useState<boolean>(true);
+  const [signInMessage, setSignInMessage] = useState<SignInMessage | null>(null);
+  /** Outlives signing out, so that the next person at a shared device finds the box ticked. */
+  const [sharedDeviceChecked, setSharedDeviceChecked] = useState<boolean>(false);
 
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
       setPrincipal(state.principal);
+      if (state.principal !== null) {
+        setSignInMessage(null);
+        setSharedDeviceChecked(state.principal.sharedDevice);
+      }
     });
-    void authClient.fetchMe().catch(() => {});
+    const { hash, pathname, search } = window.location;
+    const code = new URLSearchParams(hash.slice(1)).get("code");
+    if (hash.length > 0) {
+      const state: SignInHistoryState | null = code !== null ? { oideCodeLogin: true } : null;
+      window.history.replaceState(state, "", `${pathname}${search}`);
+    }
+    const showLoginError = (fragment: string) => {
+      const textDe = describeLoginError(fragment);
+      setSignInMessage(textDe !== null ? { kind: "error", textDe } : null);
+    };
+    const findSession = async () => {
+      if (code !== null) {
+        return authClient.exchangeOneTimeCode(code);
+      }
+      return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
+    };
+    void findSession()
+      .then((session) => {
+        if (session === null) {
+          showLoginError(hash);
+        }
+      })
+      .catch(() => showLoginError(code !== null ? "#login_error=failed" : hash))
+      .finally(() => setAuthPending(false));
     return unsubscribe;
   }, [authClient]);
+
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+
+  const handleLogout = () => {
+    // A reload may find a session in the cookie that is still to be ended.
+    window.history.replaceState(null, "");
+    // The iPad app still keeps the token of the IDE for saving in the background.
+    new NativeHostAdapter().setAuthToken(null);
+    void authClient.logout().then(
+      () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
+      () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
+    );
+  };
 
   // Every account gets a cockpit of its own, so nothing passes from one to another, not even a late
   // answer. Signing in again to the same account keeps everything.
@@ -174,17 +239,45 @@ export function CockpitApp() {
       key={principal?.userId ?? ""}
       authClient={authClient}
       principal={principal}
+      authPending={authPending}
+      signInMessage={signInMessage}
+      onClearSignInMessage={() => setSignInMessage(null)}
+      sharedDeviceChecked={sharedDeviceChecked}
+      onSharedDeviceChange={setSharedDeviceChecked}
+      onLogout={handleLogout}
     />
   );
+}
+
+/** How signing in or out went, for the sign-in page. */
+interface SignInMessage {
+  readonly kind: "notice" | "error";
+  readonly textDe: string;
 }
 
 interface AccountCockpitProps {
   readonly authClient: AuthClient;
   /** Null: the sign-in page. */
   readonly principal: Principal | null;
+  readonly authPending: boolean;
+  readonly signInMessage: SignInMessage | null;
+  readonly onClearSignInMessage: () => void;
+  /** While somebody is signed in: whether the session is one for a shared device. */
+  readonly sharedDeviceChecked: boolean;
+  readonly onSharedDeviceChange: (checked: boolean) => void;
+  readonly onLogout: () => void;
 }
 
-function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
+function AccountCockpit({
+  authClient,
+  principal,
+  authPending,
+  signInMessage,
+  onClearSignInMessage,
+  sharedDeviceChecked,
+  onSharedDeviceChange,
+  onLogout,
+}: AccountCockpitProps) {
   const userId = principal?.userId ?? null;
   const [tab, setTab] = useState<CockpitTab>("lesson");
   const [notice, setNotice] = useState<string | null>(null);
@@ -351,27 +444,28 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}): Promise<Response> => {
       const sentAs = authClient.getPrincipal();
-      if ((sentAs?.userId ?? null) !== userId) {
-        throw new Error("Hier ist jetzt ein anderes Konto angemeldet.");
-      }
-      const headers = authClient.buildAuthHeaders({
-        includeCsrf: init.method !== undefined && init.method !== "GET",
-        extra: {
-          Accept: "application/json",
-          ...(init.body !== undefined
-            ? { "Content-Type": "application/json" }
-            : {}),
-          ...(init.headers as Record<string, string> | undefined),
-        },
-      });
-      const res = await fetch(path, {
-        ...init,
-        headers,
-        credentials: authClient.getCredentialsMode(),
+      const res = await authClient.sendWithCurrentCsrfToken(async () => {
+        if ((authClient.getPrincipal()?.userId ?? null) !== userId) {
+          throw new Error("Hier ist jetzt ein anderes Konto angemeldet.");
+        }
+        const headers = authClient.buildAuthHeaders({
+          includeCsrf: init.method !== undefined && init.method !== "GET",
+          extra: {
+            Accept: "application/json",
+            ...(init.body !== undefined
+              ? { "Content-Type": "application/json" }
+              : {}),
+            ...(init.headers as Record<string, string> | undefined),
+          },
+        });
+        return fetch(path, {
+          ...init,
+          headers,
+          credentials: authClient.getCredentialsMode(),
+        });
       });
       if (
-        res.status === 401 &&
-        (await readErrorBody(res.clone())).code !== INVALID_BEAMER_TOKEN &&
+        (await isSignInOver(res)) &&
         // A late answer to an earlier sign-in says nothing about the current one.
         authClient.getPrincipal() === sentAs
       ) {
@@ -731,6 +825,7 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
   const handleDevLogin = async (): Promise<string | null> => {
     setErrorMsg(null);
     setNotice(null);
+    onClearSignInMessage();
     return devLogin().catch(
       () => "Dev-Login fehlgeschlagen. Bitte prüfe die Internetverbindung.",
     );
@@ -748,6 +843,7 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
         username: "demo-teacher",
         displayName: "Lehrkraft (Dev)",
         role: "teacher",
+        sharedDevice: sharedDeviceChecked,
         mode: "bearer",
       }),
     });
@@ -886,6 +982,18 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
     setSelectedAssignmentId((prev) => (prev === assignmentId ? "" : prev));
   };
 
+  /** The task in the IDE; it opens in a new tab, so the cockpit stays as it is. */
+  const getIdeHref = (assign: AssignmentSummary | undefined): string => {
+    const course = courses.find((c) => c.id === assign?.courseId);
+    return assign === undefined || course === undefined
+      ? formatIdeRoute({ kind: "home" })
+      : formatIdeRoute({
+          kind: "assignment",
+          courseSlug: course.slug,
+          assignmentSlug: assign.slug,
+        });
+  };
+
   const renderAssignmentRow = (assign: AssignmentSummary) => {
     const isSelected = assign.id === activeAssignmentId;
     return (
@@ -933,7 +1041,10 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
             </button>
           ) : null}
           <a
-            href="/app"
+            href={getIdeHref(assign)}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`${assign.title} in der IDE öffnen`}
             class="oide-btn oide-ctrl-touch-btn oide-ctrl-link-btn"
           >
             <ExpandIcon size={14} />
@@ -1170,7 +1281,13 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
         )
       : null;
 
-  const oidcLoginHref = `${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent("/cockpit")}`;
+  const shownError = errorMsg ?? (signInMessage?.kind === "error" ? signInMessage.textDe : null);
+  const shownNotice = notice ?? (signInMessage?.kind === "notice" ? signInMessage.textDe : null);
+
+  const schoolLoginHref = buildSchoolLoginHref({
+    returnTo: "/cockpit",
+    sharedDevice: sharedDeviceChecked,
+  });
 
   const { primary: primaryNavItems, overflow: overflowNavItems } = useMemo(
     () => partitionCockpitNavItems(viewportWidth),
@@ -1233,16 +1350,18 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
                       return;
                     }
                     resetBeamerState();
-                    void authClient.logout().catch(() => {});
+                    setErrorMsg(null);
+                    setNotice(null);
+                    onLogout();
                   }}
                 >
                   Abmelden
                 </button>
               </>
-            ) : (
+            ) : authPending ? null : (
               <>
                 <a
-                  href={oidcLoginHref}
+                  href={schoolLoginHref}
                   class="oide-btn oide-btn--primary oide-btn--compact oide-ctrl-link-btn"
                 >
                   Schul-Login
@@ -1265,26 +1384,33 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
           {sessionExpired && principal !== null ? (
             <SessionExpiredBanner
               authClient={authClient}
-              loginHref={oidcLoginHref}
+              loginHref={schoolLoginHref}
+              cookieLogin={!sharedDeviceChecked && !isInNativeApp()}
               onDevLogin={handleDevLogin}
               confirmAccount={confirmAccount}
             />
-          ) : errorMsg !== null ? (
+          ) : shownError !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
-              <span>{errorMsg}</span>
+              <span>{shownError}</span>
             </div>
           ) : null}
 
-          {notice !== null ? (
+          {shownNotice !== null ? (
             <div
               role="status"
               class="oide-ctrl-banner oide-ctrl-banner--success"
             >
-              <span>{notice}</span>
+              <span>{shownNotice}</span>
             </div>
           ) : null}
 
-          {principal === null ? (
+          {principal === null && authPending ? (
+            <div class="oide-ctrl-signin-wrap">
+              <p role="status" class="oide-ctrl-signin-desc">
+                Anmeldung wird geprüft…
+              </p>
+            </div>
+          ) : principal === null ? (
             <div class="oide-ctrl-signin-wrap">
               <section
                 class="oide-ctrl-signin-card"
@@ -1301,7 +1427,7 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
                 </div>
                 <div class="oide-ctrl-signin-actions">
                   <a
-                    href={oidcLoginHref}
+                    href={schoolLoginHref}
                     class="oide-btn oide-btn--primary oide-ctrl-link-btn"
                   >
                     Schul-Login (OIDC)
@@ -1313,6 +1439,14 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
                   >
                     Dev-Login (Lehrkraft)
                   </button>
+                  <label class="oide-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={sharedDeviceChecked}
+                      onChange={(e) => onSharedDeviceChange(e.currentTarget.checked)}
+                    />
+                    <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
+                  </label>
                 </div>
               </section>
             </div>
@@ -1574,7 +1708,9 @@ function AccountCockpit({ authClient, principal }: AccountCockpitProps) {
                     {/* Direct classroom actions for IDE, Hilfe, Beamer */}
                     <div class="oide-ctrl-action-row">
                       <a
-                        href="/app"
+                        href={getIdeHref(assignments.find((a) => a.id === activeAssignmentId))}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
                       >
                         <ExpandIcon size={15} />

@@ -207,6 +207,9 @@ const NOT_BOXED = new Set(["1L", "1.5", "1.5f", "true", "'x'"]);
 
 const isMissingType = (argument: string): boolean => /^\(\S+\) null$/.test(argument);
 
+/** Arguments of a primitive type the workshop lacks, with that type. */
+const PRIMITIVE_TYPE_MISSING: Readonly<Record<string, string>> = { "1.5f": "float", "new byte[2]": "byte" };
+
 function accepts(param: string, argument: string): boolean {
   return (
     param === "Object" ||
@@ -310,7 +313,10 @@ function analyzeCalls(calls: readonly Call[]): (Call & { readonly messages: read
     if (report === undefined) throw new Error(`Message outside the calls: ${headline}`);
     // Arguments of a type the workshop lacks have a message of their own.
     const isAboutArgument = report.args.some(
-      (argument) => isMissingType(argument) && headline.startsWith("Die Werkstatt unterstützt ") && headline.includes(`'${argument.slice(1, -6)}' nicht`),
+      (argument) =>
+        headline.startsWith("Die Werkstatt unterstützt ") &&
+        ((isMissingType(argument) && headline.includes(`'${argument.slice(1, -6)}' nicht`)) ||
+          headline.endsWith(` Typ '${PRIMITIVE_TYPE_MISSING[argument]}' nicht.`)),
     );
     if (!isAboutArgument) report.messages.push(`${code} ${headline}`);
   }

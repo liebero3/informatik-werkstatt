@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { SessionService } from "../auth/session-service.js";
-import type { BackendConfig } from "../config.js";
+import { isPublicSecret, type BackendConfig } from "../config.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import { decryptDockSecret, encryptDockSecret, isEncryptedDockSecret } from "./dock-secret.js";
 import { isAllowedPlatformUrl, normalizeIssuer } from "./lti13/lti13-dock.js";
@@ -151,7 +151,7 @@ export function checkSharedSecret(raw: string): string {
 /** Refuses to encrypt with the publicly known development or template value. */
 function requireMasterKey(config: BackendConfig): string {
   const key = config.agentTokenMasterKey;
-  if (key.startsWith("dev-only-insecure") || key.startsWith("CHANGE_ME")) {
+  if (isPublicSecret(key)) {
     throw new PlatformInputError(
       `OIDE_AGENT_TOKEN_MASTER_KEY ist nicht gesetzt. Damit wird das Geheimnis verschlüsselt. Bitte in der .env einen eigenen Wert eintragen (openssl rand -hex 32). ${APPLY_ENV_HINT}`,
     );

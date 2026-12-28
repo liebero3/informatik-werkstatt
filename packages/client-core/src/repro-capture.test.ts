@@ -274,6 +274,38 @@ describe("ReproCaptureService", () => {
     );
   });
 
+  it("still sends and undoes a report after another tab signed in again", async () => {
+    let csrfToken = "first";
+    const authClient = new AuthClient({
+      fetch: async () => Response.json({ principal: { userId: "usr_42" }, csrfToken }),
+    });
+    await authClient.fetchMe();
+    const sentTokens: Array<string | null> = [];
+    const service = new ReproCaptureService({
+      authClient,
+      fetch: async (_url, init) => {
+        const token = new Headers(init?.headers).get("X-CSRF-Token");
+        sentTokens.push(token);
+        return token === csrfToken
+          ? Response.json({ publicId: "BR-2026-0042" })
+          : new Response(null, { status: 403 });
+      },
+    });
+    const request = service.buildRequest({
+      category: "compiler_wrong",
+      env: SAMPLE_ENV,
+      moduleKind: "java",
+      files: [{ path: "A.java", content: "class A {}" }],
+      diagnostics: [],
+    });
+
+    csrfToken = "second";
+    await service.submitReport(request);
+    csrfToken = "third";
+    await service.undoReport("BR-2026-0042", "undo_secret_token_xyz");
+    expect(sentTokens).toEqual(["first", "second", "second", "third"]);
+  });
+
   it("deep-scrubs stageRepro.anchors[].file and blockId before validation", () => {
     const service = new ReproCaptureService();
 

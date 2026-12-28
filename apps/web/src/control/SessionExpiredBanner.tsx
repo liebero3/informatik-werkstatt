@@ -9,6 +9,11 @@ const STILL_SIGNED_OUT_DE =
 export interface SessionExpiredBannerProps {
   readonly authClient: AuthClient;
   readonly loginHref: string;
+  /**
+   * Whether a login in another tab reaches this page through the cookie. Shared devices and the
+   * iPad app keep none.
+   */
+  readonly cookieLogin: boolean;
   /** Resolves to an error message, or null after signing in. */
   readonly onDevLogin: () => Promise<string | null>;
   /** Asks before the unsaved texts of this account give way to another account. */
@@ -22,6 +27,7 @@ export interface SessionExpiredBannerProps {
 export function SessionExpiredBanner({
   authClient,
   loginHref,
+  cookieLogin,
   onDevLogin,
   confirmAccount,
 }: SessionExpiredBannerProps) {
@@ -42,32 +48,40 @@ export function SessionExpiredBanner({
       return;
     }
     authClient.setAccessToken(null);
+    // The cookie signs this page in from now on, also after a reload.
+    window.history.replaceState(null, "");
     await authClient.fetchMe().catch(() => setHint(STILL_SIGNED_OUT_DE));
   };
 
   return (
     <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--warning">
       <span>
-        Deine Anmeldung ist abgelaufen. Deine Eingaben bleiben hier stehen. Melde dich in einem
-        neuen Tab an und tippe danach hier auf „Weiterarbeiten“.
+        Deine Anmeldung ist abgelaufen.{" "}
+        {cookieLogin
+          ? "Deine Eingaben bleiben hier stehen. Melde dich in einem neuen Tab an und tippe danach hier auf „Weiterarbeiten“."
+          : "Deine Eingaben bleiben hier stehen, bis du dich abmeldest. Kopiere sie, melde dich dann ab und wieder an."}
       </span>
       {hint !== null ? <span>{hint}</span> : null}
       <span class="oide-ctrl-row">
-        <a
-          href={loginHref}
-          target="_blank"
-          rel="noopener noreferrer"
-          class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
-        >
-          Schul-Login
-        </a>
-        <button
-          type="button"
-          class="oide-btn oide-ctrl-touch-btn"
-          onClick={() => void handleResume()}
-        >
-          Weiterarbeiten
-        </button>
+        {cookieLogin ? (
+          <>
+            <a
+              href={loginHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="oide-btn oide-btn--primary oide-ctrl-touch-btn oide-ctrl-link-btn"
+            >
+              Schul-Login
+            </a>
+            <button
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              onClick={() => void handleResume()}
+            >
+              Weiterarbeiten
+            </button>
+          </>
+        ) : null}
         <button
           type="button"
           class="oide-btn oide-ctrl-touch-btn"
