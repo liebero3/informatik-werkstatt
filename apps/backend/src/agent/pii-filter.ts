@@ -153,12 +153,17 @@ const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** The parts of an account name such as `max.bauer`. */
 const ACCOUNT_PART_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 const WORD_AT_RE = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/uy;
-/** Between the words of one name: `Anna Bauer`, `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `Lia D'Angelo`. */
+/**
+ * Between the words of one name stand one separator and at most three additions: `Anna Bauer`,
+ * `anna.bauer`, `Bauer, Anna`, `Lea von Berg`, `lea_von_berg`, `Lia D'Angelo`.
+ */
 const NAME_GAP_RE = new RegExp(
-  String.raw`^(?:[\t\p{Zs}]{0,3}[,.]?[\t\p{Zs}]{0,3}|[_-]|\p{Zs}[a-z]['’]` +
-    String.raw`|[\p{Zs}_-](?!(?:und|and)[\p{Zs}_-])(?:(?:${PARTICLES.replaceAll(" ", "|")})[\p{Zs}_-]){1,3})$`,
+  String.raw`^(?:[\t\p{Zs}]{0,3}[,.]?[\t\p{Zs}]{0,3}|[_-])(?!(?:und|and)\P{L})` +
+    String.raw`(?:(?:${PARTICLES.replaceAll(" ", "|")})(?:[\t\p{Zs}]{1,3}|[._-])|\p{L}['’]){0,3}$`,
   "iu",
 );
+/** Longer than any of them. */
+const NAME_GAP_LIMIT = 26;
 /** "A. Bauer", "A., Bauer", "A._Bauer", but not "anna - B.x" */
 const INITIAL_BEFORE_RE =
   /(?<![\p{L}\p{N}]\p{M}*)\p{Lu}\p{M}*\.(?:[\t\p{Zs}]{0,3},?[\t\p{Zs}]{0,3}|[_-])$/u;
@@ -918,7 +923,7 @@ function personsBeside(
     for (let distance = 1; distance <= 3; distance += 1) {
       const near = names[position + step * (distance - 1)]!;
       const other = names[position + step * distance];
-      const gap = other && text.slice(Math.min(near.end, other.end), Math.max(near.start, other.start)).slice(0, 20);
+      const gap = other && text.slice(Math.min(near.end, other.end), Math.max(near.start, other.start)).slice(0, NAME_GAP_LIMIT);
       if (other === undefined || !NAME_GAP_RE.test(gap!)) {
         break;
       }

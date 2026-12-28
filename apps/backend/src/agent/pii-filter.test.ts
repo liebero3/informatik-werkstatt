@@ -1090,6 +1090,23 @@ describe("pseudonymising submissions", () => {
     expect(show("a.txt", "Konto 1024. 1024.5 und 3.1024")).toBe("Konto person1. 1024.5 und 3.1024");
   });
 
+  it("finds the other half of a name behind every separator and addition", () => {
+    const show = (first: string, last: string, path: string, content: string) => {
+      const file = redactAll([{ path, content }], 1, [person(1, first, last)])[0]!;
+      return `${file.path}: ${file.content}`;
+    };
+    expect(show("Max", "O'Neil", "a.txt", "max_o'neil MAX_O'NEIL max-o’neil max.o'neil MAX, O'NEIL; max, o'neil")).toBe(
+      "a.txt: person1_o'nachname1 PERSON1_O'NACHNAME1 person1-o’nachname1 person1.o'nachname1 PERSON1, O'NACHNAME1; max, o'neil",
+    );
+    expect(show("Max", "O'Neil", "max_o'neil.py", "")).toBe("person1_o'nachname1.py: ");
+    expect(show("Bo", "von Li", "bo.von.li.py", "bo.von.li Bo, von Li; Bo\tvon  Li; bo_von_li; Bo und Li; bo.und.li")).toBe(
+      "person1.von.nachname1.py: person1.von.nachname1 Person1, von Nachname1; Person1\tvon  Nachname1; person1_von_nachname1; Bo und Li; bo.und.li",
+    );
+    expect(show("Max", "von Berg", "a.txt", "max.von.berg MAX, VON BERG; max, von berg; max von und zu berg")).toBe(
+      "a.txt: person1.von.nachname1 PERSON1, VON NACHNAME1; max, von berg; person1 von und zu nachname1",
+    );
+  });
+
   it("does not look for the other half of a name behind somebody else's", () => {
     const names = [["Max", "Lang"], ["Bo", "Li"], ["Anna", "In"], ["Tim", "Min"], ["Lisa", "Is"], ["Ben", "Not"], ["Max-Moritz", "Link"]];
     const people = names.map(([first, last], index) => person(index + 1, first!, last!));
