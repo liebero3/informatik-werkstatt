@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { waitForLayoutSettle } from "./helpers.js";
+import { clickMobileNavTab, waitForLayoutSettle } from "./helpers.js";
 
 const WORKSHOPS = ["java", "python", "sql", "web", "blocks", "automata", "struktogramm"];
 
@@ -35,7 +35,9 @@ async function findLayoutProblems(page: Page): Promise<readonly string[]> {
         }
       }
     }
-    for (const bar of document.querySelectorAll(".oide-toolbar, .oide-pane-header")) {
+    for (const bar of document.querySelectorAll(
+      '.oide-toolbar, .oide-pane-header, .oide-shell-body [role="toolbar"]',
+    )) {
       if (bar.checkVisibility({ visibilityProperty: true }) && bar.scrollHeight > bar.clientHeight) {
         problems.push(`${nameOf(bar)} is ${bar.clientHeight} of ${bar.scrollHeight} px high`);
       }
@@ -65,6 +67,14 @@ test.describe("Bars on small screens", () => {
       });
     }
 
+    test("the bars of the stage are not squeezed in a very low window", async ({ page }) => {
+      await page.setViewportSize({ width: 667, height: 331 });
+      await page.goto("/app/werkstatt/blocks", { waitUntil: "domcontentloaded" });
+      await clickMobileNavTab(page, /Bühne/);
+      await expect(page.getByRole("toolbar", { name: "Bühnen-Werkzeugleiste" })).toBeVisible();
+      await expect.poll(() => findLayoutProblems(page)).toEqual([]);
+    });
+
     test("course task: „Prüfen“ fits next to the other buttons", async ({ page }) => {
       await page.goto(
         `/app/kurs/${encodeURIComponent("2026-27/q1-q2-informatik")}/${encodeURIComponent("q1-lds/b2-queue")}`,
@@ -89,6 +99,11 @@ test.describe("Bars on small screens", () => {
 
         const box = (await moreMenu(page).boundingBox())!;
         expect(box.y + box.height).toBeLessThanOrEqual(height);
+        const dividerHeights = await moreMenu(page)
+          .locator(".oide-menu-divider")
+          .evaluateAll((dividers) => dividers.map((el) => el.getBoundingClientRect().height));
+        expect(dividerHeights.length).toBeGreaterThan(0);
+        expect(Math.min(...dividerHeights)).toBeGreaterThanOrEqual(1);
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.mouse.wheel(0, 2000);
         await expect(

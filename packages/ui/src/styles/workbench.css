@@ -327,6 +327,7 @@
   }
 
   .oide-menu-divider {
+    flex-shrink: 0;
     height: 1px;
     background: var(--oide-border);
     margin: 4px 6px;
@@ -517,7 +518,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 12px;
+    padding: 2px 12px;
     background: var(--oide-surface-raised);
     border-bottom: 1px solid var(--oide-border);
     min-height: 40px;

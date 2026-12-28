@@ -697,7 +697,6 @@ export function StageViewport({
           aria-label="Bühnen-Werkzeuge"
           style={{
             display: "flex",
-            flexShrink: 0,
             flexWrap: "wrap",
             alignItems: "center",
             gap: "6px",
