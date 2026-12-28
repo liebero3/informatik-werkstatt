@@ -1034,6 +1034,40 @@ describe("pseudonymising submissions", () => {
     );
   });
 
+  it("takes the initial behind a comma unless it belongs to the next surname", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Ben", "Schmidt"), person(3, "Bo", "Li"), person(4, "Alex", "von Berg")];
+    for (const [content, shown] of [
+      ["Bauer, A. von 10a", "Nachname1. von 10a"],
+      ["Bauer, A. der Beste", "Nachname1. der Beste"],
+      ["Bauer, A. Ben", "Nachname1. Person2"],
+      ["Bauer, A. von Berg", "Nachname1, Nachname2"],
+      ["Li, B., Li, B", "Nachname2., Nachname2"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("knows every part of double names", () => {
+    const people = [person(1, "Anna-Lena", "Bauer"), person(2, "Tom", "Müller-Schmidt")];
+    for (const [content, shown] of [
+      ["lenabauer annabauer annalenabauer bauerlena", "person1 person1 person1 person1"],
+      ["L. Bauer, A. Bauer", "Nachname1, Nachname1"],
+      ["tomschmidt tommueller MuellerSchmidtTom", "person2 person2 Person2"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("reads double surnames and titles in front of a comma", () => {
+    const show = (display_name: string, content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, [person(1, "", "", { display_name })])[0]!.content;
+    const code = "boolean istKlein = klein < 5; int garcia = 1;";
+    expect(show("Klein-Schmidt, Anna", `${code} A. Klein-Schmidt, anna`)).toBe(`${code} Nachname1-Nachname1, person1`);
+    expect(show("García López, Tim", `${code} T. García López, Tim G.`)).toBe(`${code} Nachname1 Nachname1, Person1.`);
+    expect(show("Dr. Klein, Tim", `${code} Dr. Klein, tim`)).toBe(`${code} Dr. Nachname1, person1`);
+    expect(show("Anna Bauer, Klasse 10b", "anna, Bauer, Klasse")).toBe("person1, Nachname1, Klasse");
+  });
+
   it("reads display names that start with the surname", () => {
     const people = [
       person(1, "", "", { display_name: "Müller, Jürgen" }),

@@ -264,24 +264,23 @@ export class NameIndex {
   }
 
   private addPerson(person: PersonIdentity): void {
-    const displayName = person.display_name
-      .replace(/\([^()]*\)/g, " ")
-      // "Müller, Jürgen"
-      .replace(/^([^,]+),(.+)$/, "$2 $1");
-    const words = lettersIn(displayName).filter((word) => !isAnd(word));
-    const hasTitle = words.length > 0 && TITLES.has(fold(words[0]!));
-    while (words.length > 0 && TITLES.has(fold(words[0]!))) {
-      words.shift();
-    }
+    const [displayName = "", ...more] = person.display_name.replace(/\([^()]*\)/g, " ").split(",");
+    // "García López, Ana", but not "Ana López, Klasse 10b"
+    const firstNames = nameWordsIn(more.join(" "));
+    const isReversed = firstNames.some((word) => word.length > 1 && !isGeneric(word));
+    const words = [...(isReversed ? firstNames : []), ...nameWordsIn(displayName)];
     let given = lettersIn(person.first_name);
     let family = lettersIn(person.last_name);
     const known = new Set([...given, ...family].map(fold));
     // They may be ordinary words, too: "Tim Schüler", "Dev Patel". Those are never replaced alone.
     const others = words.filter((word) => !known.has(fold(word)));
-    if (given.length === 0 && family.length === 0) {
-      // Some logins only send a display name, others only one half of the name.
+    // Some logins only send a display name, others only one half of the name.
+    if (given.length + family.length === 0 && isReversed) {
+      given = [...firstNames];
+      family = words.slice(firstNames.length);
+    } else if (given.length + family.length === 0) {
       // "Frau Klein" only has a surname.
-      const hasFamily = words.length > 1 || hasTitle;
+      const hasFamily = words.length > 1 || TITLES.has(fold(lettersIn(displayName)[0] ?? ""));
       given = hasFamily ? words.slice(0, -1) : words;
       family = hasFamily ? words.slice(-1) : [];
     } else if (given.length === 0) {
@@ -296,22 +295,19 @@ export class NameIndex {
     [...withoutParticles(given), given.join("")].forEach((word) => this.addName(person.id, word, "given"));
     [...withoutParticles(family), family.join("")].forEach((word) => this.addName(person.id, word, "family"));
     if (given.length > 0 && family.length > 0) {
-      const [first, all] = [given[0]!, given.join("")];
+      const givenParts = withoutParticles(given);
+      const familyParts = withoutParticles(family);
       // "annaschmidt.py", "SchmidtAnna", "annaberg"; shorter ones may be words ("Al So").
-      for (const last of [
-        family.join(""),
-        withoutParticles(family).join(""),
-      ]) {
-        for (const joined of [first + last, last + first, all + last]) {
-          if (last.length > 1 && joined.length >= 6) {
-            this.addName(person.id, joined, "given");
+      for (const last of [...familyParts, familyParts.join(""), family.join("")]) {
+        for (const first of [...givenParts, given.join("")]) {
+          if (last.length > 1 && first.length + last.length >= 6) {
+            this.addName(person.id, first + last, "given");
+            this.addName(person.id, last + first, "given");
           }
         }
       }
-      for (const word of family) {
-        this.initials.add(`${person.id} given ${fold(word).charAt(0)}`);
-      }
-      this.initials.add(`${person.id} family ${fold(first).charAt(0)}`);
+      family.forEach((word) => this.initials.add(`${person.id} given ${fold(word).charAt(0)}`));
+      givenParts.forEach((word) => this.initials.add(`${person.id} family ${fold(word).charAt(0)}`));
     }
 
     // "Anna A." may be all a course shows of a longer name.
@@ -366,6 +362,13 @@ export class NameIndex {
       }
     }
   }
+}
+
+/** The words of a display name without "und" and without a title in front. */
+function nameWordsIn(text: string): readonly string[] {
+  const words = lettersIn(text).filter((word) => !isAnd(word));
+  const start = words.findIndex((word) => !TITLES.has(fold(word)));
+  return start === -1 ? [] : words.slice(start);
 }
 
 /** "zur Heide" is found by "Heide"; only a surname like "Le" is nothing but a particle. */
@@ -852,12 +855,14 @@ export class SubmissionPseudonymizer {
     let gap = textBetween(text, near, other);
     if (step === 1 && entry.kind === "family" && gap.startsWith(",")) {
       // In "Bauer, A. Schmidt" the A belongs to the next person.
-      const next = words[position + 2];
-      if (
-        next !== undefined &&
-        (next.entries.length > 0 || NAME_PARTICLES.has(fold(next.raw))) &&
-        isInitialGap(textBetween(text, other, next), next)
-      ) {
+      const isOfNext = [2, 3, 4, 5].some((distance) =>
+        words[position + distance]?.entries.some(
+          (next) =>
+            next.kind === "family" &&
+            this.initialBeside(text, words, position + distance, -1, next) === other,
+        ),
+      );
+      if (isOfNext) {
         return undefined;
       }
       gap = gap.slice(1);
@@ -880,30 +885,30 @@ export class SubmissionPseudonymizer {
         : [];
     });
     const isBeside = (entry: NameEntry) => beside.some(({ person }) => person === entry.person);
-    const hasInitial = (entry: NameEntry, comma: boolean) =>
-      ([-1, 1] as const).some((step) => {
-        const initial = this.initialBeside(text, words, position, step, entry);
-        return initial !== undefined && textBetween(text, word, initial).includes(",") === comma;
-      });
-    /** Two letters are too few on their own, but not in "Bo K." and "A. Li". */
+    const initialsOf = (entry: NameEntry) =>
+      ([-1, 1] as const)
+        .map((step) => this.initialBeside(text, words, position, step, entry))
+        .filter((initial) => initial !== undefined)
+        .map((initial) => ({ person: entry.person, comma: textBetween(text, word, initial).includes(",") }));
+    /** Two letters are too few on their own, but not in "Bo K.", "A. Li" and "Li, A.". */
     const isShort = /^\p{Lu}\p{L}$/u.test(word.raw) && !EVERYDAY_WORDS.has(fold(word.raw));
     const candidates = word.entries.filter(
       (entry) =>
         isBeside(entry) ||
         (!isOfAssignment &&
-          (isNameAlone(word, entry, inPath) || (isShort && hasInitial(entry, false)))),
+          (isNameAlone(word, entry, inPath) || (isShort && initialsOf(entry).length > 0))),
     );
+    if (candidates.length < 2) {
+      return candidates[0];
+    }
     // "Martin" may be the first name of one person and the surname of another. Several people may
     // share a first name; without a surname or an initial the owner is the most likely one.
     // "Bauer, Anna" is one person, but in "Ben Bauer, Anna Schmidt" the comma separates two.
-    return (
-      candidates.find((entry) => beside.some(({ person, comma }) => !comma && person === entry.person)) ??
-      candidates.find((entry) => hasInitial(entry, false)) ??
-      candidates.find(isBeside) ??
-      candidates.find((entry) => hasInitial(entry, true)) ??
-      candidates.find((entry) => entry.person === this.ownerId) ??
-      candidates[0]
-    );
+    const evidence = (entry: NameEntry) =>
+      [...beside, ...initialsOf(entry)]
+        .filter(({ person }) => person === entry.person)
+        .reduce((sum, { comma }) => sum + (comma ? 1 : 4), entry.person === this.ownerId ? 0.5 : 0);
+    return candidates.reduce((best, entry) => (evidence(entry) > evidence(best) ? entry : best));
   }
 
   private numberOf(key: string): number {
