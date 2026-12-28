@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
+  isStoredWebProject,
   type AssignmentSummary,
   type CollabHandoverRequestState,
   type CollabParticipant,
@@ -168,6 +169,7 @@ import type {
 } from "./collab-client.js";
 import {
   applyUpdatedWebProjectFiles,
+  beamerOptOutAfterEdit,
   buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
@@ -2395,7 +2397,7 @@ function IdeApp() {
         return;
       }
       setSource(nextValue);
-      setBeamerOptOut(hasModuleOptOut(moduleKind, nextValue));
+      setBeamerOptOut((on) => beamerOptOutAfterEdit(moduleKind, nextValue, on));
 
       if (activeWorkspace !== null && activeFile !== null) {
         setWorkspaceFiles((prev) =>
@@ -3487,7 +3489,9 @@ function IdeApp() {
         setActiveFileId(target.id);
         setActiveFilePath(target.path);
         setSource(target.content);
-        setBeamerOptOut(hasModuleOptOut(moduleKind, target.content));
+        if (moduleKind !== "web") {
+          setBeamerOptOut(hasModuleOptOut(moduleKind, target.content));
+        }
         return;
       }
       const guestTarget = guestJavaFiles.find((f) => f.path === targetPath);
@@ -3521,8 +3525,7 @@ function IdeApp() {
   );
 
   const handleCreateJavaFile = useCallback(
-    async (newPath: string) => {
-      const initialContent = createDefaultJavaClassContent(newPath);
+    async (newPath: string, initialContent = createDefaultJavaClassContent(newPath)) => {
       if (activeWorkspace !== null) {
         const targetWsId = activeWorkspace.id;
         const targetFrozen = activeWorkspace.frozen;
@@ -3537,7 +3540,7 @@ function IdeApp() {
             body: JSON.stringify({
               path: newPath,
               content: initialContent,
-              mimeType: "text/x-java-source",
+              ...(moduleKind === "java" ? { mimeType: "text/x-java-source" } : {}),
             }),
           },
         );
@@ -3576,7 +3579,7 @@ function IdeApp() {
       setSource(initialContent);
       saveFreeDraft("java", initialContent, nextFiles, newPath);
     },
-    [activeWorkspace, addWorkspaceFile, apiFetch, saveEngine, saveFreeDraft],
+    [activeWorkspace, addWorkspaceFile, apiFetch, moduleKind, saveEngine, saveFreeDraft],
   );
 
   const handleRenameJavaFile = useCallback(
@@ -3680,7 +3683,7 @@ function IdeApp() {
         let nextFallback: WorkspaceFile | null = null;
         setWorkspaceFiles((prev) => {
           const remaining = prev.filter((f) => f.id !== target.id);
-          nextFallback = pickInitialFile(remaining, "java");
+          nextFallback = pickInitialFile(remaining, moduleKind);
           return remaining;
         });
         if (activeFileIdRef.current === target.id) {
@@ -3713,7 +3716,7 @@ function IdeApp() {
       }
       saveFreeDraft("java", nextSource, remaining, nextActivePath);
     },
-    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, saveFreeDraft, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
   // Fast Snapshot History & Diff wiring (#70, #125 — immediate summaries, on-demand details, pagination, single-file restore)
@@ -4512,7 +4515,9 @@ function IdeApp() {
     resetDraftConfirmOpen ||
     pendingParsonsHandoff !== null;
   const effectiveEditorFilePath =
-    moduleKind === "web" ? webActiveFilePath : activeFilePath;
+    moduleKind === "web" && (activeFile === null || isStoredWebProject(source))
+      ? webActiveFilePath
+      : activeFilePath;
 
   const handleOpenProjectSearch = useCallback(() => {
     setProjectSearchOpen(true);
@@ -5812,8 +5817,14 @@ function IdeApp() {
         PrimaryView: (ctx) => (
           <WebView
             source={source}
+            {...(activeFile !== null
+              ? { files: workspaceFiles, activeFilePath: activeFile.path, onSelectFile: handleSelectJavaFile }
+              : {})}
+            {...(activeFile !== null && activeWorkspace?.frozen !== true
+              ? { onCreateFile: handleCreateJavaFile, onDeleteFile: handleDeleteJavaFile }
+              : {})}
             theme={theme}
-            sessionKey={workspaceSessionKey}
+            key={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
@@ -5894,6 +5905,7 @@ function IdeApp() {
       InspectorTabs: moduleInspectorTabs,
     };
   }, [
+    activeFile?.path,
     activeFile?.readOnly,
     activeFilePath,
     activeWorkspace?.frozen,
@@ -5929,6 +5941,7 @@ function IdeApp() {
     taskInspectorTab,
     theme,
     workshopLoadError,
+    workspaceFiles,
     workspaceSessionKey,
   ]);
 
@@ -5979,10 +5992,7 @@ function IdeApp() {
     ],
   );
 
-  const replaceBlockedReason = useMemo(
-    () => replaceBlockedReasonDe(moduleKind, source),
-    [moduleKind, source],
-  );
+  const replaceBlockedReason = replaceBlockedReasonDe(moduleKind);
   const canReplaceInProjectSearch =
     replaceBlockedReason === null &&
     !isActiveEditorReadOnly &&
@@ -6014,7 +6024,7 @@ function IdeApp() {
   const handleJumpToProjectSearchMatch = useCallback(
     (match: ProjectSearchMatch) => {
       if (moduleKind === "web") {
-        if (match.path !== webActiveFilePath) {
+        if (match.path !== effectiveEditorFilePath) {
           handleSelectProjectFile(match.path);
           requestAnimationFrame(() => {
             requestAnimationFrame(() => {
@@ -6037,7 +6047,7 @@ function IdeApp() {
       }
       editorApiRef.current?.jumpToPosition(match.line, match.column, { focus: true });
     },
-    [activeFilePath, handleSelectProjectFile, moduleKind, webActiveFilePath],
+    [activeFilePath, effectiveEditorFilePath, handleSelectProjectFile, moduleKind],
   );
 
   const handleApplyProjectSearchFiles = useCallback(
@@ -6052,8 +6062,8 @@ function IdeApp() {
         const nextWebSource = applyUpdatedWebProjectFiles(sourceRef.current, nextFiles);
         if (nextWebSource !== null) {
           handleContentChange(nextWebSource);
+          return;
         }
-        return;
       }
       const nextByPath = new Map<string, SearchableProjectFile>();
       for (const f of nextFiles) {
