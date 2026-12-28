@@ -99,17 +99,22 @@ describe("sandbox-helpers (Zone 4 fail-closed security)", () => {
       isValidSandboxRenderMessage({
         type: "render",
         entryHtml: "./index.html",
+        bridge: "() => {}",
         files: [{ path: "index.html", mimeType: "text/html", content: "<h1>Hi</h1>" }],
       }),
     ).toBe(true);
 
-    expect(isValidSandboxRenderMessage({ type: "render", files: "bad" })).toBe(false);
+    expect(isValidSandboxRenderMessage({ type: "render", bridge: "", files: "bad" })).toBe(false);
     expect(
       isValidSandboxRenderMessage({
         type: "render",
+        bridge: "",
         files: [{ path: "", mimeType: "text/html", content: "" }],
       }),
     ).toBe(false);
+    expect(isValidSandboxRenderMessage({ type: "render", bridge: 1, files: [] })).toBe(false);
+    // An IDE that was opened before an update does not send the bridge.
+    expect(isValidSandboxRenderMessage({ type: "render", files: [] })).toBe(true);
   });
 
   it("escapes '<' as \\u003c when serializing JSON for inline script tags", () => {

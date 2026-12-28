@@ -114,6 +114,31 @@ describe("WebWorkspaceView pure helpers (#106, #123, #100)", () => {
     );
     expect(capped.truncated).toBe(true);
     expect(capped.entries).toHaveLength(1);
+
+    // Errors still appear after the limit for output is reached
+    const { count: _count, ...output } = second.entries[0]!;
+    const withError = appendWebConsoleEntry(capped.entries, { ...output, level: "error" }, 1);
+    expect(withError.truncated).toBe(false);
+    expect(withError.entries.map((e) => e.level)).toEqual(["log", "error"]);
+  });
+
+  it("parses reports about links, files that did not load and the output limit", () => {
+    const report = (level: string, details: object = {}) =>
+      parseSandboxConsoleMessage({ type: "console", runId: 1, level, message: "a.html", ...details });
+    expect(report("limit")).toEqual({ type: "limit", runId: 1 });
+    expect(report("link", { path: "a.html" })).toEqual({
+      type: "link",
+      runId: 1,
+      address: "a.html",
+      path: "a.html",
+    });
+    expect(report("load", { path: null, directive: "img-src" })).toEqual({
+      type: "load",
+      runId: 1,
+      address: "a.html",
+      path: null,
+      directive: "img-src",
+    });
   });
 
   it("explains blocked alert, prompt and confirm calls in German", () => {
