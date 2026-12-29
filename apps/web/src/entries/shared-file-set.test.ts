@@ -39,6 +39,8 @@ describe("SharedFileSet", () => {
   let server: SharedDocument;
   let pushes: { version: number; updates: CollabSerializedUpdate[] }[];
   let status: number;
+  /** Refuses questions for the current state as well. */
+  let stateAnswer: Response | null;
   const journal = new MemoryOnlyDirtyJournal();
 
   const create = (options: Partial<SharedFileSetOptions> = {}) =>
@@ -49,7 +51,7 @@ describe("SharedFileSet", () => {
       rejoin: async () => false,
       apiFetch: async (path, init) => {
         if (path.includes("/state?")) {
-          return json({ version: server.version, content: server.text });
+          return stateAnswer?.clone() ?? json({ version: server.version, content: server.text });
         }
         if (status !== 200) {
           return json({ code: "refused" }, status);
@@ -70,6 +72,7 @@ describe("SharedFileSet", () => {
     server = createServer(1, "start\n");
     pushes = [];
     status = 200;
+    stateAnswer = null;
   });
   afterEach(async () => {
     vi.useRealTimers();
@@ -362,6 +365,62 @@ describe("SharedFileSet", () => {
     expect(files.receive({ fileId: "1", version: 2, updates: [] })).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(files.get("1")).toMatchObject({ content: "lang\n", version: 2, unsent: false });
+  });
+
+  describe("if asking for newer text fails", () => {
+    it.each([
+      ["the server is overloaded", json({ code: "overloaded" }, 503)],
+      ["a network answers with its login page", new Response("<html>")],
+    ])("goes on by itself and sends what is waiting (%s)", async (_name, answer) => {
+      server = createServer(2, "Tipp\nstart\n");
+      stateAnswer = answer;
+      const files = create();
+      files.share([file("1", server.text, 2)], held("1", "start\n", "start\nmeins\n"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(files.state).toBe("retrying");
+      expect(files.get("1")).toMatchObject({ unsent: true, failed: true });
+
+      stateAnswer = null;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(server.text).toBe("Tipp\nstart\nmeins\n");
+      expect(files.state).toBe("synced");
+    });
+
+    it("does not call an old text up to date, but asks again", async () => {
+      const files = create();
+      files.share([file("1", server.text)], alone);
+      server.setText("lang\n");
+      server.receive(2, [server.nextUpdate()]);
+      stateAnswer = json({ code: "overloaded" }, 503);
+      files.receive({ fileId: "1", version: 2, updates: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(files.state).toBe("retrying");
+      // Nothing typed here is in danger.
+      expect(files.get("1")).toMatchObject({ unsent: false, failed: false });
+
+      stateAnswer = null;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(files.state).toBe("synced");
+      expect(files.get("1")).toMatchObject({ content: "lang\n" });
+    });
+
+    it.each(["file_locked", "file_not_found"])(
+      "says so if the text can only be kept as another file (%s)",
+      async (code) => {
+        stateAnswer = json({ code }, 403);
+        const onFilesChanged = vi.fn();
+        const files = create({ onFilesChanged });
+        files.share([file("1", "Tipp\n", 2)], held("1", "start\n", "start\nmeins\n"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(files.state).toBe("refused");
+        expect(files.get("1")).toMatchObject({ unsent: true, failed: true });
+        expect(onFilesChanged).toHaveBeenCalledTimes(1);
+
+        await files.flush();
+        expect(onFilesChanged).toHaveBeenCalledTimes(2);
+        expect(pushes).toEqual([]);
+      },
+    );
   });
 
   it("shares files that are new with the text they have here", async () => {

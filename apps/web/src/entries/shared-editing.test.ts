@@ -540,8 +540,8 @@ class Page {
     await this.join();
     await this.engine.flushAll(this.school.workspaceId);
     await this.refresh();
-    await this.shared?.catchUpAll();
-    await this.engine.flushAll(this.school.workspaceId);
+    // The session has to get there by itself.
+    await expect.poll(() => this.isSaved, { timeout: 10_000, interval: 5 }).toBe(true);
     await this.delivery;
     await this.refreshing;
   }

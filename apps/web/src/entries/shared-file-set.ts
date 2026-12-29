@@ -53,11 +53,12 @@ export interface SharedFileSetOptions {
 interface Entry {
   readonly fileId: string;
   readonly document: SharedDocument;
-  /** Why the last attempt to send has failed; only counts while something is unsent. */
+  /** The server may know something that is missing here. */
+  isBehind: boolean;
+  /** Why the last exchange with the server has failed; only counts while one is needed. */
   problem: "retrying" | "refused" | null;
   attempts: number;
-  sending: Promise<void> | null;
-  catchingUp: Promise<boolean> | null;
+  syncing: Promise<void> | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   /** Pages whose text is part of the unsent text here. */
   formerOrigins: SharedFile["formerOrigins"];
@@ -97,9 +98,9 @@ export class SharedFileSet implements SharedFiles {
     for (const file of serverFiles.filter(isShareable)) {
       const entry = this.entries.get(file.id) ?? this.addEntry(file, readLocal(file.id));
       if (file.version > entry.document.version) {
-        void this.catchUpAndSend(entry);
+        void this.catchUp(entry);
       } else if (entry.document.hasUnsentText) {
-        void this.send(entry);
+        void this.sync(entry);
       }
     }
     this.reportState();
@@ -125,10 +126,10 @@ export class SharedFileSet implements SharedFiles {
           }
         },
       }),
+      isBehind: false,
       problem: null,
       attempts: 0,
-      sending: null,
-      catchingUp: null,
+      syncing: null,
       retryTimer: null,
       formerOrigins: local?.formerOrigins ?? [],
       isInJournal: local?.dirty === true,
@@ -175,17 +176,16 @@ export class SharedFileSet implements SharedFiles {
 
   /** After a break of the connection: asks for what was missed and sends what is waiting. */
   async catchUpAll(): Promise<void> {
-    await Promise.all([...this.entries.values()].map((entry) => this.catchUpAndSend(entry)));
+    await Promise.all([...this.entries.values()].map((entry) => this.catchUp(entry)));
   }
 
-  private async catchUpAndSend(entry: Entry): Promise<void> {
-    if (await this.catchUp(entry)) {
-      void this.send(entry);
-    }
+  private catchUp(entry: Entry): Promise<void> {
+    entry.isBehind = true;
+    return this.sync(entry);
   }
 
   async flush(): Promise<void> {
-    await Promise.all([...this.entries.values()].map((entry) => this.send(entry)));
+    await Promise.all([...this.entries.values()].map((entry) => this.sync(entry)));
   }
 
   get state(): SharedFilesState {
@@ -206,6 +206,7 @@ export class SharedFileSet implements SharedFiles {
     const entry = this.entries.get(fileId);
     if (entry !== undefined) {
       this.entries.delete(fileId);
+      clearRetry(entry);
       this.settle(entry);
       this.reportState();
     }
@@ -225,26 +226,36 @@ export class SharedFileSet implements SharedFiles {
     this.reportState();
     // While a retry is planned, every key would only cause another failure.
     if (entry.retryTimer === null) {
-      void this.send(entry);
+      void this.sync(entry);
     }
   }
 
-  private send(entry: Entry): Promise<void> {
+  /** Fetches and sends until both sides are the same, or until something fails. */
+  private sync(entry: Entry): Promise<void> {
     clearRetry(entry);
-    entry.sending ??= this.sendUpdates(entry).finally(() => {
-      entry.sending = null;
+    entry.syncing ??= this.exchange(entry).finally(() => {
+      entry.syncing = null;
       this.reportState();
     });
-    return entry.sending;
+    return entry.syncing;
   }
 
   private isActive(entry: Entry): boolean {
     return !this.closed && this.entries.get(entry.fileId) === entry;
   }
 
-  private async sendUpdates(entry: Entry): Promise<void> {
+  private async exchange(entry: Entry): Promise<void> {
     const { document } = entry;
-    while (this.isActive(entry) && !this.settleIfConfirmed(entry)) {
+    while (this.isActive(entry)) {
+      if (entry.isBehind) {
+        if (await this.fetchMissed(entry)) {
+          continue;
+        }
+        return;
+      }
+      if (this.settleIfConfirmed(entry)) {
+        return;
+      }
       const { version, clientSeq } = document;
       const update = document.nextUpdate();
       // A page that reads the journal after a crash must know every edit the server may have.
@@ -279,11 +290,8 @@ export class SharedFileSet implements SharedFiles {
         const isUpToDate =
           details?.missedUpdates !== undefined &&
           tryReceive(document, details.serverVersion, details.missedUpdates);
-        if (isUpToDate || (await this.catchUp(entry))) {
-          continue;
-        }
-        this.planRetry(entry);
-        return;
+        entry.isBehind = !isUpToDate;
+        continue;
       }
       const code = (body as { code?: unknown } | null)?.code;
       if (isNoLongerShared(code)) {
@@ -307,7 +315,7 @@ export class SharedFileSet implements SharedFiles {
   }
 
   private planRetry(entry: Entry): void {
-    if (!this.isActive(entry) || this.settleIfConfirmed(entry)) {
+    if (!this.isActive(entry) || (!entry.isBehind && this.settleIfConfirmed(entry))) {
       return;
     }
     entry.problem = "retrying";
@@ -319,34 +327,44 @@ export class SharedFileSet implements SharedFiles {
     // The random part keeps a whole class from sending at the same moment after an outage.
     entry.retryTimer = setTimeout(() => {
       entry.retryTimer = null;
-      void this.send(entry);
+      void this.sync(entry);
     }, limitMs * (0.5 + Math.random() / 2));
   }
 
-  /** Fetches what the server has and we do not know yet. */
-  private catchUp(entry: Entry): Promise<boolean> {
-    entry.catchingUp ??= this.fetchMissed(entry)
-      .catch(() => false)
-      .finally(() => {
-        entry.catchingUp = null;
-      });
-    return entry.catchingUp;
-  }
-
+  /** Fetches what the server has and we do not know yet. `false` if that has failed. */
   private async fetchMissed(entry: Entry): Promise<boolean> {
     const { document } = entry;
     const since = document.version;
-    const response = await this.request(entry, `/state?since=${since}`);
-    const answer = await readAnswer(response);
+    // From here on there may be something newer than the answer.
+    entry.isBehind = false;
+    let response: Response;
+    let answer: unknown;
+    try {
+      response = await this.request(entry, `/state?since=${since}`);
+      answer = await readAnswer(response);
+    } catch {
+      entry.isBehind = true;
+      this.planRetry(entry);
+      return false;
+    }
     if (!this.isActive(entry)) {
       return false;
     }
     if (!response.ok) {
-      if (isNoLongerShared((answer as { code?: unknown } | null)?.code)) {
+      entry.isBehind = true;
+      const isGone = isNoLongerShared((answer as { code?: unknown } | null)?.code);
+      if (isGone && document.hasUnsentText) {
+        entry.problem = "refused";
+      } else {
+        this.planRetry(entry);
+      }
+      if (isGone) {
         this.options.onFilesChanged?.();
       }
       return false;
     }
+    entry.problem = null;
+    entry.attempts = 0;
     const { version, updates, start, content } = answer as CollabFileStateResponse;
     if (start !== undefined) {
       document.recognize(start);
@@ -356,7 +374,6 @@ export class SharedFileSet implements SharedFiles {
       // The second case: the server had to go back to an older state, e.g. a backup.
       document.receiveText(version, content);
     }
-    this.settleIfConfirmed(entry);
     return true;
   }
 
@@ -401,16 +418,18 @@ export class SharedFileSet implements SharedFiles {
     return true;
   }
 
-  /** Nothing is waiting any more. */
+  /** Nothing is waiting to be sent any more. */
   private settle(entry: Entry): void {
-    clearRetry(entry);
     if (entry.isInJournal) {
       void this.options.journal?.delete(this.workspaceId, entry.fileId).catch(() => {});
     }
     entry.isInJournal = false;
     entry.formerOrigins = [];
-    entry.problem = null;
-    entry.attempts = 0;
+    if (!entry.isBehind) {
+      clearRetry(entry);
+      entry.problem = null;
+      entry.attempts = 0;
+    }
   }
 }
 
@@ -432,9 +451,12 @@ function clearRetry(entry: Entry): void {
   }
 }
 
-/** The one rule for the status, for saving and for rescuing: unsent text is never "synced". */
-function readState({ document, problem }: Entry): SharedFilesState {
-  return document.hasUnsentText ? (problem ?? "pending") : "synced";
+/** Unsent text is never "synced", nor is a text that is known to be out of date. */
+function readState({ document, isBehind, problem }: Entry): SharedFilesState {
+  if (problem !== null && (document.hasUnsentText || isBehind)) {
+    return problem;
+  }
+  return document.hasUnsentText ? "pending" : "synced";
 }
 
 /** The authority keeps read-only files and hidden tests out of a session. */
@@ -443,8 +465,7 @@ function isShareable(file: WorkspaceFile): boolean {
 }
 
 function describeEntry(entry: Entry): SharedFile {
-  const { fileId, document, formerOrigins } = entry;
-  const state = readState(entry);
+  const { fileId, document, formerOrigins, problem } = entry;
   return {
     fileId,
     content: document.text,
@@ -452,8 +473,8 @@ function describeEntry(entry: Entry): SharedFile {
     version: document.version,
     clientSeq: document.clientSeq,
     formerOrigins,
-    unsent: state !== "synced",
-    failed: state === "retrying" || state === "refused",
+    unsent: document.hasUnsentText,
+    failed: document.hasUnsentText && problem !== null,
   };
 }
 

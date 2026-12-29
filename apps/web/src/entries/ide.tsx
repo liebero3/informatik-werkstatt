@@ -2510,8 +2510,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       ) {
         return; // Not the text of the others, but an example or a quick fix.
       }
-      setSource(nextValue);
-      setBeamerOptOut((on) => beamerOptOutAfterEdit(moduleKind, nextValue, on));
+      // Until the page is drawn again, this is still about the file that was open before.
+      if ((activeFile?.id ?? null) === activeFileIdRef.current) {
+        setSource(nextValue);
+        setBeamerOptOut((on) => beamerOptOutAfterEdit(moduleKind, nextValue, on));
+      }
 
       if (activeWorkspace !== null && activeFile !== null) {
         changeWorkspaceFiles((files) =>
