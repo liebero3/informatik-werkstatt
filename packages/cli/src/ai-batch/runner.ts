@@ -237,6 +237,12 @@ interface MistakeCluster {
   readonly submissionIds: string[];
 }
 
+/**
+ * `unchanged` has nothing but the starter files, `doneBefore` was done by an earlier run. The others
+ * were left for this run: `changed` ones have been edited in the meantime.
+ */
+type SubmissionState = "unchanged" | "doneBefore" | "open" | "done" | "changed" | "failed";
+
 interface RunInput {
   readonly options: AiBatchOptions;
   readonly werkstatt: WerkstattClient;
@@ -277,11 +283,8 @@ class AiBatchRun {
   #plenum: AiBatchReport["plenum"] = "skipped";
   #stopped: string | null = null;
   #omittedByAiOptOut: number;
-  #unchangedCount: number;
-  #doneBeforeCount: number;
-  #openCount: number;
-  #doneCount = 0;
-  #changedMeanwhile = 0;
+  /** By ID, for the report; without those that are withdrawn or were handed in during the run. */
+  readonly #states: Map<string, SubmissionState>;
   #questionCount: number;
   #answeredGroups = 0;
 
@@ -300,9 +303,11 @@ class AiBatchRun {
     this.#rememberFinished();
     const workedOn = this.#listWorkedOn();
     const open = workedOn.filter(({ submission }) => this.#findFinished(submission) === undefined);
-    this.#unchangedCount = submissions.length - workedOn.length;
-    this.#doneBeforeCount = workedOn.length - open.length;
-    this.#openCount = open.length;
+    this.#states = new Map([
+      ...submissions.map(({ submissionId }) => [submissionId, "unchanged"] as const),
+      ...workedOn.map(({ submission }) => [submission.submissionId, "doneBefore"] as const),
+      ...open.map(({ submission }) => [submission.submissionId, "open"] as const),
+    ]);
     this.#queue = this.#toQuestions(open);
     this.#questionCount = this.#queue.length;
   }
@@ -320,6 +325,22 @@ class AiBatchRun {
         { prepared: prepared.get(submissionId) },
       ]),
     );
+  }
+
+  #countStates(...states: readonly SubmissionState[]): number {
+    return [...this.#states.values()].filter((state) => states.includes(state)).length;
+  }
+
+  /** What was left for this run, whatever has become of it. */
+  get #openCount(): number {
+    return this.#countStates("open", "done", "changed", "failed");
+  }
+
+  #setState(submissionId: string, state: SubmissionState): void {
+    // It may have been withdrawn in the meantime.
+    if (this.#states.has(submissionId)) {
+      this.#states.set(submissionId, state);
+    }
   }
 
   #listWorkedOn(): readonly PreparedSubmission[] {
@@ -362,8 +383,13 @@ class AiBatchRun {
     return this.#report();
   }
 
-  /** Saves the progress without submissions that are deleted or whose learner objects by now. */
+  /** Drops submissions that are deleted or whose learner objects by now, and saves the progress. */
   #forgetWithdrawn(): void {
+    for (const submissionId of this.#states.keys()) {
+      if (!this.#listed.has(submissionId)) {
+        this.#states.delete(submissionId);
+      }
+    }
     this.#input.checkpoint.retainOnly(new Set(this.#listed.keys()));
   }
 
@@ -393,7 +419,7 @@ class AiBatchRun {
     const { context, submissions } = this.#input;
     log(`Aufgabe „${context.title}“ (${context.slug}, Kurs ${context.courseSlug})`);
     log(
-      `${count(submissions.length, "Abgabe", "Abgaben")}: ${this.#unchangedCount} unbearbeitet, ${this.#doneBeforeCount} schon ausgewertet, ${this.#openCount} offen.`,
+      `${count(submissions.length, "Abgabe", "Abgaben")}: ${this.#countStates("unchanged")} unbearbeitet, ${this.#countStates("doneBefore")} schon ausgewertet, ${this.#openCount} offen.`,
     );
     if (this.#openCount > 0) {
       log(`Gleicher Code zählt einmal: ${count(this.#questionCount, "Frage", "Fragen")} an das KI-Modell.`);
@@ -500,18 +526,17 @@ class AiBatchRun {
     const current = groups
       .flatMap((group) => group.members)
       .flatMap(({ submission }) => {
-        const listed = this.#listed.get(submission.submissionId);
-        if (listed?.prepared === undefined) {
-          this.#openCount -= 1;
-          this.#unchangedCount += listed === undefined ? 0 : 1;
+        const { submissionId } = submission;
+        const prepared = this.#listed.get(submissionId)?.prepared;
+        if (prepared === undefined) {
+          this.#setState(submissionId, "unchanged");
           return [];
         }
-        if (this.#findFinished(listed.prepared.submission) !== undefined) {
-          this.#openCount -= 1;
-          this.#doneBeforeCount += 1;
+        if (this.#findFinished(prepared.submission) !== undefined) {
+          this.#setState(submissionId, "doneBefore");
           return [];
         }
-        return listed.prepared;
+        return prepared;
       });
     return this.#toQuestions(current);
   }
@@ -563,6 +588,9 @@ class AiBatchRun {
       this.#newFailuresInARow += 1;
     }
     this.#failures.push({ submissionIds, reason: err.message });
+    for (const submissionId of submissionIds) {
+      this.#setState(submissionId, "failed");
+    }
     checkpoint.noteFailure(submissionIds);
   }
 
@@ -578,7 +606,7 @@ class AiBatchRun {
     this.#options.log(
       [
         `${settled} von ${this.#questionCount} Fragen erledigt`,
-        `${this.#doneCount} von ${this.#openCount} Abgaben fertig`,
+        `${this.#countStates("done")} von ${this.#openCount} Abgaben fertig`,
         ...(this.#failures.length > 0 ? [`${this.#failures.length} fehlgeschlagen`] : []),
         ...(remaining > 0 && this.#answeredGroups > 0
           ? [`noch etwa ${count(minutes, "Minute", "Minuten")}`]
@@ -603,7 +631,6 @@ class AiBatchRun {
       } else if (result.code === "invalid_hint" || result.code === "idempotency_key_reused") {
         throw new RunStoppedError(`Die Werkstatt nimmt einen Hinweis nicht an: ${result.message}`);
       } else if (isWithdrawn(result.code)) {
-        this.#openCount -= 1;
         this.#noteWithdrawal(submissionId, result.code);
         return;
       } else {
@@ -616,14 +643,13 @@ class AiBatchRun {
         contentRevision,
       });
       if (ack.status === "rejected") {
-        this.#openCount -= 1;
         this.#noteWithdrawal(submissionId, ack.code);
         return;
       }
       isChanged = !ack.isCurrent;
     }
     if (isChanged) {
-      this.#changedMeanwhile += 1;
+      this.#setState(submissionId, "changed");
       return;
     }
     checkpoint.finish(submissionId, {
@@ -631,7 +657,7 @@ class AiBatchRun {
       taskRevision: context.revision,
       mistakes: [...new Set(hints.flatMap((hint) => hint.mistake ?? []))],
     });
-    this.#doneCount += 1;
+    this.#setState(submissionId, "done");
     this.#hints.leftOver += (this.#openDrafts.get(submissionId) ?? []).filter(
       (number) => number > hints.length,
     ).length;
@@ -848,6 +874,11 @@ class AiBatchRun {
 
   #report(): AiBatchReport {
     const { context, stateFile, checkpoint } = this.#input;
+    // Those of withdrawn submissions concern nobody any more; the plenum draft names none.
+    const isCounted = (submissionId: string) => this.#states.has(submissionId);
+    const failures = this.#failures
+      .filter(({ submissionIds }) => submissionIds.length === 0 || submissionIds.some(isCounted))
+      .map((failure) => ({ ...failure, submissionIds: failure.submissionIds.filter(isCounted) }));
     return {
       dryRun: this.#options.dryRun,
       redo: this.#options.redo && !checkpoint.isAboutToRestart,
@@ -856,20 +887,20 @@ class AiBatchRun {
       model: this.#model.name,
       stateFile,
       submissions: {
-        total: this.#unchangedCount + this.#doneBeforeCount + this.#openCount,
+        total: this.#states.size,
         omittedByAiOptOut: this.#omittedByAiOptOut,
-        unchanged: this.#unchangedCount,
-        doneBefore: this.#doneBeforeCount,
+        unchanged: this.#countStates("unchanged"),
+        doneBefore: this.#countStates("doneBefore"),
         open: this.#openCount,
-        done: this.#doneCount,
-        changedMeanwhile: this.#changedMeanwhile,
-        failed: this.#failures.reduce((sum, { submissionIds }) => sum + submissionIds.length, 0),
+        done: this.#countStates("done"),
+        changedMeanwhile: this.#countStates("changed"),
+        failed: this.#countStates("failed"),
       },
       questions: this.#questionCount,
       llmRequests: this.#model.requestCount,
       hints: { ...this.#hints },
       plenum: this.#plenum,
-      failures: this.#failures,
+      failures,
       stopped: this.#stopped,
     };
   }
