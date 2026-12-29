@@ -7,6 +7,7 @@ import {
   PixelCanvasEngine,
   PlotEngine,
   StageCommandLimitError,
+  StagePrng,
   TurtleEngine,
   parseGridWorldV1,
   type GridRobot,
@@ -49,6 +50,8 @@ import {
 
 /** Most steps of a run in the workbench, in the debugger and in the grader. */
 export const MAX_STEPS = 5_000_000;
+/** Default deterministic PRNG seed matching `StagePrng` (`@oide/stage/core`). */
+export const DEFAULT_RANDOM_SEED = 0x5eed1234;
 /** The debugger records this many steps; the program then runs on without being recorded. */
 export const MAX_TRACE_FRAMES = 2_000;
 /**
@@ -92,6 +95,8 @@ export interface PythonRunOptions {
   readonly trace?: boolean;
   readonly maxSteps?: number;
   readonly fileName?: string;
+  /** Initial seed for the deterministic `random` module (default: `DEFAULT_RANDOM_SEED`). */
+  readonly randomSeed?: number;
   /** Pre-buffered raw stdin text (lines separated by `\n` or `\r\n`). */
   readonly stdin?: string;
   /** Pre-buffered stdin lines (trailing `\r\n` / `\n` stripped, matching CPython 3). */
@@ -349,6 +354,84 @@ function toIndex(v: PyValue, line: number, context: string): number {
 /** A whole number that may be left out or `None`. */
 function toOptionalIndex(v: PyValue | undefined, line: number, context: string): number | undefined {
   return v === undefined || v.kind === "none" ? undefined : toIndex(v, line, context);
+}
+
+/** Whole number for `random` functions: rejects floats (even `1.0`) with a TypeError diagnostic. */
+function toRandomInt(v: PyValue, line: number, context: string): number {
+  if (v.kind === "int") return v.value;
+  if (v.kind === "bool") return v.value ? 1 : 0;
+  if (v.kind === "float") {
+    throw new PyRuntimeError(
+      `${context} muss eine ganze Zahl sein, keine Kommazahl (${formatPyValue(v, line)}). Ganzzahlig teilst du mit // (TypeError).`,
+      line,
+    );
+  }
+  throw new PyRuntimeError(
+    `${context} erwartet eine ganze Zahl, aber Typ '${pyTypeName(v)}' erhalten (TypeError).`,
+    line,
+  );
+}
+
+function toRandomNumber(v: PyValue, line: number, context: string): number {
+  if (v.kind === "int" || v.kind === "float") return v.value;
+  if (v.kind === "bool") return v.value ? 1 : 0;
+  throw new PyRuntimeError(
+    `${context} erwartet eine Zahl, aber Typ '${pyTypeName(v)}' erhalten (TypeError).`,
+    line,
+  );
+}
+
+function finalizeHash32(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function hashSeedString(tag: number, text: string): number {
+  let h = 0x811c9dc5;
+  h ^= tag;
+  h = Math.imul(h, 0x01000193);
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h ^= code & 0xff;
+    h = Math.imul(h, 0x01000193);
+    h ^= code >>> 8;
+    h = Math.imul(h, 0x01000193);
+  }
+  return finalizeHash32(h);
+}
+
+/**
+ * Maps a numeric Python seed (`int`, `bool`, or `float`) to a deterministic 32-bit `StagePrng` state.
+ * - Positive 32-bit integers `[1, 0xFFFFFFFF]` map directly so `random.seed(42)` matches
+ *   `new StagePrng(42)` and `{ randomSeed: 42 }` across all workshop languages.
+ * - `0` (including `-0`, `0.0`, `False`) maps to state `0`, distinct from `1` (`True`, `1.0`).
+ * - Negative / out-of-range integers and non-integer/non-finite floats are hashed deterministically.
+ */
+function seedStateFromNumber(n: number): number {
+  if (n === 0) return 0;
+  if (Number.isInteger(n)) {
+    if (n >= 1 && n <= 0xffffffff) return n >>> 0;
+    return hashSeedString(0x49 /* 'I' */, String(n));
+  }
+  const canonical = Number.isNaN(n) ? Number.NaN : n;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, canonical, false);
+  let h = 0x811c9dc5;
+  h ^= 0x46; // 'F'
+  h = Math.imul(h, 0x01000193);
+  for (let i = 0; i < 8; i++) {
+    h ^= view.getUint8(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return finalizeHash32(h);
+}
+
+/** Maps a Python `str` seed to a deterministic 32-bit `StagePrng` state. */
+function seedStateFromString(text: string): number {
+  return hashSeedString(0x53 /* 'S' */, text);
 }
 
 function pyTypeName(v: PyValue): string {
@@ -933,6 +1016,8 @@ class PythonVm {
   readonly globalEnv: PyEnv;
   private readonly builtinMap: Map<string, PyValue>;
   private readonly moduleCache = new Map<string, PyValue>();
+  private readonly initialRandomState: number;
+  private readonly prng: StagePrng;
   private readonly stdinQueue: string[] = [];
   private readonly interactiveInput: boolean;
   private readonly onReadLine?: (prompt: string) => string | null;
@@ -944,6 +1029,9 @@ class PythonVm {
     this.maxSteps = options.maxSteps ?? MAX_STEPS;
     this.interactiveInput = options.interactiveInput === true;
     this.files = options.files ?? {};
+    this.initialRandomState = seedStateFromNumber(options.randomSeed ?? DEFAULT_RANDOM_SEED);
+    this.prng = new StagePrng(DEFAULT_RANDOM_SEED);
+    this.prng.setState(this.initialRandomState);
     if (options.onReadLine !== undefined) {
       this.onReadLine = options.onReadLine;
     }
@@ -2629,6 +2717,12 @@ class PythonVm {
       return mod;
     }
 
+    if (moduleName === "random") {
+      const mod = this.createRandomModule();
+      this.moduleCache.set(moduleName, mod);
+      return mod;
+    }
+
     if (
       moduleName === "werkstatt" ||
       moduleName === "oide" ||
@@ -2644,7 +2738,7 @@ class PythonVm {
     }
 
     throw new PyRuntimeError(
-      `Modul '${moduleName}' nicht gefunden. Verfügbar: math, werkstatt (und oide.*).`,
+      `Modul '${moduleName}' nicht gefunden. Verfügbar: math, random, werkstatt (und oide.*).`,
       line,
     );
   }
@@ -2711,6 +2805,190 @@ class PythonVm {
     });
 
     return { kind: "module", name: "math", members };
+  }
+
+  private randBelow(count: number, line: number): number {
+    if (!Number.isFinite(count) || count <= 0) {
+      throw new PyRuntimeError("random: Ungültiger Zahlenbereich (ValueError).", line);
+    }
+    if (count === 1) return 0;
+    if (count <= 0x100000000) {
+      return this.prng.nextInt(0, count - 1);
+    }
+    // Combine two 32-bit Mulberry32 draws into a 53-bit uniform float in [0, 1).
+    const hi = this.prng.nextUint32() >>> 5;
+    const lo = this.prng.nextUint32() >>> 6;
+    const u53 = (hi * 67108864 + lo) / 9007199254740992;
+    return Math.min(count - 1, Math.floor(u53 * count));
+  }
+
+  private createRandomModule(): PyValue {
+    const members = new Map<string, PyValue>();
+
+    const def = (name: string, signature: BuiltinSignature, call: PyBuiltinHandler) => {
+      members.set(name, { kind: "builtin", name: `random.${name}`, signature, call });
+    };
+
+    // Deterministic reseed: `seed()` / `seed(None)` resets to the VM's initial seed
+    // (`options.randomSeed ?? DEFAULT_RANDOM_SEED`) without consulting system time.
+    def("seed", takes(0, 1, { a: 0 }), (args, _k, _vm, line) => {
+      const seedVal = args[0];
+      if (seedVal === undefined || seedVal.kind === "none") {
+        this.prng.setState(this.initialRandomState);
+        return PY_NONE;
+      }
+      if (seedVal.kind === "int" || seedVal.kind === "float") {
+        this.prng.setState(seedStateFromNumber(seedVal.value));
+        return PY_NONE;
+      }
+      if (seedVal.kind === "bool") {
+        this.prng.setState(seedStateFromNumber(seedVal.value ? 1 : 0));
+        return PY_NONE;
+      }
+      if (seedVal.kind === "str") {
+        this.prng.setState(seedStateFromString(seedVal.value));
+        return PY_NONE;
+      }
+      throw new PyRuntimeError(
+        `random.seed(): Typ '${pyTypeName(seedVal)}' ist kein gültiger Seed. Erlaubt: None, int, float, str (TypeError).`,
+        line,
+      );
+    });
+
+    def("random", takes(0), () => pyFloat(this.prng.nextFloat()));
+
+    def("uniform", takes(2, 2, { a: 0, b: 1 }), (args, _k, _vm, line) => {
+      const a = toRandomNumber(args[0]!, line, "random.uniform() erster Wert");
+      const b = toRandomNumber(args[1]!, line, "random.uniform() zweiter Wert");
+      return pyFloat(this.prng.nextRange(a, b));
+    });
+
+    def("randint", takes(2, 2, { a: 0, b: 1 }), (args, _k, _vm, line) => {
+      const a = toRandomInt(args[0]!, line, "random.randint() Untergrenze");
+      const b = toRandomInt(args[1]!, line, "random.randint() Obergrenze");
+      if (a > b) {
+        throw new PyRuntimeError(
+          `random.randint(): Leerer Bereich (${a} bis ${b}); Untergrenze darf nicht größer als Obergrenze sein (ValueError).`,
+          line,
+        );
+      }
+      const span = b - a + 1;
+      if (!Number.isFinite(span)) {
+        throw new PyRuntimeError("random.randint(): Zahlenbereich ist zu groß (ValueError).", line);
+      }
+      return pyInt(Math.min(b, a + this.randBelow(span, line)));
+    });
+
+    def("randrange", takes(1, 3, { start: 0, stop: 1, step: 2 }), (args, _k, _vm, line) => {
+      const start = toRandomInt(args[0]!, line, "random.randrange() Startwert");
+      const stopArg = args[1];
+      const stepArg = args[2];
+      if (stopArg === undefined || stopArg.kind === "none") {
+        if (stepArg !== undefined) {
+          const isDefaultOne =
+            (stepArg.kind === "int" && stepArg.value === 1) ||
+            (stepArg.kind === "bool" && stepArg.value === true);
+          if (!isDefaultOne) {
+            throw new PyRuntimeError(
+              "random.randrange(): Endwert fehlt bei angegebener Schrittweite (TypeError).",
+              line,
+            );
+          }
+        }
+        if (start <= 0) {
+          throw new PyRuntimeError(
+            `random.randrange(): Leerer Bereich für randrange(${start}) (ValueError).`,
+            line,
+          );
+        }
+        return pyInt(this.randBelow(start, line));
+      }
+
+      const stop = toRandomInt(stopArg, line, "random.randrange() Endwert");
+      const step =
+        stepArg !== undefined ? toRandomInt(stepArg, line, "random.randrange() Schrittweite") : 1;
+      if (step === 0) {
+        throw new PyRuntimeError(
+          "random.randrange(): Schrittweite darf nicht 0 sein (ValueError).",
+          line,
+        );
+      }
+      const width = step > 0 ? stop - start : start - stop;
+      if (width <= 0) {
+        throw new PyRuntimeError(
+          `random.randrange(): Leerer Bereich für randrange(${start}, ${stop}, ${step}) (ValueError).`,
+          line,
+        );
+      }
+      if (!Number.isFinite(width)) {
+        throw new PyRuntimeError(
+          "random.randrange(): Zahlenbereich ist zu groß (ValueError).",
+          line,
+        );
+      }
+      const absStep = Math.abs(step);
+      const count = Number.isSafeInteger(width)
+        ? Math.floor((width - 1) / absStep) + 1
+        : Number((BigInt(width) - 1n) / BigInt(absStep) + 1n);
+      return pyInt(start + this.randBelow(count, line) * step);
+    });
+
+    def("choice", takes(1, 1, { seq: 0 }), (args, _k, vm, line) => {
+      const seq = args[0]!;
+      if (seq.kind === "list" || seq.kind === "tuple") {
+        if (seq.items.length === 0) {
+          throw new PyRuntimeError(
+            "random.choice(): Auswahl aus leerer Sequenz nicht möglich (IndexError).",
+            line,
+          );
+        }
+        return seq.items[this.randBelow(seq.items.length, line)]!;
+      }
+      if (seq.kind === "str") {
+        if (seq.value.length === 0) {
+          throw new PyRuntimeError(
+            "random.choice(): Auswahl aus leerer Sequenz nicht möglich (IndexError).",
+            line,
+          );
+        }
+        const chars = Array.from(seq.value);
+        return { kind: "str", value: chars[this.randBelow(chars.length, line)]! };
+      }
+      if (seq.kind === "native" && seq.len !== undefined && seq.getItem !== undefined) {
+        const length = seq.len();
+        if (length === 0) {
+          throw new PyRuntimeError(
+            "random.choice(): Auswahl aus leerer Sequenz nicht möglich (IndexError).",
+            line,
+          );
+        }
+        return seq.getItem(pyInt(this.randBelow(length, line)), vm, line);
+      }
+      throw new PyRuntimeError(
+        `random.choice(): Objekt vom Typ '${pyTypeName(seq)}' ist keine Sequenz (TypeError).`,
+        line,
+      );
+    });
+
+    def("shuffle", takes(1, 1, { x: 0 }), (args, _k, _vm, line) => {
+      const seq = args[0]!;
+      if (seq.kind !== "list") {
+        throw new PyRuntimeError(
+          `random.shuffle(): Typ '${pyTypeName(seq)}' kann nicht an Ort und Stelle gemischt werden; eine Liste wird erwartet (TypeError).`,
+          line,
+        );
+      }
+      const items = seq.items;
+      for (let i = items.length - 1; i > 0; i--) {
+        const j = this.randBelow(i + 1, line);
+        const tmp = items[i]!;
+        items[i] = items[j]!;
+        items[j] = tmp;
+      }
+      return PY_NONE;
+    });
+
+    return { kind: "module", name: "random", members };
   }
 
   private createWerkstattModule(moduleName: string): PyValue {
