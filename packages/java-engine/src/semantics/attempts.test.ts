@@ -58,6 +58,7 @@ describe("Attempts", () => {
       "classes",
       // Depends on the classes alone, not on the expressions that ask for it.
       "collectedMethods",
+      "damagedFiles",
       "declarations",
       "enclosingClassNames",
       "libraryClassNames",
