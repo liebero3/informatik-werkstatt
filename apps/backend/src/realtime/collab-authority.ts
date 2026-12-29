@@ -16,6 +16,8 @@
  *    after a restart, gets the whole text and works out the difference itself.
  * 6. `collab.update` may come without updates, because they are too large or not known. Then the
  *    client fetches what it has missed (`GET …/state?since=`).
+ * 7. Locked files are not shared. Both requests refuse them, so that the client keeps its unsent
+ *    text as a file of its own instead of mixing it with the new text.
  */
 import { createHash } from "node:crypto";
 import {

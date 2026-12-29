@@ -21,7 +21,7 @@ import { qualifiedTypeName } from "./qualified-names.js";
 export interface NullCheck {
   readonly pc: number;
   readonly reg: number;
-  readonly message: string;
+  readonly message: string | null;
 }
 
 /** Java describes at most this many steps, as in `a.b.c.d.e`. */
