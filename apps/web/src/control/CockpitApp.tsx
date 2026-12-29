@@ -13,7 +13,12 @@ import {
   type RealtimeEvent,
   type RealtimeTopic,
 } from "@oide/contracts";
-import { AuthClient, FetchSSEClient, NativeHostAdapter } from "@oide/client-core";
+import {
+  AuthClient,
+  FetchSSEClient,
+  NativeHostAdapter,
+  isConnectionError,
+} from "@oide/client-core";
 import {
   BookIcon,
   BugIcon,
@@ -61,8 +66,16 @@ import { AssignmentEditor } from "./AssignmentEditor.js";
 import { canManageCourse } from "../course-permissions.js";
 import { formatIdeRoute } from "../entries/ide-router.js";
 import {
+  announceCookieLogin,
+  followCookieLogin,
+  listenToOtherTabs,
+  tellOtherTabs,
+} from "../account-tabs.js";
+import {
+  CONNECTION_LOST_DE,
   buildSchoolLoginHref,
   describeLoginError,
+  devLogin,
   isInNativeApp,
   LOGOUT_FAILED_DE,
   wasSignedInByCode,
@@ -148,16 +161,6 @@ async function readErrorBody(
   return res.json().catch(() => ({}));
 }
 
-/** Whether the answer shows that this page is not signed in any more. */
-async function isSignInOver(res: Response): Promise<boolean> {
-  if (res.status !== 401 && res.status !== 403) {
-    return false;
-  }
-  const { code } = await readErrorBody(res.clone());
-  // Another account that signed in in another tab has taken over the cookie, but not the token.
-  return res.status === 403 ? code === "csrf_invalid" : code !== INVALID_BEAMER_TOKEN;
-}
-
 /** For effects: shows why loading failed, unless the effect was cleaned up meanwhile. */
 function reportFailure(
   loading: Promise<void>,
@@ -183,6 +186,7 @@ interface CockpitAppProps {
 export function CockpitApp({ isSharedApp }: CockpitAppProps) {
   const authClient = useMemo(() => new AuthClient(), []);
   const [principal, setPrincipal] = useState<Principal | null>(null);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   /** Until the first answer about the session, the page does not ask to sign in. */
   const [authPending, setAuthPending] = useState<boolean>(true);
   const [signInMessage, setSignInMessage] = useState<SignInMessage | null>(null);
@@ -192,6 +196,7 @@ export function CockpitApp({ isSharedApp }: CockpitAppProps) {
   useEffect(() => {
     const unsubscribe = authClient.onAuthChange((state) => {
       setPrincipal(state.principal);
+      setSessionExpired(state.sessionEnd !== null);
       if (state.principal !== null) {
         setSignInMessage(null);
         setSharedDeviceChecked(state.principal.sharedDevice);
@@ -209,31 +214,47 @@ export function CockpitApp({ isSharedApp }: CockpitAppProps) {
     };
     const findSession = async () => {
       if (code !== null) {
-        return authClient.exchangeOneTimeCode(code);
+        return authClient.signIn(authClient.redeemOneTimeCode(code));
       }
       return isInNativeApp() || wasSignedInByCode() ? null : authClient.fetchMe();
     };
-    void findSession()
-      .then((session) => {
-        if (session === null) {
-          showLoginError(hash);
-        }
-      })
-      .catch(() => showLoginError(code !== null ? "#login_error=failed" : hash))
-      .finally(() => setAuthPending(false));
+    const signIn = () => {
+      setAuthPending(true);
+      setSignInMessage(null);
+      void findSession()
+        .then((session) => {
+          if (session === null) {
+            showLoginError(hash);
+          }
+        })
+        .catch((error: unknown) => {
+          if (isConnectionError(error)) {
+            // A reload would not help: the address has lost the one-time code.
+            setSignInMessage({ kind: "error", textDe: CONNECTION_LOST_DE, onRetry: signIn });
+          } else {
+            showLoginError(code !== null ? "#login_error=failed" : hash);
+          }
+        })
+        .finally(() => setAuthPending(false));
+    };
+    signIn();
     return unsubscribe;
   }, [authClient]);
 
   useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+  useEffect(() => announceCookieLogin(authClient), [authClient]);
 
-  const handleLogout = () => {
-    // A reload may find a session in the cookie that is still to be ended.
+  /** `isFollowing`: another tab has signed this browser out, only this page is left. */
+  const handleLogout = (isFollowing: boolean) => {
+    // A reload may find a session in the cookie: one that is still to be ended, or a new one.
     window.history.replaceState(null, "");
+    if (!isFollowing) {
+      tellOtherTabs({ kind: "signed-out", isWipe: isSharedApp });
+    }
     // The iPad app still keeps the token of the IDE for saving in the background.
     const nativeHost = new NativeHostAdapter();
     nativeHost.setAuthToken(null);
-    void authClient
-      .logout()
+    void (isFollowing ? authClient.followLogout() : authClient.logout())
       .then(
         () => setSignInMessage({ kind: "notice", textDe: "Abgemeldet." }),
         () => setSignInMessage({ kind: "error", textDe: LOGOUT_FAILED_DE }),
@@ -259,6 +280,7 @@ export function CockpitApp({ isSharedApp }: CockpitAppProps) {
       isSharedApp={isSharedApp}
       sharedDeviceChecked={isSharedApp || sharedDeviceTicked}
       onSharedDeviceChange={setSharedDeviceChecked}
+      sessionExpired={sessionExpired}
       onLogout={handleLogout}
     />
   );
@@ -268,6 +290,7 @@ export function CockpitApp({ isSharedApp }: CockpitAppProps) {
 interface SignInMessage {
   readonly kind: "notice" | "error";
   readonly textDe: string;
+  readonly onRetry?: () => void;
 }
 
 interface AccountCockpitProps {
@@ -282,7 +305,9 @@ interface AccountCockpitProps {
   /** While somebody is signed in: whether the session is one for a shared device. */
   readonly sharedDeviceChecked: boolean;
   readonly onSharedDeviceChange: (checked: boolean) => void;
-  readonly onLogout: () => void;
+  /** The page keeps its content, but nothing can be loaded or saved until signing in again. */
+  readonly sessionExpired: boolean;
+  readonly onLogout: (isFollowing: boolean) => void;
 }
 
 function AccountCockpit({
@@ -294,6 +319,7 @@ function AccountCockpit({
   isSharedApp,
   sharedDeviceChecked,
   onSharedDeviceChange,
+  sessionExpired,
   onLogout,
 }: AccountCockpitProps) {
   const userId = principal?.userId ?? null;
@@ -326,7 +352,6 @@ function AccountCockpit({
     }
   };
   const grading = useGradingState();
-  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
   // The open editor survives switching tabs or courses, so nothing typed gets lost.
   const [editing, setEditing] = useState<{
     readonly assignmentId: string;
@@ -459,12 +484,8 @@ function AccountCockpit({
   }, [moreMenuOpen]);
 
   const apiFetch = useCallback(
-    async (path: string, init: RequestInit = {}): Promise<Response> => {
-      const sentAs = authClient.getPrincipal();
-      const res = await authClient.sendWithCurrentCsrfToken(async () => {
-        if ((authClient.getPrincipal()?.userId ?? null) !== userId) {
-          throw new Error("Hier ist jetzt ein anderes Konto angemeldet.");
-        }
+    (path: string, init: RequestInit = {}): Promise<Response> =>
+      authClient.send(() => {
         const headers = authClient.buildAuthHeaders({
           includeCsrf: init.method !== undefined && init.method !== "GET",
           extra: {
@@ -480,16 +501,7 @@ function AccountCockpit({
           headers,
           credentials: authClient.getCredentialsMode(),
         });
-      });
-      if (
-        (await isSignInOver(res)) &&
-        // A late answer to an earlier sign-in says nothing about the current one.
-        authClient.getPrincipal() === sentAs
-      ) {
-        setSessionExpired(true);
-      }
-      return res;
-    },
+      }, userId),
     [authClient, userId],
   );
 
@@ -739,8 +751,7 @@ function AccountCockpit({
   }, [activeBeamer, loadBeamerCandidates, loadBeamerWorkspacesPreview]);
 
   useEffect(() => {
-    // Signing in again brings another principal object. Nothing else ends an expired session.
-    setSessionExpired(false);
+    // Signing in again brings another principal object.
     setErrorMsg(null);
     if (principal === null) {
       return;
@@ -810,56 +821,42 @@ function AccountCockpit({
     setMoreMenuOpen(false);
   }, []);
 
+  const hasUnsavedInput = () => editorDirtyRef.current || grading.hasDrafts;
+  // Somebody signed out in another tab. Unsaved input waits for its account, unless the device is
+  // for everybody or is to be ready for the next person.
+  const followSignOutRef = useRef<(isWipe: boolean) => void>(() => {});
+  followSignOutRef.current = (isWipe) => {
+    // Without an account, this only ends a sign-in that is under way or could be tried again.
+    if (principal === null || isWipe || sharedDeviceChecked || !hasUnsavedInput()) {
+      onLogout(true);
+    } else {
+      void authClient.endOwnSession();
+    }
+  };
+  useEffect(
+    () =>
+      listenToOtherTabs((message) => {
+        if (message.kind === "signed-out") {
+          followSignOutRef.current(message.isWipe);
+        } else {
+          followCookieLogin(authClient, message);
+        }
+      }),
+    [authClient],
+  );
+
   const confirmAccount = (nextUserId: string) =>
     nextUserId === userId ||
-    !(editorDirtyRef.current || grading.hasDrafts) ||
+    !hasUnsavedInput() ||
     window.confirm(
       "Das ist ein anderes Konto. Deine nicht gespeicherten Eingaben gehen dabei verloren. Trotzdem wechseln?",
     );
 
-  /** Resolves to an error message, or null after signing in. */
-  const handleDevLogin = async (): Promise<string | null> => {
+  const handleDevLogin = (): Promise<string | null> => {
     setErrorMsg(null);
     setNotice(null);
     onClearSignInMessage();
-    return devLogin().catch(
-      () => "Dev-Login fehlgeschlagen. Bitte prüfe die Internetverbindung.",
-    );
-  };
-
-  const devLogin = async (): Promise<string | null> => {
-    const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      credentials: "omit",
-      body: JSON.stringify({
-        username: "demo-teacher",
-        displayName: "Lehrkraft (Dev)",
-        role: "teacher",
-        sharedDevice: sharedDeviceChecked,
-        mode: "bearer",
-      }),
-    });
-    if (res.status === 404) {
-      return "Dev-Login ist auf diesem Server deaktiviert (OIDE_DEV_AUTH_ENABLED=false).";
-    }
-    if (!res.ok) {
-      return `Dev-Login fehlgeschlagen (HTTP ${res.status})`;
-    }
-    const data = (await res.json()) as {
-      accessToken: string;
-      expiresAt: string;
-      principal: Principal;
-    };
-    if (!confirmAccount(data.principal.userId)) {
-      return null;
-    }
-    authClient.setAccessToken(data.accessToken, data.expiresAt);
-    await authClient.fetchMe();
-    return null;
+    return devLogin(authClient, "teacher", sharedDeviceChecked, confirmAccount);
   };
 
   const handleCreateCourse = async (event: Event) => {
@@ -1278,6 +1275,8 @@ function AccountCockpit({
       : null;
 
   const shownError = errorMsg ?? (signInMessage?.kind === "error" ? signInMessage.textDe : null);
+  /** Nobody can sign in for now, and it is not known whether somebody still is. */
+  const retrySignIn = errorMsg === null ? signInMessage?.onRetry : undefined;
   const shownNotice = notice ?? (signInMessage?.kind === "notice" ? signInMessage.textDe : null);
 
   const schoolLoginHref = buildSchoolLoginHref({
@@ -1348,13 +1347,13 @@ function AccountCockpit({
                     resetBeamerState();
                     setErrorMsg(null);
                     setNotice(null);
-                    onLogout();
+                    onLogout(false);
                   }}
                 >
                   Abmelden
                 </button>
               </>
-            ) : authPending ? null : (
+            ) : authPending || retrySignIn !== undefined ? null : (
               <>
                 <a
                   href={schoolLoginHref}
@@ -1388,6 +1387,15 @@ function AccountCockpit({
           ) : shownError !== null ? (
             <div role="alert" class="oide-ctrl-banner oide-ctrl-banner--error">
               <span>{shownError}</span>
+              {retrySignIn !== undefined ? (
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--compact"
+                  onClick={retrySignIn}
+                >
+                  Erneut versuchen
+                </button>
+              ) : null}
             </div>
           ) : null}
 
@@ -1406,7 +1414,7 @@ function AccountCockpit({
                 Anmeldung wird geprüft…
               </p>
             </div>
-          ) : principal === null ? (
+          ) : principal === null && retrySignIn !== undefined ? null : principal === null ? (
             <div class="oide-ctrl-signin-wrap">
               <section
                 class="oide-ctrl-signin-card"

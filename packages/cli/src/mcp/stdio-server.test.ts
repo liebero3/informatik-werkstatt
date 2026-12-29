@@ -238,6 +238,64 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     expect(JSON.parse(content[0]!.text)).toEqual({ assignmentId: "7", hints: [] });
   });
 
+  it("finds assignments by slug, passes filters on and rejects unknown ones", async () => {
+    const { fetchFn, calls } = createMockFetch({
+      "GET /api/v2/agent/me": () => ({
+        status: 200,
+        body: {
+          keyId: "kid123456789",
+          name: "nightly-prep",
+          profile: "nightly-daemon",
+          scopes: ["submissions:read", "hints:draft", "plenum:draft"],
+          schoolId: "1",
+          expiresAt: "2026-12-31T23:59:59.000Z",
+          protocolVersion: 1,
+        },
+      }),
+    });
+    const server = new McpStdioServer({ apiUrl: "http://ide.local", agentToken: "t", fetchFn });
+    const callTool = (name: string, args: Record<string, unknown>) =>
+      server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+    const task = { assignmentId: "q1-lds/schlange", courseSlug: "2026-27/q1" };
+    const base = "http://ide.local/api/v2/agent/assignments";
+    const inCourse = "courseSlug=2026-27%2Fq1";
+
+    await callTool("oide_list_assignments", { limit: 10 });
+    await callTool("oide_get_assignment_context", task);
+    await callTool("oide_list_submissions", { ...task, pending: "1", limit: 5, cursor: "sub_a" });
+    await callTool("oide_acknowledge_submissions", { ...task, acks: [] });
+    await callTool("oide_list_own_hints", task);
+    await callTool("oide_save_plenum_briefing", { ...task, modelLabel: "m" });
+    expect(calls.slice(1).map((call) => `${call.method} ${call.url}`)).toEqual([
+      `GET ${base}?limit=10`,
+      `GET ${base}/q1-lds%2Fschlange/context?${inCourse}`,
+      `GET ${base}/q1-lds%2Fschlange/submissions?${inCourse}&limit=5&cursor=sub_a&pending=1`,
+      `POST ${base}/q1-lds%2Fschlange/acks?${inCourse}`,
+      `GET ${base}/q1-lds%2Fschlange/hints?${inCourse}`,
+      `POST ${base}/q1-lds%2Fschlange/plenum-drafts?${inCourse}`,
+    ]);
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ modelLabel: "m" });
+
+    const misspelt = await callTool("oide_list_submissions", { ...task, since: "2026-01-01" });
+    expect(misspelt!.error).toMatchObject({ code: -32602 });
+    expect(misspelt!.error!.message).toContain("'since'");
+    expect(calls).toHaveLength(7);
+
+    // Imported assignments may have slugs without a slash.
+    await callTool("oide_get_assignment_context", { assignmentId: "warteschlange-1" });
+    expect(calls.at(-1)!.url).toBe(`${base}/warteschlange-1/context`);
+    for (const assignmentId of ["", ".", "..", "../admin", "q1-lds//schlange", 7]) {
+      const invalid = await callTool("oide_get_assignment_context", { assignmentId });
+      expect(invalid!.error).toMatchObject({ code: -32602 });
+    }
+    expect(calls).toHaveLength(8);
+  });
+
   it("speaks newline-delimited JSON-RPC 2.0 over stdio streams and forwards plenum/hint calls", async () => {
     const { fetchFn, calls } = createMockFetch({
       "GET /api/v2/agent/me": () => ({
@@ -326,7 +384,10 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     ).tools.map((t) => t.name);
     expect(listedNames).toEqual([
       "oide_whoami",
+      "oide_list_assignments",
+      "oide_get_assignment_context",
       "oide_list_submissions",
+      "oide_acknowledge_submissions",
       "oide_create_hint_drafts",
       "oide_list_own_hints",
       "oide_save_plenum_briefing",

@@ -1,6 +1,6 @@
 import { useState } from "preact/hooks";
-import { OIDE_API_PREFIX, type AuthMeResponse } from "@oide/contracts";
 import type { AuthClient } from "@oide/client-core";
+import { OTHER_ACCOUNT_LOGIN_DE } from "../school-login.js";
 
 const STILL_SIGNED_OUT_DE =
   "Du bist noch nicht angemeldet. Klappt es weiterhin nicht, kopiere deine Texte. " +
@@ -34,23 +34,18 @@ export function SessionExpiredBanner({
   const [hint, setHint] = useState<string | null>(null);
 
   const handleResume = async () => {
-    // Asked without the auth client, which would sign out and clear the page after a 401.
-    const res = await fetch(`${OIDE_API_PREFIX}/auth/me`, {
-      headers: { Accept: "application/json" },
-      credentials: "include",
-    }).catch(() => null);
-    if (res === null || !res.ok) {
-      setHint(STILL_SIGNED_OUT_DE);
-      return;
+    const result = await authClient.signIn(null, confirmAccount).catch(() => null);
+    if (result === "signed_in") {
+      // The cookie signs this page in from now on, also after a reload.
+      window.history.replaceState(null, "");
     }
-    const me = (await res.json()) as AuthMeResponse;
-    if (!confirmAccount(me.principal.userId)) {
-      return;
-    }
-    authClient.setAccessToken(null);
-    // The cookie signs this page in from now on, also after a reload.
-    window.history.replaceState(null, "");
-    await authClient.fetchMe().catch(() => setHint(STILL_SIGNED_OUT_DE));
+    setHint(
+      result === null
+        ? STILL_SIGNED_OUT_DE
+        : result === "other_account"
+          ? OTHER_ACCOUNT_LOGIN_DE
+          : null,
+    );
   };
 
   return (

@@ -327,15 +327,15 @@ test.describe("No way out of a task loses text", () => {
     const answer = Promise.withResolvers<void>();
     let requests = 0;
     await page.route(/\/auth\/me$/, async (route) => {
-      // Before the login, right after it, and once more for the preferences.
+      // Before the login, and after it for the preferences.
       requests += 1;
-      if (requests === 3) {
+      if (requests === 2) {
         await answer.promise;
       }
       await route.continue();
     });
     await openNewAssignment(page, "start = 1\n");
-    expect(requests).toBe(3);
+    expect(requests).toBe(2);
     const late = page.waitForResponse(/\/auth\/me$/);
     answer.resolve();
     await late;
@@ -382,6 +382,9 @@ test.describe("No way out of a task loses text", () => {
     await signInWithCookie(page, "student");
     await typeAtStart(page, "MEIN");
     await expect(saveState(page, "Speicherfehler")).toBeVisible();
+    await expect(page.getByRole("alert", { name: "Nicht mehr angemeldet" })).toContainText(
+      "ein anderes Konto angemeldet",
+    );
     await page.getByRole("link", { name: "Lehrer-Cockpit" }).click();
     const question = page.getByRole("alert", { name: "Noch nicht gespeichert" });
     await expect(question).toBeVisible();

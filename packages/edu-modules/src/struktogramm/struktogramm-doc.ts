@@ -2,6 +2,7 @@ import {
   DOCUMENT_VERSION,
   KEYWORDS_DE,
   emptyDocument,
+  generateCode,
   parsePseudocode,
   stripInsertNodes,
   treeToPseudocode,
@@ -352,6 +353,57 @@ export function serializeStruktogrammDocument(doc: StruktogrammDocument): string
     payload["showcaseOptOut"] = true;
   }
   return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+const CODE_LANGUAGES = ["python", "java", "javascript"] as const;
+
+/** The code that the diagram gives by itself in the language of the saved code. */
+function generateSavedLanguage({ code, model }: StruktogrammDocument): string | undefined {
+  const language = CODE_LANGUAGES.find((candidate) => candidate === code?.lang);
+  try {
+    return language === undefined ? undefined : generateCode(model, language);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Code saved with the diagram, or `undefined` if the diagram gives the same by itself. */
+function readOwnCode(doc: StruktogrammDocument): string | undefined {
+  if (!CODE_LANGUAGES.some((language) => language === doc.code?.lang)) {
+    return undefined;
+  }
+  return generateSavedLanguage(doc)?.trim() === doc.code?.text.trim() ? undefined : doc.code?.text;
+}
+
+/**
+ * Whether learners have not worked on a Struktogramm that started as `starterRaw`. The editor saves on
+ * opening: normalized, with the built-in diagram for an empty starter and with settings such as a
+ * hidden code pane. So only the diagram and the code count.
+ */
+export function isUntouchedStruktogramm(starterRaw: string, raw: string): boolean {
+  if (raw === starterRaw) {
+    return true;
+  }
+  const parsed = parseStruktogrammDocument(raw);
+  if (!parsed.ok) {
+    return false;
+  }
+  const starterResult = parseStruktogrammDocument(starterRaw);
+  const starter = starterResult.ok ? starterResult.doc : starterResult.fallback;
+  if (JSON.stringify(parsed.doc.model) !== JSON.stringify(starter.model)) {
+    return false;
+  }
+  const ownCode = readOwnCode(parsed.doc);
+  if (ownCode !== undefined) {
+    return ownCode === starter.code?.text;
+  }
+  // Opening can replace own code of the starter by exactly the generated text. Typed code that only
+  // means the same, such as a repaired line, is work.
+  return (
+    parsed.doc.code === undefined ||
+    readOwnCode(starter) === undefined ||
+    parsed.doc.code.text === generateSavedLanguage(parsed.doc)
+  );
 }
 
 /**

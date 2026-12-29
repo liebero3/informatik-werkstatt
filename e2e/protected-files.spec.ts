@@ -567,6 +567,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await check.click();
     await expect(result).toContainText("Dein Programm bricht mit einem Fehler ab.");
     await result.getByRole("button", { name: "main.py:1" }).click();
+    // Wait for the jump: it would end the selection that `fill` makes below.
     await expect(jumpLine(page)).toHaveText("print(1 / 0)");
     await expect(editorText(page)).toBeFocused();
 
@@ -579,6 +580,62 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await expect(result).toContainText("Nicht bewertet");
     await expect(result).toContainText("Hier sind keine Tests hinterlegt.");
     await expect(result).not.toContainText(/bestanden/i);
+  });
+
+  test("typing after the jump to an error is undone in that file only", async ({ page }) => {
+    const { slug } = await createAssignment(
+      page.request,
+      [
+        { path: "main.py", content: "print(1)\nprint(2)\nprint(1 / 0)\nprint(4)" },
+        { path: "notiz.py", content: "# Notiz" },
+      ],
+      "python",
+    );
+    await page.setViewportSize(VIEWPORTS.laptop);
+    await openAsStudent(page, slug);
+    const lines = page.locator(".cm-line");
+    const main = ["print(1)", "print(2)", "print(1 / 0)", "print(4)"];
+    await expect(lines).toHaveText(main);
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    const openFile = (name: string) => page.getByRole("button", { name, exact: true }).click();
+    // Leaves an undo step and the cursor at the end of the program.
+    await editorText(page).press("ControlOrMeta+End");
+    await page.keyboard.insertText("  # Ende");
+    const edited = [...main.slice(0, 3), "print(4)  # Ende"];
+    await expect(lines).toHaveText(edited);
+    await page.getByRole("button", { name: /^Prüfen/ }).first().click();
+    const link = page
+      .getByRole("region", { name: "Prüfergebnis" })
+      .getByRole("button", { name: "main.py:3" });
+    await expect(link).toBeVisible();
+    await openFile("notiz.py");
+    await expect(lines).toHaveText(["# Notiz"]);
+    await editorText(page).press("ControlOrMeta+End");
+    await page.keyboard.insertText(" zwei");
+    await expect(lines).toHaveText(["# Notiz zwei"]);
+
+    await link.click();
+    await expect(jumpLine(page)).toHaveText("print(1 / 0)");
+    await expect(editorText(page)).toBeFocused();
+    await page.keyboard.type("x = 5; ");
+    await expect(lines).toHaveText([edited[0]!, edited[1]!, "x = 5; print(1 / 0)", edited[3]!]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(edited);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(main);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(main);
+
+    // The other file still has its own step and its cursor.
+    await openFile("notiz.py");
+    await expect(lines).toHaveText(["# Notiz zwei"]);
+    await editorText(page).focus();
+    await page.keyboard.insertText("!");
+    await expect(lines).toHaveText(["# Notiz zwei!"]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).not.toHaveText(["# Notiz zwei!"]);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(lines).toHaveText(["# Notiz"]);
   });
 
   for (const action of ["types", "clicks"] as const) {
