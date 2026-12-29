@@ -17,8 +17,10 @@ import {
   type OideNativeBridgeV1,
 } from "./native-bridge.js";
 import {
+  AllowedModulesSchema,
   OideCourseYamlV1Schema,
   OideTaskYamlV1Schema,
+  normalizeAllowedModules,
   validateContinueFromDag,
   validateOideCourseInvariants,
   validateOideTaskInvariants,
@@ -249,6 +251,34 @@ describe("@oide/contracts oide-yaml", () => {
 
   it("validates OideTaskYamlV1Schema and OideCourseYamlV1Schema", () => {
     expect(Value.Check(OideTaskYamlV1Schema, baseTask)).toBe(true);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, { ...baseTask, allowedModules: ["java", "sql"] }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, { ...baseTask, allowedModules: ["sql"] }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, { ...baseTask, allowedModules: ["cobol"] }),
+    ).toBe(false);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, { ...baseTask, allowedModules: "sql" }),
+    ).toBe(false);
+    expect(Value.Check(AllowedModulesSchema, ["java", "sql"])).toBe(true);
+    expect(Value.Check(AllowedModulesSchema, ["invalid"])).toBe(false);
+
+    // normalizeAllowedModules always includes primaryModule first, deduplicates, and orders canonically
+    expect(normalizeAllowedModules("java")).toEqual(["java"]);
+    expect(normalizeAllowedModules("java", [])).toEqual(["java"]);
+    expect(normalizeAllowedModules("java", ["sql"])).toEqual(["java", "sql"]);
+    expect(normalizeAllowedModules("java", ["sql", "java", "sql"])).toEqual(["java", "sql"]);
+    expect(normalizeAllowedModules("java", ["web", "sql", "python"])).toEqual([
+      "java",
+      "python",
+      "sql",
+      "web",
+    ]);
+    expect(normalizeAllowedModules("sql", ["cobol", "java", "sql"])).toEqual(["sql", "java"]);
+
     expect(
       Value.Check(OideTaskYamlV1Schema, { ...baseTask, apiVersion: "oide.dev/v2" }),
     ).toBe(false);

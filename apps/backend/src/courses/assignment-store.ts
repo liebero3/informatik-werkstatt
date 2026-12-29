@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   describeMissingEditableFile,
+  normalizeAllowedModules,
   normalizeTaskHints,
   pathsCollide,
   isHiddenTestConventionPath,
@@ -20,6 +21,7 @@ import { hasRunningExam } from "./assignment-access.js";
 import {
   fileModeOf,
   parseAssignmentConfig,
+  readAllowedModules,
   readFileOwner,
   readStarterFiles,
   storedPathOf,
@@ -66,6 +68,7 @@ export const ASSIGNMENT_COLUMNS = `id, school_id, course_id, block_slug, slug, t
 export interface AssignmentPatch {
   readonly title?: string | undefined;
   readonly moduleKind?: ModuleKind | undefined;
+  readonly allowedModules?: readonly ModuleKind[] | undefined;
   readonly preset?: PedagogicalPreset | undefined;
   readonly blockId?: string | null | undefined;
   readonly templateSlug?: string | null | undefined;
@@ -194,6 +197,30 @@ function withHints(configJson: string, hints: readonly TaskHint[]): string {
     normalizeTaskHints(hints),
     readAssignmentHints({ config_json: configJson }),
   );
+}
+
+/**
+ * Replaces `allowedModules` in `config_json`, keeping every other setting intact.
+ * Default single-module focus (`[kind]`) is omitted from `config_json` to keep storage minimal.
+ */
+function withAllowedModules(
+  configJson: string,
+  kind: ModuleKind,
+  allowedModules: readonly ModuleKind[],
+): string {
+  const normalized = normalizeAllowedModules(kind, allowedModules);
+  const previous = readAllowedModules({ kind, config_json: configJson });
+  const parsed = parseAssignmentConfig(configJson);
+  const storedRaw = parsed["allowedModules"];
+  const shouldStore = normalized.length > 1;
+  const alreadyMatches =
+    JSON.stringify(normalized) === JSON.stringify(previous) &&
+    (shouldStore ? Array.isArray(storedRaw) : storedRaw === undefined);
+  if (alreadyMatches) {
+    return configJson;
+  }
+  const { allowedModules: _previous, ...rest } = parsed;
+  return JSON.stringify(shouldStore ? { ...rest, allowedModules: normalized } : rest);
 }
 
 function withConfigList(
@@ -382,7 +409,11 @@ export function createAssignment(
       input.continueFromSlug ?? null,
       input.dueAt ?? null,
       input.instructionsMarkdown ?? "",
-      withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
+      withAllowedModules(
+        withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
+        input.moduleKind,
+        input.allowedModules ?? [input.moduleKind],
+      ),
       ctx.actorUserId,
     );
   return getAssignment(db, Number(res.lastInsertRowid))!;
@@ -445,6 +476,12 @@ export function updateAssignment(
   };
   if (patch.hints !== undefined) {
     next.config_json = withHints(next.config_json, patch.hints);
+  }
+  if (patch.allowedModules !== undefined) {
+    next.config_json = withAllowedModules(next.config_json, next.kind, patch.allowedModules);
+  } else if (changesKind) {
+    const prevExtras = readAllowedModules(current).filter((kind) => kind !== current.kind);
+    next.config_json = withAllowedModules(next.config_json, next.kind, [next.kind, ...prevExtras]);
   }
   if (current.preset === "exam" && next.preset !== "exam") {
     next.config_json = JSON.stringify({

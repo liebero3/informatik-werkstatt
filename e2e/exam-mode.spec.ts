@@ -438,16 +438,13 @@ test.describe("Assignments in exam mode (#212)", () => {
       openedTasks += request.url().endsWith("/open") ? 1 : 0;
     });
     await type(page, "# bleibt da");
+    // Topic focus & exam priority (#162/#212): foreign quickstart modules are hidden in exams.
+    await expect(page.getByRole("region", { name: "Schnellstart-Module" })).toHaveCount(0);
     const drawer = page.getByRole("region", { name: "Kurse und Aufgaben" });
     const ways: Record<string, () => Promise<unknown>> = {
       "start page": () => goHome(page),
       "browser button": () => page.goForward(),
       "other task": () => drawer.getByRole("button", { name: practice.title }).click(),
-      "free workshop": () =>
-        page
-          .getByRole("region", { name: "Schnellstart-Module" })
-          .getByRole("button", { name: "SQL" })
-          .click(),
       logout: () => page.getByRole("button", { name: "Abmelden", exact: true }).click(),
     };
     for (const [name, leave] of Object.entries(ways)) {

@@ -1,10 +1,14 @@
 import { Type, type Static } from "typebox";
 import {
+  AllowedModulesSchema,
   CanonicalSlugSchema,
   ModuleKindSchema,
   PedagogicalPresetSchema,
+  normalizeAllowedModules,
 } from "./common.js";
 import { TaskHintsSchema } from "./task-hints.js";
+
+export { AllowedModulesSchema, normalizeAllowedModules };
 
 /**
  * API version literal for all Course-as-Code YAML manifests.
@@ -105,6 +109,8 @@ export const OideTaskYamlV1Schema = Type.Object({
   slug: CanonicalSlugSchema,
   title: Type.String({ minLength: 1, maxLength: 200 }),
   module: ModuleKindSchema,
+  /** Optional list of allowed workshops for topic focus (#162); defaults to `[module]`. */
+  allowedModules: Type.Optional(AllowedModulesSchema),
   visibility: TaskVisibilitySchema,
   materialScope: MaterialScopeSchema,
   license: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),

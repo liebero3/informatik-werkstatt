@@ -12,6 +12,7 @@ import {
 import {
   buildAssignmentChanges,
   createAssignmentForm,
+  describeAllowedModules,
   describeConflict,
   describeDeletion,
   describeExamEnd,
@@ -24,11 +25,17 @@ import {
   FILE_MODE_OPTIONS,
   isRequestTooLarge,
   listUnlockOptions,
+  normalizeExtraModules,
   rebaseAssignmentForm,
+  toggleExtraModule,
   validateAssignmentChanges,
   type AssignmentForm,
 } from "./assignment-editor-helpers.js";
-import { MODULE_KIND_OPTIONS, PRESET_OPTIONS } from "./cockpit-nav-helpers.js";
+import {
+  getModuleKindLabelDe,
+  MODULE_KIND_OPTIONS,
+  PRESET_OPTIONS,
+} from "./cockpit-nav-helpers.js";
 
 export interface AssignmentEditorProps {
   readonly assignmentId: string;
@@ -398,9 +405,13 @@ export function AssignmentEditor({
               class="oide-select oide-ctrl-select"
               value={form.moduleKind}
               disabled={hasWork}
-              onChange={(e) =>
-                update({ moduleKind: e.currentTarget.value as ModuleKind })
-              }
+              onChange={(e) => {
+                const nextKind = e.currentTarget.value as ModuleKind;
+                update({
+                  moduleKind: nextKind,
+                  extraModules: normalizeExtraModules(nextKind, form.extraModules),
+                });
+              }}
             >
               {MODULE_KIND_OPTIONS.map((k) => (
                 <option key={k.id} value={k.id}>
@@ -410,6 +421,40 @@ export function AssignmentEditor({
             </select>
           </label>
         </div>
+
+        <fieldset class="oide-ctrl-editor-files">
+          <legend class="oide-ctrl-field-label">
+            Themen-Fokus (erlaubte Werkstätten)
+          </legend>
+          <p class="oide-ctrl-subtitle">{describeAllowedModules(form)}</p>
+          <div class="oide-ctrl-module-toggles">
+            <label class="oide-checkbox oide-ctrl-module-toggle oide-ctrl-module-toggle--primary">
+              <input type="checkbox" checked disabled />
+              <span>{getModuleKindLabelDe(form.moduleKind)} (Aufgaben-Modul)</span>
+            </label>
+            {MODULE_KIND_OPTIONS.filter((k) => k.id !== form.moduleKind).map((option) => {
+              const checked = form.extraModules.includes(option.id);
+              return (
+                <label key={option.id} class="oide-checkbox oide-ctrl-module-toggle">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() =>
+                      update({
+                        extraModules: toggleExtraModule(
+                          form.extraModules,
+                          form.moduleKind,
+                          option.id,
+                        ),
+                      })
+                    }
+                  />
+                  <span>+ {option.label}</span>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
 
         <fieldset class="oide-ctrl-editor-files">
           <legend class="oide-ctrl-field-label">Startdateien</legend>

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildAssignmentChanges,
   createAssignmentForm,
+  describeAllowedModules,
   describeConflict,
   describeDeletion,
   describeExamEnd,
@@ -14,9 +15,11 @@ import {
   isRequestTooLarge,
   listUnlockOptions,
   getAssignmentOptionLabel,
+  normalizeExtraModules,
   rebaseAssignmentForm,
   sortArchivedLast,
   toLocalInputValue,
+  toggleExtraModule,
   validateAssignmentChanges,
 } from "./assignment-editor-helpers.js";
 
@@ -333,5 +336,60 @@ describe("Assignment editor helpers (#181)", () => {
     expect(describeDeletion(DETAIL)).not.toMatch(/Plenum/);
     expect(describeDeletion({ ...DETAIL, briefingCount: 1 })).toMatch(/ein Plenums-Entwurf/);
     expect(describeDeletion({ ...DETAIL, briefingCount: 3 })).toMatch(/3 Plenums-Entwürfe/);
+  });
+
+  it("manages optional extra allowedModules (+ SQL) for topic focus cleanly (#162)", () => {
+    const defaultForm = createAssignmentForm(DETAIL);
+    expect(defaultForm.extraModules).toEqual([]);
+    expect(describeAllowedModules(defaultForm)).toContain("nur Java 21");
+
+    // Adding + SQL sends normalized ["java", "sql"]
+    const withSql = {
+      ...defaultForm,
+      extraModules: toggleExtraModule(defaultForm.extraModules, "java", "sql"),
+    };
+    expect(withSql.extraModules).toEqual(["sql"]);
+    expect(buildAssignmentChanges(DETAIL, withSql)).toEqual({
+      allowedModules: ["java", "sql"],
+    });
+    expect(describeAllowedModules(withSql)).toContain("SQL (SQLite)");
+
+    // Toggling primary module is a no-op; toggling SQL again removes it
+    expect(toggleExtraModule(withSql.extraModules, "java", "java")).toEqual(["sql"]);
+    const withoutSql = toggleExtraModule(withSql.extraModules, "java", "sql");
+    expect(withoutSql).toEqual([]);
+    expect(buildAssignmentChanges(DETAIL, { ...defaultForm, extraModules: withoutSql })).toEqual(
+      {},
+    );
+
+    // Loaded assignment with ["java", "sql"] sends ["java"] when SQL is unchecked
+    const javaSqlDetail: AssignmentDetail = {
+      ...DETAIL,
+      allowedModules: ["java", "sql"],
+    };
+    const javaSqlForm = createAssignmentForm(javaSqlDetail);
+    expect(javaSqlForm.extraModules).toEqual(["sql"]);
+    expect(buildAssignmentChanges(javaSqlDetail, javaSqlForm)).toEqual({});
+    expect(buildAssignmentChanges(javaSqlDetail, { ...javaSqlForm, extraModules: [] })).toEqual({
+      allowedModules: ["java"],
+    });
+
+    // Exam preset explains that exam rules override additional workshops
+    expect(describeAllowedModules({ ...withSql, preset: "exam" })).toContain("In Klausuren");
+
+    // Conflict detection and rebasing preserve teacher's own extraModules edits
+    const latestWithPython: AssignmentDetail = {
+      ...DETAIL,
+      allowedModules: ["java", "python"],
+    };
+    expect(describeConflict(DETAIL, latestWithPython, withSql)).toEqual([
+      {
+        label: "Weitere Werkstätten",
+        current: "Python",
+        own: "SQL (SQLite)",
+      },
+    ]);
+    const rebased = rebaseAssignmentForm(DETAIL, latestWithPython, withSql);
+    expect(normalizeExtraModules("java", rebased.extraModules)).toEqual(["sql"]);
   });
 });

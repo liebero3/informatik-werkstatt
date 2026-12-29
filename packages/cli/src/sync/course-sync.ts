@@ -6,6 +6,7 @@ import {
   CourseSyncResponseSchema,
   MAX_COURSE_SYNC_BODY_BYTES,
   MAX_COURSE_SYNC_FILE_BYTES,
+  normalizeAllowedModules,
   Value,
   type AssignmentFileMode,
   type CourseSyncManifest,
@@ -167,11 +168,15 @@ function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
 
 /** Only what the server needs to know; see `CourseSyncManifestSchema`. */
 function toSyncManifest(task: OideTaskYamlV1): CourseSyncManifest {
-  const { slug, title, module, visibility, pedagogy, files, testing, hints, exam } = task;
+  const { slug, title, module, allowedModules, visibility, pedagogy, files, testing, hints, exam } =
+    task;
   return {
     slug,
     title,
     module,
+    ...(allowedModules !== undefined
+      ? { allowedModules: normalizeAllowedModules(module, allowedModules) }
+      : {}),
     visibility,
     pedagogy: { layer: pedagogy.layer, preset: pedagogy.preset },
     files,

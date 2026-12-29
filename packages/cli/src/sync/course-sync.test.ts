@@ -721,4 +721,23 @@ describe("@oide/cli Course-as-Code sync", () => {
       [...spies, fetchSpy].forEach((spy) => spy.mockRestore());
     }
   });
+
+  it("transfers normalized allowedModules in CourseSyncManifest and updates planSha256 (#162)", () => {
+    const courseDir = createValidCourseFixture();
+    const before = planCourseSync(courseDir);
+    expect(before.ok).toBe(true);
+    expect(before.tasks![0]!.manifest.allowedModules).toBeUndefined();
+
+    extendManifest(courseDir, TASK_1, ["allowedModules:", "  - sql", "  - sql", "  - java"]);
+    const after = planCourseSync(courseDir);
+    expect(after.ok).toBe(true);
+    expect(after.tasks![0]!.manifest.allowedModules).toEqual(["java", "sql"]);
+    expect(after.plan!.planSha256).not.toBe(before.plan!.planSha256);
+
+    const invalidCourseDir = createValidCourseFixture();
+    extendManifest(invalidCourseDir, TASK_1, ["allowedModules: [cobol]"]);
+    const invalid = planCourseSync(invalidCourseDir);
+    expect(invalid.ok).toBe(false);
+    expect(invalid.diagnostics.map((d) => d.code)).toContain("SCHEMA_VALIDATION_ERROR");
+  });
 });

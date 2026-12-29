@@ -1476,4 +1476,27 @@
     background: #ffffff;
     color: #000000;
   }
+
+  .oide-ctrl-module-toggles {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .oide-ctrl-module-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+    font-size: 13px;
+  }
+
+  .oide-ctrl-module-toggle--primary {
+    background: var(--oide-surface-subtle);
+    color: var(--oide-fg-muted);
+  }
 }

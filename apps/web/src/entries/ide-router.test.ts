@@ -5,6 +5,8 @@ import {
   hasAuthHandoffQuery,
   ideRoutesEqual,
   isValidRouteSlug,
+  parseAllowQueryModules,
+  parseFocusQueryParam,
   parseIdeRoute,
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
@@ -154,5 +156,68 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
         { kind: "assignment", courseSlug: "a/b", assignmentSlug: "c/d" },
       ),
     ).toBe(true);
+  });
+
+  it("parses and formats direct-link topic focus (?focus=1, ?focus=true, ?allow=...) (#162)", () => {
+    expect(parseFocusQueryParam("")).toBe(false);
+    expect(parseFocusQueryParam("?focus=0")).toBe(false);
+    expect(parseFocusQueryParam("?focus=false")).toBe(false);
+    expect(parseFocusQueryParam("?focus=yes")).toBe(false);
+    expect(parseFocusQueryParam("?focus=1")).toBe(true);
+    expect(parseFocusQueryParam("?focus=true")).toBe(true);
+    expect(parseFocusQueryParam("?focus=TRUE")).toBe(true);
+
+    expect(parseAllowQueryModules("?allow=sql")).toEqual(["sql"]);
+    expect(parseAllowQueryModules("?allow=sql,cobol,java,sql")).toEqual(["java", "sql"]);
+
+    // Direct-link workshop focus without extra modules
+    const sqlFocus: IdeRoute = { kind: "workshop", moduleKind: "sql", focus: true };
+    expect(parseIdeRoute("/app/werkstatt/sql", "?focus=1")).toEqual(sqlFocus);
+    expect(parseIdeRoute("/app/werkstatt/sql", "?focus=true")).toEqual(sqlFocus);
+    expect(parseIdeRoute("/app/frei/sql", "?focus=1")).toEqual(sqlFocus);
+    expect(formatIdeRoute(sqlFocus)).toBe("/app/werkstatt/sql?focus=1");
+    expect(parseIdeRoute(formatIdeRoute(sqlFocus))).toEqual(sqlFocus);
+
+    // Direct-link workshop focus with optional secondary allowed module (?allow=sql)
+    const javaSqlFocus: IdeRoute = {
+      kind: "workshop",
+      moduleKind: "java",
+      focus: true,
+      allowedModules: ["java", "sql"],
+    };
+    expect(parseIdeRoute("/app/werkstatt/java", "?focus=1&allow=sql")).toEqual(javaSqlFocus);
+    expect(parseIdeRoute("/app/werkstatt/java", "?focus=1&allow=cobol,sql,java")).toEqual(
+      javaSqlFocus,
+    );
+    expect(formatIdeRoute(javaSqlFocus)).toBe("/app/werkstatt/java?focus=1&allow=sql");
+    expect(parseIdeRoute(formatIdeRoute(javaSqlFocus))).toEqual(javaSqlFocus);
+
+    // ?allow without ?focus=1 does NOT activate focus mode
+    expect(parseIdeRoute("/app/werkstatt/java", "?allow=sql")).toEqual({
+      kind: "workshop",
+      moduleKind: "java",
+    });
+
+    // Focused home route round-trips cleanly and bare /app?focus=1 without modules stays plain home
+    const homeSqlFocus: IdeRoute = { kind: "home", focus: true, focusModules: ["sql"] };
+    expect(parseIdeRoute("/app", "?focus=1&allow=sql")).toEqual(homeSqlFocus);
+    expect(formatIdeRoute(homeSqlFocus)).toBe("/app?focus=1&allow=sql");
+    expect(parseIdeRoute(formatIdeRoute(homeSqlFocus))).toEqual(homeSqlFocus);
+    expect(parseIdeRoute("/app", "?focus=1")).toEqual({ kind: "home" });
+
+    // Equality distinguishes focused vs unfocused routes
+    expect(ideRoutesEqual(sqlFocus, { kind: "workshop", moduleKind: "sql" })).toBe(false);
+    expect(ideRoutesEqual(sqlFocus, { kind: "workshop", moduleKind: "sql", focus: true })).toBe(
+      true,
+    );
+    expect(
+      ideRoutesEqual(javaSqlFocus, { kind: "workshop", moduleKind: "java", focus: true }),
+    ).toBe(false);
+
+    // Login return path and auth handoff query preservation keep ?focus=1 intact
+    expect(sanitizeAppReturnPath("/app/werkstatt/sql?focus=1")).toBe("/app/werkstatt/sql?focus=1");
+    expect(
+      preserveAuthHandoffQuery("/app/werkstatt/sql?focus=1", "?code=abc&state=xyz"),
+    ).toBe("/app/werkstatt/sql?focus=1&code=abc&state=xyz");
   });
 });

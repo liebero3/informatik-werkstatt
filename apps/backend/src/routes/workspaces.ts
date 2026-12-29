@@ -55,6 +55,7 @@ import {
   fileModeOf,
   initialWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
+  readAllowedModules,
   restoreEditableFiles,
   withoutProtectedPaths,
   insertWorkspaceFiles,
@@ -423,6 +424,8 @@ interface WorkspaceRow {
   template_slug: string | null;
   exam_attempt_state: string | null;
   assignment_preset: PedagogicalPreset | null;
+  assignment_kind: ModuleKind | null;
+  assignment_config_json: string | null;
   instructions_md?: string | null;
 }
 
@@ -431,7 +434,9 @@ const WORKSPACE_COLUMNS = `w.id, w.owner_id, w.course_id, w.assignment_id, w.exa
                 w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
                 t.slug AS template_slug,
                 ea.state AS exam_attempt_state,
-                a.preset AS assignment_preset`;
+                a.preset AS assignment_preset,
+                a.kind AS assignment_kind,
+                a.config_json AS assignment_config_json`;
 const WORKSPACE_TABLES = `workspaces w
            LEFT JOIN templates t ON t.id = w.template_id
            LEFT JOIN exam_attempts ea ON ea.id = w.exam_attempt_id
@@ -591,6 +596,18 @@ function mapWorkspaceSummary(row: WorkspaceRow): WorkspaceSummary {
       FROZEN_EXAM_STATES.has(row.exam_attempt_state));
   // The workspace of an exam attempt has no assignment that could carry the mode.
   const preset = row.exam_attempt_id !== null ? "exam" : row.assignment_preset;
+  // Exam attempts and exam assignments strictly limit allowedModules to their own workshop (#112/#162).
+  const allowedModules =
+    row.exam_attempt_id !== null
+      ? [row.kind]
+      : row.assignment_id !== null
+        ? preset === "exam"
+          ? [row.kind]
+          : readAllowedModules({
+              kind: row.assignment_kind ?? row.kind,
+              config_json: row.assignment_config_json ?? "{}",
+            })
+        : undefined;
   return {
     id: String(row.id),
     title: row.name,
@@ -604,6 +621,7 @@ function mapWorkspaceSummary(row: WorkspaceRow): WorkspaceSummary {
     frozen,
     updatedAt: row.updated_at,
     ...(preset !== null ? { preset } : {}),
+    ...(allowedModules !== undefined ? { allowedModules } : {}),
   };
 }
 

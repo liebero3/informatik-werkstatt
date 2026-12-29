@@ -61,6 +61,7 @@ import {
 import {
   DISCARD_CHANGES_QUESTION,
   getAssignmentOptionLabel,
+  normalizeExtraModules,
   sortArchivedLast,
 } from "./assignment-editor-helpers.js";
 import { AiDraftsPanel } from "./AiDraftsPanel.js";
@@ -994,6 +995,7 @@ function AccountCockpit({
 
   const renderAssignmentRow = (assign: AssignmentSummary) => {
     const isSelected = assign.id === activeAssignmentId;
+    const extraModules = normalizeExtraModules(assign.moduleKind, assign.allowedModules);
     return (
       <li
         key={assign.id}
@@ -1010,6 +1012,11 @@ function AccountCockpit({
             <span class="oide-ctrl-badge">
               {getModuleKindLabelDe(assign.moduleKind)}
             </span>
+            {extraModules.length > 0 ? (
+              <span class="oide-ctrl-badge">
+                + {extraModules.map(getModuleKindLabelDe).join(", ")}
+              </span>
+            ) : null}
             <span class="oide-ctrl-badge">{getPresetLabelDe(assign.preset)}</span>
             {isSelected ? (
               <span class="oide-ctrl-badge oide-ctrl-badge--accent">
@@ -1652,6 +1659,17 @@ function AccountCockpit({
                                   effectiveAssignment.moduleKind,
                                 )}
                               </span>
+                              {(() => {
+                                const extras = normalizeExtraModules(
+                                  effectiveAssignment.moduleKind,
+                                  effectiveAssignment.allowedModules,
+                                );
+                                return extras.length > 0 ? (
+                                  <span class="oide-ctrl-badge">
+                                    + {extras.map(getModuleKindLabelDe).join(", ")}
+                                  </span>
+                                ) : null;
+                              })()}
                               <span class="oide-ctrl-badge">
                                 {getPresetLabelDe(effectiveAssignment.preset)}
                               </span>

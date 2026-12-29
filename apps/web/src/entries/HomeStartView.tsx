@@ -11,6 +11,7 @@ import {
 } from "@oide/contracts";
 import {
   BookIcon,
+  CloseIcon,
   DialogBox,
   EyeIcon,
   FlaskIcon,
@@ -34,6 +35,12 @@ import {
   type HomeSummaryResponse,
   type WorkStatusBadgeMeta,
 } from "./home-start-helpers.js";
+import {
+  UNFOCUSED_TOPIC_FOCUS,
+  filterHomeWorkshopCards,
+  formatAllowedModulesSummaryDe,
+  type ResolvedTopicFocus,
+} from "./topic-focus.js";
 import type { SchoolLoginLink } from "./session-expired.js";
 import { AiFeedbackSettingPanel, type ApiFetch } from "./AiFeedbackSettingPanel.js";
 
@@ -63,6 +70,13 @@ export interface HomeStartViewProps {
   readonly homeSummaryError?: string | null;
   readonly theme: ThemeId;
   readonly profile: UiProfileId;
+  /** Active topic focus (#162); filters free workshop switching without exam lockdown. */
+  readonly topicFocus?: ResolvedTopicFocus;
+  /** Non-alarming German hint when a disallowed workshop was blocked by topic focus. */
+  readonly focusNotice?: string | null;
+  readonly onDismissFocusNotice?: () => void;
+  /** Hides the practice card only when exam mode forbids practice (#112/#212). */
+  readonly hidePractice?: boolean;
   readonly onSelectCourse: (courseId: string) => void;
   readonly onOpenAssignment: (
     course: CourseSummary,
@@ -256,6 +270,10 @@ export function HomeStartView({
   homeSummaryError = null,
   theme,
   profile,
+  topicFocus,
+  focusNotice = null,
+  onDismissFocusNotice,
+  hidePractice = false,
   onSelectCourse,
   onOpenAssignment,
   onContinueItem,
@@ -343,6 +361,23 @@ export function HomeStartView({
     }
     return assignments[0] ?? null;
   }, [assignments, selectedCourse]);
+
+  const effectiveFocus = topicFocus ?? UNFOCUSED_TOPIC_FOCUS;
+  const isTopicFocused = effectiveFocus.active;
+  const visibleWorkshopCards = useMemo(
+    () => filterHomeWorkshopCards(WORKSHOP_CARDS, effectiveFocus),
+    [effectiveFocus],
+  );
+  const fallbackWorkshopKind: ModuleKind | null = isTopicFocused
+    ? (visibleWorkshopCards[0]?.kind ?? null)
+    : profile === "explorer"
+      ? "blocks"
+      : "python";
+  const fallbackNoCourseKind: ModuleKind | null = isTopicFocused
+    ? (visibleWorkshopCards[0]?.kind ?? null)
+    : profile === "explorer"
+      ? "blocks"
+      : "java";
 
   const showHeaderControls = !isCompactViewport || headerControlsOpen;
 
@@ -715,44 +750,79 @@ export function HomeStartView({
           </div>
         ) : null}
 
-        <nav
-          aria-label="Schnellauswahl Werkstätten"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: "6px",
-          }}
-        >
-          <span
+        {focusNotice !== null ? (
+          <div
+            role="status"
+            aria-label="Themen-Fokus-Hinweis"
             style={{
-              fontSize: "12px",
-              fontWeight: 600,
-              color: "var(--oide-fg-muted)",
-              marginRight: "4px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              padding: "10px 14px",
+              borderRadius: "var(--oide-radius-md)",
+              border: "1px solid var(--oide-border-strong)",
+              borderLeft: "3px solid var(--oide-accent)",
+              background: "var(--oide-surface-raised)",
+              color: "var(--oide-fg)",
+              fontSize: "13.5px",
             }}
           >
-            Direkt in Werkstatt:
-          </span>
-          {WORKSHOP_CARDS.map((card) => (
-            <button
-              key={`quick-${card.kind}`}
-              type="button"
-              class="oide-btn oide-btn--compact"
-              onPointerEnter={() => onPrefetchWorkshop?.(card.kind)}
-              onFocus={() => onPrefetchWorkshop?.(card.kind)}
-              onTouchStart={() => onPrefetchWorkshop?.(card.kind)}
-              onClick={() => onOpenWorkshop(card.kind)}
+            <span>{focusNotice}</span>
+            {onDismissFocusNotice !== undefined ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                aria-label="Themen-Fokus-Hinweis schließen"
+                onClick={onDismissFocusNotice}
+              >
+                <CloseIcon size={14} />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {visibleWorkshopCards.length > 0 &&
+        (!isTopicFocused || visibleWorkshopCards.length > 1) ? (
+          <nav
+            aria-label="Schnellauswahl Werkstätten"
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: "6px",
+            }}
+          >
+            <span
               style={{
-                borderRadius: "999px",
-                padding: "4px 10px",
-                fontSize: "12.5px",
+                fontSize: "12px",
+                fontWeight: 600,
+                color: "var(--oide-fg-muted)",
+                marginRight: "4px",
               }}
             >
-              {card.shortLabel}
-            </button>
-          ))}
-        </nav>
+              {isTopicFocused ? "Erlaubte Werkstätten:" : "Direkt in Werkstatt:"}
+            </span>
+            {visibleWorkshopCards.map((card) => (
+              <button
+                key={`quick-${card.kind}`}
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onPointerEnter={() => onPrefetchWorkshop?.(card.kind)}
+                onFocus={() => onPrefetchWorkshop?.(card.kind)}
+                onTouchStart={() => onPrefetchWorkshop?.(card.kind)}
+                onClick={() => onOpenWorkshop(card.kind)}
+                style={{
+                  borderRadius: "999px",
+                  padding: "4px 10px",
+                  fontSize: "12.5px",
+                }}
+              >
+                {card.shortLabel}
+              </button>
+            ))}
+          </nav>
+        ) : null}
 
         {signInStatus !== null ? (
           <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
@@ -790,7 +860,14 @@ export function HomeStartView({
                   maxWidth: "68ch",
                 }}
               >
-                Mit deinem Schulkonto werden deine Lösungen automatisch und konfliktsicher gespeichert. Oder starte direkt im Gastmodus in eine der 7 freien Werkstätten.
+                Mit deinem Schulkonto werden deine Lösungen automatisch und konfliktsicher gespeichert.{" "}
+                {isTopicFocused
+                  ? visibleWorkshopCards.length === 1
+                    ? `Oder starte direkt im Gastmodus in die freigegebene Werkstatt (${visibleWorkshopCards[0]!.title}).`
+                    : visibleWorkshopCards.length > 1
+                      ? `Oder starte direkt im Gastmodus in eine der freigegebenen Werkstätten (${formatAllowedModulesSummaryDe(effectiveFocus.homeWorkshopModules)}).`
+                      : ""
+                  : "Oder starte direkt im Gastmodus in eine der 7 freien Werkstätten."}
               </p>
             </div>
 
@@ -1060,13 +1137,15 @@ export function HomeStartView({
                   <span style={{ fontSize: "13.5px", color: "var(--oide-fg-muted)" }}>
                     Noch keine angefangene Kursaufgabe vorhanden. Wähle unten einen Kurs oder starte direkt eine freie Werkstatt.
                   </span>
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    onClick={() => onOpenWorkshop(profile === "explorer" ? "blocks" : "python")}
-                  >
-                    Freie Werkstatt starten
-                  </button>
+                  {fallbackWorkshopKind !== null ? (
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => onOpenWorkshop(fallbackWorkshopKind)}
+                    >
+                      Freie Werkstatt starten
+                    </button>
+                  ) : null}
                 </div>
               )}
             </section>
@@ -1300,15 +1379,15 @@ export function HomeStartView({
                         Kurse neu laden
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--primary oide-btn--compact"
-                      onClick={() =>
-                        onOpenWorkshop(profile === "explorer" ? "blocks" : "java")
-                      }
-                    >
-                      Freie Werkstatt öffnen
-                    </button>
+                    {fallbackNoCourseKind !== null ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => onOpenWorkshop(fallbackNoCourseKind)}
+                      >
+                        Freie Werkstatt öffnen
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               ) : (
@@ -1719,167 +1798,177 @@ export function HomeStartView({
           </>
         )}
 
-        <section
-          aria-label="Freie Werkstätten"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "14px",
-            minWidth: 0,
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-            <h2
-              style={{
-                margin: 0,
-                fontSize: "18px",
-                fontWeight: 600,
-                letterSpacing: "-0.01em",
-              }}
-            >
-              Freie Werkstätten (Schnellstart)
-            </h2>
-            <p
-              style={{
-                margin: 0,
-                fontSize: "13.5px",
-                color: "var(--oide-fg-muted)",
-              }}
-            >
-              Direkt loslegen ohne Kursbindung — alle 7 Werkstätten stehen sofort mit Einstiegsaufgabe bereit.
-            </p>
-          </div>
-
-          <div
+        {visibleWorkshopCards.length > 0 ? (
+          <section
+            aria-label="Freie Werkstätten"
             style={{
-              display: "grid",
-              gridTemplateColumns:
-                "repeat(auto-fill, minmax(min(240px, 100%), 1fr))",
-              gap: "12px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "14px",
+              minWidth: 0,
             }}
           >
-            {WORKSHOP_CARDS.map((card) => (
-              <button
-                key={card.kind}
-                type="button"
-                aria-label={card.title}
-                onPointerEnter={() => onPrefetchWorkshop?.(card.kind)}
-                onFocus={() => onPrefetchWorkshop?.(card.kind)}
-                onTouchStart={() => onPrefetchWorkshop?.(card.kind)}
-                onClick={() => onOpenWorkshop(card.kind)}
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+              <h2
                 style={{
-                  padding: "16px",
-                  borderRadius: "var(--oide-radius-md)",
-                  border: "1px solid var(--oide-border)",
-                  background: "var(--oide-surface)",
-                  boxShadow: "var(--oide-shadow-sm)",
-                  color: "var(--oide-fg)",
-                  cursor: "pointer",
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "flex-start",
-                  gap: "10px",
-                  textAlign: "left",
-                  width: "100%",
-                  minWidth: 0,
+                  margin: 0,
+                  fontSize: "18px",
+                  fontWeight: 600,
+                  letterSpacing: "-0.01em",
                 }}
               >
-                <div
-                  style={{
-                    width: "100%",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "8px",
-                  }}
-                >
-                  <span
-                    style={{
-                      width: "34px",
-                      height: "34px",
-                      borderRadius: "var(--oide-radius-sm)",
-                      background: "var(--oide-surface-subtle)",
-                      color: "var(--oide-accent)",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      flexShrink: 0,
-                    }}
-                  >
-                    {card.icon}
-                  </span>
-                  <span
-                    style={{
-                      padding: "2px 8px",
-                      borderRadius: "999px",
-                      background: "var(--oide-surface-subtle)",
-                      color: "var(--oide-fg-muted)",
-                      fontSize: "11.5px",
-                      fontWeight: 500,
-                    }}
-                  >
-                    {card.badge}
-                  </span>
-                </div>
+                {isTopicFocused
+                  ? visibleWorkshopCards.length === 1
+                    ? "Freigegebene Werkstatt (Themen-Fokus)"
+                    : "Freigegebene Werkstätten (Themen-Fokus)"
+                  : "Freie Werkstätten (Schnellstart)"}
+              </h2>
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: "13.5px",
+                  color: "var(--oide-fg-muted)",
+                }}
+              >
+                {isTopicFocused
+                  ? `Themen-Fokus aktiv: Es ${visibleWorkshopCards.length === 1 ? "ist" : "sind"} nur ${formatAllowedModulesSummaryDe(effectiveFocus.homeWorkshopModules)} freigeschaltet. Fremde Werkstätten bleiben ausgeblendet.`
+                  : "Direkt loslegen ohne Kursbindung — alle 7 Werkstätten stehen sofort mit Einstiegsaufgabe bereit."}
+              </p>
+            </div>
 
-                <div
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns:
+                  "repeat(auto-fill, minmax(min(240px, 100%), 1fr))",
+                gap: "12px",
+              }}
+            >
+              {visibleWorkshopCards.map((card) => (
+                <button
+                  key={card.kind}
+                  type="button"
+                  aria-label={card.title}
+                  onPointerEnter={() => onPrefetchWorkshop?.(card.kind)}
+                  onFocus={() => onPrefetchWorkshop?.(card.kind)}
+                  onTouchStart={() => onPrefetchWorkshop?.(card.kind)}
+                  onClick={() => onOpenWorkshop(card.kind)}
                   style={{
+                    padding: "16px",
+                    borderRadius: "var(--oide-radius-md)",
+                    border: "1px solid var(--oide-border)",
+                    background: "var(--oide-surface)",
+                    boxShadow: "var(--oide-shadow-sm)",
+                    color: "var(--oide-fg)",
+                    cursor: "pointer",
                     display: "flex",
                     flexDirection: "column",
-                    gap: "4px",
+                    alignItems: "flex-start",
+                    gap: "10px",
+                    textAlign: "left",
+                    width: "100%",
                     minWidth: 0,
                   }}
                 >
-                  <span style={{ fontSize: "15px", fontWeight: 600 }}>
-                    {card.title}
-                  </span>
-                  <span
+                  <div
                     style={{
-                      fontSize: "13px",
-                      lineHeight: 1.45,
-                      color: "var(--oide-fg-muted)",
-                      overflowWrap: "anywhere",
+                      width: "100%",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "8px",
                     }}
                   >
-                    {card.description}
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
+                    <span
+                      style={{
+                        width: "34px",
+                        height: "34px",
+                        borderRadius: "var(--oide-radius-sm)",
+                        background: "var(--oide-surface-subtle)",
+                        color: "var(--oide-accent)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {card.icon}
+                    </span>
+                    <span
+                      style={{
+                        padding: "2px 8px",
+                        borderRadius: "999px",
+                        background: "var(--oide-surface-subtle)",
+                        color: "var(--oide-fg-muted)",
+                        fontSize: "11.5px",
+                        fontWeight: 500,
+                      }}
+                    >
+                      {card.badge}
+                    </span>
+                  </div>
 
-        <section
-          aria-label="Üben"
-          style={{
-            padding: "16px",
-            borderRadius: "var(--oide-radius-md)",
-            border: "1px solid var(--oide-border)",
-            background: "var(--oide-surface-raised)",
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "12px",
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
-            <strong style={{ fontSize: "14.5px" }}>
-              Üben (PRIMM &amp; Parsons)
-            </strong>
-            <span style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
-              Vorhersagen festhalten, mit dem Lauf vergleichen und werkstattspezifische Hilfen nutzen.
-            </span>
-          </div>
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact"
-            onClick={onOpenPractice}
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "4px",
+                      minWidth: 0,
+                    }}
+                  >
+                    <span style={{ fontSize: "15px", fontWeight: 600 }}>
+                      {card.title}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: "13px",
+                        lineHeight: 1.45,
+                        color: "var(--oide-fg-muted)",
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {card.description}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {!hidePractice ? (
+          <section
+            aria-label="Üben"
+            style={{
+              padding: "16px",
+              borderRadius: "var(--oide-radius-md)",
+              border: "1px solid var(--oide-border)",
+              background: "var(--oide-surface-raised)",
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+            }}
           >
-            <BookIcon size={14} />
-            <span>Übung öffnen</span>
-          </button>
-        </section>
+            <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+              <strong style={{ fontSize: "14.5px" }}>
+                Üben (PRIMM &amp; Parsons)
+              </strong>
+              <span style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                Vorhersagen festhalten, mit dem Lauf vergleichen und werkstattspezifische Hilfen nutzen.
+              </span>
+            </div>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={onOpenPractice}
+            >
+              <BookIcon size={14} />
+              <span>Übung öffnen</span>
+            </button>
+          </section>
+        ) : null}
 
         {principal?.schoolRole === "student" &&
         principal.sessionScope.kind !== "exam_only" &&
