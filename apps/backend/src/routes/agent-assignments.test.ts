@@ -410,6 +410,33 @@ describe("Agent-API: assignments, context and resuming a run", () => {
   });
 
   describe("submissions", () => {
+    it("say which words stand for people, so that no word of the task or the learner is one", async () => {
+      const read = async () => {
+        const { placeholderLabels, files } = (await submissions()).submissions[0]!;
+        const { content } = files.find((file) => file.path.untrusted === "Queue.java")!;
+        return [placeholderLabels, content.untrusted];
+      };
+      const usual = ["Person", "Nachname"];
+      const other = ["Pseudonym", "Familienname"];
+      await save(anna, "// Annabell");
+      expect(await read()).toEqual([usual, "// Person1"]);
+      await save(anna, "int person1; // Annabell");
+      expect(await read()).toEqual([other, "int person1; // Pseudonym1"]);
+      await save(anna, '"Person 2 gewinnt" // Annabell');
+      expect(await read()).toEqual([other, '"Person 2 gewinnt" // Pseudonym1']);
+
+      // The learner has not got that far yet, but hints and reports may name it.
+      await save(anna, "// Annabell");
+      const setTask = (text: string) =>
+        run("UPDATE assignments SET instructions_md = ? WHERE id = ?", text, Number(assignmentId));
+      setTask("Lege `person1` an. Benedikt hilft.");
+      expect(await read()).toEqual([other, "// Pseudonym1"]);
+      expect((await context()).instructionsMarkdown).toBe("Lege `person1` an. Pseudonym2 hilft.");
+      setTask("Lege los.");
+      await changeStarterFiles([QUEUE, { ...HIDDEN_TEST, content: `${HIDDEN_TEST.content}// person1` }]);
+      expect(await read()).toEqual([other, "// Pseudonym1"]);
+    });
+
     it("hide a name in a file of their own that is called like a hidden test", async () => {
       run("UPDATE users SET last_name = 'Bauer' WHERE id = ?", ben.userId);
       await changeStarterFiles([QUEUE, { ...HIDDEN_TEST, path: "Bauer.java" }]);
