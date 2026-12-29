@@ -29,7 +29,6 @@ import {
   type UpdateAssignmentRequest,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
-import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
 import { sha256Hex } from "../auth/session-service.js";
@@ -203,7 +202,6 @@ const NOT_ALLOWED_TO_EDIT_DE =
 export interface RegisterCourseRoutesOptions {
   readonly dbManager: DatabaseManager;
   readonly gitStore: GitObjectStore;
-  readonly broker: RealtimeBroker;
   readonly collabAuthority: CollabAuthority;
 }
 
@@ -211,7 +209,7 @@ export function registerCourseRoutes(
   app: FastifyInstance,
   options: RegisterCourseRoutesOptions,
 ): void {
-  const { dbManager, gitStore, broker, collabAuthority } = options;
+  const { dbManager, gitStore, collabAuthority } = options;
 
   // GET /api/v2/courses
   app.get(
@@ -944,15 +942,13 @@ export function registerCourseRoutes(
           }
           const updated = updateAssignment(db, assignment, patch, {
             expectedUpdatedAt,
-            readLiveContent: (workspaceId, fileId) =>
-              collabAuthority.readUnsavedContent(workspaceId, fileId),
           });
           return {
             detail: readAssignmentDetail(db, updated.assignment),
             fileChanges: updated.fileChanges,
           };
         }, "assignments:update");
-        announceWorkspaceFileChanges(fileChanges, { collabAuthority, broker });
+        announceWorkspaceFileChanges(fileChanges, collabAuthority);
         return reply.code(200).send(detail);
       } catch (err: unknown) {
         return sendAssignmentWriteError(reply, err);
@@ -1098,6 +1094,7 @@ export function registerCourseRoutes(
           (db) => restoreEditableFiles(db, existingWs.id),
           "assignments:restore-editable-files",
         );
+        collabAuthority.followWorkspace(existingWs.id, { fileListChanged: true });
         return reply
           .code(200)
           .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden, principal)!);

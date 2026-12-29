@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { history, redo, undo } from "@codemirror/commands";
-import { getSyncedVersion, sendableUpdates } from "@codemirror/collab";
 import { EditorSelection, EditorState, type TransactionSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import {
@@ -11,8 +10,10 @@ import {
   lockedRegionsGuard,
   switchFile,
 } from "./CodeEditorCm6.js";
+import { remoteCursorsField } from "./collab-extension.js";
 import { computeMinimalChange } from "./editor-sync.js";
 import { historyCompartment, leaveFile } from "./file-history.js";
+import { SharedDocument } from "./shared-document.js";
 
 /** The parts of an `EditorView` that need no DOM. */
 function createView(doc: string) {
@@ -83,17 +84,21 @@ describe("undo steps per file", () => {
 
   it("does not send the text of the next file to the partner", () => {
     const view = createView("Datei A");
-    view.dispatch({
-      effects: collabCompartment.reconfigure(
-        buildCollabExtension({ startVersion: 3, clientId: "a", role: "driver" }),
-      ),
+    const document = new SharedDocument({
+      origin: { clientSessionId: "a", clientSeq: 0 },
+      version: 3,
+      content: "Datei A",
     });
-    expect(getSyncedVersion(view.state)).toBe(3);
+    view.dispatch({
+      effects: collabCompartment.reconfigure(buildCollabExtension({ document, role: "driver" })),
+    });
+    expect(view.state.field(remoteCursorsField, false)).toBeDefined();
     view.seen.length = 0;
     switchFile(view, "Datei B", undefined);
-    // Not even for a moment: the pair session sends after every single change.
+    // Not even for a moment: the pair session sends every single change.
+    expect(view.seen.length).toBeGreaterThan(0);
     for (const state of view.seen) {
-      expect(() => sendableUpdates(state)).toThrow();
+      expect(state.field(remoteCursorsField, false)).toBeUndefined();
     }
   });
 });

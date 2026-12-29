@@ -5,6 +5,7 @@ export * from "./target-ref.js";
 export * from "./task-hints.js";
 export * from "./workspace.js";
 export * from "./realtime.js";
+export * from "./text-changes.js";
 export * from "./bug-reports.js";
 export * from "./stage-protocol.js";
 export * from "./runtime-ports.js";

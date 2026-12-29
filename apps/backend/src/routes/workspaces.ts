@@ -43,7 +43,9 @@ import {
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import type { GitObjectStore } from "../storage/git-object-store.js";
+import { broadcastBeamerOptOut, checkBeamerOptOut } from "../realtime/beamer-opt-out.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
+import type { CollabAuthority } from "../realtime/collab-authority.js";
 import {
   assignmentNotAvailableError,
   isLearnerInCourse,
@@ -73,7 +75,6 @@ const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
   "archived",
 ]);
 
-const BEAMER_OPT_OUT_LINE1_RE = /^(?:\/\/|#|--|<!--)\s*nicht\s+zeigen\b/i;
 
 const MAX_FILE_PATH_LENGTH = 120;
 const MAX_FILE_PATH_DEPTH = 6;
@@ -372,18 +373,6 @@ function decodeSnapshotFile(
   };
 }
 
-/**
- * Checks line 1 of a text file for the student `/beamer` opt-out directive:
- * `// nicht zeigen`, `# nicht zeigen`, `-- nicht zeigen`, or `<!-- nicht zeigen`.
- */
-export function checkBeamerOptOut(content: string): boolean {
-  const newlineIdx = content.indexOf("\n");
-  const firstLine = (
-    newlineIdx >= 0 ? content.slice(0, newlineIdx) : content
-  ).trim();
-  return BEAMER_OPT_OUT_LINE1_RE.test(firstLine);
-}
-
 const CreateWorkspaceRequestSchema = Type.Object(
   {
     title: Type.String({ minLength: 1, maxLength: 200 }),
@@ -677,36 +666,19 @@ export function loadWorkspaceDetail(
   });
 }
 
-function broadcastBeamerOptOut(
-  broker: RealtimeBroker,
-  wsId: number,
-  courseId: number | null,
-  optedOut: boolean,
-): void {
-  const event = {
-    type: "beamer.optout" as const,
-    workspaceId: String(wsId),
-    optedOut,
-  };
-  broker.publish(`workspace:${wsId}`, event);
-  // Publish ONLY to active beamer:<publicSessionId> topics (never to student-accessible course:<id>).
-  if (courseId !== null) {
-    broker.publishToCourseBeamers(courseId, event);
-  }
-}
-
 export interface RegisterWorkspaceRoutesOptions {
   readonly dbManager: DatabaseManager;
   readonly casStore: CasBlobStore;
   readonly gitStore: GitObjectStore;
   readonly broker: RealtimeBroker;
+  readonly collabAuthority: CollabAuthority;
 }
 
 export function registerWorkspaceRoutes(
   app: FastifyInstance,
   options: RegisterWorkspaceRoutesOptions,
 ): void {
-  const { dbManager, casStore, gitStore, broker } = options;
+  const { dbManager, casStore, gitStore, broker, collabAuthority } = options;
 
   // GET /api/v2/workspaces
   app.get(
@@ -1506,11 +1478,13 @@ export function registerWorkspaceRoutes(
           conflictBackupArtifactId: String(artifactId),
           serverContent: txResult.serverContent,
           serverVersion: txResult.serverVersion,
+          ...(collabAuthority.isSessionLive(wsId) ? { collabActive: true } : {}),
         };
         return reply.code(409).send(conflictResponse);
       }
 
       if (txResult.savedMutated && preflight.file.is_hidden_test === 0) {
+        collabAuthority.followWorkspace(wsId);
         broker.publish(`workspace:${wsId}`, {
           type: "workspace.saved",
           workspaceId: String(wsId),
@@ -1525,7 +1499,10 @@ export function registerWorkspaceRoutes(
         broadcastBeamerOptOut(broker, wsId, txResult.courseId, true);
       }
 
-      return reply.code(txResult.httpStatus).send(txResult.response);
+      return reply.code(txResult.httpStatus).send({
+        ...txResult.response,
+        ...(collabAuthority.isSessionLive(wsId) ? { collabActive: true } : {}),
+      });
     },
   );
 
@@ -2035,6 +2012,7 @@ export function registerWorkspaceRoutes(
         broadcastBeamerOptOut(broker, wsId, txResult.courseId, true);
       }
 
+      collabAuthority.followWorkspace(wsId, { fileListChanged: true });
       return reply.code(201).send({
         workspaceId: String(wsId),
         file: mapWorkspaceFile(txResult.file),
@@ -2317,6 +2295,9 @@ export function registerWorkspaceRoutes(
         });
       }
 
+      collabAuthority.followWorkspace(wsId, {
+        fileListChanged: preflight.file.is_hidden_test === 0,
+      });
       return reply.code(200).send({
         workspaceId: String(wsId),
         file: mapWorkspaceFile(txResult.file),
@@ -2556,6 +2537,9 @@ export function registerWorkspaceRoutes(
         });
       }
 
+      collabAuthority.followWorkspace(wsId, {
+        fileListChanged: preflight.file.is_hidden_test === 0,
+      });
       return reply.code(200).send({
         workspaceId: String(wsId),
         deletedFileId: String(fileId),
@@ -2932,6 +2916,9 @@ export function registerWorkspaceRoutes(
       }
 
       const principal = request.authContext!.principal;
+
+      // Someone typing together with others would otherwise make this fail again and again.
+      using _hold = collabAuthority.holdUpdates(wsId);
 
       const preflight = dbManager.read((db) => {
         const ws = db
@@ -3569,6 +3556,7 @@ export function registerWorkspaceRoutes(
         broadcastBeamerOptOut(broker, wsId, txResult.courseId, true);
       }
 
+      collabAuthority.followWorkspace(wsId, { fileListChanged: true });
       const workspace = loadWorkspaceDetail(dbManager, wsId, allowHidden, principal)!;
       return reply.code(200).send({
         workspace,

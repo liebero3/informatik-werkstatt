@@ -11,6 +11,7 @@ import {
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
+  collabSyncStatusTone,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
   replaceBlockedReasonDe,
@@ -276,6 +277,12 @@ describe("ide-integration-helpers", () => {
       expect(collabSyncStatusLabelDe("reconnecting")).toBe("Verbinde neu…");
       expect(collabSyncStatusLabelDe("resyncing")).toBe("Gleiche ab…");
       expect(collabSyncStatusLabelDe("disconnected")).toBe("Getrennt");
+      expect(collabSyncStatusLabelDe("refused")).toBe("Nicht gespeichert");
+      expect(collabSyncStatusTone("synced")).toBe("ok");
+      expect(collabSyncStatusTone("resyncing")).toBe("idle");
+      for (const status of ["reconnecting", "refused", "disconnected"] as const) {
+        expect(collabSyncStatusTone(status)).toBe("error");
+      }
     });
 
     it("resolves active driver display name with teacher_guest fallback", () => {

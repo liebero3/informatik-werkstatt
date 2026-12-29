@@ -2,6 +2,7 @@ export * from "./auth-client.js";
 export * from "./dirty-journal.js";
 export * from "./keepalive-scheduler.js";
 export * from "./save-engine.js";
+export * from "./shared-files.js";
 export * from "./fetch-sse-client.js";
 export * from "./native-host-adapter.js";
 export * from "./pii-scrubber.js";

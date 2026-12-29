@@ -1,13 +1,4 @@
 import {
-  collab,
-  getSyncedVersion,
-  receiveUpdates,
-  sendableUpdates,
-  type Update,
-} from "@codemirror/collab";
-import {
-  Annotation,
-  ChangeSet,
   EditorState,
   RangeSetBuilder,
   StateEffect,
@@ -23,11 +14,8 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from "@codemirror/view";
-import type {
-  CollabChangeSetJson,
-  CollabRole,
-  CollabSerializedUpdate,
-} from "@oide/contracts";
+import type { CollabRole } from "@oide/contracts";
+import { sharedDocumentAnnotation, type SharedDocument } from "./shared-document.js";
 
 /**
  * Okabe-Ito colorblind-safe 8-slot collaborator palette.
@@ -57,45 +45,27 @@ export interface RemoteCollaboratorCursor {
 }
 
 export interface CollabEditorReceiver {
-  /** Applies serialized remote updates received from the server authority. */
-  readonly applyRemoteUpdates: (
-    updates: readonly CollabSerializedUpdate[],
-  ) => boolean;
   /** Updates remote collaborator cursor/selection decorations. */
   readonly setRemoteCursors: (
     cursors: readonly RemoteCollaboratorCursor[],
   ) => void;
-  /** Returns the current `@codemirror/collab` synced version. */
-  readonly getSyncedVersion: () => number;
 }
 
 export interface EditorCollabConfig {
   readonly enabled?: boolean;
-  /** Stable session/file key (e.g. `${workspaceId}:${fileId}`) used to key the CM6 compartment. */
-  readonly sessionKey?: string;
-  readonly startVersion: number;
-  readonly clientId: string;
+  /** The text of the pair session. While it is set, the editor shows it instead of `value`. */
+  readonly document: SharedDocument;
   readonly role: CollabRole;
-  /** Optional live role getter so role switches do not recreate the `@codemirror/collab` compartment. */
+  /** Optional live role getter so role switches do not recreate the collab compartment. */
   readonly getRole?: () => CollabRole;
   readonly remoteCursors?: readonly RemoteCollaboratorCursor[];
-  readonly presenceThrottleMs?: number;
-  readonly onPushUpdates?: (payload: {
-    readonly version: number;
-    readonly updates: readonly CollabSerializedUpdate[];
-  }) => Promise<void> | void;
+  /** Called for every move of the cursor and once at the start. */
   readonly onPresenceChange?: (selection: {
     readonly anchor: number;
     readonly head: number;
   }) => void;
   readonly onRegisterReceiver?: (receiver: CollabEditorReceiver | null) => void;
 }
-
-/**
- * Annotation attached to remote collaborative update transactions so
- * `lockedRegionsGuard` permits server-authoritative remote edits.
- */
-export const remoteCollabAnnotation = Annotation.define<boolean>();
 
 export const setRemoteCollaboratorCursors = StateEffect.define<
   readonly RemoteCollaboratorCursor[]
@@ -317,56 +287,22 @@ export const collabEditorTheme: Extension = EditorView.theme({
 });
 
 /**
- * Applies serialized remote updates to an `EditorView` via `@codemirror/collab`
- * `receiveUpdates()`. `@codemirror/collab` marks the resulting transaction with
- * `Transaction.remote`, which `lockedRegionsGuard` permits.
- *
- * Returns `false` (instead of throwing uncaught) if the payload is malformed or
- * out-of-sync so the caller can trigger a deterministic full-document resync.
- */
-export function applySerializedRemoteUpdates(
-  view: EditorView,
-  updates: readonly CollabSerializedUpdate[],
-): boolean {
-  if (updates.length === 0) {
-    return false;
-  }
-  try {
-    const cmUpdates: Update[] = updates.map((u) => ({
-      clientID: u.clientId,
-      changes: ChangeSet.fromJSON(u.changes),
-    }));
-    const tr = receiveUpdates(view.state, cmUpdates);
-    view.dispatch(tr);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Creates a CodeMirror 6 collaborative editing extension backed by
- * `@codemirror/collab` with remote cursor/selection decorations, throttled
- * presence reporting, trailing-keystroke follow-up flushing, and `navigator`
- * read-only enforcement.
+ * Connects an editor with a `SharedDocument` and shows the cursors of the others. Without a live
+ * role getter, `navigator` makes the editor read-only.
  */
 export function createCollabExtension(config: EditorCollabConfig): Extension {
   if (config.enabled === false) {
     return [];
   }
 
-  const presenceThrottleMs = config.presenceThrottleMs ?? 250;
-
   const collabPlugin = ViewPlugin.fromClass(
     class {
-      private pushing = false;
-      private pendingFollowUp = false;
       private destroyed = false;
-      private lastPresenceSentMs = 0;
       private readonly view: EditorView;
 
       constructor(view: EditorView) {
         this.view = view;
+        config.document.connectView(view);
 
         // CodeMirror rejects dispatches while it is still mounting this plugin
         // and then drops the plugin for good, so nothing typed would be sent
@@ -382,8 +318,6 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
             });
           }
           config.onRegisterReceiver?.({
-            applyRemoteUpdates: (updates) =>
-              applySerializedRemoteUpdates(this.view, updates),
             setRemoteCursors: (cursors) => {
               if (this.destroyed) {
                 return;
@@ -392,69 +326,39 @@ export function createCollabExtension(config: EditorCollabConfig): Extension {
                 effects: setRemoteCollaboratorCursors.of(cursors),
               });
             },
-            getSyncedVersion: () => getSyncedVersion(this.view.state),
           });
+          this.reportPresence();
         });
       }
 
       update(update: ViewUpdate): void {
-        const activeRole = config.getRole?.() ?? config.role;
-        if (update.docChanged && activeRole !== "navigator") {
-          void this.flushPendingUpdates();
-        }
-        if (update.selectionSet && config.onPresenceChange !== undefined) {
-          const now = Date.now();
-          if (now - this.lastPresenceSentMs >= presenceThrottleMs) {
-            this.lastPresenceSentMs = now;
-            const main = update.state.selection.main;
-            config.onPresenceChange({ anchor: main.anchor, head: main.head });
+        for (const transaction of update.transactions) {
+          if (
+            transaction.docChanged &&
+            transaction.annotation(sharedDocumentAnnotation) !== true
+          ) {
+            config.document.recordEdit(transaction.changes);
           }
+        }
+        if (update.selectionSet) {
+          this.reportPresence();
         }
       }
 
-      private async flushPendingUpdates(): Promise<void> {
-        if (this.destroyed || config.onPushUpdates === undefined) {
-          return;
-        }
-        if (this.pushing) {
-          this.pendingFollowUp = true;
-          return;
-        }
-        const pending = sendableUpdates(this.view.state);
-        if (pending.length === 0) {
-          return;
-        }
-        this.pushing = true;
-        this.pendingFollowUp = false;
-        try {
-          const version = getSyncedVersion(this.view.state);
-          const serialized: CollabSerializedUpdate[] = pending.map((u) => ({
-            clientId: u.clientID,
-            changes: u.changes.toJSON() as CollabChangeSetJson,
-          }));
-          await config.onPushUpdates({ version, updates: serialized });
-        } finally {
-          this.pushing = false;
-          if (this.pendingFollowUp && !this.destroyed) {
-            this.pendingFollowUp = false;
-            void this.flushPendingUpdates();
-          }
-        }
+      private reportPresence(): void {
+        const { anchor, head } = this.view.state.selection.main;
+        config.onPresenceChange?.({ anchor, head });
       }
 
       destroy(): void {
         this.destroyed = true;
-        this.pendingFollowUp = false;
+        config.document.disconnectView(this.view);
         config.onRegisterReceiver?.(null);
       }
     },
   );
 
   const extensions: Extension[] = [
-    collab({
-      startVersion: config.startVersion,
-      clientID: config.clientId,
-    }),
     remoteCursorsField,
     remoteCursorDecorationsField,
     collabPlugin,

@@ -12,6 +12,8 @@ interface BufferedEvent {
   readonly envelope: RealtimeEnvelope;
 }
 
+type StreamClosedListener = (ownerKey: string, topics: ReadonlySet<string>) => void;
+
 interface ActiveStream {
   readonly id: number;
   readonly ownerKey: string;
@@ -72,6 +74,7 @@ export class RealtimeBroker {
   private readonly streamsByTopic = new Map<string, Set<ActiveStream>>();
   private readonly topicBuffers = new Map<string, BufferedEvent[]>();
   private readonly beamerTopicCourses = new Map<string, number>();
+  private streamClosedListener: StreamClosedListener | null = null;
 
   constructor(options?: RealtimeBrokerOptions) {
     this.heartbeatIntervalMs =
@@ -122,6 +125,17 @@ export class RealtimeBroker {
     }
 
     return envelope;
+  }
+
+  /** True while at least one stream (of this owner) is open for this topic. */
+  hasSubscribers(topic: string, ownerKey?: string): boolean {
+    const streams = [...(this.streamsByTopic.get(topic) ?? [])];
+    return streams.some((stream) => ownerKey === undefined || stream.ownerKey === ownerKey);
+  }
+
+  /** `listener` hears about every closed stream, except when the server shuts down. */
+  onStreamClosed(listener: StreamClosedListener): void {
+    this.streamClosedListener = listener;
   }
 
   /**
@@ -390,6 +404,9 @@ export class RealtimeBroker {
           this.streamsByTopic.delete(topic);
         }
       }
+    }
+    if (!this.draining) {
+      this.streamClosedListener?.(stream.ownerKey, stream.topics);
     }
   }
 }

@@ -17,6 +17,7 @@ function createFakeIdbFactory(): {
   factory: IndexedDbFactoryLike;
   openSpy: ReturnType<typeof vi.fn>;
   databases: Map<string, Map<string, unknown>>;
+  steps: readonly string[];
 } {
   const databases = new Map<string, Map<string, unknown>>();
 
@@ -33,6 +34,7 @@ function createFakeIdbFactory(): {
     return req;
   }
 
+  const steps: string[] = [];
   const openSpy = vi.fn((name: string, _version?: number): IndexedDbOpenRequestLike => {
     let storeMap = databases.get(name);
     const needsUpgrade = storeMap === undefined;
@@ -48,6 +50,7 @@ function createFakeIdbFactory(): {
       put(value: unknown) {
         const record = value as { key: string };
         activeStore.set(record.key, structuredClone(value));
+        steps.push("put");
         return makeRequest(record.key);
       },
       get(key: string) {
@@ -84,6 +87,9 @@ function createFakeIdbFactory(): {
           objectStore() {
             return makeObjectStore();
           },
+          commit() {
+            steps.push("commit");
+          },
           oncomplete: null,
           onerror: null,
           onabort: null,
@@ -119,6 +125,7 @@ function createFakeIdbFactory(): {
     factory: { open: openSpy },
     openSpy,
     databases,
+    steps,
   };
 }
 
@@ -126,6 +133,7 @@ const SAMPLE_ENTRY: DirtyJournalEntry = {
   workspaceId: "ws_1",
   fileId: "file_main",
   content: "public class Main {}",
+  savedContent: "public class Main",
   expectedVersion: 3,
   clientSessionId: "sess_1",
   clientSeq: 1,
@@ -191,6 +199,19 @@ describe("DirtyJournal", () => {
 
     await journal.clearAll();
     expect(await journal.listAll()).toHaveLength(0);
+  });
+
+  it("commits at once, so the last key is kept if the page closes right after it", async () => {
+    const fakeIdb = createFakeIdbFactory();
+    const journal = createDirtyJournal({
+      sharedDevice: false,
+      userId: "student_7",
+      idbFactory: fakeIdb.factory,
+    });
+
+    await journal.put(SAMPLE_ENTRY);
+
+    expect(fakeIdb.steps).toEqual(["put", "commit"]);
   });
 
   it("falls back safely to MemoryOnlyDirtyJournal when idbFactory is unavailable", () => {

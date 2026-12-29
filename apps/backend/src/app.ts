@@ -250,9 +250,9 @@ export function createApp(
     ...(oidcAdapter !== undefined ? { oidcAdapter } : {}),
   });
   registerRealtimeRoutes(app, { config, dbManager, sessionService, broker });
-  registerWorkspaceRoutes(app, { dbManager, casStore, gitStore, broker });
+  registerWorkspaceRoutes(app, { dbManager, casStore, gitStore, broker, collabAuthority });
   registerBugReportRoutes(app, { config, dbManager, casStore, broker });
-  registerCourseRoutes(app, { dbManager, gitStore, broker, collabAuthority });
+  registerCourseRoutes(app, { dbManager, gitStore, collabAuthority });
   registerBeamerRoutes(app, { dbManager, sessionService, broker });
   registerSqlRoutes(app, overrides?.sqlRoutes);
   const graderService = registerGraderRoutes(app, {
@@ -268,7 +268,6 @@ export function createApp(
       dbManager,
       casStore,
       agentAuthService,
-      broker,
       collabAuthority,
     });
     registerAgentAssignmentRoutes(app, { config, dbManager });

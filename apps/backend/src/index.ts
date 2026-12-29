@@ -7,5 +7,5 @@ export * from "./http/security.js";
 export * from "./auth/session-service.js";
 export * from "./auth/oidc-adapter.js";
 export * from "./realtime/broker.js";
-export { checkBeamerOptOut } from "./routes/workspaces.js";
+export { checkBeamerOptOut } from "./realtime/beamer-opt-out.js";
 export { scrubPiiText } from "./routes/bug-reports.js";

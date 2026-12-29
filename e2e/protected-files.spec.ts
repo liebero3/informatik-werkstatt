@@ -273,7 +273,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await openAsStudent(page, slug);
     await expect(editorText(page)).toContainText("doppelt");
     await page.getByRole("button", { name: "Weitere Aktionen" }).click();
-    const joined = page.waitForResponse((res) => /\/files\/\d+\/state$/.test(res.url()));
+    const joined = page.waitForResponse((res) => /\/files\/\d+\/state\?/.test(res.url()));
     await page.getByText("Partnerarbeit starten / beitreten").click();
     await joined;
     await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
@@ -303,14 +303,20 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await openAsStudent(page, slug);
     await expect(editorText(page)).toContainText("doppelt");
     await page.getByRole("button", { name: "Weitere Aktionen" }).click();
-    const joined = page.waitForResponse((res) => /\/files\/\d+\/state$/.test(res.url()));
+    const joined = page.waitForResponse((res) => /\/files\/\d+\/state\?/.test(res.url()));
     await page.getByText("Partnerarbeit starten / beitreten").click();
     await joined;
     await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
 
     const statusBar = page.getByRole("contentinfo", { name: "Statusleiste" });
 
-    // Changes a file that is not open; it is saved a few seconds later.
+    // Changes a file that is not open; the lock reaches the server before the new text.
+    let release: () => void = () => {};
+    const isLocked = new Promise<void>((resolve) => (release = resolve));
+    await page.route(/\/collab\/files\/\d+\/updates$/, async (route) => {
+      await isLocked;
+      await route.continue();
+    });
     await editorText(page).press("ControlOrMeta+Shift+f");
     await page.getByRole("button", { name: /^Ganzes Projekt/ }).click();
     await page.getByLabel("Suchbegriff").fill("wert");
@@ -318,11 +324,59 @@ test.describe("Read-only files and hidden tests (#186)", () => {
     await page.getByRole("button", { name: /^Alle ersetzen/ }).click();
     await expect(statusBar.getByText("Speichert…")).toBeVisible();
     await change([main, { ...counter, mode: "readonly" }]);
+    release();
 
     await expect(page.getByRole("status", { name: "Hinweis zu Aufgabendateien" })).toContainText(
       "Dein Text aus „Zahl.java“ liegt jetzt in „Zahl.java.eigene-fassung.txt“.",
     );
     await expect(statusBar.getByText("Gespeichert")).toBeVisible();
+  });
+
+  test("a file that is locked during pair work leaves the own text unmixed, if necessary later", async ({
+    page,
+    request,
+  }) => {
+    const own = { path: "loesung.py", content: "# Deine Lösung\n" };
+    const { slug, change } = await createAssignment(
+      request,
+      [{ path: "main.py", content: "print('Vorlage')\n" }, own],
+      "python",
+    );
+    await openAsStudent(page, slug);
+    await expect(editorText(page)).toContainText("Vorlage");
+    await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+    await page.getByText("Partnerarbeit starten / beitreten").click();
+    await expect(page.getByText("Synchron", { exact: true }).first()).toBeVisible();
+
+    // The lock reaches the server before the new text, and storing the copy fails at first.
+    const isLocked = Promise.withResolvers<void>();
+    await page.route(/\/collab\/files\/\d+\/updates$/, async (route) => {
+      await isLocked.promise;
+      await route.continue();
+    });
+    let failures = 0;
+    await page.route(/\/workspaces\/\d+\/files$/, (route) => {
+      failures += 1;
+      return route.fulfill({ status: 503, json: {} });
+    });
+    await editorText(page).fill("print('mein Text')\n");
+    await change([{ path: "main.py", content: "print('fertig')\n", mode: "readonly" }, own]);
+    isLocked.resolve();
+    const notice = page.getByRole("status", { name: "Hinweis zu Aufgabendateien" });
+    await expect(notice).toContainText("wähle „Erneut speichern“");
+    await expect(editorText(page)).toHaveText("print('mein Text')");
+    // Once after the message of the lock and once after the refused text.
+    await expect.poll(() => failures).toBe(2);
+
+    await page.unroute(/\/workspaces\/\d+\/files$/);
+    await page.getByRole("button", { name: "Erneut speichern" }).first().click();
+    await expect(notice).toContainText(
+      "Dein Text aus „main.py“ liegt jetzt in „main.py.eigene-fassung.txt“.",
+    );
+    await expect(editorText(page)).toHaveText("print('fertig')");
+    await page.getByRole("tab", { name: "Projektdateien" }).click();
+    await page.getByRole("button", { name: "main.py.eigene-fassung.txt" }).click();
+    await expect(editorText(page)).toHaveText("print('mein Text')");
   });
 
   test("text survives when the teacher locks the file while a learner is typing", async ({
@@ -649,7 +703,7 @@ test.describe("Read-only files and hidden tests (#186)", () => {
         "python",
       );
       await page.setViewportSize(VIEWPORTS.laptop);
-      await openAsStudent(page, slug);
+      await openAsStudent(page, slug, action === "types" ? "anna" : undefined);
       await expect(editorText(page)).toContainText("print(1 / 0)");
       await page.getByRole("button", { name: /^Prüfen/ }).first().click();
       const link = page

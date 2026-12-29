@@ -199,8 +199,25 @@ export function collabSyncStatusLabelDe(status: CollabSyncStatus): string {
       return "Verbinde neu…";
     case "resyncing":
       return "Gleiche ab…";
+    case "refused":
+      return "Nicht gespeichert";
     case "disconnected":
       return "Getrennt";
+  }
+}
+
+/** The colour that goes with `collabSyncStatusLabelDe()`: red as long as text might not arrive. */
+export function collabSyncStatusTone(status: CollabSyncStatus): "ok" | "idle" | "error" {
+  switch (status) {
+    case "synced":
+      return "ok";
+    case "connected":
+    case "resyncing":
+      return "idle";
+    case "reconnecting":
+    case "refused":
+    case "disconnected":
+      return "error";
   }
 }
 

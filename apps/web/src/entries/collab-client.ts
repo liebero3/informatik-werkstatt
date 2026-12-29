@@ -1,49 +1,31 @@
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
-  type CollabFileStateResponse,
   type CollabHandoverRequestState,
   type CollabHandoverResponse,
   type CollabHandoverStatus,
   type CollabJoinResponse,
   type CollabLeaveResponse,
   type CollabParticipant,
-  type CollabPushUpdatesResponse,
   type CollabRole,
   type CollabRoleUpdateResponse,
-  type CollabSerializedUpdate,
   type CollabSessionNoteResponse,
   type RealtimeEvent,
+  type WorkspaceFile,
 } from "@oide/contracts";
 import {
   FetchSSEClient,
   type AuthClient,
+  type DirtyJournal,
   type FetchLike,
   type FetchSseStatus,
   type SseMessage,
+  type TrackedFileSnapshot,
   type VisibilitySource,
 } from "@oide/client-core";
+import { SharedFileSet, type ApiFetchLike, type SharedFilesState } from "./shared-file-set.js";
 
 export const MIN_PRESENCE_THROTTLE_MS = 250 as const;
-
-/**
- * A push may stay unconfirmed this long before the status leaves `synced`.
- * Without it, the status pill (an `aria-live` region) would change on every key.
- */
-export const UNCONFIRMED_PUSH_GRACE_MS = 500;
-const MAX_BUFFERED_LOCAL_UPDATES_PER_FILE = 64;
-
-export type ApiFetchLike = (
-  path: string,
-  init?: RequestInit,
-) => Promise<Response>;
-
-export interface CollabRemoteUpdateEvent {
-  readonly workspaceId: string;
-  readonly fileId: string;
-  readonly version: number;
-  readonly updates: readonly CollabSerializedUpdate[];
-}
 
 export interface CollabPresenceEvent {
   readonly workspaceId: string;
@@ -84,11 +66,13 @@ export interface CollabSessionNoteEvent {
   readonly updatedAt: string;
 }
 
+/** `connected`: text is on its way for longer than usual; `refused`: the server does not take it. */
 export type CollabSyncStatus =
   | "disconnected"
   | "connected"
   | "reconnecting"
   | "resyncing"
+  | "refused"
   | "synced";
 
 export interface CollabEditorLocation {
@@ -240,52 +224,6 @@ export function consumeReturnLocation(state: FollowState): {
   };
 }
 
-export type CollabPushResult =
-  | {
-      readonly ok: true;
-      readonly response: CollabPushUpdatesResponse;
-    }
-  | {
-      readonly ok: false;
-      readonly resynced: true;
-      readonly state: CollabFileStateResponse;
-    };
-
-export type IncomingCollabUpdateDecision =
-  | { readonly kind: "already_applied" }
-  | { readonly kind: "gap" }
-  | {
-      readonly kind: "apply";
-      readonly updates: readonly CollabSerializedUpdate[];
-    };
-
-/**
- * Compares a server-confirmed update batch ending at `batchEndVersion` against the
- * local `@codemirror/collab` `syncedVersion`:
- * - Drops updates whose version is `<= syncedVersion` (already applied via own-ACK or SSE replay).
- * - Signals a genuine `"gap"` only when `firstVersion > syncedVersion + 1`.
- * - Slices overlapping replay batches so only unseen updates (`version > syncedVersion`) are applied.
- */
-export function filterIncomingCollabUpdates(
-  syncedVersion: number,
-  batchEndVersion: number,
-  updates: readonly CollabSerializedUpdate[],
-): IncomingCollabUpdateDecision {
-  if (updates.length === 0 || batchEndVersion <= syncedVersion) {
-    return { kind: "already_applied" };
-  }
-  const firstVersion = batchEndVersion - updates.length + 1;
-  if (firstVersion > syncedVersion + 1) {
-    return { kind: "gap" };
-  }
-  const skipCount = Math.max(0, syncedVersion - firstVersion + 1);
-  const unseen = skipCount > 0 ? updates.slice(skipCount) : updates;
-  if (unseen.length === 0) {
-    return { kind: "already_applied" };
-  }
-  return { kind: "apply", updates: unseen };
-}
-
 export class CollabClientError extends Error {
   readonly status: number;
   readonly code: string;
@@ -301,6 +239,8 @@ export class CollabClientError extends Error {
 export interface CollabClientOptions {
   readonly workspaceId: string;
   readonly selfUserId: string;
+  /** The id under which this page also saves files alone. */
+  readonly clientSessionId: string;
   readonly apiFetch: ApiFetchLike;
   readonly authClient?: AuthClient;
   readonly baseUrl?: string;
@@ -308,11 +248,13 @@ export interface CollabClientOptions {
   readonly visibilitySource?: VisibilitySource;
   readonly presenceThrottleMs?: number;
   readonly now?: () => number;
+  readonly journal?: Pick<DirtyJournal, "put" | "delete">;
+  /** The text of a file that is not connected with an editor has changed. */
+  readonly onFileTextChange?: (fileId: string, content: string) => void;
   readonly onParticipantsChange?: (
     participants: readonly CollabParticipant[],
     hasTeacherGuest: boolean,
   ) => void;
-  readonly onRemoteUpdates?: (event: CollabRemoteUpdateEvent) => void;
   readonly onPresence?: (event: CollabPresenceEvent) => void;
   readonly onHandoverChange?: (
     pendingHandover: CollabHandoverRequestState | null,
@@ -322,10 +264,11 @@ export interface CollabClientOptions {
     note: string,
     event?: CollabSessionNoteEvent,
   ) => void;
-  readonly onSyncStatusChange?: (status: CollabSyncStatus) => void;
-  readonly onResync?: (state: CollabFileStateResponse) => void;
-  /** The teacher changed read-only files of the assignment. */
+  readonly onSyncStatusChange?: (status: CollabSyncStatus, files: SharedFilesState) => void;
+  /** Files were added, renamed, removed or locked, or might have been during a break. */
   readonly onFilesChanged?: () => void;
+  /** The work was protected from being shown on the beamer, or released again. */
+  readonly onBeamerOptOut?: (optedOut: boolean) => void;
   readonly onEvicted?: (reason: string) => void;
   readonly onStatusChange?: (status: FetchSseStatus) => void;
   readonly onError?: (error: unknown) => void;
@@ -384,13 +327,12 @@ async function parseErrorResponse(res: Response): Promise<CollabClientError> {
  * - Uses `apiFetch` (Bearer + CSRF) for REST mutations and `FetchSSEClient`
  *   for `workspace:<wsId>` WebKit-safe SSE streaming
  * - Enforces <= 4 Hz (`>= 250 ms`) client-side presence throttling
- * - Automatically resyncs full file state on HTTP 409 version mismatch and SSE reconnect
+ * - `files` sends and receives the text of all files, see `SharedFileSet`
  */
 export class CollabClient {
-  static readonly filterIncomingUpdates = filterIncomingCollabUpdates;
-
   readonly workspaceId: string;
   readonly selfUserId: string;
+  readonly files: SharedFileSet;
 
   private readonly apiFetch: ApiFetchLike;
   private readonly authClient: AuthClient | undefined;
@@ -406,9 +348,6 @@ export class CollabClient {
         hasTeacherGuest: boolean,
       ) => void)
     | undefined;
-  private readonly onRemoteUpdatesCb:
-    | ((event: CollabRemoteUpdateEvent) => void)
-    | undefined;
   private readonly onPresenceCb:
     | ((event: CollabPresenceEvent) => void)
     | undefined;
@@ -422,12 +361,10 @@ export class CollabClient {
     | ((note: string, event?: CollabSessionNoteEvent) => void)
     | undefined;
   private readonly onSyncStatusChangeCb:
-    | ((status: CollabSyncStatus) => void)
-    | undefined;
-  private readonly onResyncCb:
-    | ((state: CollabFileStateResponse) => void)
+    | ((status: CollabSyncStatus, files: SharedFilesState) => void)
     | undefined;
   private readonly onFilesChangedCb: (() => void) | undefined;
+  private readonly onBeamerOptOutCb: ((optedOut: boolean) => void) | undefined;
   private readonly onEvictedCb: ((reason: string) => void) | undefined;
   private readonly onStatusChangeCb:
     | ((status: FetchSseStatus) => void)
@@ -442,18 +379,13 @@ export class CollabClient {
   private colorSlot = 0;
   private participants: readonly CollabParticipant[] = [];
   private hasTeacherGuest = false;
-  private activeFileId: string | null = null;
   private pendingHandover: CollabHandoverRequestState | null = null;
   private sessionNote = "";
   private syncStatus: CollabSyncStatus = "disconnected";
-  private readonly bufferedLocalUpdates = new Map<
-    string,
-    CollabSerializedUpdate[]
-  >();
-  /** Number of the latest push per file that the server has not confirmed yet. */
-  private readonly unconfirmedPushes = new Map<string, number>();
-  private pushCounter = 0;
-  private unconfirmedPushTimer: ReturnType<typeof setTimeout> | null = null;
+  private filesState: SharedFilesState = "synced";
+  private isStreamOpen = false;
+  private isCatchingUp = false;
+  private rejoining: Promise<boolean> | null = null;
 
   private lastPresenceSentAtMs = -Infinity;
   private presenceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -481,16 +413,27 @@ export class CollabClient {
     );
     this.nowFn = options.now ?? (() => Date.now());
     this.onParticipantsChangeCb = options.onParticipantsChange;
-    this.onRemoteUpdatesCb = options.onRemoteUpdates;
     this.onPresenceCb = options.onPresence;
     this.onHandoverChangeCb = options.onHandoverChange;
     this.onSessionNoteChangeCb = options.onSessionNoteChange;
     this.onSyncStatusChangeCb = options.onSyncStatusChange;
-    this.onResyncCb = options.onResync;
     this.onFilesChangedCb = options.onFilesChanged;
+    this.onBeamerOptOutCb = options.onBeamerOptOut;
     this.onEvictedCb = options.onEvicted;
     this.onStatusChangeCb = options.onStatusChange;
     this.onErrorCb = options.onError;
+    this.files = new SharedFileSet({
+      workspaceId: options.workspaceId,
+      clientSessionId: options.clientSessionId,
+      apiFetch: options.apiFetch,
+      rejoin: () => this.rejoin(),
+      onStateChange: () => this.updateSyncStatus(),
+      onFilesChanged: () => this.onFilesChangedCb?.(),
+      ...(options.journal !== undefined ? { journal: options.journal } : {}),
+      ...(options.onFileTextChange !== undefined
+        ? { onTextChange: options.onFileTextChange }
+        : {}),
+    });
   }
 
   isJoined(): boolean {
@@ -513,14 +456,6 @@ export class CollabClient {
     return this.hasTeacherGuest;
   }
 
-  getActiveFileId(): string | null {
-    return this.activeFileId;
-  }
-
-  setActiveFileId(fileId: string | null): void {
-    this.activeFileId = fileId;
-  }
-
   getPendingHandover(): CollabHandoverRequestState | null {
     return this.pendingHandover;
   }
@@ -533,84 +468,31 @@ export class CollabClient {
     return this.syncStatus;
   }
 
-  hasPendingLocalEdits(fileId?: string): boolean {
-    if (fileId !== undefined) {
-      return (this.bufferedLocalUpdates.get(fileId)?.length ?? 0) > 0;
-    }
-    for (const queue of this.bufferedLocalUpdates.values()) {
-      if (queue.length > 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  getBufferedLocalUpdates(fileId: string): readonly CollabSerializedUpdate[] {
-    return this.bufferedLocalUpdates.get(fileId) ?? [];
-  }
-
-  clearBufferedLocalUpdates(fileId?: string): void {
-    if (fileId !== undefined) {
-      this.bufferedLocalUpdates.delete(fileId);
-    } else {
-      this.bufferedLocalUpdates.clear();
-    }
-  }
-
-  private bufferLocalUpdates(
-    fileId: string,
-    updates: readonly CollabSerializedUpdate[],
-  ): void {
-    const existing = this.bufferedLocalUpdates.get(fileId) ?? [];
-    const seen = new Set<string>(existing.map((u) => JSON.stringify(u)));
-    const next = [...existing];
-    for (const update of updates) {
-      const key = JSON.stringify(update);
-      if (seen.has(key)) {
-        continue;
-      }
-      seen.add(key);
-      next.push(update);
-    }
-    const bounded =
-      next.length > MAX_BUFFERED_LOCAL_UPDATES_PER_FILE
-        ? next.slice(next.length - MAX_BUFFERED_LOCAL_UPDATES_PER_FILE)
-        : next;
-    this.bufferedLocalUpdates.set(fileId, bounded);
-  }
-
   private setSyncStatus(next: CollabSyncStatus): void {
-    if (this.syncStatus === next) {
+    const filesState = this.files.state;
+    if (this.syncStatus === next && this.filesState === filesState) {
       return;
     }
     this.syncStatus = next;
-    this.onSyncStatusChangeCb?.(next);
+    this.filesState = filesState;
+    this.onSyncStatusChangeCb?.(next, filesState);
   }
 
-  /** One status covers all files, so an open edit of any file rules out `synced`. */
-  private statusFromOpenEdits(): CollabSyncStatus {
-    return this.unconfirmedPushes.size > 0 || this.hasPendingLocalEdits()
-      ? "connected"
-      : "synced";
-  }
-
-  /** Leaves `synced` while a push is unconfirmed; never hides a connection problem. */
-  private downgradeSyncedIfUnconfirmed(): void {
-    if (this.syncStatus === "synced") {
-      this.setSyncStatus(this.statusFromOpenEdits());
+  /** One status covers the connection and all files. */
+  private updateSyncStatus(): void {
+    if (!this.joined || this.disposed) {
+      this.setSyncStatus("disconnected");
+      return;
     }
-  }
-
-  /** Forgets the open push of one file, or of all files without an argument. */
-  private clearUnconfirmedPushes(fileId?: string): void {
-    if (fileId !== undefined) {
-      this.unconfirmedPushes.delete(fileId);
+    const { state } = this.files;
+    if (state === "refused") {
+      this.setSyncStatus("refused");
+    } else if (state === "retrying" || (!this.isStreamOpen && this.hasOpenedSseOnce)) {
+      this.setSyncStatus("reconnecting");
+    } else if (this.isCatchingUp) {
+      this.setSyncStatus("resyncing");
     } else {
-      this.unconfirmedPushes.clear();
-    }
-    if (this.unconfirmedPushes.size === 0 && this.unconfirmedPushTimer !== null) {
-      clearTimeout(this.unconfirmedPushTimer);
-      this.unconfirmedPushTimer = null;
+      this.setSyncStatus(state === "pending" || !this.isStreamOpen ? "connected" : "synced");
     }
   }
 
@@ -632,18 +514,7 @@ export class CollabClient {
       );
     }
 
-    const res = await this.apiFetch(this.buildCollabPath("/join"), {
-      method: "POST",
-      body: JSON.stringify(
-        preferredRole !== undefined ? { preferredRole } : {},
-      ),
-    });
-
-    if (!res.ok) {
-      throw await parseErrorResponse(res);
-    }
-
-    const data = (await res.json()) as CollabJoinResponse;
+    const data = await this.requestJoin(preferredRole);
     if (this.disposed) {
       // Client was torn down while join was in flight; best-effort leave.
       void this.apiFetch(this.buildCollabPath("/leave"), {
@@ -668,8 +539,53 @@ export class CollabClient {
     }
 
     this.connectSseStream();
+    globalThis.addEventListener?.("pagehide", this.handlePageHide);
     return data;
   }
+
+  private async requestJoin(
+    preferredRole?: "driver" | "navigator",
+  ): Promise<CollabJoinResponse> {
+    const res = await this.apiFetch(this.buildCollabPath("/join"), {
+      method: "POST",
+      body: JSON.stringify(
+        preferredRole !== undefined ? { preferredRole } : {},
+      ),
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return (await res.json()) as CollabJoinResponse;
+  }
+
+  /**
+   * Joins again after the server has ended our participation although this page is still open, e.g.
+   * because another tab of the same person has left or the connection was interrupted for long.
+   * Resolves to `false` if that is not possible.
+   */
+  private rejoin(): Promise<boolean> {
+    this.rejoining ??= this.requestJoin(this.role === "navigator" ? "navigator" : undefined)
+      .then((data) => {
+        if (!this.joined || this.disposed) {
+          return false;
+        }
+        this.applyParticipantsUpdate(data.participants, data.hasTeacherGuest);
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        this.rejoining = null;
+      });
+    return this.rejoining;
+  }
+
+  /** Otherwise somebody who has closed the page would stay in the session for the others. */
+  private readonly handlePageHide = (): void => {
+    void this.apiFetch(this.buildCollabPath("/leave"), {
+      method: "POST",
+      keepalive: true,
+    }).catch(() => {});
+  };
 
   /**
    * Leaves the collaboration session and cleanly tears down the SSE stream and timers.
@@ -677,10 +593,7 @@ export class CollabClient {
   async leave(): Promise<CollabLeaveResponse | null> {
     const wasJoined = this.joined;
     this.joined = false;
-    this.clearPresenceTimer();
-    this.pendingPresence = null;
-    this.bufferedLocalUpdates.clear();
-    this.clearUnconfirmedPushes();
+    this.stopSession();
     await this.disconnectSseStream();
 
     this.participants = [];
@@ -707,6 +620,14 @@ export class CollabClient {
     } catch {
       return null;
     }
+  }
+
+  private stopSession(): void {
+    this.files.close();
+    this.isStreamOpen = false;
+    this.clearPresenceTimer();
+    this.pendingPresence = null;
+    globalThis.removeEventListener?.("pagehide", this.handlePageHide);
   }
 
   /**
@@ -807,115 +728,6 @@ export class CollabClient {
     this.sessionNote = data.note;
     this.onSessionNoteChangeCb?.(this.sessionNote);
     return data;
-  }
-
-  /**
-   * Fetches the authoritative document state and version for a file.
-   */
-  async fetchFileState(fileId: string): Promise<CollabFileStateResponse> {
-    this.activeFileId = fileId;
-    const res = await this.apiFetch(
-      this.buildCollabPath(`/files/${encodeURIComponent(fileId)}/state`),
-      { method: "GET" },
-    );
-    if (!res.ok) {
-      throw await parseErrorResponse(res);
-    }
-    const state = (await res.json()) as CollabFileStateResponse;
-    // Every caller shows the loaded text next, so an open push of this file no
-    // longer stands for text on the screen.
-    this.clearUnconfirmedPushes(fileId);
-    if (this.syncStatus === "connected") {
-      this.setSyncStatus(this.statusFromOpenEdits());
-    }
-    this.pendingHandover = state.pendingHandover ?? null;
-    this.sessionNote = state.sessionNote ?? "";
-    this.applyParticipantsUpdate(
-      state.participants,
-      state.participants.some((p) => p.role === "teacher_guest"),
-    );
-    return state;
-  }
-
-  /**
-   * Pushes local `@codemirror/collab` updates to the authority.
-   * Preserves unsent local edits in RAM if a network failure occurs during disconnect,
-   * and automatically resyncs full file state on HTTP `409` version mismatch.
-   */
-  async pushUpdates(
-    fileId: string,
-    version: number,
-    updates: readonly CollabSerializedUpdate[],
-  ): Promise<CollabPushResult> {
-    if (updates.length === 0) {
-      return {
-        ok: true,
-        response: {
-          workspaceId: this.workspaceId,
-          fileId,
-          version,
-          acceptedCount: 0,
-        },
-      };
-    }
-
-    this.activeFileId = fileId;
-    const pushNumber = ++this.pushCounter;
-    if (this.joined && !this.disposed) {
-      this.unconfirmedPushes.set(fileId, pushNumber);
-      this.unconfirmedPushTimer ??= setTimeout(() => {
-        this.unconfirmedPushTimer = null;
-        this.downgradeSyncedIfUnconfirmed();
-      }, UNCONFIRMED_PUSH_GRACE_MS);
-    }
-    let res: Response;
-    try {
-      res = await this.apiFetch(
-        this.buildCollabPath(`/files/${encodeURIComponent(fileId)}/updates`),
-        {
-          method: "POST",
-          body: JSON.stringify({ version, updates }),
-        },
-      );
-    } catch (err: unknown) {
-      // Protect own unsent edits in RAM across transient disconnects (deduplicated & bounded).
-      this.bufferLocalUpdates(fileId, updates);
-      if (this.joined && !this.disposed) {
-        this.setSyncStatus("reconnecting");
-      }
-      throw err;
-    }
-
-    if (res.status === 409) {
-      if (this.joined && !this.disposed) {
-        this.setSyncStatus("resyncing");
-      }
-      const state = await this.fetchFileState(fileId);
-      if (!this.disposed && this.joined) {
-        this.onResyncCb?.(state);
-        this.setSyncStatus(this.statusFromOpenEdits());
-      }
-      return { ok: false, resynced: true, state };
-    }
-
-    if (!res.ok) {
-      if (res.status >= 500) {
-        this.bufferLocalUpdates(fileId, updates);
-      }
-      this.downgradeSyncedIfUnconfirmed();
-      throw await parseErrorResponse(res);
-    }
-
-    this.bufferedLocalUpdates.delete(fileId);
-    // A newer push of the same file carries edits this response does not confirm.
-    if (this.unconfirmedPushes.get(fileId) === pushNumber) {
-      this.clearUnconfirmedPushes(fileId);
-    }
-    if (this.joined && !this.disposed) {
-      this.setSyncStatus(this.statusFromOpenEdits());
-    }
-    const response = (await res.json()) as CollabPushUpdatesResponse;
-    return { ok: true, response };
   }
 
   /**
@@ -1036,48 +848,15 @@ export class CollabClient {
       onStatusChange: (status: FetchSseStatus) => {
         this.onStatusChangeCb?.(status);
 
-        if (
-          status === "reconnecting" ||
-          status === "paused_hidden" ||
-          status === "connecting"
-        ) {
-          if (this.hasOpenedSseOnce && this.joined && !this.disposed) {
-            this.setSyncStatus("reconnecting");
-          }
-        } else if (status === "disconnected" || status === "evicted") {
-          this.setSyncStatus("disconnected");
-        } else if (status === "open") {
+        this.isStreamOpen = status === "open";
+        if (status === "open") {
           const isReconnect = this.hasOpenedSseOnce;
           this.hasOpenedSseOnce = true;
-          if (
-            isReconnect &&
-            this.joined &&
-            !this.disposed &&
-            this.activeFileId !== null
-          ) {
-            const targetFileId = this.activeFileId;
-            this.setSyncStatus("resyncing");
-            void this.fetchFileState(targetFileId)
-              .then((state) => {
-                if (
-                  !this.disposed &&
-                  this.joined &&
-                  this.activeFileId === targetFileId
-                ) {
-                  this.onResyncCb?.(state);
-                  this.setSyncStatus(this.statusFromOpenEdits());
-                }
-              })
-              .catch((err: unknown) => {
-                if (!this.disposed) {
-                  this.setSyncStatus("reconnecting");
-                  this.onErrorCb?.(err);
-                }
-              });
-          } else if (this.joined && !this.disposed) {
-            this.setSyncStatus(this.statusFromOpenEdits());
+          if (this.joined && !this.disposed) {
+            this.catchUp(isReconnect);
           }
         }
+        this.updateSyncStatus();
       },
       onError: (error: unknown) => {
         if (!this.disposed) {
@@ -1088,6 +867,30 @@ export class CollabClient {
 
     this.sseClient = client;
     client.connect();
+  }
+
+  /** To be called after files were shared: they may have changed since they were loaded. */
+  catchUpIfConnected(): void {
+    // Otherwise this happens as soon as the stream is open.
+    if (this.isStreamOpen) {
+      this.catchUp(false);
+    }
+  }
+
+  /**
+   * The stream replays recent events, but not after a long break or a restart of the server, and
+   * not what happened between reading the files and the first connection.
+   */
+  private catchUp(isReconnect: boolean): void {
+    this.isCatchingUp = isReconnect;
+    if (isReconnect) {
+      void this.rejoin();
+      this.onFilesChangedCb?.();
+    }
+    void this.files.catchUpAll().finally(() => {
+      this.isCatchingUp = false;
+      this.updateSyncStatus();
+    });
   }
 
   private async disconnectSseStream(): Promise<void> {
@@ -1109,14 +912,14 @@ export class CollabClient {
           this.onFilesChangedCb?.();
         }
         break;
-      case "collab.update":
+      case "beamer.optout":
         if (event.workspaceId === this.workspaceId) {
-          this.onRemoteUpdatesCb?.({
-            workspaceId: event.workspaceId,
-            fileId: event.fileId,
-            version: event.version,
-            updates: event.updates,
-          });
+          this.onBeamerOptOutCb?.(event.optedOut);
+        }
+        break;
+      case "collab.update":
+        if (event.workspaceId === this.workspaceId && !this.files.receive(event)) {
+          this.onFilesChangedCb?.();
         }
         break;
       case "collab.presence":
@@ -1212,10 +1015,7 @@ export class CollabClient {
       return;
     }
     this.joined = false;
-    this.clearPresenceTimer();
-    this.pendingPresence = null;
-    this.bufferedLocalUpdates.clear();
-    this.clearUnconfirmedPushes();
+    this.stopSession();
     this.participants = [];
     this.hasTeacherGuest = false;
     this.pendingHandover = null;
@@ -1242,6 +1042,8 @@ export class CollabClient {
     if (selfEntry !== undefined) {
       this.role = selfEntry.role;
       this.colorSlot = selfEntry.colorSlot;
+    } else if (this.joined && !this.disposed) {
+      void this.rejoin();
     }
     this.onParticipantsChangeCb?.(participants, hasTeacherGuest);
   }

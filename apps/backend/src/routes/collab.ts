@@ -414,6 +414,11 @@ export function registerCollabRoutes(
           auth: "user",
         },
       },
+      schema: {
+        querystring: Type.Object({
+          since: Type.Optional(Type.String({ pattern: STRICT_POSITIVE_INT_RE.source, maxLength: 15 })),
+        }),
+      },
     },
     async (request, reply) => {
       const principal = request.authContext!.principal;
@@ -448,8 +453,10 @@ export function registerCollabRoutes(
       }
 
       try {
+        const { since } = request.query as { since?: string };
         const state = collabAuthority.getFileState(wsId, fileId, {
           isStaff: auth.ctx.isTeacherGuest,
+          ...(since !== undefined ? { since: Number(since) } : {}),
         });
         return reply.code(200).send(state);
       } catch (err: unknown) {
@@ -494,6 +501,7 @@ export function registerCollabRoutes(
 
       const body = request.body as CollabPushUpdatesRequest;
       try {
+        await collabAuthority.whenWritable(wsId);
         const result = collabAuthority.pushUpdates({
           workspaceId: wsId,
           fileId,

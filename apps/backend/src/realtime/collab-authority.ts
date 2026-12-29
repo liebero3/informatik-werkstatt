@@ -1,6 +1,32 @@
+/**
+ * How several people edit one file
+ * --------------------------------
+ * 1. The row in `workspace_files` is the only state of a file. Its `version` grows with every
+ *    change, whoever makes it: a normal save, shared typing, a restored snapshot, a teacher.
+ * 2. Clients in a session send what was typed as small updates together with the version they
+ *    know (`POST …/updates`). If that is the version of the row, the authority writes the new text
+ *    to the row, answers with the new version and tells everybody (`collab.update`). Every update
+ *    counts as one version. An answer therefore always means "saved".
+ * 3. If the client is behind, nothing is written. The answer (409) contains the updates it has
+ *    missed. The client moves its own unsent updates behind them and sends them again. It
+ *    recognizes its own updates by their `clientId`, so a lost answer does no harm. This is the
+ *    `clientSessionId` of the page and the number of the edit the update ends with.
+ * 4. Every other way of writing calls `followWorkspace()` afterwards. It compares the row with the
+ *    last known text and passes the difference on as an update. For a normal save the `clientId`
+ *    consists of `clientSessionId` and `clientSeq`, so that its page recognizes it as well when it
+ *    joins later; everything else counts as an update of the server.
+ * 5. The updates kept in memory only save work. A client that is too far behind, or that asks
+ *    after a restart, gets the whole text and works out the difference itself.
+ * 6. `collab.update` may come without updates, because they are too large or not known. Then the
+ *    client fetches what it has missed (`GET …/state?since=`).
+ * 7. Locked files are not shared. Both requests refuse them, so that the client keeps its unsent
+ *    text as a file of its own instead of mixing it with the new text.
+ */
 import { createHash } from "node:crypto";
 import {
+  COLLAB_DOC_MAX_BYTES,
   COLLAB_SESSION_NOTE_MAX_LENGTH,
+  diffTextChanges,
   isHiddenTestConventionPath,
   type CollabChangeSetJson,
   type CollabFileStateResponse,
@@ -14,22 +40,37 @@ import {
   type CollabRoleUpdateResponse,
   type CollabSerializedUpdate,
   type CollabSessionNoteResponse,
+  type RealtimeEvent,
 } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
+import { broadcastBeamerOptOut, checkBeamerOptOut } from "./beamer-opt-out.js";
 import type { RealtimeBroker } from "./broker.js";
 
 export const MAX_STUDENT_COLLABORATORS = 4;
 export const COLLAB_COLOR_SLOT_COUNT = 8;
-const DEFAULT_FLUSH_DEBOUNCE_MS = 3_000;
 const DEFAULT_PRESENCE_THROTTLE_MS = 250;
-const MAX_HISTORY_UPDATES_PER_FILE = 500;
-const MAX_COLLAB_DOC_BYTES = 256 * 1024;
+/**
+ * Whoever is not connected for this long has left, e.g. because of a crash. Long enough for a look
+ * at another app; clients join again by themselves.
+ */
+export const DISCONNECTED_GRACE_MS = 120_000;
+/** Enough for somebody who was offline while the others typed for some minutes. */
+const MAX_KNOWN_UPDATES_PER_FILE = 2_000;
+/** Length of these updates as JSON; a few large pasted texts must not fill the memory. */
+const MAX_KNOWN_UPDATES_LENGTH = 1_000_000;
+/** The broker keeps every event for a while, so larger updates are fetched by the clients. */
+const MAX_BROADCAST_UPDATES_LENGTH = 16_000;
+/** Other ways of writing raise the version by one; more than this means that the row was replaced. */
+const MAX_FOLLOWED_VERSIONS = 100;
+const SERVER_CLIENT_ID = "server";
 const MAX_CHANGESET_OPS = 512;
-const MAX_CHANGESET_INSERT_BYTES = 128 * 1024;
 const MAX_PRESENCE_FILE_PATH_LENGTH = 120;
 const MAX_PRESENCE_LINE = 1_000_000;
 const MAX_PRESENCE_COLUMN = 100_000;
+const FILE_COLUMNS = `id, path, mime_type, content_text, content_sha256, last_save_session_id,
+  last_save_client_seq, last_save_hash, version, is_locked, is_hidden_test`;
+const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 /** Identical for missing and hidden files, so nobody can probe ids for hidden tests. */
 const FILE_NOT_FOUND_MESSAGE = "File not found";
 // eslint-disable-next-line no-control-regex
@@ -83,7 +124,7 @@ export function normalizeLineEndings(text: string): string {
  * - array `[deleteLen, ...insertedLines]`: delete `deleteLen` code units and insert
  *   `insertedLines.join("\n")` (an array `[deleteLen]` deletes without inserting).
  *
- * Enforces strict op-count and inserted-byte bounds, forbids raw `\n`/`\r` inside
+ * Enforces strict op-count and document-size bounds, forbids raw `\n`/`\r` inside
  * individual line elements, and requires exact document-length coverage.
  */
 export function applyCm6ChangeSetJson(
@@ -99,7 +140,6 @@ export function applyCm6ChangeSetJson(
   }
 
   let pos = 0;
-  let totalInsertedBytes = 0;
   const parts: string[] = [];
 
   for (const item of changes) {
@@ -125,7 +165,7 @@ export function applyCm6ChangeSetJson(
       continue;
     }
 
-    if (!Array.isArray(item) || item.length === 0 || item.length > MAX_CHANGESET_OPS) {
+    if (!Array.isArray(item) || item.length === 0) {
       throw new CollabError(
         "collab_invalid_changeset",
         400,
@@ -170,16 +210,7 @@ export function applyCm6ChangeSetJson(
         }
         insertedLines.push(line);
       }
-      const insertedText = insertedLines.join("\n");
-      totalInsertedBytes += Buffer.byteLength(insertedText, "utf8");
-      if (totalInsertedBytes > MAX_CHANGESET_INSERT_BYTES) {
-        throw new CollabError(
-          "collab_invalid_changeset",
-          400,
-          `ChangeSet inserted payload exceeds maximum of ${MAX_CHANGESET_INSERT_BYTES} bytes`,
-        );
-      }
-      parts.push(insertedText);
+      parts.push(insertedLines.join("\n"));
     }
   }
 
@@ -192,11 +223,11 @@ export function applyCm6ChangeSetJson(
   }
 
   const nextDoc = parts.join("");
-  if (Buffer.byteLength(nextDoc, "utf8") > MAX_COLLAB_DOC_BYTES) {
+  if (Buffer.byteLength(nextDoc, "utf8") > COLLAB_DOC_MAX_BYTES) {
     throw new CollabError(
       "collab_doc_too_large",
       413,
-      `Collaborative document exceeds maximum size of ${MAX_COLLAB_DOC_BYTES} bytes`,
+      `Collaborative document exceeds maximum size of ${COLLAB_DOC_MAX_BYTES} bytes`,
     );
   }
   return nextDoc;
@@ -212,24 +243,35 @@ interface ActiveParticipant {
   role: CollabRole;
   readonly colorSlot: number;
   readonly joinedAtMs: number;
+  /** Ends the participation unless a stream is open by then. */
+  leaveTimer?: ReturnType<typeof setTimeout>;
 }
 
-interface HistoryEntry {
-  readonly version: number;
+interface KnownUpdate {
   readonly update: CollabSerializedUpdate;
+  readonly jsonLength: number;
 }
 
-interface CollabFileDoc {
-  readonly fileId: number;
+/** What is known about a file apart from its row: the updates that led to the current version. */
+interface SharedFileLog {
   readonly mimeType: string;
-  readonly isLocked: boolean;
-  readonly isHiddenTest: boolean;
-  doc: string;
+  text: string;
   version: number;
-  dirtyRevision: number;
-  flushedRevision: number;
-  readonly history: HistoryEntry[];
+  /** The state before the first of `updates`, and who saved it; `null` if updates were dropped. */
+  start: CollabFileStateResponse["start"] | null;
+  /** The last one led to `version`, the one before to `version - 1` and so on. */
+  updates: KnownUpdate[];
+  knownLength: number;
+  /** The text was typed together and is not in the blob store yet. */
+  blobMissing: boolean;
   readonly pendingContributors: Set<number>;
+}
+
+interface PresenceThrottle {
+  sentAtMs: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  /** The latest position, sent when the timer ends. */
+  next: RealtimeEvent | null;
 }
 
 interface PendingHandover {
@@ -241,11 +283,10 @@ interface PendingHandover {
 interface WorkspaceCollabSession {
   readonly workspaceId: number;
   readonly participants: Map<number, ActiveParticipant>;
-  readonly files: Map<number, CollabFileDoc>;
-  readonly lastPresenceByUser: Map<number, number>;
+  readonly files: Map<number, SharedFileLog>;
+  readonly presenceByUser: Map<number, PresenceThrottle>;
   pendingHandover: PendingHandover | null;
   sessionNote: string;
-  flushTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface WorkspaceFileRow {
@@ -253,6 +294,10 @@ interface WorkspaceFileRow {
   readonly path: string;
   readonly mime_type: string;
   readonly content_text: string;
+  readonly content_sha256: string;
+  readonly last_save_session_id: string | null;
+  readonly last_save_client_seq: number;
+  readonly last_save_hash: string | null;
   readonly version: number;
   readonly is_locked: number;
   readonly is_hidden_test: number;
@@ -262,7 +307,6 @@ export interface CollabAuthorityOptions {
   readonly dbManager: DatabaseManager;
   readonly casStore: CasBlobStore;
   readonly broker: RealtimeBroker;
-  readonly flushDebounceMs?: number;
   readonly presenceThrottleMs?: number;
 }
 
@@ -317,27 +361,47 @@ export interface CollabSetSessionNoteParams {
 }
 
 /**
- * Server-authoritative in-memory Operational-Transform authority for realtime
- * pair-programming and live-help sessions backed by `fetch`-SSE 2.0, CAS blob
- * persistence, and SQLite `workspace_collaborators`.
+ * Authority for pair-programming and live-help sessions: orders the updates of all clients, writes
+ * them to `workspace_files` and passes them on via `fetch`-SSE 2.0. See the top of this file.
  */
 export class CollabAuthority {
   private readonly dbManager: DatabaseManager;
   private readonly casStore: CasBlobStore;
   private readonly broker: RealtimeBroker;
-  private readonly flushDebounceMs: number;
   private readonly presenceThrottleMs: number;
 
   private readonly sessions = new Map<number, WorkspaceCollabSession>();
-  private readonly flushInFlight = new Map<number, Promise<void>>();
+  /** Workspaces whose files must not change until the promise resolves. */
+  private readonly heldWorkspaces = new Map<number, Promise<void>>();
 
   constructor(options: CollabAuthorityOptions) {
     this.dbManager = options.dbManager;
     this.casStore = options.casStore;
     this.broker = options.broker;
-    this.flushDebounceMs = options.flushDebounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS;
     this.presenceThrottleMs =
       options.presenceThrottleMs ?? DEFAULT_PRESENCE_THROTTLE_MS;
+    this.broker.onStreamClosed((ownerKey, topics) => {
+      for (const session of this.sessions.values()) {
+        if (topics.has(`workspace:${session.workspaceId}`)) {
+          for (const participant of session.participants.values()) {
+            if (ownerKey === `user:${participant.userId}`) {
+              this.leaveUnlessConnected(session.workspaceId, participant);
+            }
+          }
+        }
+      }
+    });
+  }
+
+  /** Must be called whenever somebody may be present without an open stream. */
+  private leaveUnlessConnected(workspaceId: number, participant: ActiveParticipant): void {
+    const { userId } = participant;
+    clearTimeout(participant.leaveTimer);
+    participant.leaveTimer = setTimeout(() => {
+      if (!this.broker.hasSubscribers(`workspace:${workspaceId}`, `user:${userId}`)) {
+        void this.leave(workspaceId, userId).catch(() => {});
+      }
+    }, DISCONNECTED_GRACE_MS).unref();
   }
 
   private loadActiveParticipantsFromDb(workspaceId: number): ActiveParticipant[] {
@@ -383,38 +447,31 @@ export class CollabAuthority {
     if (dbParticipants.length === 0) {
       return null;
     }
+    const session = this.createSession(workspaceId);
+    for (const p of dbParticipants) {
+      session.participants.set(p.userId, p);
+      this.leaveUnlessConnected(workspaceId, p);
+    }
+    return session;
+  }
+
+  private createSession(workspaceId: number): WorkspaceCollabSession {
     const session: WorkspaceCollabSession = {
       workspaceId,
       participants: new Map<number, ActiveParticipant>(),
-      files: new Map<number, CollabFileDoc>(),
-      lastPresenceByUser: new Map<number, number>(),
+      files: new Map<number, SharedFileLog>(),
+      presenceByUser: new Map<number, PresenceThrottle>(),
       pendingHandover: null,
       sessionNote: "",
-      flushTimer: null,
     };
-    for (const p of dbParticipants) {
-      session.participants.set(p.userId, p);
-    }
     this.sessions.set(workspaceId, session);
+    // From now on every change of these files can be passed on as an update.
+    this.followWorkspace(workspaceId);
     return session;
   }
 
   private getOrCreateSession(workspaceId: number): WorkspaceCollabSession {
-    const existing = this.getExistingOrHydrateSession(workspaceId);
-    if (existing !== undefined && existing !== null) {
-      return existing;
-    }
-    const session: WorkspaceCollabSession = {
-      workspaceId,
-      participants: new Map<number, ActiveParticipant>(),
-      files: new Map<number, CollabFileDoc>(),
-      lastPresenceByUser: new Map<number, number>(),
-      pendingHandover: null,
-      sessionNote: "",
-      flushTimer: null,
-    };
-    this.sessions.set(workspaceId, session);
-    return session;
+    return this.getExistingOrHydrateSession(workspaceId) ?? this.createSession(workspaceId);
   }
 
   private serializePendingHandover(
@@ -499,7 +556,7 @@ export class CollabAuthority {
     return this.dbManager.read((db) => {
       return db
         .prepare(
-          `SELECT id, path, mime_type, content_text, version, is_locked, is_hidden_test
+          `SELECT ${FILE_COLUMNS}
              FROM workspace_files
             WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
         )
@@ -521,73 +578,209 @@ export class CollabAuthority {
     );
   }
 
-  private getOrLoadFileDoc(
+  /** A client with unsent text must not mix it with the new text of a locked file. */
+  private assertNotLocked(isLocked: number): void {
+    if (isLocked === 1) {
+      throw new CollabError("file_locked", 403, "This file is locked and cannot be edited");
+    }
+  }
+
+  /** Reads the current row and passes on what was written to it by somebody else. */
+  private openFile(
     session: WorkspaceCollabSession,
     fileId: number,
     isStaff: boolean,
-  ): CollabFileDoc {
-    const existing = session.files.get(fileId);
-    if (existing !== undefined) {
-      this.assertNotHiddenTest(existing.isHiddenTest, isStaff);
-      return existing;
-    }
-
+  ): SharedFileLog {
     const row = this.readWorkspaceFileRow(session.workspaceId, fileId);
     if (row === undefined) {
-      throw new CollabError(
-        "file_not_found",
-        404,
-        FILE_NOT_FOUND_MESSAGE,
+      session.files.delete(fileId);
+      throw new CollabError("file_not_found", 404, FILE_NOT_FOUND_MESSAGE);
+    }
+    this.assertNotHiddenTest(row.is_hidden_test === 1, isStaff);
+    this.assertNotLocked(row.is_locked);
+    return this.followRow(session, row);
+  }
+
+  private followRow(session: WorkspaceCollabSession, row: WorkspaceFileRow): SharedFileLog {
+    const known = session.files.get(row.id);
+    if (known?.version === row.version) {
+      return known;
+    }
+    const text = normalizeLineEndings(row.content_text);
+    const steps = row.version - (known?.version ?? 0);
+    const clientId =
+      row.last_save_session_id !== null && row.last_save_hash === row.content_sha256
+        ? `${row.last_save_session_id}-${row.last_save_client_seq}`
+        : SERVER_CLIENT_ID;
+    if (known === undefined || steps < 0 || steps > MAX_FOLLOWED_VERSIONS) {
+      const file: SharedFileLog = {
+        mimeType: row.mime_type,
+        text,
+        version: row.version,
+        start: { clientId, version: row.version, content: text },
+        updates: [],
+        knownLength: 0,
+        blobMissing: false,
+        pendingContributors: new Set<number>(),
+      };
+      session.files.set(row.id, file);
+      if (known !== undefined) {
+        this.broadcastUpdates(session, row.id, file.version, []);
+      }
+      return file;
+    }
+    // One update per version; the first one carries the whole difference.
+    const unchanged = text.length > 0 ? [text.length] : [];
+    this.recordUpdates(session, row.id, known, text, [
+      {
+        clientId: steps === 1 ? clientId : SERVER_CLIENT_ID,
+        changes: diffTextChanges(known.text, text),
+      },
+      ...Array.from({ length: steps - 1 }, () => ({
+        clientId: SERVER_CLIENT_ID,
+        changes: unchanged,
+      })),
+    ]);
+    return known;
+  }
+
+  /** Remembers updates that are already in the row and tells all clients. */
+  private recordUpdates(
+    session: WorkspaceCollabSession,
+    fileId: number,
+    file: SharedFileLog,
+    text: string,
+    updates: readonly CollabSerializedUpdate[],
+  ): void {
+    file.text = text;
+    file.version += updates.length;
+    const added = updates.map((update) => ({
+      update,
+      jsonLength: JSON.stringify(update).length,
+    }));
+    const addedLength = added.reduce((sum, { jsonLength }) => sum + jsonLength, 0);
+    file.updates.push(...added);
+    file.knownLength += addedLength;
+    // Dropped in larger steps, because removing from the front moves all the others.
+    if (
+      file.updates.length > MAX_KNOWN_UPDATES_PER_FILE * 1.2 ||
+      file.knownLength > MAX_KNOWN_UPDATES_LENGTH * 1.2
+    ) {
+      this.dropOldUpdates(file);
+    }
+    this.broadcastUpdates(
+      session,
+      fileId,
+      file.version,
+      addedLength > MAX_BROADCAST_UPDATES_LENGTH ? [] : updates,
+    );
+  }
+
+  private dropOldUpdates(file: SharedFileLog): void {
+    let first = file.updates.length;
+    let length = 0;
+    while (first > 0 && file.updates.length - first < MAX_KNOWN_UPDATES_PER_FILE) {
+      const { jsonLength } = file.updates[first - 1]!;
+      if (length + jsonLength > MAX_KNOWN_UPDATES_LENGTH) {
+        break;
+      }
+      length += jsonLength;
+      first -= 1;
+    }
+    file.updates = file.updates.slice(first);
+    file.start = null;
+    file.knownLength = length;
+  }
+
+  private broadcastUpdates(
+    session: WorkspaceCollabSession,
+    fileId: number,
+    version: number,
+    updates: readonly CollabSerializedUpdate[],
+  ): void {
+    this.broker.publish(`workspace:${session.workspaceId}`, {
+      type: "collab.update",
+      workspaceId: String(session.workspaceId),
+      fileId: String(fileId),
+      version,
+      updates: [...updates],
+    });
+  }
+
+  /** Everything after `version`, or `undefined` if not all of it is known any more. */
+  private updatesSince(
+    file: SharedFileLog,
+    version: number,
+  ): readonly CollabSerializedUpdate[] | undefined {
+    const missed = file.version - version;
+    return missed < 0 || missed > file.updates.length
+      ? undefined
+      : file.updates.slice(file.updates.length - missed).map(({ update }) => update);
+  }
+
+  /**
+   * Must be called after files of a workspace were written in any other way than `pushUpdates()`.
+   * `fileListChanged` also tells the clients that files were added, renamed, removed or locked.
+   */
+  followWorkspace(workspaceId: number, options?: { readonly fileListChanged: boolean }): void {
+    const session = this.sessions.get(workspaceId);
+    if (session !== undefined) {
+      const rows = this.dbManager.read(
+        (db) =>
+          db
+            .prepare(
+              `SELECT ${FILE_COLUMNS}
+                 FROM workspace_files
+                WHERE workspace_id = ? AND is_folder = 0 AND is_locked = 0 AND is_hidden_test = 0`,
+            )
+            .all(workspaceId) as unknown as WorkspaceFileRow[],
       );
+      const sharedIds = new Set(rows.map((row) => row.id));
+      for (const fileId of session.files.keys()) {
+        if (!sharedIds.has(fileId)) {
+          session.files.delete(fileId);
+        }
+      }
+      for (const row of rows) {
+        this.followRow(session, row);
+      }
     }
-
-    const isHiddenTest = row.is_hidden_test === 1;
-    this.assertNotHiddenTest(isHiddenTest, isStaff);
-
-    const fileDoc: CollabFileDoc = {
-      fileId: row.id,
-      mimeType: row.mime_type,
-      isLocked: row.is_locked === 1,
-      isHiddenTest,
-      doc: normalizeLineEndings(row.content_text),
-      version: row.version,
-      dirtyRevision: 0,
-      flushedRevision: 0,
-      history: [],
-      pendingContributors: new Set<number>(),
-    };
-    session.files.set(fileId, fileDoc);
-    return fileDoc;
-  }
-
-  /** Text of a jointly edited file while the database does not have it yet. */
-  readUnsavedContent(workspaceId: number, fileId: number): string | undefined {
-    const fileDoc = this.sessions.get(workspaceId)?.files.get(fileId);
-    return fileDoc !== undefined && fileDoc.dirtyRevision > fileDoc.flushedRevision
-      ? fileDoc.doc
-      : undefined;
-  }
-
-  /** Drops cached documents whose rows were replaced; the next access reads the new row. */
-  forgetFiles(workspaceId: number, fileIds: readonly number[]): void {
-    const files = this.sessions.get(workspaceId)?.files;
-    for (const fileId of fileIds) {
-      files?.delete(fileId);
-    }
-  }
-
-  private scheduleFlush(session: WorkspaceCollabSession): void {
-    if (session.flushTimer !== null) {
-      return;
-    }
-    session.flushTimer = setTimeout(() => {
-      session.flushTimer = null;
-      void this.flushWorkspace(session.workspaceId).catch(() => {
-        // Never allow background flush errors to trigger unhandledRejection;
-        // dirtyRevision > flushedRevision remains set for retry or shutdown drain.
+    if (options?.fileListChanged === true) {
+      this.broker.publish(`workspace:${workspaceId}`, {
+        type: "workspace.files_changed",
+        workspaceId: String(workspaceId),
       });
-    }, this.flushDebounceMs);
-    session.flushTimer.unref?.();
+    }
+  }
+
+  /** True while somebody is connected to the session of this workspace. */
+  isSessionLive(workspaceId: number): boolean {
+    return (
+      this.broker.hasSubscribers(`workspace:${workspaceId}`) &&
+      (this.getExistingOrHydrateSession(workspaceId)?.participants.size ?? 0) > 0
+    );
+  }
+
+  /**
+   * Lets shared typing wait until the returned hold is disposed, e.g. while a snapshot is restored.
+   */
+  holdUpdates(workspaceId: number): Disposable {
+    const before = this.heldWorkspaces.get(workspaceId);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const held = Promise.all([before, promise]).then(() => {
+      if (this.heldWorkspaces.get(workspaceId) === held) {
+        this.heldWorkspaces.delete(workspaceId);
+      }
+    });
+    this.heldWorkspaces.set(workspaceId, held);
+    return { [Symbol.dispose]: resolve };
+  }
+
+  /** Resolves when no hold is left on this workspace. */
+  async whenWritable(workspaceId: number): Promise<void> {
+    while (this.heldWorkspaces.has(workspaceId)) {
+      await this.heldWorkspaces.get(workspaceId);
+    }
   }
 
   /**
@@ -623,6 +816,7 @@ export class CollabAuthority {
     const session = this.getOrCreateSession(params.workspaceId);
     const existing = session.participants.get(params.userId);
     if (existing !== undefined) {
+      this.leaveUnlessConnected(params.workspaceId, existing);
       const participants = this.serializeParticipants(session);
       const pendingHandover = this.serializePendingHandover(session.pendingHandover);
       return {
@@ -683,6 +877,7 @@ export class CollabAuthority {
     }, "collab:join");
 
     session.participants.set(params.userId, participant);
+    this.leaveUnlessConnected(params.workspaceId, participant);
     this.broadcastParticipants(session);
 
     const pendingHandover = this.serializePendingHandover(session.pendingHandover);
@@ -699,7 +894,7 @@ export class CollabAuthority {
 
   /**
    * Removes a participant from a workspace collaboration session.
-   * Flushes dirty files to CAS + SQLite when the last participant leaves.
+   * Stores the shared texts in the CAS when the last participant leaves.
    */
   async leave(
     workspaceId: number,
@@ -723,8 +918,10 @@ export class CollabAuthority {
       };
     }
 
+    clearTimeout(session.participants.get(userId)?.leaveTimer);
     const existed = session.participants.delete(userId);
-    session.lastPresenceByUser.delete(userId);
+    clearTimeout(session.presenceByUser.get(userId)?.timer ?? undefined);
+    session.presenceByUser.delete(userId);
 
     if (session.pendingHandover?.requesterUserId === userId) {
       session.pendingHandover = null;
@@ -754,10 +951,6 @@ export class CollabAuthority {
       session.pendingHandover = null;
       await this.flushWorkspace(workspaceId);
       if (session.participants.size === 0) {
-        if (session.flushTimer !== null) {
-          clearTimeout(session.flushTimer);
-          session.flushTimer = null;
-        }
         this.sessions.delete(workspaceId);
       }
     }
@@ -871,33 +1064,43 @@ export class CollabAuthority {
 
   /**
    * Returns the authoritative full text, monotonic version, and participant list
-   * for deterministic resync (e.g. after iPad 9s background teardown or disconnect).
+   * for deterministic resync (e.g. after iPad 9s background teardown or disconnect), with the
+   * updates after `since` if all of them are known.
    * Does NOT allocate persistent `sessions` Map entries when no session is active.
    */
   getFileState(
     workspaceId: number,
     fileId: number,
-    options?: { readonly isStaff?: boolean },
+    options?: { readonly isStaff?: boolean; readonly since?: number },
   ): CollabFileStateResponse {
     const isStaff = options?.isStaff === true;
     const session = this.getExistingOrHydrateSession(workspaceId);
-    if (session !== null) {
-      const fileDoc = this.getOrLoadFileDoc(session, fileId, isStaff);
+    const row = this.readWorkspaceFileRow(workspaceId, fileId);
+    if (session !== null && row?.is_locked !== 1) {
+      const file = this.openFile(session, fileId, isStaff);
+      const { since } = options ?? {};
+      const start =
+        since !== undefined && file.start != null && since < file.start.version
+          ? file.start
+          : undefined;
+      const updates =
+        since !== undefined ? this.updatesSince(file, start?.version ?? since) : undefined;
       const pendingHandover = this.serializePendingHandover(session.pendingHandover);
       return {
         workspaceId: String(workspaceId),
         fileId: String(fileId),
-        version: fileDoc.version,
-        content: fileDoc.doc,
-        contentSha256: sha256TextHex(fileDoc.doc),
+        version: file.version,
+        content: file.text,
+        contentSha256: sha256TextHex(file.text),
+        ...(updates !== undefined ? { updates: [...updates] } : {}),
+        ...(start !== undefined ? { start } : {}),
         participants: this.serializeParticipants(session),
         ...(pendingHandover !== undefined ? { pendingHandover } : {}),
         ...(session.sessionNote.length > 0 ? { sessionNote: session.sessionNote } : {}),
       };
     }
 
-    // No active collab session: read directly from SQLite without leaking a Map entry.
-    const row = this.readWorkspaceFileRow(workspaceId, fileId);
+    // No active collab session or a locked file: read directly from SQLite without leaking a Map entry.
     if (row === undefined) {
       throw new CollabError(
         "file_not_found",
@@ -906,6 +1109,9 @@ export class CollabAuthority {
       );
     }
     this.assertNotHiddenTest(row.is_hidden_test === 1, isStaff);
+    if (options?.since !== undefined) {
+      this.assertNotLocked(row.is_locked);
+    }
     const normalized = normalizeLineEndings(row.content_text);
     return {
       workspaceId: String(workspaceId),
@@ -918,7 +1124,7 @@ export class CollabAuthority {
   }
 
   /**
-   * Accepts a batch of CM6 operational-transform updates at `clientVersion`.
+   * Accepts a batch of CM6 operational-transform updates at `clientVersion` and saves the result.
    * Rejects `navigator` edits with 403, `is_locked` files with 403, `is_hidden_test`
    * files unconditionally, and stale versions with 409.
    */
@@ -940,75 +1146,83 @@ export class CollabAuthority {
       );
     }
 
-    const fileDoc = this.getOrLoadFileDoc(session, params.fileId, params.isStaff);
-    if (fileDoc.isLocked) {
-      throw new CollabError(
-        "file_locked",
-        403,
-        "This file is locked and cannot be edited",
-      );
-    }
+    const file = this.openFile(session, params.fileId, params.isStaff);
 
-    if (params.clientVersion !== fileDoc.version) {
-      const missedUpdates =
-        params.clientVersion < fileDoc.version
-          ? fileDoc.history
-              .filter((entry) => entry.version > params.clientVersion)
-              .map((entry) => entry.update)
-          : [];
-      const hasCompleteCatchup =
-        params.clientVersion < fileDoc.version &&
-        missedUpdates.length === fileDoc.version - params.clientVersion;
-
+    if (params.clientVersion !== file.version) {
+      const missedUpdates = this.updatesSince(file, params.clientVersion);
       throw new CollabError(
         "collab_version_conflict",
         409,
-        `Version mismatch: expected ${fileDoc.version}, got ${params.clientVersion}`,
+        `Version mismatch: expected ${file.version}, got ${params.clientVersion}`,
         {
-          serverVersion: fileDoc.version,
-          ...(hasCompleteCatchup ? { missedUpdates } : { resyncRequired: true }),
+          serverVersion: file.version,
+          ...(missedUpdates !== undefined ? { missedUpdates } : { resyncRequired: true }),
         },
       );
     }
 
-    // Apply all updates atomically in memory before mutating fileDoc.
-    let nextDoc = fileDoc.doc;
+    let text = file.text;
     for (const update of params.updates) {
-      nextDoc = applyCm6ChangeSetJson(nextDoc, update.changes);
+      text = applyCm6ChangeSetJson(text, update.changes);
     }
-
-    fileDoc.doc = nextDoc;
-    for (const update of params.updates) {
-      fileDoc.version += 1;
-      fileDoc.history.push({ version: fileDoc.version, update });
-    }
-    while (fileDoc.history.length > MAX_HISTORY_UPDATES_PER_FILE) {
-      fileDoc.history.shift();
-    }
-    fileDoc.dirtyRevision += 1;
-    fileDoc.pendingContributors.add(params.userId);
-
-    this.scheduleFlush(session);
-
-    this.broker.publish(`workspace:${params.workspaceId}`, {
-      type: "collab.update",
-      workspaceId: String(params.workspaceId),
-      fileId: String(params.fileId),
-      version: fileDoc.version,
-      updates: [...params.updates],
-    });
+    this.saveText(params.workspaceId, params.fileId, text, file.version + params.updates.length);
+    file.blobMissing = true;
+    file.pendingContributors.add(params.userId);
+    this.recordUpdates(session, params.fileId, file, text, params.updates);
 
     return {
       workspaceId: String(params.workspaceId),
       fileId: String(params.fileId),
-      version: fileDoc.version,
+      version: file.version,
       acceptedCount: params.updates.length,
     };
   }
 
   /**
+   * No tab may treat this version as its own last save: a tab that still works alone and has
+   * missed the shared typing gets a conflict instead of overwriting it.
+   */
+  private saveText(workspaceId: number, fileId: number, text: string, version: number): void {
+    const newlyOptedOut = this.dbManager.writeTx((db) => {
+      db.prepare(
+        `UPDATE workspace_files
+            SET content_text = ?,
+                content_sha256 = ?,
+                size_bytes = ?,
+                version = ?,
+                last_save_session_id = NULL,
+                last_save_client_seq = 0,
+                last_save_hash = NULL,
+                updated_at = ${NOW}
+          WHERE id = ? AND workspace_id = ?`,
+      ).run(
+        text,
+        sha256TextHex(text),
+        Buffer.byteLength(text, "utf8"),
+        version,
+        fileId,
+        workspaceId,
+      );
+      db.prepare(`UPDATE workspaces SET updated_at = ${NOW} WHERE id = ?`).run(workspaceId);
+      return checkBeamerOptOut(text)
+        ? (db
+            .prepare(
+              `UPDATE workspaces SET showcase_opt_out = 1
+                WHERE id = ? AND showcase_opt_out = 0
+                RETURNING course_id`,
+            )
+            .get(workspaceId) as { readonly course_id: number | null } | undefined)
+        : undefined;
+    }, "collab:save");
+    if (newlyOptedOut !== undefined) {
+      broadcastBeamerOptOut(this.broker, workspaceId, newlyOptedOut.course_id, true);
+    }
+  }
+
+  /**
    * Broadcasts ephemeral cursor/selection/location presence over SSE, throttled to ~4 Hz
-   * per user with zero SQLite writes and zero Map allocation for non-joined callers.
+   * per user with zero SQLite writes and zero Map allocation for non-joined callers. The last
+   * position is always sent, if necessary a moment later (`broadcast: false`).
    * Never broadcasts presence for `is_hidden_test = 1` or hidden-test convention paths.
    */
   publishPresence(params: CollabPresenceParams): { readonly broadcast: boolean } {
@@ -1055,14 +1269,7 @@ export class CollabAuthority {
         ? Math.min(MAX_PRESENCE_COLUMN, Math.max(1, params.column))
         : undefined;
 
-    const nowMs = Date.now();
-    const lastMs = session.lastPresenceByUser.get(params.userId) ?? 0;
-    if (nowMs - lastMs < this.presenceThrottleMs) {
-      return { broadcast: false };
-    }
-    session.lastPresenceByUser.set(params.userId, nowMs);
-
-    this.broker.publish(`workspace:${params.workspaceId}`, {
+    const event: RealtimeEvent = {
       type: "collab.presence",
       workspaceId: String(params.workspaceId),
       fileId: String(params.fileId),
@@ -1077,9 +1284,38 @@ export class CollabAuthority {
         : {}),
       ...(safeLine !== undefined ? { line: safeLine } : {}),
       ...(safeColumn !== undefined ? { column: safeColumn } : {}),
-    });
+    };
+    return { broadcast: this.sendThrottled(session, params.userId, event) };
+  }
 
-    return { broadcast: true };
+  private sendThrottled(
+    session: WorkspaceCollabSession,
+    userId: number,
+    event: RealtimeEvent,
+  ): boolean {
+    const topic = `workspace:${session.workspaceId}`;
+    const throttle = session.presenceByUser.get(userId) ?? {
+      sentAtMs: 0,
+      timer: null,
+      next: null,
+    };
+    session.presenceByUser.set(userId, throttle);
+    const waitMs = throttle.sentAtMs + this.presenceThrottleMs - Date.now();
+    if (waitMs <= 0 && throttle.timer === null) {
+      throttle.sentAtMs = Date.now();
+      this.broker.publish(topic, event);
+      return true;
+    }
+    throttle.next = event;
+    throttle.timer ??= setTimeout(() => {
+      throttle.timer = null;
+      throttle.sentAtMs = Date.now();
+      if (throttle.next !== null) {
+        this.broker.publish(topic, throttle.next);
+        throttle.next = null;
+      }
+    }, waitMs).unref();
+    return false;
   }
 
   /**
@@ -1349,11 +1585,11 @@ export class CollabAuthority {
       for (const userId of session.participants.keys()) {
         contributorIds.add(userId);
       }
-      for (const fileDoc of session.files.values()) {
-        for (const userId of fileDoc.pendingContributors) {
+      for (const file of session.files.values()) {
+        for (const userId of file.pendingContributors) {
           contributorIds.add(userId);
         }
-        fileDoc.pendingContributors.clear();
+        file.pendingContributors.clear();
       }
     }
     if (contributorIds.size === 0) {
@@ -1370,149 +1606,40 @@ export class CollabAuthority {
     }, "collab:snapshot-contributors");
   }
 
-  /**
-   * Persists all dirty collaborative files for a workspace atomically to CAS + `workspace_files`.
-   * Uses monotonic `dirtyRevision` vs `flushedRevision` so edits arriving mid-flush
-   * are guaranteed to be persisted on a follow-up pass.
-   */
+  /** Stores texts that were typed together in the CAS. They are already in `workspace_files`. */
   async flushWorkspace(workspaceId: number): Promise<void> {
-    const inFlight = this.flushInFlight.get(workspaceId);
-    if (inFlight !== undefined) {
-      await inFlight;
-    }
-
-    const session = this.sessions.get(workspaceId);
-    if (session === undefined) {
-      return;
-    }
-
-    if (session.flushTimer !== null) {
-      clearTimeout(session.flushTimer);
-      session.flushTimer = null;
-    }
-
-    const run = (async () => {
-      const dirtyFiles = [...session.files.values()].filter(
-        (f) => f.dirtyRevision > f.flushedRevision,
-      );
-      if (dirtyFiles.length === 0) {
-        return;
-      }
-
-      const snapshots = dirtyFiles.map((fileDoc) => ({
-        fileDoc,
-        fileId: fileDoc.fileId,
-        mimeType: fileDoc.mimeType,
-        doc: fileDoc.doc,
-        version: fileDoc.version,
-        targetRevision: fileDoc.dirtyRevision,
-      }));
-
-      const persistedBlobs: Array<{
-        readonly fileDoc: CollabFileDoc;
-        readonly fileId: number;
-        readonly doc: string;
-        readonly version: number;
-        readonly targetRevision: number;
-        readonly sha256: string;
-        readonly sizeBytes: number;
-      }> = [];
-
-      for (const snap of snapshots) {
-        const buf = Buffer.from(snap.doc, "utf8");
-        const blob = await this.casStore.put(buf, { mimeType: snap.mimeType });
-        persistedBlobs.push({
-          fileDoc: snap.fileDoc,
-          fileId: snap.fileId,
-          doc: snap.doc,
-          version: snap.version,
-          targetRevision: snap.targetRevision,
-          sha256: blob.sha256,
-          sizeBytes: blob.uncompressedBytes,
-        });
-      }
-
-      if (this.dbManager.isClosed()) {
-        return;
-      }
-
-      this.dbManager.writeTx((db) => {
-        const updateFile = db.prepare(
-          `UPDATE workspace_files
-              SET content_text = ?,
-                  content_sha256 = ?,
-                  size_bytes = ?,
-                  version = MAX(version, ?),
-                  updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-            WHERE id = ? AND workspace_id = ? AND is_locked = 0 AND is_hidden_test = 0`,
-        );
-        for (const item of persistedBlobs) {
-          updateFile.run(
-            item.doc,
-            item.sha256,
-            item.sizeBytes,
-            item.version,
-            item.fileId,
-            workspaceId,
-          );
+    for (const file of this.sessions.get(workspaceId)?.files.values() ?? []) {
+      if (file.blobMissing) {
+        file.blobMissing = false;
+        try {
+          await this.casStore.put(Buffer.from(file.text, "utf8"), { mimeType: file.mimeType });
+        } catch (error: unknown) {
+          file.blobMissing = true;
+          throw error;
         }
-        db.prepare(
-          `UPDATE workspaces
-              SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
-            WHERE id = ?`,
-        ).run(workspaceId);
-      }, "collab:flush");
-
-      let hasMoreDirty = false;
-      for (const item of persistedBlobs) {
-        item.fileDoc.flushedRevision = Math.max(
-          item.fileDoc.flushedRevision,
-          item.targetRevision,
-        );
-        if (item.fileDoc.dirtyRevision > item.fileDoc.flushedRevision) {
-          hasMoreDirty = true;
-        }
-      }
-      if (hasMoreDirty && session.participants.size > 0) {
-        this.scheduleFlush(session);
-      }
-    })();
-
-    this.flushInFlight.set(workspaceId, run);
-    try {
-      await run;
-    } finally {
-      if (this.flushInFlight.get(workspaceId) === run) {
-        this.flushInFlight.delete(workspaceId);
       }
     }
   }
 
   /**
-   * Graceful shutdown drain: flushes all dirty collaborative files across all
-   * active workspaces and clears pending timers. Throws at the end if some could not be saved.
+   * Graceful shutdown drain: flushes the files of all active workspaces. Throws at the end if some
+   * could not be stored.
    */
   async drainAll(): Promise<void> {
-    const workspaceIds = [...this.sessions.keys()];
-    const unsavedIds: number[] = [];
+    const failedIds: number[] = [];
     const errors: unknown[] = [];
-    for (const wsId of workspaceIds) {
-      const session = this.sessions.get(wsId);
-      if (session !== undefined && session.flushTimer !== null) {
-        clearTimeout(session.flushTimer);
-        session.flushTimer = null;
-      }
+    for (const wsId of [...this.sessions.keys()]) {
       try {
         await this.flushWorkspace(wsId);
       } catch (err: unknown) {
-        unsavedIds.push(wsId);
+        failedIds.push(wsId);
         errors.push(err);
       }
     }
     if (errors.length > 0) {
       throw new AggregateError(
         errors,
-        `Shared editing changes were not saved for workspaces ${unsavedIds.join(", ")}.`,
+        `Shared editing changes were not stored for workspaces ${failedIds.join(", ")}.`,
       );
     }
   }

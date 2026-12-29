@@ -24,7 +24,6 @@ import {
   readStarterFiles,
   storedPathOf,
   syncProtectedFiles,
-  type ProtectedFileSyncInput,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
 import { readAssignmentHints } from "./assignment-hints.js";
@@ -389,8 +388,7 @@ export function createAssignment(
   return getAssignment(db, Number(res.lastInsertRowid))!;
 }
 
-export interface AssignmentUpdateOptions
-  extends Pick<ProtectedFileSyncInput, "readLiveContent"> {
+export interface AssignmentUpdateOptions {
   readonly expectedUpdatedAt?: string | undefined;
 }
 
@@ -523,7 +521,6 @@ export function updateAssignment(
     assignment: readFileOwner(next),
     previousFiles: readStarterFiles(current),
     nextFiles: readStarterFiles(next),
-    readLiveContent: options.readLiveContent,
   });
   return { assignment: getAssignment(db, current.id)!, changed: true, fileChanges };
 }

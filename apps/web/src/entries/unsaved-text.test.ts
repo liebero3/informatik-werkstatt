@@ -60,6 +60,24 @@ describe("readUnsavedText", () => {
     ]);
   });
 
+  it("knows the text the unsaved one is based on, if possible", async () => {
+    const journal = await journalWith(
+      entry({ savedContent: "before", expectedVersion: 2 }),
+      entry({ fileId: "sameVersion" }),
+      entry({ fileId: "unknown", expectedVersion: 2 }),
+    );
+    const files = ["a", "sameVersion", "unknown"].map((id) => file(id, "server"));
+    const unsaved = await readUnsavedText(journal, { id: "ws", files });
+    expect(unsaved.map(({ savedContent }) => savedContent)).toEqual(["before", "server", ""]);
+  });
+
+  it("knows all pages the text was typed on, because the server may have parts of it", async () => {
+    const older = { clientSessionId: "older", clientSeq: 2 };
+    const journal = await journalWith(entry({ formerOrigins: [older] }));
+    const [unsaved] = await readUnsavedText(journal, { id: "ws", files: [file("a", "server")] });
+    expect(unsaved!.formerOrigins).toEqual([{ clientSessionId: "closed-tab", clientSeq: 7 }, older]);
+  });
+
   it("drops text that reached the server after all", async () => {
     const journal = await journalWith(entry({ content: "server" }));
     expect(await readUnsavedText(journal, { id: "ws", files: [file("a", "server", 4)] })).toEqual(
@@ -136,6 +154,8 @@ describe("describeUnsavedText", () => {
     path: "a.py",
     content: "own",
     expectedVersion: 3,
+    savedContent: "server",
+    formerOrigins: [],
     typedAt: TYPED_AT,
     isAnnounced: true,
   };

@@ -1,21 +1,21 @@
 import type { WorkspaceDetail } from "@oide/contracts";
 import { EyeIcon } from "@oide/ui";
-import { COLLAB_SUPPORTED_MODULES } from "../collab-modules.js";
+import { canShareFiles } from "../collab-modules.js";
 import type { IdeRoute } from "./ide-router.js";
 
 /**
- * Whether somebody came from the help queue to a module in which only one person can type. What
+ * Whether somebody came from the help queue to work that only one person can type in. What
  * both change there would end in a save conflict, so the helper watches the saved work instead.
  */
 export function isWatchedWorkspace(
   route: IdeRoute,
-  { id, moduleKind }: Pick<WorkspaceDetail, "id" | "moduleKind">,
+  { id, moduleKind, files }: Pick<WorkspaceDetail, "id" | "moduleKind" | "files">,
 ): boolean {
   return (
     route.kind === "workspace" &&
     route.workspaceId === id &&
     route.collab === "help" &&
-    !COLLAB_SUPPORTED_MODULES.has(moduleKind)
+    !canShareFiles(moduleKind, files)
   );
 }
 

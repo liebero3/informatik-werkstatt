@@ -519,7 +519,7 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     engineLate.registerFile({ workspaceId: "ws1", fileId: "f1", content: "v1", version: 1 });
     engineLate.markDirty("ws1", "f1", "edit-1"); // clientSeq = 1
     harness.collectDirty();
-    engineLate.resolveConflict("ws1", "f1", "resolved-edit-2", 2); // clientSeq = 2
+    engineLate.resolveConflict("ws1", "f1", "resolved-edit-2", 2, "server"); // clientSeq = 2
     harness.emitAck({
       workspaceId: "ws1",
       fileId: "f1",

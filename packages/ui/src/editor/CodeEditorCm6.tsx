@@ -72,7 +72,6 @@ import {
 import {
   collabEditorTheme,
   createCollabExtension,
-  remoteCollabAnnotation,
   type EditorCollabConfig,
 } from "./collab-extension.js";
 import {
@@ -211,16 +210,9 @@ function offsetAtSameLineAndColumn(currentDoc: Text, nextDoc: Text, offset: numb
 }
 
 /**
- * Synchronizes an authoritative document value and reconfigures `collabCompartment`
- * without ever emitting the external document replacement diff as a local collab update.
- *
- * Order of operations:
- * 1. Detach any previous `@codemirror/collab` compartment (`[]`) so its singleton
- *    `StateField` is freshly re-created on mount and does not record the doc replacement.
- * 2. Change the document to `targetValue` (marked `externalSyncAnnotation` and
- *    excluded from undo history) and clear `pendingEmits` if the text differs.
- * 3. Mount the new `@codemirror/collab` compartment initialized at `startVersion`
- *    directly on top of `targetValue` so `sendableUpdates(view.state)` is `[]`.
+ * Shows another text and connects the editor with the shared document of a pair session, if there
+ * is one. Text typed until this moment has already reached the shared document through `onChange`.
+ * The text of the others and the text of another file never count as typed here.
  */
 export function syncAndReconfigureCollab(
   view: CollabSyncViewLike,
@@ -233,14 +225,28 @@ export function syncAndReconfigureCollab(
     effects: collabCompartment.reconfigure([]),
   });
 
-  const mountsSession = nextCollab !== undefined && nextCollab.enabled !== false;
+  const shared = nextCollab?.enabled === false ? undefined : nextCollab?.document;
   const currentDoc = view.state.doc.toString();
+  const annotations = [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)];
+  if (shared !== undefined) {
+    // Unsent text is part of the shared one, so the own undo steps still fit.
+    const changes = shared.changesFrom(view.state.doc);
+    if (!changes.empty) {
+      clearPendingEmits(pendingEmits);
+      view.dispatch({ changes, annotations });
+    }
+    view.dispatch({
+      effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
+    });
+    return;
+  }
+
   // Compare with the normalized text, because the editor turns "\r\n" into "\n".
   const nextDoc = view.state.toText(targetValue);
   if (currentDoc !== nextDoc.toString()) {
     clearPendingEmits(pendingEmits);
-    // Resync: change only what differs. Replacing the whole text would move the
-    // caret to the start of the file, and whatever is typed next would land there.
+    // Change only what differs. Replacing the whole text would move the caret to the start of the
+    // file, and whatever is typed next would land there.
     const change = computeMinimalChange(currentDoc, nextDoc.toString());
     const caret = view.state.selection.main.head;
     view.dispatch({
@@ -253,21 +259,12 @@ export function syncAndReconfigureCollab(
             },
           }
         : {}),
-      annotations: [
-        externalSyncAnnotation.of(true),
-        Transaction.addToHistory.of(false),
-      ],
+      annotations,
       // Replacing the whole text would otherwise count as deleting every breakpoint.
       effects: setDebugBreakpoints.of([...breakpoints]),
     });
     // The new text may hold the partner's edits, which undo must not touch.
     resetHistory(view);
-  }
-
-  if (mountsSession) {
-    view.dispatch({
-      effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
-    });
   }
 }
 
@@ -575,7 +572,6 @@ export const lockedRegionsGuard = EditorState.transactionFilter.of((tr) => {
   if (
     !tr.docChanged ||
     tr.annotation(externalSyncAnnotation) === true ||
-    tr.annotation(remoteCollabAnnotation) === true ||
     tr.annotation(Transaction.remote) === true
   ) {
     return tr;
@@ -769,7 +765,7 @@ export function CodeEditorCm6({
     );
 
     const state = EditorState.create({
-      doc: value,
+      doc: collabRef.current?.document.text ?? value,
       extensions: [
         debugCompartment.of(
           debugEnabledRef.current
@@ -882,6 +878,8 @@ export function CodeEditorCm6({
     };
   }, [ariaLabel]);
 
+  const collabEnabled = collab?.enabled;
+  const collabDocument = collab?.document;
   // Before the browser paints and before all effects below, so that neither a key press nor one of
   // them meets the text of the previous file.
   useLayoutEffect(() => {
@@ -898,7 +896,7 @@ export function CodeEditorCm6({
     if (!keepsBreakpoints && (breakpointsRef.current?.size ?? 0) > 0) {
       onBreakpointsMovedRef.current?.([]);
     }
-    switchFile(view, valueRef.current, file.leftFiles.get(file.key), [
+    switchFile(view, collabDocument?.text ?? valueRef.current, file.leftFiles.get(file.key), [
       setDebugBreakpoints.of(keepsBreakpoints ? [...(breakpointsRef.current ?? [])] : []),
       setActiveDebugLine.of(debugLine),
     ]);
@@ -909,6 +907,33 @@ export function CodeEditorCm6({
       });
     }
   }, [file.key, file.leftFiles]);
+
+  // Connects the editor with the pair session, or ends that: after the other file is shown, and
+  // before anything can be typed into it. Never on re-renders or role switches, which are handled by
+  // `readOnlyCompartment`.
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    if (!didMountCollabEffectRef.current) {
+      didMountCollabEffectRef.current = true;
+      return;
+    }
+    const currentCollab = collabRef.current;
+    syncAndReconfigureCollab(
+      view,
+      valueRef.current,
+      pendingEmitsRef.current,
+      currentCollab !== undefined
+        ? {
+            ...currentCollab,
+            getRole: () => collabRef.current?.role ?? "navigator",
+          }
+        : undefined,
+      breakpointsRef.current,
+    );
+  }, [file.key, file.leftFiles, collabEnabled, collabDocument]);
 
   // Reconfigure CM6's darkTheme facet without recreating the EditorView
   useEffect(() => {
@@ -988,38 +1013,6 @@ export function CodeEditorCm6({
       effects: lspCompartment.reconfigure(buildLspExtension(lspProvider)),
     });
   }, [lspProvider, lspProvider?.enabled]);
-
-  // Reconfigure realtime collaboration compartment ONLY when session identity changes
-  // (never on React re-renders or driver/navigator role switches, which are handled by readOnlyCompartment).
-  // Atomically syncs the authoritative document value BEFORE mounting @codemirror/collab so
-  // external doc replacements (join, 409/SSE resync, multi-file tab switch) are never pushed as local edits.
-  const collabEnabled = collab?.enabled;
-  const collabSessionKey = collab?.sessionKey;
-  const collabStartVersion = collab?.startVersion;
-  const collabClientId = collab?.clientId;
-  useEffect(() => {
-    const view = viewRef.current;
-    if (view === null) {
-      return;
-    }
-    if (!didMountCollabEffectRef.current) {
-      didMountCollabEffectRef.current = true;
-      return;
-    }
-    const currentCollab = collabRef.current;
-    syncAndReconfigureCollab(
-      view,
-      valueRef.current,
-      pendingEmitsRef.current,
-      currentCollab !== undefined
-        ? {
-            ...currentCollab,
-            getRole: () => collabRef.current?.role ?? "navigator",
-          }
-        : undefined,
-      breakpointsRef.current,
-    );
-  }, [collabEnabled, collabSessionKey, collabStartVersion, collabClientId]);
 
   // Update inline diagnostics without recreating the EditorView
   useEffect(() => {
@@ -1111,7 +1104,8 @@ export function CodeEditorCm6({
   // Synchronize external value changes without overwriting newer local input
   useEffect(() => {
     const view = viewRef.current;
-    if (view === null) {
+    // A shared document keeps the editor up to date itself; `value` only follows it.
+    if (view === null || collabDocument !== undefined) {
       return;
     }
     // Compare with the normalized text, because the editor turns "\r\n" into "\n".
@@ -1123,7 +1117,7 @@ export function CodeEditorCm6({
     if (decision.action === "apply") {
       applyExternalChange(view, decision);
     }
-  }, [value]);
+  }, [value, collabDocument]);
 
   const errorCount = normalizedDiagnostics.filter((d) => d.severity === "error").length;
 

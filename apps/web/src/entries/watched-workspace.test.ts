@@ -20,8 +20,16 @@ describe("watched workspaces", () => {
     expect(lockIfWatched(HELP, BLOCKS).files).toMatchObject([{ id: "9", readOnly: true }]);
   });
 
+  it("locks older web projects, whose pages are all in one file", () => {
+    const [file] = BLOCKS.files;
+    const content = '{"schema":"oide.web.v1","files":[]}';
+    const web = { ...BLOCKS, moduleKind: "web" as const, files: [{ ...file!, content }] };
+    expect(lockIfWatched(HELP, web).files).toMatchObject([{ readOnly: true }]);
+  });
+
   it.each<[string, IdeRoute, Partial<WorkspaceDetail>]>([
     ["modules with shared typing", HELP, { moduleKind: "python" }],
+    ["web projects with a file for each page", HELP, { moduleKind: "web" }],
     ["the learner's own view", { kind: "workspace", workspaceId: "5" }, {}],
     ["another workspace", { ...HELP, workspaceId: "6" }, {}],
   ])("leaves %s alone", (_, route, change) => {
