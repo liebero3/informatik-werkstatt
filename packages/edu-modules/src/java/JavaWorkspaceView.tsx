@@ -445,6 +445,43 @@ export function resolveJavaConsoleNotice(input: {
   return null;
 }
 
+function formatDurationSecondsDe(timeLimitMs: number): string {
+  const seconds = timeLimitMs / 1000;
+  return `${seconds.toLocaleString("de-DE")} ${seconds === 1 ? "Sekunde" : "Sekunden"}`;
+}
+
+/**
+ * Explains in plain German why a Java browser run stopped at its time or step limit (#185).
+ * Returns `null` for all other exit statuses.
+ */
+export function formatJavaRunLimitNoticeDe(input: {
+  readonly exitStatus: string;
+  readonly stepsExecuted: number;
+  readonly timeLimitMs: number;
+  readonly stepBudget: number;
+}): string | null {
+  const advice =
+    "Entweder enthält es eine Endlosschleife oder es braucht sehr viele Schritte. Prüfe zuerst, ob jede Schleife irgendwann endet. Falls ja, probiere es mit kleineren Zahlen.";
+  if (input.exitStatus === "time_limit") {
+    return `Es lief länger als ${formatDurationSecondsDe(input.timeLimitMs)}. ${advice}`;
+  }
+  if (input.exitStatus === "step_limit") {
+    if (input.stepBudget < Number.MAX_SAFE_INTEGER) {
+      const stepsLabel =
+        input.stepBudget === 1
+          ? "1 Schritt"
+          : `${input.stepBudget.toLocaleString("de-DE")} Schritte`;
+      return `Es hat die Schrittgrenze dieser Aufgabe (${stepsLabel}) erreicht. ${advice}`;
+    }
+    const executedLabel =
+      input.stepsExecuted === 1
+        ? "1 Schritt"
+        : `${input.stepsExecuted.toLocaleString("de-DE")} Schritten`;
+    return `Es hat nach ${executedLabel} die Schrittgrenze erreicht. ${advice}`;
+  }
+  return null;
+}
+
 function javaStatusLabelDe(status: string): string {
   switch (status) {
     case "idle":
@@ -519,7 +556,8 @@ export function JavaWorkspaceView({
   const [lastSteps, setLastSteps] = useState<number>(0);
   const runLimitsRef = useRef(runLimits);
   runLimitsRef.current = runLimits;
-  const { timeLimitMs } = resolveJavaRunLimits(runLimits);
+  const [lastRunLimits, setLastRunLimits] = useState<Required<JavaRunLimits> | null>(null);
+  const effectiveDisplayLimits = lastRunLimits ?? resolveJavaRunLimits(runLimits);
 
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [hasStageOutput, setHasStageOutput] = useState<boolean>(false);
@@ -924,6 +962,7 @@ export function JavaWorkspaceView({
     setPinnedRuns(clearPinnedRunSnapshots());
     setSelectedPinnedRunId(null);
     setShowCompareSourceDiff(false);
+    setLastRunLimits(null);
     setStageCompareMode("current");
     setLastRunStdin("");
   }, [clearDebugSession, projectFileIds, sessionKey]);
@@ -1074,6 +1113,7 @@ export function JavaWorkspaceView({
       setInputPrompt("");
 
       const runToken = ++activeRunTokenRef.current;
+      const appliedLimits = resolveJavaRunLimits(runLimitsRef.current);
       setIsRunning(true);
 
       void client
@@ -1125,6 +1165,7 @@ export function JavaWorkspaceView({
             setInputPromptSeq((seq) => seq + 1);
           }
           setLastSteps(res.stepsExecuted);
+          setLastRunLimits(appliedLimits);
 
           setStagePackets(res.hasStageOutput ? res.stagePackets : []);
           setHasStageOutput(res.hasStageOutput);
@@ -1857,16 +1898,19 @@ export function JavaWorkspaceView({
           </div>
         ) : null}
 
-        {exitStatus === "step_limit" || exitStatus === "time_limit" ? (
-          <div role="alert" class="oide-card oide-card--warning">
-            <strong>Programm angehalten:</strong> Es lief länger als{" "}
-            {exitStatus === "time_limit"
-              ? `${(timeLimitMs / 1000).toLocaleString("de-DE")} Sekunden`
-              : `${lastSteps.toLocaleString("de-DE")} Schritte`}
-            . Entweder enthält es eine Endlosschleife oder es braucht sehr viele Schritte. Prüfe
-            zuerst, ob jede Schleife irgendwann endet. Falls ja, probiere es mit kleineren Zahlen.
-          </div>
-        ) : null}
+        {(() => {
+          const runLimitNotice = formatJavaRunLimitNoticeDe({
+            exitStatus,
+            stepsExecuted: lastSteps,
+            timeLimitMs: effectiveDisplayLimits.timeLimitMs,
+            stepBudget: effectiveDisplayLimits.stepBudget,
+          });
+          return runLimitNotice !== null ? (
+            <div role="alert" class="oide-card oide-card--warning">
+              <strong>Programm angehalten:</strong> {runLimitNotice}
+            </div>
+          ) : null;
+        })()}
 
         {exitStatus === "output_limit" ? (
           <div role="alert" class="oide-card oide-card--warning">
@@ -2335,7 +2379,8 @@ export function JavaWorkspaceView({
       stderr,
       stdinPrefillOpen,
       stdinPrefillText,
-      timeLimitMs,
+      effectiveDisplayLimits.stepBudget,
+      effectiveDisplayLimits.timeLimitMs,
       trap,
       trapLocation,
       userDiagnostics,

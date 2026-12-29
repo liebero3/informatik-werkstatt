@@ -6,8 +6,11 @@ import {
 import {
   isPythonDataFile,
   isStoredWebProject,
+  normalizeJavaRunLimits,
   type CollabParticipant,
+  type JavaRunLimits,
   type ModuleKind,
+  type WorkspaceDetail,
   type WorkspaceFile,
   type WorkspaceSnapshotSummary,
 } from "@oide/contracts";
@@ -32,6 +35,19 @@ export function buildPythonDataFiles(
       .filter((f) => f.hiddenFromStudents !== true && isPythonDataFile(f.path))
       .map((f) => [f.path, f.content]),
   );
+}
+
+/**
+ * Extracts per-task Java browser run limits from an active workspace for `JavaWorkspaceView` (#185).
+ * Returns `undefined` for free workshops, non-Java modules, or tasks using default limits.
+ */
+export function resolveWorkspaceJavaRunLimits(
+  workspace: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined,
+): JavaRunLimits | undefined {
+  if (workspace === null || workspace === undefined || workspace.moduleKind !== "java") {
+    return undefined;
+  }
+  return normalizeJavaRunLimits(workspace.javaRunLimits);
 }
 
 /**

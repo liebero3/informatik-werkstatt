@@ -50,7 +50,7 @@ export interface JavaRunLimits {
   readonly stepBudget?: number;
 }
 
-const DEFAULT_JAVA_TIME_LIMIT_MS = 10_000;
+export const DEFAULT_JAVA_TIME_LIMIT_MS = 10_000 as const;
 
 /** The limits of a run, with the defaults for missing and impossible values. */
 export function resolveJavaRunLimits(limits: JavaRunLimits = {}): Required<JavaRunLimits> {

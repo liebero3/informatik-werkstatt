@@ -16,6 +16,7 @@ import {
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
+  resolveWorkspaceJavaRunLimits,
 } from "./ide-integration-helpers.js";
 
 describe("beamerOptOutAfterEdit", () => {
@@ -52,6 +53,32 @@ describe("buildPythonDataFiles", () => {
       "level.grid.json": "Inhalt von level.grid.json",
       "offen.json": "Inhalt von offen.json",
     });
+  });
+});
+
+describe("resolveWorkspaceJavaRunLimits (#185)", () => {
+  it("forwards normalized per-task Java run limits only for Java workspaces", () => {
+    expect(resolveWorkspaceJavaRunLimits(null)).toBeUndefined();
+    expect(resolveWorkspaceJavaRunLimits(undefined)).toBeUndefined();
+    expect(resolveWorkspaceJavaRunLimits({ moduleKind: "java" })).toBeUndefined();
+    expect(
+      resolveWorkspaceJavaRunLimits({
+        moduleKind: "python",
+        javaRunLimits: { timeLimitMs: 30_000 },
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveWorkspaceJavaRunLimits({
+        moduleKind: "java",
+        javaRunLimits: { stepBudget: 50_000, timeLimitMs: 25_000 },
+      }),
+    ).toEqual({ timeLimitMs: 25_000, stepBudget: 50_000 });
+    expect(
+      resolveWorkspaceJavaRunLimits({
+        moduleKind: "java",
+        javaRunLimits: {},
+      }),
+    ).toBeUndefined();
   });
 });
 

@@ -1,5 +1,10 @@
 import path from "node:path";
-import { DEFAULT_FILE_PATHS, isProgramFile, pathsCollide } from "@oide/contracts";
+import {
+  DEFAULT_FILE_PATHS,
+  isProgramFile,
+  mapTaskJavaRunLimitsToAssignment,
+  pathsCollide,
+} from "@oide/contracts";
 import type { OideTaskYamlV1 } from "@oide/contracts/oide-yaml";
 import {
   parseAutomatonDocument,
@@ -346,6 +351,7 @@ function checkJava(
   const launcher =
     compilationMode === "standard" ? [createJavaLauncher(start.className, start.main)] : [];
   const [first, ...rest] = inputs;
+  const javaRunLimits = mapTaskJavaRunLimitsToAssignment(contents.manifest);
   const response = executeJavaRequest({
     version: 1,
     requestId: 1,
@@ -355,6 +361,7 @@ function checkJava(
     extraFiles: [...rest, ...launcher],
     compilationMode,
     interactiveInput: true,
+    ...(javaRunLimits ?? {}),
   });
   if (response.kind !== "java:run:result") {
     const detail = response.kind === "error" ? response.message : "unerwartete Antwort der Laufzeit";

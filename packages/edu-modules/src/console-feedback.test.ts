@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { resolveJavaConsoleNotice } from "./java/JavaWorkspaceView.js";
+import {
+  formatJavaRunLimitNoticeDe,
+  resolveJavaConsoleNotice,
+} from "./java/JavaWorkspaceView.js";
 import { resolvePythonConsoleNotice } from "./python/PythonWorkspaceView.js";
 import { resolveSqlResultNotice } from "./sql/SqlWorkspaceView.js";
 
@@ -90,6 +93,79 @@ describe("empty-output run feedback (Issue #53)", () => {
           examMode: false,
         }),
       ).toBeNull();
+    });
+  });
+
+  describe("formatJavaRunLimitNoticeDe (#185)", () => {
+    it("explains time_limit in clear German with singular/plural seconds and loop hint", () => {
+      expect(
+        formatJavaRunLimitNoticeDe({
+          exitStatus: "time_limit",
+          stepsExecuted: 12_345_678,
+          timeLimitMs: 10_000,
+          stepBudget: Number.MAX_SAFE_INTEGER,
+        }),
+      ).toContain("Es lief länger als 10 Sekunden. Entweder enthält es eine Endlosschleife oder es braucht sehr viele Schritte.");
+
+      expect(
+        formatJavaRunLimitNoticeDe({
+          exitStatus: "time_limit",
+          stepsExecuted: 500_000,
+          timeLimitMs: 1_000,
+          stepBudget: Number.MAX_SAFE_INTEGER,
+        }),
+      ).toContain("Es lief länger als 1 Sekunde.");
+
+      expect(
+        formatJavaRunLimitNoticeDe({
+          exitStatus: "time_limit",
+          stepsExecuted: 500_000,
+          timeLimitMs: 1_500,
+          stepBudget: Number.MAX_SAFE_INTEGER,
+        }),
+      ).toContain("Es lief länger als 1,5 Sekunden.");
+    });
+
+    it("explains per-task step_limit clearly and handles singular and fallback step counts", () => {
+      const perTask = formatJavaRunLimitNoticeDe({
+        exitStatus: "step_limit",
+        stepsExecuted: 50_000,
+        timeLimitMs: 10_000,
+        stepBudget: 50_000,
+      });
+      expect(perTask).toContain("Schrittgrenze dieser Aufgabe (50.000 Schritte)");
+      expect(perTask).toContain("Endlosschleife oder es braucht sehr viele Schritte");
+
+      expect(
+        formatJavaRunLimitNoticeDe({
+          exitStatus: "step_limit",
+          stepsExecuted: 1,
+          timeLimitMs: 10_000,
+          stepBudget: 1,
+        }),
+      ).toContain("Schrittgrenze dieser Aufgabe (1 Schritt)");
+
+      expect(
+        formatJavaRunLimitNoticeDe({
+          exitStatus: "step_limit",
+          stepsExecuted: 5_000_000,
+          timeLimitMs: 10_000,
+          stepBudget: Number.MAX_SAFE_INTEGER,
+        }),
+      ).toContain("nach 5.000.000 Schritten die Schrittgrenze erreicht");
+    });
+
+    it("returns null for non-limit statuses", () => {
+      for (const exitStatus of ["idle", "ok", "trap", "output_limit", "cancelled"]) {
+        expect(
+          formatJavaRunLimitNoticeDe({
+            exitStatus,
+            stepsExecuted: 100,
+            timeLimitMs: 10_000,
+            stepBudget: 50_000,
+          }),
+        ).toBeNull();
+      }
     });
   });
 

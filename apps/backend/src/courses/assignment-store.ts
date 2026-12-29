@@ -1,11 +1,19 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   describeMissingEditableFile,
+  isHiddenTestConventionPath,
+  isValidJavaStepBudget,
+  isValidJavaTimeLimitMs,
+  MAX_JAVA_STEP_BUDGET,
+  MAX_JAVA_TIME_LIMIT_MS,
+  MIN_JAVA_STEP_BUDGET,
+  MIN_JAVA_TIME_LIMIT_MS,
+  normalizeJavaRunLimits,
   normalizeTaskHints,
   pathsCollide,
-  isHiddenTestConventionPath,
   type AssignmentStarterFile,
   type AssignmentVisibility,
+  type JavaRunLimits,
   type ModuleKind,
   type PedagogicalPreset,
   type TaskHint,
@@ -27,6 +35,7 @@ import {
   type WorkspaceFileChange,
 } from "./assignment-files.js";
 import { readAssignmentHints } from "./assignment-hints.js";
+import { readAssignmentJavaRunLimits } from "./assignment-java-limits.js";
 
 /**
  * Creating, changing and deleting course assignments.
@@ -74,6 +83,7 @@ export interface AssignmentPatch {
   readonly instructionsMarkdown?: string | undefined;
   readonly starterFiles?: readonly AssignmentStarterFile[] | undefined;
   readonly hints?: readonly TaskHint[] | undefined;
+  readonly javaRunLimits?: JavaRunLimits | null | undefined;
   readonly visibility?: AssignmentVisibility | undefined;
 }
 
@@ -91,6 +101,7 @@ export interface AssignmentCourseContext {
 
 export type AssignmentWriteErrorCode =
   | "invalid_starter_files"
+  | "invalid_java_run_limits"
   | "assignment_title_empty"
   | "assignment_hints_incomplete"
   | "assignment_slug_exists"
@@ -102,6 +113,7 @@ export type AssignmentWriteErrorCode =
 
 const INVALID_INPUT_CODES: ReadonlySet<AssignmentWriteErrorCode> = new Set([
   "invalid_starter_files",
+  "invalid_java_run_limits",
   "assignment_title_empty",
   "assignment_hints_incomplete",
 ]);
@@ -194,6 +206,47 @@ function withHints(configJson: string, hints: readonly TaskHint[]): string {
     normalizeTaskHints(hints),
     readAssignmentHints({ config_json: configJson }),
   );
+}
+
+/** Replaces per-task Java browser run limits and keeps every other setting in `config_json`. */
+function withJavaRunLimits(
+  configJson: string,
+  limits: JavaRunLimits | null | undefined,
+): string {
+  const next = normalizeJavaRunLimits(limits);
+  const previous = readAssignmentJavaRunLimits({ config_json: configJson });
+  if (JSON.stringify(next ?? null) === JSON.stringify(previous ?? null)) {
+    return configJson;
+  }
+  const { javaRunLimits: _previous, ...rest } = parseAssignmentConfig(configJson);
+  return JSON.stringify(next !== undefined ? { ...rest, javaRunLimits: next } : rest);
+}
+
+function assertValidJavaRunLimits(
+  kind: ModuleKind,
+  limits: JavaRunLimits | null | undefined,
+): void {
+  if (limits === undefined || limits === null) {
+    return;
+  }
+  if (limits.timeLimitMs !== undefined && !isValidJavaTimeLimitMs(limits.timeLimitMs)) {
+    throw new AssignmentWriteError(
+      "invalid_java_run_limits",
+      `Das Zeitlimit muss zwischen ${(MIN_JAVA_TIME_LIMIT_MS / 1000).toLocaleString("de-DE")} und ${(MAX_JAVA_TIME_LIMIT_MS / 1000).toLocaleString("de-DE")} Sekunden liegen.`,
+    );
+  }
+  if (limits.stepBudget !== undefined && !isValidJavaStepBudget(limits.stepBudget)) {
+    throw new AssignmentWriteError(
+      "invalid_java_run_limits",
+      `Das Schrittlimit muss zwischen ${MIN_JAVA_STEP_BUDGET.toLocaleString("de-DE")} und ${MAX_JAVA_STEP_BUDGET.toLocaleString("de-DE")} liegen.`,
+    );
+  }
+  if (normalizeJavaRunLimits(limits) !== undefined && kind !== "java") {
+    throw new AssignmentWriteError(
+      "invalid_java_run_limits",
+      "Laufzeitgrenzen für „Ausführen“ gibt es nur für Java-Aufgaben.",
+    );
+  }
 }
 
 function withConfigList(
@@ -355,6 +408,7 @@ export function createAssignment(
   const starterFiles = input.starterFiles ?? [];
   assertValidStarterFiles(input.moduleKind, starterFiles);
   assertValidHints(input.hints ?? []);
+  assertValidJavaRunLimits(input.moduleKind, input.javaRunLimits);
   if (findAssignmentBySlug(db, ctx.courseId, input.slug) !== undefined) {
     throw new AssignmentWriteError(
       "assignment_slug_exists",
@@ -382,7 +436,10 @@ export function createAssignment(
       input.continueFromSlug ?? null,
       input.dueAt ?? null,
       input.instructionsMarkdown ?? "",
-      withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
+      withJavaRunLimits(
+        withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
+        input.javaRunLimits,
+      ),
       ctx.actorUserId,
     );
   return getAssignment(db, Number(res.lastInsertRowid))!;
@@ -415,22 +472,26 @@ export function updateAssignment(
   patch: AssignmentPatch,
   options: AssignmentUpdateOptions = {},
 ): AssignmentUpdateResult {
-  const changesKind = patch.moduleKind !== undefined && patch.moduleKind !== current.kind;
+  const nextKind = patch.moduleKind ?? current.kind;
+  const changesKind = nextKind !== current.kind;
   if (patch.starterFiles !== undefined || changesKind) {
     assertValidStarterFiles(
-      patch.moduleKind ?? current.kind,
+      nextKind,
       patch.starterFiles ?? readStarterFiles(current),
     );
   }
   if (patch.hints !== undefined) {
     assertValidHints(patch.hints);
   }
+  if (patch.javaRunLimits !== undefined) {
+    assertValidJavaRunLimits(nextKind, patch.javaRunLimits);
+  }
   const optional = (value: string | null | undefined, kept: string | null) =>
     value === undefined ? kept : value;
   const next: AssignmentRow = {
     ...current,
     title: patch.title !== undefined ? normalizeTitle(patch.title) : current.title,
-    kind: patch.moduleKind ?? current.kind,
+    kind: nextKind,
     preset: patch.preset ?? current.preset,
     visibility: patch.visibility ?? current.visibility,
     block_slug: optional(patch.blockId, current.block_slug) ?? "",
@@ -445,6 +506,11 @@ export function updateAssignment(
   };
   if (patch.hints !== undefined) {
     next.config_json = withHints(next.config_json, patch.hints);
+  }
+  if (patch.javaRunLimits !== undefined) {
+    next.config_json = withJavaRunLimits(next.config_json, patch.javaRunLimits);
+  } else if (next.kind !== "java") {
+    next.config_json = withJavaRunLimits(next.config_json, null);
   }
   if (current.preset === "exam" && next.preset !== "exam") {
     next.config_json = JSON.stringify({

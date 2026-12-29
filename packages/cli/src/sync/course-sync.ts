@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   CourseSyncErrorDetailsSchema,
   CourseSyncResponseSchema,
+  mapTaskJavaRunLimitsToAssignment,
   MAX_COURSE_SYNC_BODY_BYTES,
   MAX_COURSE_SYNC_FILE_BYTES,
   Value,
@@ -157,10 +158,29 @@ function defaultFetch(
   return fetch(input, { ...init, redirect: "manual" });
 }
 
+function hasUntransferredRuntime(task: OideTaskYamlV1): boolean {
+  const { runtime } = task;
+  if (runtime === undefined) {
+    return false;
+  }
+  const { java, ...otherRuntimes } = runtime;
+  if (Object.values(otherRuntimes).some((value) => value !== undefined)) {
+    return true;
+  }
+  if (java === undefined) {
+    return false;
+  }
+  if (task.module !== "java") {
+    return true;
+  }
+  const { timeLimitMs: _timeLimitMs, stepBudget: _stepBudget, ...otherJava } = java;
+  return Object.values(otherJava).some((value) => value !== undefined);
+}
+
 /** Settings without a place in an assignment. They must not get lost without a word. */
 function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
   return [
-    ...(task.runtime !== undefined ? ["Laufzeit-Einstellungen (runtime)"] : []),
+    ...(hasUntransferredRuntime(task) ? ["Laufzeit-Einstellungen (runtime)"] : []),
     ...(task.exam !== undefined ? ["Prüfungs-Einstellungen (exam)"] : []),
   ];
 }
@@ -168,12 +188,14 @@ function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
 /** Only what the server needs to know; see `CourseSyncManifestSchema`. */
 function toSyncManifest(task: OideTaskYamlV1): CourseSyncManifest {
   const { slug, title, module, visibility, pedagogy, files, testing, hints, exam } = task;
+  const javaRunLimits = mapTaskJavaRunLimitsToAssignment(task);
   return {
     slug,
     title,
     module,
     visibility,
     pedagogy: { layer: pedagogy.layer, preset: pedagogy.preset },
+    ...(javaRunLimits !== undefined ? { runtime: { java: javaRunLimits } } : {}),
     files,
     ...(testing !== undefined ? { testing } : {}),
     ...(hints !== undefined ? { hints } : {}),

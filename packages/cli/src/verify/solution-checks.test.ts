@@ -688,6 +688,33 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     write(`${BLOCKS}/solution/loesung.txt`, "siehe Tafel\n");
     expect(codes(verifyTask(BLOCKS).diagnostics)).toEqual(["SOLUTION_FILES_MISSING"]);
   });
+
+  it("validates and applies runtime.java run limits for main() solutions without requiring profile (#185)", () => {
+    withoutJavaTests();
+    remove(`${JAVA}/starter`);
+    remove(`${JAVA}/solution`);
+    write(`${JAVA}/starter/Main.java`, "public class Main { public static void main(String[] args) {} }\n");
+    write(
+      `${JAVA}/solution/Main.java`,
+      "public class Main { public static void main(String[] args) { int s = 0; for (int i = 0; i < 5000; i++) { s += i; } System.out.println(s); } }\n",
+    );
+
+    // Replace runtime.java with limits only (no profile) — tight stepBudget catches the loop.
+    edit(
+      `${JAVA}/oide.yaml`,
+      "runtime:\n  java:\n    profile: nrw-abitur-21\n    libraries:\n      - nrw-linear",
+      "runtime:\n  java:\n    timeLimitMs: 15000\n    stepBudget: 500",
+    );
+    expect(codes(verifyTask(JAVA).diagnostics)).toEqual(["SOLUTION_RUN_FAILED"]);
+
+    // Raising stepBudget lets the same solution pass.
+    edit(`${JAVA}/oide.yaml`, "stepBudget: 500", "stepBudget: 500000");
+    expect(verifyTask(JAVA).diagnostics).toEqual([]);
+
+    // Out-of-bounds limits are rejected by schema validation.
+    edit(`${JAVA}/oide.yaml`, "timeLimitMs: 15000", "timeLimitMs: 50");
+    expect(codes(verifyTask(JAVA).diagnostics)).toContain("SCHEMA_VALIDATION_ERROR");
+  });
 });
 
 describe("sample curriculum content", SLOW, () => {

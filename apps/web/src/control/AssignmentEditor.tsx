@@ -411,6 +411,48 @@ export function AssignmentEditor({
           </label>
         </div>
 
+        {form.moduleKind === "java" ? (
+          <fieldset class="oide-ctrl-editor-files">
+            <legend class="oide-ctrl-field-label">
+              Laufzeitgrenzen für „Ausführen“ (Java im Browser)
+            </legend>
+            <p class="oide-ctrl-subtitle">
+              Gilt nur für „Ausführen“ im Browser (Standard: 10 Sekunden, kein Schrittlimit). Die
+              Grenzen des serverseitigen Graders („Prüfen“) bleiben davon unberührt.
+            </p>
+            <div class="oide-ctrl-form-grid">
+              <label class="oide-ctrl-field">
+                <span class="oide-ctrl-field-label">
+                  Zeitlimit in Sekunden (0,1–120; leer: 10 s)
+                </span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  class="oide-ctrl-input"
+                  placeholder="10"
+                  maxLength={16}
+                  value={form.javaTimeLimitSeconds}
+                  onInput={(e) => update({ javaTimeLimitSeconds: e.currentTarget.value })}
+                />
+              </label>
+              <label class="oide-ctrl-field">
+                <span class="oide-ctrl-field-label">
+                  Schrittlimit (leer: kein Schrittlimit)
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  class="oide-ctrl-input"
+                  placeholder="Kein Schrittlimit"
+                  maxLength={16}
+                  value={form.javaStepBudget}
+                  onInput={(e) => update({ javaStepBudget: e.currentTarget.value })}
+                />
+              </label>
+            </div>
+          </fieldset>
+        ) : null}
+
         <fieldset class="oide-ctrl-editor-files">
           <legend class="oide-ctrl-field-label">Startdateien</legend>
           <p class="oide-ctrl-subtitle">

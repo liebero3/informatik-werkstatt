@@ -2,11 +2,15 @@ import {
   canCheckSolution,
   describeMissingEditableFile,
   hasEditableProgram,
+  isValidJavaStepBudget,
+  isValidJavaTimeLimitMs,
+  normalizeJavaRunLimits,
   normalizeTaskHints,
   type AssignmentDetail,
   type AssignmentFileMode,
   type AssignmentStarterFile,
   type AssignmentSummary,
+  type JavaRunLimits,
   type ModuleKind,
   type PedagogicalPreset,
   type TaskHint,
@@ -41,6 +45,100 @@ export interface AssignmentForm {
   readonly dueLocal: string;
   readonly files: readonly AssignmentStarterFile[];
   readonly hints: readonly TaskHint[];
+  /** Seconds as entered in the form (empty = default 10 s), Java only. */
+  readonly javaTimeLimitSeconds: string;
+  /** Maximum bytecode instructions as entered in the form (empty = no step limit), Java only. */
+  readonly javaStepBudget: string;
+}
+
+/** Formats milliseconds as a German decimal seconds string without thousands separators. */
+export function formatJavaTimeLimitSecondsInput(timeLimitMs: number | undefined): string {
+  if (timeLimitMs === undefined || !isValidJavaTimeLimitMs(timeLimitMs)) {
+    return "";
+  }
+  return String(timeLimitMs / 1000).replace(".", ",");
+}
+
+type ParsedOptionalInt =
+  | { readonly ok: true; readonly value: number | undefined }
+  | { readonly ok: false; readonly errorDe: string };
+
+function parseJavaTimeLimitSeconds(raw: string): ParsedOptionalInt {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: undefined };
+  }
+  const errorDe =
+    "Zeitlimit muss zwischen 0,1 und 120 Sekunden liegen (oder leer für den Standard von 10 s).";
+  if (!/^\d+(?:[.,]\d{1,3})?$/.test(trimmed)) {
+    return { ok: false, errorDe };
+  }
+  const ms = Math.round(Number(trimmed.replace(",", ".")) * 1000);
+  if (!isValidJavaTimeLimitMs(ms)) {
+    return { ok: false, errorDe };
+  }
+  return { ok: true, value: ms };
+}
+
+function parseJavaStepBudget(raw: string): ParsedOptionalInt {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: undefined };
+  }
+  const errorDe =
+    "Schrittlimit muss eine ganze Zahl zwischen 1 und 1.000.000.000 sein (oder leer lassen).";
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, errorDe };
+  }
+  const steps = Number(trimmed);
+  if (!isValidJavaStepBudget(steps)) {
+    return { ok: false, errorDe };
+  }
+  return { ok: true, value: steps };
+}
+
+export function parseJavaRunLimitsForm(
+  form: Pick<AssignmentForm, "javaTimeLimitSeconds" | "javaStepBudget">,
+):
+  | { readonly ok: true; readonly limits: JavaRunLimits | undefined }
+  | { readonly ok: false; readonly errorDe: string } {
+  const time = parseJavaTimeLimitSeconds(form.javaTimeLimitSeconds);
+  if (!time.ok) {
+    return time;
+  }
+  const steps = parseJavaStepBudget(form.javaStepBudget);
+  if (!steps.ok) {
+    return steps;
+  }
+  return {
+    ok: true,
+    limits: normalizeJavaRunLimits({
+      ...(time.value !== undefined ? { timeLimitMs: time.value } : {}),
+      ...(steps.value !== undefined ? { stepBudget: steps.value } : {}),
+    }),
+  };
+}
+
+function formatJavaRunLimitsSummaryDe(
+  form: Pick<AssignmentForm, "moduleKind" | "javaTimeLimitSeconds" | "javaStepBudget">,
+): string {
+  if (form.moduleKind !== "java") {
+    return "";
+  }
+  const parts: string[] = [];
+  const time = parseJavaTimeLimitSeconds(form.javaTimeLimitSeconds);
+  if (time.ok && time.value !== undefined) {
+    parts.push(`Zeitlimit: ${formatJavaTimeLimitSecondsInput(time.value)} s`);
+  } else if (!time.ok) {
+    parts.push(`Zeitlimit: ${form.javaTimeLimitSeconds.trim()} s`);
+  }
+  const steps = parseJavaStepBudget(form.javaStepBudget);
+  if (steps.ok && steps.value !== undefined) {
+    parts.push(`Schrittlimit: ${steps.value.toLocaleString("de-DE")}`);
+  } else if (!steps.ok) {
+    parts.push(`Schrittlimit: ${form.javaStepBudget.trim()}`);
+  }
+  return parts.join(", ");
 }
 
 /** `2027-01-31T10:00:00.000Z` -> `2027-01-31T11:00` (local time of the browser). */
@@ -70,6 +168,14 @@ export function createAssignmentForm(detail: AssignmentDetail): AssignmentForm {
     dueLocal: toLocalInputValue(detail.dueAt),
     files: detail.starterFiles,
     hints: detail.hints,
+    javaTimeLimitSeconds:
+      detail.moduleKind === "java"
+        ? formatJavaTimeLimitSecondsInput(detail.javaRunLimits?.timeLimitMs)
+        : "",
+    javaStepBudget:
+      detail.moduleKind === "java" && detail.javaRunLimits?.stepBudget !== undefined
+        ? String(detail.javaRunLimits.stepBudget)
+        : "",
   };
 }
 
@@ -193,6 +299,13 @@ export function buildAssignmentChanges(
   const title = form.title.trim();
   const files = filledFiles(form.files);
   const hints = filledHints(form.hints);
+  const parsedJavaLimits = form.moduleKind === "java" ? parseJavaRunLimitsForm(form) : null;
+  const savedJavaLimits =
+    detail.moduleKind === "java" ? normalizeJavaRunLimits(detail.javaRunLimits) : undefined;
+  const javaLimitsChanged =
+    parsedJavaLimits !== null &&
+    (!parsedJavaLimits.ok ||
+      JSON.stringify(parsedJavaLimits.limits ?? null) !== JSON.stringify(savedJavaLimits ?? null));
   return {
     ...(title !== saved.title.trim() ? { title } : {}),
     ...(form.instructions !== saved.instructions
@@ -209,13 +322,16 @@ export function buildAssignmentChanges(
     ...(JSON.stringify(hints) !== JSON.stringify(normalizeTaskHints(saved.hints))
       ? { hints }
       : {}),
+    ...(javaLimitsChanged
+      ? { javaRunLimits: parsedJavaLimits.ok ? (parsedJavaLimits.limits ?? null) : {} }
+      : {}),
   };
 }
 
 /** First problem the teacher has to fix before saving, or `null`. */
 export function validateAssignmentChanges(
   changes: AssignmentChanges,
-  form: Pick<AssignmentForm, "moduleKind" | "files">,
+  form: Pick<AssignmentForm, "moduleKind" | "files" | "javaTimeLimitSeconds" | "javaStepBudget">,
 ): string | null {
   if (changes.title !== undefined && changes.title.length === 0) {
     return "Bitte einen Titel eingeben.";
@@ -225,6 +341,12 @@ export function validateAssignmentChanges(
   }
   if (changes.hints?.some((h) => h.title === "" || h.body.trim() === "") === true) {
     return "Bitte jeder Hilfe einen Titel und einen Text geben.";
+  }
+  if (form.moduleKind === "java" && changes.javaRunLimits !== undefined) {
+    const parsed = parseJavaRunLimitsForm(form);
+    if (!parsed.ok) {
+      return parsed.errorDe;
+    }
   }
   if (changes.starterFiles !== undefined || changes.moduleKind !== undefined) {
     return describeMissingEditableFile(form.moduleKind, filledFiles(form.files)) ?? null;
@@ -280,6 +402,10 @@ const CONFLICT_FIELDS: readonly {
         )
         .join("\n\n"),
   },
+  {
+    label: "Laufzeitgrenzen",
+    read: (f) => formatJavaRunLimitsSummaryDe(f),
+  },
 ];
 
 /** What somebody else changed between `base` (loaded into the editor) and `latest`. */
@@ -324,6 +450,13 @@ export function rebaseAssignmentForm(
     ...(own.dueAt !== undefined ? { dueLocal: form.dueLocal } : {}),
     ...(own.starterFiles !== undefined ? { files: form.files } : {}),
     ...(own.hints !== undefined ? { hints: form.hints } : {}),
+    ...(own.javaRunLimits !== undefined &&
+    (latest.moduleKind === "java" || (own.moduleKind === "java" && latest.workspaceCount === 0))
+      ? {
+          javaTimeLimitSeconds: form.javaTimeLimitSeconds,
+          javaStepBudget: form.javaStepBudget,
+        }
+      : {}),
   };
 }
 
@@ -386,7 +519,9 @@ export function describeRequestProblem(
 ): string {
   if (
     body?.message !== undefined &&
-    (body.code?.startsWith("assignment_") === true || body.code === "invalid_starter_files")
+    (body.code?.startsWith("assignment_") === true ||
+      body.code === "invalid_starter_files" ||
+      body.code === "invalid_java_run_limits")
   ) {
     return body.message;
   }

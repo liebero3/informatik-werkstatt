@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
   UiProfileIdSchema,
 } from "./common.js";
+import { JavaRunLimitsSchema } from "./java-run-limits.js";
 import { TaskHintsSchema, WorkspaceHintsSchema } from "./task-hints.js";
 
 /**
@@ -64,6 +65,8 @@ export const WorkspaceDetailSchema = Type.Object({
   hints: Type.Optional(WorkspaceHintsSchema),
   /** `true` in exams: neither hints nor practice material may be offered. */
   helpDisabled: Type.Optional(Type.Boolean()),
+  /** Per-task browser execution limits for Java ("Ausführen"); never affects server grading. */
+  javaRunLimits: Type.Optional(JavaRunLimitsSchema),
   files: Type.Array(WorkspaceFileSchema),
 });
 export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;
@@ -216,6 +219,8 @@ export const AssignmentDetailSchema = Type.Object({
   starterFiles: AssignmentStarterFilesSchema,
   /** All hints, including those learners have not unlocked yet. */
   hints: TaskHintsSchema,
+  /** Per-task browser execution limits for Java ("Ausführen"); omitted when defaults apply. */
+  javaRunLimits: Type.Optional(JavaRunLimitsSchema),
   /** Number of workspaces that were already opened for this assignment. */
   workspaceCount: Type.Integer({ minimum: 0 }),
   /** Number of plenum drafts that are deleted together with this assignment. */
@@ -253,6 +258,8 @@ export const UpdateAssignmentRequestSchema = Type.Object(
     starterFiles: Type.Optional(AssignmentStarterFilesSchema),
     /** Replaces all hints; an empty list removes them. */
     hints: Type.Optional(TaskHintsSchema),
+    /** Replaces per-task Java browser run limits; `null` or `{}` resets to defaults. */
+    javaRunLimits: Type.Optional(Type.Union([JavaRunLimitsSchema, Type.Null()])),
     visibility: Type.Optional(
       Type.Union([Type.Literal("visible"), Type.Literal("archived")]),
     ),
@@ -285,6 +292,7 @@ export const CreateAssignmentRequestSchema = Type.Object({
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
   dueAt: Type.Optional(IsoUtcTimestampSchema),
   instructionsMarkdown: Type.Optional(Type.String()),
+  javaRunLimits: Type.Optional(JavaRunLimitsSchema),
 });
 export type CreateAssignmentRequest = Static<typeof CreateAssignmentRequestSchema>;
 

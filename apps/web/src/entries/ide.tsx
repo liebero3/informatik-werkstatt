@@ -187,6 +187,7 @@ import {
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
+  resolveWorkspaceJavaRunLimits,
 } from "./ide-integration-helpers.js";
 import { useUnloadQuestion } from "./leave-guard.js";
 import {
@@ -5755,6 +5756,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     }
 
     const JavaView = readyExports.JavaWorkspaceView;
+    const javaRunLimits = resolveWorkspaceJavaRunLimits(activeWorkspace);
     return {
       id: "workbench-java",
       kind: "java",
@@ -5768,6 +5770,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           readOnly={activeWorkspace?.frozen === true}
           showVmMetrics={config.showVmMetrics}
           examMode={isExamMode}
+          {...(javaRunLimits !== undefined ? { runLimits: javaRunLimits } : {})}
           fontSizePx={editorFontSizePx}
           wordWrap={editorWordWrap}
           tabSize={editorTabSize}
@@ -5796,6 +5799,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeFile?.readOnly,
     activeFilePath,
     activeWorkspace?.frozen,
+    activeWorkspace?.javaRunLimits,
+    activeWorkspace?.moduleKind,
     canChangeFiles,
     activeWorkspace?.title,
     config.showVmMetrics,

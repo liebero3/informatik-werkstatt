@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { DEFAULT_JAVA_TIME_LIMIT_MS as CONTRACT_DEFAULT_JAVA_TIME_LIMIT_MS } from "@oide/contracts";
 import { StageMode, type CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import {
   collectStagePacketTransferables,
+  DEFAULT_JAVA_TIME_LIMIT_MS,
   formatElapsedDe,
   WORKER_PROTOCOL_VERSION,
   resolveJavaRunLimits,
@@ -511,6 +513,7 @@ describe("Zone-1 Web Worker clients & protocol (#56, #59)", () => {
       expect(
         await client.run({ source: endless, limits: { timeLimitMs: Number.NaN, stepBudget: 1000 } }),
       ).toMatchObject({ status: "ok", value: { exitStatus: "step_limit" } });
+      expect(DEFAULT_JAVA_TIME_LIMIT_MS).toBe(CONTRACT_DEFAULT_JAVA_TIME_LIMIT_MS);
       client.dispose();
     }, 30_000);
 
