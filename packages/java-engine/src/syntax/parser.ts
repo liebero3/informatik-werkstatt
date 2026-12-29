@@ -48,8 +48,7 @@ const PROD_LAMBDA = 1;
 const PROD_CAST = 2;
 const PROD_LOCAL_VAR_DECL = 3;
 const PROD_MEMBER_DECL = 4;
-const PROD_BLOCK_END = 5;
-const PROD_COUNT = 6;
+const PROD_COUNT = 5;
 
 const MAX_DIAGNOSTICS = 64;
 
@@ -196,6 +195,46 @@ const NON_EXPRESSION_KEYWORDS: ReadonlySet<TokenKind> = new Set([
 
 const CLOSING_ANGLES: ReadonlySet<TokenKind> = new Set([TokenKind.Gt, TokenKind.GtGt, TokenKind.GtGtGt]);
 
+interface BracketEnds {
+  /** Per token, the index of the next `)`, `]` or `}` whose bracket starts in front of the token, or `MEMO_FAIL`. */
+  readonly ends: Int32Array;
+  /** Whether there is a `;` in front of it that is not inside of other brackets. */
+  readonly hasSemicolon: Uint8Array;
+}
+
+/** Looks at every token once, from the last to the first. Any closer ends any bracket; nesting beyond `MAX_NESTING` has no end. */
+function findBracketEnds(tokens: readonly GreenToken[]): BracketEnds {
+  const eofIndex = tokens.length - 1;
+  const ends = new Int32Array(tokens.length).fill(MEMO_FAIL);
+  const hasSemicolon = new Uint8Array(tokens.length);
+  /** Brackets inside of each other between a token and its end */
+  const depths = new Uint8Array(tokens.length);
+  for (let i = eofIndex - 1; i >= 0; i--) {
+    switch (tokens[i]!.kind) {
+      case TokenKind.RParen:
+      case TokenKind.RBracket:
+      case TokenKind.RBrace:
+        ends[i] = i;
+        break;
+      case TokenKind.LParen:
+      case TokenKind.LBracket:
+      case TokenKind.LBrace: {
+        const close = ends[i + 1]!;
+        if (close === MEMO_FAIL) break;
+        depths[i] = Math.max(depths[i + 1]! + 1, depths[close + 1]!);
+        hasSemicolon[i] = hasSemicolon[close + 1]!;
+        if (depths[i]! <= MAX_NESTING) ends[i] = ends[close + 1]!;
+        break;
+      }
+      default:
+        ends[i] = ends[i + 1]!;
+        depths[i] = depths[i + 1]!;
+        hasSemicolon[i] = tokens[i]!.kind === TokenKind.Semicolon ? 1 : hasSemicolon[i + 1]!;
+    }
+  }
+  return { ends, hasSemicolon };
+}
+
 /** Whether whitespace or a comment contains a line break. */
 function breaksLine(trivia: { readonly text: string }): boolean {
   return /[\r\n]/.test(trivia.text);
@@ -290,6 +329,8 @@ class JavaParser {
   private isInInterface = false;
   /** What closes the brackets around the cursor, the innermost one last; `undefined` for nesting without any. */
   private readonly expectedClosers: (TokenKind | undefined)[] = [];
+  /** Computed when it is first needed. */
+  private bracketEnds: BracketEnds | undefined;
   /** Once this is set, more messages about unexpected text outside of a class do not help. */
   private isClassStructureLost = false;
 
@@ -633,25 +674,20 @@ class JavaParser {
   private isAtOuterCloser(): boolean {
     const k = this.peekKind();
     if (this.braceBalance <= 0 || (k !== TokenKind.RParen && k !== TokenKind.RBracket && k !== TokenKind.Comma)) return false;
-    const closers = this.expectedClosers.filter((closer) => closer !== undefined);
-    const innermost = closers.findLast((closer) => closer !== TokenKind.RBrace);
+    const isNoBrace = (closer: TokenKind | undefined): boolean => closer !== undefined && closer !== TokenKind.RBrace;
     // Behind a `,`, there is another argument
-    if (innermost !== (k === TokenKind.Comma ? TokenKind.RParen : k)) return false;
+    if (this.expectedClosers.findLast(isNoBrace) !== (k === TokenKind.Comma ? TokenKind.RParen : k)) return false;
     // In `f(x -> { g(x)); });` it is surplus: behind it, every block and bracket up to the outermost `(` still has its end.
-    const outermost = closers.findIndex((closer) => closer !== TokenKind.RBrace);
+    const outermost = this.expectedClosers.findIndex(isNoBrace);
     let i = this.cursor + 1;
-    for (const closer of closers.slice(outermost).reverse()) {
-      const end = closer === TokenKind.RBrace ? this.findBlockEnd(i) : this.findBracketEnd(i, closer);
+    for (let level = this.expectedClosers.length - 1; level >= outermost; level--) {
+      const closer = this.expectedClosers[level];
+      if (closer === undefined) continue;
+      const end = this.findBracketEnd(i, closer);
       if (end === MEMO_FAIL) return true;
       i = end + 1;
     }
     return false;
-  }
-
-  /** Index of the `}` that ends the block around the token at `index`. */
-  private findBlockEnd(index: number): number {
-    const cached = this.memoGet(index, PROD_BLOCK_END);
-    return cached !== MEMO_UNKNOWN ? cached : this.memoSet(index, PROD_BLOCK_END, this.findBracketEnd(index, TokenKind.RBrace));
   }
 
   /** `;` at the end of a statement or declaration. A stray `)` in front of it is the actual error. */
@@ -2275,28 +2311,11 @@ class JavaParser {
 
   /** Index of the `closer` that ends the bracket around the token at `index`. Only a `}` may have statements in front of it. */
   private findBracketEnd(index: number, closer: TokenKind): number {
-    let depth = 0;
-    for (let i = index; i < this.eofIndex && depth <= MAX_NESTING; i++) {
-      switch (this.tokens[i]!.kind) {
-        case TokenKind.LParen:
-        case TokenKind.LBracket:
-        case TokenKind.LBrace:
-          depth++;
-          break;
-        case TokenKind.RParen:
-        case TokenKind.RBracket:
-        case TokenKind.RBrace:
-          if (depth === 0) return this.tokens[i]!.kind === closer ? i : MEMO_FAIL;
-          depth--;
-          break;
-        case TokenKind.Semicolon:
-          if (depth === 0 && closer !== TokenKind.RBrace) return MEMO_FAIL;
-          break;
-        default:
-          break;
-      }
-    }
-    return MEMO_FAIL;
+    this.bracketEnds ??= findBracketEnds(this.tokens);
+    const { ends, hasSemicolon } = this.bracketEnds;
+    const end = ends[index] ?? MEMO_FAIL;
+    if (end === MEMO_FAIL || this.tokens[end]!.kind !== closer) return MEMO_FAIL;
+    return hasSemicolon[index] === 1 && closer !== TokenKind.RBrace ? MEMO_FAIL : end;
   }
 
   /** A class member inside a method although no `}` is missing. */
@@ -2466,7 +2485,8 @@ class JavaParser {
       !this.isAtOuterCloser() &&
       this.peekKind() !== TokenKind.Semicolon &&
       this.peekKind() !== TokenKind.LBrace &&
-      this.peekKind() !== TokenKind.RBrace
+      this.peekKind() !== TokenKind.RBrace &&
+      this.step()
     ) {
       children.push(this.makeErrorToken());
     }

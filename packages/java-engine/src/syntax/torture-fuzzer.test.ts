@@ -108,6 +108,19 @@ describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
     12 * MAX_ATTEMPTS * LOOKAHEAD_LIMIT_MS,
   );
 
+  // Up to 300 ms here. If every `,` looks for the ends of the brackets around it, it takes seconds.
+  it.each([
+    ["an expression that is no statement", (n: number) => `l.forEach(y -> { x + 1${", x".repeat(n)}; });`],
+    ["a lambda block", (n: number) => `l.forEach(y -> { ${"x = 1; ,\n".repeat(n)}});`],
+    ["an anonymous class", (n: number) => `l.add(new R() { ${"int x = 1; ,\n".repeat(n)}});`],
+    ["the arguments of a call", (n: number) => `g(${"y -> { , }, ".repeat(n)}1);`],
+  ])("copes with thousands of commas in %s if a } is missing elsewhere", (_, statement) => {
+    const source = `class B {\n  void f() { ${statement(20_000)} }\n  void g() { if (x) { h(); }\n}`;
+    const { res, ms } = timedParse(source, LOOKAHEAD_LIMIT_MS);
+    expect(reconstructText(res.root)).toBe(source);
+    expect(ms).toBeLessThan(LOOKAHEAD_LIMIT_MS);
+  }, 30 * MAX_ATTEMPTS * LOOKAHEAD_LIMIT_MS);
+
   it("survives 1,000+ deterministic prefix-typing & chaos-mutation cases with 0 crashes, < 20 ms max, and 100% lossless round-trip", () => {
     const corpus: readonly string[] = [
       `package demo;
