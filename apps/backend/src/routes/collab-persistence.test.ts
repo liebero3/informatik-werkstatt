@@ -48,7 +48,7 @@ describe("Pair sessions and other ways of saving", () => {
       send: async (method, url, payload) => {
         const response = await backend.app.inject({
           method,
-          url: `${workspaceUrl}${url}`,
+          url: url.startsWith(OIDE_API_PREFIX) ? url : `${workspaceUrl}${url}`,
           headers: { host: "127.0.0.1", authorization: `Bearer ${accessToken}` },
           ...(payload !== undefined ? { payload } : {}),
         });
@@ -266,6 +266,27 @@ describe("Pair sessions and other ways of saving", () => {
     expect(renamed.status).toBe(200);
     expect((await teacher.send("DELETE", `/files/${hidden.body.file.id}`)).status).toBe(200);
     expect(announcements()).toBe(count);
+  });
+
+  it("tells the session about files that opening the assignment again brings back", async () => {
+    const assignmentId = backend.dbManager.writeTx((db) => {
+      const { lastInsertRowid } = db
+        .prepare(
+          `INSERT INTO assignments (school_id, course_id, slug, title, kind)
+           SELECT school_id, id, '2026-27/if/liste', 'Liste', 'python' FROM courses`,
+        )
+        .run();
+      db.prepare("UPDATE workspaces SET assignment_id = ?").run(lastInsertRowid);
+      db.prepare("UPDATE workspace_files SET path = 'notizen.txt', name = 'notizen.txt'").run();
+      return lastInsertRowid;
+    }, "test:assignment");
+    await join(teacher);
+    const opened = await child.send<WorkspaceDetail>(
+      "POST",
+      `${OIDE_API_PREFIX}/assignments/${assignmentId}/open`,
+    );
+    expect(opened.body.files.map((file) => file.path)).toContain("main.py");
+    expect(events.map((event) => event.type)).toContain("workspace.files_changed");
   });
 
   it("shared typing waits until the last of several holds has ended", async () => {

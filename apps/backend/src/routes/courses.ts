@@ -1094,6 +1094,7 @@ export function registerCourseRoutes(
           (db) => restoreEditableFiles(db, existingWs.id),
           "assignments:restore-editable-files",
         );
+        collabAuthority.followWorkspace(existingWs.id, { fileListChanged: true });
         return reply
           .code(200)
           .send(loadWorkspaceDetail(dbManager, existingWs.id, includeHidden, principal)!);

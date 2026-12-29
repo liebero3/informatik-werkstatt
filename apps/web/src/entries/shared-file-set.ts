@@ -232,11 +232,10 @@ export class SharedFileSet implements SharedFiles {
 
   /** Fetches and sends until both sides are the same, or until something fails. */
   private sync(entry: Entry): Promise<void> {
-    clearRetry(entry);
-    entry.syncing ??= this.exchange(entry).finally(() => {
-      entry.syncing = null;
-      this.reportState();
-    });
+    if (entry.syncing === null) {
+      clearRetry(entry);
+      entry.syncing = Promise.resolve().then(() => this.exchange(entry));
+    }
     return entry.syncing;
   }
 
@@ -246,72 +245,91 @@ export class SharedFileSet implements SharedFiles {
 
   private async exchange(entry: Entry): Promise<void> {
     const { document } = entry;
-    while (this.isActive(entry)) {
-      if (entry.isBehind) {
-        if (await this.fetchMissed(entry)) {
+    try {
+      while (this.isActive(entry)) {
+        if (entry.isBehind) {
+          if (await this.fetchMissed(entry)) {
+            continue;
+          }
+          return;
+        }
+        if (this.settleIfConfirmed(entry)) {
+          return;
+        }
+        const { version, clientSeq } = document;
+        const update = document.nextUpdate();
+        // A page that reads the journal after a crash must know every edit the server may have.
+        await waitAtMost(JOURNAL_WAIT_MS, entry.journaled);
+        if (!this.isActive(entry)) {
+          return;
+        }
+        let response: Response;
+        let body: unknown;
+        try {
+          response = await this.request(entry, "/updates", {
+            method: "POST",
+            body: JSON.stringify({ version, updates: [update] }),
+          });
+          body = await readAnswer(response);
+        } catch {
+          this.planRetry(entry);
+          return;
+        }
+        if (!this.isActive(entry)) {
+          return;
+        }
+
+        if (response.ok) {
+          document.receive((body as CollabPushUpdatesResponse).version, [update]);
+          entry.problem = null;
+          entry.attempts = 0;
           continue;
         }
-        return;
+        if (response.status === 409) {
+          const details = readConflict(body);
+          const isUpToDate =
+            details?.missedUpdates !== undefined &&
+            tryReceive(document, details.serverVersion, details.missedUpdates);
+          entry.isBehind ||= !isUpToDate;
+          continue;
+        }
+        const next = await this.handleRefusal(entry, response.status, body);
+        // Perhaps the refused part was undone since, e.g. a pasted text that is too long.
+        if (next === "wait" || (next === "refused" && document.clientSeq === clientSeq)) {
+          return;
+        }
       }
-      if (this.settleIfConfirmed(entry)) {
-        return;
-      }
-      const { version, clientSeq } = document;
-      const update = document.nextUpdate();
-      // A page that reads the journal after a crash must know every edit the server may have.
-      await waitAtMost(JOURNAL_WAIT_MS, entry.journaled);
-      if (!this.isActive(entry)) {
-        return;
-      }
-      let response: Response;
-      let body: unknown;
-      try {
-        response = await this.request(entry, "/updates", {
-          method: "POST",
-          body: JSON.stringify({ version, updates: [update] }),
-        });
-        body = await readAnswer(response);
-      } catch {
-        this.planRetry(entry);
-        return;
-      }
-      if (!this.isActive(entry)) {
-        return;
-      }
-
-      if (response.ok) {
-        document.receive((body as CollabPushUpdatesResponse).version, [update]);
-        entry.problem = null;
-        entry.attempts = 0;
-        continue;
-      }
-      if (response.status === 409) {
-        const details = readConflict(body);
-        const isUpToDate =
-          details?.missedUpdates !== undefined &&
-          tryReceive(document, details.serverVersion, details.missedUpdates);
-        entry.isBehind = !isUpToDate;
-        continue;
-      }
-      const code = (body as { code?: unknown } | null)?.code;
-      if (isNoLongerShared(code)) {
-        entry.problem = "refused";
-        this.options.onFilesChanged?.();
-        return;
-      }
-      if (code === "collab_not_joined" && (await this.options.rejoin())) {
-        continue;
-      }
-      if (code === "collab_not_joined" || isTemporaryStatus(response.status)) {
-        this.planRetry(entry);
-        return;
-      }
-      // Perhaps the refused part was undone since, e.g. a pasted text that is too long.
-      if (document.clientSeq === clientSeq) {
-        entry.problem = "refused";
-        return;
-      }
+    } finally {
+      // At once, so that nobody waits for an exchange that is already over.
+      entry.syncing = null;
+      this.reportState();
     }
+  }
+
+  private async handleRefusal(
+    entry: Entry,
+    status: number,
+    body: unknown,
+  ): Promise<"again" | "wait" | "refused"> {
+    const code = (body as { code?: unknown } | null)?.code;
+    if (code === "collab_not_joined" && (await this.options.rejoin())) {
+      return "again";
+    }
+    const isGone = code === "file_locked" || code === "file_not_found";
+    if (isGone) {
+      this.options.onFilesChanged?.();
+    }
+    if (
+      code === "collab_not_joined" ||
+      isTemporaryStatus(status) ||
+      // Nothing is in danger. The file leaves the session as soon as the list is loaded.
+      (isGone && !entry.document.hasUnsentText)
+    ) {
+      this.planRetry(entry);
+      return "wait";
+    }
+    entry.problem = "refused";
+    return "refused";
   }
 
   private planRetry(entry: Entry): void {
@@ -352,16 +370,7 @@ export class SharedFileSet implements SharedFiles {
     }
     if (!response.ok) {
       entry.isBehind = true;
-      const isGone = isNoLongerShared((answer as { code?: unknown } | null)?.code);
-      if (isGone && document.hasUnsentText) {
-        entry.problem = "refused";
-      } else {
-        this.planRetry(entry);
-      }
-      if (isGone) {
-        this.options.onFilesChanged?.();
-      }
-      return false;
+      return (await this.handleRefusal(entry, response.status, answer)) === "again";
     }
     entry.problem = null;
     entry.attempts = 0;
@@ -489,10 +498,6 @@ function tryReceive(
   } catch {
     return false;
   }
-}
-
-function isNoLongerShared(code: unknown): boolean {
-  return code === "file_locked" || code === "file_not_found";
 }
 
 /** Throws if something else answered for the server, e.g. the login page of a school network. */

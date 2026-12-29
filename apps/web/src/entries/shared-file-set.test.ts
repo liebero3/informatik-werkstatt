@@ -386,6 +386,54 @@ describe("SharedFileSet", () => {
       expect(files.state).toBe("synced");
     });
 
+    it("tries again even if something asks for it at the moment it fails", async () => {
+      for (let delay = 0; delay < 12; delay += 1) {
+        server = createServer(2, "Tipp\\nstart\\n");
+        stateAnswer = json({ code: "overloaded" }, 503);
+        const files = create();
+        files.share([file("1", server.text, 2)], held("1", "start\\n", "start\\nmeins\\n"));
+        for (let tick = 0; tick < delay; tick += 1) {
+          await Promise.resolve();
+        }
+        void files.catchUpAll();
+        stateAnswer = delay % 2 === 0 ? null : stateAnswer;
+        await vi.advanceTimersByTimeAsync(0);
+        stateAnswer = null;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(files.state, `after ${delay} microtasks`).toBe("synced");
+        expect(server.text).toBe("Tipp\\nstart\\nmeins\\n");
+      }
+    });
+
+    it.each([
+      ["exam_collab_forbidden", "start\\nmeins\\n"],
+      ["collab_course_forbidden", "start\\n"],
+    ])("does not ask forever if the server does not want it (%s)", async (code, content) => {
+      stateAnswer = json({ code }, 403);
+      const files = create();
+      files.share([file("1", "Tipp\\n", 2)], held("1", "start\\n", content));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(files.state).toBe("refused");
+
+      const answered = vi.spyOn(stateAnswer, "clone");
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(answered).not.toHaveBeenCalled();
+    });
+
+    it("joins again if the server has ended the participation", async () => {
+      server = createServer(2, "Tipp\\nstart\\n");
+      stateAnswer = json({ code: "collab_not_joined" }, 403);
+      const rejoin = vi.fn(async () => {
+        stateAnswer = null;
+        return true;
+      });
+      const files = create({ rejoin });
+      files.share([file("1", server.text, 2)], held("1", "start\\n", "start\\nmeins\\n"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rejoin).toHaveBeenCalledTimes(1);
+      expect(server.text).toBe("Tipp\\nstart\\nmeins\\n");
+    });
+
     it("does not call an old text up to date, but asks again", async () => {
       const files = create();
       files.share([file("1", server.text)], alone);
