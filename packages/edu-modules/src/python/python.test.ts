@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { StageMode, StageOpCode } from "@oide/contracts/stage-protocol";
 import {
+  StagePrng,
   decodeCommandBatch,
   exportTurtleSvg,
   parseColor,
@@ -15,7 +16,7 @@ import {
   hasPythonOptOut,
   setPythonOptOut,
 } from "./examples.js";
-import { MAX_STEPS, MAX_TRACE_FRAMES, runPython } from "./vm.js";
+import { DEFAULT_RANDOM_SEED, MAX_STEPS, MAX_TRACE_FRAMES, runPython } from "./vm.js";
 
 describe("Clean-Room Python 3 Engine (lexer + parser + VM)", () => {
   it("evaluates arithmetic, operator precedence, and Python floor division accurately", () => {
@@ -1147,5 +1148,497 @@ print(is_true("0"), is_true("false"), is_true(""), is_true("nein"), is_true(0), 
     expect(messageOf("GridWorld.lade('x')")).toBe("'GridWorld' hat kein Attribut 'lade'. Vorhanden: load.");
     expect(messageOf("Turtle.forward(10)")).toBe("'Turtle' hat kein Attribut 'forward'.");
     expect(messageOf("print.laut")).toBe("'print' hat kein Attribut 'laut'.");
+  });
+});
+
+describe("deterministic random module (#167)", () => {
+  it("supports import random, import random as r, from random import ..., and from random import *", () => {
+    const res = runPython(`
+import random
+import random as r
+from random import randint, randrange, uniform, choice, shuffle, seed, random as rand_float
+
+seed(42)
+a = [random.randint(1, 100), r.randrange(10), rand_float(), uniform(1, 2), choice(["x", "y"])]
+seed(42)
+b = [randint(1, 100), randrange(10), random.random(), r.uniform(1, 2), r.choice(["x", "y"])]
+
+def draw_inside():
+    import random
+    return random.randint(1, 1000)
+
+seed(99)
+d1 = draw_inside()
+d2 = draw_inside()
+seed(99)
+e1 = randint(1, 1000)
+e2 = randint(1, 1000)
+
+print(a == b, (d1, d2) == (e1, e2), str(random))
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.exitStatus).toBe("ok");
+    expect(res.stdout.trim()).toBe("True True <module 'random'>");
+
+    const starRes = runPython(`
+from random import *
+seed(42)
+xs = [1, 2, 3, 4]
+shuffle(xs)
+print(randint(1, 6), randrange(5), round(random(), 4), round(uniform(1, 2), 4), choice("ab"), xs)
+`);
+    expect(starRes.diagnostics).toEqual([]);
+    expect(starRes.exitStatus).toBe("ok");
+    expect(starRes.stdout.trim().length).toBeGreaterThan(0);
+
+    const unknownSymbol = runPython("from random import gauss");
+    expect(unknownSymbol.exitStatus).toBe("runtime_error");
+    expect(unknownSymbol.diagnostics[0]?.messageDe).toContain("gauss");
+
+    const unknownMod = runPython("import nonexistent_mod");
+    expect(unknownMod.exitStatus).toBe("runtime_error");
+    expect(unknownMod.diagnostics[0]?.messageDe).toContain("random");
+  });
+
+  it("backs random(), randint(), uniform(), and choice() bit-for-bit with StagePrng (Mulberry32)", () => {
+    const defaultPrng = new StagePrng(DEFAULT_RANDOM_SEED);
+    const expectedDefault = Array.from({ length: 5 }, () => defaultPrng.nextFloat());
+    const defaultRes = runPython(`
+import random
+for _ in range(5):
+    print(random.random())
+`);
+    expect(defaultRes.exitStatus).toBe("ok");
+    expect(defaultRes.stdout.trim().split("\n").map(Number)).toEqual(expectedDefault);
+
+    const seededPrng = new StagePrng(42);
+    const expectedSeeded = [
+      seededPrng.nextFloat(),
+      seededPrng.nextInt(1, 6),
+      seededPrng.nextRange(2.5, 7.5),
+      seededPrng.pick(["rot", "gruen", "blau"]),
+    ];
+    const byOption = runPython(
+      `
+import random
+print(random.random())
+print(random.randint(1, 6))
+print(random.uniform(2.5, 7.5))
+print(random.choice(["rot", "gruen", "blau"]))
+`,
+      { randomSeed: 42 },
+    );
+    const bySeedCall = runPython(`
+import random
+random.seed(42)
+print(random.random())
+print(random.randint(1, 6))
+print(random.uniform(2.5, 7.5))
+print(random.choice(["rot", "gruen", "blau"]))
+`);
+    expect(byOption.exitStatus).toBe("ok");
+    expect(bySeedCall.exitStatus).toBe("ok");
+    expect(byOption.stdout).toBe(bySeedCall.stdout);
+    const lines = byOption.stdout.trim().split("\n");
+    expect(Number(lines[0])).toBe(expectedSeeded[0]);
+    expect(Number(lines[1])).toBe(expectedSeeded[1]);
+    expect(Number(lines[2])).toBe(expectedSeeded[2]);
+    expect(lines[3]).toBe(expectedSeeded[3]);
+  });
+
+  it("proves determinism across runs, trace mode, and seed types (int, bool, float, str, None/no-arg)", () => {
+    const sample = (prefix: string, options: { randomSeed?: number; trace?: boolean } = {}) => {
+      const res = runPython(
+        `import random
+${prefix}
+out = [random.random(), random.randint(1, 100000), random.randrange(0, 100, 3)]
+print(out)
+`,
+        options,
+      );
+      expect(res.diagnostics, prefix).toEqual([]);
+      expect(res.exitStatus, prefix).toBe("ok");
+      return res.stdout.trim();
+    };
+
+    // Same default seed -> identical across repeated runs and debug trace mode
+    const def1 = sample("");
+    const def2 = sample("");
+    const defTrace = sample("", { trace: true });
+    expect(def2).toBe(def1);
+    expect(defTrace).toBe(def1);
+
+    // Different options.randomSeed -> different sequence
+    expect(sample("", { randomSeed: 7 })).not.toBe(def1);
+    expect(sample("", { randomSeed: 42 })).toBe(sample("", { randomSeed: 42 }));
+
+    // seed() and seed(None) deterministically reset to the initial VM seed
+    const resetRes = runPython(
+      `
+import random
+first = [random.random(), random.randint(1, 100)]
+r_none = random.seed(None)
+after_none = [random.random(), random.randint(1, 100)]
+random.seed(999)
+other = [random.random(), random.randint(1, 100)]
+r_noarg = random.seed()
+after_noarg = [random.random(), random.randint(1, 100)]
+print(r_none is None, r_noarg is None, first == after_none, first == after_noarg, first != other)
+`,
+      { randomSeed: 77 },
+    );
+    expect(resetRes.exitStatus).toBe("ok");
+    expect(resetRes.stdout.trim()).toBe("True True True True True");
+
+    // Integer, boolean, float, and string seed equivalences & distinctness
+    expect(sample("random.seed(0)")).not.toBe(sample("random.seed(1)"));
+    expect(sample("random.seed(0)")).toBe(sample("", { randomSeed: 0 }));
+    expect(sample("random.seed(0)")).toBe(sample("random.seed(False)"));
+    expect(sample("random.seed(0)")).toBe(sample("random.seed(0.0)"));
+    expect(sample("random.seed(0)")).toBe(sample("random.seed(-0.0)"));
+    expect(sample("random.seed(1)")).toBe(sample("random.seed(True)"));
+    expect(sample("random.seed(1)")).toBe(sample("random.seed(1.0)"));
+    expect(sample("random.seed(a=42)")).toBe(sample("random.seed(42)"));
+
+    expect(sample("random.seed(-42)")).toBe(sample("random.seed(-42)"));
+    expect(sample("random.seed(-42)")).not.toBe(sample("random.seed(42)"));
+    expect(sample("random.seed(-1)")).not.toBe(sample("random.seed(4294967295)"));
+    expect(sample("random.seed(10 ** 12)")).toBe(sample("random.seed(10 ** 12)"));
+    expect(sample("random.seed(10 ** 12)")).not.toBe(sample("random.seed(10 ** 12 + 1)"));
+
+    expect(sample("random.seed(3.14)")).toBe(sample("random.seed(3.14)"));
+    expect(sample("random.seed(3.14)")).not.toBe(sample("random.seed(3.15)"));
+    expect(sample("random.seed(1.5)")).not.toBe(sample("random.seed(1)"));
+    expect(sample("random.seed(1e308 * 10)")).toBe(sample("random.seed(1e308 * 10)"));
+    expect(sample("random.seed(1e308 * 10)")).not.toBe(sample("random.seed(-1e308 * 10)"));
+    expect(sample("random.seed((1e308 * 10) - (1e308 * 10))")).toBe(
+      sample("random.seed((1e308 * 10) - (1e308 * 10))"),
+    );
+
+    expect(sample('random.seed("informatik")')).toBe(sample('random.seed("informatik")'));
+    expect(sample('random.seed("informatik")')).not.toBe(sample('random.seed("werkstatt")'));
+    expect(sample('random.seed("1")')).not.toBe(sample("random.seed(1)"));
+    expect(sample('random.seed("")')).not.toBe(sample("random.seed(0)"));
+    expect(sample('random.seed("🎲")')).toBe(sample('random.seed("🎲")'));
+
+    // Invalid seed types & arity
+    for (const bad of ["random.seed([1])", "random.seed((1,))", "random.seed({})", "random.seed(len)"]) {
+      const res = runPython(`import random\n${bad}`);
+      expect(res.exitStatus, bad).toBe("runtime_error");
+      expect(res.diagnostics[0]?.messageDe, bad).toContain("TypeError");
+    }
+    expect(runPython("import random\nrandom.seed(1, 2)").exitStatus).toBe("runtime_error");
+    expect(runPython("import random\nrandom.seed(x=1)").exitStatus).toBe("runtime_error");
+  });
+
+  it("implements randint(a, b) inclusively with strict integer and range validation", () => {
+    const res = runPython(`
+import random
+random.seed(123)
+dice = [random.randint(1, 6) for _ in range(200)]
+neg = [random.randint(-4, -1) for _ in range(100)]
+same = [random.randint(5, 5) for _ in range(5)]
+zero = random.randint(0, 0)
+bool_range = [random.randint(False, True) for _ in range(40)]
+kw = random.randint(b=6, a=1)
+big = [random.randint(0, 10 ** 12) for _ in range(50)]
+print(
+    min(dice) == 1 and max(dice) == 6,
+    min(neg) == -4 and max(neg) == -1,
+    same == [5, 5, 5, 5, 5],
+    zero == 0 and type(zero) == "<class 'int'>",
+    min(bool_range) == 0 and max(bool_range) == 1,
+    1 <= kw <= 6,
+    min(big) >= 0 and max(big) <= 10 ** 12 and max(big) > 10 ** 10,
+)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout.trim()).toBe("True True True True True True True");
+
+    for (const expr of [
+      "random.randint(6, 1)",
+      "random.randint(-1, -6)",
+      "random.randint(0, int(1e308 * 10))",
+      "random.randint(int(-1e308 * 10), 0)",
+      "random.randint(int((1e308 * 10) - (1e308 * 10)), 5)",
+    ]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("ValueError");
+    }
+    const bigSpan = runPython(`
+import random
+random.seed(17)
+xs = [random.randint(-4503599627370498, 4503599627370497) for _ in range(100)]
+print(min(xs) >= -4503599627370498 and max(xs) <= 4503599627370497 and min(xs) < 0 and max(xs) > 0)
+`);
+    expect(bigSpan.diagnostics).toEqual([]);
+    expect(bigSpan.stdout.trim()).toBe("True");
+    for (const expr of [
+      "random.randint(1.0, 6)",
+      "random.randint(1, 6.0)",
+      "random.randint(1.5, 6)",
+      'random.randint("1", 6)',
+      "random.randint(1, None)",
+    ]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("TypeError");
+    }
+    expect(runPython("import random\nrandom.randint(1)").exitStatus).toBe("runtime_error");
+    expect(runPython("import random\nrandom.randint(1, 2, 3)").exitStatus).toBe("runtime_error");
+  });
+
+  it("implements randrange(stop) and randrange(start, stop[, step]) with Python semantics", () => {
+    const res = runPython(`
+import random
+random.seed(7)
+r1 = [random.randrange(5) for _ in range(120)]
+r_one = [random.randrange(1) for _ in range(5)]
+r2 = [random.randrange(3, 8) for _ in range(120)]
+r_even = [random.randrange(0, 10, 2) for _ in range(120)]
+r_odd_stop = [random.randrange(0, 11, 2) for _ in range(120)]
+r_neg_step = [random.randrange(10, 0, -2) for _ in range(120)]
+r_neg_bounds = [random.randrange(-2, -10, -3) for _ in range(120)]
+r_none_stop = random.randrange(10, None)
+r_none_step1 = random.randrange(10, None, 1)
+r_step_true_with_stop = random.randrange(1, 5, True)
+r_kw = random.randrange(start=2, stop=10, step=2)
+r_big = [random.randrange(0, 2 ** 53 + 2, 2) for _ in range(40)]
+
+print(
+    min(r1) == 0 and max(r1) == 4,
+    r_one == [0, 0, 0, 0, 0],
+    min(r2) == 3 and max(r2) == 7,
+    min(r_even) == 0 and max(r_even) == 8 and len([x for x in r_even if x not in [0, 2, 4, 6, 8]]) == 0,
+    min(r_odd_stop) == 0 and max(r_odd_stop) == 10 and len([x for x in r_odd_stop if x not in [0, 2, 4, 6, 8, 10]]) == 0,
+    min(r_neg_step) == 2 and max(r_neg_step) == 10 and len([x for x in r_neg_step if x not in [10, 8, 6, 4, 2]]) == 0,
+    min(r_neg_bounds) == -8 and max(r_neg_bounds) == -2 and len([x for x in r_neg_bounds if x not in [-2, -5, -8]]) == 0,
+    0 <= r_none_stop < 10 and 0 <= r_none_step1 < 10 and 1 <= r_step_true_with_stop < 5,
+    r_kw in [2, 4, 6, 8],
+    min(r_big) >= 0 and max(r_big) < 2 ** 53 + 2 and len([x for x in r_big if x % 2 != 0]) == 0,
+)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout.trim()).toBe("True True True True True True True True True True");
+
+    // Exact BigInt regression checks for safe-integer ranges whose span exceeds MAX_SAFE_INTEGER
+    const largeGrid = runPython(`
+import random
+random.seed(42)
+
+grid1_expected = [-4503599627370498, -2702159776422299, -900719925474100, 900719925474099, 2702159776422298]
+g1 = [random.randrange(-4503599627370498, 4503599627370497, 1801439850948199) for _ in range(150)]
+
+grid2_expected = [-4503599627370498, -2702159776422299, -900719925474100, 900719925474099, 2702159776422298, 4503599627370497]
+g2 = [random.randrange(-4503599627370498, 4503599627370498, 1801439850948199) for _ in range(200)]
+
+grid3_expected = [-4503599627370498, -1501199875790167, 1501199875790164, 4503599627370495]
+g3 = [random.randrange(-4503599627370498, 4503599627370498, 3002399751580331) for _ in range(150)]
+
+grid4_expected = [4503599627370498, 2702159776422299, 900719925474100, -900719925474099, -2702159776422298, -4503599627370497]
+g4 = [random.randrange(4503599627370498, -4503599627370498, -1801439850948199) for _ in range(200)]
+
+print(
+    len([x for x in g1 if x not in grid1_expected]) == 0 and max(g1) == 2702159776422298,
+    len([x for x in g2 if x not in grid2_expected]) == 0 and max(g2) == 4503599627370497 and (4503599627370498 not in g2),
+    len([x for x in g3 if x not in grid3_expected]) == 0 and max(g3) == 4503599627370495,
+    len([x for x in g4 if x not in grid4_expected]) == 0 and min(g4) == -4503599627370497 and (-4503599627370498 not in g4),
+)
+`);
+    expect(largeGrid.diagnostics).toEqual([]);
+    expect(largeGrid.stdout.trim()).toBe("True True True True");
+
+    for (const expr of [
+      "random.randrange(0)",
+      "random.randrange(-5)",
+      "random.randrange(5, 5)",
+      "random.randrange(5, 1)",
+      "random.randrange(0, 10, 0)",
+      "random.randrange(0, 10, -1)",
+      "random.randrange(10, 0, 1)",
+      "random.randrange(1, 5, False)",
+      "random.randrange(int(1e308 * 10))",
+      "random.randrange(0, int(1e308 * 10))",
+      "random.randrange(int(-1e308 * 10), 10)",
+      "random.randrange(0, 10, int(1e308 * 10))",
+      "random.randrange(0, 10, int((1e308 * 10) - (1e308 * 10)))",
+    ]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("ValueError");
+    }
+    for (const expr of [
+      "random.randrange(5.0)",
+      "random.randrange(1, 5.0)",
+      "random.randrange(1, 5, 1.0)",
+      "random.randrange(10, None, 2)",
+      "random.randrange(10, step=2)",
+      "random.randrange(10, None, 1.0)",
+      "random.randrange(10, None, True)",
+      "random.randrange(10, step=True)",
+      "random.randrange(10, None, None)",
+      "random.randrange(1, 5, None)",
+      'random.randrange("5")',
+    ]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("TypeError");
+    }
+    expect(runPython("import random\nrandom.randrange()").exitStatus).toBe("runtime_error");
+    expect(runPython("import random\nrandom.randrange(1, 2, 3, 4)").exitStatus).toBe("runtime_error");
+  });
+
+  it("implements random() and uniform(a, b) including a > b and a == b", () => {
+    const res = runPython(`
+import random
+random.seed(2025)
+fs = [random.random() for _ in range(200)]
+u_asc = [random.uniform(2, 5) for _ in range(100)]
+u_desc = [random.uniform(5, 2) for _ in range(100)]
+u_neg = [random.uniform(-3.5, -1.25) for _ in range(100)]
+u_eq = random.uniform(3, 3)
+u_bool = random.uniform(False, True)
+u_kw = random.uniform(b=10, a=20)
+print(
+    min(fs) >= 0.0 and max(fs) < 1.0 and type(fs[0]) == "<class 'float'>",
+    min(u_asc) >= 2.0 and max(u_asc) <= 5.0 and min(u_asc) < 3.0 and max(u_asc) > 4.0,
+    min(u_desc) >= 2.0 and max(u_desc) <= 5.0 and min(u_desc) < 3.0 and max(u_desc) > 4.0,
+    min(u_neg) >= -3.5 and max(u_neg) <= -1.25,
+    u_eq == 3.0 and type(u_eq) == "<class 'float'>",
+    0.0 <= u_bool <= 1.0 and type(u_bool) == "<class 'float'>",
+    10.0 <= u_kw <= 20.0,
+)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout.trim()).toBe("True True True True True True True");
+
+    expect(runPython("import random\nrandom.random(1)").exitStatus).toBe("runtime_error");
+    for (const expr of ['random.uniform("1", 2)', "random.uniform(1, None)", "random.uniform([1], 2)"]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("TypeError");
+    }
+    expect(runPython("import random\nrandom.uniform(1)").exitStatus).toBe("runtime_error");
+    expect(runPython("import random\nrandom.uniform(1, 2, 3)").exitStatus).toBe("runtime_error");
+  });
+
+  it("implements choice(seq) on lists, tuples, strings (incl. Unicode), and ranges, raising IndexError on empty", () => {
+    const res = runPython(`
+import random
+random.seed(11)
+from_list = [random.choice([10, 20, 30]) for _ in range(60)]
+from_tuple = [random.choice(("a", "b", "c")) for _ in range(60)]
+from_str = [random.choice("xyz") for _ in range(60)]
+from_emoji = [random.choice("🎲🎯🎪") for _ in range(60)]
+from_range = [random.choice(range(10, 20, 2)) for _ in range(60)]
+singles = [random.choice([99]), random.choice((99,)), random.choice("q"), random.choice(range(5, 6))]
+kw = random.choice(seq=[7, 8, 9])
+print(
+    10 in from_list and 20 in from_list and 30 in from_list,
+    "a" in from_tuple and "b" in from_tuple and "c" in from_tuple,
+    "x" in from_str and "y" in from_str and "z" in from_str,
+    "🎲" in from_emoji and "🎯" in from_emoji and "🎪" in from_emoji and ord(from_emoji[0]) > 0x10000,
+    min(from_range) == 10 and max(from_range) == 18 and len([v for v in from_range if v % 2 != 0]) == 0,
+    singles == [99, 99, "q", 5],
+    kw in [7, 8, 9],
+)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout.trim()).toBe("True True True True True True True");
+
+    for (const expr of [
+      "random.choice([])",
+      "random.choice(())",
+      'random.choice("")',
+      "random.choice(range(0))",
+    ]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("IndexError");
+    }
+    for (const expr of ["random.choice(42)", "random.choice(None)", 'random.choice({"a": 1})']) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("TypeError");
+    }
+    expect(runPython("import random\nrandom.choice()").exitStatus).toBe("runtime_error");
+    expect(runPython("import random\nrandom.choice([1], [2])").exitStatus).toBe("runtime_error");
+  });
+
+  it("implements shuffle(x) in-place via Fisher-Yates, returning None and rejecting immutable sequences", () => {
+    const res = runPython(`
+import random
+random.seed(42)
+cards = [1, 2, 3, 4, 5, 6, 7, 8]
+alias = cards
+ret = random.shuffle(cards)
+
+empty = []
+ret_empty = random.shuffle(empty)
+single = [99]
+ret_single = random.shuffle(x=single)
+
+random.seed(42)
+cards_same_seed = [1, 2, 3, 4, 5, 6, 7, 8]
+random.shuffle(cards_same_seed)
+
+random.seed(99)
+cards_diff_seed = [1, 2, 3, 4, 5, 6, 7, 8]
+random.shuffle(cards_diff_seed)
+
+print(
+    ret is None and ret_empty is None and ret_single is None,
+    alias is cards and alias == cards,
+    sorted(cards) == [1, 2, 3, 4, 5, 6, 7, 8],
+    cards != [1, 2, 3, 4, 5, 6, 7, 8],
+    cards == cards_same_seed,
+    cards != cards_diff_seed,
+    empty == [] and single == [99],
+)
+`);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.stdout.trim()).toBe("True True True True True True True");
+
+    for (const expr of [
+      "random.shuffle((1, 2, 3))",
+      'random.shuffle("abc")',
+      "random.shuffle(range(5))",
+      'random.shuffle({"a": 1})',
+      "random.shuffle(42)",
+      "random.shuffle(None)",
+    ]) {
+      const err = runPython(`import random\n${expr}`);
+      expect(err.exitStatus, expr).toBe("runtime_error");
+      expect(err.diagnostics[0]?.messageDe, expr).toContain("TypeError");
+    }
+    expect(runPython("import random\nrandom.shuffle()").exitStatus).toBe("runtime_error");
+    expect(runPython("import random\nrandom.shuffle([1], [2])").exitStatus).toBe("runtime_error");
+  });
+
+  it("supports Kl. 8-Q2 dice statistics with werkstatt.Plot deterministically in fast and trace mode", () => {
+    const source = `
+import random
+from werkstatt import Plot
+
+random.seed(42)
+counts = [0, 0, 0, 0, 0, 0]
+for _ in range(600):
+    roll = random.randint(1, 6)
+    counts[roll - 1] += 1
+
+p = Plot(title="Wuerfelstatistik", x_label="Augenzahl", y_label="Haeufigkeit")
+p.bar([1, 2, 3, 4, 5, 6], counts, label="600 Wuerfe")
+p.show()
+print(sum(counts), counts)
+`;
+    const fast = runPython(source);
+    const traced = runPython(source, { trace: true });
+    expect(fast.exitStatus).toBe("ok");
+    expect(traced.exitStatus).toBe("ok");
+    expect(fast.stdout).toBe(traced.stdout);
+    expect(fast.plotSvg).toBe(traced.plotSvg);
+    expect(fast.stdout.startsWith("600 [")).toBe(true);
+    expect(fast.plotSvg).toContain("<svg");
   });
 });
