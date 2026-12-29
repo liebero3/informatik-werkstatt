@@ -288,8 +288,8 @@ class JavaParser {
   /** Name of the innermost type declaration that is being parsed. */
   private enclosingTypeName: string | undefined;
   private isInInterface = false;
-  /** The `)` and `]` of the brackets around the expression at the cursor, the innermost one last. */
-  private readonly expectedClosers: TokenKind[] = [];
+  /** What closes the brackets around the cursor, the innermost one last; `undefined` for nesting without any. */
+  private readonly expectedClosers: (TokenKind | undefined)[] = [];
   /** Once this is set, more messages about unexpected text outside of a class do not help. */
   private isClassStructureLost = false;
 
@@ -538,7 +538,8 @@ class JavaParser {
     return true;
   }
 
-  private enterNesting(): boolean {
+  /** `closer` ends the brackets that are entered, if there are any. */
+  private enterNesting(closer?: TokenKind): boolean {
     if (this.aborted) return false;
     if (this.nesting >= MAX_NESTING) {
       if (!this.nestingReported) {
@@ -551,12 +552,14 @@ class JavaParser {
       return false;
     }
     this.nesting++;
+    this.expectedClosers.push(closer);
     return true;
   }
 
   private exitNesting(): void {
     if (this.nesting > 0) {
       this.nesting--;
+      this.expectedClosers.pop();
     }
   }
 
@@ -626,19 +629,21 @@ class JavaParser {
     this.expect(TokenKind.RParen, ")", children);
   }
 
-  /** Whether a block without its `}` ends here, because the `)` or `]` belongs to the code around the block. */
+  /** Whether a block without its `}` ends here, because the `)`, `]` or `,` belongs to the code around the block. */
   private isAtOuterCloser(): boolean {
-    if (this.braceBalance <= 0 || this.expectedClosers.at(-1) !== this.peekKind()) return false;
-    // In `f(x -> { g(x)); });` it is surplus: behind it, every block and bracket still has its end.
+    const k = this.peekKind();
+    if (this.braceBalance <= 0 || (k !== TokenKind.RParen && k !== TokenKind.RBracket && k !== TokenKind.Comma)) return false;
+    const closers = this.expectedClosers.filter((closer) => closer !== undefined);
+    const innermost = closers.findLast((closer) => closer !== TokenKind.RBrace);
+    // Behind a `,`, there is another argument
+    if (innermost !== (k === TokenKind.Comma ? TokenKind.RParen : k)) return false;
+    // In `f(x -> { g(x)); });` it is surplus: behind it, every block and bracket up to the outermost `(` still has its end.
+    const outermost = closers.findIndex((closer) => closer !== TokenKind.RBrace);
     let i = this.cursor + 1;
-    for (const closer of this.expectedClosers.toReversed()) {
-      let close = i === this.cursor + 1 ? MEMO_FAIL : this.findBracketEnd(i, closer);
-      if (close === MEMO_FAIL) {
-        const blockEnd = this.findBlockEnd(i);
-        close = blockEnd === MEMO_FAIL ? MEMO_FAIL : this.findBracketEnd(blockEnd + 1, closer);
-      }
-      if (close === MEMO_FAIL) return true;
-      i = close + 1;
+    for (const closer of closers.slice(outermost).reverse()) {
+      const end = closer === TokenKind.RBrace ? this.findBlockEnd(i) : this.findBracketEnd(i, closer);
+      if (end === MEMO_FAIL) return true;
+      i = end + 1;
     }
     return false;
   }
@@ -1555,7 +1560,7 @@ class JavaParser {
       if (this.nesting === 0) this.isClassStructureLost = true;
       return createGreenNode(SyntaxKind.EnumBody, children, GreenFlags.HasError);
     }
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RBrace)) {
       return createGreenNode(SyntaxKind.EnumBody, children, GreenFlags.HasError);
     }
     try {
@@ -1622,11 +1627,11 @@ class JavaParser {
       if (this.nesting === 0) this.isClassStructureLost = true;
       return createGreenNode(SyntaxKind.ClassBody, children, GreenFlags.HasError);
     }
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RBrace)) {
       return createGreenNode(SyntaxKind.ClassBody, children, GreenFlags.HasError);
     }
     try {
-      while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && this.step()) {
+      while (!this.isAtEof() && this.peekKind() !== TokenKind.RBrace && !this.isAtOuterCloser() && this.step()) {
         const prev = this.cursor;
         children.push(this.parseClassMember());
         if (this.cursor === prev && !this.isAtEof() && this.peekKind() !== TokenKind.RBrace) {
@@ -2036,7 +2041,7 @@ class JavaParser {
     if (!this.expectBodyStart(children)) {
       return createGreenNode(SyntaxKind.Block, children, GreenFlags.HasError);
     }
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RBrace)) {
       return createGreenNode(SyntaxKind.Block, children, GreenFlags.HasError);
     }
     try {
@@ -2545,7 +2550,7 @@ class JavaParser {
   private parseArrayInitializer(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `{`
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RBrace)) {
       return createGreenNode(SyntaxKind.ArrayInitializer, children, GreenFlags.HasError);
     }
     try {
@@ -2566,12 +2571,17 @@ class JavaParser {
     return createGreenNode(SyntaxKind.ArrayInitializer, children);
   }
 
+  /** `(…)` behind `if`, `while`, `switch` or `synchronized` */
+  private parseParenthesized(children: GreenChild[]): void {
+    this.expect(TokenKind.LParen, "(", children);
+    children.push(this.parseInside(TokenKind.RParen, () => this.parseExpression()));
+    this.expect(TokenKind.RParen, ")", children);
+  }
+
   private parseIfStmt(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `if`
-    this.expect(TokenKind.LParen, "(", children);
-    children.push(this.parseExpression());
-    this.expect(TokenKind.RParen, ")", children);
+    this.parseParenthesized(children);
     this.parseIfBranches(children);
     return createGreenNode(SyntaxKind.IfStmt, children);
   }
@@ -2589,9 +2599,7 @@ class JavaParser {
   private parseWhileStmt(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `while`
-    this.expect(TokenKind.LParen, "(", children);
-    children.push(this.parseExpression());
-    this.expect(TokenKind.RParen, ")", children);
+    this.parseParenthesized(children);
     children.push(this.parseStatement());
     return createGreenNode(SyntaxKind.WhileStmt, children);
   }
@@ -2601,9 +2609,7 @@ class JavaParser {
     children.push(this.bump()); // `do`
     children.push(this.parseStatement());
     this.expect(TokenKind.WhileKeyword, "while", children);
-    this.expect(TokenKind.LParen, "(", children);
-    children.push(this.parseExpression());
-    this.expect(TokenKind.RParen, ")", children);
+    this.parseParenthesized(children);
     this.expectTerminator(children);
     return createGreenNode(SyntaxKind.DoWhileStmt, children);
   }
@@ -2635,7 +2641,7 @@ class JavaParser {
           children.push(this.bump());
         }
         children.push(this.bump()); // `:`
-        children.push(this.parseExpression());
+        children.push(this.parseInside(TokenKind.RParen, () => this.parseExpression()));
         this.expect(TokenKind.RParen, ")", children);
         children.push(this.parseStatement());
         return createGreenNode(SyntaxKind.EnhancedForStmt, children);
@@ -2685,9 +2691,7 @@ class JavaParser {
   private parseSwitchStmt(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `switch`
-    this.expect(TokenKind.LParen, "(", children);
-    children.push(this.parseExpression());
-    this.expect(TokenKind.RParen, ")", children);
+    this.parseParenthesized(children);
     children.push(this.parseSwitchBlock());
     return createGreenNode(SyntaxKind.SwitchStmt, children);
   }
@@ -2695,9 +2699,7 @@ class JavaParser {
   private parseSwitchExpr(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `switch`
-    this.expect(TokenKind.LParen, "(", children);
-    children.push(this.parseExpression());
-    this.expect(TokenKind.RParen, ")", children);
+    this.parseParenthesized(children);
     children.push(this.parseSwitchBlock());
     return createGreenNode(SyntaxKind.SwitchExpr, children);
   }
@@ -2708,7 +2710,7 @@ class JavaParser {
     if (!this.expectBodyStart(children)) {
       return createGreenNode(SyntaxKind.SwitchBlock, children, GreenFlags.HasError);
     }
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RBrace)) {
       return createGreenNode(SyntaxKind.SwitchBlock, children, GreenFlags.HasError);
     }
     try {
@@ -2837,7 +2839,7 @@ class JavaParser {
   private parseResourceList(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `(`
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RParen)) {
       return createGreenNode(SyntaxKind.ResourceList, children, GreenFlags.HasError);
     }
     try {
@@ -2965,9 +2967,7 @@ class JavaParser {
   private parseSynchronizedStmt(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `synchronized`
-    this.expect(TokenKind.LParen, "(", children);
-    children.push(this.parseExpression());
-    this.expect(TokenKind.RParen, ")", children);
+    this.parseParenthesized(children);
     children.push(this.parseBlock());
     return createGreenNode(SyntaxKind.SynchronizedStmt, children);
   }
@@ -3295,11 +3295,11 @@ class JavaParser {
     }
     if (k === TokenKind.LParen) {
       const children: GreenChild[] = [this.bump()];
-      if (this.enterNesting()) {
+      if (this.enterNesting(TokenKind.RParen)) {
         try {
           const isParameter = this.peekKind() === TokenKind.RParen || this.peekKind() === TokenKind.FinalKeyword;
           if (!isParameter || !this.skipParametersOfBrokenArrow(children)) {
-            children.push(this.parseInside(TokenKind.RParen, () => this.parseExpression()));
+            children.push(this.parseExpression());
           }
           if (this.peekKind() !== TokenKind.RParen) this.skipParametersOfBrokenArrow(children);
           this.expectClosingParen(children);
@@ -3404,7 +3404,7 @@ class JavaParser {
   private parseArgumentList(): GreenNode {
     const children: GreenChild[] = [];
     children.push(this.bump()); // `(`
-    if (!this.enterNesting()) {
+    if (!this.enterNesting(TokenKind.RParen)) {
       return createGreenNode(SyntaxKind.ArgumentList, children, GreenFlags.HasError);
     }
     try {
@@ -3417,7 +3417,7 @@ class JavaParser {
         this.step()
       ) {
         const prev = this.cursor;
-        children.push(this.parseInside(TokenKind.RParen, () => this.parseExpression()));
+        children.push(this.parseExpression());
         if (this.peekKind() === TokenKind.Comma) {
           children.push(this.bump());
         } else {

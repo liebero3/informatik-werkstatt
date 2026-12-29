@@ -1155,6 +1155,57 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(codesAndLines(inMethod("l.forEach(y -> { g(y)]; });", "x = 2;"))).toEqual(["J110:3"]);
   });
 
+  describe("with a second mistake in another method", () => {
+    const inBlocks: Record<string, (statement: string) => string> = {
+      if: (statement) => `if (x > 0) { ${statement} }`,
+      for: (statement) => `for (int i = 0; i < 3; i++) { g(4); ${statement} }`,
+      while: (statement) => `while (g(x) > 0) { ${statement} g(5); }`,
+      try: (statement) => `try { ${statement} } catch (E e) { g(2); }`,
+      switch: (statement) => `switch (x) { case 1 -> { ${statement} } default -> g(3); }`,
+      lambda: (statement) => `l.forEach(z -> { ${statement} });`,
+      class: (statement) => `l.add(new R() { public void run() { ${statement} } });`,
+    };
+    const inBrackets: Record<string, (statement: string) => string> = {
+      "an argument": (statement) => `l.forEach(y -> { ${statement} });`,
+      "the first argument": (statement) => `l.sort(y -> { ${statement} }, a[0]);`,
+      "nested calls": (statement) => `x = g(g(y -> { ${statement} return 1; }));`,
+      "a condition": (statement) => `if (l.removeIf(y -> { ${statement} return true; })) { g(1); }`,
+      "a switch in ()": (statement) => `x = (switch (x) { case 1 -> { ${statement} yield 1; } default -> 0; });`,
+      "a switch in []": (statement) => `x = a[switch (x) { case 1 -> { ${statement} yield 1; } default -> 0; }];`,
+      "an anonymous class": (statement) => `l.add(new R() { public void run() { ${statement} } });`,
+    };
+    const blocks = Object.keys(inBlocks);
+    // No block, each block alone, each pair, and each block in a chain of three
+    const nestings = [[], ...blocks.map((b) => [b]), ...blocks.flatMap((a) => blocks.map((b) => [a, b])), ...blocks.map((a, i) => [a, blocks[(i + 1) % 7]!, blocks[(i + 3) % 7]!])];
+    const wrap = (statement: string, nesting: readonly string[]): string => nesting.reduce((code, block) => inBlocks[block]!(code), statement);
+    /** `code` in line 6, in front of and behind it a method with a block that ends in line 3 or 10. */
+    const inFile = (code: string, first = "}", last = "}"): string =>
+      `class A {\n  void p() { if (x > 0) {\n    g(x); ${first} }\n  void f(int x, int[] a) {\n    x = 1;\n    ${code}\n    x = 2;\n  }\n  void q() { if (x > 0) {\n    g(x); ${last} }\n  void w() { }\n}\n`;
+
+    it.each(Object.keys(inBrackets))("reports a surplus ) or ] in a block inside of %s once", (brackets) => {
+      for (const nesting of nestings) {
+        const code = (statement: string): string => inBrackets[brackets]!(wrap(statement, nesting));
+        expect(codesAndLines(inFile(code("g(7);"))), nesting.join()).toEqual([]);
+        for (const statement of ["g(7));", "g(7)];", "g(7););"]) {
+          const at = `${statement} in ${nesting.join()}`;
+          expect(codesAndLines(inFile(code(statement))), at).toEqual(["J110:6"]);
+          expect(codesAndLines(inFile(code(statement), "}", "")), at).toEqual(["J110:6", "J002:10"]);
+          expect(codesAndLines(inFile(code(statement), "", "}")), at).toEqual(["J002:3", "J110:6"]);
+        }
+      }
+    });
+
+    it.each(Object.keys(inBrackets))("reports missing ends of blocks inside of %s in the right place", (brackets) => {
+      const code = inBrackets[brackets]!("g(7);");
+      // Without the `}` in front of the last bracket or argument
+      const broken = code.replace(/ \}(?=[,)\]](?! \{))/, "");
+      expect(broken).not.toBe(code);
+      expect(codesAndLines(inFile(broken))).toEqual(["J002:6"]);
+      expect(codesAndLines(inFile(broken, "}", ""))).toEqual(["J002:6", "J002:10"]);
+      expect(parse(applyFixes(inFile(broken))).diagnostics).toEqual([]);
+    });
+  });
+
   it("does not take a comparison and the next line for a declaration with a missing >", () => {
     for (const next of ["y = 2;", "y;", "y z = 2;"]) {
       expect(parse(inMethod("x < y", next)).diagnostics[0]!.headline, next).toBe("Das ist keine Anweisung.");
