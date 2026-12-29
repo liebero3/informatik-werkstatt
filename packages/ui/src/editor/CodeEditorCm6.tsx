@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef } from "preact/hooks";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef } from "preact/hooks";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import {
   defaultKeymap,
   history,
   historyKeymap,
   indentWithTab,
+  isolateHistory,
 } from "@codemirror/commands";
 import {
   bracketMatching,
@@ -21,6 +22,7 @@ import {
   StateField,
   Transaction,
   type Extension,
+  type Text,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -46,13 +48,16 @@ import {
   setEditorDiagnostics,
   type EditorDiagnosticInput,
 } from "./diagnostics-extension.js";
+import { EditorDocumentContext, type LeftFile, type LeftFiles } from "./editor-document.js";
 import {
   clearPendingEmits,
   computeMinimalChange,
   decideExternalSync,
   hasUserDocChange,
   recordLocalEmit,
+  type MinimalTextChange,
 } from "./editor-sync.js";
+import { historyCompartment, leaveFile, resetHistory, resumeFile } from "./file-history.js";
 import {
   getDefaultTabSize,
   getLanguageExtension,
@@ -80,8 +85,9 @@ export interface CodeEditorCm6Props {
   readonly value: string;
   readonly theme: ThemeId;
   readonly language?: EditorLanguage;
-  /** Required if the editor shows several files: it keeps their texts apart while switching. */
   readonly filePath?: string;
+  /** Tells files apart that share one `EditorDocumentContext`; defaults to its key, then to `filePath`. */
+  readonly fileKey?: string;
   readonly readOnly?: boolean;
   readonly diagnostics?: readonly EditorDiagnosticInput[];
   /** Optional async LSP provider for autocomplete, hover tooltips, and signature help (backed by CM6 Compartment). */
@@ -93,8 +99,8 @@ export interface CodeEditorCm6Props {
   /** Invoked when the user clicks/taps or activates a breakpoint gutter line. */
   readonly onToggleBreakpoint?: (lineNumber: number) => void;
   /**
-   * Invoked with all breakpoint lines when an edit has moved or deleted some. Pass `filePath` if
-   * the editor shows several files, so that switching files is not mistaken for an edit.
+   * Invoked with all breakpoint lines when an edit has moved or deleted some. Without `filePath`
+   * the breakpoints belong to the shown file and end when another one is shown.
    */
   readonly onBreakpointsMoved?: (lines: readonly number[]) => void;
   /** Optional 1-based line number currently paused in the debugger. */
@@ -197,6 +203,12 @@ export interface CollabSyncViewLike {
   dispatch: EditorView["dispatch"];
 }
 
+function offsetAtSameLineAndColumn(currentDoc: Text, nextDoc: Text, offset: number): number {
+  const line = currentDoc.lineAt(offset);
+  const nextLine = nextDoc.line(Math.min(line.number, nextDoc.lines));
+  return nextLine.from + Math.min(offset - line.from, nextLine.length);
+}
+
 /**
  * Shows another text and connects the editor with the shared document of a pair session, if there
  * is one. Text typed until this moment has already reached the shared document through `onChange`.
@@ -221,10 +233,20 @@ export function syncAndReconfigureCollab(
   const nextDoc = view.state.toText(shared?.text ?? targetValue);
   if (currentDoc !== nextDoc.toString()) {
     clearPendingEmits(pendingEmits);
+    // Change only what differs. Replacing the whole text would move the caret to the start of the
+    // file, and whatever is typed next would land there.
+    const change = computeMinimalChange(currentDoc, nextDoc.toString());
+    const caret = view.state.selection.main.head;
     view.dispatch({
-      // Another file: replace everything, so undo steps of the old file cannot delete text of the
-      // new one.
-      changes: merge ?? { from: 0, to: view.state.doc.length, insert: nextDoc },
+      changes: merge ?? change,
+      // A caret inside the changed part cannot be mapped: keep its line and column.
+      ...(merge === null && caret > change.from && caret < change.to
+        ? {
+            selection: {
+              anchor: offsetAtSameLineAndColumn(view.state.doc, nextDoc, caret),
+            },
+          }
+        : {}),
       annotations: [
         externalSyncAnnotation.of(true),
         Transaction.addToHistory.of(false),
@@ -232,12 +254,61 @@ export function syncAndReconfigureCollab(
       // Replacing the whole text would otherwise count as deleting every breakpoint.
       ...(merge === null ? { effects: setDebugBreakpoints.of([...breakpoints]) } : {}),
     });
+    if (merge === null) {
+      // The new text may hold the partner's edits, which undo must not touch.
+      resetHistory(view);
+    }
   }
 
   if (shared !== undefined) {
     view.dispatch({
       effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
     });
+  }
+}
+
+/**
+ * Shows another file with its own undo steps, cursor and scroll position (`left`), or from the
+ * start with nothing to undo. Ends a pair session first: its editor extension belongs to one file.
+ */
+export function switchFile(
+  view: CollabSyncViewLike,
+  value: string,
+  left: LeftFile | undefined,
+  effects: readonly StateEffect<unknown>[] = [],
+): void {
+  view.dispatch({ effects: collabCompartment.reconfigure([]) });
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: value },
+    selection: { anchor: 0 },
+    annotations: [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)],
+    effects: [...effects, EditorView.scrollIntoView(0)],
+  });
+  resetHistory(view);
+  resumeFile(view, left);
+}
+
+function lockedText(state: EditorState): string {
+  const regions = state.field(lockedRegionsField, false) ?? [];
+  return regions.map(({ from, to }) => state.sliceDoc(from, to)).join("\n");
+}
+
+/**
+ * A change of the shown file from outside the editor, e.g. a quick fix or a loaded example. It is
+ * one undo step: if undo skipped it, earlier steps would cut into text they do not know.
+ */
+export function applyExternalChange(view: CollabSyncViewLike, change: MinimalTextChange): void {
+  const { state } = view;
+  const changes = state.changes(change);
+  view.dispatch({
+    changes,
+    // Text inserted at the cursor belongs in front of it, like a semicolon added by a quick fix.
+    selection: state.selection.map(changes, change.from === change.to ? 1 : -1),
+    annotations: [externalSyncAnnotation.of(true), isolateHistory.of("full")],
+  });
+  // Undo is not stopped by `lockedRegionsGuard`.
+  if (lockedText(view.state) !== lockedText(state)) {
+    resetHistory(view);
   }
 }
 
@@ -560,6 +631,7 @@ export function CodeEditorCm6({
   theme,
   language,
   filePath,
+  fileKey,
   readOnly = false,
   diagnostics = [],
   lspProvider,
@@ -617,11 +689,15 @@ export function CodeEditorCm6({
   collabRef.current = collab;
   const valueRef = useRef(value);
   valueRef.current = value;
+  const editorDocument = useContext(EditorDocumentContext);
+  const ownLeftFiles = useMemo<LeftFiles>(() => new Map(), []);
+  const file = {
+    key: fileKey ?? editorDocument?.fileKey ?? filePath ?? "",
+    leftFiles: editorDocument?.leftFiles ?? ownLeftFiles,
+  };
+  /** File whose text the editor holds. */
+  const shownFileRef = useRef(file);
   const didMountCollabEffectRef = useRef(false);
-  const filePathRef = useRef(filePath);
-  filePathRef.current = filePath;
-  /** The file whose text the editor shows; follows `filePath` with the next effect. */
-  const shownFilePathRef = useRef(filePath);
   const pendingEmitsRef = useRef<string[]>([]);
 
   const resolvedLanguage = useMemo(
@@ -646,7 +722,9 @@ export function CodeEditorCm6({
   const normalizedDiagnosticsRef = useRef(normalizedDiagnostics);
   normalizedDiagnosticsRef.current = normalizedDiagnostics;
 
-  useEffect(() => {
+  // A layout effect, because its cleanup runs while the editor is still in the page. Later the
+  // scroll position would be lost.
+  useLayoutEffect(() => {
     const parent = containerRef.current;
     if (parent === null) {
       return;
@@ -663,11 +741,6 @@ export function CodeEditorCm6({
       }
       const handler = onChangeRef.current;
       if (!handler) {
-        return;
-      }
-      if (shownFilePathRef.current !== filePathRef.current) {
-        // The owner has already moved on to another file, but this text belongs to the old one. In a
-        // pair session the shared document reports it itself.
         return;
       }
       const nextDoc = update.state.doc.toString();
@@ -690,7 +763,6 @@ export function CodeEditorCm6({
       ]),
     );
 
-    shownFilePathRef.current = filePathRef.current;
     const state = EditorState.create({
       doc: collabRef.current?.document.text ?? value,
       extensions: [
@@ -706,7 +778,7 @@ export function CodeEditorCm6({
         lineNumbers(),
         highlightActiveLineGutter(),
         highlightActiveLine(),
-        history(),
+        historyCompartment.of(history()),
         indentOnInput(),
         bracketMatching(),
         closeBrackets(),
@@ -758,6 +830,8 @@ export function CodeEditorCm6({
 
     const view = new EditorView({ state, parent });
     viewRef.current = view;
+    shownFileRef.current = file;
+    resumeFile(view, file.leftFiles.get(file.key));
 
     if (normalizedDiagnosticsRef.current.length > 0) {
       view.dispatch({
@@ -797,10 +871,68 @@ export function CodeEditorCm6({
 
     return () => {
       clearPendingEmits(pendingEmitsRef.current);
+      shownFileRef.current.leftFiles.set(shownFileRef.current.key, leaveFile(view));
       view.destroy();
       viewRef.current = null;
     };
   }, [ariaLabel]);
+
+  const collabEnabled = collab?.enabled;
+  const collabDocument = collab?.document;
+  // Before the browser paints and before all effects below, so that neither a key press nor one of
+  // them meets the text of the previous file.
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    const shown = shownFileRef.current;
+    if (view === null || (shown.key === file.key && shown.leftFiles === file.leftFiles)) {
+      return;
+    }
+    shownFileRef.current = file;
+    shown.leftFiles.set(shown.key, leaveFile(view));
+    clearPendingEmits(pendingEmitsRef.current);
+    const debugLine = activeDebugLineRef.current;
+    const keepsBreakpoints = filePath !== undefined;
+    if (!keepsBreakpoints && (breakpointsRef.current?.size ?? 0) > 0) {
+      onBreakpointsMovedRef.current?.([]);
+    }
+    switchFile(view, collabDocument?.text ?? valueRef.current, file.leftFiles.get(file.key), [
+      setDebugBreakpoints.of(keepsBreakpoints ? [...(breakpointsRef.current ?? [])] : []),
+      setActiveDebugLine.of(debugLine),
+    ]);
+    // The debugger may have switched files to show where it is.
+    if (debugLine !== null && debugLine >= 1 && debugLine <= view.state.doc.lines) {
+      view.dispatch({
+        effects: EditorView.scrollIntoView(view.state.doc.line(debugLine).from, { y: "center" }),
+      });
+    }
+  }, [file.key, file.leftFiles]);
+
+  // Connects the editor with the pair session, or ends that: after the other file is shown, and
+  // before anything can be typed into it. Never on re-renders or role switches, which are handled by
+  // `readOnlyCompartment`.
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    if (view === null) {
+      return;
+    }
+    if (!didMountCollabEffectRef.current) {
+      didMountCollabEffectRef.current = true;
+      return;
+    }
+    const currentCollab = collabRef.current;
+    syncAndReconfigureCollab(
+      view,
+      valueRef.current,
+      pendingEmitsRef.current,
+      currentCollab !== undefined
+        ? {
+            ...currentCollab,
+            getRole: () => collabRef.current?.role ?? "navigator",
+          }
+        : undefined,
+      breakpointsRef.current,
+    );
+  }, [file.key, file.leftFiles, collabEnabled, collabDocument]);
 
   // Reconfigure CM6's darkTheme facet without recreating the EditorView
   useEffect(() => {
@@ -880,36 +1012,6 @@ export function CodeEditorCm6({
       effects: lspCompartment.reconfigure(buildLspExtension(lspProvider)),
     });
   }, [lspProvider, lspProvider?.enabled]);
-
-  // Reconfigure realtime collaboration compartment ONLY when session identity changes
-  // (never on React re-renders or driver/navigator role switches, which are handled by readOnlyCompartment).
-  // Shows the shared text BEFORE connecting it, so that joining or switching files is never sent as
-  // a local edit.
-  const collabEnabled = collab?.enabled;
-  const collabDocument = collab?.document;
-  useEffect(() => {
-    const view = viewRef.current;
-    if (view === null) {
-      return;
-    }
-    if (!didMountCollabEffectRef.current) {
-      didMountCollabEffectRef.current = true;
-      return;
-    }
-    const currentCollab = collabRef.current;
-    syncAndReconfigureCollab(
-      view,
-      valueRef.current,
-      pendingEmitsRef.current,
-      currentCollab !== undefined
-        ? {
-            ...currentCollab,
-            getRole: () => collabRef.current?.role ?? "navigator",
-          }
-        : undefined,
-      breakpointsRef.current,
-    );
-  }, [collabEnabled, collabDocument]);
 
   // Update inline diagnostics without recreating the EditorView
   useEffect(() => {
@@ -998,37 +1100,23 @@ export function CodeEditorCm6({
     view.dispatch({ effects });
   }, [activeDebugLine, debugEnabled]);
 
-  // Synchronize external value changes without overwriting newer local input or polluting undo history
+  // Synchronize external value changes without overwriting newer local input
   useEffect(() => {
-    const isOtherFile = shownFilePathRef.current !== filePath;
-    shownFilePathRef.current = filePath;
     const view = viewRef.current;
     // A shared document keeps the editor up to date itself; `value` only follows it.
     if (view === null || collabDocument !== undefined) {
       return;
     }
-    const currentDoc = view.state.doc.toString();
-    const decision = decideExternalSync(pendingEmitsRef.current, currentDoc, value);
+    // Compare with the normalized text, because the editor turns "\r\n" into "\n".
+    const decision = decideExternalSync(
+      pendingEmitsRef.current,
+      view.state.doc.toString(),
+      view.state.toText(value).toString(),
+    );
     if (decision.action === "apply") {
-      view.dispatch({
-        changes: { from: decision.from, to: decision.to, insert: decision.insert },
-        annotations: [
-          externalSyncAnnotation.of(true),
-          Transaction.addToHistory.of(false),
-        ],
-        ...(isOtherFile
-          ? { effects: setDebugBreakpoints.of([...(breakpointsRef.current ?? [])]) }
-          : {}),
-      });
-      // The debugger may have switched files: the scroll above still used the old document.
-      const debugLine = activeDebugLineRef.current;
-      if (debugLine !== null && debugLine >= 1 && debugLine <= view.state.doc.lines) {
-        view.dispatch({
-          effects: EditorView.scrollIntoView(view.state.doc.line(debugLine).from, { y: "center" }),
-        });
-      }
+      applyExternalChange(view, decision);
     }
-  }, [value, filePath, collabDocument]);
+  }, [value, collabDocument]);
 
   const errorCount = normalizedDiagnostics.filter((d) => d.severity === "error").length;
 

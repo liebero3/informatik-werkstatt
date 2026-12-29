@@ -155,7 +155,6 @@ export function readWorkspaceHelp(
   return { hints };
 }
 
-/** Problems of the server or the request, which say nothing about the program. */
 const NOT_THE_PROGRAMS_FAULT: ReadonlySet<UnifiedGraderErrorCode> = new Set([
   "crashed",
   "grader_busy",
@@ -164,14 +163,15 @@ const NOT_THE_PROGRAMS_FAULT: ReadonlySet<UnifiedGraderErrorCode> = new Set([
   "hidden_tests_invalid",
 ]);
 
+/** Problems of the server or the request, which say nothing about the program. */
+export function isGraderProblem({ errorCode }: Pick<UnifiedGradeResponse, "errorCode">): boolean {
+  return errorCode !== undefined && NOT_THE_PROGRAMS_FAULT.has(errorCode);
+}
+
 export function isFailedCheck(
   result: Pick<UnifiedGradeResponse, "passed" | "unchecked" | "errorCode">,
 ): boolean {
-  return (
-    !result.passed &&
-    result.unchecked !== true &&
-    (result.errorCode === undefined || !NOT_THE_PROGRAMS_FAULT.has(result.errorCode))
-  );
+  return !result.passed && result.unchecked !== true && !isGraderProblem(result);
 }
 
 /**

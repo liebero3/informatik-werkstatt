@@ -115,12 +115,12 @@ describe("DatabaseManager & 001_init.sql", () => {
   it("applies all migrations idempotently with exactly 40 application tables, 8 triggers, and clean FK check", () => {
     const dbm = createDb();
     const first = dbm.migrate();
-    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql"]);
+    expect(first.applied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql", "004_agent_resume.sql"]);
     expect(first.alreadyApplied).toEqual([]);
 
     const second = dbm.migrate();
     expect(second.applied).toEqual([]);
-    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql"]);
+    expect(second.alreadyApplied).toEqual(["001_init.sql", "002_collab.sql", "003_agent_hints.sql", "004_agent_resume.sql"]);
 
     const tables = dbm.read((db) => {
       return db
@@ -156,7 +156,7 @@ describe("DatabaseManager & 001_init.sql", () => {
     expect(fkViolations).toEqual([]);
   });
 
-  it("keeps the hints and plenum drafts of an existing database", () => {
+  it("keeps the hints, plenum drafts and check results of an existing database", () => {
     const migrationsDir = mkdtempSync(path.join(os.tmpdir(), "oide-migrations-"));
     tempDirs.push(migrationsDir);
     const source = new URL("./migrations/", import.meta.url);
@@ -183,12 +183,14 @@ describe("DatabaseManager & 001_init.sql", () => {
                (1, 2, '{}', '{}', 'hint', 'gleich', 'agent', 'KI', 1);
       INSERT INTO assignment_briefings (assignment_id, author_key_id, model_label, briefing_json)
         VALUES (1, 1, 'm', '{}'), (1, 1, 'm', '{}');
+      INSERT INTO verification_runs (workspace_id, user_id, kind, source, overall, passed)
+        VALUES (1, 1, 'java', 'server_grader', 2, 2);
     `);
     before.close();
 
     const after = new DatabaseManager({ dbPath });
     managers.push(after);
-    expect(after.migrate().applied).toEqual(["003_agent_hints.sql"]);
+    expect(after.migrate().applied).toEqual(["003_agent_hints.sql", "004_agent_resume.sql"]);
     const read = (sql: string) => after.read((db) => db.prepare(sql).all());
     expect(
       read("SELECT number, body, idempotency_key, base_sha256 FROM workspace_issues"),
@@ -196,6 +198,9 @@ describe("DatabaseManager & 001_init.sql", () => {
       [1, 2].map((number) => ({ number, body: "gleich", idempotency_key: null, base_sha256: null })),
     );
     expect(read("SELECT id FROM assignment_briefings")).toHaveLength(2);
+    expect(read("SELECT passed, state_sha256 FROM verification_runs")).toEqual([
+      { passed: 2, state_sha256: null },
+    ]);
   });
 
   it("waits while another process holds the database lock instead of failing to open", async () => {

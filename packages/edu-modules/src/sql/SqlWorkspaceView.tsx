@@ -81,8 +81,6 @@ export interface SqlExecuteResponse {
 export interface SqlWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
-  /** The open file, if the workspace has several. */
-  readonly activeFilePath?: string;
   readonly readOnly?: boolean;
   readonly showVmMetrics?: boolean;
   readonly examMode?: boolean;
@@ -1325,7 +1323,6 @@ function SqlRunComparePanel({
 export function SqlWorkspaceView({
   value,
   theme,
-  activeFilePath,
   readOnly = false,
   examMode = false,
   sessionKey,
@@ -1958,7 +1955,6 @@ export function SqlWorkspaceView({
           value={value}
           theme={theme}
           language="sql"
-          {...(activeFilePath !== undefined ? { filePath: activeFilePath } : {})}
           readOnly={readOnly}
           diagnostics={liveDiagnostics}
           ariaLabel="SQL-Editor"

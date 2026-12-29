@@ -147,6 +147,8 @@ const OidcLoginQuerySchema = Type.Object({
   sharedDevice: Type.Optional(Type.Literal("true")),
   /** For the iPad app, which needs a token of its own to save while the page sleeps. */
   mode: Type.Optional(Type.Literal("bearer")),
+  /** The page needs one certain account back, so nobody is signed in without being asked. */
+  prompt: Type.Optional(Type.Literal("login")),
 });
 type OidcLoginQuery = Static<typeof OidcLoginQuerySchema>;
 
@@ -532,6 +534,8 @@ export function registerAuthRoutes(
       const { authorizationUrl, state } = oidcAdapter.startLogin(query.redirectTo, {
         sharedDevice,
         bearerOnly,
+        // The sign-on server may still know whoever used the device before.
+        asksWho: sharedDevice || query.prompt === "login",
       });
       if (!bearerOnly) {
         reply.header(

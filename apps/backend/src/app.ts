@@ -38,6 +38,7 @@ import type { UnifiedGraderService } from "./grader/index.js";
 import { registerExamRoutes } from "./routes/exams.js";
 import { registerHelpQueueRoutes } from "./routes/help-queue.js";
 import { AgentAuthService } from "./agent/agent-auth.js";
+import { registerAgentAssignmentRoutes } from "./routes/agent-assignments.js";
 import { registerAgentRoutes } from "./routes/agent.js";
 import {
   registerLti13Dock,
@@ -135,6 +136,8 @@ export function createApp(
             serializers: LOG_SERIALIZERS,
             ...(overrides?.logStream !== undefined ? { stream: overrides.logStream } : {}),
           },
+    // Agents address assignments by slug, which may have 255 characters.
+    routerOptions: { maxParamLength: 255 },
     ajv: {
       customOptions: {
         strict: false,
@@ -266,6 +269,7 @@ export function createApp(
       agentAuthService,
       collabAuthority,
     });
+    registerAgentAssignmentRoutes(app, { config, dbManager });
   }
 
   // Hexagonal LMS Docks (controlled by config.enabledDocks).

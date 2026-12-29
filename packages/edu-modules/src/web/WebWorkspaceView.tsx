@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { isHtmlPath, type ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
   CodeEditorCm6,
   createSizeLimit,
+  EditorDocumentContext,
   EyeIcon,
   formatRunTooltipDe,
   isRunShortcutEvent,
@@ -60,6 +61,8 @@ export interface WebWorkspaceViewProps {
   /** Pair session of the open file; only for separate files, not for a whole project. */
   readonly collab?: EditorCollabConfig;
   readonly onChange?: (nextSource: string) => void;
+  /** A template has replaced all files: their undo steps end. */
+  readonly onProjectReplaced?: () => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Sandbox Preview & Console into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
@@ -515,6 +518,7 @@ export function WebWorkspaceView({
   sandboxUrl = resolveSandboxUrl(),
   collab,
   onChange,
+  onProjectReplaced,
   onEditorReady,
   onSecondarySlotChange,
 }: WebWorkspaceViewProps) {
@@ -550,6 +554,7 @@ export function WebWorkspaceView({
     [onSelectFile, stored],
   );
   const [newFileName, setNewFileName] = useState<string>("");
+  const editorDocument = useContext(EditorDocumentContext);
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("desktop");
   const [viewportRotated, setViewportRotated] = useState<boolean>(false);
   const [viewportScaleMode, setViewportScaleMode] = useState<ViewportScaleMode>("fit");
@@ -1088,6 +1093,10 @@ export function WebWorkspaceView({
       setFileError(`Datei „${normalized}“ existiert bereits.`);
       return;
     }
+    // A deleted file with this name may have left its undo steps. Separate files have ids as keys.
+    if (stored !== null) {
+      editorDocument?.leftFiles.delete(normalized);
+    }
     const added = await addFile({
       path: normalized,
       mimeType: inferMimeTypeFromPath(normalized),
@@ -1096,7 +1105,7 @@ export function WebWorkspaceView({
     if (added) {
       setNewFileName("");
     }
-  }, [addFile, canAddFiles, doc.files, newFileName]);
+  }, [addFile, canAddFiles, doc.files, editorDocument, newFileName, stored]);
 
   const executeDeleteFile = async (pathToDelete: string) => {
     setPendingConfirm(null);
@@ -1151,8 +1160,9 @@ export function WebWorkspaceView({
       setStoredActivePath(preset.document.entryHtml);
       resetPreview(preset.document);
       commitStored(preset.document);
+      onProjectReplaced?.();
     },
-    [commitStored, resetPreview],
+    [commitStored, onProjectReplaced, resetPreview],
   );
 
   const handleRequestLoadPreset = useCallback(
@@ -1995,6 +2005,8 @@ export function WebWorkspaceView({
           theme={theme}
           language={activeLanguage}
           filePath={effectiveActiveFile.path}
+          // Files of a stored project have no id, so the shell only knows the project as a whole.
+          {...(stored !== null ? { fileKey: effectiveActiveFile.path } : {})}
           readOnly={isActiveReadOnly}
           extraExtensions={sizeLimit}
           {...(collab !== undefined && stored === null ? { collab } : {})}

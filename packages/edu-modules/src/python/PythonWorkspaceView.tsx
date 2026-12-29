@@ -150,8 +150,6 @@ const PYTHON_KNOWN_STARTER_SOURCES: readonly string[] = [
 export interface PythonWorkspaceViewProps {
   readonly value: string;
   readonly theme: ThemeId;
-  /** The open file, if the workspace has several. */
-  readonly activeFilePath?: string;
   /** Whole workspace is frozen (e.g. exam): neither editing nor running with input. */
   readonly readOnly?: boolean;
   /** Only the open file is read-only; running it stays possible. */
@@ -268,7 +266,6 @@ function exitStatusLabelDe(status: PythonExitStatus | "idle" | "cancelled" | "aw
 export function PythonWorkspaceView({
   value,
   theme,
-  activeFilePath,
   readOnly = false,
   fileLocked = false,
   showVmMetrics = false,
@@ -2291,7 +2288,6 @@ export function PythonWorkspaceView({
             value={value}
             theme={theme}
             language="python"
-            {...(activeFilePath !== undefined ? { filePath: activeFilePath } : {})}
             readOnly={editorReadOnly}
             diagnostics={editorDiagnostics}
             breakpoints={breakpoints}
@@ -2322,7 +2318,6 @@ export function PythonWorkspaceView({
               value={value}
               theme={theme}
               language="python"
-              {...(activeFilePath !== undefined ? { filePath: activeFilePath } : {})}
               readOnly={editorReadOnly}
               diagnostics={editorDiagnostics}
               breakpoints={breakpoints}

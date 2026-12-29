@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { history, undo } from "@codemirror/commands";
-import { EditorState, Transaction } from "@codemirror/state";
+import { ChangeSet, EditorState, type Transaction } from "@codemirror/state";
 import { ViewPlugin, type EditorView } from "@codemirror/view";
 import {
   buildCollabExtension,
@@ -10,6 +10,7 @@ import {
   syncAndReconfigureCollab,
   type CollabSyncViewLike,
 } from "./CodeEditorCm6.js";
+import { historyCompartment } from "./file-history.js";
 import {
   buildRemoteCursorDecorations,
   COLLAB_OKABE_ITO_PALETTE,
@@ -380,27 +381,54 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(view.state.doc.toString()).toBe(document.text);
   });
 
-  it.each([
-    ["no session", undefined],
-    ["a disabled session", { enabled: false, document: createDocument("class Queue {}"), role: "driver" }],
-  ] as const)("does not let undo steps of the previous file delete text after a file switch with %s", (_name, detached) => {
-    const fakeView = createFakeView(
+  it("keeps the undo steps if a resync only brings other line endings", () => {
+    let state = EditorState.create({
+      doc: "a = 1\nb = 2",
+      extensions: [historyCompartment.of(history()), collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+    fakeView.dispatch({ changes: { from: 4, to: 5, insert: "9" } });
+    syncAndReconfigureCollab(fakeView, "a = 9\r\nb = 2", [], undefined);
+    undo({ state, dispatch: (tr) => (state = tr.state) });
+    expect(state.doc.toString()).toBe("a = 1\nb = 2");
+  });
+
+  it("undo only takes back own steps, never the partner's text", () => {
+    const view = createFakeView(
       EditorState.create({
-        doc: "class Queue {}",
-        extensions: [history(), collabCompartment.of([])],
+        doc: "a = 1\nb = 2",
+        extensions: [historyCompartment.of(history()), collabCompartment.of([])],
       }),
     );
-    // The typed "public " also starts the next file.
-    fakeView.dispatch({ changes: { from: 0, insert: "public " } });
+    const undoOnce = () =>
+      undo({ state: view.state, dispatch: (tr: Transaction) => (view.state = tr.state) });
 
-    // The IDE detaches the session first and mounts the one of the next file later.
-    const nextFile = "public class Helper {}";
-    syncAndReconfigureCollab(fakeView, nextFile, [], detached);
-    syncAndReconfigureCollab(fakeView, nextFile, [], {
-      document: createDocument(nextFile),
-      role: "driver",
-    });
-    undo({ state: fakeView.state, dispatch: (tr: Transaction) => (fakeView.state = tr.state) });
-    expect(fakeView.state.doc.toString()).toBe(nextFile);
+    // Own deletion of "1", then the session begins with a text the partner has worked on.
+    view.dispatch({ changes: { from: 4, to: 5 } });
+    const server = "a = 7  # Partner\nb = 2";
+    const document = createDocument(server, 5);
+    syncAndReconfigureCollab(view, "", [], { document, role: "driver" });
+    undoOnce();
+    expect(view.state.doc.toString()).toBe(server);
+
+    // Later own steps are undone, partner edits in between stay.
+    document.connectView(view);
+    view.dispatch({ changes: { from: server.length, insert: "0" } });
+    document.recordEdit(ChangeSet.of({ from: server.length, insert: "0" }, server.length));
+    document.receive(7, [
+      ...document.nextUpdates(1),
+      { clientId: "clientB", changes: [[0, "# neu", ""], server.length + 1] },
+    ]);
+    undoOnce();
+    expect(view.state.doc.toString()).toBe(`# neu\n${server}`);
+    undoOnce();
+    expect(view.state.doc.toString()).toBe(`# neu\n${server}`);
   });
 });

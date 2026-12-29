@@ -235,12 +235,17 @@ test("the command palette keeps what is typed the moment it opens", async ({ pag
 test("the glossary keeps what is typed the moment it opens", async ({ page }) => {
   await page.setViewportSize(VIEWPORTS.laptop);
   await openNewAssignment(page, "start = 1\n");
+  // Above „Üben“ nothing else renders again while the glossary opens. That would hide a search
+  // field that is only cleared after the first paint.
+  await chooseCommand(page, "Üben (PRIMM & Parsons) öffnen");
+  await expect(page.getByRole("button", { name: "Übungsfenster schließen" })).toBeFocused();
   await typeOnceFieldIsThere(page, "Fachbegriff suchen", "Queue");
-  await page.getByRole("button", { name: "Glossar (DaZ)" }).click();
-  // Reading the value at once could be too early to see it being cleared.
-  await expect(anyDialog(page).locator(":focus")).toHaveCount(1);
-  await page.evaluate(() => new Promise((done) => setTimeout(done, 300)));
-  await expect(page.getByLabel("Fachbegriff suchen")).toHaveValue("Queue");
+  await chooseCommand(page, "Glossar (DaZ) öffnen");
+  const glossary = page.getByRole("dialog", { name: /Glossar/ });
+  await expect(glossary.getByLabel("Fachbegriff suchen")).toBeFocused();
+  await expect(glossary.getByRole("listitem").first()).toContainText("Queue");
+  await expect(glossary.getByRole("button", { name: "Leeren" })).toBeVisible();
+  await expect(glossary.getByLabel("Fachbegriff suchen")).toHaveValue("Queue");
 });
 
 test("a dialog that replaces another one takes over focus and way back", async ({ page }) => {

@@ -278,25 +278,52 @@ test.describe("Pair work", () => {
     });
   });
 
-  test("an expired login is shown, and leaving keeps the unsent text", async ({ page }) => {
-    const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
-    await open(page, task, "Schüler", "?collab=join");
-    await expectSynced(page);
+  for (const isLeaving of [false, true]) {
+    test(`after an expired login the unsent text waits for the same account${isLeaving ? ", also after leaving" : ""}`, async ({
+      page,
+    }) => {
+      const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+      await open(page, task, "Schüler", "?collab=join");
+      await expectSynced(page);
 
-    const updates = /\/collab\/files\/\d+\/updates$/;
-    await page.route(updates, (route) =>
-      route.fulfill({ status: 401, json: { code: "unauthorized", message: "expired" } }),
-    );
-    await goToLine(page, 1);
-    await page.keyboard.type(" # ungesendet");
-    await expect(panel(page)).toContainText("Verbinde neu…");
-    await expect(statusBar(page)).toContainText("Speicherfehler");
+      const updates = /\/collab\/files\/\d+\/updates$/;
+      await page.route(updates, (route) =>
+        route.fulfill({ status: 401, json: { code: "unauthorized", message: "expired" } }),
+      );
+      await goToLine(page, 1);
+      await page.keyboard.type(" # ungesendet");
+      await expect(panel(page)).toContainText("Verbinde neu…");
+      await expect(statusBar(page)).toContainText("Speicherfehler");
+      const expired = page.getByRole("alert", { name: "Nicht mehr angemeldet" });
+      await expect(expired).toBeVisible();
 
-    await panel(page).getByRole("button", { name: "Beenden" }).click();
-    await expect(panel(page)).toHaveCount(0);
-    await expect.poll(task.savedText).toContain("start = 1 # ungesendet");
-    await expect(statusBar(page)).toContainText("Gespeichert");
-  });
+      const sent: string[] = [];
+      page.on("request", (request) => {
+        if (request.url().includes(`/workspaces/${task.id}`)) {
+          sent.push(request.url());
+        }
+      });
+      if (isLeaving) {
+        await panel(page).getByRole("button", { name: "Beenden" }).click();
+        await expect(panel(page)).toHaveCount(0);
+      }
+      await editor(page).press("End");
+      await page.keyboard.type("!");
+      await expect(statusBar(page)).toContainText("Speicherfehler");
+      // Nothing is sent without a login, or somebody else's might be used.
+      expect(sent).toEqual([]);
+
+      await page.unroute(updates);
+      await expired.getByRole("button", { name: "Dev-Login" }).click();
+      await expect
+        .poll(task.savedText)
+        .toBe(START.replace("start = 1", `start = 1 # ungesendet!`));
+      await expect(statusBar(page)).toContainText("Gespeichert");
+      if (!isLeaving) {
+        await expectSynced(page);
+      }
+    });
+  }
 
   test("unsent text is merged after the page was closed", async ({ page, browser, context }) => {
     const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
@@ -345,23 +372,28 @@ test.describe("Pair work", () => {
         if (query !== "") {
           await expectSynced(page);
         }
-        // Between drawing the page and telling the editor about the other file.
-        await fileButton(second.path).evaluate(async (button: HTMLElement) => {
+        // As soon as the page may have drawn the other file. The key belongs to the text it hits.
+        const shownText = await fileButton(second.path).evaluate(async (button: HTMLElement) => {
           const content = document.querySelector<HTMLElement>(".cm-editor .cm-content")!;
           content.focus();
           button.click();
           for (let i = 0; i < 20; i += 1) {
             await Promise.resolve();
           }
+          const { textContent } = content;
           document.execCommand("insertText", false, "x");
+          return textContent;
         });
-        await expect.poll(() => editorText(page)).toBe(second.content);
+        const isSecond = shownText === second.content.trim();
+        expect(isSecond ? second.content : first.content).toContain(shownText);
+        const expected = {
+          [first.path]: isSecond ? first.content : `x${first.content}`,
+          [second.path]: `${isSecond ? "x" : ""}${second.content}y`,
+        };
+        await expect.poll(() => editorText(page)).toContain(second.content);
         await editor(page).press("ControlOrMeta+End");
         await page.keyboard.type("y");
-        await expect
-          .poll(async () => (await task.readFiles())[second.path])
-          .toBe(`${second.content}y`);
-        expect((await task.readFiles())[first.path]!.replace("x", "")).toBe(first.content);
+        await expect.poll(task.readFiles).toEqual(expected);
       });
     }
   }
