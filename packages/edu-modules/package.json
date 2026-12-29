@@ -74,6 +74,7 @@
     "@oide/stage": "workspace:*",
     "@oide/ui": "workspace:*",
     "preact": "catalog:",
+    "sql.js": "1.17.0",
     "struktolab": "catalog:"
   }
 }

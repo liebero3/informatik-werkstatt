@@ -9,6 +9,7 @@
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import { findTrapLocation } from "@oide/java-engine/bytecode";
 import type {
+  JavaDatabasePort,
   StageGridPort,
   StagePixelPort,
   StagePlotPort,
@@ -18,6 +19,7 @@ import {
   compileAndRunJavaWithStdlib,
   detectJavaCompilationMode,
   runJUnitTests,
+  type ManagedJUnitDatabasePort,
 } from "@oide/java-engine/stdlib";
 import { VmTrapKind } from "@oide/java-engine/vm";
 import {
@@ -44,11 +46,63 @@ import {
   resolveJavaRunLimits,
   WORKER_PROTOCOL_VERSION,
   type DedicatedWorkerScopeLike,
+  type JavaDatabaseConfig,
+  type JavaDatabaseSnapshot,
+  type JavaDbStatementLogEntry,
   type JavaExecRequest,
   type JavaExecResponse,
   type JavaExecRunPayload,
+  type JavaExecSyncRequest,
   type WorkerSourceFile,
 } from "./protocol.js";
+import type { BrowserSqliteSession } from "./browser-sqlite.js";
+
+const MAX_LOGGED_DB_STATEMENTS = 200;
+
+let liveDbSession: BrowserSqliteSession | null = null;
+let liveDbSeedKey: string | null = null;
+
+function computeDatabaseSeedKey(config: JavaDatabaseConfig): string {
+  return `${config.schemaSql ?? ""}\u0000${config.seedSql}\u0000${config.readOnly === true ? "1" : "0"}`;
+}
+
+async function ensureLiveDatabaseSession(
+  config: JavaDatabaseConfig,
+  forceReset = false,
+): Promise<BrowserSqliteSession> {
+  const key = computeDatabaseSeedKey(config);
+  if (liveDbSession !== null && liveDbSeedKey === key) {
+    if (forceReset || config.resetBeforeRun === true) {
+      liveDbSession.reset();
+    }
+    return liveDbSession;
+  }
+
+  if (liveDbSession !== null) {
+    liveDbSession.dispose();
+    liveDbSession = null;
+    liveDbSeedKey = null;
+  }
+
+  const { BrowserSqliteSession: SessionCtor } = await import("./browser-sqlite.js");
+  const created = await SessionCtor.create({
+    ...(config.schemaSql !== undefined ? { schemaSql: config.schemaSql } : {}),
+    seedSql: config.seedSql,
+    ...(config.readOnly !== undefined ? { readOnlyAfterSeed: config.readOnly } : {}),
+  });
+  liveDbSession = created;
+  liveDbSeedKey = key;
+  return created;
+}
+
+/** Disposes the worker-scoped in-memory SQLite database session (primarily for test isolation). */
+export function disposeWorkerDatabaseSession(): void {
+  if (liveDbSession !== null) {
+    liveDbSession.dispose();
+    liveDbSession = null;
+    liveDbSeedKey = null;
+  }
+}
 
 function buildJavaSourceInputs(
   source: string,
@@ -95,11 +149,17 @@ function createDefaultJavaGridDoc(cols = 8, rows = 6): GridWorldDocument {
   };
 }
 
-/**
- * Pure synchronous handler for Java execution & JUnit requests.
- * Shared between the Web Worker event loop and Node/Vitest fallback mode.
- */
-export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
+interface SyncExecutionDatabaseBinding {
+  readonly databasePort?: JavaDatabasePort;
+  readonly createJUnitDatabasePort?: () => ManagedJUnitDatabasePort;
+  readonly getSnapshot?: () => JavaDatabaseSnapshot;
+  readonly getStatements?: () => readonly JavaDbStatementLogEntry[];
+}
+
+function executeJavaSyncInternal(
+  req: JavaExecSyncRequest,
+  dbBinding?: SyncExecutionDatabaseBinding,
+): JavaExecResponse {
   try {
     const hasExtraFiles = req.extraFiles !== undefined && req.extraFiles.length > 0;
     const compilationMode =
@@ -107,7 +167,15 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
     const sourceInputs = buildJavaSourceInputs(req.source, req.uri, req.extraFiles);
 
     if (req.kind === "java:junit") {
-      const report = runJUnitTests(sourceInputs, { compilationMode });
+      const report = runJUnitTests(sourceInputs, {
+        compilationMode,
+        ...(dbBinding?.createJUnitDatabasePort !== undefined
+          ? {
+              includeDatabase: true,
+              createDatabasePort: dbBinding.createJUnitDatabasePort,
+            }
+          : {}),
+      });
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java:junit:result",
@@ -242,6 +310,9 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       ...resolveJavaRunLimits(req),
       ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
       ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
+      ...(dbBinding?.databasePort !== undefined
+        ? { includeDatabase: true, databasePort: dbBinding.databasePort }
+        : {}),
       turtlePort: turtleEngine,
       gridPort,
       pixelPort,
@@ -285,6 +356,9 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
         ? findTrapLocation(res.artifact.lineTable, res.trap, res.vm.getCallStackSnapshot())
         : null;
 
+    const databaseSnapshot = dbBinding?.getSnapshot?.();
+    const databaseStatements = dbBinding?.getStatements?.();
+
     const payload: JavaExecRunPayload = {
       compiled: res.compiled,
       diagnostics: res.diagnostics,
@@ -298,6 +372,8 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       stepsExecuted: res.stepsExecuted,
       stagePackets: allPackets,
       hasStageOutput,
+      ...(databaseSnapshot !== undefined ? { databaseSnapshot } : {}),
+      ...(databaseStatements !== undefined ? { databaseStatements } : {}),
     };
 
     return {
@@ -306,6 +382,102 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       requestId: req.requestId,
       result: payload,
     };
+  } catch (err: unknown) {
+    return {
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "error",
+      requestId: req.requestId,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Pure synchronous handler for non-database Java execution & JUnit requests.
+ * Kept synchronous for CLI verifiers and unit tests that never load SQLite.
+ */
+export function executeJavaRequest(req: JavaExecSyncRequest): JavaExecResponse {
+  return executeJavaSyncInternal(req);
+}
+
+/**
+ * Async worker handler supporting lazy MIT `sql.js` in-memory SQLite databases
+ * for NRW Q1/Q2 `DatabaseConnector`, JUnit 5 DB tests, interactive Test-SQL
+ * queries, live table inspection, and database reset.
+ */
+export async function executeJavaRequestAsync(
+  req: JavaExecRequest,
+): Promise<JavaExecResponse> {
+  try {
+    if (req.kind === "java:db:inspect") {
+      const session = await ensureLiveDatabaseSession(req.database, false);
+      return {
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java:db:snapshot",
+        requestId: req.requestId,
+        snapshot: session.captureSnapshot(),
+      };
+    }
+
+    if (req.kind === "java:db:reset") {
+      const session = await ensureLiveDatabaseSession(req.database, true);
+      return {
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java:db:snapshot",
+        requestId: req.requestId,
+        snapshot: session.captureSnapshot(),
+      };
+    }
+
+    if (req.kind === "java:db:query") {
+      const session = await ensureLiveDatabaseSession(req.database, false);
+      const result = session.executeInteractiveSql(
+        req.sql,
+        req.maxRows !== undefined ? { maxRows: req.maxRows } : {},
+      );
+      return {
+        version: WORKER_PROTOCOL_VERSION,
+        kind: "java:db:query:result",
+        requestId: req.requestId,
+        result,
+      };
+    }
+
+    if (req.database === undefined) {
+      return executeJavaSyncInternal(req);
+    }
+
+    const session = await ensureLiveDatabaseSession(req.database, false);
+
+    if (req.kind === "java:junit") {
+      return executeJavaSyncInternal(req, {
+        createJUnitDatabasePort: () => {
+          const isolated = session.cloneInitial();
+          return {
+            port: isolated.createJavaDatabasePort({
+              closeUnderlyingOnPortClose: false,
+            }),
+            dispose: () => isolated.dispose(),
+          };
+        },
+      });
+    }
+
+    const statements: JavaDbStatementLogEntry[] = [];
+    const databasePort = session.createJavaDatabasePort({
+      closeUnderlyingOnPortClose: false,
+      onStatement: (entry) => {
+        if (statements.length < MAX_LOGGED_DB_STATEMENTS) {
+          statements.push(entry);
+        }
+      },
+    });
+
+    return executeJavaSyncInternal(req, {
+      databasePort,
+      getSnapshot: () => session.captureSnapshot(),
+      getStatements: () => statements,
+    });
   } catch (err: unknown) {
     return {
       version: WORKER_PROTOCOL_VERSION,
@@ -327,12 +499,13 @@ if (isDedicatedWorkerGlobalScope()) {
     ) {
       return;
     }
-    const response = executeJavaRequest(req);
-    if (response.kind === "java:run:result" && response.result.stagePackets.length > 0) {
-      const transfer = collectStagePacketTransferables(response.result.stagePackets);
-      scope.postMessage(response, transfer);
-    } else {
-      scope.postMessage(response);
-    }
+    void executeJavaRequestAsync(req).then((response) => {
+      if (response.kind === "java:run:result" && response.result.stagePackets.length > 0) {
+        const transfer = collectStagePacketTransferables(response.result.stagePackets);
+        scope.postMessage(response, transfer);
+      } else {
+        scope.postMessage(response);
+      }
+    });
   });
 }

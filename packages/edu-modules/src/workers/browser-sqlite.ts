@@ -1,0 +1,799 @@
+/**
+ * Browser & Worker In-Memory SQLite Adapter for NRW Q1/Q2 `DatabaseConnector`
+ * (`@oide/edu-modules`).
+ *
+ * Uses the MIT-licensed pure-JS `sql.js/dist/sql-asm.js` build so execution works
+ * identically inside Zone-1 Module Web Workers under strict `script-src 'self'` CSP
+ * with ZERO `'unsafe-eval'`, ZERO `'wasm-unsafe-eval'`, ZERO `COOP`/`COEP`,
+ * ZERO `SharedArrayBuffer`, and ZERO host filesystem access.
+ *
+ * Loaded lazily via dynamic `import()` ONLY when a Java task/session uses a database.
+ */
+
+import type {
+  JavaDatabasePort,
+  JavaQueryExecutionResult,
+} from "@oide/java-engine/compiler";
+import {
+  offsetToLineCol,
+  splitSqlStatements,
+  tokenizeSql,
+  type SqlStatementSpan,
+  type SqlToken,
+} from "@oide/sql-engine/profile";
+import {
+  introspectErSchema,
+  type ErSchemaModel,
+  type SqlParamValue,
+  type SqlQueryExecutor,
+  type SqlQueryTable,
+  type SqlRow,
+} from "@oide/sql-engine/schema";
+import initSqlJs, {
+  type SqlJsDatabase,
+  type SqlJsStatic,
+  type SqlJsValue,
+} from "sql.js/dist/sql-asm.js";
+import type {
+  JavaDatabaseSnapshot,
+  JavaDatabaseTableSnapshot,
+  JavaDbQueryResult,
+  JavaDbStatementLogEntry,
+} from "./protocol.js";
+
+const DEFAULT_MAX_JAVA_ROWS = 500;
+const MAX_ALLOWED_JAVA_ROWS = 10_000;
+const DEFAULT_MAX_INTERACTIVE_ROWS = 200;
+const MAX_ALLOWED_INTERACTIVE_ROWS = 500;
+const DEFAULT_MAX_SNAPSHOT_ROWS_PER_TABLE = 100;
+const MAX_SQL_LENGTH_BYTES = 100_000;
+
+const BLOCKED_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
+  "ATTACH",
+  "DETACH",
+  "PRAGMA",
+  "VACUUM",
+]);
+
+const READ_ONLY_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
+  "SELECT",
+  "VALUES",
+  "WITH",
+]);
+
+const DML_KEYWORDS: ReadonlySet<string> = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "REPLACE",
+  "WITH",
+]);
+
+const DDL_KEYWORDS: ReadonlySet<string> = new Set([
+  "CREATE",
+  "ALTER",
+  "DROP",
+]);
+
+const BLOCKED_SQLITE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "load_extension",
+  "sqlite_compileoption_get",
+  "sqlite_compileoption_used",
+  "sqlite_log",
+  "fts3_tokenizer",
+]);
+
+let sqlJsModulePromise: Promise<SqlJsStatic> | null = null;
+
+async function loadSqlJsStatic(): Promise<SqlJsStatic> {
+  if (sqlJsModulePromise === null) {
+    const init =
+      typeof initSqlJs === "function"
+        ? initSqlJs
+        : (initSqlJs as unknown as { readonly default: () => Promise<SqlJsStatic> }).default;
+    sqlJsModulePromise = init();
+  }
+  return sqlJsModulePromise;
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function quoteIdentifier(identifier: string): string {
+  return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+function formatCellValue(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (value instanceof Uint8Array) {
+    return `[BLOB ${value.byteLength} B]`;
+  }
+  return String(value);
+}
+
+function inferColumnType(values: readonly SqlJsValue[]): string {
+  for (const val of values) {
+    if (val === null || val === undefined) {
+      continue;
+    }
+    if (typeof val === "number") {
+      return Number.isInteger(val) ? "INTEGER" : "REAL";
+    }
+    if (val instanceof Uint8Array) {
+      return "BLOB";
+    }
+    return "TEXT";
+  }
+  return "TEXT";
+}
+
+function formatGermanSqlError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/not authorized|authorization denied|nicht erlaubt/i.test(raw)) {
+    return raw.startsWith("SQL-Anweisung aus Sicherheitsgründen")
+      ? raw
+      : `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${raw}`;
+  }
+  if (/syntax error/i.test(raw)) {
+    return `SQL-Syntaxfehler: ${raw}`;
+  }
+  if (/no such table/i.test(raw)) {
+    return `Tabelle nicht gefunden: ${raw}`;
+  }
+  if (/no such column/i.test(raw)) {
+    return `Spalte nicht gefunden: ${raw}`;
+  }
+  return `SQL-Fehler: ${raw}`;
+}
+
+function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): number {
+  return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
+}
+
+/**
+ * Validates a single SQL statement against the clean-room security policy
+ * (mirrors `createSqliteJavaDatabasePort`'s `setAuthorizer` restrictions).
+ */
+export function validateBrowserSqlStatement(
+  sql: string,
+  readOnly: boolean,
+): { readonly ok: true; readonly leading: string | null } | { readonly ok: false; readonly errorMessage: string } {
+  if (sql.length > MAX_SQL_LENGTH_BYTES) {
+    return {
+      ok: false,
+      errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: maximale Länge (${MAX_SQL_LENGTH_BYTES} Zeichen) überschritten.`,
+    };
+  }
+
+  const { tokens } = tokenizeSql(sql);
+  const leading = tokens[0]?.kind === "word" ? tokens[0].upper : null;
+
+  if (leading !== null && BLOCKED_LEADING_KEYWORDS.has(leading)) {
+    return {
+      ok: false,
+      errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${leading} ist gesperrt.`,
+    };
+  }
+
+  // Block recursive CTEs (WITH RECURSIVE) to prevent browser infinite loops.
+  if (
+    leading === "WITH" &&
+    tokens.some((tok) => tok.kind === "word" && tok.upper === "RECURSIVE")
+  ) {
+    return {
+      ok: false,
+      errorMessage:
+        "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: RECURSIVE-Abfragen sind gesperrt.",
+    };
+  }
+
+  // Block dangerous SQLite built-in functions anywhere in the statement.
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (
+      tok.kind === "word" &&
+      BLOCKED_SQLITE_FUNCTIONS.has(tok.value.toLowerCase()) &&
+      tokens[i + 1]?.kind === "lparen"
+    ) {
+      return {
+        ok: false,
+        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Funktion ${tok.value}() ist gesperrt.`,
+      };
+    }
+  }
+
+  if (readOnly) {
+    if (leading === null || !READ_ONLY_LEADING_KEYWORDS.has(leading)) {
+      return {
+        ok: false,
+        errorMessage:
+          "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Datenbank ist schreibgeschützt (nur SELECT erlaubt).",
+      };
+    }
+  }
+
+  return { ok: true, leading };
+}
+
+function createSqlJsExecutor(db: SqlJsDatabase): SqlQueryExecutor {
+  const runSelect = (sql: string, params?: readonly SqlParamValue[]): SqlQueryTable => {
+    const stmt = db.prepare(sql);
+    try {
+      if (params !== undefined && params.length > 0) {
+        const bound: SqlJsValue[] = params.map((p) => {
+          if (p === null) return null;
+          if (typeof p === "bigint") return Number(p);
+          return p;
+        });
+        stmt.bind(bound);
+      }
+      const sqlNames = stmt.getColumnNames();
+      const rows: SqlJsValue[][] = [];
+      while (stmt.step()) {
+        rows.push(stmt.get());
+      }
+      return {
+        columns: sqlNames,
+        sqlNames,
+        rows,
+      };
+    } finally {
+      stmt.free();
+    }
+  };
+
+  return {
+    all(sql: string, params?: readonly SqlParamValue[]): SqlRow[] {
+      const table = runSelect(sql, params);
+      return table.rows.map((cells) => {
+        const row: Record<string, unknown> = {};
+        for (let i = 0; i < table.columns.length; i += 1) {
+          row[table.columns[i]!] = cells[i] ?? null;
+        }
+        return row;
+      });
+    },
+    query(sql: string): SqlQueryTable {
+      return runSelect(sql);
+    },
+  };
+}
+
+export interface BrowserSqliteOptions {
+  readonly schemaSql?: string;
+  readonly seedSql?: string;
+  readonly readOnlyAfterSeed?: boolean;
+  readonly maxRows?: number;
+}
+
+export interface BrowserJavaPortOptions {
+  readonly readOnlyAfterSeed?: boolean;
+  readonly maxRows?: number;
+  /**
+   * When `false`, `DatabaseConnector.close()` does NOT close the underlying live session
+   * database (per-instance closed state is still enforced by `DatabaseConnector.java`),
+   * allowing subsequent UI inspection and ad-hoc Test-SQL queries on the mutated state.
+   * @default false
+   */
+  readonly closeUnderlyingOnPortClose?: boolean;
+  readonly onStatement?: (entry: JavaDbStatementLogEntry) => void;
+}
+
+/**
+ * Live in-memory SQLite database session backed by MIT `sql.js/dist/sql-asm.js`.
+ * Supports Java `DatabaseConnector` execution, ad-hoc interactive Test-SQL queries,
+ * ER schema + table snapshot inspection, fast reset to seed state, and isolated clones
+ * for JUnit 5 `PER_METHOD` test runs.
+ */
+export class BrowserSqliteSession {
+  private readonly SQL: SqlJsStatic;
+  private readonly initialSeedBytes: Uint8Array | null;
+  private readonly defaultReadOnly: boolean;
+  private readonly defaultMaxRows: number;
+  private readonly seedErrorMessage: string | undefined;
+  private db: SqlJsDatabase | null;
+  private mutated = false;
+  private disposed = false;
+
+  private constructor(
+    SQL: SqlJsStatic,
+    db: SqlJsDatabase | null,
+    initialSeedBytes: Uint8Array | null,
+    defaultReadOnly: boolean,
+    defaultMaxRows: number,
+    seedErrorMessage: string | undefined,
+  ) {
+    this.SQL = SQL;
+    this.db = db;
+    this.initialSeedBytes = initialSeedBytes;
+    this.defaultReadOnly = defaultReadOnly;
+    this.defaultMaxRows = defaultMaxRows;
+    this.seedErrorMessage = seedErrorMessage;
+  }
+
+  static async create(options: BrowserSqliteOptions = {}): Promise<BrowserSqliteSession> {
+    const SQL = await loadSqlJsStatic();
+    const defaultReadOnly = options.readOnlyAfterSeed === true;
+    const defaultMaxRows = clampInt(
+      options.maxRows,
+      DEFAULT_MAX_JAVA_ROWS,
+      1,
+      MAX_ALLOWED_JAVA_ROWS,
+    );
+
+    const db = new SQL.Database();
+    try {
+      if (options.schemaSql !== undefined && options.schemaSql.trim().length > 0) {
+        db.run(options.schemaSql);
+      }
+      if (options.seedSql !== undefined && options.seedSql.trim().length > 0) {
+        db.run(options.seedSql);
+      }
+      const initialSeedBytes = db.export();
+      return new BrowserSqliteSession(
+        SQL,
+        db,
+        initialSeedBytes,
+        defaultReadOnly,
+        defaultMaxRows,
+        undefined,
+      );
+    } catch (err: unknown) {
+      db.close();
+      const message = err instanceof Error ? err.message : String(err);
+      return new BrowserSqliteSession(
+        SQL,
+        null,
+        null,
+        defaultReadOnly,
+        defaultMaxRows,
+        `Seed-SQL-Fehler: ${message}`,
+      );
+    }
+  }
+
+  get seedError(): string | undefined {
+    return this.seedErrorMessage;
+  }
+
+  get isMutated(): boolean {
+    return this.mutated;
+  }
+
+  /** Resets the live database back to the exact initial seed state. */
+  reset(): void {
+    if (this.disposed || this.initialSeedBytes === null) {
+      return;
+    }
+    if (this.db !== null) {
+      this.db.close();
+    }
+    this.db = new this.SQL.Database(this.initialSeedBytes);
+    this.mutated = false;
+  }
+
+  /** Creates a fresh isolated session from the initial seed bytes (for JUnit PER_METHOD). */
+  cloneInitial(): BrowserSqliteSession {
+    if (this.initialSeedBytes === null) {
+      return new BrowserSqliteSession(
+        this.SQL,
+        null,
+        null,
+        this.defaultReadOnly,
+        this.defaultMaxRows,
+        this.seedErrorMessage,
+      );
+    }
+    const freshDb = new this.SQL.Database(this.initialSeedBytes);
+    return new BrowserSqliteSession(
+      this.SQL,
+      freshDb,
+      this.initialSeedBytes,
+      this.defaultReadOnly,
+      this.defaultMaxRows,
+      undefined,
+    );
+  }
+
+  /** Creates a `JavaDatabasePort` executing against this live SQLite session. */
+  createJavaDatabasePort(options: BrowserJavaPortOptions = {}): JavaDatabasePort {
+    const readOnly = options.readOnlyAfterSeed ?? this.defaultReadOnly;
+    const maxRows = clampInt(
+      options.maxRows,
+      this.defaultMaxRows,
+      1,
+      MAX_ALLOWED_JAVA_ROWS,
+    );
+    const closeUnderlying = options.closeUnderlyingOnPortClose === true;
+    let portClosed = false;
+
+    const record = (entry: JavaDbStatementLogEntry): void => {
+      options.onStatement?.(entry);
+    };
+
+    return {
+      executeStatement: (sql: string): JavaQueryExecutionResult => {
+        if (portClosed || this.disposed) {
+          const errorMessage = "Datenbankverbindung ist bereits geschlossen.";
+          record({ sql: typeof sql === "string" ? sql : "", ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        }
+        if (this.seedErrorMessage !== undefined || this.db === null) {
+          const errorMessage =
+            this.seedErrorMessage ?? "Datenbank konnte nicht initialisiert werden.";
+          record({ sql: typeof sql === "string" ? sql : "", ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        }
+        if (typeof sql !== "string") {
+          const errorMessage = "Die SQL-Anweisung ist leer.";
+          record({ sql: "", ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        }
+
+        const statements = splitSqlStatements(sql);
+        if (statements.length === 0) {
+          const errorMessage = "Die SQL-Anweisung ist leer.";
+          record({ sql, ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        }
+        if (statements.length > 1) {
+          const errorMessage =
+            "Es ist nur genau eine SQL-Anweisung pro executeStatement()-Aufruf erlaubt.";
+          record({ sql, ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        }
+
+        const singleSql = statements[0]!.sql;
+        const validation = validateBrowserSqlStatement(singleSql, readOnly);
+        if (!validation.ok) {
+          record({ sql: singleSql, ok: false, errorMessage: validation.errorMessage });
+          return { ok: false, errorMessage: validation.errorMessage };
+        }
+
+        let stmt;
+        try {
+          stmt = this.db.prepare(singleSql);
+        } catch (err: unknown) {
+          const errorMessage = formatGermanSqlError(err);
+          record({ sql: singleSql, ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        }
+
+        try {
+          const columnNames = stmt.getColumnNames();
+          if (columnNames.length === 0) {
+            stmt.step();
+            const changes = this.db.getRowsModified();
+            if (
+              (validation.leading !== null && DDL_KEYWORDS.has(validation.leading)) ||
+              (validation.leading !== null && DML_KEYWORDS.has(validation.leading) && changes > 0)
+            ) {
+              this.mutated = true;
+            }
+            record({ sql: singleSql, ok: true, rowCount: 0 });
+            return {
+              ok: true,
+              data: [],
+              columnNames: [],
+              columnTypes: [],
+            };
+          }
+
+          const data: (string | null)[][] = [];
+          const rawColumns: SqlJsValue[][] = columnNames.map(() => []);
+          while (stmt.step()) {
+            if (data.length >= maxRows) {
+              break;
+            }
+            const rawRow = stmt.get();
+            const formattedRow: (string | null)[] = new Array<string | null>(columnNames.length);
+            for (let c = 0; c < columnNames.length; c += 1) {
+              const rawCell = rawRow[c] ?? null;
+              rawColumns[c]!.push(rawCell);
+              formattedRow[c] = formatCellValue(rawCell);
+            }
+            data.push(formattedRow);
+          }
+
+          const columnTypes = rawColumns.map((colVals) => inferColumnType(colVals));
+          record({ sql: singleSql, ok: true, rowCount: data.length });
+          return {
+            ok: true,
+            data,
+            columnNames,
+            columnTypes,
+          };
+        } catch (err: unknown) {
+          const errorMessage = formatGermanSqlError(err);
+          record({ sql: singleSql, ok: false, errorMessage });
+          return { ok: false, errorMessage };
+        } finally {
+          stmt.free();
+        }
+      },
+
+      close: (): void => {
+        if (closeUnderlying) {
+          if (portClosed) {
+            return;
+          }
+          portClosed = true;
+          this.dispose();
+        }
+        // When closeUnderlying is false (live workspace session), per-connector
+        // close state is enforced in `DatabaseConnector.java` while the session DB
+        // remains inspectable and queryable until Reset.
+      },
+    };
+  }
+
+  /**
+   * Executes one or more ad-hoc SQL statements from the „Datenbank & SQL“-Tab
+   * against the SAME live database state and returns both the query output and
+   * the refreshed schema/table snapshot.
+   */
+  executeInteractiveSql(
+    sql: string,
+    options: { readonly maxRows?: number } = {},
+  ): JavaDbQueryResult {
+    const maxRows = clampInt(
+      options.maxRows,
+      DEFAULT_MAX_INTERACTIVE_ROWS,
+      1,
+      MAX_ALLOWED_INTERACTIVE_ROWS,
+    );
+
+    if (this.disposed || this.db === null || this.seedErrorMessage !== undefined) {
+      return {
+        ok: false,
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        truncated: false,
+        error: this.seedErrorMessage ?? "Keine aktive Datenbankverbindung.",
+        snapshot: this.captureSnapshot(),
+      };
+    }
+
+    const statements = splitSqlStatements(sql);
+    if (statements.length === 0) {
+      return {
+        ok: true,
+        columns: [],
+        rows: [],
+        rowCount: 0,
+        truncated: false,
+        snapshot: this.captureSnapshot(),
+      };
+    }
+
+    let lastColumns: readonly string[] = [];
+    let lastRows: readonly (readonly (string | null)[])[] = [];
+    let lastRowCount = 0;
+    let lastTruncated = false;
+    let totalChanges = 0;
+    let hasNonQuery = false;
+    let hasDml = false;
+
+    for (const stmtSpan of statements) {
+      const { tokens } = tokenizeSql(stmtSpan.sql);
+      const line = getStatementLine(stmtSpan, tokens);
+      const validation = validateBrowserSqlStatement(stmtSpan.sql, this.defaultReadOnly);
+      if (!validation.ok) {
+        return {
+          ok: false,
+          columns: [],
+          rows: [],
+          rowCount: 0,
+          truncated: false,
+          error: validation.errorMessage,
+          ...(statements.length > 1 ? { errorLine: line } : {}),
+          snapshot: this.captureSnapshot(),
+        };
+      }
+
+      let stmt;
+      try {
+        stmt = this.db.prepare(stmtSpan.sql);
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          columns: [],
+          rows: [],
+          rowCount: 0,
+          truncated: false,
+          error: formatGermanSqlError(err),
+          ...(statements.length > 1 ? { errorLine: line } : {}),
+          snapshot: this.captureSnapshot(),
+        };
+      }
+
+      try {
+        const columnNames = stmt.getColumnNames();
+        if (columnNames.length === 0) {
+          stmt.step();
+          hasNonQuery = true;
+          const changes = this.db.getRowsModified();
+          if (validation.leading !== null && DML_KEYWORDS.has(validation.leading)) {
+            hasDml = true;
+            totalChanges += changes;
+            if (changes > 0) {
+              this.mutated = true;
+            }
+          } else if (validation.leading !== null && DDL_KEYWORDS.has(validation.leading)) {
+            this.mutated = true;
+          }
+        } else {
+          const rows: (string | null)[][] = [];
+          let totalSeen = 0;
+          while (stmt.step()) {
+            totalSeen += 1;
+            if (rows.length < maxRows) {
+              const rawRow = stmt.get();
+              const formatted: (string | null)[] = new Array<string | null>(columnNames.length);
+              for (let c = 0; c < columnNames.length; c += 1) {
+                formatted[c] = formatCellValue(rawRow[c] ?? null);
+              }
+              rows.push(formatted);
+            }
+          }
+          lastColumns = columnNames;
+          lastRows = rows;
+          lastRowCount = totalSeen;
+          lastTruncated = totalSeen > maxRows;
+        }
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          columns: [],
+          rows: [],
+          rowCount: 0,
+          truncated: false,
+          error: formatGermanSqlError(err),
+          ...(statements.length > 1 ? { errorLine: line } : {}),
+          snapshot: this.captureSnapshot(),
+        };
+      } finally {
+        stmt.free();
+      }
+    }
+
+    return {
+      ok: true,
+      columns: lastColumns,
+      rows: lastRows,
+      rowCount: lastRowCount,
+      truncated: lastTruncated,
+      ...(hasNonQuery ? { changes: totalChanges, dml: hasDml } : {}),
+      snapshot: this.captureSnapshot(),
+    };
+  }
+
+  /**
+   * Introspects the full ER schema (`@oide/sql-engine/schema`) and captures
+   * bounded live row previews for every user table.
+   */
+  captureSnapshot(
+    options: { readonly maxRowsPerTable?: number } = {},
+  ): JavaDatabaseSnapshot {
+    if (this.disposed || this.db === null || this.seedErrorMessage !== undefined) {
+      return {
+        schema: { tables: [] },
+        tables: [],
+        mutated: false,
+        ...(this.seedErrorMessage !== undefined ? { seedError: this.seedErrorMessage } : {}),
+      };
+    }
+
+    const maxRowsPerTable = clampInt(
+      options.maxRowsPerTable,
+      DEFAULT_MAX_SNAPSHOT_ROWS_PER_TABLE,
+      1,
+      500,
+    );
+    const executor = createSqlJsExecutor(this.db);
+    const schema: ErSchemaModel = introspectErSchema(executor);
+    const tables: JavaDatabaseTableSnapshot[] = [];
+
+    for (const tableModel of schema.tables) {
+      const quoted = quoteIdentifier(tableModel.name);
+      let totalRowCount = 0;
+      const countStmt = this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${quoted}`);
+      try {
+        if (countStmt.step()) {
+          const val = countStmt.get()[0];
+          totalRowCount = typeof val === "number" ? val : Number(val ?? 0);
+        }
+      } finally {
+        countStmt.free();
+      }
+
+      const dataStmt = this.db.prepare(`SELECT * FROM ${quoted} LIMIT ${maxRowsPerTable}`);
+      try {
+        const colNames = dataStmt.getColumnNames();
+        const rows: (string | null)[][] = [];
+        while (dataStmt.step()) {
+          const rawRow = dataStmt.get();
+          const formatted: (string | null)[] = new Array<string | null>(colNames.length);
+          for (let c = 0; c < colNames.length; c += 1) {
+            formatted[c] = formatCellValue(rawRow[c] ?? null);
+          }
+          rows.push(formatted);
+        }
+        tables.push({
+          name: tableModel.name,
+          columns: colNames.length > 0 ? colNames : tableModel.columns.map((c) => c.name),
+          rows,
+          totalRowCount,
+          truncated: totalRowCount > rows.length,
+        });
+      } finally {
+        dataStmt.free();
+      }
+    }
+
+    return {
+      schema,
+      tables,
+      mutated: this.mutated,
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    if (this.db !== null) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore already-closed errors
+      }
+      this.db = null;
+    }
+  }
+}
+
+/**
+ * Convenience factory creating a standalone browser SQLite `JavaDatabasePort`
+ * with full authorizer/safety checks and lifecycle `close()`.
+ */
+export async function createBrowserSqliteJavaDatabasePort(
+  options: BrowserSqliteOptions = {},
+): Promise<JavaDatabasePort & {
+  readonly session: BrowserSqliteSession;
+  readonly captureSnapshot: () => JavaDatabaseSnapshot;
+  readonly executeInteractiveSql: (sql: string) => JavaDbQueryResult;
+  readonly reset: () => void;
+}> {
+  const session = await BrowserSqliteSession.create(options);
+  const port = session.createJavaDatabasePort({
+    ...(options.readOnlyAfterSeed !== undefined
+      ? { readOnlyAfterSeed: options.readOnlyAfterSeed }
+      : {}),
+    ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+    closeUnderlyingOnPortClose: true,
+  });
+
+  return {
+    executeStatement: (sql) => port.executeStatement(sql),
+    close: () => port.close?.(),
+    session,
+    captureSnapshot: () => session.captureSnapshot(),
+    executeInteractiveSql: (sql) => session.executeInteractiveSql(sql),
+    reset: () => session.reset(),
+  };
+}

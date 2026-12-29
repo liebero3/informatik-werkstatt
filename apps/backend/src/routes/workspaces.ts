@@ -46,6 +46,7 @@ import type { GitObjectStore } from "../storage/git-object-store.js";
 import { broadcastBeamerOptOut, checkBeamerOptOut } from "../realtime/beamer-opt-out.js";
 import type { RealtimeBroker } from "../realtime/broker.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
+import { readAssignmentDatabaseConfig } from "../courses/assignment-database.js";
 import {
   assignmentNotAvailableError,
   isLearnerInCourse,
@@ -424,6 +425,7 @@ interface WorkspaceRow {
   exam_attempt_state: string | null;
   assignment_preset: PedagogicalPreset | null;
   instructions_md?: string | null;
+  assignment_config_json?: string | null;
 }
 
 /** Everything `mapWorkspaceSummary` needs, shared by all queries that return workspaces. */
@@ -630,7 +632,8 @@ export function loadWorkspaceDetail(
     const ws = db
       .prepare(
         `SELECT ${WORKSPACE_COLUMNS},
-                a.instructions_md
+                a.instructions_md,
+                a.config_json AS assignment_config_json
            FROM ${WORKSPACE_TABLES}
           WHERE w.id = ?`,
       )
@@ -656,10 +659,14 @@ export function loadWorkspaceDetail(
       typeof ws.instructions_md === "string" && ws.instructions_md.trim().length > 0
         ? ws.instructions_md
         : undefined;
+    const dbConfig = readAssignmentDatabaseConfig(ws.assignment_config_json);
 
     return {
       ...mapWorkspaceSummary(ws),
       ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
+      ...(dbConfig?.schemaSql !== undefined ? { databaseSchemaSql: dbConfig.schemaSql } : {}),
+      ...(dbConfig?.seedSql !== undefined ? { databaseSeedSql: dbConfig.seedSql } : {}),
+      ...(dbConfig?.readOnly !== undefined ? { databaseReadOnly: dbConfig.readOnly } : {}),
       ...readWorkspaceHelp(db, wsId, viewer),
       files: fileRows.map(mapWorkspaceFile),
     };

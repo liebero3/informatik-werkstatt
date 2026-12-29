@@ -1,5 +1,6 @@
 export * from "./types.js";
 export {
+  buildHardenedJavaSqlWorkerArgs,
   buildHardenedWorkerArgs,
   buildSanitizedWorkerEnv,
   readLinuxProcessRssBytes,

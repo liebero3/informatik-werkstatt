@@ -16,6 +16,7 @@ import {
   CheckIcon,
   CloseIcon,
   CodeEditorCm6,
+  DatabaseIcon,
   FlaskIcon,
   formatRunTooltipDe,
   HistoryIcon,
@@ -47,6 +48,9 @@ import {
   JavaExecWorkerClient,
   JavaLspWorkerClient,
   RUNNING_UI_DELAY_MS,
+  type JavaDatabaseSnapshot,
+  type JavaDbQueryResult,
+  type JavaDbStatementLogEntry,
   type JavaRunLimits,
   type WorkerSourceFile,
 } from "../workers/index.js";
@@ -64,6 +68,15 @@ import {
 } from "../run-compare.js";
 import { JAVA_STARTER_EXAMPLES, type JavaStarterExampleId } from "./examples.js";
 import { HeapCameraView } from "./HeapCameraView.js";
+import { JavaDatabasePanel } from "./JavaDatabasePanel.js";
+import {
+  buildDefaultTestSqlForSchema,
+  extractDatabaseFromProjectFiles,
+  resolveEffectiveJavaDatabase,
+  shouldShowJavaDatabaseTab,
+  toWorkerJavaDatabaseConfig,
+  type JavaWorkspaceDatabaseConfig,
+} from "./java-sql-helpers.js";
 import {
   buildJavaWatchTimeline,
   continueJavaDebugSession,
@@ -108,7 +121,7 @@ const JAVA_TOUCH_INPUT_STYLE = {
   color: "var(--oide-fg)",
 } as const;
 
-export type JavaPanelTab = "console" | "stage" | "tests" | "timetravel" | "camera";
+export type JavaPanelTab = "console" | "stage" | "tests" | "database" | "timetravel" | "camera";
 
 const MAIN_URI = "ws:///Main.java";
 const LIVE_LSP_DEBOUNCE_MS = 180;
@@ -165,6 +178,11 @@ export interface JavaWorkspaceViewProps {
   readonly onCreateFile?: (path: string) => Promise<void> | void;
   readonly onRenameFile?: (oldPath: string, newPath: string) => Promise<void> | void;
   readonly onDeleteFile?: (path: string) => Promise<void> | void;
+  /**
+   * Optional SQL database configuration for NRW Q1/Q2 `DatabaseConnector` tasks.
+   * Also auto-detected from `.sql` files in `projectFiles` (`schema.sql` / `seed.sql`).
+   */
+  readonly database?: JavaWorkspaceDatabaseConfig;
 }
 
 export type JavaFileNameValidation =
@@ -498,6 +516,7 @@ export function JavaWorkspaceView({
   onCreateFile,
   onRenameFile,
   onDeleteFile,
+  database,
 }: JavaWorkspaceViewProps) {
   const [activeTab, setActiveTab] = useState<JavaPanelTab>("console");
   const focusSeqRef = useRef<number>(0);
@@ -524,6 +543,18 @@ export function JavaWorkspaceView({
   const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
   const [hasStageOutput, setHasStageOutput] = useState<boolean>(false);
   const [junitReport, setJunitReport] = useState<JUnitRunReport | null>(null);
+
+  // NRW Q1/Q2 Java + SQL live database state (#163) — strictly RAM-only (0 browser storage).
+  const [sqlModeEnabled, setSqlModeEnabled] = useState<boolean>(false);
+  const [activeExampleDatabase, setActiveExampleDatabase] =
+    useState<JavaWorkspaceDatabaseConfig | null>(null);
+  const [dbSnapshot, setDbSnapshot] = useState<JavaDatabaseSnapshot | null>(null);
+  const [dbStatements, setDbStatements] = useState<readonly JavaDbStatementLogEntry[]>([]);
+  const [dbTestSql, setDbTestSql] = useState<string>("");
+  const [dbQueryResult, setDbQueryResult] = useState<JavaDbQueryResult | null>(null);
+  const [dbBusy, setDbBusy] = useState<boolean>(false);
+  const [dbError, setDbError] = useState<string | null>(null);
+  const dbRequestSeqRef = useRef<number>(0);
 
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
@@ -578,9 +609,51 @@ export function JavaWorkspaceView({
     return projectFiles.some((f) => f.path === effectiveActivePath && f.isLocked === true);
   }, [effectiveActivePath, projectFiles]);
   const effectiveReadOnly = readOnly || activeFileLocked;
-  // Text files (e.g. a kept "….eigene-fassung.txt") can be read and edited, but not run.
+  // Text files (e.g. a kept "….eigene-fassung.txt") or `.sql` files can be read/edited, not run as Java.
   const isJavaSource =
     effectiveActivePath === undefined || effectiveActivePath.toLowerCase().endsWith(".java");
+  const isSqlSource =
+    effectiveActivePath !== undefined && effectiveActivePath.toLowerCase().endsWith(".sql");
+
+  const projectFileDatabase = useMemo(
+    () => extractDatabaseFromProjectFiles(projectFiles),
+    [projectFiles],
+  );
+  const taskDatabase = useMemo(() => {
+    if (
+      database !== undefined &&
+      (database.seedSql.trim().length > 0 || (database.schemaSql?.trim().length ?? 0) > 0)
+    ) {
+      return database;
+    }
+    return projectFileDatabase;
+  }, [database, projectFileDatabase]);
+  const effectiveDatabase = useMemo(
+    () =>
+      resolveEffectiveJavaDatabase({
+        ...(database !== undefined ? { propDatabase: database } : {}),
+        ...(projectFiles !== undefined ? { projectFiles } : {}),
+        activeExampleDatabase,
+        sqlModeEnabled,
+      }),
+    [activeExampleDatabase, database, projectFiles, sqlModeEnabled],
+  );
+  const showDatabaseTab = shouldShowJavaDatabaseTab(effectiveDatabase);
+  const workerDatabaseConfig = useMemo(
+    () => (effectiveDatabase !== null ? toWorkerJavaDatabaseConfig(effectiveDatabase) : undefined),
+    [effectiveDatabase],
+  );
+  const workerDatabaseConfigRef = useRef(workerDatabaseConfig);
+  workerDatabaseConfigRef.current = workerDatabaseConfig;
+  const effectiveDatabaseSeedKey = useMemo(
+    () =>
+      effectiveDatabase === null
+        ? null
+        : `${effectiveDatabase.schemaSql ?? ""}\u0000${effectiveDatabase.seedSql}\u0000${
+            effectiveDatabase.readOnly === true ? "1" : "0"
+          }`,
+    [effectiveDatabase],
+  );
   const showFileTabs =
     (projectFiles !== undefined && projectFiles.length > 0) || onCreateFile !== undefined;
   const fileBarActions = useMemo(
@@ -926,7 +999,64 @@ export function JavaWorkspaceView({
     setShowCompareSourceDiff(false);
     setStageCompareMode("current");
     setLastRunStdin("");
+    dbRequestSeqRef.current += 1;
+    setSqlModeEnabled(false);
+    setActiveExampleDatabase(null);
+    setDbSnapshot(null);
+    setDbStatements([]);
+    setDbQueryResult(null);
+    setDbError(null);
+    setDbBusy(false);
+    setDbTestSql("");
   }, [clearDebugSession, projectFileIds, sessionKey]);
+
+  // Lazily inspect/load the live worker SQLite database whenever a Java + SQL DB becomes active (#163).
+  useEffect(() => {
+    if (effectiveDatabaseSeedKey === null || workerDatabaseConfig === undefined) {
+      dbRequestSeqRef.current += 1;
+      setDbSnapshot(null);
+      setDbStatements([]);
+      setDbQueryResult(null);
+      setDbError(null);
+      setDbBusy(false);
+      setActiveTab((tab) => (tab === "database" ? "console" : tab));
+      return;
+    }
+
+    const client = execClientRef.current;
+    if (!client) {
+      return;
+    }
+    const reqSeq = ++dbRequestSeqRef.current;
+    const defaultSql = effectiveDatabase?.defaultTestSql;
+    setDbBusy(true);
+    setDbError(null);
+    setDbStatements([]);
+    setDbQueryResult(null);
+    if (defaultSql !== undefined) {
+      setDbTestSql(defaultSql);
+    }
+
+    void client.inspectDatabase(workerDatabaseConfig).then((outcome) => {
+      if (dbRequestSeqRef.current !== reqSeq) {
+        return;
+      }
+      setDbBusy(false);
+      if (outcome.status === "cancelled") {
+        return;
+      }
+      if (outcome.status === "error") {
+        setDbError(outcome.message);
+        return;
+      }
+      setDbSnapshot(outcome.value);
+      setDbTestSql((cur) =>
+        cur.trim().length > 0
+          ? cur
+          : (defaultSql ?? buildDefaultTestSqlForSchema(outcome.value.schema)),
+      );
+    });
+  }, [effectiveDatabase?.defaultTestSql, effectiveDatabaseSeedKey, workerDatabaseConfig]);
 
   useEffect(() => {
     return () => {
@@ -948,6 +1078,22 @@ export function JavaWorkspaceView({
     setPendingInputLine("");
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus("cancelled");
+    const dbCfg = workerDatabaseConfigRef.current;
+    if (dbCfg !== undefined && execClientRef.current !== null) {
+      const reqSeq = ++dbRequestSeqRef.current;
+      setDbStatements([]);
+      setDbQueryResult(null);
+      setDbBusy(true);
+      void execClientRef.current.inspectDatabase(dbCfg).then((outcome) => {
+        if (dbRequestSeqRef.current !== reqSeq) {
+          return;
+        }
+        setDbBusy(false);
+        if (outcome.status === "ok") {
+          setDbSnapshot(outcome.value);
+        }
+      });
+    }
     requestPanelTab("console");
   }, [requestPanelTab]);
 
@@ -1075,6 +1221,7 @@ export function JavaWorkspaceView({
 
       const runToken = ++activeRunTokenRef.current;
       setIsRunning(true);
+      const dbCfg = workerDatabaseConfigRef.current;
 
       void client
         .run({
@@ -1085,6 +1232,7 @@ export function JavaWorkspaceView({
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
           ...(runLimitsRef.current !== undefined ? { limits: runLimitsRef.current } : {}),
+          ...(dbCfg !== undefined ? { database: dbCfg } : {}),
         })
         .then((outcome) => {
           if (activeRunTokenRef.current !== runToken) {
@@ -1128,6 +1276,13 @@ export function JavaWorkspaceView({
 
           setStagePackets(res.hasStageOutput ? res.stagePackets : []);
           setHasStageOutput(res.hasStageOutput);
+          if (res.databaseSnapshot !== undefined) {
+            setDbSnapshot(res.databaseSnapshot);
+            setDbError(null);
+          }
+          if (res.databaseStatements !== undefined) {
+            setDbStatements(res.databaseStatements);
+          }
 
           clearDebugSession();
 
@@ -1183,12 +1338,14 @@ export function JavaWorkspaceView({
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
 
+    const dbCfg = workerDatabaseConfigRef.current;
     void client
       .runJUnit({
         source: sourceToRun,
         uri: currentUri,
         ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
         compilationMode,
+        ...(dbCfg !== undefined ? { database: dbCfg } : {}),
       })
       .then((outcome) => {
         if (activeRunTokenRef.current !== runToken) {
@@ -1389,12 +1546,101 @@ export function JavaWorkspaceView({
       setSelectedPinnedRunId(null);
       setShowCompareSourceDiff(false);
       setStageCompareMode("current");
+      const matchedStarter = JAVA_STARTER_EXAMPLES.find((e) => e.id === exampleId);
+      if (matchedStarter?.databaseSeedSql !== undefined) {
+        setActiveExampleDatabase({
+          seedSql: matchedStarter.databaseSeedSql,
+          labelDe: matchedStarter.labelDe,
+          ...(matchedStarter.defaultTestSql !== undefined
+            ? { defaultTestSql: matchedStarter.defaultTestSql }
+            : {}),
+        });
+        setDbTestSql(matchedStarter.defaultTestSql ?? "");
+      } else {
+        setActiveExampleDatabase(null);
+      }
       baselineSourceByUriRef.current.set(activeFileUriRef.current, nextSource);
       immediateNextLspRef.current = true;
       onChange?.(nextSource);
     },
     [clearDebugSession, onChange],
   );
+
+  const handleExecuteTestSql = useCallback((sqlText: string) => {
+    const client = execClientRef.current;
+    const dbCfg = workerDatabaseConfigRef.current;
+    if (!client || dbCfg === undefined || isRunning) {
+      return;
+    }
+    const reqSeq = ++dbRequestSeqRef.current;
+    setDbBusy(true);
+    setDbError(null);
+    void client
+      .queryDatabase({
+        database: dbCfg,
+        sql: sqlText,
+      })
+      .then((outcome) => {
+        if (dbRequestSeqRef.current !== reqSeq) {
+          return;
+        }
+        setDbBusy(false);
+        if (outcome.status === "cancelled") {
+          return;
+        }
+        if (outcome.status === "error") {
+          setDbError(outcome.message);
+          return;
+        }
+        setDbQueryResult(outcome.value);
+        setDbSnapshot(outcome.value.snapshot);
+      });
+  }, [isRunning]);
+
+  const handleResetDatabase = useCallback(() => {
+    const client = execClientRef.current;
+    const dbCfg = workerDatabaseConfigRef.current;
+    if (!client || dbCfg === undefined || isRunning) {
+      return;
+    }
+    const reqSeq = ++dbRequestSeqRef.current;
+    setDbBusy(true);
+    setDbError(null);
+    setDbStatements([]);
+    setDbQueryResult(null);
+    void client.resetDatabase(dbCfg).then((outcome) => {
+      if (dbRequestSeqRef.current !== reqSeq) {
+        return;
+      }
+      setDbBusy(false);
+      if (outcome.status === "cancelled") {
+        return;
+      }
+      if (outcome.status === "error") {
+        setDbError(outcome.message);
+        return;
+      }
+      setDbSnapshot(outcome.value);
+    });
+  }, [isRunning]);
+
+  const handleToggleSqlMode = useCallback(() => {
+    if (taskDatabase !== null) {
+      return;
+    }
+    if (activeExampleDatabase !== null) {
+      setActiveExampleDatabase(null);
+      setSqlModeEnabled(false);
+      return;
+    }
+    setSqlModeEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        requestPanelTab("database");
+      }
+      return next;
+    });
+  }, [activeExampleDatabase, requestPanelTab, taskDatabase]);
 
   const handleSelectExample = useCallback(
     (exampleId: string) => {
@@ -1597,8 +1843,10 @@ export function JavaWorkspaceView({
     () =>
       isJavaSource
         ? formatRunTooltipDe("Ausführen")
-        : "Das ist eine Textdatei. Öffne zum Ausführen eine Java-Datei.",
-    [isJavaSource],
+        : isSqlSource
+          ? "Das ist eine SQL-Datei. Öffne zum Ausführen eine Java-Datei oder teste Abfragen im Tab „Datenbank & SQL“."
+          : "Das ist eine Textdatei. Öffne zum Ausführen eine Java-Datei.",
+    [isJavaSource, isSqlSource],
   );
   const handleRunFast = useCallback(() => {
     if (isJavaSource) {
@@ -2895,6 +3143,39 @@ export function JavaWorkspaceView({
     ],
   );
 
+  const renderDatabaseTab = useCallback(
+    () => (
+      <JavaDatabasePanel
+        {...(effectiveDatabase?.labelDe !== undefined
+          ? { labelDe: effectiveDatabase.labelDe }
+          : {})}
+        readOnly={effectiveDatabase?.readOnly === true}
+        snapshot={dbSnapshot}
+        lastJavaStatements={dbStatements}
+        testSql={dbTestSql}
+        queryResult={dbQueryResult}
+        busy={dbBusy || isRunning}
+        error={dbError}
+        onTestSqlChange={setDbTestSql}
+        onExecuteTestSql={handleExecuteTestSql}
+        onResetDatabase={handleResetDatabase}
+      />
+    ),
+    [
+      dbBusy,
+      dbError,
+      dbQueryResult,
+      dbSnapshot,
+      dbStatements,
+      dbTestSql,
+      effectiveDatabase?.labelDe,
+      effectiveDatabase?.readOnly,
+      handleExecuteTestSql,
+      handleResetDatabase,
+      isRunning,
+    ],
+  );
+
   const secondaryTabs: readonly WorkbenchInspectorTab[] = useMemo(
     () => [
       {
@@ -2904,6 +3185,17 @@ export function JavaWorkspaceView({
         ...(userDiagnostics.length > 0 ? { badgeCount: userDiagnostics.length } : {}),
         render: renderConsoleTab,
       },
+      ...(showDatabaseTab
+        ? [
+            {
+              id: "database",
+              labelDe: dbSnapshot?.mutated ? "Datenbank & SQL •" : "Datenbank & SQL",
+              shortLabelDe: "DB & SQL",
+              icon: <DatabaseIcon size={14} />,
+              render: renderDatabaseTab,
+            } satisfies WorkbenchInspectorTab,
+          ]
+        : []),
       {
         id: "stage",
         labelDe: hasStageOutput ? "Bühne •" : "Bühne",
@@ -2938,14 +3230,17 @@ export function JavaWorkspaceView({
       },
     ],
     [
+      dbSnapshot?.mutated,
       hasStageOutput,
       junitReport,
       pointerIncidents.length,
       renderCameraTab,
       renderConsoleTab,
+      renderDatabaseTab,
       renderStageTab,
       renderTestsTab,
       renderTimeTravelTab,
+      showDatabaseTab,
       userDiagnostics.length,
     ],
   );
@@ -3050,6 +3345,20 @@ export function JavaWorkspaceView({
           <HistoryIcon size={13} />
           <span>Schrittweise starten</span>
         </button>
+
+        {!examMode && taskDatabase === null ? (
+          <button
+            type="button"
+            class={`oide-btn oide-btn--compact${showDatabaseTab ? " oide-btn--primary" : ""}`}
+            style={JAVA_TOUCH_CONTROL_STYLE}
+            aria-pressed={showDatabaseTab}
+            title="Live-SQLite-Datenbank und Tab „Datenbank & SQL“ für DatabaseConnector ein-/ausblenden"
+            onClick={handleToggleSqlMode}
+          >
+            <DatabaseIcon size={13} />
+            <span>Java + SQL</span>
+          </button>
+        ) : null}
 
         {showRunningUi ? (
           <span role="status" aria-live="polite" class="oide-toolbar-meta" style={{ marginLeft: 0 }}>
@@ -3473,7 +3782,7 @@ export function JavaWorkspaceView({
           <CodeEditorCm6
             value={value}
             theme={theme}
-            language="java"
+            language={isSqlSource ? "sql" : "java"}
             filePath={activeFileUri}
             readOnly={effectiveReadOnly}
             diagnostics={editorDiagnostics}
@@ -3509,7 +3818,7 @@ export function JavaWorkspaceView({
             <CodeEditorCm6
               value={value}
               theme={theme}
-              language="java"
+              language={isSqlSource ? "sql" : "java"}
               filePath={activeFileUri}
               readOnly={effectiveReadOnly}
               diagnostics={editorDiagnostics}
@@ -3542,6 +3851,7 @@ export function JavaWorkspaceView({
 
             <div style={{ flex: 1, minHeight: 0, minWidth: 0, maxWidth: "100%", overflow: "auto" }}>
               {activeTab === "console" ? renderConsoleTab() : null}
+              {activeTab === "database" && showDatabaseTab ? renderDatabaseTab() : null}
               {activeTab === "stage" ? renderStageTab() : null}
               {activeTab === "tests" ? renderTestsTab() : null}
               {activeTab === "timetravel" ? renderTimeTravelTab() : null}

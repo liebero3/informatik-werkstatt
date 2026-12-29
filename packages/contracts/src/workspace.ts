@@ -64,6 +64,12 @@ export const WorkspaceDetailSchema = Type.Object({
   hints: Type.Optional(WorkspaceHintsSchema),
   /** `true` in exams: neither hints nor practice material may be offered. */
   helpDisabled: Type.Optional(Type.Boolean()),
+  /** Optional SQL DDL schema for Java + SQL (`DatabaseConnector`) tasks. */
+  databaseSchemaSql: Type.Optional(Type.String()),
+  /** Optional SQL seed for Java + SQL (`DatabaseConnector`) tasks. */
+  databaseSeedSql: Type.Optional(Type.String()),
+  /** When `true`, locks the task SQLite database read-only after seeding. */
+  databaseReadOnly: Type.Optional(Type.Boolean()),
   files: Type.Array(WorkspaceFileSchema),
 });
 export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;

@@ -21,6 +21,12 @@ export interface SealedMemoryDbOptions {
    * @default false
    */
   readonly allowReadOnlyPragmas?: boolean;
+  /**
+   * Blocks recursive CTEs (`SQLITE_RECURSIVE`) in `setAuthorizer` so infinite
+   * recursive queries fail immediately before exhausting VDBE ops.
+   * @default false
+   */
+  readonly blockRecursive?: boolean;
   /** SQLite busy timeout in ms. @default 500 */
   readonly timeout?: number;
   /** Max SQL statement length in bytes. @default 100_000 */
@@ -50,6 +56,7 @@ export interface SealedRunResult {
  */
 export interface SealedStatement {
   all(...params: readonly SqlParamValue[]): unknown[][];
+  allBounded(maxRows: number, ...params: readonly SqlParamValue[]): unknown[][];
   run(...params: readonly SqlParamValue[]): SealedRunResult;
   columns(): readonly SealedColumnMetadata[];
 }
@@ -57,6 +64,8 @@ export interface SealedStatement {
 export interface SealedMemoryDb {
   exec(sql: string): void;
   prepare(sql: string): SealedStatement;
+  /** One-way transition to strictly read-only authorizer (`SELECT`/`READ`/`FUNCTION` only). */
+  lockReadOnly(): void;
   close(): void;
 }
 
@@ -67,15 +76,26 @@ const READ_ONLY_PRAGMAS = new Set([
   "table_xinfo",
 ]);
 
+const BLOCKED_SQLITE_FUNCTIONS = new Set([
+  "load_extension",
+  "sqlite_compileoption_get",
+  "sqlite_compileoption_used",
+  "sqlite_log",
+  "fts3_tokenizer",
+]);
+
 interface NodeSqliteModule {
   readonly DatabaseSync: typeof NodeDatabaseSync;
   readonly constants: {
     readonly SQLITE_OK: number;
     readonly SQLITE_DENY: number;
+    readonly SQLITE_SELECT: number;
+    readonly SQLITE_READ: number;
     readonly SQLITE_PRAGMA: number;
     readonly SQLITE_ATTACH: number;
     readonly SQLITE_DETACH: number;
     readonly SQLITE_FUNCTION: number;
+    readonly SQLITE_RECURSIVE: number;
   };
 }
 
@@ -93,6 +113,7 @@ function wrapStatement(stmt: StatementSync): SealedStatement {
 
   const facade = Object.create(null) as {
     all: (...params: readonly SqlParamValue[]) => unknown[][];
+    allBounded: (maxRows: number, ...params: readonly SqlParamValue[]) => unknown[][];
     run: (...params: readonly SqlParamValue[]) => SealedRunResult;
     columns: () => readonly SealedColumnMetadata[];
   };
@@ -100,6 +121,22 @@ function wrapStatement(stmt: StatementSync): SealedStatement {
   facade.all = (...params: readonly SqlParamValue[]): unknown[][] => {
     const rows: unknown[][] = [];
     for (const row of stmt.iterate(...(params as unknown as SQLInputValue[]))) {
+      const cells = row as unknown as unknown[];
+      for (let i = 0; i < cells.length; i += 1) {
+        cells[i] = narrowSafeInteger(cells[i]);
+      }
+      rows.push(cells);
+    }
+    return rows;
+  };
+
+  facade.allBounded = (maxRows: number, ...params: readonly SqlParamValue[]): unknown[][] => {
+    const limit = clampInt(maxRows, 500, 1, 10_000);
+    const rows: unknown[][] = [];
+    for (const row of stmt.iterate(...(params as unknown as SQLInputValue[]))) {
+      if (rows.length >= limit) {
+        break;
+      }
       const cells = row as unknown as unknown[];
       for (let i = 0; i < cells.length; i += 1) {
         cells[i] = narrowSafeInteger(cells[i]);
@@ -165,6 +202,8 @@ export function openSealedMemoryDb(options?: SealedMemoryDbOptions): SealedMemor
 
   const { DatabaseSync, constants } = sqlite;
   const allowReadOnlyPragmas = options?.allowReadOnlyPragmas === true;
+  const blockRecursive = options?.blockRecursive === true;
+  let readOnly = false;
 
   const rawDb = new DatabaseSync(":memory:", {
     allowExtension: false,
@@ -179,7 +218,28 @@ export function openSealedMemoryDb(options?: SealedMemoryDbOptions): SealedMemor
   });
 
   rawDb.setAuthorizer((actionCode, arg1, arg2) => {
-    if (actionCode === constants.SQLITE_ATTACH || actionCode === constants.SQLITE_DETACH) {
+    if (
+      actionCode === constants.SQLITE_FUNCTION &&
+      typeof arg2 === "string" &&
+      BLOCKED_SQLITE_FUNCTIONS.has(arg2.toLowerCase())
+    ) {
+      return constants.SQLITE_DENY;
+    }
+    if (readOnly) {
+      if (
+        actionCode === constants.SQLITE_SELECT ||
+        actionCode === constants.SQLITE_READ ||
+        actionCode === constants.SQLITE_FUNCTION
+      ) {
+        return constants.SQLITE_OK;
+      }
+      return constants.SQLITE_DENY;
+    }
+    if (
+      actionCode === constants.SQLITE_ATTACH ||
+      actionCode === constants.SQLITE_DETACH ||
+      (blockRecursive && actionCode === constants.SQLITE_RECURSIVE)
+    ) {
       return constants.SQLITE_DENY;
     }
     if (actionCode === constants.SQLITE_PRAGMA) {
@@ -188,15 +248,13 @@ export function openSealedMemoryDb(options?: SealedMemoryDbOptions): SealedMemor
       }
       return constants.SQLITE_DENY;
     }
-    if (actionCode === constants.SQLITE_FUNCTION && typeof arg2 === "string" && arg2.toLowerCase() === "load_extension") {
-      return constants.SQLITE_DENY;
-    }
     return constants.SQLITE_OK;
   });
 
   const facade = Object.create(null) as {
     exec: (sql: string) => void;
     prepare: (sql: string) => SealedStatement;
+    lockReadOnly: () => void;
     close: () => void;
   };
 
@@ -205,6 +263,10 @@ export function openSealedMemoryDb(options?: SealedMemoryDbOptions): SealedMemor
   };
 
   facade.prepare = (sql: string): SealedStatement => wrapStatement(rawDb.prepare(sql));
+
+  facade.lockReadOnly = (): void => {
+    readOnly = true;
+  };
 
   facade.close = (): void => {
     rawDb.close();

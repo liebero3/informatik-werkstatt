@@ -54,6 +54,14 @@ const READ_ONLY_PRAGMAS = new Set([
   "table_xinfo",
 ]);
 
+const BLOCKED_SQLITE_FUNCTIONS = new Set([
+  "load_extension",
+  "sqlite_compileoption_get",
+  "sqlite_compileoption_used",
+  "sqlite_log",
+  "fts3_tokenizer",
+]);
+
 // Root builtin names (matched after stripping optional `node:` prefix and `/subpath`)
 const BLOCKED_ROOT_BUILTINS = new Set([
   "sqlite",
@@ -144,6 +152,20 @@ function wrapStatement(stmt) {
     }
     return rows;
   };
+  facade.allBounded = (maxRows, ...params) => {
+    const limit = clampInt(maxRows, 500, 1, 10_000);
+    const rows = [];
+    for (const cells of stmt.iterate(...params)) {
+      if (rows.length >= limit) {
+        break;
+      }
+      for (let i = 0; i < cells.length; i += 1) {
+        cells[i] = narrowSafeInteger(cells[i]);
+      }
+      rows[rows.length] = cells;
+    }
+    return rows;
+  };
   facade.run = (...params) => {
     const res = stmt.run(...params);
     return objectFreeze(
@@ -170,6 +192,8 @@ function wrapStatement(stmt) {
 
 function openSealedMemoryDb(options) {
   const allowReadOnlyPragmas = options?.allowReadOnlyPragmas === true;
+  const blockRecursive = options?.blockRecursive === true;
+  let readOnly = false;
   const rawDb = new DatabaseSync(":memory:", {
     allowExtension: false,
     defensive: true,
@@ -184,8 +208,26 @@ function openSealedMemoryDb(options) {
 
   rawDb.setAuthorizer((actionCode, arg1, arg2) => {
     if (
+      actionCode === sqliteConstants.SQLITE_FUNCTION &&
+      typeof arg2 === "string" &&
+      setHas(BLOCKED_SQLITE_FUNCTIONS, strToLowerCase(arg2))
+    ) {
+      return sqliteConstants.SQLITE_DENY;
+    }
+    if (readOnly) {
+      if (
+        actionCode === sqliteConstants.SQLITE_SELECT ||
+        actionCode === sqliteConstants.SQLITE_READ ||
+        actionCode === sqliteConstants.SQLITE_FUNCTION
+      ) {
+        return sqliteConstants.SQLITE_OK;
+      }
+      return sqliteConstants.SQLITE_DENY;
+    }
+    if (
       actionCode === sqliteConstants.SQLITE_ATTACH ||
-      actionCode === sqliteConstants.SQLITE_DETACH
+      actionCode === sqliteConstants.SQLITE_DETACH ||
+      (blockRecursive && actionCode === sqliteConstants.SQLITE_RECURSIVE)
     ) {
       return sqliteConstants.SQLITE_DENY;
     }
@@ -199,13 +241,6 @@ function openSealedMemoryDb(options) {
       }
       return sqliteConstants.SQLITE_DENY;
     }
-    if (
-      actionCode === sqliteConstants.SQLITE_FUNCTION &&
-      typeof arg2 === "string" &&
-      strToLowerCase(arg2) === "load_extension"
-    ) {
-      return sqliteConstants.SQLITE_DENY;
-    }
     return sqliteConstants.SQLITE_OK;
   });
 
@@ -214,6 +249,9 @@ function openSealedMemoryDb(options) {
     rawDb.exec(sql);
   };
   facade.prepare = (sql) => wrapStatement(rawDb.prepare(sql));
+  facade.lockReadOnly = () => {
+    readOnly = true;
+  };
   facade.close = () => {
     rawDb.close();
   };

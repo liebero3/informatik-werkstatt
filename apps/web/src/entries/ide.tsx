@@ -102,7 +102,7 @@ import {
   setModuleOptOut,
 } from "@oide/edu-modules/meta";
 import type { SqlExecuteResponse } from "@oide/edu-modules/sql";
-import type { JavaProjectFile } from "@oide/edu-modules/java";
+import type { JavaProjectFile, JavaWorkspaceDatabaseConfig } from "@oide/edu-modules/java";
 import {
   buildGradeNextStepDe,
   buildWorkspaceGradeRequest,
@@ -3224,6 +3224,28 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     );
   }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
+  const javaWorkspaceDatabase: JavaWorkspaceDatabaseConfig | undefined = useMemo(() => {
+    if (moduleKind !== "java" || activeWorkspace === null) {
+      return undefined;
+    }
+    const schemaSql = activeWorkspace.databaseSchemaSql;
+    const seedSql = activeWorkspace.databaseSeedSql;
+    if (
+      (schemaSql === undefined || schemaSql.trim().length === 0) &&
+      (seedSql === undefined || seedSql.trim().length === 0)
+    ) {
+      return undefined;
+    }
+    return {
+      ...(schemaSql !== undefined ? { schemaSql } : {}),
+      seedSql: seedSql ?? "",
+      ...(activeWorkspace.databaseReadOnly !== undefined
+        ? { readOnly: activeWorkspace.databaseReadOnly }
+        : {}),
+      labelDe: activeWorkspace.title,
+    };
+  }, [activeWorkspace, moduleKind]);
+
   const pythonDataFiles: Readonly<Record<string, string>> = useMemo(
     () =>
       moduleKind === "python" && activeWorkspace !== null
@@ -5777,6 +5799,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           projectFiles={javaProjectFiles}
           activeFilePath={activeFilePath}
           onSelectFile={handleSelectJavaFile}
+          {...(javaWorkspaceDatabase !== undefined ? { database: javaWorkspaceDatabase } : {})}
           {...(canChangeFiles
             ? {
                 onCreateFile: handleCreateJavaFile,
@@ -5817,6 +5840,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     isExamMode,
     isGuestUser,
     javaProjectFiles,
+    javaWorkspaceDatabase,
     loadedWorkshop,
     moduleInspectorTabs,
     moduleKind,
