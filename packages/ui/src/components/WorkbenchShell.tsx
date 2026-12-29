@@ -8,6 +8,11 @@ import type {
   WorkbenchToolbarAction,
 } from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
+import {
+  EditorDocumentContext,
+  type EditorDocument,
+  type LeftFiles,
+} from "../editor/editor-document.js";
 import { AdaptiveTabBar, type AdaptiveTabItem } from "./AdaptiveTabBar.js";
 import {
   BookIcon,
@@ -571,6 +576,10 @@ export interface WorkbenchShellProps {
   readonly theme: ThemeId;
   readonly module: WorkbenchModule;
   readonly activeFilePath?: string;
+  /** Account and workspace of the shown file. When it changes, all editor undo steps are dropped. */
+  readonly editorScope?: string;
+  /** Identifies the shown file within `editorScope`; stays the same when it is renamed. */
+  readonly editorFileKey?: string;
   readonly topBarActions?: readonly WorkbenchToolbarAction[];
   readonly overflowMenuFooter?: ComponentChildren;
   readonly hideCompactTabs?: boolean;
@@ -799,6 +808,8 @@ export function WorkbenchShell({
   theme,
   module,
   activeFilePath = "Main.java",
+  editorScope,
+  editorFileKey,
   topBarActions,
   overflowMenuFooter,
   hideCompactTabs = false,
@@ -1265,6 +1276,12 @@ export function WorkbenchShell({
     [mergedInspectorTabs, activeInspector?.id],
   );
 
+  const leftFiles = useMemo<LeftFiles>(() => new Map(), [editorScope]);
+  const editorDocument = useMemo<EditorDocument | null>(
+    () => (editorFileKey === undefined ? null : { fileKey: editorFileKey, leftFiles }),
+    [editorFileKey, leftFiles],
+  );
+
   const primaryViewProps =
     module.focusTarget !== undefined
       ? { activeFilePath, focusTarget: module.focusTarget, registerSecondarySlot }
@@ -1719,7 +1736,11 @@ export function WorkbenchShell({
               pinnedTaskBar !== null &&
               effectiveCollapsedPane !== "primary" &&
               pinnedTaskBar}
-            <div class="oide-pane-content">{module.PrimaryView(primaryViewProps)}</div>
+            <div class="oide-pane-content">
+              <EditorDocumentContext.Provider value={editorDocument}>
+                {module.PrimaryView(primaryViewProps)}
+              </EditorDocumentContext.Provider>
+            </div>
           </section>
 
           <SplitHandle
