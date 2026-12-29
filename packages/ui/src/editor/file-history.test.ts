@@ -84,7 +84,11 @@ describe("undo steps per file", () => {
 
   it("does not send the text of the next file to the partner", () => {
     const view = createView("Datei A");
-    const document = new SharedDocument({ clientId: "a", version: 3, content: "Datei A" });
+    const document = new SharedDocument({
+      origin: { clientSessionId: "a", clientSeq: 0 },
+      version: 3,
+      content: "Datei A",
+    });
     view.dispatch({
       effects: collabCompartment.reconfigure(buildCollabExtension({ document, role: "driver" })),
     });

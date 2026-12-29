@@ -1,36 +1,34 @@
-import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from "@codemirror/collab";
+import { isolateHistory } from "@codemirror/commands";
 import {
   Annotation,
   ChangeSet,
-  EditorState,
+  Text,
   Transaction,
-  type Text,
+  type EditorState,
   type TransactionSpec,
 } from "@codemirror/state";
 import {
   MAX_TEXT_CHANGES,
   diffTextChanges,
   type CollabChangeSetJson,
+  type CollabFileStateResponse,
   type CollabSerializedUpdate,
+  type TextOrigin,
 } from "@oide/contracts";
-
-/** Well below the 1 MB the server accepts per request. */
-const MAX_PUSH_JSON_LENGTH = 400_000;
 
 /** Marks changes in the editor that come from the shared document, so they are not sent back. */
 export const sharedDocumentAnnotation = Annotation.define<boolean>();
 
 export interface SharedDocumentOptions {
-  /** Unique for every document: updates with this id count as our own. */
-  readonly clientId: string;
+  /** This page, and the number of the last edit so far. */
+  readonly origin: TextOrigin;
+  /** Earlier pages from which unsaved text was taken over. */
+  readonly formerOrigins?: readonly TextOrigin[];
+  /** The last known text of the server and its version. */
   readonly version: number;
-  /** The text of the server at `version`. */
   readonly content: string;
-  /**
-   * Text on the screen that the server may not have yet, and the text it was based on. With
-   * `awaitsEditor` it stands in an editor that is connected later.
-   */
-  readonly local?: { readonly base: string; readonly text: string; readonly awaitsEditor: boolean };
+  /** The text on the screen, if the server may not have all of it. */
+  readonly unsavedText?: string;
   /** Something was typed or replaced here that has to be sent. */
   readonly onLocalEdit?: () => void;
   /** The text changed while no editor was connected, or an editor was disconnected. */
@@ -45,18 +43,29 @@ export interface SharedDocumentView {
 
 export type ReceiveResult = "applied" | "already_known" | "gap";
 
+function toText(text: string): Text {
+  return Text.of(text.split(/\r\n?|\n/));
+}
+
+function diff(before: Text, after: Text): ChangeSet {
+  return before.eq(after)
+    ? ChangeSet.empty(before.length)
+    : ChangeSet.fromJSON(diffTextChanges(before.toString(), after.toString()));
+}
+
 /**
- * `base` with everything that `local` and `server` both changed in it. The server may have received
- * a part of `local` before the page was closed, and then it must not be inserted a second time.
+ * `base` with everything that `local` and `server` both changed in it. Only needed if the server
+ * cannot tell any more which updates it has received: a part of `local` may be among them, and must
+ * not be inserted a second time.
  */
-function withSharedChanges(base: string, local: string, server: string): string {
-  const { doc } = EditorState.create({ doc: base });
-  const listChanges = (text: string) => {
+function withSharedChanges(base: Text, local: Text, server: Text): Text {
+  if (local.eq(server)) {
+    return server;
+  }
+  const listChanges = (text: Text) => {
     const changes: { from: number; to: number; insert: string }[] = [];
-    const next = EditorState.create({ doc: text }).doc.toString();
-    ChangeSet.fromJSON(diffTextChanges(doc.toString(), next)).iterChanges(
-      (from, to, _fromB, _toB, inserted) =>
-        changes.push({ from, to, insert: inserted.toString() }),
+    diff(base, text).iterChanges(
+      (from, to, _fromB, _toB, inserted) => changes.push({ from, to, insert: inserted.toString() }),
       true,
     );
     return changes;
@@ -67,60 +76,72 @@ function withSharedChanges(base: string, local: string, server: string): string 
     if (other === undefined || !(insert.startsWith(other) || other.startsWith(insert))) {
       return [];
     }
-    return [{ from, to, insert: insert.length < other.length ? insert : other }];
+    return [{ from, to, insert: toText(insert.length < other.length ? insert : other) }];
   });
-  return ChangeSet.of(shared, doc.length).apply(doc).toString();
+  return ChangeSet.of(shared, base.length).apply(base);
+}
+
+/** The server limits the number of separate changes; one large change has the same result. */
+function limitChanges(changes: ChangeSet, before: Text): ChangeSet {
+  let count = 0;
+  let [from, to, toNew] = [Infinity, 0, 0];
+  changes.iterChangedRanges((fromA, toA, _fromB, toB) => {
+    count += 1;
+    from = Math.min(from, fromA);
+    to = Math.max(to, toA);
+    toNew = Math.max(toNew, toB);
+  }, true);
+  return count <= MAX_TEXT_CHANGES
+    ? changes
+    : ChangeSet.of(
+        { from, to, insert: changes.apply(before).slice(from, toNew) },
+        before.length,
+      );
 }
 
 /**
  * One file of a pair session: the text of the server plus everything typed here that the server
  * has not confirmed yet. It exists with or without an editor, so switching files or losing the
  * connection never drops unsent text. The protocol is described in `collab-authority.ts`.
+ *
+ * Every update names its page and the number of the edit it ends with. So the document recognizes
+ * whatever this page has sent before, also as a normal save, however late the news arrives: then
+ * the text here already contains it, and only the rest is still unsent.
  */
 export class SharedDocument {
-  /** Changes when unsent updates are combined, because the old ones must not count any more. */
-  private clientId: string;
-  private readonly firstClientId: string;
-  private combinedCount = 0;
+  private readonly clientSessionId: string;
+  private readonly formerOrigins: readonly TextOrigin[];
+  private seq: number;
 
-  private state: EditorState;
-  /** The text of the server at `version`. */
   private confirmed: Text;
-  /** `@codemirror/collab` counts updates and cannot skip versions; this is the difference. */
-  private versionOffset = 0;
+  private confirmedVersion: number;
+  private current: Text;
+  /** The server may have this, although it has not answered. */
+  private sent: { readonly clientId: string; readonly changes: ChangeSet } | null = null;
+  /** Leads from there to the current text. */
+  private unsent: ChangeSet;
   private view: SharedDocumentView | null = null;
-  /**
-   * The editor still shows this text until it is connected, and may already be typed into.
-   * `changes` lead from there to the current text.
-   */
-  private shown: { text: string; changes: ChangeSet } | null = null;
   private readonly onLocalEdit: (() => void) | undefined;
   private readonly onTextChange: ((text: string) => void) | undefined;
 
   constructor(options: SharedDocumentOptions) {
-    this.clientId = options.clientId;
-    this.firstClientId = options.clientId;
-    this.state = this.createState(
-      options.local === undefined
-        ? options.content
-        : withSharedChanges(options.local.base, options.local.text, options.content),
-      options.version,
-    );
-    this.confirmed = this.state.doc;
-    if (options.local !== undefined) {
-      const shownText = this.state.toText(options.local.text).toString();
-      this.applyLocally(this.changesTo(shownText));
-      if (options.local.awaitsEditor) {
-        this.shown = { text: shownText, changes: ChangeSet.empty(shownText.length) };
-      }
-      this.receiveText(options.version, options.content);
+    this.clientSessionId = options.origin.clientSessionId;
+    this.seq = options.origin.clientSeq;
+    this.formerOrigins = options.formerOrigins ?? [];
+    this.confirmed = toText(options.content);
+    this.confirmedVersion = options.version;
+    this.current = this.confirmed;
+    if (options.unsavedText !== undefined) {
+      this.current = toText(options.unsavedText);
+      this.sent = { clientId: this.clientId, changes: diff(this.confirmed, this.current) };
     }
+    this.unsent = ChangeSet.empty(this.current.length);
     this.onLocalEdit = options.onLocalEdit;
     this.onTextChange = options.onTextChange;
   }
 
   get text(): string {
-    return this.state.doc.toString();
+    return this.current.toString();
   }
 
   get confirmedText(): string {
@@ -129,80 +150,52 @@ export class SharedDocument {
 
   /** The version the server has confirmed; unsent text builds on it. */
   get version(): number {
-    return getSyncedVersion(this.state) + this.versionOffset;
+    return this.confirmedVersion;
   }
 
+  /** Also if everything was taken back, as long as the server may have some of it. */
   get hasUnsentText(): boolean {
-    return sendableUpdates(this.state).length > 0;
+    return this.sent !== null || !this.unsent.empty;
   }
 
-  /** The oldest unsent updates, as many as fit into one request but at most `maxCount`. */
-  nextUpdates(maxCount: number): readonly CollabSerializedUpdate[] {
-    const updates: CollabSerializedUpdate[] = [];
-    let length = 0;
-    for (const update of sendableUpdates(this.state).slice(0, maxCount)) {
-      const changes = update.changes.toJSON() as CollabChangeSetJson;
-      length += JSON.stringify(changes).length;
-      if (updates.length > 0 && length > MAX_PUSH_JSON_LENGTH) {
-        break;
-      }
-      updates.push({ clientId: this.clientId, changes });
-    }
-    return updates;
+  /** The number of the last edit made here. */
+  get clientSeq(): number {
+    return this.seq;
   }
 
-  /**
-   * Replaces all unsent updates by one that leads directly to the current text. Text that was
-   * deleted again is no longer in it. Returns `false` if there is nothing to combine. The updates
-   * of the server must have been received before, and no request may be running.
-   */
-  combineUnsentUpdates(): boolean {
-    if (sendableUpdates(this.state).length < 2) {
-      return false;
-    }
-    const { text, version } = this;
-    this.combinedCount += 1;
-    this.clientId = `${this.firstClientId}.${this.combinedCount}`;
-    this.state = this.createState(this.confirmed, version);
-    this.versionOffset = 0;
-    this.applyLocally(this.changesTo(text));
-    return true;
+  private get clientId(): string {
+    return `${this.clientSessionId}-${this.seq}`;
   }
 
-  private createState(doc: string | Text, version: number): EditorState {
-    return EditorState.create({
-      doc,
-      extensions: [collab({ startVersion: version, clientID: this.clientId })],
-    });
+  /** Leads from the confirmed to the current text. */
+  private get pending(): ChangeSet {
+    return this.sent === null ? this.unsent : this.sent.changes.compose(this.unsent);
+  }
+
+  /** Everything the server has not confirmed, as one update to be sent now. */
+  nextUpdate(): CollabSerializedUpdate {
+    const changes = limitChanges(this.pending, this.confirmed);
+    this.sent = { clientId: this.clientId, changes };
+    this.unsent = ChangeSet.empty(this.current.length);
+    return { clientId: this.clientId, changes: changes.toJSON() as CollabChangeSetJson };
   }
 
   /** Takes over what was typed in the connected editor. */
   recordEdit(changes: ChangeSet): void {
-    this.applyLocally(changes);
+    this.current = changes.apply(this.current);
+    this.unsent = this.unsent.compose(changes);
+    this.seq += 1;
     this.onLocalEdit?.();
   }
 
   /** Takes over text that was changed outside the connected editor, e.g. by a replacement. */
   setText(text: string): void {
-    const normalized = this.state.toText(text).toString();
-    if (this.shown === null) {
-      if (normalized === this.text) {
-        return;
-      }
-      const changes = this.changesTo(normalized);
-      this.applyLocally(changes);
-      this.dispatchToView(changes);
-    } else {
-      // The editor does not show the text of the others yet; leaving it out is not an edit.
-      if (normalized === this.shown.text) {
-        return;
-      }
-      const typed = ChangeSet.fromJSON(diffTextChanges(this.shown.text, normalized));
-      const { changes } = this.shown;
-      this.applyLocally(typed.map(changes));
-      this.shown = { text: normalized, changes: changes.map(typed, true) };
+    const changes = diff(this.current, toText(text));
+    if (changes.empty) {
+      return;
     }
-    this.onLocalEdit?.();
+    this.recordEdit(changes);
+    this.dispatchToView(changes, true);
     this.reportText();
   }
 
@@ -215,8 +208,34 @@ export class SharedDocument {
     if (missing > updates.length) {
       return "gap";
     }
-    this.applyRemotely(updates.slice(updates.length - missing));
+    const received = updates.slice(updates.length - missing).map(({ clientId, changes }) => ({
+      clientId,
+      changes: ChangeSet.fromJSON(changes),
+    }));
+    // Tried first, because it throws if the updates do not fit; then nothing has changed.
+    received.reduce((doc, { changes }) => changes.apply(doc), this.confirmed);
+    for (const { clientId, changes } of received) {
+      if (this.isFromHere(clientId)) {
+        this.confirmOwn(
+          changes.apply(this.confirmed),
+          this.version + 1,
+          this.sent?.clientId === clientId ? this.unsent : undefined,
+        );
+      } else {
+        this.applyRemotely(changes, this.version + 1);
+      }
+    }
     return "applied";
+  }
+
+  /**
+   * Continues from the oldest state the server still knows, if this page has saved it: then
+   * everything in it is also part of the text here.
+   */
+  recognize({ clientId, version, content }: NonNullable<CollabFileStateResponse["start"]>): void {
+    if (version > this.version && this.isFromHere(clientId)) {
+      this.confirmOwn(toText(content), version);
+    }
   }
 
   /**
@@ -224,61 +243,66 @@ export class SharedDocument {
    * it moves behind the difference like behind any other update.
    */
   receiveText(version: number, content: string): void {
-    const next = this.state.toText(content).toString();
-    const accepted = this.countAcceptedUpdates(next);
-    if (accepted > 0) {
-      this.applyRemotely(
-        sendableUpdates(this.state)
-          .slice(0, accepted)
-          .map(({ changes }) => ({
-            clientId: this.clientId,
-            changes: changes.toJSON() as CollabChangeSetJson,
-          })),
-      );
-    } else if (next !== this.confirmedText) {
-      this.applyRemotely([
-        { clientId: "server", changes: diffTextChanges(this.confirmedText, next) },
-      ]);
-    }
-    this.versionOffset = version - getSyncedVersion(this.state);
-  }
-
-  /** How many unsent updates lead to exactly this text: the server has them, its answer was lost. */
-  private countAcceptedUpdates(text: string): number {
-    let doc = this.confirmed;
-    if (doc.toString() === text) {
-      return 0;
-    }
-    const unsent = sendableUpdates(this.state);
-    for (const [index, update] of unsent.entries()) {
-      doc = update.changes.apply(doc);
-      if (doc.length === text.length && doc.toString() === text) {
-        return index + 1;
+    const next = toText(content);
+    if (this.sent !== null) {
+      const sentText = this.sent.changes.apply(this.confirmed);
+      const received = withSharedChanges(this.confirmed, sentText, next);
+      if (!received.eq(this.confirmed)) {
+        this.confirmOwn(received, version);
       }
     }
-    return 0;
+    this.applyRemotely(diff(this.confirmed, next), version);
   }
 
-  /**
-   * Returns the changes that make an editor with this text show the shared text, or `null` if the
-   * editor shows another file. Text typed before must have been reported with `setText()`.
-   */
-  prepareView(viewText: string): ChangeSet | null {
-    if (viewText === this.shown?.text) {
-      return this.shown.changes;
+  /** The text here already contains `confirmed`; what differs from it is unsent. */
+  private confirmOwn(
+    confirmed: Text,
+    version: number,
+    unsent = diff(confirmed, this.current),
+  ): void {
+    this.confirmed = confirmed;
+    this.confirmedVersion = version;
+    this.sent = null;
+    this.unsent = unsent;
+  }
+
+  /** Whatever was sent and not received before this change has been refused by the server. */
+  private applyRemotely(changes: ChangeSet, version: number): void {
+    const { pending } = this;
+    const shown = changes.map(pending, true);
+    this.confirmed = changes.apply(this.confirmed);
+    this.confirmedVersion = version;
+    this.sent = null;
+    this.unsent = pending.map(changes);
+    if (!shown.empty) {
+      this.current = shown.apply(this.current);
+      this.dispatchToView(shown, false);
+      this.reportText();
     }
-    return viewText === this.text ? ChangeSet.empty(viewText.length) : null;
   }
 
-  /** The editor that should have been connected shows another file. */
-  stopAwaitingEditor(): void {
-    this.shown = null;
+  private isFromHere(clientId: string): boolean {
+    const end = clientId.lastIndexOf("-");
+    const clientSessionId = clientId.slice(0, end);
+    return (
+      clientSessionId === this.clientSessionId ||
+      // An earlier page may still be open in another tab; its later edits are not known here.
+      this.formerOrigins.some(
+        (origin) =>
+          origin.clientSessionId === clientSessionId &&
+          Number(clientId.slice(end + 1)) <= origin.clientSeq,
+      )
+    );
+  }
+
+  /** The changes that make an editor of this file show the shared text. */
+  changesFrom(viewText: Text): ChangeSet {
+    return diff(viewText, this.current);
   }
 
   /** From now on the editor shows every change. It must already show the shared text. */
   connectView(view: SharedDocumentView): void {
     this.view = view;
-    this.shown = null;
   }
 
   disconnectView(view: SharedDocumentView): void {
@@ -288,56 +312,6 @@ export class SharedDocument {
     }
   }
 
-  private changesTo(text: string): ChangeSet {
-    return ChangeSet.fromJSON(diffTextChanges(this.text, text));
-  }
-
-  private applyLocally(changes: ChangeSet): void {
-    if (changes.empty) {
-      return;
-    }
-    // The server limits the number of separate changes; one large change has the same result.
-    let count = 0;
-    changes.iterChanges(() => (count += 1), true);
-    const applied =
-      count > MAX_TEXT_CHANGES ? this.asOneChange(changes) : changes;
-    this.state = this.state.update({ changes: applied }).state;
-  }
-
-  private asOneChange(changes: ChangeSet): ChangeSet {
-    let [from, to, toNew] = [Infinity, 0, 0];
-    changes.iterChangedRanges((fromA, toA, _fromB, toB) => {
-      from = Math.min(from, fromA);
-      to = Math.max(to, toA);
-      toNew = Math.max(toNew, toB);
-    });
-    const insert = changes.apply(this.state.doc).slice(from, toNew);
-    return ChangeSet.of({ from, to, insert }, this.state.doc.length);
-  }
-
-  private applyRemotely(updates: readonly CollabSerializedUpdate[]): void {
-    const received = updates.map(({ clientId, changes }) => ({
-      clientID: clientId,
-      changes: ChangeSet.fromJSON(changes),
-    }));
-    // Applied first, because it throws if the updates do not fit; then nothing has changed.
-    const confirmed = received.reduce((doc, { changes }) => changes.apply(doc), this.confirmed);
-    const transaction = receiveUpdates(this.state, received);
-    this.state = transaction.state;
-    this.confirmed = confirmed;
-    if (!transaction.docChanged) {
-      return;
-    }
-    if (this.shown !== null) {
-      this.shown = {
-        ...this.shown,
-        changes: this.shown.changes.compose(transaction.changes),
-      };
-    }
-    this.dispatchToView(transaction.changes);
-    this.reportText();
-  }
-
   /** A connected editor reports its changes itself. */
   private reportText(): void {
     if (this.view === null) {
@@ -345,16 +319,26 @@ export class SharedDocument {
     }
   }
 
-  private dispatchToView(changes: ChangeSet): void {
-    this.view?.dispatch({
+  private dispatchToView(changes: ChangeSet, isOwn: boolean): void {
+    if (this.view === null) {
+      return;
+    }
+    let isInsertion = true;
+    changes.iterChangedRanges((from, to) => (isInsertion &&= from === to));
+    this.view.dispatch({
       changes,
       // No filter of the editor may change or refuse this, or both texts would differ from now on.
       filter: false,
       annotations: [
         sharedDocumentAnnotation.of(true),
-        Transaction.remote.of(true),
-        Transaction.addToHistory.of(false),
+        ...(isOwn
+          ? [isolateHistory.of("full")]
+          : [Transaction.remote.of(true), Transaction.addToHistory.of(false)]),
       ],
+      // Own text inserted at the cursor belongs in front of it, like a semicolon of a quick fix.
+      ...(isOwn && isInsertion
+        ? { selection: this.view.state.selection.map(changes, 1) }
+        : {}),
     });
   }
 }

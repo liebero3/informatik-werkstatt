@@ -1,3 +1,5 @@
+import type { TextOrigin } from "@oide/contracts";
+
 /**
  * Unsaved file snapshot tracked by a `DirtyJournal`.
  */
@@ -10,6 +12,8 @@ export interface DirtyJournalEntry {
   readonly expectedVersion: number;
   readonly clientSessionId: string;
   readonly clientSeq: number;
+  /** Earlier pages whose unsaved text is part of `content`. */
+  readonly formerOrigins?: readonly TextOrigin[];
   readonly updatedAt: number;
 }
 
@@ -53,6 +57,8 @@ export interface IndexedDbObjectStoreLike {
 
 export interface IndexedDbTransactionLike {
   objectStore(name: string): IndexedDbObjectStoreLike;
+  /** Missing in very old browsers. */
+  commit?(): void;
   oncomplete: ((event: unknown) => void) | null;
   onerror: ((event: unknown) => void) | null;
   onabort: ((event: unknown) => void) | null;
@@ -138,6 +144,7 @@ function stripKey(record: StoredDirtyRecord): DirtyJournalEntry {
     expectedVersion: record.expectedVersion,
     clientSessionId: record.clientSessionId,
     clientSeq: record.clientSeq,
+    ...(record.formerOrigins !== undefined ? { formerOrigins: record.formerOrigins } : {}),
     updatedAt: record.updatedAt,
   };
 }
@@ -216,6 +223,8 @@ export class IndexedDbDirtyJournal implements DirtyJournal {
       key: makeCompositeKey(entry.workspaceId, entry.fileId),
     };
     store.put(record);
+    // Otherwise the last key is lost if the page is closed before the browser commits by itself.
+    tx.commit?.();
     await awaitTransaction(tx);
   }
 

@@ -1,4 +1,5 @@
 import { expect, test, type Browser, type Locator, type Page } from "@playwright/test";
+import { signInWithCookie } from "./save-helpers";
 
 const API = "/api/v2";
 const START = "start = 1\nmitte = 2\nende = 3\n";
@@ -109,6 +110,12 @@ async function goToLine(page: Page, line: number): Promise<void> {
     await page.keyboard.press("ArrowDown");
   }
   await page.keyboard.press("End");
+}
+
+async function startPairWork(page: Page): Promise<void> {
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("combobox", { name: "Befehl suchen" }).fill("Partnerarbeit");
+  await page.keyboard.press("Enter");
 }
 
 /** Pastes like the keyboard does; typing hundreds of lines would take too long. */
@@ -397,6 +404,191 @@ test.describe("Pair work", () => {
       });
     }
   }
+
+  for (const [name, status] of [
+    ["the server is overloaded", 503],
+    ["the session is full", 409],
+  ] as const) {
+    test(`if joining by itself fails, the choice between both versions appears at once (${name})`, async ({
+      page,
+      browser,
+    }) => {
+      const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+      await open(page, task, "Schüler");
+      await expect(editor(page)).toContainText("start = 1");
+      let joins = 0;
+      await page.route(/\/collab\/join$/, (route) => {
+        joins += 1;
+        return route.fulfill({ status, json: { code: "collab_room_full", message: "full" } });
+      });
+      const saves: number[] = [];
+      page.on("response", (response) => {
+        if (response.request().method() === "PUT") {
+          saves.push(response.status());
+        }
+      });
+      await withTeacher(browser, async (teacher) => {
+        await open(teacher, task, "Lehrkraft", "?collab=help");
+        await expectSynced(teacher);
+        await goToLine(teacher, 3);
+        await teacher.keyboard.type(" # Tipp");
+        await expect.poll(task.savedText).toContain("# Tipp");
+
+        await goToLine(page, 1);
+        await page.keyboard.type(" # meins");
+        const choice = page.getByRole("dialog", { name: /^Zwei Fassungen von/ });
+        await expect(choice).toBeVisible();
+        await expect(statusBar(page)).not.toContainText("Gespeichert");
+        // Nothing is sent again and again while the learner decides.
+        await page.waitForTimeout(4_000);
+        expect(saves).toEqual([409]);
+        expect(joins).toBe(1);
+
+        await choice.getByRole("button", { name: "Meine Fassung behalten" }).click();
+        const kept = START.replace("start = 1", "start = 1 # meins");
+        await expect.poll(task.savedText).toBe(kept);
+        await expect(statusBar(page)).toContainText("Gespeichert");
+        await expect.poll(() => editorText(teacher)).toBe(kept);
+      });
+    });
+  }
+
+  test("text in a file that is gone when the pair work begins becomes a file of its own", async ({
+    page,
+  }) => {
+    const other = { path: "zweite.py", content: "b = 2\n" };
+    const task = await createTask(page, "python", [{ path: "main.py", content: START }, other]);
+    await open(page, task, "Schüler");
+    await expect(editor(page)).toContainText("start = 1");
+    // Neither the text nor its copy reaches the server at first.
+    const saves = /\/files\/\d+$/;
+    await page.route(saves, (route) => route.abort());
+    const copies = /\/workspaces\/\d+\/files$/;
+    await page.route(copies, (route) => route.fulfill({ status: 503, json: {} }));
+    await goToLine(page, 1);
+    await page.keyboard.type(" # meins");
+    await expect(statusBar(page)).toContainText("Speicherfehler");
+    await task.deleteFile("main.py");
+
+    await startPairWork(page);
+    await expect(panel(page)).toBeVisible();
+    await expect(
+      page.getByRole("status", { name: "Hinweis zu Aufgabendateien" }),
+    ).toContainText("noch nicht gespeichert");
+    await expect(statusBar(page)).not.toContainText("Gespeichert");
+    expect(await editorText(page)).toContain("start = 1 # meins");
+
+    await page.unroute(saves);
+    await page.unroute(copies);
+    await page.getByRole("button", { name: "Erneut speichern" }).first().click();
+    await expect.poll(task.readFiles).toEqual({
+      [other.path]: other.content,
+      "main.py.eigene-fassung.txt": START.replace("start = 1", "start = 1 # meins"),
+    });
+    await expect(statusBar(page)).toContainText("Gespeichert");
+  });
+
+  test("Ctrl+Z only takes back what was typed here, in the file that is shown", async ({
+    page: child,
+    browser,
+  }) => {
+    const main = { path: "Main.java", content: "class Main {}\n" };
+    const helper = { path: "Helfer.java", content: "class Helfer {}\n" };
+    const task = await createTask(child, "java", [main, helper]);
+    await open(child, task, "Schüler");
+    const show = async (page: Page, file: TaskFile) => {
+      await page.getByRole("tab", { name: file.path }).click();
+      await expect(editor(page)).toContainText(file.content.trim());
+    };
+    const typeAtEnd = async (page: Page, text: string) => {
+      await editor(page).press("ControlOrMeta+End");
+      await page.keyboard.type(text);
+    };
+    const undo = async (page: Page) => editor(page).press("ControlOrMeta+z");
+    // Typed before the pair work begins, and still a step of its own afterwards.
+    await show(child, main);
+    await typeAtEnd(child, "// allein");
+    await startPairWork(child);
+    await expectSynced(child);
+
+    await withTeacher(browser, async (teacher) => {
+      await open(teacher, task, "Lehrkraft", "?collab=help");
+      await expectSynced(teacher);
+      await show(teacher, main);
+      await editor(teacher).press("ControlOrMeta+Home");
+      await teacher.keyboard.type("/* Tipp */ ");
+      await expect(editor(child)).toContainText("/* Tipp */");
+
+      await show(child, helper);
+      await typeAtEnd(child, "// zweite");
+      await show(teacher, helper);
+      await editor(teacher).press("ControlOrMeta+Home");
+      await teacher.keyboard.type("/* auch */ ");
+      await expect(editor(child)).toContainText("/* auch */");
+
+      await undo(child);
+      const helped = `/* auch */ ${helper.content}`;
+      await expect.poll(() => editorText(child)).toBe(helped);
+      await undo(child);
+      await expect.poll(() => editorText(child)).toBe(helped);
+
+      await show(child, main);
+      await expect.poll(() => editorText(child)).toBe(`/* Tipp */ ${main.content}// allein`);
+      await undo(child);
+      await expect.poll(() => editorText(child)).toBe(`/* Tipp */ ${main.content}`);
+      await undo(child);
+      await expect.poll(task.readFiles).toEqual({
+        [main.path]: `/* Tipp */ ${main.content}`,
+        [helper.path]: helped,
+      });
+
+      // The teacher takes back the own text only, too.
+      await undo(teacher);
+      await expect.poll(() => editorText(child)).toBe(`/* Tipp */ ${main.content}`);
+      await expect.poll(task.readFiles).toEqual({
+        [main.path]: `/* Tipp */ ${main.content}`,
+        [helper.path]: helper.content,
+      });
+    });
+  });
+
+  test("nothing is sent under the name of another account that signs in elsewhere", async ({
+    page,
+    context,
+    browserName,
+  }) => {
+    test.skip(browserName === "webkit", "WebKit keeps no Secure cookie from plain http");
+    const task = await createTask(page, "python", [{ path: "main.py", content: START }]);
+    await page.goto("/app");
+    await signInWithCookie(page, "student");
+    await page.goto(`/app/workspace/${task.id}?collab=join`);
+    await expectSynced(page);
+
+    const other = await context.newPage();
+    await other.goto("/app");
+    await signInWithCookie(other, "teacher");
+    await other.reload();
+    const notice = page.getByRole("alert", { name: "Nicht mehr angemeldet" });
+    await expect(notice).toContainText("ein anderes Konto angemeldet");
+    const sent: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes(`/workspaces/${task.id}`)) {
+        sent.push(request.url());
+      }
+    });
+    await goToLine(page, 1);
+    await page.keyboard.type(" # meins");
+    await expect(statusBar(page)).not.toContainText("Gespeichert");
+    await page.waitForTimeout(2_000);
+    expect(sent).toEqual([]);
+    expect(await task.savedText()).toBe(START);
+
+    await signInWithCookie(other, "student");
+    await other.reload();
+    await expect(notice).toHaveCount(0);
+    await expect.poll(task.savedText).toBe(START.replace("start = 1", "start = 1 # meins"));
+    await expectSynced(page);
+  });
 
   test("a long pasted text and work done alone in between are kept", async ({ page, context }) => {
     const task = await createTask(page, "python", [{ path: "main.py", content: START }]);

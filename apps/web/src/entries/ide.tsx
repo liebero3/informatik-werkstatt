@@ -171,10 +171,7 @@ import type {
 } from "./collab-client.js";
 import { canShareFiles } from "../collab-modules.js";
 import {
-  describeSharedSaveState,
-  handBackFiles,
   isFinalRefusal,
-  takeOverFiles,
   type ActiveCollabSession,
 } from "./collab-session.js";
 import {
@@ -533,8 +530,6 @@ const PROFILES: readonly { readonly id: UiProfileId; readonly label: string }[] 
   { id: "sek2", label: "Sek II / Abitur" },
 ];
 
-const COLLAB_UNSAVED_MESSAGE =
-  "Es ist noch nicht alles gespeichert. Versuche es noch einmal, sobald „Gespeichert“ angezeigt wird.";
 const COLLAB_UNSUPPORTED_MESSAGE =
   "Diese Aufgabe kann nur eine Person zur selben Zeit bearbeiten. Das gilt für Blöcke, Automaten, Struktogramme und ältere Web-Projekte. Arbeitet an einem Bildschirm oder wechselt euch ab.";
 
@@ -905,7 +900,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   guestJavaFilesRef.current = guestJavaFiles;
   const lastPrincipalUserIdRef = useRef<string | null>(null);
   const workspaceFilesRef = useRef<readonly WorkspaceFile[]>(workspaceFiles);
-  workspaceFilesRef.current = workspaceFiles;
+  /** The only way to change the files: whoever reads the ref next already finds the change. */
+  const changeWorkspaceFiles = useCallback(
+    (change: (files: readonly WorkspaceFile[]) => readonly WorkspaceFile[]) => {
+      workspaceFilesRef.current = change(workspaceFilesRef.current);
+      setWorkspaceFiles(workspaceFilesRef.current);
+    },
+    [],
+  );
 
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const saveEngineRef = useRef<SaveEngine | null>(null);
@@ -916,6 +918,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   activeWorkspaceIdRef.current = activeWorkspace?.id ?? null;
   const activeFileIdRef = useRef<string | null>(null);
   activeFileIdRef.current = activeFile?.id ?? null;
+  /** Opens a file. News about its text may arrive before the page is drawn again. */
+  const showFile = useCallback((id: string | null, path: string, content: string) => {
+    activeFileIdRef.current = id;
+    activeFilePathRef.current = path;
+    sourceRef.current = content;
+    setActiveFileId(id);
+    setActiveFilePath(path);
+    setSource(content);
+  }, []);
   const historyRequestSeqRef = useRef<number>(0);
   const workshopLoadSeqRef = useRef<number>(0);
   const routeRef = useRef<IdeRoute>(route);
@@ -1333,7 +1344,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         setUnusableLink(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
-        setWorkspaceFiles([]);
+        changeWorkspaceFiles(() => []);
         setActiveFileId(null);
         resetHistoryState();
         setProjectSearchOpen(false);
@@ -1804,20 +1815,22 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setTaskFileNotice(describeUnsavedText(unsaved, ws.frozen));
       setActiveWorkspace(ws);
       setWorkspaceHelp(pickWorkspaceHelp(ws));
-      setWorkspaceFiles(ws.files);
+      changeWorkspaceFiles(() => ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
       setSaveState(ws.frozen ? "exam_frozen" : "saved");
 
       saveEngine.resetFiles();
-      const bases = new Map(unsaved.map((item) => [item.fileId, item.savedContent]));
+      const unsavedById = new Map(unsaved.map((item) => [item.fileId, item]));
       for (const f of ws.files) {
+        const item = unsavedById.get(f.id);
         saveEngine.registerFile({
           workspaceId: ws.id,
           fileId: f.id,
-          content: bases.get(f.id) ?? f.content,
+          content: item?.savedContent ?? f.content,
           version: f.version,
           priority: ws.frozen ? "exam_code" : "practice_code",
+          ...(item !== undefined ? { formerOrigins: item.formerOrigins } : {}),
         });
       }
       if (unsaved.length > 0) {
@@ -1832,14 +1845,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         (preferredPath !== undefined
           ? ws.files.find((f) => f.path === preferredPath)
           : undefined) ?? pickInitialFile(ws.files, ws.moduleKind);
-      setActiveFileId(selectedFile?.id ?? null);
-      setActiveFilePath(selectedFile?.path ?? getDefaultWorkshopSpec(ws.moduleKind).filePath);
-      setSource(selectedFile?.content ?? "");
+      showFile(
+        selectedFile?.id ?? null,
+        selectedFile?.path ?? getDefaultWorkshopSpec(ws.moduleKind).filePath,
+        selectedFile?.content ?? "",
+      );
       if (statusMessage !== undefined) {
         setConsoleOutput(statusMessage);
       }
     },
-    [resetHistoryState, saveEngine, startSaveConflicts],
+    [changeWorkspaceFiles, resetHistoryState, saveEngine, showFile, startSaveConflicts],
   );
 
   /** Shows new versions of the open files; `adopted` are those whose text now comes from the server. */
@@ -1860,18 +1875,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }
         setTaskFileNotice(`„${gone.path}“ wurde gelöscht. Jetzt ist „${active.path}“ geöffnet.`);
       }
-      workspaceFilesRef.current = files;
-      setWorkspaceFiles(files);
-      if (active !== null) {
+      changeWorkspaceFiles(() => files);
+      if (active !== null && (active.id !== activeId || isAdopted)) {
+        showFile(active.id, active.path, active.content);
+      } else if (active !== null) {
         setActiveFileId(active.id);
         setActiveFilePath(active.path);
-        if (active.id !== activeId || isAdopted) {
-          sourceRef.current = active.content;
-          setSource(active.content);
-        }
       }
     },
-    [],
+    [changeWorkspaceFiles, showFile],
   );
 
   const showServerText = useCallback(
@@ -1899,18 +1911,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Brings files that are new, or were changed by others, into the running pair session. */
   const shareFiles = useCallback(
-    async (files: readonly WorkspaceFile[]): Promise<void> => {
+    (files: readonly WorkspaceFile[]): void => {
       const client = collabClientRef.current;
-      if (client === null || collabSessionRef.current === null) {
+      if (client === null) {
         return;
       }
-      const held = files.some((file) => client.files.isMissing(file))
-        ? await takeOverFiles(saveEngine, client.workspaceId, () => workspaceFilesRef.current)
-        : [];
-      if (collabClientRef.current !== client) {
-        return;
-      }
-      client.files.update(files, held, activeFileIdRef.current);
+      client.files.share(files, (fileId) => saveEngine.getFileState(client.workspaceId, fileId));
       saveEngine.setSharedFiles(client.files);
       // The open file may only now have a shared document.
       setCollabSession((prev) => (prev === null ? prev : { ...prev }));
@@ -1956,7 +1962,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     if (notice !== null && !isWatching) {
       setTaskFileNotice(notice);
     }
-    await shareFiles(detail.files);
+    shareFiles(detail.files);
   }, [
     activeWorkspace?.assignmentId,
     apiFetch,
@@ -1987,7 +1993,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       resetGradeState();
       setPinnedTaskStepId(null);
       setActiveWorkspace(null);
-      setWorkspaceFiles([]);
+      changeWorkspaceFiles(() => []);
       setActiveFileId(null);
       setSaveState("idle");
 
@@ -2188,7 +2194,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       });
     activeWorkspaceIdRef.current = null;
     setActiveWorkspace(null);
-    setWorkspaceFiles([]);
+    changeWorkspaceFiles(() => []);
     setActiveFileId(null);
     resetGradeState();
     resetHistoryState();
@@ -2508,8 +2514,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setBeamerOptOut((on) => beamerOptOutAfterEdit(moduleKind, nextValue, on));
 
       if (activeWorkspace !== null && activeFile !== null) {
-        setWorkspaceFiles((prev) =>
-          prev.map((f) => (f.id === activeFile.id ? { ...f, content: nextValue } : f)),
+        changeWorkspaceFiles((files) =>
+          files.map((f) => (f.id === activeFile.id ? { ...f, content: nextValue } : f)),
         );
         setSaveState("saving");
         saveEngine.markDirty(activeWorkspace.id, activeFile.id, nextValue);
@@ -2523,7 +2529,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         saveFreeDraft(moduleKind, nextValue, [], activeFilePath);
       }
     },
-    [activeFile, activeFilePath, activeWorkspace, isWatchingPartner, moduleKind, saveEngine, saveFreeDraft],
+    [activeFile, activeFilePath, activeWorkspace, changeWorkspaceFiles, isWatchingPartner, moduleKind, saveEngine, saveFreeDraft],
   );
 
   const handleToggleBeamerOptOut = useCallback(() => {
@@ -2538,8 +2544,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setSource(updated);
 
     if (activeWorkspace !== null && activeFile !== null) {
-      setWorkspaceFiles((prev) =>
-        prev.map((f) => (f.id === activeFile.id ? { ...f, content: updated } : f)),
+      changeWorkspaceFiles((files) =>
+        files.map((f) => (f.id === activeFile.id ? { ...f, content: updated } : f)),
       );
       if (updated !== source) {
         setSaveState("saving");
@@ -2564,7 +2570,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         },
       ).catch(() => {});
     }
-  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, isWatchingPartner, moduleKind, saveEngine, saveFreeDraft, source]);
+  }, [activeFile, activeFilePath, activeWorkspace, apiFetch, beamerOptOut, changeWorkspaceFiles, isWatchingPartner, moduleKind, saveEngine, saveFreeDraft, source]);
 
   // Realtime Pair Programming eligibility & lifecycle (#75)
   const isCollabAllowed =
@@ -2593,7 +2599,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
       if (client !== null) {
         if (activeWorkspaceIdRef.current === client.workspaceId) {
-          handBackFiles(saveEngine, client.files);
+          saveEngine.takeBackSharedFiles();
         } else {
           saveEngine.setSharedFiles(null);
         }
@@ -2659,14 +2665,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           line: targetLine,
           column: targetCol,
         };
-        setActiveFileId(targetFile.id);
-        setActiveFilePath(targetFile.path);
-        setSource(targetFile.content);
+        showFile(targetFile.id, targetFile.path, targetFile.content);
         return;
       }
       editorApiRef.current?.jumpToPosition(targetLine, targetCol, { focus: false });
     },
-    [],
+    [showFile],
   );
 
   const startCollab = async (isAutomatic: boolean): Promise<boolean> => {
@@ -2696,31 +2700,23 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
       const collabMod = await import("./collab-client.js");
       collabClientModuleRef.current = collabMod;
-      const heldFiles = await takeOverFiles(
-        saveEngine,
-        targetWsId,
-        () => workspaceFilesRef.current,
-      );
       if (isOutdated()) {
         return false;
-      }
-      if (saveEngine.getFailureKind(targetWsId) === "error") {
-        throw new Error(COLLAB_UNSAVED_MESSAGE);
       }
 
       const client = new collabMod.CollabClient({
         workspaceId: targetWsId,
         selfUserId: principal.userId,
+        clientSessionId: saveEngine.clientSessionId,
         apiFetch,
         authClient,
-        heldFiles,
         journal: dirtyJournal,
         onFileTextChange: (fileId, content) => {
           if (isOutdated()) {
             return;
           }
-          setWorkspaceFiles((prev) =>
-            prev.map((f) => (f.id === fileId ? { ...f, content } : f)),
+          changeWorkspaceFiles((files) =>
+            files.map((f) => (f.id === fileId ? { ...f, content } : f)),
           );
           if (fileId === activeFileIdRef.current) {
             setSource(content);
@@ -2796,32 +2792,40 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         },
       });
 
-      // From here on the session keeps what is typed and merges it with the text of the others.
-      collabClientRef.current = client;
-      saveEngine.setSharedFiles(client.files);
-      const joined = await client.join();
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}`,
-      );
-      if (!res.ok) {
-        throw new Error(`Die Dateien konnten nicht geladen werden (HTTP ${res.status}).`);
-      }
-      const detail = (await res.json()) as WorkspaceDetail;
+      const load = async (): Promise<WorkspaceDetail> => {
+        await client.join();
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(targetWsId)}`,
+          { signal: AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS) },
+        );
+        if (!res.ok) {
+          throw new Error(`Die Dateien konnten nicht geladen werden (HTTP ${res.status}).`);
+        }
+        return (await res.json()) as WorkspaceDetail;
+      };
+      const detail = await load().catch(async (error: unknown) => {
+        // Waits for the server: leaving late would end the next session.
+        await client.destroy();
+        throw error;
+      });
       if (isOutdated()) {
+        await client.destroy();
         return false;
       }
+
+      // Until here every file was saved alone, so a failed attempt has changed nothing. From here
+      // on the session keeps what is typed and merges it with the text of the others.
+      collabClientRef.current = client;
       // Files that are not open here yet are added by the refresh below.
       const openIds = new Set(workspaceFilesRef.current.map((f) => f.id));
-      client.files.start(
-        detail.files.filter((f) => openIds.has(f.id)),
-        activeFileIdRef.current,
-      );
+      shareFiles(detail.files.filter((f) => openIds.has(f.id)));
+      client.catchUpIfConnected();
 
       const nextSession: ActiveCollabSession = {
         workspaceId: targetWsId,
         role: client.getRole(),
         participants: client.getParticipants(),
-        hasTeacherGuest: joined.hasTeacherGuest || client.getHasTeacherGuest(),
+        hasTeacherGuest: client.getHasTeacherGuest(),
         pendingHandover: client.getPendingHandover(),
         sessionNote: client.getSessionNote(),
         syncStatus: client.getSyncStatus(),
@@ -2849,11 +2853,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return false;
     });
     if (collabLifecycleGenRef.current === gen) {
-      if (isJoined) {
-        setCollabBusy(false);
-      } else {
-        // Waits for the server: leaving late would end the next session.
-        await teardownCollabSession(notice);
+      setCollabBusy(false);
+      if (notice !== null) {
+        setCollabNotice(notice);
       }
     }
     return isJoined;
@@ -3167,11 +3169,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   ]);
 
   const openFileId = activeFile?.id;
-  useEffect(() => {
-    if (openFileId !== undefined) {
-      collabClientRef.current?.files.showFile(openFileId);
-    }
-  }, [openFileId]);
   const editorCollabConfig: EditorCollabConfig | undefined = useMemo(() => {
     const document =
       collabSession !== null && openFileId !== undefined
@@ -3238,13 +3235,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       if (activeWorkspace !== null) {
         void saveEngine.flushAll().catch(() => {});
-        const target = workspaceFiles.find((f) => f.path === targetPath);
+        const target = workspaceFilesRef.current.find((f) => f.path === targetPath);
         if (target === undefined) {
           return;
         }
-        setActiveFileId(target.id);
-        setActiveFilePath(target.path);
-        setSource(target.content);
+        showFile(target.id, target.path, target.content);
         if (moduleKind !== "web") {
           setBeamerOptOut(hasModuleOptOut(moduleKind, target.content));
         }
@@ -3259,7 +3254,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setBeamerOptOut(hasModuleOptOut(moduleKind, guestTarget.content));
       saveFreeDraft("java", guestTarget.content, guestJavaFiles, guestTarget.path);
     },
-    [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, workspaceFiles],
+    [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, showFile],
   );
 
   /** Shows a file the server has just created and leaves the others with their unsaved text alone. */
@@ -3268,9 +3263,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       // In a pair session the server announces the file to everybody, perhaps before it answers
       // here. Then somebody may already have typed into it.
       const known = workspaceFilesRef.current.find((f) => f.id === file.id);
-      setActiveFileId(file.id);
-      setActiveFilePath(file.path);
-      setSource(known?.content ?? file.content);
+      showFile(file.id, file.path, known?.content ?? file.content);
       if (known !== undefined) {
         return;
       }
@@ -3281,10 +3274,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         version: file.version,
         priority,
       });
-      setWorkspaceFiles((prev) => [...prev.filter((f) => f.id !== file.id), file]);
-      void shareFiles([file]);
+      changeWorkspaceFiles((files) => [...files, file]);
+      shareFiles([file]);
     },
-    [saveEngine, shareFiles],
+    [changeWorkspaceFiles, saveEngine, shareFiles, showFile],
   );
 
   const handleCreateJavaFile = useCallback(
@@ -3382,8 +3375,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           return;
         }
         const renamed = data.file;
-        setWorkspaceFiles((prev) =>
-          prev.map((f) =>
+        changeWorkspaceFiles((files) =>
+          files.map((f) =>
             f.id === target.id
               ? renamed !== undefined
                 ? { ...renamed, content: f.content }
@@ -3408,7 +3401,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       saveFreeDraft("java", sourceRef.current, nextFiles, nextActivePath);
     },
-    [activeFilePath, activeWorkspace, apiFetch, saveEngine, saveFreeDraft, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, changeWorkspaceFiles, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
   const handleDeleteJavaFile = useCallback(
@@ -3442,17 +3435,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           throw new Error(msg);
         }
         saveEngine.unregisterFile(targetWsId, target.id);
-        let nextFallback: WorkspaceFile | null = null;
-        setWorkspaceFiles((prev) => {
-          const remaining = prev.filter((f) => f.id !== target.id);
-          nextFallback = pickInitialFile(remaining, moduleKind);
-          return remaining;
-        });
+        changeWorkspaceFiles((files) => files.filter((f) => f.id !== target.id));
         if (activeFileIdRef.current === target.id) {
-          const fallback = nextFallback as WorkspaceFile | null;
-          setActiveFileId(fallback?.id ?? null);
-          setActiveFilePath(fallback?.path ?? "Main.java");
-          setSource(fallback?.content ?? "");
+          const fallback = pickInitialFile(workspaceFilesRef.current, moduleKind);
+          showFile(fallback?.id ?? null, fallback?.path ?? "Main.java", fallback?.content ?? "");
         }
         setConsoleOutput(`Datei „${targetPath}“ gelöscht.`);
         return;
@@ -3654,12 +3640,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       await refreshTaskFilesRef.current();
       const target = workspaceFilesRef.current.find((file) => file.path === path);
       if (target !== undefined && target.id !== activeFileIdRef.current) {
-        setActiveFileId(target.id);
-        setActiveFilePath(target.path);
-        setSource(target.content);
+        showFile(target.id, target.path, target.content);
       }
     },
-    [applyLoadedWorkspace, resetHistoryState, saveEngine],
+    [applyLoadedWorkspace, resetHistoryState, saveEngine, showFile],
   );
 
   const handleRestoreSnapshot = useCallback(
@@ -4103,7 +4087,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
     setActiveWorkspace(null);
-    setWorkspaceFiles([]);
+    changeWorkspaceFiles(() => []);
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
     setModuleKind("java");
@@ -4175,7 +4159,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     resetGradeState();
     resetUiPreferences();
     setActiveWorkspace(null);
-    setWorkspaceFiles([]);
+    changeWorkspaceFiles(() => []);
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
     setPrimmPhase("predict");
@@ -4291,11 +4275,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeFile?.readOnly === true ||
     editorCollabConfig?.role === "navigator";
   const saveState =
-    collabSession !== null
-      ? describeSharedSaveState(collabSession.filesState)
-      : activeWorkspace !== null
-        ? readSaveState(saveEngine, activeWorkspace, saveReport.state)
-        : saveReport.state;
+    activeWorkspace !== null
+      ? readSaveState(
+          saveEngine,
+          activeWorkspace,
+          // The session itself knows whether an attempt has failed.
+          collabSession !== null ? "saved" : saveReport.state,
+        )
+      : saveReport.state;
   const hasOtherModal =
     bugModalOpen ||
     historyModalOpen ||
@@ -4874,7 +4861,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           activeWorkspaceIdRef.current = null;
           saveEngine.resetFiles(wsIdToFlush);
           setActiveWorkspace(null);
-          setWorkspaceFiles([]);
+          changeWorkspaceFiles(() => []);
           setActiveFileId(null);
           resetGradeState();
           setSaveState("idle");
@@ -5960,7 +5947,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       if (activeWorkspace !== null && workspaceFiles.length > 0) {
         let nextActiveContent: string | null = null;
-        const updatedWorkspaceFiles = workspaceFiles.map((wf) => {
+        const updatedWorkspaceFiles = workspaceFilesRef.current.map((wf) => {
           if (wf.readOnly === true) {
             return wf;
           }
@@ -5979,7 +5966,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }
           return { ...wf, content: updated.content };
         });
-        setWorkspaceFiles(updatedWorkspaceFiles);
+        changeWorkspaceFiles(() => updatedWorkspaceFiles);
         if (nextActiveContent !== null) {
           handleContentChange(nextActiveContent);
         } else {

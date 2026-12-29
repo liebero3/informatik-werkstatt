@@ -145,7 +145,7 @@ describe("Pair sessions and other ways of saving", () => {
     expect(saved.body).toMatchObject({ outcome: "saved", version: 2, collabActive: true });
     // The teacher's editor gets just the difference.
     expect(broadcasts()).toMatchObject([
-      { version: 2, updates: [{ clientId: "server", changes: [5, [0, " anna"], 1] }] },
+      { version: 2, updates: [{ clientId: `tab-1-${seq}`, changes: [5, [0, " anna"], 1] }] },
     ]);
     expect((await typeTogether(teacher, "# Tipp")).status).toBe(200);
     expect(await readRow()).toMatchObject({ content: "start anna\n# Tipp", version: 3 });
@@ -393,6 +393,51 @@ describe("Pair sessions and other ways of saving", () => {
     expect(await read(child)).toMatchObject({ content: "fertig", version: 3 });
     await child.send("POST", "/collab/leave", {});
     expect(await child.send("GET", `${url}/state?since=2`)).toMatchObject(locked);
+  });
+
+  it("tells which page has saved something, so that this page does not repeat its text", async () => {
+    // The page `tab-1` never sees this answer.
+    await saveAlone("start a\n", 1);
+    const lost = `tab-1-${seq}`;
+    await join(teacher);
+    await typeTogether(teacher, "b");
+    const state = await read(child, 1);
+    expect(state.start).toEqual({ clientId: lost, version: 2, content: "start a\n" });
+    expect(state.updates).toMatchObject([{ clientId: `client-${teacher.id}` }]);
+    expect((await read(child, 2)).start).toBeUndefined();
+
+    // Whoever changes the file in another way does not go on under the name of the page.
+    await saveAlone("start a\nbc", 3);
+    backend.dbManager.writeTx(
+      (db) =>
+        db
+          .prepare("UPDATE workspace_files SET content_text = 'x', content_sha256 = ?, version = 5 WHERE id = ?")
+          .run("b".repeat(64), Number(fileId)),
+      "test:replace",
+    );
+    expect((await read(child, 3)).updates!.map(({ clientId }) => clientId)).toEqual([
+      `tab-1-${seq}`,
+      "server",
+    ]);
+  });
+
+  it("whoever disappears before opening the stream has left as well", async () => {
+    vi.mocked(backend.broker.hasSubscribers).mockRestore();
+    const present = async () => (await read(child)).participants.length;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await join(teacher);
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS / 2);
+      expect(await present()).toBe(1);
+      // Joining again gives the page the whole time once more.
+      await join(teacher);
+      await vi.advanceTimersByTimeAsync(DISCONNECTED_GRACE_MS - 1);
+      expect(await present()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await present()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("whoever has lost the connection for longer has left", async () => {

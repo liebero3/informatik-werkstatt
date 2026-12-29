@@ -11,6 +11,7 @@ import {
   type CollabRoleUpdateResponse,
   type CollabSessionNoteResponse,
   type RealtimeEvent,
+  type WorkspaceFile,
 } from "@oide/contracts";
 import {
   FetchSSEClient,
@@ -19,9 +20,10 @@ import {
   type FetchLike,
   type FetchSseStatus,
   type SseMessage,
+  type TrackedFileSnapshot,
   type VisibilitySource,
 } from "@oide/client-core";
-import { SharedFileSet, type ApiFetchLike, type HeldFile, type SharedFilesState } from "./shared-file-set.js";
+import { SharedFileSet, type ApiFetchLike, type SharedFilesState } from "./shared-file-set.js";
 
 export const MIN_PRESENCE_THROTTLE_MS = 250 as const;
 
@@ -237,6 +239,8 @@ export class CollabClientError extends Error {
 export interface CollabClientOptions {
   readonly workspaceId: string;
   readonly selfUserId: string;
+  /** The id under which this page also saves files alone. */
+  readonly clientSessionId: string;
   readonly apiFetch: ApiFetchLike;
   readonly authClient?: AuthClient;
   readonly baseUrl?: string;
@@ -244,8 +248,6 @@ export interface CollabClientOptions {
   readonly visibilitySource?: VisibilitySource;
   readonly presenceThrottleMs?: number;
   readonly now?: () => number;
-  /** The open files; from now on they are saved by the session. */
-  readonly heldFiles?: readonly HeldFile[];
   readonly journal?: Pick<DirtyJournal, "put" | "delete">;
   /** The text of a file that is not connected with an editor has changed. */
   readonly onFileTextChange?: (fileId: string, content: string) => void;
@@ -422,11 +424,11 @@ export class CollabClient {
     this.onErrorCb = options.onError;
     this.files = new SharedFileSet({
       workspaceId: options.workspaceId,
+      clientSessionId: options.clientSessionId,
       apiFetch: options.apiFetch,
       rejoin: () => this.rejoin(),
       onStateChange: () => this.updateSyncStatus(),
       onFilesChanged: () => this.onFilesChangedCb?.(),
-      ...(options.heldFiles !== undefined ? { heldFiles: options.heldFiles } : {}),
       ...(options.journal !== undefined ? { journal: options.journal } : {}),
       ...(options.onFileTextChange !== undefined
         ? { onTextChange: options.onFileTextChange }
@@ -865,6 +867,14 @@ export class CollabClient {
 
     this.sseClient = client;
     client.connect();
+  }
+
+  /** To be called after files were shared: they may have changed since they were loaded. */
+  catchUpIfConnected(): void {
+    // Otherwise this happens as soon as the stream is open.
+    if (this.isStreamOpen) {
+      this.catchUp(false);
+    }
   }
 
   /**

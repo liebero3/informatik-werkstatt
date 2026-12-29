@@ -55,7 +55,7 @@ test.describe("Saving recovers on its own", () => {
     await expect(banner).toHaveCount(0);
   });
 
-  test("pair programming waits for a failed save and keeps what is typed while it starts", async ({ page }) => {
+  test("pair programming takes over text that could not be saved, and what is typed while it starts", async ({ page }) => {
     await openNewAssignment(page, "start = 1\n");
     await typeAtStart(page, "a");
     await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
@@ -75,15 +75,7 @@ test.describe("Saving recovers on its own", () => {
 
     await page.route(SAVE_URL, (route) => route.fulfill({ status: 503 }));
     await typeAtStart(page, "SOLO");
-    await startPairProgramming();
-    await expect(hint).toContainText(
-      "noch nicht alles gespeichert",
-    );
-    await expect(editorText(page)).toContainText("SOLO");
-    expect(joins).toHaveLength(0);
-
-    await page.unroute(SAVE_URL);
-    await expect(statusBar(page).getByText("Gespeichert")).toBeVisible({ timeout: 20_000 });
+    await expect(statusBar(page).getByText("Speicherfehler")).toBeVisible();
 
     // Text typed while the join is still running becomes part of the session.
     await page.route(/\/collab\/join$/, async (route) => {
@@ -107,7 +99,8 @@ test.describe("Saving recovers on its own", () => {
     expect(joins).toHaveLength(1);
     await expect(hint).toHaveCount(0);
     await expect(editorText(page)).toContainText("LATEMORESOLO");
-    await expect.poll(() => sent.join()).toContain("LATEMORE");
+    // The session sends it, although a normal save still fails.
+    await expect.poll(() => sent.join()).toContain("LATEMORESOLO");
     await expect(statusBar(page).getByText("Gespeichert")).toBeVisible();
   });
 

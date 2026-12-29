@@ -234,7 +234,7 @@ describe("refreshTaskFiles", () => {
       ["Main.java.eigene-fassung.txt", "typed", false],
     ]);
     expect(notice).toBe(
-      "Deine Lehrkraft hat Dateien dieser Aufgabe geändert: „Zahl.java“, „Neu.java“, „Alt.java“, „Main.java“. Dein Text aus „Neu.java“ liegt jetzt in „Neu.java.eigene-fassung.txt“. Dein Text aus „Main.java“ liegt jetzt in „Main.java.eigene-fassung.txt“.",
+      "Die Lehrkraft hat Dateien dieser Aufgabe geändert: „Zahl.java“, „Neu.java“, „Alt.java“, „Main.java“. Dein Text aus „Neu.java“ liegt jetzt in „Neu.java.eigene-fassung.txt“. Dein Text aus „Main.java“ liegt jetzt in „Main.java.eigene-fassung.txt“.",
     );
     // The rescued text is neither sent again nor restored after a reload.
     expect(ws.saveEngine.hasPendingOrFailedChanges("ws")).toBe(false);
@@ -258,7 +258,10 @@ describe("refreshTaskFiles", () => {
     const notice = await ws.refresh([file("1", "Main.java", "old")]);
     expect(ws.files().map((f) => f.path)).toEqual(["Main.java", "Other.java.eigene-fassung.txt"]);
     expect(ws.saveEngine.getFileState("ws", "2")).toBeUndefined();
-    expect(notice).toContain("„Other.java.eigene-fassung.txt“");
+    // Perhaps a partner did that, so nobody is named.
+    expect(notice).toBe(
+      "„Other.java“ wurde gelöscht. Dein Text aus „Other.java“ liegt jetzt in „Other.java.eigene-fassung.txt“.",
+    );
   });
 
   it("keeps what is typed into other files while a copy is stored", async () => {
@@ -366,19 +369,20 @@ describe("texts", () => {
 
   it("tells learners what changed and where their text is", () => {
     expect(
-      describeTaskFileChanges({ changedPaths: [], movedAside: [], unrescuedPaths: [] }),
+      describeTaskFileChanges({ changedPaths: [], deletedPaths: [], movedAside: [], unrescuedPaths: [] }),
     ).toBeNull();
     expect(
       describeTaskFileChanges({
         changedPaths: ["Main.java"],
+        deletedPaths: [],
         movedAside: [{ from: "Main.java", to: "Main.java.eigene-fassung.txt" }],
         unrescuedPaths: [],
       }),
     ).toBe(
-      "Deine Lehrkraft hat Dateien dieser Aufgabe geändert: „Main.java“. Dein Text aus „Main.java“ liegt jetzt in „Main.java.eigene-fassung.txt“.",
+      "Die Lehrkraft hat Dateien dieser Aufgabe geändert: „Main.java“. Dein Text aus „Main.java“ liegt jetzt in „Main.java.eigene-fassung.txt“.",
     );
     expect(
-      describeTaskFileChanges({ changedPaths: [], movedAside: [], unrescuedPaths: ["Main.java"] }),
+      describeTaskFileChanges({ changedPaths: [], deletedPaths: [], movedAside: [], unrescuedPaths: ["Main.java"] }),
     ).toContain("noch nicht gespeichert");
   });
 });

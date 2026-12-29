@@ -21,7 +21,7 @@ import {
   type CollabPresenceEvent,
   type CollabSyncStatus,
 } from "./collab-client.js";
-import { UNCONFIRMED_GRACE_MS } from "./shared-file-set.js";
+import { QUIET_MS } from "./shared-file-set.js";
 
 function createJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -112,7 +112,7 @@ function createFakeServer(texts: Readonly<Record<string, string>> = { "7": "", "
   const files = new Map(
     Object.entries(texts).map(([id, content]) => [
       id,
-      { document: new SharedDocument({ clientId: "server", version: 1, content }), log: [] as CollabSerializedUpdate[] },
+      { document: new SharedDocument({ origin: { clientSessionId: "server", clientSeq: 0 }, version: 1, content }), log: [] as CollabSerializedUpdate[] },
     ]),
   );
   const server = {
@@ -234,6 +234,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch,
       sseFetch,
       visibilitySource: createMockVisibilitySource(false),
@@ -273,12 +274,13 @@ describe("CollabClient", () => {
       const client = new CollabClient({
         workspaceId: "42",
         selfUserId: "10",
+        clientSessionId: "own",
         apiFetch: server.fetch,
         sseFetch: vi.fn(async () => createMockSseStream().response),
         visibilitySource: createMockVisibilitySource(false),
       });
       await client.join();
-      client.files.start(server.workspaceFiles(), null);
+      client.files.share(server.workspaceFiles(), () => undefined);
 
       client.files.setText("7", "eins!\nzwei\n");
       await client.files.flush();
@@ -342,6 +344,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
@@ -407,6 +410,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
@@ -419,7 +423,7 @@ describe("CollabClient", () => {
     });
 
     await client.join();
-    client.files.start([{ id: "7", content: "12345", version: 3 } as WorkspaceFile], null);
+    client.files.share([{ id: "7", content: "12345", version: 3 } as WorkspaceFile], () => undefined);
     await Promise.resolve();
 
     // An update of a file that is not known here yet: the list of files has to be loaded again.
@@ -523,6 +527,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
@@ -596,6 +601,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
@@ -625,13 +631,14 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch: server.fetch,
       sseFetch: vi.fn(async () => streams[streamCalls++]!.response),
       visibilitySource: visibility,
       onFilesChanged: () => (changedFiles += 1),
     });
     await client.join();
-    client.files.start(server.workspaceFiles(), null);
+    client.files.share(server.workspaceFiles(), () => undefined);
     await vi.advanceTimersByTimeAsync(10);
 
     // Hide tab for > 9s so FetchSSEClient transitions to paused_hidden
@@ -660,12 +667,13 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch: server.fetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
     });
     await client.join();
-    client.files.start(server.workspaceFiles(), null);
+    client.files.share(server.workspaceFiles(), () => undefined);
 
     server.answer = () => {
       server.answer = null;
@@ -759,6 +767,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "11",
+      clientSessionId: "own",
       apiFetch,
       sseFetch: vi.fn(async () => sse.response),
       visibilitySource: createMockVisibilitySource(false),
@@ -856,6 +865,7 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch: server.fetch,
       sseFetch: vi.fn(async () => createMockSseStream().response),
       visibilitySource: visibility,
@@ -864,7 +874,7 @@ describe("CollabClient", () => {
 
     expect(client.getSyncStatus()).toBe("disconnected");
     await client.join();
-    client.files.start(server.workspaceFiles(), null);
+    client.files.share(server.workspaceFiles(), () => undefined);
     await vi.advanceTimersByTimeAsync(10);
     expect(client.getSyncStatus()).toBe("synced");
 
@@ -908,13 +918,14 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch: server.fetch,
       sseFetch: vi.fn(async () => createMockSseStream().response),
       visibilitySource: createMockVisibilitySource(false),
       onSyncStatusChange: (status) => syncStatuses.push(status),
     });
     await client.join();
-    client.files.start(server.workspaceFiles(), null);
+    client.files.share(server.workspaceFiles(), () => undefined);
     await vi.advanceTimersByTimeAsync(10);
     expect(client.getSyncStatus()).toBe("synced");
     const type = () => client.files.setText("7", `${client.files.get("7")!.content}x`);
@@ -929,24 +940,27 @@ describe("CollabClient", () => {
       };
     };
 
-    // Quick confirmations keep the status calm, however long somebody types.
+    // The status changes once, however long somebody types.
     syncStatuses.length = 0;
     for (let i = 0; i < 4; i += 1) {
       const accept = holdAnswer();
       type();
-      await vi.advanceTimersByTimeAsync(UNCONFIRMED_GRACE_MS - 100);
+      await vi.advanceTimersByTimeAsync(QUIET_MS - 100);
       accept();
       await vi.advanceTimersByTimeAsync(0);
     }
-    expect(syncStatuses).toEqual([]);
+    expect(syncStatuses).toEqual(["connected"]);
+    await vi.advanceTimersByTimeAsync(QUIET_MS);
+    expect(syncStatuses).toEqual(["connected", "synced"]);
 
-    // A slow push leaves "synced" until the server confirms it.
+    // A slow push is not called "synced" before the server confirms it.
     const accept = holdAnswer();
     type();
-    await vi.advanceTimersByTimeAsync(UNCONFIRMED_GRACE_MS);
+    expect(client.getSyncStatus()).toBe("connected");
+    await vi.advanceTimersByTimeAsync(5 * QUIET_MS);
     expect(client.getSyncStatus()).toBe("connected");
     accept();
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(QUIET_MS);
     expect(client.getSyncStatus()).toBe("synced");
 
     // A rejected push never reached the server, so the status must not claim it did.
@@ -960,7 +974,7 @@ describe("CollabClient", () => {
     // The next push carries all open edits again.
     server.answer = null;
     type();
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(QUIET_MS);
     expect(client.getSyncStatus()).toBe("synced");
     expect(server.text("7")).toBe("xxxxxxx");
 
@@ -974,12 +988,13 @@ describe("CollabClient", () => {
     const client = new CollabClient({
       workspaceId: "42",
       selfUserId: "10",
+      clientSessionId: "own",
       apiFetch: server.fetch,
       sseFetch: vi.fn(async () => createMockSseStream().response),
       visibilitySource: visibility,
     });
     await client.join();
-    client.files.start(server.workspaceFiles(), null);
+    client.files.share(server.workspaceFiles(), () => undefined);
     await vi.advanceTimersByTimeAsync(10);
 
     // File 7 keeps an edit the server refused; the person goes on in file 8.
@@ -1000,6 +1015,7 @@ describe("CollabClient", () => {
     // Once the server takes it, nothing is open anymore.
     server.answer = null;
     await client.files.flush();
+    await vi.advanceTimersByTimeAsync(QUIET_MS);
     expect(server.text("7")).toBe("x");
     expect(client.getSyncStatus()).toBe("synced");
 

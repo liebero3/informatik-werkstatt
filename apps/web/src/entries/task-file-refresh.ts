@@ -215,6 +215,7 @@ export async function refreshTaskFiles(options: TaskFileRefreshOptions): Promise
   commit(plan);
 
   const changedPaths = new Set(plan.changedPaths);
+  const deletedPaths: string[] = [];
   const movedAside = [...plan.movedAside];
   const unrescuedPaths: string[] = [];
   for (const item of plan.rescue) {
@@ -228,10 +229,19 @@ export async function refreshTaskFiles(options: TaskFileRefreshOptions): Promise
     }
     const next = server.find((file) => file.id === item.fileId);
     commit(finishRescue(options.readFiles(), next, item.fileId, copy));
-    changedPaths.add(next?.path ?? item.path);
+    if (next === undefined) {
+      deletedPaths.push(item.path);
+    } else {
+      changedPaths.add(next.path);
+    }
     movedAside.push({ from: item.path, to: copy.path });
   }
-  return describeTaskFileChanges({ changedPaths: [...changedPaths], movedAside, unrescuedPaths });
+  return describeTaskFileChanges({
+    changedPaths: [...changedPaths],
+    deletedPaths,
+    movedAside,
+    unrescuedPaths,
+  });
 }
 
 export async function storeOwnCopy(
@@ -281,20 +291,23 @@ function quoteList(paths: readonly string[]): string {
 /** German notice for the learner, or `null` if nothing visible changed. */
 export function describeTaskFileChanges(changes: {
   readonly changedPaths: readonly string[];
+  /** Deleted while the reader was typing, by whomever. */
+  readonly deletedPaths: readonly string[];
   readonly movedAside: readonly { readonly from: string; readonly to: string }[];
   readonly unrescuedPaths: readonly string[];
 }): string | null {
   if (changes.unrescuedPaths.length > 0) {
     return `${quoteList(changes.unrescuedPaths)} ist jetzt schreibgeschützt. Dein letzter Text ist noch nicht gespeichert. Lass diese Seite offen und wähle „Erneut speichern“.`;
   }
-  const kept = changes.movedAside.map(
-    ({ from, to }) => `Dein Text aus „${from}“ liegt jetzt in „${to}“.`,
-  );
-  if (changes.changedPaths.length === 0) {
-    return kept.length === 0 ? null : kept.join(" ");
-  }
-  return [
-    `Deine Lehrkraft hat Dateien dieser Aufgabe geändert: ${quoteList(changes.changedPaths)}.`,
-    ...kept,
-  ].join(" ");
+  const sentences = [
+    // Teachers read this as well.
+    ...(changes.changedPaths.length > 0
+      ? [`Die Lehrkraft hat Dateien dieser Aufgabe geändert: ${quoteList(changes.changedPaths)}.`]
+      : []),
+    ...changes.deletedPaths.map((path) => `„${path}“ wurde gelöscht.`),
+    ...changes.movedAside.map(
+      ({ from, to }) => `Dein Text aus „${from}“ liegt jetzt in „${to}“.`,
+    ),
+  ];
+  return sentences.length === 0 ? null : sentences.join(" ");
 }

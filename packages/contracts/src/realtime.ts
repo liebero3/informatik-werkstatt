@@ -94,7 +94,7 @@ export const CollabChangeSetJsonSchema = Type.Array(
 export type CollabChangeSetJson = Static<typeof CollabChangeSetJsonSchema>;
 
 /**
- * A single operational-transform update step produced by `@codemirror/collab`.
+ * A change of a file. `clientId` names the page and the number of the edit it ends with.
  */
 export const CollabSerializedUpdateSchema = Type.Object(
   {
@@ -239,10 +239,22 @@ export const CollabFileStateResponseSchema = Type.Object({
   content: Type.String(),
   contentSha256: Sha256HexSchema,
   /**
-   * Only for `?since=<version>`: everything that changed after that version. Missing if the server
-   * no longer knows all of it; then the client compares its text with `content`.
+   * Only for `?since=<version>`: everything that changed after that version, or after `start`.
+   * Missing if the server no longer knows all of it; then the client compares its text with
+   * `content`.
    */
   updates: Type.Optional(Type.Array(CollabSerializedUpdateSchema)),
+  /**
+   * The oldest state the server knows, if that is newer than `since`. A client that has saved it
+   * itself (`clientId`) can go on from there.
+   */
+  start: Type.Optional(
+    Type.Object({
+      clientId: Type.String({ minLength: 1 }),
+      version: Type.Integer({ minimum: 0 }),
+      content: Type.String(),
+    }),
+  ),
   participants: Type.Array(CollabParticipantSchema),
   pendingHandover: Type.Optional(CollabHandoverRequestStateSchema),
   sessionNote: Type.Optional(

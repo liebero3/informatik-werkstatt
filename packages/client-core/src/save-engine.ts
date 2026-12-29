@@ -7,6 +7,7 @@ import {
   type FileSaveResponse,
   type NativeDirtyFileSnapshot,
   type NativeSaveAckEvent,
+  type TextOrigin,
 } from "@oide/contracts";
 import type { AuthClient, FetchLike } from "./auth-client.js";
 import type { DirtyJournal } from "./dirty-journal.js";
@@ -42,6 +43,8 @@ export interface RegisterFileInput {
   readonly content: string;
   readonly version: number;
   readonly priority?: FileSavePriority;
+  /** Earlier pages whose unsaved text follows with `markDirty()`. */
+  readonly formerOrigins?: readonly TextOrigin[];
 }
 
 export interface SaveSuccessEvent {
@@ -137,6 +140,8 @@ export interface TrackedFileSnapshot {
   readonly inFlight: boolean;
   readonly priority: FileSavePriority;
   readonly lastFailureKind: FileSaveFailureKind | null;
+  /** Earlier pages whose unsaved text is part of `content`. */
+  readonly formerOrigins: readonly TextOrigin[];
 }
 
 interface InternalFileState {
@@ -160,6 +165,7 @@ interface InternalFileState {
   retryCount: number;
   staleSeqRetries: number;
   lastFailureKind: FileSaveFailureKind | null;
+  formerOrigins: readonly TextOrigin[];
 }
 
 type FileSeqs = Pick<InternalFileState, "clientSeq" | "lastCollectedNativeSeq">;
@@ -314,12 +320,9 @@ export class SaveEngine {
    * marks late answers of the native app as outdated.
    */
   registerFile(input: RegisterFileInput): void {
-    this.sharedIn(input.workspaceId)?.remove(input.fileId);
     const key = makeFileKey(input.workspaceId, input.fileId);
     const existing = this.files.get(key);
-    if (existing !== undefined) {
-      this.unregisterFile(input.workspaceId, input.fileId);
-    }
+    this.unregisterFile(input.workspaceId, input.fileId);
 
     this.files.set(key, {
       workspaceId: input.workspaceId,
@@ -337,6 +340,7 @@ export class SaveEngine {
       retryCount: 0,
       staleSeqRetries: 0,
       lastFailureKind: null,
+      formerOrigins: input.formerOrigins ?? [],
     });
   }
 
@@ -350,7 +354,7 @@ export class SaveEngine {
   unregisterFile(workspaceIdOrFileId: string, maybeFileId?: string): void {
     const keysToRemove: string[] = [];
     if (maybeFileId !== undefined) {
-      this.sharedIn(workspaceIdOrFileId)?.remove(maybeFileId);
+      this.dropSharedFile(this.sharedIn(workspaceIdOrFileId), maybeFileId);
       const key = makeFileKey(workspaceIdOrFileId, maybeFileId);
       if (this.files.has(key)) {
         keysToRemove.push(key);
@@ -364,25 +368,7 @@ export class SaveEngine {
     }
 
     for (const key of keysToRemove) {
-      const state = this.files.get(key);
-      if (state === undefined) {
-        continue;
-      }
-      if (state.saveTimer !== null) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
-      if (state.dirty) {
-        // Otherwise an entry can only hold unsaved text from an earlier visit or another tab.
-        void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
-      }
-      state.dirty = false;
-      this.droppedSeqs.set(key, {
-        clientSeq: state.clientSeq + 1,
-        lastCollectedNativeSeq: state.lastCollectedNativeSeq,
-      });
-      this.files.delete(key);
-      this.activeFlushes.delete(key);
+      this.dropFile(key);
     }
   }
 
@@ -395,7 +381,7 @@ export class SaveEngine {
   resetFiles(workspaceId?: string): void {
     const shared = this.sharedIn(workspaceId);
     for (const { fileId } of shared?.list() ?? []) {
-      shared!.remove(fileId);
+      this.dropSharedFile(shared, fileId);
     }
     const keysToRemove: string[] = [];
     for (const [key, state] of this.files.entries()) {
@@ -405,41 +391,75 @@ export class SaveEngine {
     }
 
     for (const key of keysToRemove) {
-      const state = this.files.get(key);
-      if (state === undefined) {
-        continue;
-      }
-      if (state.saveTimer !== null) {
-        clearTimeout(state.saveTimer);
-        state.saveTimer = null;
-      }
-      if (state.dirty) {
-        // Otherwise an entry can only hold unsaved text from an earlier visit or another tab.
-        void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
-      }
-      state.dirty = false;
-      this.droppedSeqs.set(key, {
-        clientSeq: state.clientSeq + 1,
-        lastCollectedNativeSeq: state.lastCollectedNativeSeq,
+      this.dropFile(key);
+    }
+  }
+
+  /** Stops saving a file. The answer to a save that is still running is ignored. */
+  private dropFile(key: string): void {
+    const state = this.files.get(key);
+    if (state === undefined) {
+      return;
+    }
+    this.cancelPlannedSave(state);
+    if (state.dirty) {
+      // Otherwise an entry can only hold unsaved text from an earlier visit or another tab.
+      void this.dirtyJournal.delete(state.workspaceId, state.fileId).catch(() => {});
+    }
+    state.dirty = false;
+    this.droppedSeqs.set(key, {
+      clientSeq: state.clientSeq + 1,
+      lastCollectedNativeSeq: state.lastCollectedNativeSeq,
+    });
+    this.files.delete(key);
+    this.activeFlushes.delete(key);
+  }
+
+  private dropSharedFile(shared: SharedFiles | null, fileId: string): void {
+    const file = shared?.get(fileId);
+    if (file !== undefined) {
+      this.droppedSeqs.set(makeFileKey(shared!.workspaceId, fileId), {
+        clientSeq: file.clientSeq + 1,
+        lastCollectedNativeSeq: null,
       });
-      this.files.delete(key);
-      this.activeFlushes.delete(key);
+      shared!.remove(fileId);
     }
   }
 
   /**
-   * Hands the files of `shared` over to a pair session, which must start from their current state
-   * (`getFileState()`); `null` ends that. No save of these files may be running.
+   * From now on a pair session saves the files of `shared`; it must have begun with their current
+   * state (`getFileState()`). It recognizes a save that is still running by its `clientSeq`.
+   * `null` ends that without saving anything here.
    */
   setSharedFiles(shared: SharedFiles | null): void {
     this.sharedFiles = shared;
     for (const { fileId } of shared?.list() ?? []) {
-      const state = this.files.get(makeFileKey(shared!.workspaceId, fileId));
+      const key = makeFileKey(shared!.workspaceId, fileId);
+      const state = this.files.get(key);
       if (state !== undefined) {
-        this.cancelPlannedSave(state);
+        // The text stays in the journal until the session has sent it.
         state.dirty = false;
-        state.retryCount = 0;
-        state.lastFailureKind = null;
+        this.dropFile(key);
+      }
+    }
+  }
+
+  /** Each file is saved alone again, beginning with what the session has not sent any more. */
+  takeBackSharedFiles(): void {
+    const shared = this.sharedFiles;
+    this.sharedFiles = null;
+    for (const file of shared?.list() ?? []) {
+      const { workspaceId } = shared!;
+      this.dropSharedFile(shared, file.fileId);
+      this.registerFile({
+        workspaceId,
+        fileId: file.fileId,
+        content: file.savedContent,
+        version: file.version,
+        formerOrigins: file.formerOrigins,
+      });
+      if (file.unsent) {
+        this.markDirty(workspaceId, file.fileId, file.content);
       }
     }
   }
@@ -486,6 +506,22 @@ export class SaveEngine {
    * Returns a read-only snapshot of a tracked file's save state.
    */
   getFileState(workspaceId: string, fileId: string): TrackedFileSnapshot | undefined {
+    const file = this.sharedIn(workspaceId)?.get(fileId);
+    if (file !== undefined) {
+      return {
+        workspaceId,
+        fileId,
+        content: file.content,
+        savedContent: file.savedContent,
+        expectedVersion: file.version,
+        clientSeq: file.clientSeq,
+        dirty: file.unsent,
+        inFlight: false,
+        priority: "practice_code",
+        lastFailureKind: file.failed ? "error" : null,
+        formerOrigins: file.formerOrigins,
+      };
+    }
     const state = this.files.get(makeFileKey(workspaceId, fileId));
     if (state === undefined) {
       return undefined;
@@ -501,24 +537,8 @@ export class SaveEngine {
       inFlight: state.inFlight,
       priority: state.priority,
       lastFailureKind: state.lastFailureKind,
-      ...this.readSharedState(workspaceId, fileId),
+      formerOrigins: state.formerOrigins,
     };
-  }
-
-  private readSharedState(
-    workspaceId: string,
-    fileId: string,
-  ): Pick<TrackedFileSnapshot, "content" | "savedContent" | "expectedVersion" | "dirty" | "lastFailureKind"> | null {
-    const file = this.sharedIn(workspaceId)?.get(fileId);
-    return file === undefined
-      ? null
-      : {
-          content: file.content,
-          savedContent: file.savedContent,
-          expectedVersion: file.version,
-          dirty: file.unsent,
-          lastFailureKind: file.failed ? "error" : null,
-        };
   }
 
   /**
@@ -619,6 +639,7 @@ export class SaveEngine {
         retryCount: 0,
         staleSeqRetries: 0,
         lastFailureKind: null,
+        formerOrigins: [],
       };
       this.files.set(key, state);
     }
@@ -642,6 +663,7 @@ export class SaveEngine {
         expectedVersion: state.expectedVersion,
         clientSessionId: this.clientSessionId,
         clientSeq: state.clientSeq,
+        ...(state.formerOrigins.length > 0 ? { formerOrigins: state.formerOrigins } : {}),
         updatedAt: typedAt ?? this.nowFn(),
       })
       .catch((error: unknown) => {
@@ -1274,6 +1296,7 @@ export class SaveEngine {
         if (isSuccessOutcome(outcome)) {
           state.expectedVersion = data.version;
           state.savedContent = sentContent;
+          state.formerOrigins = [];
           state.staleSeqRetries = 0;
           state.retryCount = 0;
           state.lastFailureKind = null;

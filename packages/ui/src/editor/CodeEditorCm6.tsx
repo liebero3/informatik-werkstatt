@@ -227,10 +227,22 @@ export function syncAndReconfigureCollab(
 
   const shared = nextCollab?.enabled === false ? undefined : nextCollab?.document;
   const currentDoc = view.state.doc.toString();
-  // Keeps the caret and the undo steps if the editor already shows this file.
-  const merge = shared?.prepareView(currentDoc) ?? null;
+  const annotations = [externalSyncAnnotation.of(true), Transaction.addToHistory.of(false)];
+  if (shared !== undefined) {
+    // Unsent text is part of the shared one, so the own undo steps still fit.
+    const changes = shared.changesFrom(view.state.doc);
+    if (!changes.empty) {
+      clearPendingEmits(pendingEmits);
+      view.dispatch({ changes, annotations });
+    }
+    view.dispatch({
+      effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
+    });
+    return;
+  }
+
   // Compare with the normalized text, because the editor turns "\r\n" into "\n".
-  const nextDoc = view.state.toText(shared?.text ?? targetValue);
+  const nextDoc = view.state.toText(targetValue);
   if (currentDoc !== nextDoc.toString()) {
     clearPendingEmits(pendingEmits);
     // Change only what differs. Replacing the whole text would move the caret to the start of the
@@ -238,32 +250,21 @@ export function syncAndReconfigureCollab(
     const change = computeMinimalChange(currentDoc, nextDoc.toString());
     const caret = view.state.selection.main.head;
     view.dispatch({
-      changes: merge ?? change,
+      changes: change,
       // A caret inside the changed part cannot be mapped: keep its line and column.
-      ...(merge === null && caret > change.from && caret < change.to
+      ...(caret > change.from && caret < change.to
         ? {
             selection: {
               anchor: offsetAtSameLineAndColumn(view.state.doc, nextDoc, caret),
             },
           }
         : {}),
-      annotations: [
-        externalSyncAnnotation.of(true),
-        Transaction.addToHistory.of(false),
-      ],
+      annotations,
       // Replacing the whole text would otherwise count as deleting every breakpoint.
-      ...(merge === null ? { effects: setDebugBreakpoints.of([...breakpoints]) } : {}),
+      effects: setDebugBreakpoints.of([...breakpoints]),
     });
-    if (merge === null) {
-      // The new text may hold the partner's edits, which undo must not touch.
-      resetHistory(view);
-    }
-  }
-
-  if (shared !== undefined) {
-    view.dispatch({
-      effects: collabCompartment.reconfigure(buildCollabExtension(nextCollab)),
-    });
+    // The new text may hold the partner's edits, which undo must not touch.
+    resetHistory(view);
   }
 }
 

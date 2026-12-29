@@ -9,9 +9,12 @@
  *    counts as one version. An answer therefore always means "saved".
  * 3. If the client is behind, nothing is written. The answer (409) contains the updates it has
  *    missed. The client moves its own unsent updates behind them and sends them again. It
- *    recognizes its own updates by their `clientId`, so a lost answer does no harm.
+ *    recognizes its own updates by their `clientId`, so a lost answer does no harm. This is the
+ *    `clientSessionId` of the page and the number of the edit the update ends with.
  * 4. Every other way of writing calls `followWorkspace()` afterwards. It compares the row with the
- *    last known text and passes the difference on as an update of the server.
+ *    last known text and passes the difference on as an update. For a normal save the `clientId`
+ *    consists of `clientSessionId` and `clientSeq`, so that its page recognizes it as well when it
+ *    joins later; everything else counts as an update of the server.
  * 5. The updates kept in memory only save work. A client that is too far behind, or that asks
  *    after a restart, gets the whole text and works out the difference itself.
  * 6. `collab.update` may come without updates, because they are too large or not known. Then the
@@ -65,6 +68,8 @@ const MAX_CHANGESET_OPS = 512;
 const MAX_PRESENCE_FILE_PATH_LENGTH = 120;
 const MAX_PRESENCE_LINE = 1_000_000;
 const MAX_PRESENCE_COLUMN = 100_000;
+const FILE_COLUMNS = `id, path, mime_type, content_text, content_sha256, last_save_session_id,
+  last_save_client_seq, last_save_hash, version, is_locked, is_hidden_test`;
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 /** Identical for missing and hidden files, so nobody can probe ids for hidden tests. */
 const FILE_NOT_FOUND_MESSAGE = "File not found";
@@ -238,6 +243,8 @@ interface ActiveParticipant {
   role: CollabRole;
   readonly colorSlot: number;
   readonly joinedAtMs: number;
+  /** Ends the participation unless a stream is open by then. */
+  leaveTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface KnownUpdate {
@@ -250,6 +257,8 @@ interface SharedFileLog {
   readonly mimeType: string;
   text: string;
   version: number;
+  /** The state before the first of `updates`, and who saved it; `null` if updates were dropped. */
+  start: CollabFileStateResponse["start"] | null;
   /** The last one led to `version`, the one before to `version - 1` and so on. */
   updates: KnownUpdate[];
   knownLength: number;
@@ -285,6 +294,10 @@ interface WorkspaceFileRow {
   readonly path: string;
   readonly mime_type: string;
   readonly content_text: string;
+  readonly content_sha256: string;
+  readonly last_save_session_id: string | null;
+  readonly last_save_client_seq: number;
+  readonly last_save_hash: string | null;
   readonly version: number;
   readonly is_locked: number;
   readonly is_hidden_test: number;
@@ -370,9 +383,9 @@ export class CollabAuthority {
     this.broker.onStreamClosed((ownerKey, topics) => {
       for (const session of this.sessions.values()) {
         if (topics.has(`workspace:${session.workspaceId}`)) {
-          for (const userId of session.participants.keys()) {
-            if (ownerKey === `user:${userId}`) {
-              this.leaveUnlessConnected(session.workspaceId, userId);
+          for (const participant of session.participants.values()) {
+            if (ownerKey === `user:${participant.userId}`) {
+              this.leaveUnlessConnected(session.workspaceId, participant);
             }
           }
         }
@@ -380,12 +393,12 @@ export class CollabAuthority {
     });
   }
 
-  private leaveUnlessConnected(workspaceId: number, userId: number): void {
-    setTimeout(() => {
-      if (
-        this.sessions.get(workspaceId)?.participants.has(userId) === true &&
-        !this.broker.hasSubscribers(`workspace:${workspaceId}`, `user:${userId}`)
-      ) {
+  /** Must be called whenever somebody may be present without an open stream. */
+  private leaveUnlessConnected(workspaceId: number, participant: ActiveParticipant): void {
+    const { userId } = participant;
+    clearTimeout(participant.leaveTimer);
+    participant.leaveTimer = setTimeout(() => {
+      if (!this.broker.hasSubscribers(`workspace:${workspaceId}`, `user:${userId}`)) {
         void this.leave(workspaceId, userId).catch(() => {});
       }
     }, DISCONNECTED_GRACE_MS).unref();
@@ -437,7 +450,7 @@ export class CollabAuthority {
     const session = this.createSession(workspaceId);
     for (const p of dbParticipants) {
       session.participants.set(p.userId, p);
-      this.leaveUnlessConnected(workspaceId, p.userId);
+      this.leaveUnlessConnected(workspaceId, p);
     }
     return session;
   }
@@ -543,7 +556,7 @@ export class CollabAuthority {
     return this.dbManager.read((db) => {
       return db
         .prepare(
-          `SELECT id, path, mime_type, content_text, version, is_locked, is_hidden_test
+          `SELECT ${FILE_COLUMNS}
              FROM workspace_files
             WHERE id = ? AND workspace_id = ? AND is_folder = 0`,
         )
@@ -595,11 +608,16 @@ export class CollabAuthority {
     }
     const text = normalizeLineEndings(row.content_text);
     const steps = row.version - (known?.version ?? 0);
+    const clientId =
+      row.last_save_session_id !== null && row.last_save_hash === row.content_sha256
+        ? `${row.last_save_session_id}-${row.last_save_client_seq}`
+        : SERVER_CLIENT_ID;
     if (known === undefined || steps < 0 || steps > MAX_FOLLOWED_VERSIONS) {
       const file: SharedFileLog = {
         mimeType: row.mime_type,
         text,
         version: row.version,
+        start: { clientId, version: row.version, content: text },
         updates: [],
         knownLength: 0,
         blobMissing: false,
@@ -614,7 +632,10 @@ export class CollabAuthority {
     // One update per version; the first one carries the whole difference.
     const unchanged = text.length > 0 ? [text.length] : [];
     this.recordUpdates(session, row.id, known, text, [
-      { clientId: SERVER_CLIENT_ID, changes: diffTextChanges(known.text, text) },
+      {
+        clientId: steps === 1 ? clientId : SERVER_CLIENT_ID,
+        changes: diffTextChanges(known.text, text),
+      },
       ...Array.from({ length: steps - 1 }, () => ({
         clientId: SERVER_CLIENT_ID,
         changes: unchanged,
@@ -667,6 +688,7 @@ export class CollabAuthority {
       first -= 1;
     }
     file.updates = file.updates.slice(first);
+    file.start = null;
     file.knownLength = length;
   }
 
@@ -707,7 +729,7 @@ export class CollabAuthority {
         (db) =>
           db
             .prepare(
-              `SELECT id, path, mime_type, content_text, version, is_locked, is_hidden_test
+              `SELECT ${FILE_COLUMNS}
                  FROM workspace_files
                 WHERE workspace_id = ? AND is_folder = 0 AND is_locked = 0 AND is_hidden_test = 0`,
             )
@@ -794,6 +816,7 @@ export class CollabAuthority {
     const session = this.getOrCreateSession(params.workspaceId);
     const existing = session.participants.get(params.userId);
     if (existing !== undefined) {
+      this.leaveUnlessConnected(params.workspaceId, existing);
       const participants = this.serializeParticipants(session);
       const pendingHandover = this.serializePendingHandover(session.pendingHandover);
       return {
@@ -854,6 +877,7 @@ export class CollabAuthority {
     }, "collab:join");
 
     session.participants.set(params.userId, participant);
+    this.leaveUnlessConnected(params.workspaceId, participant);
     this.broadcastParticipants(session);
 
     const pendingHandover = this.serializePendingHandover(session.pendingHandover);
@@ -894,6 +918,7 @@ export class CollabAuthority {
       };
     }
 
+    clearTimeout(session.participants.get(userId)?.leaveTimer);
     const existed = session.participants.delete(userId);
     clearTimeout(session.presenceByUser.get(userId)?.timer ?? undefined);
     session.presenceByUser.delete(userId);
@@ -1053,8 +1078,13 @@ export class CollabAuthority {
     const row = this.readWorkspaceFileRow(workspaceId, fileId);
     if (session !== null && row?.is_locked !== 1) {
       const file = this.openFile(session, fileId, isStaff);
+      const { since } = options ?? {};
+      const start =
+        since !== undefined && file.start != null && since < file.start.version
+          ? file.start
+          : undefined;
       const updates =
-        options?.since !== undefined ? this.updatesSince(file, options.since) : undefined;
+        since !== undefined ? this.updatesSince(file, start?.version ?? since) : undefined;
       const pendingHandover = this.serializePendingHandover(session.pendingHandover);
       return {
         workspaceId: String(workspaceId),
@@ -1063,6 +1093,7 @@ export class CollabAuthority {
         content: file.text,
         contentSha256: sha256TextHex(file.text),
         ...(updates !== undefined ? { updates: [...updates] } : {}),
+        ...(start !== undefined ? { start } : {}),
         participants: this.serializeParticipants(session),
         ...(pendingHandover !== undefined ? { pendingHandover } : {}),
         ...(session.sessionNote.length > 0 ? { sessionNote: session.sessionNote } : {}),

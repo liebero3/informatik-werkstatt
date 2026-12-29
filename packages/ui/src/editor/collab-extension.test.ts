@@ -72,8 +72,10 @@ class FakeElement {
   }
 }
 
+const origin = { clientSessionId: "clientA", clientSeq: 0 };
+
 function createDocument(content: string, version = 1): SharedDocument {
-  return new SharedDocument({ clientId: "clientA", version, content });
+  return new SharedDocument({ origin, version, content });
 }
 
 /** An editor without a DOM; the plugin of the pair session has to be driven by hand. */
@@ -304,7 +306,7 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     state = typed.state;
     instance.update({ transactions: [typed], selectionSet: true });
     expect(document.text).toBe("abcd");
-    expect(document.nextUpdates(9)).toEqual([{ clientId: "clientA", changes: [3, [0, "d"]] }]);
+    expect(document.nextUpdate()).toEqual({ clientId: "clientA-1", changes: [3, [0, "d"]] });
     expect(onPresenceChange).toHaveBeenLastCalledWith({ anchor: 4, head: 4 });
     instance.destroy();
     expect(registered.at(-1)).toBeNull();
@@ -346,39 +348,19 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
         }),
       );
       const document = new SharedDocument({
-        clientId: "clientA",
-        version: 5,
-        content,
-        local: { base: own.replace("X", ""), text: own, awaitsEditor: true },
+        origin,
+        version: 4,
+        content: own.replace("X", ""),
+        unsavedText: own,
       });
-      // Typed after the session began, but before the editor was connected.
-      view.dispatch({ changes: { from: own.indexOf("X") + 1, insert: "Y" }, selection: { anchor: own.indexOf("X") + 2 } });
-      document.setText(view.state.doc.toString()); // The IDE does this for every `onChange`.
+      document.receiveText(5, content);
       syncAndReconfigureCollab(view, own, [], { document, role: "driver" });
-      const merged = server.replace("b = 2", "b = 2XY");
+      const merged = server.replace("b = 2", "b = 2X");
       expect(view.state.doc.toString()).toBe(merged);
       expect(document.text).toBe(merged);
       expect(document.confirmedText).toBe(server);
-      expect(view.state.selection.main.head).toBe(merged.indexOf("XY") + 2);
+      expect(view.state.selection.main.head).toBe(merged.indexOf("X") + 1);
     }
-  });
-
-  it("never takes the text of another file for typed text", () => {
-    const own = "class Main {}";
-    const document = new SharedDocument({
-      clientId: "clientA",
-      version: 5,
-      content: `// Tipp\n${own}`,
-      local: { base: own, text: own, awaitsEditor: true },
-    });
-    // The other file was opened before the editor was connected.
-    const view = createFakeView(
-      EditorState.create({ doc: "class Helfer {}", extensions: [collabCompartment.of([])] }),
-    );
-    syncAndReconfigureCollab(view, own, [], { document, role: "driver" });
-    expect(document.text).toBe(`// Tipp\n${own}`);
-    expect(document.hasUnsentText).toBe(false);
-    expect(view.state.doc.toString()).toBe(document.text);
   });
 
   it("keeps the undo steps if a resync only brings other line endings", () => {
@@ -410,25 +392,30 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     const undoOnce = () =>
       undo({ state: view.state, dispatch: (tr: Transaction) => (view.state = tr.state) });
 
-    // Own deletion of "1", then the session begins with a text the partner has worked on.
+    // Own deletion of "1", then the session begins with text of the partner.
     view.dispatch({ changes: { from: 4, to: 5 } });
-    const server = "a = 7  # Partner\nb = 2";
+    const server = "# Partner\na = \nb = 2";
     const document = createDocument(server, 5);
     syncAndReconfigureCollab(view, "", [], { document, role: "driver" });
-    undoOnce();
     expect(view.state.doc.toString()).toBe(server);
+    undoOnce();
+    const undone = "# Partner\na = 1\nb = 2";
+    expect(view.state.doc.toString()).toBe(undone);
+    undoOnce();
+    expect(view.state.doc.toString()).toBe(undone);
 
     // Later own steps are undone, partner edits in between stay.
+    document.setText(undone);
     document.connectView(view);
-    view.dispatch({ changes: { from: server.length, insert: "0" } });
-    document.recordEdit(ChangeSet.of({ from: server.length, insert: "0" }, server.length));
+    view.dispatch({ changes: { from: undone.length, insert: "0" } });
+    document.recordEdit(ChangeSet.of({ from: undone.length, insert: "0" }, undone.length));
     document.receive(7, [
-      ...document.nextUpdates(1),
-      { clientId: "clientB", changes: [[0, "# neu", ""], server.length + 1] },
+      document.nextUpdate(),
+      { clientId: "clientB", changes: [[0, "# neu", ""], undone.length + 1] },
     ]);
     undoOnce();
-    expect(view.state.doc.toString()).toBe(`# neu\n${server}`);
+    expect(view.state.doc.toString()).toBe(`# neu\n${undone}`);
     undoOnce();
-    expect(view.state.doc.toString()).toBe(`# neu\n${server}`);
+    expect(view.state.doc.toString()).toBe(`# neu\n${undone}`);
   });
 });

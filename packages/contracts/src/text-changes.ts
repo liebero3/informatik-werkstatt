@@ -2,6 +2,12 @@
 // schemas together with it.
 import type { CollabChangeSetJson } from "./realtime.js";
 
+/** A page and the number of the last of its edits of a file that is part of a text. */
+export interface TextOrigin {
+  readonly clientSessionId: string;
+  readonly clientSeq: number;
+}
+
 /** More separate changes than this are combined into fewer, larger ones. */
 export const MAX_TEXT_CHANGES = 128;
 /** Bounds the time and memory for one comparison. */

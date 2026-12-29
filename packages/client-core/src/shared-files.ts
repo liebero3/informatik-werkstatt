@@ -1,3 +1,5 @@
+import type { TextOrigin } from "@oide/contracts";
+
 /** A file that is kept in step with a pair session. */
 export interface SharedFile {
   readonly fileId: string;
@@ -6,6 +8,9 @@ export interface SharedFile {
   readonly savedContent: string;
   /** The version the unsent text builds on. */
   readonly version: number;
+  /** The number of the last edit made on this page, and the pages that began the unsent text. */
+  readonly clientSeq: number;
+  readonly formerOrigins: readonly TextOrigin[];
   /** Something typed here has not been confirmed by the server yet. */
   readonly unsent: boolean;
   /** Sending does not work at the moment. */

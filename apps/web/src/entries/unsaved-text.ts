@@ -1,5 +1,5 @@
 import type { DirtyJournal, SaveEngine } from "@oide/client-core";
-import type { ModuleKind, WorkspaceDetail } from "@oide/contracts";
+import type { ModuleKind, TextOrigin, WorkspaceDetail } from "@oide/contracts";
 
 /** Drawn, not written: the stored data is nothing a learner could read or compare. */
 export const MODULES_WITHOUT_TEXT: ReadonlySet<ModuleKind> = new Set(["blocks", "automata"]);
@@ -12,6 +12,8 @@ export interface UnsavedText {
   /** The version of the server the text was based on, and its text. */
   readonly expectedVersion: number;
   readonly savedContent: string;
+  /** The pages it was typed on. */
+  readonly formerOrigins: readonly TextOrigin[];
   readonly typedAt: number;
   /** Put back without a question, so the learner is told. A conflict has a dialog of its own. */
   readonly isAnnounced: boolean;
@@ -60,6 +62,10 @@ export async function readUnsavedText(
         // Without a base, a pair session puts both texts one behind the other. Nothing gets lost.
         savedContent:
           entry.savedContent ?? (entry.expectedVersion === file.version ? file.content : ""),
+        formerOrigins: [
+          { clientSessionId: entry.clientSessionId, clientSeq: entry.clientSeq },
+          ...(entry.formerOrigins ?? []),
+        ],
         typedAt: entry.updatedAt,
         isAnnounced: entry.expectedVersion === file.version,
       },
@@ -91,6 +97,7 @@ export function collectNewerText(
         content: state.content,
         expectedVersion: state.expectedVersion,
         savedContent: state.savedContent,
+        formerOrigins: state.formerOrigins,
         typedAt: Date.now(),
         isAnnounced: false,
       },
