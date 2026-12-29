@@ -169,7 +169,11 @@ export class OidcAdapter {
 
   startLogin(
     redirectTo = "/",
-    { sharedDevice, bearerOnly } = { sharedDevice: false, bearerOnly: false },
+    { sharedDevice, bearerOnly, asksWho } = {
+      sharedDevice: false,
+      bearerOnly: false,
+      asksWho: false,
+    },
   ): {
     readonly authorizationUrl: string;
     readonly state: string;
@@ -211,8 +215,7 @@ export class OidcAdapter {
     url.searchParams.set("nonce", nonce);
     url.searchParams.set("code_challenge", codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
-    if (sharedDevice) {
-      // The sign-on server may still know whoever used the device before.
+    if (asksWho) {
       url.searchParams.set("prompt", "login");
     }
 

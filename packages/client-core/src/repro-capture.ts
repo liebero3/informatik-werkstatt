@@ -457,7 +457,7 @@ export class ReproCaptureService {
   }
 
   private send(request: () => Promise<Response>): Promise<Response> {
-    return this.authClient ? this.authClient.sendWithCurrentCsrfToken(request) : request();
+    return this.authClient ? this.authClient.send(request) : request();
   }
 
   /**
