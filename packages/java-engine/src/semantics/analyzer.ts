@@ -1748,6 +1748,8 @@ class SemanticAnalyzer {
   private readonly attempts = new Attempts();
   private readonly files: ParsedFileUnit[] = [];
   private readonly lineIndices = new Map<FileUri, LineIndex>();
+  /** Files with a syntax error */
+  private readonly damagedFiles = new Set<FileUri>();
   private readonly classes = new Map<string, ClassSymbol>();
   /** Names of the classes in all files, known before any type name is resolved. */
   private readonly ownClassNames = new Set<string>();
@@ -1902,6 +1904,7 @@ class SemanticAnalyzer {
     this.files.push({ uri, parseResult });
     this.lineIndices.set(uri, parseResult.lineIndex);
     this.diagnostics.push(...parseResult.diagnostics);
+    if (parseResult.diagnostics.some(isSyntaxError)) this.damagedFiles.add(uri);
     const names = uri.startsWith("stdlib:") ? this.libraryClassNames : this.ownClassNames;
     this.collectClassNames(parseResult.root, uri, names);
   }
@@ -4748,7 +4751,7 @@ class SemanticAnalyzer {
       return constant === null ? null : String(constant.value);
     };
     // Without its `}`, the block also contains what stands behind the `switch`.
-    if (this.diagnostics.some((d) => d.uri === this.currentUri && isSyntaxError(d))) return;
+    if (this.damagedFiles.has(this.currentUri)) return;
     for (const problem of findSwitchProblems(switchBlock, keyOf)) {
       this.diagnostics.push(diagNotAllowed(this.currentUri, this.currentLineIndex, problem));
     }

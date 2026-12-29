@@ -84,7 +84,7 @@ describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
 
   // Below 400 ms here. A lookahead up to the end of the file for every line takes about 3 s.
   const LOOKAHEAD_LIMIT_MS = 1_500;
-  it.each(["a[0 = 1\n", "int a(int x\n", "default\n", "@A(\n"])(
+  it.each(["a[0 = 1\n", "int a(int x\n", "default\n", "@A(\n", "l.f(y -> { g(y) );\n"])(
     "looks ahead over many lines like %j in linear time",
     (line) => {
       const source = `class B { void f(int[] a) {\n${line.repeat(5_000)}} }`;
@@ -94,6 +94,18 @@ describe("Java 21 Parser Torture Fuzzer & Backtracking-Bomb Gate", () => {
     },
     // Leaves time for all attempts on a busy machine
     4 * MAX_ATTEMPTS * LOOKAHEAD_LIMIT_MS,
+  );
+
+  // Up to 300 ms here. If every line looks at the whole file, it takes seconds.
+  it.each(["a[b]\n", "a < b\n", "a<b,\n", "a[b] ", 'String s = "a;\n', "char c = 'ab'; String s = \"a;\n"])(
+    "copes with a damaged file full of %j in linear time",
+    (line) => {
+      const source = `class B { void f(int[] a) {\n${line.repeat(20_000)}} }`;
+      const { res, ms } = timedParse(source, LOOKAHEAD_LIMIT_MS);
+      expect(reconstructText(res.root)).toBe(source);
+      expect(ms).toBeLessThan(LOOKAHEAD_LIMIT_MS);
+    },
+    12 * MAX_ATTEMPTS * LOOKAHEAD_LIMIT_MS,
   );
 
   it("survives 1,000+ deterministic prefix-typing & chaos-mutation cases with 0 crashes, < 20 ms max, and 100% lossless round-trip", () => {

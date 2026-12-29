@@ -1122,6 +1122,46 @@ describe("Error recovery: one correct message instead of a chain of wrong fixes"
     expect(applyFixes(open)).toBe(open.replace("g(y);\n", "g(y);\n        }\n"));
   });
 
+  it("leaves the ) or ] behind a lambda block or switch alone if ; and } are missing in front of it", () => {
+    for (const [line, codes, fixed] of [
+      ["l.forEach(y -> { g(y) );", ["J001:3"], "l.forEach(y -> { g(y); } );"],
+      ["l.forEach(y -> { int z = 1 );", ["J001:3"], "l.forEach(y -> { int z = 1; } );"],
+      ["l.forEach(y -> { if (y > 1) { g(y) );", ["J001:3"], "l.forEach(y -> { if (y > 1) { g(y); } } );"],
+      ["l.map(y -> { return y );", ["J001:3"], "l.map(y -> { return y; } );"],
+      ["l.map(y -> { return );", ["J110:3"], null],
+      ["l.forEach(y -> { y + 1 );", ["J110:3"], null],
+      ["g(switch (x) { default -> 1 );", ["J001:3"], "g(switch (x) { default -> 1; } );"],
+      ["x = (switch (x) { default -> 1 );", ["J001:3"], "x = (switch (x) { default -> 1; } );"],
+      ["x = a[switch (x) { default -> 1 ];", ["J001:3"], "x = a[switch (x) { default -> 1; } ];"],
+      ["x = a[switch (x) { default -> 1; ];", ["J002:3"], "x = a[switch (x) { default -> 1; } ];"],
+      ["a = new int[switch (x) { default -> 1 ];", ["J001:3"], "a = new int[switch (x) { default -> 1; } ];"],
+    ] as const) {
+      const src = inMethod(line, "x = 2;");
+      const reported = codesAndLines(src);
+      expect(reported[0], line).toBe(codes[0]);
+      expect(reported.filter((c) => !c.endsWith(":3")), line).toEqual([]);
+      if (fixed !== null) expect(applyFixes(src), line).toBe(inMethod(fixed, "x = 2;"));
+    }
+    const lines = inMethod("l.forEach(y -> {", "    g(y)", ");", "x = 2;");
+    expect(applyFixes(lines)).toBe(lines.replace("g(y)\n", "g(y);\n        }\n"));
+    const nested = inMethod("l.forEach(y -> { l.forEach(z -> { g(z) ); });", "x = 2;");
+    expect(applyFixes(nested)).toBe(nested.replace("g(z) );", "g(z); } );"));
+    // These are surplus, even if a `}` is missing somewhere else
+    for (const line of ["l.forEach(y -> { g(y)); });", "l.sort(y -> { g(y)); }, 1);", "l.forEach(y -> { l.forEach(z -> { g(z)); }); });"]) {
+      const src = `class A {\n  void f() {\n    ${line}\n  }\n  void g() {\n    if (x) {\n      h();\n  }\n  void h() { }\n}\n`;
+      expect(codesAndLines(src), line).toEqual(["J110:3", "J002:8"]);
+    }
+    expect(codesAndLines(inMethod("l.forEach(y -> { g(y)); });", "x = 2;"))).toEqual(["J110:3"]);
+    expect(codesAndLines(inMethod("l.forEach(y -> { g(y)]; });", "x = 2;"))).toEqual(["J110:3"]);
+  });
+
+  it("does not take a comparison and the next line for a declaration with a missing >", () => {
+    for (const next of ["y = 2;", "y;", "y z = 2;"]) {
+      expect(parse(inMethod("x < y", next)).diagnostics[0]!.headline, next).toBe("Das ist keine Anweisung.");
+    }
+    expect(codesAndLines(inMethod("x < y", "y = 2;"))).toEqual(["J110:3"]);
+  });
+
   it("reports a wrong number of > in a declaration once", () => {
     for (const [line, headline] of [
       ["List<Integer l = b;", "Erwartetes Zeichen `>` fehlt."],

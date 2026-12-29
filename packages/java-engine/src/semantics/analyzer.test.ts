@@ -52,6 +52,8 @@ describe("@oide/java-engine/semantics", () => {
     expect(messages("rule = n - > n + 1;")).toEqual(["1: Syntaxfehler: Java erwartet hier einen Ausdruck."]);
     expect(messages("start(() -> { x++ });")).toEqual(["1: Hier fehlt ein Semikolon `;`."]);
     expect(messages("switch (c) {", "  case RED: x = 1; break;", "x = 2;", "int y = 3;")).toHaveLength(1);
+    expect(messages("int y = 1;", "x < y", "y = 2;")).toEqual(["2: Das ist keine Anweisung."]);
+    expect(messages("start(() -> {", "  g(x)", ");", "x = 2;")).toEqual(["2: Hier fehlt ein Semikolon `;`."]);
     // Another line has its own mistake.
     expect(messages("Main::g;", "int y = true;")).toHaveLength(2);
   });

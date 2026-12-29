@@ -48,7 +48,8 @@ const PROD_LAMBDA = 1;
 const PROD_CAST = 2;
 const PROD_LOCAL_VAR_DECL = 3;
 const PROD_MEMBER_DECL = 4;
-const PROD_COUNT = 5;
+const PROD_BLOCK_END = 5;
+const PROD_COUNT = 6;
 
 const MAX_DIAGNOSTICS = 64;
 
@@ -259,7 +260,7 @@ class JavaParser {
   private readonly uri: FileUri;
   private readonly lineIndex: LineIndex;
   private readonly compilationMode: CompilationUnitMode;
-  private diagnostics: Diagnostic[];
+  private readonly diagnostics: Diagnostic[];
   private readonly memo: Int32Array;
   private readonly maxSteps: number;
 
@@ -287,8 +288,8 @@ class JavaParser {
   /** Name of the innermost type declaration that is being parsed. */
   private enclosingTypeName: string | undefined;
   private isInInterface = false;
-  /** Number of argument lists around the cursor: the `)` of one also ends a lambda block without its `}`. */
-  private openArgumentLists = 0;
+  /** The `)` and `]` of the brackets around the expression at the cursor, the innermost one last. */
+  private readonly expectedClosers: TokenKind[] = [];
   /** Once this is set, more messages about unexpected text outside of a class do not help. */
   private isClassStructureLost = false;
 
@@ -305,7 +306,6 @@ class JavaParser {
     this.uri = uri;
     this.lineIndex = lineIndex;
     this.compilationMode = compilationMode;
-    this.diagnostics = [...lexDiagnostics];
     this.maxSteps = Math.max(2_000, tokens.length * 20);
 
     // Precompute exact UTF-16 offsets of every token for O(1) diagnostic spans
@@ -345,6 +345,8 @@ class JavaParser {
       if (code === "J101") swallowRest(span.from, count - 1);
       else if (code === "J102" || code === "J103") openLiterals.add(span.from);
     }
+    /** Per line, where it becomes unclear what is text and what is code */
+    const unsureParts = new Map<number, number>();
     for (let from = 0, to = 1; from < count; from = to++) {
       while (to < count && this.startsLine[to] === 0) to++;
       const openIndex = this.tokenTextStarts.subarray(from, to).findIndex((start) => openLiterals.has(start));
@@ -352,8 +354,13 @@ class JavaParser {
       if (open?.kind === TokenKind.TextBlockLiteral) {
         swallowRest(this.tokenTextStarts[from + openIndex]!, from + openIndex + 1);
       }
-      this.inspectLine(from, to, open, doubtful);
+      const unsureFrom = this.inspectLine(from, to, open, doubtful);
+      if (unsureFrom !== undefined) unsureParts.set(this.lineIndex.offsetToLineCol(unsureFrom).line, unsureFrom);
     }
+    this.diagnostics = lexDiagnostics.filter(({ code, span, lineCol }) => {
+      const unsureFrom = code === "J105" ? unsureParts.get(lineCol.start.line) : undefined;
+      return unsureFrom === undefined || span.from < unsureFrom;
+    });
     // Assume whatever leaves fewer braces missing or surplus
     this.braceBalance =
       Math.max(this.braceBalance - doubtful.closing, 0) + Math.min(this.braceBalance + doubtful.opening, 0);
@@ -364,24 +371,19 @@ class JavaParser {
 
   /**
    * Count the braces of the line with the tokens `from` to `to` (exclusive) and mark it if it is damaged.
-   * `open` is the unclosed literal of the line.
+   * `open` is the unclosed literal of the line. Returns where it becomes unclear what is text and what is code.
    */
   private inspectLine(
     from: number,
     to: number,
     open: GreenToken | undefined,
     doubtful: { opening: number; closing: number },
-  ): void {
+  ): number | undefined {
     const line = this.tokens.slice(from, to);
     if (open !== undefined || line.some((t) => t.kind === TokenKind.BadChar)) this.damaged.fill(1, from, to);
     // The missing quote may belong to any literal like this. Behind the first one, text and code may be swapped.
     const firstUnsure =
       open !== undefined && isTextLiteral(open) ? line.findIndex((t) => t.kind === open.kind) : line.length;
-    if (firstUnsure < line.length) {
-      const [unsureFrom, unsureTo] = [this.tokenTextStarts[from + firstUnsure]!, this.tokenTextStarts[to - 1]!];
-      const isUnsure = ({ code, span }: Diagnostic): boolean => code === "J105" && span.from >= unsureFrom && span.from <= unsureTo;
-      this.diagnostics = this.diagnostics.filter((d) => !isUnsure(d));
-    }
     let openSmartQuote: "double" | "single" | null = null;
     let balanceInSmartQuotes = 0;
     const addDoubtful = (balance: number) => {
@@ -411,6 +413,7 @@ class JavaParser {
       else balanceInSmartQuotes += balance;
     });
     addDoubtful(balanceInSmartQuotes);
+    return firstUnsure < line.length ? this.tokenTextStarts[from + firstUnsure] : undefined;
   }
 
   getStepsUsed(): number {
@@ -623,10 +626,33 @@ class JavaParser {
     this.expect(TokenKind.RParen, ")", children);
   }
 
+  /** Whether a block without its `}` ends here, because the `)` or `]` belongs to the code around the block. */
+  private isAtOuterCloser(): boolean {
+    if (this.braceBalance <= 0 || this.expectedClosers.at(-1) !== this.peekKind()) return false;
+    // In `f(x -> { g(x)); });` it is surplus: behind it, every block and bracket still has its end.
+    let i = this.cursor + 1;
+    for (const closer of this.expectedClosers.toReversed()) {
+      let close = i === this.cursor + 1 ? MEMO_FAIL : this.findBracketEnd(i, closer);
+      if (close === MEMO_FAIL) {
+        const blockEnd = this.findBlockEnd(i);
+        close = blockEnd === MEMO_FAIL ? MEMO_FAIL : this.findBracketEnd(blockEnd + 1, closer);
+      }
+      if (close === MEMO_FAIL) return true;
+      i = close + 1;
+    }
+    return false;
+  }
+
+  /** Index of the `}` that ends the block around the token at `index`. */
+  private findBlockEnd(index: number): number {
+    const cached = this.memoGet(index, PROD_BLOCK_END);
+    return cached !== MEMO_UNKNOWN ? cached : this.memoSet(index, PROD_BLOCK_END, this.findBracketEnd(index, TokenKind.RBrace));
+  }
+
   /** `;` at the end of a statement or declaration. A stray `)` in front of it is the actual error. */
   private expectTerminator(children: GreenChild[]): void {
     const k = this.peekKind();
-    if (k === TokenKind.RParen || k === TokenKind.RBracket) {
+    if ((k === TokenKind.RParen || k === TokenKind.RBracket) && !this.isAtOuterCloser()) {
       this.pushDiag(
         diagSurplusBracket(this.uri, this.currentSpan(), this.lineIndex, this.peek().text),
       );
@@ -2030,7 +2056,7 @@ class JavaParser {
 
   /**
    * If a `}` is missing in the file, a block also ends in front of a class member,
-   * the block of an `if` in front of its `else`, and that of a lambda expression in front of the `)` behind it.
+   * the block of an `if` in front of its `else`, and that of a lambda expression in front of the `)` or `]` behind it.
    */
   private isAtBlockEnd(isThenBranch = false): boolean {
     return (
@@ -2038,7 +2064,7 @@ class JavaParser {
       this.peekKind() === TokenKind.RBrace ||
       (this.braceBalance > 0 &&
         ((isThenBranch && this.peekKind() === TokenKind.ElseKeyword) ||
-          (this.openArgumentLists > 0 && this.peekKind() === TokenKind.RParen) ||
+          this.isAtOuterCloser() ||
           this.isMemberDeclStart()))
     );
   }
@@ -2112,12 +2138,14 @@ class JavaParser {
     return !isParameter;
   }
 
-  /** `ArrayList<ArrayList<Integer> list =`: a declaration, but the number of `>` does not match. */
+  /** `ArrayList<ArrayList<Integer> list =` on one line: a declaration, but the number of `>` does not match. */
   private isVarDeclWithWrongGt(): boolean {
     if (this.peekKind() !== TokenKind.Identifier || this.lastErrorCursor === this.cursor) return false;
     let depth = 0;
     let isInside = false;
-    for (let i = this.cursor + 1; i < this.eofIndex; i++) {
+    // The limit keeps the lookahead linear for thousands of tokens on one line
+    const end = Math.min(this.cursor + MAX_NESTING, this.eofIndex);
+    for (let i = this.cursor + 1; i < end && this.startsLine[i] === 0; i++) {
       const token = this.tokens[i]!;
       const previous = this.tokens[i - 1]!.kind;
       switch (token.kind) {
@@ -2240,7 +2268,7 @@ class JavaParser {
     return typeEnd !== MEMO_FAIL && this.tokens[typeEnd]!.kind === TokenKind.Ellipsis;
   }
 
-  /** Index of the `closer` that ends the bracket around the token at `index`. */
+  /** Index of the `closer` that ends the bracket around the token at `index`. Only a `}` may have statements in front of it. */
   private findBracketEnd(index: number, closer: TokenKind): number {
     let depth = 0;
     for (let i = index; i < this.eofIndex && depth <= MAX_NESTING; i++) {
@@ -2257,7 +2285,7 @@ class JavaParser {
           depth--;
           break;
         case TokenKind.Semicolon:
-          if (depth === 0) return MEMO_FAIL;
+          if (depth === 0 && closer !== TokenKind.RBrace) return MEMO_FAIL;
           break;
         default:
           break;
@@ -2430,6 +2458,7 @@ class JavaParser {
     const children: GreenChild[] = [expr];
     while (
       !this.isPreviousLineFinished() &&
+      !this.isAtOuterCloser() &&
       this.peekKind() !== TokenKind.Semicolon &&
       this.peekKind() !== TokenKind.LBrace &&
       this.peekKind() !== TokenKind.RBrace
@@ -2947,6 +2976,14 @@ class JavaParser {
   // Expressions (Pratt / Precedence Climbing)
   // =========================================================================
 
+  /** Parses an expression in brackets that end with `closer`. */
+  private parseInside(closer: TokenKind, parse: () => GreenNode): GreenNode {
+    this.expectedClosers.push(closer);
+    const node = parse();
+    this.expectedClosers.pop();
+    return node;
+  }
+
   private parseExpression(): GreenNode {
     return this.parseAssignmentExpression();
   }
@@ -3172,7 +3209,7 @@ class JavaParser {
           continue;
         }
         const lb = this.bump();
-        let indexExpr = this.parseTernaryExpression();
+        let indexExpr = this.parseInside(TokenKind.RBracket, () => this.parseTernaryExpression());
         // `a[i = 1]` is legal, but `a[0 = 1;` lacks the `]` in front of `=`
         if (isAssignmentOperator(this.peekKind()) && this.findBracketEnd(this.cursor, TokenKind.RBracket) !== MEMO_FAIL) {
           const op = this.bump();
@@ -3261,7 +3298,9 @@ class JavaParser {
       if (this.enterNesting()) {
         try {
           const isParameter = this.peekKind() === TokenKind.RParen || this.peekKind() === TokenKind.FinalKeyword;
-          if (!isParameter || !this.skipParametersOfBrokenArrow(children)) children.push(this.parseExpression());
+          if (!isParameter || !this.skipParametersOfBrokenArrow(children)) {
+            children.push(this.parseInside(TokenKind.RParen, () => this.parseExpression()));
+          }
           if (this.peekKind() !== TokenKind.RParen) this.skipParametersOfBrokenArrow(children);
           this.expectClosingParen(children);
         } finally {
@@ -3337,7 +3376,7 @@ class JavaParser {
       while (this.peekKind() === TokenKind.LBracket && this.step()) {
         children.push(this.bump()); // `[`
         if (this.peekKind() !== TokenKind.RBracket) {
-          children.push(this.parseExpression());
+          children.push(this.parseInside(TokenKind.RBracket, () => this.parseExpression()));
         }
         this.expect(TokenKind.RBracket, "]", children);
       }
@@ -3368,7 +3407,6 @@ class JavaParser {
     if (!this.enterNesting()) {
       return createGreenNode(SyntaxKind.ArgumentList, children, GreenFlags.HasError);
     }
-    this.openArgumentLists++;
     try {
       // `f(;`: only the `)` is missing
       const isEmpty = this.peekKind() === TokenKind.Semicolon;
@@ -3379,7 +3417,7 @@ class JavaParser {
         this.step()
       ) {
         const prev = this.cursor;
-        children.push(this.parseExpression());
+        children.push(this.parseInside(TokenKind.RParen, () => this.parseExpression()));
         if (this.peekKind() === TokenKind.Comma) {
           children.push(this.bump());
         } else {
@@ -3389,7 +3427,6 @@ class JavaParser {
       }
       this.expectClosingParen(children);
     } finally {
-      this.openArgumentLists--;
       this.exitNesting();
     }
     return createGreenNode(SyntaxKind.ArgumentList, children);
