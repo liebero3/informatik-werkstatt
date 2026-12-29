@@ -97,6 +97,20 @@ async function prepare(request: APIRequestContext, visibility: "draft" | "teache
 
 type Prepared = Awaited<ReturnType<typeof prepare>>;
 
+/** Returns the workspaces whose learners can read their hint now. */
+async function releaseAll(request: APIRequestContext, { id }: Prepared): Promise<string[]> {
+  const headers = await signIn(request, { role: "teacher" });
+  const url = `/api/v2/assignments/${id}/ai-drafts`;
+  const { groups } = (await (await request.get(url, { headers })).json()) as {
+    groups: { hints: { issueId: string; updatedAt: string; workspaceId: string }[] }[];
+  };
+  const drafts = groups.flatMap((group) => group.hints);
+  const hints = drafts.map(({ issueId, updatedAt }) => ({ issueId, updatedAt }));
+  const released = await request.post(`${url}/decisions`, { headers, data: { action: "release", hints } });
+  expect(released.status()).toBe(200);
+  return drafts.map(({ workspaceId }) => workspaceId);
+}
+
 async function rejectElsewhere(
   request: APIRequestContext,
   { id }: Prepared,
@@ -499,16 +513,7 @@ test("Plenumsvorschläge erscheinen nach neuer Anmeldung von selbst wieder", asy
 
 test("Lernende behalten ihren Hinweis bei abgelaufener Anmeldung, nach „iPad leeren“ ist er weg", async ({ page, request }) => {
   const prepared = await prepare(request);
-  const headers = await signIn(request, { role: "teacher" });
-  const url = `/api/v2/assignments/${prepared.id}/ai-drafts`;
-  const { groups } = (await (await request.get(url, { headers })).json()) as {
-    groups: { hints: { issueId: string; updatedAt: string }[] }[];
-  };
-  const hints = groups.flatMap((group) =>
-    group.hints.map(({ issueId, updatedAt }) => ({ issueId, updatedAt })),
-  );
-  const released = await request.post(`${url}/decisions`, { headers, data: { action: "release", hints } });
-  expect(released.status()).toBe(200);
+  await releaseAll(request, prepared);
 
   await page.goto(`/app/kurs/${encodeURIComponent(SHARED_COURSE_SLUG)}/${encodeURIComponent(prepared.slug)}`);
   await page.getByRole("checkbox", { name: /Gemeinsames Gerät/ }).first().check();
@@ -548,4 +553,45 @@ test("Lernende behalten ihren Hinweis bei abgelaufener Anmeldung, nach „iPad l
   await page.getByRole("button", { name: "Dev: Schüler", exact: true }).waitFor();
   await expect(panel).toHaveCount(0);
   await expect(page.getByText("Was passiert bei einem")).toHaveCount(0);
+});
+
+test("In der Partnerarbeit sieht nur das Kind seinen Hinweis, und „iPad leeren“ beendet beides", async ({ page, browser, request }) => {
+  const prepared = await prepare(request);
+  const workspaces = await releaseAll(request, prepared);
+  const id = workspaces.find((workspaceId) => learnerNames.get(workspaceId) === "Demo Student")!;
+  const hints = (somebody: Page) => somebody.getByRole("region", { name: "KI-Hinweise" });
+  const session = (somebody: Page) => somebody.getByRole("region", { name: "Partnerarbeit", exact: true });
+  const join = async (somebody: Page, account: string, query: string) => {
+    await somebody.goto(`/app/workspace/${id}?collab=${query}`);
+    const isShared = somebody.getByRole("checkbox", { name: /Gemeinsames Gerät/ }).first();
+    await isShared.check();
+    await somebody.getByRole("button", { name: `Dev: ${account}`, exact: true }).first().click();
+    await expect(session(somebody)).toContainText("Synchron");
+    await somebody.getByRole("tab", { name: /^Aufgabe/ }).first().click();
+  };
+
+  await join(page, "Schüler", "join");
+  await expect(hints(page)).toContainText("KI-Hinweis · Fehler");
+  const context = await browser.newContext();
+  const teacher = await context.newPage();
+  await join(teacher, "Lehrkraft", "help");
+  await teacher.locator(".cm-content").first().press("ControlOrMeta+End");
+  await teacher.keyboard.type("// Schau noch einmal");
+  await expect(page.locator(".cm-content").first()).toContainText("// Schau noch einmal");
+  await expect(hints(page)).toBeVisible();
+  // Hints are written for the learner; the teacher finds them in the cockpit.
+  await expect(teacher.getByRole("tab", { name: "Aufgabe", exact: true }).first()).toBeVisible();
+  await expect(hints(teacher)).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+  await page.getByText("iPad leeren", { exact: true }).click();
+  await page.getByRole("button", { name: "Jetzt leeren" }).click();
+  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).waitFor();
+  await expect(hints(page)).toHaveCount(0);
+  await expect(session(page)).toHaveCount(0);
+  await expect(page.getByText("Schau noch einmal")).toHaveCount(0);
+  expect(await page.evaluate(() => indexedDB.databases())).toEqual([]);
+  await expect(session(teacher)).toContainText("Lehrkraft");
+  await expect(session(teacher)).not.toContainText("Schüler");
+  await context.close();
 });
