@@ -148,6 +148,9 @@ const LETTERS_RE = /\p{L}[\p{L}\p{M}]*/gu;
 /** Splits `LoesungAnna` and `ANNALoesung`. */
 const CAMEL_RE =
   /(?:\p{Lu}\p{M}*)+(?![\p{M}\p{Ll}])|(?:\p{Lu}\p{M}*)?(?:\p{Ll}\p{M}*)+|(?:[\p{Lt}\p{Lm}\p{Lo}]\p{M}*)+/gu;
+/** Where `CAMEL_RE` splits an identifier: `LoesungAnna`, `ANNALoesung`. */
+const CAMEL_BORDER_RE =
+  /\p{Ll}\p{M}*\p{Lu}|\p{Lu}\p{M}*\p{Lu}\p{M}*\p{Ll}|[\p{Lu}\p{Ll}]\p{M}*[\p{Lt}\p{Lm}\p{Lo}]|[\p{Lt}\p{Lm}\p{Lo}]\p{M}*[\p{Lu}\p{Ll}]/u;
 /** Identifiers, and the parts of a path between dots, slashes and hyphens. */
 const RUN_RE = /[\p{L}\p{M}\p{N}_$]+/gu;
 /** The parts of an account name such as `max.bauer`. */
@@ -644,6 +647,13 @@ function isPlaceholderLike(text: string): boolean {
   return /(?:person|nachname)_?\d/i.test(text);
 }
 
+/** Replaces names in the parts of one report. */
+export interface ReportFilter {
+  readonly text: (text: string) => string;
+  /** The file a part is about, under the name the agent sees. */
+  readonly path: (path: string) => string;
+}
+
 /** Pseudonymises the files of one submission; use a new instance for every submission. */
 export class SubmissionPseudonymizer {
   private readonly numbers = new Map<string, number>();
@@ -653,6 +663,10 @@ export class SubmissionPseudonymizer {
   private readonly pathRuns = new Set<string>();
   private readonly assignmentRuns = new Set<string>();
   private labels = PLACEHOLDER_LABELS;
+  private redactions: readonly Redaction[] = [];
+  private contents: readonly DecodedText[] = [];
+  /** Identifiers in the files; collected with the first report. */
+  private fileRuns: Set<string> | undefined;
 
   constructor(index: NameIndex, ownerId: number) {
     this.index = index;
@@ -671,8 +685,10 @@ export class SubmissionPseudonymizer {
         this.labels = OTHER_PLACEHOLDER_LABELS;
       }
     }
+    this.contents = contents;
+    this.fileRuns = undefined;
     const taken = new Set(files.map((file) => file.path));
-    return files.map((file, position) => {
+    this.redactions = files.map((file, position) => {
       let path = file.path;
       if (file.keepPath !== true) {
         const redacted = this.redactPath(file.path);
@@ -684,6 +700,7 @@ export class SubmissionPseudonymizer {
       }
       return new Redaction(file, path, this.findEdits(contents[position]!, file.path));
     });
+    return this.redactions;
   }
 
   /** Other texts about the submission, such as error messages. */
@@ -691,6 +708,42 @@ export class SubmissionPseudonymizer {
     const content = this.read(text, "");
     this.addMentionedPaths(content.text);
     return applyEdits(text, this.findEdits(content, ""));
+  }
+
+  /**
+   * For a report about the program, such as compiler errors. It may be older than the files and
+   * name a class like `SchmidtLoesung` that has been deleted since: that is read like the name of
+   * a file. Takes all parts at once, because a path in one part explains the words in the others.
+   */
+  createReportFilter(texts: readonly string[], paths: readonly string[]): ReportFilter {
+    if (this.fileRuns === undefined) {
+      this.fileRuns = new Set();
+      for (const content of this.contents) {
+        for (const text of bothReadings(content.text)) {
+          addRuns(this.fileRuns, text);
+        }
+      }
+    }
+    for (const report of texts) {
+      const { text } = this.read(report, "");
+      for (const run of bothReadings(text).flatMap((reading) => reading.match(RUN_RE) ?? [])) {
+        if (!this.fileRuns.has(run) && CAMEL_BORDER_RE.test(run)) {
+          this.pathRuns.add(run);
+        }
+      }
+      this.addMentionedPaths(text);
+    }
+    const shownPaths = new Map(this.redactions.map((file) => [file.originalPath, file.path]));
+    for (const path of paths) {
+      if (!shownPaths.has(path)) {
+        addRuns(this.pathRuns, readPath(path).text);
+      }
+    }
+    return {
+      text: (text) => this.redactText(text),
+      // The file may be gone, too.
+      path: (path) => shownPaths.get(path) ?? this.redactPath(path),
+    };
   }
 
   redactPath(path: string): string {
@@ -875,6 +928,11 @@ function addRuns(runs: Set<string>, path: string): void {
   for (const run of path.match(RUN_RE) ?? []) {
     runs.add(run);
   }
+}
+
+/** With and without the letters of escape sequences; see rule 5. */
+function bothReadings(text: string): readonly string[] {
+  return [text, blankOut(text, matchesOf(ESCAPE_RE, text))];
 }
 
 /** Whether the word is a name without another one next to it. */

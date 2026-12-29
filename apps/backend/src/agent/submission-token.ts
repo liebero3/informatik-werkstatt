@@ -179,6 +179,28 @@ export function decodeSubmissionId(
 }
 
 /**
+ * Names the state of a submission for one key. Keyed, because a plain hash of the stored text
+ * would confirm a guessed name; the hash of the redacted text would change with the course list.
+ */
+export function computeContentRevision(
+  masterKey: string,
+  keyPublicId: string,
+  workspaceId: number,
+  files: readonly { readonly path: string; readonly storedSha256: string }[],
+): string {
+  return createHmac("sha256", masterKey)
+    .update(
+      JSON.stringify([
+        "content-revision",
+        keyPublicId,
+        workspaceId,
+        files.map((file) => [file.path, file.storedSha256]),
+      ]),
+    )
+    .digest("hex");
+}
+
+/**
  * Computes a daily-salted SHA-256 HMAC of a client IP address for `agent_audit_log`.
  * Never stores raw IP addresses.
  */
