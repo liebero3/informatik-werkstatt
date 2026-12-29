@@ -375,6 +375,7 @@ type SubmissionReader = (workspaceId: number, ownerId: number) => PseudonymizedS
 interface PseudonymizedSubmission {
   /** In a stable order. */
   readonly files: readonly SubmissionFile[];
+  readonly placeholderLabels: readonly string[];
   /** Replaces names in other texts about this submission. */
   readonly redactText: (text: string) => string;
   /** The same for the results of an earlier check. */
@@ -401,11 +402,25 @@ export function visibleStarterFiles(assignment: ResolvedAssignment) {
   ).filter((file) => fileModeOf(file) !== "hidden");
 }
 
+/**
+ * All the teacher wrote, for words that must not look like placeholders. Reports quote hidden tests,
+ * so they count as well.
+ */
+export function readTaskTexts(assignment: ResolvedAssignment): readonly string[] {
+  const files = readStarterFiles({ config_json: assignment.configJson });
+  return [
+    assignment.title,
+    assignment.instructionsMarkdown,
+    ...files.flatMap((file) => [file.path, file.content]),
+  ];
+}
+
 export function createSubmissionReader(
   db: DatabaseSync,
   assignment: ResolvedAssignment,
 ): SubmissionReader {
   const nameIndex = new NameIndex(readAssignmentPeople(db, assignment));
+  const taskTexts = readTaskTexts(assignment);
   // Learners do not know the names of hidden tests: a file of the same name is their own.
   const starterPaths = new Set(visibleStarterFiles(assignment).map((file) => file.path));
   const fileStmt = db.prepare(
@@ -425,7 +440,7 @@ export function createSubmissionReader(
       updated_at: string;
       is_locked: number;
     }>;
-    const pseudonymizer = new SubmissionPseudonymizer(nameIndex, ownerId);
+    const pseudonymizer = new SubmissionPseudonymizer(nameIndex, ownerId, taskTexts);
     const redactions = pseudonymizer.redactFiles(
       rows.map((row) => ({
         path: row.path,
@@ -446,6 +461,7 @@ export function createSubmissionReader(
     }));
     return {
       files,
+      placeholderLabels: pseudonymizer.placeholderLabels,
       redactText: (text) => pseudonymizer.redactText(text),
       createReportFilter: (texts, paths) => pseudonymizer.createReportFilter(texts, paths),
     };

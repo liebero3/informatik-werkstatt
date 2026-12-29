@@ -1,27 +1,29 @@
 #!/usr/bin/env node
-import { pathToFileURL } from "node:url";
-import { parseArgs } from "node:util";
 import { formatDiagnostics } from "./verify/report.js";
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
 import { describeImportWarnings, importLegacyDatabase } from "./importer/legacy-importer.js";
 import { executeCourseSync, redactToken } from "./sync/course-sync.js";
 import { formatSyncReport } from "./sync/report.js";
+import { AI_BATCH_USAGE, runAiBatchCommand } from "./ai-batch/command.js";
+import { UsageError, parseOptions, readKeyFile } from "./options.js";
 
 function printUsage(): void {
   process.stderr.write(
     [
       "Usage:",
       "  oide verify <path>   Validate an oide.yaml task or oide-course.yaml course directory",
-      "  oide sync --dir <courseDir> --api <url> [--token <oidea2_...>] [--course <slug>] [--dry-run]",
-      "            [--skip <task-slug>]... [--overwrite] [--archive-missing] [--json]",
+      "  oide sync --dir <courseDir> --api <url> [--token-file <file> | --token <oidea2_...>] [--course <slug>]",
+      "            [--dry-run] [--skip <task-slug>]... [--overwrite] [--archive-missing] [--json]",
       "                       Create or update a course from an oide-course.yaml directory",
-      "                       --token            Agent key with scope templates:sync; better pass it as OIDE_AGENT_TOKEN",
+      "                       --token-file       File with an agent key with scope templates:sync (or OIDE_AGENT_TOKEN)",
+      "                       --token            The key itself; other users of the computer may see it",
       "                       --course           Fill this existing course instead of the one in oide-course.yaml",
       "                       --dry-run          Only report what would change",
       "                       --skip             Leave out this task of the directory, e.g. one that belongs to an exam",
       "                       --overwrite        Replace changes made in the cockpit since the last sync",
       "                       --archive-missing  Archive synced assignments that are no longer in the directory",
+      ...AI_BATCH_USAGE,
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
       "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--same-source] [--fallback-school <school>] [--dry-run] [--json]",
       "                       --same-source      Repeat an import although no commit-pseudonym proves that the target came from this legacy database",
@@ -32,53 +34,78 @@ function printUsage(): void {
   );
 }
 
-/** Unknown options are an error: `--dryrun` must never start a real sync. */
 function parseSyncArgs(args: readonly string[]) {
-  return parseArgs({
-    args: [...args],
-    strict: true,
-    allowPositionals: false,
-    options: {
-      dir: { type: "string", default: "." },
-      api: { type: "string" },
-      token: { type: "string" },
-      course: { type: "string" },
-      "dry-run": { type: "boolean", default: false },
-      skip: { type: "string", multiple: true, default: [] },
-      overwrite: { type: "boolean", default: false },
-      "archive-missing": { type: "boolean", default: false },
-      json: { type: "boolean", default: false },
-    },
+  return parseOptions(args, {
+    dir: { type: "string", default: "." },
+    api: { type: "string" },
+    token: { type: "string" },
+    "token-file": { type: "string" },
+    course: { type: "string" },
+    "dry-run": { type: "boolean", default: false },
+    skip: { type: "string", multiple: true, default: [] },
+    overwrite: { type: "boolean", default: false },
+    "archive-missing": { type: "boolean", default: false },
+    json: { type: "boolean", default: false },
   }).values;
 }
 
 /** Unknown options are an error: `--dryrun` must never start a real import. */
 function parseImportArgs(args: readonly string[]) {
-  return parseArgs({
-    args: [...args],
-    strict: true,
-    allowPositionals: false,
-    options: {
-      source: { type: "string" },
-      target: { type: "string" },
-      "data-dir": { type: "string" },
-      "target-data-dir": { type: "string" },
-      "same-source": { type: "boolean", default: false },
-      "fallback-school": { type: "string" },
-      "dry-run": { type: "boolean", default: false },
-      json: { type: "boolean", default: false },
-    },
+  return parseOptions(args, {
+    source: { type: "string" },
+    target: { type: "string" },
+    "data-dir": { type: "string" },
+    "target-data-dir": { type: "string" },
+    "same-source": { type: "boolean", default: false },
+    "fallback-school": { type: "string" },
+    "dry-run": { type: "boolean", default: false },
+    json: { type: "boolean", default: false },
   }).values;
+}
+
+function agentTokenOf(
+  options: { readonly token?: string | undefined; readonly "token-file"?: string | undefined },
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const file = options["token-file"];
+  if (file === undefined) {
+    return options.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
+  }
+  if (options.token !== undefined) {
+    throw new UsageError("Use either --token-file or --token");
+  }
+  return readKeyFile("--token-file", file);
 }
 
 export async function runCli(
   argv: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<number> {
+  try {
+    return await runCommand(argv, env);
+  } catch (err: unknown) {
+    if (!(err instanceof UsageError)) {
+      throw err;
+    }
+    process.stderr.write(`[oide ${argv[0]}] ${redactToken(err.message)}\n`);
+    printUsage();
+    return 1;
+  }
+}
+
+async function runCommand(
+  argv: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<number> {
   const [command, ...rest] = argv;
 
+  if (rest.includes("--help") || rest.includes("-h")) {
+    printUsage();
+    return 0;
+  }
+
   if (command === "verify") {
-    const target = rest[0] ?? ".";
+    const target = parseOptions(rest, {}, 1).positionals[0] ?? ".";
     const result = verifyPath(target);
     const out = result.ok ? process.stdout : process.stderr;
     out.write(
@@ -89,18 +116,9 @@ export async function runCli(
   }
 
   if (command === "sync") {
-    let parsed: ReturnType<typeof parseSyncArgs>;
-    try {
-      parsed = parseSyncArgs(rest);
-    } catch (err: unknown) {
-      process.stderr.write(
-        `[oide sync] ${redactToken(err instanceof Error ? err.message : String(err))}\n`,
-      );
-      printUsage();
-      return 1;
-    }
+    const parsed = parseSyncArgs(rest);
     const apiUrl = parsed.api ?? env["OIDE_API_URL"]?.trim();
-    const agentToken = parsed.token ?? env["OIDE_AGENT_TOKEN"]?.trim();
+    const agentToken = agentTokenOf(parsed, env);
 
     const result = await executeCourseSync({
       courseDir: parsed.dir,
@@ -123,7 +141,12 @@ export async function runCli(
     return result.ok ? 0 : 1;
   }
 
+  if (command === "ai-batch") {
+    return runAiBatchCommand(rest, env);
+  }
+
   if (command === "mcp") {
+    parseOptions(rest, {});
     const apiUrl = env["OIDE_API_URL"]?.trim();
     const agentToken = env["OIDE_AGENT_TOKEN"]?.trim();
     if (!apiUrl || !agentToken) {
@@ -138,16 +161,7 @@ export async function runCli(
   }
 
   if (command === "import-legacy-db") {
-    let parsed: ReturnType<typeof parseImportArgs>;
-    try {
-      parsed = parseImportArgs(rest);
-    } catch (err: unknown) {
-      process.stderr.write(
-        `[oide import-legacy-db] ${err instanceof Error ? err.message : String(err)}\n`,
-      );
-      printUsage();
-      return 1;
-    }
+    const parsed = parseImportArgs(rest);
     const dataDir = parsed["data-dir"];
     const targetDataDir = parsed["target-data-dir"];
     const fallbackSchool = parsed["fallback-school"];
@@ -188,10 +202,8 @@ export async function runCli(
   return command === "--help" || command === "-h" ? 0 : 1;
 }
 
-if (
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-) {
+// Also true if started through a symlink, as package managers create them.
+if (import.meta.main) {
   runCli(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;
