@@ -231,12 +231,6 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
   ) {
     return "/app";
   }
-  if (trimmed === "/app") {
-    return "/app";
-  }
-  if (!trimmed.startsWith("/app/")) {
-    return "/app";
-  }
   const queryIdx = trimmed.indexOf("?");
   const hashIdx = trimmed.indexOf("#");
   const cutIdx =
@@ -246,7 +240,10 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
         ? queryIdx
         : hashIdx;
   const pathname = cutIdx >= 0 ? trimmed.slice(0, cutIdx) : trimmed;
-  if (pathname.includes("//")) {
+  if (pathname === "/app") {
+    return trimmed;
+  }
+  if (!pathname.startsWith("/app/") || pathname.includes("//")) {
     return "/app";
   }
   const rawSegments = pathname.slice("/app/".length).split("/");

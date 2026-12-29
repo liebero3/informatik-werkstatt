@@ -161,6 +161,10 @@ import {
   filterCommandPaletteWorkshops,
   filterSidebarWorkshops,
   formatAllowedModulesSummaryDe,
+  formatTopicFocusBlockedNoticeDe,
+  isModuleAllowedInFocus,
+  resolveInitialWorkshopKind,
+  resolvePracticeModuleKind,
   resolveTopicFocus,
   type ResolvedTopicFocus,
   type SessionTopicFocus,
@@ -621,8 +625,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     const { pathname, search } = readAuthHandoff()?.target ?? window.location;
     return parseIdeRoute(pathname, search);
   }, []);
-  const initialWorkshopKind: ModuleKind =
-    initialRoute.kind === "workshop" ? initialRoute.moduleKind : "java";
+  const initialWorkshopKind: ModuleKind = resolveInitialWorkshopKind(initialRoute);
   const initialWorkshopSpec = getDefaultWorkshopSpec(initialWorkshopKind);
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
@@ -1893,6 +1896,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           primaryModule: ws.moduleKind,
           allowedModules: normalizeAllowedModules(ws.moduleKind, ws.allowedModules),
         });
+        setFocusReturnAssignment(null);
+        setFocusNotice(null);
+      } else {
+        setSessionFocus((prev) => (prev?.source === "assignment" ? null : prev));
         setFocusReturnAssignment(null);
         setFocusNotice(null);
       }
@@ -4996,6 +5003,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (isPracticeHidden || parsonsHandoffInFlightRef.current) {
         return;
       }
+      if (!isModuleAllowedInFocus("java", topicFocusRef.current)) {
+        setPendingParsonsHandoff(null);
+        setFocusNotice(formatTopicFocusBlockedNoticeDe(topicFocusRef.current, "java"));
+        return;
+      }
       parsonsHandoffInFlightRef.current = true;
       try {
         // Preserve current course workspace completely untouched (#98):
@@ -5139,7 +5151,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           );
         }
 
-        const entry = practiceCatalog.getWorkshopPracticeEntry(moduleKind, profile);
+        const practiceModuleKind = resolvePracticeModuleKind(moduleKind, topicFocus);
+        const entry = practiceCatalog.getWorkshopPracticeEntry(practiceModuleKind, profile);
         const profileLabels = practiceCatalog.PROFILE_PRACTICE_LABELS[profile];
         const hasLockedPrediction =
           primmSavedPrediction !== null && primmSavedPrediction.trim().length > 0;
@@ -5355,7 +5368,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
             {entry.parsons !== undefined ? (
               <ParsonsWidget
-                key={`parsons:${moduleKind}:${profile}`}
+                key={`parsons:${practiceModuleKind}:${profile}`}
                 titleDe={entry.parsons.titleDe}
                 blocks={entry.parsons.blocks}
                 initialOrder={entry.parsons.initialOrder}
@@ -5363,10 +5376,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 onSolved={() => {
                   setConsoleOutput(entry.parsons!.solvedMessageDe);
                 }}
-                {...(entry.parsons.allowOpenInEditor
+                {...(entry.parsons.allowOpenInEditor &&
+                isModuleAllowedInFocus("java", topicFocus)
                   ? {
                       onOpenInEditor: (code: string) => {
-                        if (isPracticeHidden) {
+                        if (
+                          isPracticeHidden ||
+                          !isModuleAllowedInFocus("java", topicFocusRef.current)
+                        ) {
                           return;
                         }
                         const existingJavaDraft = freeDraftsRef.current.get("java");
@@ -5425,7 +5442,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
             {isCourseAssignment ? null : (
               <TieredHintsPanel
-                key={`hints:${moduleKind}:${profile}`}
+                key={`hints:${practiceModuleKind}:${profile}`}
                 headingDe={entry.hintsHeadingDe}
                 hints={entry.hints}
               />
@@ -5447,6 +5464,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       primmSavedPrediction,
       primmSelfCheckOpen,
       profile,
+      topicFocus,
       workspaceHelp,
     ],
   );

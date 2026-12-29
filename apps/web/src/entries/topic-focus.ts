@@ -11,7 +11,7 @@ import { WORKSHOP_MODULE_KINDS, type IdeRoute } from "./ide-router.js";
  *
  * Security & pedagogical invariants:
  * - Exam Priority Invariant (#112/#212): whenever exam mode or navigation lockdown is active,
- *   exam rules unconditionally take precedence over topic focus.
+ *   exam rules unconditionally take precedence (`source === "exam"`).
  * - Non-Lockdown Invariant (#162): normal topic focus (`assignment` or `direct_link`) ONLY
  *   hides foreign workshops; it NEVER disables Üben, DaZ-Glossar, Partnerarbeit, Verlauf, or Autosave.
  * - Zero Browser Storage: session focus lives strictly in RAM and URL query parameters.
@@ -38,9 +38,8 @@ export interface TopicFocusInput {
 
 export interface ResolvedTopicFocus {
   readonly active: boolean;
+  /** `"exam"` unconditionally represents exam priority (#112/#212). */
   readonly source: TopicFocusSource;
-  /** True whenever exam rules (#112/#212) take unconditional precedence over topic focus. */
-  readonly examTakesPrecedence: boolean;
   readonly primaryModule: ModuleKind | null;
   /** Deduplicated, non-empty list of permitted workshops (all 7 when unfocused). */
   readonly allowedModules: readonly ModuleKind[];
@@ -52,25 +51,38 @@ export interface ResolvedTopicFocus {
   readonly commandPaletteWorkshopModules: readonly ModuleKind[];
   /** Workshops visible on `HomeStartView` ("Direkt in Werkstatt" & "Freie Werkstätten"). */
   readonly homeWorkshopModules: readonly ModuleKind[];
-  /**
-   * True ONLY when `examTakesPrecedence === true`. Normal topic focus never restricts
-   * Üben, Glossar, Partnerarbeit, Verlauf, or Autosave.
-   */
-  readonly restrictsLearningTools: boolean;
 }
 
 export const UNFOCUSED_TOPIC_FOCUS: ResolvedTopicFocus = {
   active: false,
   source: "none",
-  examTakesPrecedence: false,
   primaryModule: null,
   allowedModules: WORKSHOP_MODULE_KINDS,
   showSidebarQuickstart: true,
   sidebarQuickstartModules: WORKSHOP_MODULE_KINDS,
   commandPaletteWorkshopModules: WORKSHOP_MODULE_KINDS,
   homeWorkshopModules: WORKSHOP_MODULE_KINDS,
-  restrictsLearningTools: false,
 };
+
+function buildFocusedState(
+  source: "assignment" | "direct_link",
+  primaryModule: ModuleKind,
+  rawAllowed: readonly ModuleKind[] | undefined,
+  isHomeRoute: boolean,
+): ResolvedTopicFocus {
+  const allowed = normalizeAllowedModules(primaryModule, rawAllowed);
+  const hasMultiple = allowed.length > 1;
+  return {
+    active: true,
+    source,
+    primaryModule,
+    allowedModules: allowed,
+    showSidebarQuickstart: hasMultiple,
+    sidebarQuickstartModules: hasMultiple ? allowed : [],
+    commandPaletteWorkshopModules: isHomeRoute ? allowed : hasMultiple ? allowed : [],
+    homeWorkshopModules: allowed,
+  };
+}
 
 /**
  * Extracts an initial RAM-only `SessionTopicFocus` from a direct-link route (`?focus=1`), or `null`.
@@ -100,8 +112,8 @@ export function extractDirectLinkFocus(route: IdeRoute): SessionTopicFocus | nul
 }
 
 /**
- * Resolves the active topic-focus state across exam mode, course assignments, direct links
- * (`?focus=1`), and ephemeral in-tab session focus.
+ * Resolves the active topic-focus state across exam mode, course assignments, free workspaces,
+ * direct links (`?focus=1`), and ephemeral in-tab session focus.
  */
 export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
   const isExamAuthoritative =
@@ -118,51 +130,35 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
     return {
       active: true,
       source: "exam",
-      examTakesPrecedence: true,
       primaryModule: primary,
       allowedModules: primary !== null ? [primary] : [],
       showSidebarQuickstart: false,
       sidebarQuickstartModules: [],
       commandPaletteWorkshopModules: [],
       homeWorkshopModules: [],
-      restrictsLearningTools: true,
     };
   }
 
-  if (input.activeWorkspace !== null && input.activeWorkspace.assignmentId !== undefined) {
-    const primary = input.activeWorkspace.moduleKind;
-    const allowed = normalizeAllowedModules(primary, input.activeWorkspace.allowedModules);
-    const hasMultiple = allowed.length > 1;
-    return {
-      active: true,
-      source: "assignment",
-      examTakesPrecedence: false,
-      primaryModule: primary,
-      allowedModules: allowed,
-      showSidebarQuickstart: hasMultiple,
-      sidebarQuickstartModules: hasMultiple ? allowed : [],
-      commandPaletteWorkshopModules: hasMultiple ? allowed : [],
-      homeWorkshopModules: allowed,
-      restrictsLearningTools: false,
-    };
+  if (input.activeWorkspace !== null) {
+    if (input.activeWorkspace.assignmentId !== undefined) {
+      return buildFocusedState(
+        "assignment",
+        input.activeWorkspace.moduleKind,
+        input.activeWorkspace.allowedModules,
+        false,
+      );
+    }
+    // Free saved workspaces without a course assignment never inherit a stale session focus.
+    return UNFOCUSED_TOPIC_FOCUS;
   }
 
   if (input.route.kind === "workshop" && input.route.focus === true) {
-    const primary = input.route.moduleKind;
-    const allowed = normalizeAllowedModules(primary, input.route.allowedModules);
-    const hasMultiple = allowed.length > 1;
-    return {
-      active: true,
-      source: "direct_link",
-      examTakesPrecedence: false,
-      primaryModule: primary,
-      allowedModules: allowed,
-      showSidebarQuickstart: hasMultiple,
-      sidebarQuickstartModules: hasMultiple ? allowed : [],
-      commandPaletteWorkshopModules: hasMultiple ? allowed : [],
-      homeWorkshopModules: allowed,
-      restrictsLearningTools: false,
-    };
+    return buildFocusedState(
+      "direct_link",
+      input.route.moduleKind,
+      input.route.allowedModules,
+      false,
+    );
   }
 
   if (
@@ -171,21 +167,12 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
     input.route.focusModules !== undefined &&
     input.route.focusModules.length > 0
   ) {
-    const primary = input.route.focusModules[0]!;
-    const allowed = normalizeAllowedModules(primary, input.route.focusModules);
-    const hasMultiple = allowed.length > 1;
-    return {
-      active: true,
-      source: "direct_link",
-      examTakesPrecedence: false,
-      primaryModule: primary,
-      allowedModules: allowed,
-      showSidebarQuickstart: hasMultiple,
-      sidebarQuickstartModules: hasMultiple ? allowed : [],
-      commandPaletteWorkshopModules: allowed,
-      homeWorkshopModules: allowed,
-      restrictsLearningTools: false,
-    };
+    return buildFocusedState(
+      "direct_link",
+      input.route.focusModules[0]!,
+      input.route.focusModules,
+      true,
+    );
   }
 
   if (
@@ -193,22 +180,12 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
     input.sessionFocus !== null &&
     input.sessionFocus.allowedModules.length > 0
   ) {
-    const primary = input.sessionFocus.primaryModule;
-    const allowed = normalizeAllowedModules(primary, input.sessionFocus.allowedModules);
-    const hasMultiple = allowed.length > 1;
-    return {
-      active: true,
-      source: input.sessionFocus.source,
-      examTakesPrecedence: false,
-      primaryModule: primary,
-      allowedModules: allowed,
-      showSidebarQuickstart: hasMultiple,
-      sidebarQuickstartModules: hasMultiple ? allowed : [],
-      commandPaletteWorkshopModules:
-        input.route.kind === "home" ? allowed : hasMultiple ? allowed : [],
-      homeWorkshopModules: allowed,
-      restrictsLearningTools: false,
-    };
+    return buildFocusedState(
+      input.sessionFocus.source,
+      input.sessionFocus.primaryModule,
+      input.sessionFocus.allowedModules,
+      input.route.kind === "home",
+    );
   }
 
   return UNFOCUSED_TOPIC_FOCUS;
@@ -222,6 +199,39 @@ export function isModuleAllowedInFocus(
     return true;
   }
   return focus.allowedModules.includes(moduleKind);
+}
+
+/**
+ * Derives the initial workshop module for `IdeApp` from the parsed startup route so a focused
+ * non-Java start page (e.g. `/app?focus=1&allow=sql`) never initializes to `"java"` (#162).
+ */
+export function resolveInitialWorkshopKind(route: IdeRoute): ModuleKind {
+  if (route.kind === "workshop") {
+    return route.moduleKind;
+  }
+  if (
+    route.kind === "home" &&
+    route.focus === true &&
+    route.focusModules !== undefined &&
+    route.focusModules.length > 0
+  ) {
+    return route.focusModules[0]!;
+  }
+  return "java";
+}
+
+/**
+ * Resolves the workshop module for practice exercises (PRIMM & Parsons) so a focused
+ * non-Java route (e.g. `/app?focus=1&allow=sql`) never falls back to foreign Java practice (#162).
+ */
+export function resolvePracticeModuleKind(
+  currentModuleKind: ModuleKind,
+  focus: ResolvedTopicFocus,
+): ModuleKind {
+  if (focus.active && !isModuleAllowedInFocus(currentModuleKind, focus)) {
+    return focus.primaryModule ?? focus.allowedModules[0] ?? currentModuleKind;
+  }
+  return currentModuleKind;
 }
 
 /**
@@ -319,10 +329,13 @@ export function buildRouteWithTopicFocus(
     };
   }
   if (target.kind === "home" && focus.source === "direct_link" && focus.allowedModules.length > 0) {
+    const canonicalModules = WORKSHOP_MODULE_KINDS.filter((kind) =>
+      focus.allowedModules.includes(kind),
+    );
     return {
       kind: "home",
       focus: true,
-      focusModules: focus.allowedModules,
+      focusModules: canonicalModules,
     };
   }
   return target;

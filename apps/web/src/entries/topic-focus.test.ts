@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ModuleKind } from "@oide/contracts";
 import { resolveEffectiveUiConfig } from "@oide/ui";
-import { WORKSHOP_MODULE_KINDS, formatIdeRoute, type IdeRoute } from "./ide-router.js";
+import {
+  WORKSHOP_MODULE_KINDS,
+  formatIdeRoute,
+  ideRoutesEqual,
+  parseIdeRoute,
+  type IdeRoute,
+} from "./ide-router.js";
 import {
   buildRouteWithTopicFocus,
   evaluateFocusedRouteNavigation,
@@ -12,6 +18,8 @@ import {
   formatAllowedModulesSummaryDe,
   formatTopicFocusBlockedNoticeDe,
   isModuleAllowedInFocus,
+  resolveInitialWorkshopKind,
+  resolvePracticeModuleKind,
   resolveTopicFocus,
   type SessionTopicFocus,
 } from "./topic-focus.js";
@@ -28,22 +36,44 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     });
     expect(focusHome.active).toBe(false);
     expect(focusHome.source).toBe("none");
-    expect(focusHome.examTakesPrecedence).toBe(false);
-    expect(focusHome.restrictsLearningTools).toBe(false);
     expect(focusHome.showSidebarQuickstart).toBe(true);
     expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, focusHome)).toHaveLength(7);
     expect(filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, focusHome)).toHaveLength(7);
     expect(filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, focusHome)).toHaveLength(7);
 
-    // Free saved workspace (without course assignmentId) stays unfocused too
+    // Free saved workspace (without course assignmentId) stays unfocused even if a stale sessionFocus exists
+    const staleAssignmentFocus: SessionTopicFocus = {
+      source: "assignment",
+      primaryModule: "java",
+      allowedModules: ["java"],
+    };
     const focusFreeWs = resolveTopicFocus({
       examMode: false,
       navigationLocked: false,
       activeWorkspace: { moduleKind: "python" },
       route: { kind: "workspace", workspaceId: "ws_1" },
+      sessionFocus: staleAssignmentFocus,
     });
     expect(focusFreeWs.active).toBe(false);
+    expect(focusFreeWs.source).toBe("none");
     expect(focusFreeWs.showSidebarQuickstart).toBe(true);
+    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, focusFreeWs)).toHaveLength(7);
+
+    const staleDirectLinkFocus: SessionTopicFocus = {
+      source: "direct_link",
+      primaryModule: "sql",
+      allowedModules: ["sql"],
+    };
+    const focusFreeWsAfterDirectLink = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: { moduleKind: "python" },
+      route: { kind: "workspace", workspaceId: "ws_2" },
+      sessionFocus: staleDirectLinkFocus,
+    });
+    expect(focusFreeWsAfterDirectLink.active).toBe(false);
+    expect(focusFreeWsAfterDirectLink.source).toBe("none");
+    expect(focusFreeWsAfterDirectLink.showSidebarQuickstart).toBe(true);
   });
 
   it("defaults every course assignment to its own workshop only WITHOUT triggering exam lockdown", () => {
@@ -64,8 +94,6 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
 
     expect(focus.active).toBe(true);
     expect(focus.source).toBe("assignment");
-    expect(focus.examTakesPrecedence).toBe(false);
-    expect(focus.restrictsLearningTools).toBe(false);
     expect(focus.primaryModule).toBe("java");
     expect(focus.allowedModules).toEqual(["java"]);
 
@@ -124,7 +152,6 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
       "java",
       "sql",
     ]);
-    expect(focus.restrictsLearningTools).toBe(false);
     expect(formatAllowedModulesSummaryDe(focus.allowedModules)).toBe("Java 21 + SQL");
   });
 
@@ -139,8 +166,6 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
 
     expect(sqlFocus.active).toBe(true);
     expect(sqlFocus.source).toBe("direct_link");
-    expect(sqlFocus.examTakesPrecedence).toBe(false);
-    expect(sqlFocus.restrictsLearningTools).toBe(false);
     expect(sqlFocus.allowedModules).toEqual(["sql"]);
     expect(sqlFocus.showSidebarQuickstart).toBe(false);
     expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, sqlFocus)).toEqual([]);
@@ -192,8 +217,6 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
 
     expect(examOverAssignment.active).toBe(true);
     expect(examOverAssignment.source).toBe("exam");
-    expect(examOverAssignment.examTakesPrecedence).toBe(true);
-    expect(examOverAssignment.restrictsLearningTools).toBe(true);
     expect(examOverAssignment.allowedModules).toEqual(["java"]);
     expect(examOverAssignment.showSidebarQuickstart).toBe(false);
     expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, examOverAssignment)).toEqual([]);
@@ -208,7 +231,6 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
       route: { kind: "workshop", moduleKind: "java", focus: true, allowedModules: ["java", "sql"] },
     });
     expect(examOverDirectLink.source).toBe("exam");
-    expect(examOverDirectLink.examTakesPrecedence).toBe(true);
     expect(examOverDirectLink.allowedModules).toEqual(["java"]);
     expect(examOverDirectLink.commandPaletteWorkshopModules).toEqual([]);
     expect(examOverDirectLink.homeWorkshopModules).toEqual([]);
@@ -280,6 +302,77 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     if (!toWeb.allowed) {
       expect(toWeb.noticeDe).toContain("Java 21 und SQL");
     }
+
+    // Navigating to Startseite from /app/werkstatt/sql?focus=1&allow=java emits canonical module order
+    // so route formatting and parsing round-trip cleanly (ideRoutesEqual holds).
+    const sqlJavaRoute: IdeRoute = {
+      kind: "workshop",
+      moduleKind: "sql",
+      focus: true,
+      allowedModules: ["sql", "java"],
+    };
+    const sqlJavaFocus = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: sqlJavaRoute,
+    });
+    const toHomeFromSqlJava = evaluateFocusedRouteNavigation(
+      { kind: "home" },
+      sqlJavaFocus,
+      sqlJavaRoute,
+    );
+    expect(toHomeFromSqlJava).toEqual({
+      allowed: true,
+      route: { kind: "home", focus: true, focusModules: ["java", "sql"] },
+    });
+    if (toHomeFromSqlJava.allowed) {
+      const roundTripped = parseIdeRoute(formatIdeRoute(toHomeFromSqlJava.route));
+      expect(roundTripped).toEqual(toHomeFromSqlJava.route);
+      expect(ideRoutesEqual(toHomeFromSqlJava.route, roundTripped)).toBe(true);
+    }
+  });
+
+  it("aligns initial workshop and practice exercises to the focused module and guards Java Parsons handoff (#162)", () => {
+    const focusedSqlHomeRoute: IdeRoute = { kind: "home", focus: true, focusModules: ["sql"] };
+    expect(resolveInitialWorkshopKind(focusedSqlHomeRoute)).toBe("sql");
+    expect(resolveInitialWorkshopKind({ kind: "workshop", moduleKind: "python", focus: true })).toBe(
+      "python",
+    );
+    expect(resolveInitialWorkshopKind({ kind: "home" })).toBe("java");
+
+    const focusedSqlHome = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: focusedSqlHomeRoute,
+    });
+
+    // Even if current moduleKind state is still "java", practice resolves to "sql"
+    expect(resolvePracticeModuleKind("java", focusedSqlHome)).toBe("sql");
+    expect(isModuleAllowedInFocus("java", focusedSqlHome)).toBe(false);
+    expect(isModuleAllowedInFocus("sql", focusedSqlHome)).toBe(true);
+
+    // Multi-module focus (Java + SQL) keeps whichever allowed workshop is currently selected
+    const focusedJavaSql = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: { kind: "home", focus: true, focusModules: ["java", "sql"] },
+    });
+    expect(resolvePracticeModuleKind("sql", focusedJavaSql)).toBe("sql");
+    expect(resolvePracticeModuleKind("java", focusedJavaSql)).toBe("java");
+    expect(resolvePracticeModuleKind("python", focusedJavaSql)).toBe("java");
+
+    // Unfocused mode preserves the active workshop unchanged
+    const unfocused = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: { kind: "home" },
+    });
+    expect(resolvePracticeModuleKind("java", unfocused)).toBe("java");
+    expect(resolvePracticeModuleKind("python", unfocused)).toBe("python");
   });
 
   it("keeps Home URL clean (/app) for course-assignment session focus while hiding foreign workshops on HomeStartView", () => {

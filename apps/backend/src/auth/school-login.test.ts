@@ -149,7 +149,13 @@ describe("school login", () => {
 
   it("returns to the page it was started from and stays signed in with a cookie", async () => {
     const browser = (await open()).makeBrowser();
-    for (const target of ["/cockpit", "/app/kurs/q1/listen", "/app/workspace/7?collab=help"]) {
+    for (const target of [
+      "/cockpit",
+      "/app?focus=1&allow=sql",
+      "/app/werkstatt/sql?focus=1",
+      "/app/kurs/q1/listen",
+      "/app/workspace/7?collab=help",
+    ]) {
       const done = await browser.logIn(`redirectTo=${encodeURIComponent(target)}`);
       expect(done.status).toBe(303);
       expect(done.location).toBe(target);
@@ -200,6 +206,14 @@ describe("school login", () => {
     const inApp = await app.logIn("redirectTo=/app/kurs/q1/listen&mode=bearer");
     expect(inApp.location).toMatch(/^\/app\/dock-handoff#code=/);
     expect(fragmentOf(inApp.location).get("next")).toBe("/app/kurs/q1/listen");
+    expect(app.jar.size).toBe(0);
+
+    // Focused home links keep their ?focus=1&allow=... query parameters across bearer handoff (#162).
+    const focusedHome = await app.logIn(
+      `redirectTo=${encodeURIComponent("/app?focus=1&allow=sql")}&mode=bearer`,
+    );
+    expect(focusedHome.location).toMatch(/^\/app\/dock-handoff#code=/);
+    expect(fragmentOf(focusedHome.location).get("next")).toBe("/app?focus=1&allow=sql");
     expect(app.jar.size).toBe(0);
 
     // A page that needs its account back has the sign-on server ask, but still stays signed in.
@@ -309,6 +323,10 @@ describe("school login", () => {
       `redirectTo=${encodeURIComponent("/app/werkstatt/java#code=foreign")}`,
     );
     expect(planted.location).toBe("/app/werkstatt/java");
+    const plantedFocusedHome = await browser.logIn(
+      `redirectTo=${encodeURIComponent("/app?focus=1&allow=sql#code=foreign")}`,
+    );
+    expect(plantedFocusedHome.location).toBe("/app?focus=1&allow=sql");
   });
 
   it("returns with a reason instead of raw JSON when the login fails", async () => {

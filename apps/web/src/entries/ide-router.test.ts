@@ -214,10 +214,20 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
       ideRoutesEqual(javaSqlFocus, { kind: "workshop", moduleKind: "java", focus: true }),
     ).toBe(false);
 
-    // Login return path and auth handoff query preservation keep ?focus=1 intact
+    // Login return path and auth handoff query preservation keep ?focus=1 intact (including /app?focus=1)
+    expect(sanitizeAppReturnPath("/app?focus=1&allow=sql")).toBe("/app?focus=1&allow=sql");
+    expect(sanitizeAppReturnPath("/app?focus=1&allow=java,sql")).toBe(
+      "/app?focus=1&allow=java,sql",
+    );
     expect(sanitizeAppReturnPath("/app/werkstatt/sql?focus=1")).toBe("/app/werkstatt/sql?focus=1");
+    expect(sanitizeAppReturnPath("/app-evil?focus=1")).toBe("/app");
+    expect(sanitizeAppReturnPath("//evil.example/app?focus=1")).toBe("/app");
+    expect(sanitizeAppReturnPath("/app/..%2Fcockpit?focus=1")).toBe("/app");
     expect(
       preserveAuthHandoffQuery("/app/werkstatt/sql?focus=1", "?code=abc&state=xyz"),
     ).toBe("/app/werkstatt/sql?focus=1&code=abc&state=xyz");
+    expect(
+      preserveAuthHandoffQuery("/app?focus=1&allow=sql", "?code=abc&state=xyz"),
+    ).toBe("/app?focus=1&allow=sql&code=abc&state=xyz");
   });
 });
