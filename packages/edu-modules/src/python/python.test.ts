@@ -1355,11 +1355,25 @@ print(
     expect(res.diagnostics).toEqual([]);
     expect(res.stdout.trim()).toBe("True True True True True True True");
 
-    for (const expr of ["random.randint(6, 1)", "random.randint(-1, -6)"]) {
+    for (const expr of [
+      "random.randint(6, 1)",
+      "random.randint(-1, -6)",
+      "random.randint(0, int(1e308 * 10))",
+      "random.randint(int(-1e308 * 10), 0)",
+      "random.randint(int((1e308 * 10) - (1e308 * 10)), 5)",
+    ]) {
       const err = runPython(`import random\n${expr}`);
       expect(err.exitStatus, expr).toBe("runtime_error");
       expect(err.diagnostics[0]?.messageDe, expr).toContain("ValueError");
     }
+    const bigSpan = runPython(`
+import random
+random.seed(17)
+xs = [random.randint(-4503599627370498, 4503599627370497) for _ in range(100)]
+print(min(xs) >= -4503599627370498 and max(xs) <= 4503599627370497 and min(xs) < 0 and max(xs) > 0)
+`);
+    expect(bigSpan.diagnostics).toEqual([]);
+    expect(bigSpan.stdout.trim()).toBe("True");
     for (const expr of [
       "random.randint(1.0, 6)",
       "random.randint(1, 6.0)",
@@ -1388,6 +1402,7 @@ r_neg_step = [random.randrange(10, 0, -2) for _ in range(120)]
 r_neg_bounds = [random.randrange(-2, -10, -3) for _ in range(120)]
 r_none_stop = random.randrange(10, None)
 r_none_step1 = random.randrange(10, None, 1)
+r_step_true_with_stop = random.randrange(1, 5, True)
 r_kw = random.randrange(start=2, stop=10, step=2)
 r_big = [random.randrange(0, 2 ** 53 + 2, 2) for _ in range(40)]
 
@@ -1399,13 +1414,40 @@ print(
     min(r_odd_stop) == 0 and max(r_odd_stop) == 10 and len([x for x in r_odd_stop if x not in [0, 2, 4, 6, 8, 10]]) == 0,
     min(r_neg_step) == 2 and max(r_neg_step) == 10 and len([x for x in r_neg_step if x not in [10, 8, 6, 4, 2]]) == 0,
     min(r_neg_bounds) == -8 and max(r_neg_bounds) == -2 and len([x for x in r_neg_bounds if x not in [-2, -5, -8]]) == 0,
-    0 <= r_none_stop < 10 and 0 <= r_none_step1 < 10,
+    0 <= r_none_stop < 10 and 0 <= r_none_step1 < 10 and 1 <= r_step_true_with_stop < 5,
     r_kw in [2, 4, 6, 8],
     min(r_big) >= 0 and max(r_big) < 2 ** 53 + 2 and len([x for x in r_big if x % 2 != 0]) == 0,
 )
 `);
     expect(res.diagnostics).toEqual([]);
     expect(res.stdout.trim()).toBe("True True True True True True True True True True");
+
+    // Exact BigInt regression checks for safe-integer ranges whose span exceeds MAX_SAFE_INTEGER
+    const largeGrid = runPython(`
+import random
+random.seed(42)
+
+grid1_expected = [-4503599627370498, -2702159776422299, -900719925474100, 900719925474099, 2702159776422298]
+g1 = [random.randrange(-4503599627370498, 4503599627370497, 1801439850948199) for _ in range(150)]
+
+grid2_expected = [-4503599627370498, -2702159776422299, -900719925474100, 900719925474099, 2702159776422298, 4503599627370497]
+g2 = [random.randrange(-4503599627370498, 4503599627370498, 1801439850948199) for _ in range(200)]
+
+grid3_expected = [-4503599627370498, -1501199875790167, 1501199875790164, 4503599627370495]
+g3 = [random.randrange(-4503599627370498, 4503599627370498, 3002399751580331) for _ in range(150)]
+
+grid4_expected = [4503599627370498, 2702159776422299, 900719925474100, -900719925474099, -2702159776422298, -4503599627370497]
+g4 = [random.randrange(4503599627370498, -4503599627370498, -1801439850948199) for _ in range(200)]
+
+print(
+    len([x for x in g1 if x not in grid1_expected]) == 0 and max(g1) == 2702159776422298,
+    len([x for x in g2 if x not in grid2_expected]) == 0 and max(g2) == 4503599627370497 and (4503599627370498 not in g2),
+    len([x for x in g3 if x not in grid3_expected]) == 0 and max(g3) == 4503599627370495,
+    len([x for x in g4 if x not in grid4_expected]) == 0 and min(g4) == -4503599627370497 and (-4503599627370498 not in g4),
+)
+`);
+    expect(largeGrid.diagnostics).toEqual([]);
+    expect(largeGrid.stdout.trim()).toBe("True True True True");
 
     for (const expr of [
       "random.randrange(0)",
@@ -1416,6 +1458,11 @@ print(
       "random.randrange(0, 10, -1)",
       "random.randrange(10, 0, 1)",
       "random.randrange(1, 5, False)",
+      "random.randrange(int(1e308 * 10))",
+      "random.randrange(0, int(1e308 * 10))",
+      "random.randrange(int(-1e308 * 10), 10)",
+      "random.randrange(0, 10, int(1e308 * 10))",
+      "random.randrange(0, 10, int((1e308 * 10) - (1e308 * 10)))",
     ]) {
       const err = runPython(`import random\n${expr}`);
       expect(err.exitStatus, expr).toBe("runtime_error");
@@ -1428,6 +1475,9 @@ print(
       "random.randrange(10, None, 2)",
       "random.randrange(10, step=2)",
       "random.randrange(10, None, 1.0)",
+      "random.randrange(10, None, True)",
+      "random.randrange(10, step=True)",
+      "random.randrange(10, None, None)",
       "random.randrange(1, 5, None)",
       'random.randrange("5")',
     ]) {

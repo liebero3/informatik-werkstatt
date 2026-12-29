@@ -356,9 +356,17 @@ function toOptionalIndex(v: PyValue | undefined, line: number, context: string):
   return v === undefined || v.kind === "none" ? undefined : toIndex(v, line, context);
 }
 
-/** Whole number for `random` functions: rejects floats (even `1.0`) with a TypeError diagnostic. */
+/** Whole number for `random` functions: rejects floats (even `1.0`) and non-finite ints. */
 function toRandomInt(v: PyValue, line: number, context: string): number {
-  if (v.kind === "int") return v.value;
+  if (v.kind === "int") {
+    if (!Number.isFinite(v.value) || !Number.isInteger(v.value)) {
+      throw new PyRuntimeError(
+        `${context} muss eine endliche ganze Zahl sein (ValueError).`,
+        line,
+      );
+    }
+    return v.value;
+  }
   if (v.kind === "bool") return v.value ? 1 : 0;
   if (v.kind === "float") {
     throw new PyRuntimeError(
@@ -2815,11 +2823,22 @@ class PythonVm {
     if (count <= 0x100000000) {
       return this.prng.nextInt(0, count - 1);
     }
-    // Combine two 32-bit Mulberry32 draws into a 53-bit uniform float in [0, 1).
-    const hi = this.prng.nextUint32() >>> 5;
-    const lo = this.prng.nextUint32() >>> 6;
-    const u53 = (hi * 67108864 + lo) / 9007199254740992;
-    return Math.min(count - 1, Math.floor(u53 * count));
+    return Number(this.randBelowBigInt(BigInt(Math.trunc(count)), line));
+  }
+
+  private randBelowBigInt(count: bigint, line: number): bigint {
+    if (count <= 0n) {
+      throw new PyRuntimeError("random: Ungültiger Zahlenbereich (ValueError).", line);
+    }
+    if (count === 1n) return 0n;
+    if (count <= 0x100000000n) {
+      return BigInt(this.prng.nextInt(0, Number(count) - 1));
+    }
+    // Combine two 32-bit Mulberry32 draws into an exact 53-bit uniform integer in [0, 2^53).
+    const hi = BigInt(this.prng.nextUint32() >>> 5);
+    const lo = BigInt(this.prng.nextUint32() >>> 6);
+    const u53 = (hi << 26n) | lo;
+    return (u53 * count) >> 53n;
   }
 
   private createRandomModule(): PyValue {
@@ -2873,10 +2892,11 @@ class PythonVm {
         );
       }
       const span = b - a + 1;
-      if (!Number.isFinite(span)) {
-        throw new PyRuntimeError("random.randint(): Zahlenbereich ist zu groß (ValueError).", line);
+      if (Number.isSafeInteger(a) && Number.isSafeInteger(b) && Number.isSafeInteger(span)) {
+        return pyInt(a + this.randBelow(span, line));
       }
-      return pyInt(Math.min(b, a + this.randBelow(span, line)));
+      const exactSpan = BigInt(b) - BigInt(a) + 1n;
+      return pyInt(Number(BigInt(a) + this.randBelowBigInt(exactSpan, line)));
     });
 
     def("randrange", takes(1, 3, { start: 0, stop: 1, step: 2 }), (args, _k, _vm, line) => {
@@ -2884,16 +2904,12 @@ class PythonVm {
       const stopArg = args[1];
       const stepArg = args[2];
       if (stopArg === undefined || stopArg.kind === "none") {
-        if (stepArg !== undefined) {
-          const isDefaultOne =
-            (stepArg.kind === "int" && stepArg.value === 1) ||
-            (stepArg.kind === "bool" && stepArg.value === true);
-          if (!isDefaultOne) {
-            throw new PyRuntimeError(
-              "random.randrange(): Endwert fehlt bei angegebener Schrittweite (TypeError).",
-              line,
-            );
-          }
+        // Match CPython sentinel identity: accept omitted step or exact int `1`, reject `True` / `1.0` / other values.
+        if (stepArg !== undefined && !(stepArg.kind === "int" && stepArg.value === 1)) {
+          throw new PyRuntimeError(
+            "random.randrange(): Endwert fehlt bei angegebener Schrittweite (TypeError).",
+            line,
+          );
         }
         if (start <= 0) {
           throw new PyRuntimeError(
@@ -2901,7 +2917,11 @@ class PythonVm {
             line,
           );
         }
-        return pyInt(this.randBelow(start, line));
+        return pyInt(
+          Number.isSafeInteger(start)
+            ? this.randBelow(start, line)
+            : Number(this.randBelowBigInt(BigInt(start), line)),
+        );
       }
 
       const stop = toRandomInt(stopArg, line, "random.randrange() Endwert");
@@ -2920,17 +2940,24 @@ class PythonVm {
           line,
         );
       }
-      if (!Number.isFinite(width)) {
-        throw new PyRuntimeError(
-          "random.randrange(): Zahlenbereich ist zu groß (ValueError).",
-          line,
-        );
+      if (
+        Number.isSafeInteger(start) &&
+        Number.isSafeInteger(stop) &&
+        Number.isSafeInteger(step) &&
+        Number.isSafeInteger(width)
+      ) {
+        const absStep = Math.abs(step);
+        const count = Math.floor((width - 1) / absStep) + 1;
+        return pyInt(start + this.randBelow(count, line) * step);
       }
-      const absStep = Math.abs(step);
-      const count = Number.isSafeInteger(width)
-        ? Math.floor((width - 1) / absStep) + 1
-        : Number((BigInt(width) - 1n) / BigInt(absStep) + 1n);
-      return pyInt(start + this.randBelow(count, line) * step);
+      const bigStart = BigInt(start);
+      const bigStop = BigInt(stop);
+      const bigStep = BigInt(step);
+      const exactWidth = bigStep > 0n ? bigStop - bigStart : bigStart - bigStop;
+      const absStep = bigStep > 0n ? bigStep : -bigStep;
+      const exactCount = (exactWidth - 1n) / absStep + 1n;
+      const idx = this.randBelowBigInt(exactCount, line);
+      return pyInt(Number(bigStart + idx * bigStep));
     });
 
     def("choice", takes(1, 1, { seq: 0 }), (args, _k, vm, line) => {
