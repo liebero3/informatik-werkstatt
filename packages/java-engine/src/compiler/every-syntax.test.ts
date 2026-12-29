@@ -180,7 +180,7 @@ const PROGRAMS: Record<keyof typeof SyntaxKind, Program> = {
     prints: "BA",
   },
   ClassLiteralExpr: { statements: "System.out.println(String.class); // !", rejected: notSupported("'.class'") },
-  ErrorNode: { statements: "int x = ; // !", rejected: "Syntaxfehler: einen Ausdruck erwartet." },
+  ErrorNode: { statements: "int x = ; // !", rejected: "Syntaxfehler: Java erwartet hier einen Ausdruck." },
 };
 
 /** Forms the workshop cannot run although other programs with the same kind of node work. */
@@ -300,7 +300,7 @@ const INCOMPLETE_PROGRAMS: Record<string, Program> = {
     statements: "++Math.abs(1); // !",
     rejected: "Diese Stelle kann keinen neuen Wert bekommen.",
   },
-  "a value as a statement": { statements: "int x = 1; x + 1; // !", rejected: "Das ist ein Wert, aber keine Anweisung." },
+  "a value as a statement": { statements: "int x = 1; x + 1; // !", rejected: "Das ist keine Anweisung." },
   "a variable behind case": {
     statements: "int x = 1;\nswitch (1) {\ncase x: // !\n}",
     rejected: "Hinter 'case' muss ein fester Wert stehen.",
@@ -459,7 +459,7 @@ const INCOMPLETE_PROGRAMS: Record<string, Program> = {
   "one > too many": {
     declarations: "class Box<T> { }",
     statements: "Box<String> b = new Box<String>>(); // !",
-    rejected: "Syntaxfehler: weniger `>` erwartet.",
+    rejected: "Syntaxfehler: Java erwartet hier weniger `>`.",
   },
   "another value for a final variable behind instanceof": {
     statements: "Object o = 5;\nif (o instanceof final Integer n) n = 4; // !",
