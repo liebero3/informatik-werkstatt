@@ -521,6 +521,26 @@ describe("plenum drafts in the cockpit", () => {
     expect((await readPlenum()).examLocked).toBe(true);
   });
 
+  it("offers no exam work, not even after the exam, like the beamer itself", async () => {
+    await savePlenumDraft();
+    const summarise = async () => {
+      const { examLocked, drafts } = await readPlenum();
+      const [cluster] = drafts[0]!.clusters;
+      return [examLocked, drafts[0]!.solutions.length, cluster!.count, cluster!.solutions.length];
+    };
+    const examId = startExam();
+    run("UPDATE exams SET state = 'archived' WHERE id = ?", examId);
+    expect(await summarise()).toEqual([false, 2, 2, 2]);
+    run(
+      `UPDATE workspaces SET exam_attempt_id = ? WHERE id = ?`,
+      run("INSERT INTO exam_attempts (exam_id, user_id) VALUES (?, ?)", examId, anna.userId),
+      anna.workspaceId,
+    );
+    expect(await summarise()).toEqual([false, 1, 2, 1]);
+    run("UPDATE assignments SET preset = 'exam', visibility = 'archived' WHERE id = ?", assignmentId);
+    expect(await summarise()).toEqual([false, 0, 2, 0]);
+  });
+
   it("keeps a draft in use and an archived one", async () => {
     await savePlenumDraft();
     const [draft] = (await readPlenum()).drafts;

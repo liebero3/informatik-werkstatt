@@ -545,7 +545,9 @@ function AiDraftsReview({
         </div>
       ) : null}
 
-      {editing !== null && edited.length === 0 && (data !== null || !busy) ? (
+      {editing !== null && edited.length === 0 &&
+      // Not while the hints are still on their way.
+      (data !== null || sessionExpired || message?.failed === true) ? (
         <section
           class="oide-ctrl-ai-editor"
           aria-label="Nicht gespeicherter Text"

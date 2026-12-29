@@ -390,8 +390,17 @@ test("Ein angefangener Text überlebt jeden Wechsel und eine neue Anmeldung, abe
   await expect(text).toHaveCount(0);
   await expect(unsaved.getByRole("button")).toHaveCount(1);
   await assertNoHorizontalOverflow(page, "Nicht gespeicherte Texte");
+  // While its hints are still on their way, the text does not count as lost, not even for a frame.
+  await page.evaluate(() => {
+    new MutationObserver(() => {
+      if (document.querySelector('[aria-label="Nicht gespeicherter Text"]') !== null) {
+        document.documentElement.dataset["textSeemedLost"] = "yes";
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
   await unsaved.getByRole("button").click();
   await expect(text).toHaveValue("Nur halb fertig");
+  await expect(page.locator("html")).not.toHaveAttribute("data-text-seemed-lost");
   await expect(benTick).not.toBeChecked();
   await expect(unsaved).toHaveCount(0);
 

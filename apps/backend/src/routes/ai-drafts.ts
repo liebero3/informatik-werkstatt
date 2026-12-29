@@ -33,6 +33,7 @@ import {
   type AssignmentAccessRow,
 } from "./agent.js";
 import { canManageCourse } from "../courses/assignment-access.js";
+import { NOT_EXAM_WORK } from "./beamer.js";
 
 const CONTEXT_LINES = 2;
 const MAX_CODE_LINES = 16;
@@ -314,14 +315,15 @@ function readPlenumDrafts(
     (
       db
         .prepare(
-          `SELECT w.id, w.owner_id, w.showcase_opt_out
+          `SELECT w.id, w.owner_id,
+                  (w.showcase_opt_out = 0 AND ${NOT_EXAM_WORK}) AS may_show
              FROM workspaces w
             WHERE w.assignment_id = ? AND NOT ${AI_OPT_OUT_SQL}`,
         )
-        .all(assignment.id) as { id: number; owner_id: number; showcase_opt_out: number }[]
+        .all(assignment.id) as { id: number; owner_id: number; may_show: number }[]
     ).map((workspace) => [workspace.id, workspace]),
   );
-  const canShow = (id: number) => !examLocked && workspaces.get(id)?.showcase_opt_out === 0;
+  const canShow = (id: number) => !examLocked && workspaces.get(id)?.may_show === 1;
 
   const drafts = readBriefings(db, assignment.id).map((briefing): PlenumDraft => {
     const { key_salt_hex: salt, public_id: publicId } = briefing;

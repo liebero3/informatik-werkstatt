@@ -85,8 +85,11 @@ const StageBeamerWorkspaceBodySchema = Type.Object(
 );
 type StageBeamerWorkspaceBody = Static<typeof StageBeamerWorkspaceBodySchema>;
 
-/** Exam work never gets onto the beamer: neither exam attempts nor assignments in exam mode. */
-const NOT_EXAM_WORK = `w.exam_attempt_id IS NULL
+/**
+ * Exam work never gets onto the beamer: neither exam attempts nor assignments in exam mode. A
+ * condition on `workspaces w`.
+ */
+export const NOT_EXAM_WORK = `w.exam_attempt_id IS NULL
                       AND NOT EXISTS (SELECT 1 FROM assignments a
                                        WHERE a.id = w.assignment_id AND a.preset = 'exam')`;
 
