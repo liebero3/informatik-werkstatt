@@ -19,6 +19,45 @@ describe("@oide/java-engine/semantics", () => {
     for (const label of ["c.RED", "h.c.RED", "Color.BLUE.RED"]) expect(codesFor(label), label).toEqual(["J223"]);
   });
 
+  it("reports a syntax error without a second message about what follows from it", () => {
+    const messages = (...lines: string[]): readonly string[] =>
+      analyzeProgram([
+        {
+          uri: "ws:///Main.java",
+          source: `class Main {
+            interface Task { void run(); }
+            interface Rule { int apply(int n); }
+            static void start(Task t) { }
+            static int g(int n) { return n; }
+            enum Color { RED, BLUE }
+            static void f(int x, Color c, Rule rule) {
+              ${lines.join("\n")}
+            }
+          }`,
+        },
+      ]).diagnostics.map((d) => `${d.lineCol.start.line - 7}: ${d.headline}`);
+    const noStatement = ["1: Das ist keine Anweisung."];
+    for (const line of [
+      "() -> x++;",
+      "y -> 5;",
+      "Main::g;",
+      "x > 0 ? 1 : 2;",
+      "x > 0 ? g(1) : g(true);",
+      "start(() -> { x > 0 ? 1 : 2; });",
+      "start(() -> { y -> 5; });",
+    ]) {
+      expect(messages(line), line).toEqual(noStatement);
+    }
+    expect(messages("start(() -> );")).toEqual(["1: Syntaxfehler: Java erwartet hier einen Ausdruck."]);
+    expect(messages("rule = n - > n + 1;")).toEqual(["1: Syntaxfehler: Java erwartet hier einen Ausdruck."]);
+    expect(messages("start(() -> { x++ });")).toEqual(["1: Hier fehlt ein Semikolon `;`."]);
+    expect(messages("switch (c) {", "  case RED: x = 1; break;", "x = 2;", "int y = 3;")).toHaveLength(1);
+    expect(messages("int y = 1;", "x < y", "y = 2;")).toEqual(["2: Das ist keine Anweisung."]);
+    expect(messages("start(() -> {", "  g(x)", ");", "x = 2;")).toEqual(["2: Hier fehlt ein Semikolon `;`."]);
+    // Another line has its own mistake.
+    expect(messages("Main::g;", "int y = true;")).toHaveLength(2);
+  });
+
   it("copes with unfinished code", () => {
     const programs = [
       `class Pair<A, B> { A a; B b; }
