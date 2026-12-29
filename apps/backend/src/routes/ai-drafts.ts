@@ -32,7 +32,7 @@ import {
   nextHintVersion,
   type AssignmentAccessRow,
 } from "./agent.js";
-import { canManageCourse } from "../courses/assignment-access.js";
+import { canManageCourse, isWritingExam } from "../courses/assignment-access.js";
 import { NOT_EXAM_WORK } from "./beamer.js";
 
 const CONTEXT_LINES = 2;
@@ -476,12 +476,14 @@ export function registerAiDraftRoutes(
     }),
   );
 
-  // For the learner: only what was released, and nothing while an exam is on.
+  // For the learner: only what was released, and nothing while an exam is on. As for the hints of
+  // the task, whoever writes an exam gets no help from other tasks either.
   app.get(
     `${OIDE_API_PREFIX}/workspaces/:workspaceId/ai-hints`,
     { config: { policy: { zones: ["ide"], auth: "user" } } },
     answer((request): ReleasedAiHintsResponse => {
-      const userId = Number(request.authContext!.principal.userId);
+      const { principal } = request.authContext!;
+      const userId = Number(principal.userId);
       const workspaceId = parseId((request.params as { workspaceId: string }).workspaceId);
       return dbManager.read((db) => {
         const workspace = db
@@ -498,7 +500,11 @@ export function registerAiDraftRoutes(
           workspace.assignment_id === null
             ? undefined
             : readAssignment(db, workspace.assignment_id, userId);
-        if (assignment !== undefined && belongsToUnfinishedExam(assignment)) {
+        if (
+          principal.sessionScope.kind === "exam_only" ||
+          isWritingExam(db, userId) ||
+          (assignment !== undefined && belongsToUnfinishedExam(assignment))
+        ) {
           return { hints: [] };
         }
         const rows = db

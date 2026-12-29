@@ -382,6 +382,38 @@ describe("AI hints in the cockpit", () => {
     expect(await readAsLearner(anna)).toEqual([]);
   });
 
+  it("shows a learner nothing of any task while writing an exam", async () => {
+    await sendEmptyListHints();
+    await decide("release", await readHints());
+    const examId = run(
+      `INSERT INTO exams (school_id, course_id, title, kind, duration_minutes, state)
+       VALUES (?, ?, 'Test', 'java', 45, 'running')`,
+      backend.sessionService.ensureDefaultSchool(),
+      courseId,
+    );
+    expect(await readAsLearner(anna)).toHaveLength(1);
+    const attemptId = run(
+      "INSERT INTO exam_attempts (exam_id, user_id, state) VALUES (?, ?, 'writing')",
+      examId,
+      anna.userId,
+    );
+    const { accessToken } = backend.sessionService.createSession({
+      userId: anna.userId,
+      authMethod: "oidc",
+      sharedDevice: false,
+      sessionScope: { kind: "exam_only", examAttemptId: String(attemptId) },
+    });
+    const examSession = { ...anna, bearer: accessToken };
+    expect(await readAsLearner(anna)).toEqual([]);
+    expect(await readAsLearner(examSession)).toEqual([]);
+    expect(await readAsLearner(ben)).toHaveLength(1);
+
+    // Nobody handed in; closing the exam still ends it, but not for the session made for it.
+    run("UPDATE exams SET state = 'closed' WHERE id = ?", examId);
+    expect(await readAsLearner(anna)).toHaveLength(1);
+    expect(await readAsLearner(examSession)).toEqual([]);
+  });
+
   it("drops the hints of learners who object to AI feedback later on", async () => {
     await sendEmptyListHints();
     const hints = await readHints();
