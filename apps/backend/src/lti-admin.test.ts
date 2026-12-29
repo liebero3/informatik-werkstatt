@@ -676,6 +676,7 @@ describe("lti-admin: details that decide whether a launch works", () => {
     const endpointsOf = (base: string) => ({
       authEndpoint: `${base}/mod/lti/auth.php`,
       jwksUri: `${base}/mod/lti/certs.php`,
+      tokenEndpoint: `${base}/mod/lti/token.php`,
     });
 
     // Missing endpoints are filled in without a doubled slash.
@@ -688,6 +689,18 @@ describe("lti-admin: details that decide whether a launch works", () => {
       expect((await bench.run(["update", "1", "--url", "https://neu.example.org"])).code).toBe(0);
       expect(endpoints(), spelling).toEqual(endpointsOf("https://neu.example.org"));
     }
+
+    // Explicit --token-url override stays preserved across --url updates.
+    expect(
+      (await bench.run(["update", "1", "--token-url", "https://auth.example.org/oauth/token"]))
+        .code,
+    ).toBe(0);
+    expect((await bench.run(["update", "1", "--url", "https://moodle2.example.org"])).code).toBe(0);
+    expect(endpoints()).toEqual({
+      authEndpoint: "https://moodle2.example.org/mod/lti/auth.php",
+      jwksUri: "https://moodle2.example.org/mod/lti/certs.php",
+      tokenEndpoint: "https://auth.example.org/oauth/token",
+    });
   });
 
   it("finishes an update when the stored address of an old entry is not a complete URL", async () => {

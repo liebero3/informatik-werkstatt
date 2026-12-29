@@ -1,8 +1,11 @@
 import { randomBytes } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
 import type { CourseRole, ModuleKind, SchoolRole } from "@oide/contracts";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { SessionService } from "../auth/session-service.js";
 import { canManageCourse } from "../courses/assignment-access.js";
+import { mergeDockBindingMetadata } from "./lms-grade-outbox.js";
+import type { LtiLaunchGrading } from "./lti-outcomes.js";
 
 const VALID_MODULE_KINDS: ReadonlySet<string> = new Set<ModuleKind>([
   "java",
@@ -256,11 +259,14 @@ export interface LtiLaunchResolutionInput {
   readonly resourceLinkId?: string;
   readonly resourceLinkTitle?: string;
   readonly assignmentSlug?: string;
+  readonly examSlug?: string;
   readonly templateSlug?: string;
   readonly continueFromSlug?: string;
   readonly moduleKind?: string;
   /** The link is for devices that several people use, so nothing may stay on them. */
   readonly sharedDevice?: boolean;
+  /** Optional LTI 1.1 Outcomes or LTI 1.3 AGS launch grading context. */
+  readonly launchGrading?: LtiLaunchGrading;
   readonly claimsJson?: Record<string, unknown>;
 }
 
@@ -268,6 +274,7 @@ export interface LtiLaunchResolutionResult {
   readonly userId: number;
   readonly courseId: number;
   readonly assignmentId: number | null;
+  readonly examId: number | null;
   readonly courseRole: CourseRole;
   readonly exchangeCode: string;
   readonly handoffUrl: string;
@@ -326,9 +333,155 @@ function createFormSuggestions(
     .map(([key, value]) => `${key}=${encodeURIComponent(value!)}`);
 }
 
+interface MatchedExamRow {
+  readonly id: number;
+  readonly assignment_id: number | null;
+  readonly title: string;
+  readonly state: string;
+  readonly settings_json: string;
+  readonly linked_assignment_slug: string | null;
+}
+
+function readStoredExamSlug(settingsJson: string): string | null {
+  try {
+    const parsed = JSON.parse(settingsJson) as { examSlug?: unknown };
+    if (typeof parsed.examSlug === "string" && parsed.examSlug.trim().length > 0) {
+      return normalizeAssignmentReference(parsed.examSlug);
+    }
+  } catch {
+    // ignore malformed settings JSON
+  }
+  return null;
+}
+
+function findCourseExam(
+  db: DatabaseSync,
+  courseId: number,
+  options: {
+    readonly canonicalSlug: string | null;
+    readonly rawTitle?: string;
+    readonly exactSlugOnly?: boolean;
+  },
+): MatchedExamRow | undefined {
+  const rows = db
+    .prepare(
+      `SELECT e.id, e.assignment_id, e.title, e.state, e.settings_json,
+              a.slug AS linked_assignment_slug
+         FROM exams e
+         LEFT JOIN assignments a ON a.id = e.assignment_id
+        WHERE e.course_id = ?
+        ORDER BY (e.state = 'archived') ASC, e.id DESC`,
+    )
+    .all(courseId) as unknown as MatchedExamRow[];
+
+  if (rows.length === 0) {
+    return undefined;
+  }
+
+  if (options.canonicalSlug !== null) {
+    const byExplicitSlug = rows.find(
+      (row) => readStoredExamSlug(row.settings_json) === options.canonicalSlug,
+    );
+    if (byExplicitSlug !== undefined) {
+      return byExplicitSlug;
+    }
+
+    if (options.exactSlugOnly === true) {
+      return undefined;
+    }
+
+    const byLinkedAssignmentSlug = rows.find(
+      (row) => row.linked_assignment_slug === options.canonicalSlug,
+    );
+    if (byLinkedAssignmentSlug !== undefined) {
+      return byLinkedAssignmentSlug;
+    }
+
+    const byNormalizedTitle = rows.find(
+      (row) => normalizeAssignmentReference(row.title) === options.canonicalSlug,
+    );
+    if (byNormalizedTitle !== undefined) {
+      return byNormalizedTitle;
+    }
+  }
+
+  const trimmedTitle = options.rawTitle?.trim().toLowerCase() ?? "";
+  if (trimmedTitle.length > 0 && options.exactSlugOnly !== true) {
+    return rows.find((row) => row.title.trim().toLowerCase() === trimmedTitle);
+  }
+
+  return undefined;
+}
+
+function upsertDockBindingPreservingMetadata(
+  db: DatabaseSync,
+  params: {
+    readonly schoolId: number;
+    readonly platformId: number;
+    readonly dockKind: "lti11" | "lti13";
+    readonly targetType: "course" | "assignment";
+    readonly targetId: number;
+    readonly externalContext: string;
+    readonly externalResource: string;
+    readonly fields: Readonly<Record<string, unknown>>;
+    readonly userOutcome?: {
+      readonly userId: number;
+      readonly grading: LtiLaunchGrading;
+      readonly nowIso: string;
+    };
+    readonly nowIso: string;
+  },
+): void {
+  const existing = db
+    .prepare(
+      `SELECT metadata_json
+         FROM dock_bindings
+        WHERE school_id = ? AND dock_kind = ? AND platform_id = ?
+          AND external_context = ? AND external_resource = ?`,
+    )
+    .get(
+      params.schoolId,
+      params.dockKind,
+      params.platformId,
+      params.externalContext,
+      params.externalResource,
+    ) as { metadata_json: string } | undefined;
+
+  const mergedMetadataJson = mergeDockBindingMetadata(existing?.metadata_json, {
+    fields: params.fields,
+    ...(params.userOutcome !== undefined
+      ? { userOutcome: params.userOutcome }
+      : {}),
+  });
+
+  // Never REPLACE: that would delete the row and, by cascade, its waiting grades.
+  db.prepare(
+    `INSERT INTO dock_bindings (
+       school_id, platform_id, dock_kind, target_type, target_id,
+       external_context, external_resource, metadata_json, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(school_id, dock_kind, platform_id, external_context, external_resource)
+     DO UPDATE SET
+       target_type = excluded.target_type,
+       target_id = excluded.target_id,
+       metadata_json = excluded.metadata_json,
+       updated_at = excluded.updated_at`,
+  ).run(
+    params.schoolId,
+    params.platformId,
+    params.dockKind,
+    params.targetType,
+    params.targetId,
+    params.externalContext,
+    params.externalResource,
+    mergedMetadataJson,
+    params.nowIso,
+  );
+}
+
 /**
  * Resolves user identity (takeover-safe, NEVER promoting `users.school_role`),
- * course & assignment via `dock_bindings` + canonical slugs (0 LMS columns in core tables),
+ * course, assignment & exam via `dock_bindings` + canonical slugs (0 LMS columns in core tables),
  * and mints a 30s Safari-ITP-safe one-time handoff code.
  */
 export function resolveLtiLaunchIdentityAndBindings(
@@ -555,105 +708,315 @@ export function resolveLtiLaunchIdentityAndBindings(
       .prepare("SELECT role FROM course_memberships WHERE course_id = ? AND user_id = ?")
       .get(courseId, userId) as { role: CourseRole };
 
-    // 4. Resolve assignment strictly via dock_bindings or canonical slugs (NEVER numeric LMS IDs!).
+    // 4. Resolve exam / assignment strictly via dock_bindings or canonical slugs (NEVER numeric LMS IDs!).
     const canonicalAssignmentSlug = normalizeAssignmentReference(input.assignmentSlug);
+    const canonicalExamSlug = normalizeAssignmentReference(input.examSlug);
     const canonicalTemplateSlug = normalizeAssignmentReference(input.templateSlug);
     const canonicalContinueFromSlug = normalizeAssignmentReference(input.continueFromSlug);
 
-    // Only custom parameters name an assignment on purpose, and `assignment_slug` outranks the
-    // template. Every LMS link has a title, so without a custom parameter a title may find an
-    // existing assignment, but it never counts as a reference to a missing one.
+    const rawExamSlug = input.examSlug?.trim() ?? "";
+    const hasExamSlug = rawExamSlug.length > 0;
     const rawAssignmentSlug = input.assignmentSlug?.trim() ?? "";
     const hasAssignmentSlug = rawAssignmentSlug.length > 0;
-    const rawReference = hasAssignmentSlug ? rawAssignmentSlug : (input.templateSlug?.trim() ?? "");
-    const explicitSlug = hasAssignmentSlug ? canonicalAssignmentSlug : canonicalTemplateSlug;
-    const lookupSlug =
-      explicitSlug ??
-      (rawReference.length > 0 ? null : normalizeAssignmentReference(input.resourceLinkTitle));
-
     const resourceLinkId = input.resourceLinkId?.trim() ?? "";
-    // `bound_slug` is the `assignment_slug` the link had when it was bound.
-    const binding =
-      resourceLinkId.length === 0
-        ? undefined
-        : (db
-            .prepare(
-              `SELECT b.target_id, json_extract(b.metadata_json, '$.assignmentSlug') AS bound_slug
-                 FROM dock_bindings b
-                 JOIN assignments a ON a.id = b.target_id AND a.course_id = ?
-                WHERE b.school_id = ? AND b.dock_kind = ? AND b.platform_id = ?
-                  AND b.target_type = 'assignment' AND b.external_context = ? AND b.external_resource = ?`,
-            )
-            .get(
-              courseId,
-              schoolId,
-              input.dockKind,
-              input.platform.id,
-              input.contextId,
-              resourceLinkId,
-            ) as { target_id: number; bound_slug: string | null } | undefined);
 
-    // Slug resolution is resilient to LMS backup/restore ID drift.
-    const found =
-      lookupSlug === null
-        ? undefined
-        : (db
-            .prepare(
-              `SELECT id, slug = ? AS is_exact FROM assignments
-                WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
-                ORDER BY is_exact DESC, (id = ?) DESC, id ASC
-                LIMIT 1`,
-            )
-            .get(lookupSlug, courseId, lookupSlug, lookupSlug, binding?.target_id ?? 0) as
-            | { id: number; is_exact: number }
-            | undefined);
+    let assignmentId: number | null = null;
+    let examId: number | null = null;
+    let lookupSlug: string | null = null;
+    let targetSlug: string | null = null;
+    let unusableReference: string | null = null;
+    let missingExamSlug: string | null = null;
 
-    // A launch never creates assignments (#182): learners would get an empty one, and the slug
-    // would be taken. A teacher creates it on purpose from the web shell instead.
-    let assignmentId: number | null;
-    if (!hasAssignmentSlug) {
-      assignmentId = binding?.target_id ?? found?.id ?? null;
-    } else if (found?.is_exact === 1) {
-      // The link names this assignment, even if it used to be bound to another one.
-      assignmentId = found.id;
-    } else if (binding !== undefined && binding.bound_slug === canonicalAssignmentSlug) {
-      // Unchanged link: older versions bound it although the slug matched nothing.
-      assignmentId = binding.target_id;
+    const userOutcomeUpdate =
+      input.launchGrading !== undefined
+        ? { userId, grading: input.launchGrading, nowIso }
+        : undefined;
+
+    if (hasExamSlug) {
+      if (canonicalExamSlug === null) {
+        unusableReference = rawExamSlug;
+      } else {
+        lookupSlug = canonicalExamSlug;
+        const existingResourceBinding =
+          resourceLinkId.length === 0
+            ? undefined
+            : (db
+                .prepare(
+                  `SELECT target_type, target_id,
+                          json_extract(metadata_json, '$.examId') AS bound_exam_id,
+                          json_extract(metadata_json, '$.examSlug') AS bound_exam_slug
+                     FROM dock_bindings
+                    WHERE school_id = ? AND dock_kind = ? AND platform_id = ?
+                      AND external_context = ? AND external_resource = ?`,
+                )
+                .get(
+                  schoolId,
+                  input.dockKind,
+                  input.platform.id,
+                  input.contextId,
+                  resourceLinkId,
+                ) as
+                | {
+                    target_type: string;
+                    target_id: number;
+                    bound_exam_id: number | null;
+                    bound_exam_slug: string | null;
+                  }
+                | undefined);
+
+        let matchedExam = findCourseExam(db, courseId, {
+          canonicalSlug: canonicalExamSlug,
+        });
+
+        if (
+          matchedExam === undefined &&
+          existingResourceBinding !== undefined &&
+          typeof existingResourceBinding.bound_exam_id === "number" &&
+          existingResourceBinding.bound_exam_slug === canonicalExamSlug
+        ) {
+          matchedExam = db
+            .prepare(
+              `SELECT e.id, e.assignment_id, e.title, e.state, e.settings_json,
+                      a.slug AS linked_assignment_slug
+                 FROM exams e
+                 LEFT JOIN assignments a ON a.id = e.assignment_id
+                WHERE e.id = ? AND e.course_id = ?`,
+            )
+            .get(existingResourceBinding.bound_exam_id, courseId) as unknown as
+            | MatchedExamRow
+            | undefined;
+        }
+
+        if (matchedExam !== undefined) {
+          examId = matchedExam.id;
+          assignmentId = matchedExam.assignment_id;
+          const bindingResource =
+            resourceLinkId.length > 0 ? resourceLinkId : `exam:${matchedExam.id}`;
+          upsertDockBindingPreservingMetadata(db, {
+            schoolId,
+            platformId: input.platform.id,
+            dockKind: input.dockKind,
+            targetType: matchedExam.assignment_id !== null ? "assignment" : "course",
+            targetId:
+              matchedExam.assignment_id !== null ? matchedExam.assignment_id : courseId,
+            externalContext: input.contextId,
+            externalResource: bindingResource,
+            fields: {
+              examId: matchedExam.id,
+              examSlug: canonicalExamSlug,
+              ...(matchedExam.linked_assignment_slug !== null
+                ? { assignmentSlug: matchedExam.linked_assignment_slug }
+                : {}),
+            },
+            ...(userOutcomeUpdate !== undefined
+              ? { userOutcome: userOutcomeUpdate }
+              : {}),
+            nowIso,
+          });
+        } else {
+          missingExamSlug = canonicalExamSlug;
+        }
+      }
     } else {
-      assignmentId = found?.id ?? null;
-    }
+      // Only custom parameters name an assignment on purpose, and `assignment_slug` outranks the
+      // template. Every LMS link has a title, so without a custom parameter a title may find an
+      // existing assignment or exam, but it never counts as a reference to a missing one.
+      const rawReference = hasAssignmentSlug
+        ? rawAssignmentSlug
+        : (input.templateSlug?.trim() ?? "");
+      const explicitSlug = hasAssignmentSlug
+        ? canonicalAssignmentSlug
+        : canonicalTemplateSlug;
+      lookupSlug =
+        explicitSlug ??
+        (rawReference.length > 0
+          ? null
+          : normalizeAssignmentReference(input.resourceLinkTitle));
 
-    const bindingOutdated =
-      binding === undefined ||
-      binding.target_id !== assignmentId ||
-      (hasAssignmentSlug && binding.bound_slug !== canonicalAssignmentSlug);
-    if (assignmentId !== null && resourceLinkId.length > 0 && bindingOutdated) {
-      // Never REPLACE: that would delete the row and, by cascade, its waiting grades.
-      db.prepare(
-        `INSERT INTO dock_bindings (
-           school_id, platform_id, dock_kind, target_type, target_id,
-           external_context, external_resource, metadata_json, updated_at
-         ) VALUES (?, ?, ?, 'assignment', ?, ?, ?, ?, ?)
-         ON CONFLICT(school_id, dock_kind, platform_id, external_context, external_resource)
-         DO UPDATE SET
-           target_type = excluded.target_type,
-           target_id = excluded.target_id,
-           metadata_json = excluded.metadata_json,
-           updated_at = excluded.updated_at`,
-      ).run(
-        schoolId,
-        input.platform.id,
-        input.dockKind,
-        assignmentId,
-        input.contextId,
-        resourceLinkId,
-        JSON.stringify({
-          assignmentSlug: canonicalAssignmentSlug,
-          templateSlug: canonicalTemplateSlug,
-          continueFromSlug: canonicalContinueFromSlug,
-        }),
-        nowIso,
-      );
+      // `bound_slug` is the `assignment_slug` the link had when it was bound.
+      const binding =
+        resourceLinkId.length === 0
+          ? undefined
+          : (db
+              .prepare(
+                `SELECT b.target_id, json_extract(b.metadata_json, '$.assignmentSlug') AS bound_slug
+                   FROM dock_bindings b
+                   JOIN assignments a ON a.id = b.target_id AND a.course_id = ?
+                  WHERE b.school_id = ? AND b.dock_kind = ? AND b.platform_id = ?
+                    AND b.target_type = 'assignment' AND b.external_context = ? AND b.external_resource = ?`,
+              )
+              .get(
+                courseId,
+                schoolId,
+                input.dockKind,
+                input.platform.id,
+                input.contextId,
+                resourceLinkId,
+              ) as { target_id: number; bound_slug: string | null } | undefined);
+
+      // Slug resolution is resilient to LMS backup/restore ID drift.
+      const found =
+        lookupSlug === null
+          ? undefined
+          : (db
+              .prepare(
+                `SELECT id, slug = ? AS is_exact FROM assignments
+                  WHERE course_id = ? AND (slug = ? OR template_slug_ref = ?)
+                  ORDER BY is_exact DESC, (id = ?) DESC, id ASC
+                  LIMIT 1`,
+              )
+              .get(
+                lookupSlug,
+                courseId,
+                lookupSlug,
+                lookupSlug,
+                binding?.target_id ?? 0,
+              ) as { id: number; is_exact: number } | undefined);
+
+      // A launch never creates assignments (#182): learners would get an empty one, and the slug
+      // would be taken. A teacher creates it on purpose from the web shell instead.
+      if (!hasAssignmentSlug) {
+        assignmentId = binding?.target_id ?? found?.id ?? null;
+      } else if (found?.is_exact === 1) {
+        // The link names this assignment, even if it used to be bound to another one.
+        assignmentId = found.id;
+      } else if (
+        binding !== undefined &&
+        binding.bound_slug === canonicalAssignmentSlug
+      ) {
+        // Unchanged link: older versions bound it although the slug matched nothing.
+        assignmentId = binding.target_id;
+      } else {
+        assignmentId = found?.id ?? null;
+      }
+
+      if (assignmentId !== null) {
+        const linkedExam = db
+          .prepare(
+            `SELECT id, assignment_id, title, state, settings_json, NULL AS linked_assignment_slug
+               FROM exams
+              WHERE course_id = ? AND assignment_id = ?
+              ORDER BY (state = 'archived') ASC, id DESC
+              LIMIT 1`,
+          )
+          .get(courseId, assignmentId) as unknown as MatchedExamRow | undefined;
+        if (linkedExam !== undefined) {
+          examId = linkedExam.id;
+        }
+
+        const bindingOutdated =
+          binding === undefined ||
+          binding.target_id !== assignmentId ||
+          (hasAssignmentSlug && binding.bound_slug !== canonicalAssignmentSlug);
+        const shouldPersistBinding =
+          (resourceLinkId.length > 0 &&
+            (bindingOutdated || examId !== null || userOutcomeUpdate !== undefined)) ||
+          (examId !== null && userOutcomeUpdate !== undefined);
+
+        if (shouldPersistBinding) {
+          const bindingResource =
+            resourceLinkId.length > 0 ? resourceLinkId : `exam:${examId!}`;
+          upsertDockBindingPreservingMetadata(db, {
+            schoolId,
+            platformId: input.platform.id,
+            dockKind: input.dockKind,
+            targetType: "assignment",
+            targetId: assignmentId,
+            externalContext: input.contextId,
+            externalResource: bindingResource,
+            fields: {
+              assignmentSlug: canonicalAssignmentSlug,
+              templateSlug: canonicalTemplateSlug,
+              continueFromSlug: canonicalContinueFromSlug,
+              ...(examId !== null ? { examId } : {}),
+            },
+            ...(userOutcomeUpdate !== undefined
+              ? { userOutcome: userOutcomeUpdate }
+              : {}),
+            nowIso,
+          });
+        }
+      } else {
+        // No assignment matched: check if this launch points to a standalone exam in this course.
+        let matchedExam: MatchedExamRow | undefined;
+        if (hasAssignmentSlug && canonicalAssignmentSlug !== null) {
+          matchedExam = findCourseExam(db, courseId, {
+            canonicalSlug: canonicalAssignmentSlug,
+            exactSlugOnly: true,
+          });
+        } else if (!hasAssignmentSlug && rawReference.length === 0) {
+          if (resourceLinkId.length > 0) {
+            const boundExamRow = db
+              .prepare(
+                `SELECT json_extract(metadata_json, '$.examId') AS bound_exam_id
+                   FROM dock_bindings
+                  WHERE school_id = ? AND dock_kind = ? AND platform_id = ?
+                    AND target_type = 'course' AND external_context = ? AND external_resource = ?`,
+              )
+              .get(
+                schoolId,
+                input.dockKind,
+                input.platform.id,
+                input.contextId,
+                resourceLinkId,
+              ) as { bound_exam_id: number | null } | undefined;
+            if (typeof boundExamRow?.bound_exam_id === "number") {
+              matchedExam = db
+                .prepare(
+                  `SELECT e.id, e.assignment_id, e.title, e.state, e.settings_json,
+                          a.slug AS linked_assignment_slug
+                     FROM exams e
+                     LEFT JOIN assignments a ON a.id = e.assignment_id
+                    WHERE e.id = ? AND e.course_id = ?`,
+                )
+                .get(boundExamRow.bound_exam_id, courseId) as unknown as
+                | MatchedExamRow
+                | undefined;
+            }
+          }
+          if (
+            matchedExam === undefined &&
+            input.resourceLinkTitle !== undefined &&
+            input.resourceLinkTitle.trim().length > 0
+          ) {
+            matchedExam = findCourseExam(db, courseId, {
+              canonicalSlug: normalizeAssignmentReference(input.resourceLinkTitle),
+              rawTitle: input.resourceLinkTitle,
+            });
+          }
+        }
+
+        if (matchedExam !== undefined) {
+          examId = matchedExam.id;
+          assignmentId = matchedExam.assignment_id;
+          const storedSlug = readStoredExamSlug(matchedExam.settings_json);
+          const bindingResource =
+            resourceLinkId.length > 0 ? resourceLinkId : `exam:${matchedExam.id}`;
+          upsertDockBindingPreservingMetadata(db, {
+            schoolId,
+            platformId: input.platform.id,
+            dockKind: input.dockKind,
+            targetType: matchedExam.assignment_id !== null ? "assignment" : "course",
+            targetId:
+              matchedExam.assignment_id !== null ? matchedExam.assignment_id : courseId,
+            externalContext: input.contextId,
+            externalResource: bindingResource,
+            fields: {
+              examId: matchedExam.id,
+              ...(storedSlug !== null ? { examSlug: storedSlug } : {}),
+            },
+            ...(userOutcomeUpdate !== undefined
+              ? { userOutcome: userOutcomeUpdate }
+              : {}),
+            nowIso,
+          });
+        } else {
+          // Regular missing-assignment / unusable-link outcome.
+          targetSlug = explicitSlug;
+          unusableReference =
+            explicitSlug === null && rawReference.length > 0 ? rawReference : null;
+        }
+      }
     }
 
     db.prepare("UPDATE dock_platforms SET last_used_at = ? WHERE id = ?").run(
@@ -666,14 +1029,13 @@ export function resolveLtiLaunchIdentityAndBindings(
       .get(courseId) as { slug: string };
     // Address in the web app, opened after the code exchange. For a missing assignment the web
     // shell shows a notice there and lets teachers create it.
-    const targetSlug =
-      assignmentId === null
-        ? explicitSlug
-        : (
-            db.prepare("SELECT slug FROM assignments WHERE id = ?").get(assignmentId) as {
-              slug: string;
-            }
-          ).slug;
+    if (examId === null && assignmentId !== null) {
+      targetSlug = (
+        db.prepare("SELECT slug FROM assignments WHERE id = ?").get(assignmentId) as {
+          slug: string;
+        }
+      ).slug;
+    }
 
     return {
       userId,
@@ -681,13 +1043,12 @@ export function resolveLtiLaunchIdentityAndBindings(
       courseSlug,
       courseRole,
       assignmentId,
+      examId,
       lookupSlug,
       targetSlug,
-      // The link names an assignment, but its value cannot be a slug (e.g. a numeric LMS ID).
-      unusableReference:
-        assignmentId === null && explicitSlug === null && rawReference.length > 0
-          ? rawReference
-          : null,
+      // The link names an assignment or exam, but its value cannot be a slug (e.g. a numeric LMS ID).
+      unusableReference,
+      missingExamSlug,
       templateSlug: canonicalTemplateSlug,
       continueFromSlug: canonicalContinueFromSlug,
     };
@@ -726,8 +1087,18 @@ export function resolveLtiLaunchIdentityAndBindings(
       `assignment=${encodeURIComponent(String(resolved.assignmentId))}`,
     );
   }
-  if (resolved.lookupSlug !== null) {
+  if (resolved.examId !== null) {
+    fragmentParts.push(`exam=${encodeURIComponent(String(resolved.examId))}`);
+    fragmentParts.push(`examView=${managesCourse ? "control" : "entry"}`);
+  }
+  if (resolved.lookupSlug !== null && resolved.missingExamSlug === null) {
     fragmentParts.push(`slug=${encodeURIComponent(resolved.lookupSlug)}`);
+  }
+  if (resolved.missingExamSlug !== null) {
+    fragmentParts.push("missingExam=1");
+    if (managesCourse) {
+      fragmentParts.push(`slug=${encodeURIComponent(resolved.missingExamSlug)}`);
+    }
   }
   if (resolved.unusableReference !== null) {
     // There is no address for such a link, so the web shell explains it on the start page.
@@ -739,7 +1110,12 @@ export function resolveLtiLaunchIdentityAndBindings(
     }
   }
 
-  if (resolved.targetSlug !== null) {
+  if (resolved.examId !== null) {
+    const next = managesCourse
+      ? `/app/pruefung/${resolved.examId}/steuerung`
+      : `/app/pruefung/${resolved.examId}`;
+    fragmentParts.push(`next=${encodeURIComponent(next)}`);
+  } else if (resolved.targetSlug !== null) {
     // Same shape as `formatIdeRoute` in the web shell: one encoded segment per slug. The variant
     // with an `/aufgabe/` separator is ambiguous for course slugs such as `lti/aufgabe`.
     const next = `/app/kurs/${encodeURIComponent(resolved.courseSlug)}/${encodeURIComponent(resolved.targetSlug)}`;
@@ -754,6 +1130,7 @@ export function resolveLtiLaunchIdentityAndBindings(
     userId: resolved.userId,
     courseId: resolved.courseId,
     assignmentId: resolved.assignmentId,
+    examId: resolved.examId,
     courseRole: resolved.courseRole,
     exchangeCode: code,
     handoffUrl: `/app/dock-handoff#${fragmentParts.join("&")}`,

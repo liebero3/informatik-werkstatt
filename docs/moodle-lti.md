@@ -65,7 +65,7 @@ Der Befehl zeigt die Adressen mit dem Namen des eigenen Servers an, zum Beispiel
 2. Einen Namen vergeben, zum Beispiel „Informatik-Werkstatt“, und die Werte aus Schritt 1 eintragen.
 3. Bei der Verwendung (Tool configuration usage) einstellen, dass das Tool in der Aktivitätenauswahl erscheint.
 4. Als Startcontainer (Default launch container) „Neues Fenster“ wählen. Eingebettet geht es auch, siehe [Werkstatt in die Moodle-Seite einbetten](#werkstatt-in-die-moodle-seite-einbetten).
-5. Unter Datenschutz (Privacy) festlegen, ob Moodle Namen und E-Mail-Adressen weitergibt. Ohne Namen erscheint in der Werkstatt nur eine Kennung. Bewertungen nimmt Moodle von der Werkstatt nicht entgegen; diese Einstellung kann aus bleiben.
+5. Unter Datenschutz (Privacy) festlegen, ob Moodle Namen und E-Mail-Adressen weitergibt. Ohne Namen erscheint in der Werkstatt nur eine Kennung. Sollen Prüfungspunkte ins Moodle-Bewertungsbuch zurückfließen, bei Diensten (Services) „IMS LTI Assignment and Grade Services“ auf „Diesen Dienst für Bewertungs- und Spaltensynchronisation verwenden“ stellen und „Bewertungen vom Tool akzeptieren“ erlauben. Unbenotete Aktivitäten senden nichts und zeigen keine Warnung.
 6. Speichern.
 
 ### 3. Angaben aus Moodle ablesen
@@ -85,7 +85,7 @@ lti-admin add --version 1.3 --name "Schulmoodle" \
   --deployment-id 1
 ```
 
-Bei `--url` steht die Plattform-ID aus Schritt 3. Die beiden Adressen für Anmeldung und Schlüssel (Authentication request URL und Public keyset URL) leitet der Befehl daraus ab. Weichen sie von den Angaben in Moodle ab, lassen sie sich mit `--auth-url` und `--jwks-url` einzeln setzen.
+Bei `--url` steht die Plattform-ID aus Schritt 3. Die Adressen für Anmeldung, Schlüssel und Token (Authentication request URL, Public keyset URL, Access token URL) leitet der Befehl daraus ab. Weichen sie von den Angaben in Moodle ab, lassen sie sich mit `--auth-url`, `--jwks-url` und `--token-url` einzeln setzen.
 
 Meldet der Befehl am Ende „Achtung“ oder „Hinweis“, fehlt noch eine Einstellung in der `.env`.
 
@@ -193,6 +193,21 @@ OIDE_LMS_ORIGINS=https://moodle.example.org
 ```
 
 Gemeint ist die Adresse ohne Unterordner. Danach die Änderung übernehmen, mit Docker durch `docker compose up -d`, sonst durch einen Neustart des Servers. In einem neuen Fenster funktioniert der Start ohne diese Einstellung.
+
+## Prüfungen aus Moodle starten und Punkte zurückgeben
+
+Eine Moodle-Aktivität „Externes Tool“ kann direkt auf eine Prüfung zeigen. Dafür entweder bei den benutzerdefinierten Parametern (Custom parameters) die Kennung der Prüfung eintragen:
+
+```text
+exam_slug=q1/klausur-1
+```
+
+oder eine verknüpfte Kursaufgabe über `assignment_slug=…` (bzw. denselben Titel) angeben.
+
+- **Lernende** landen direkt auf der Startcode-Ansicht und müssen nur noch den vierstelligen Startcode eingeben.
+- **Lehrkräfte** landen direkt in der Prüfungssteuerung mit Startcode, Lebenszyklus, Abgaben und Punkte-Freigabe.
+- **Bewertungsbuch (LTI 1.1 Outcomes & LTI 1.3 AGS):** Punkte werden niemals ungefragt gesendet. Erst wenn die Lehrkraft Ergebnisse freigibt, legt die Werkstatt Einträge in `lms_grade_outbox` an, überträgt sie an Moodle und wiederholt vorübergehende Fehler automatisch. Fehlgeschlagene Übertragungen bleiben mit Ursache sichtbar und lassen sich einzeln oder gesammelt erneut senden.
+- **Unbenotete Aktivitäten:** Wenn in Moodle keine Bewertung eingerichtet ist, sendet die Werkstatt nichts und zeigt keine Warnung.
 
 ## Geräte, die mehrere Personen benutzen
 

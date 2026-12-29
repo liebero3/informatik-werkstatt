@@ -41,6 +41,7 @@ export async function startServer(config: BackendConfig): Promise<() => Promise<
     host: config.host,
     port: config.port,
   });
+  backend.gradeOutboxWorker.scheduleImmediateDrain();
   return async () => {
     await shutdown();
   };

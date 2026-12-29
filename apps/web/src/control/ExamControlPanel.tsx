@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AssignmentSummary,
@@ -8,30 +8,21 @@ import {
 } from "@oide/contracts";
 import { DownloadIcon } from "@oide/ui";
 import { getAssignmentOptionLabel } from "./assignment-editor-helpers.js";
+import {
+  formatMoodleExamParam,
+  type ExamListItem,
+} from "./exam-grade-helpers.js";
+import { ExamGradeReleaseSection } from "./ExamGradeReleaseSection.js";
 import { useLoaded, type Loaded } from "./use-loaded.js";
 
-export interface ExamListItem {
-  readonly id: string;
-  readonly courseId: string;
-  readonly title: string;
-  readonly moduleKind: ModuleKind;
-  readonly examMode: "test" | "klausur";
-  readonly state: ExamLifecycleState;
-  readonly durationMinutes: number;
-  readonly startCode?: string;
-  readonly attemptSummary?: {
-    readonly total: number;
-    readonly writing: number;
-    readonly submitted: number;
-  };
-  readonly createdAt: string;
-}
+export type { ExamListItem } from "./exam-grade-helpers.js";
 
 export interface ExamControlPanelProps {
   readonly courses: readonly CourseSummary[];
   readonly selectedCourseId: string;
   readonly onSelectCourse: (courseId: string) => void;
   readonly assignments: readonly AssignmentSummary[];
+  readonly initialExamId?: string;
   readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
@@ -77,6 +68,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     selectedCourseId,
     onSelectCourse,
     assignments,
+    initialExamId,
     sessionExpired,
     apiFetch,
     onNotice,
@@ -101,6 +93,8 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     onError,
   });
   const [title, setTitle] = useState<string>("");
+  const [examSlug, setExamSlug] = useState<string>("");
+  const [linkedAssignmentId, setLinkedAssignmentId] = useState<string>("");
   const [moduleKind, setModuleKind] = useState<ModuleKind>("java");
   const [examMode, setExamMode] = useState<"test" | "klausur">("klausur");
   const [durationMinutes, setDurationMinutes] = useState<string>("45");
@@ -109,6 +103,15 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
   );
   const [sourceAssignmentSlug, setSourceAssignmentSlug] = useState<string>("");
   const [busyExamId, setBusyExamId] = useState<string | null>(null);
+  const [expandedExamId, setExpandedExamId] = useState<string | null>(
+    initialExamId && initialExamId.length > 0 ? initialExamId : null,
+  );
+
+  useEffect(() => {
+    if (initialExamId && initialExamId.length > 0) {
+      setExpandedExamId(initialExamId);
+    }
+  }, [initialExamId]);
 
   const handleCreateExam = async (event: Event) => {
     event.preventDefault();
@@ -129,12 +132,17 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
       return;
     }
 
+    const trimmedSlug = examSlug.trim();
     const payload: Record<string, unknown> = {
       title: trimmedTitle,
       moduleKind,
       examMode,
       durationMinutes: duration,
       sourceMode,
+      ...(trimmedSlug.length > 0 ? { examSlug: trimmedSlug } : {}),
+      ...(linkedAssignmentId.length > 0
+        ? { assignmentId: linkedAssignmentId }
+        : {}),
       ...(sourceMode === "student_workspace" && sourceAssignmentSlug.length > 0
         ? { sourceAssignmentSlug }
         : {}),
@@ -156,6 +164,9 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     }
     const created = (await res.json()) as ExamListItem;
     setTitle("");
+    setExamSlug("");
+    setLinkedAssignmentId("");
+    setExpandedExamId(created.id);
     await reload();
     onNotice(
       `Prüfung „${created.title}“ angelegt (Startcode: ${created.startCode ?? "—"}).`,
@@ -259,7 +270,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
         <div>
           <h2 class="oide-ctrl-heading">Prüfungs- &amp; Klausur-Steuerung</h2>
           <p class="oide-ctrl-subtitle">
-            Prüfungen anlegen, Lebenszyklus steuern und signierte Ed25519-Archive exportieren.
+            Prüfungen anlegen, Lebenszyklus steuern, Punkte gezielt fürs Moodle-Bewertungsbuch freigeben und signierte Ed25519-Archive exportieren.
           </p>
         </div>
 
@@ -287,6 +298,29 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
             value={title}
             onInput={(e) => setTitle(e.currentTarget.value)}
           />
+
+          <input
+            type="text"
+            class="oide-ctrl-input"
+            aria-label="Moodle-Kennung (Slug, optional)"
+            placeholder="Moodle-Kennung, optional (z. B. q1/klausur-1)"
+            value={examSlug}
+            onInput={(e) => setExamSlug(e.currentTarget.value)}
+          />
+
+          <select
+            aria-label="Verknüpfte Kursaufgabe (optional)"
+            class="oide-select oide-ctrl-select"
+            value={linkedAssignmentId}
+            onChange={(e) => setLinkedAssignmentId(e.currentTarget.value)}
+          >
+            <option value="">Ohne verknüpfte Kursaufgabe</option>
+            {assignments.map((a) => (
+              <option key={a.id} value={a.id}>
+                Aufgabe verknüpfen: {getAssignmentOptionLabel(a)} ({a.slug})
+              </option>
+            ))}
+          </select>
 
           <select
             aria-label="Prüfungsmodul"
@@ -387,62 +421,127 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
           exams.map((exam) => {
             const actions = NEXT_STATE_ACTIONS[exam.state] ?? [];
             const isBusy = busyExamId === exam.id;
+            const isExpanded = expandedExamId === exam.id;
+            const moodleParam = formatMoodleExamParam(exam);
+            const gs = exam.gradeSummary;
+            const notArrived =
+              (gs?.outboxPending ?? 0) +
+              (gs?.outboxRetrying ?? 0) +
+              (gs?.outboxFailed ?? 0);
+
             return (
-              <div key={exam.id} class="oide-ctrl-list-item">
-                <div style={{ minWidth: 0, flex: "1 1 260px" }}>
-                  <div class="oide-ctrl-row">
-                    <strong>{exam.title}</strong>
-                    <span class="oide-ctrl-badge">{exam.moduleKind}</span>
-                    <span class="oide-ctrl-badge">{exam.examMode}</span>
-                    <span class="oide-ctrl-badge">{exam.durationMinutes} Min.</span>
+              <div
+                key={exam.id}
+                class="oide-ctrl-list-item"
+                style={{ flexDirection: "column", alignItems: "stretch" }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "12px",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: "1 1 260px" }}>
+                    <div class="oide-ctrl-row">
+                      <strong>{exam.title}</strong>
+                      <span class="oide-ctrl-badge">{exam.moduleKind}</span>
+                      <span class="oide-ctrl-badge">{exam.examMode}</span>
+                      <span class="oide-ctrl-badge">{exam.durationMinutes} Min.</span>
+                      {gs !== undefined && gs.readyToRelease > 0 ? (
+                        <span class="oide-ctrl-badge oide-ctrl-badge--accent">
+                          {gs.readyToRelease} bereit zur Freigabe
+                        </span>
+                      ) : null}
+                      {gs !== undefined && gs.outboxSent > 0 ? (
+                        <span class="oide-ctrl-badge oide-ctrl-badge--success">
+                          {gs.outboxSent} in Moodle
+                        </span>
+                      ) : null}
+                      {notArrived > 0 ? (
+                        <span class="oide-ctrl-badge oide-ctrl-badge--warning">
+                          {notArrived} noch nicht angekommen
+                        </span>
+                      ) : null}
+                    </div>
+                    <div class="oide-ctrl-subtitle" style={{ marginTop: "6px" }}>
+                      Status: <code>{exam.state}</code>
+                      {exam.startCode !== undefined ? (
+                        <>
+                          {" "}
+                          · Startcode: <strong>{exam.startCode}</strong>
+                        </>
+                      ) : null}
+                      {moodleParam !== null ? (
+                        <>
+                          {" "}
+                          · Moodle-Parameter: <code>{moodleParam}</code>
+                        </>
+                      ) : null}
+                      {exam.attemptSummary !== undefined ? (
+                        <>
+                          {" "}
+                          · Versuche: {exam.attemptSummary.total} (schreibend:{" "}
+                          {exam.attemptSummary.writing}, abgegeben:{" "}
+                          {exam.attemptSummary.submitted})
+                        </>
+                      ) : null}
+                    </div>
                   </div>
-                  <div class="oide-ctrl-subtitle" style={{ marginTop: "6px" }}>
-                    Status: <code>{exam.state}</code>
-                    {exam.startCode !== undefined ? (
-                      <>
-                        {" "}
-                        · Startcode: <strong>{exam.startCode}</strong>
-                      </>
-                    ) : null}
-                    {exam.attemptSummary !== undefined ? (
-                      <>
-                        {" "}
-                        · Versuche: {exam.attemptSummary.total} (schreibend:{" "}
-                        {exam.attemptSummary.writing}, abgegeben:{" "}
-                        {exam.attemptSummary.submitted})
-                      </>
-                    ) : null}
+
+                  <div class="oide-ctrl-toolbar">
+                    <button
+                      type="button"
+                      class="oide-btn"
+                      aria-expanded={isExpanded}
+                      onClick={() =>
+                        setExpandedExamId(isExpanded ? null : exam.id)
+                      }
+                    >
+                      {isExpanded
+                        ? "Abgaben ausblenden"
+                        : "Abgaben & Punkte"}
+                    </button>
+                    {actions.map((act) => (
+                      <button
+                        key={act.target}
+                        type="button"
+                        class="oide-btn"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleTransitionState(
+                            exam,
+                            act.target,
+                            act.confirm === true,
+                          )
+                        }
+                      >
+                        {act.label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary"
+                      disabled={isBusy}
+                      onClick={() => void handleDownloadArchive(exam)}
+                    >
+                      <DownloadIcon size={14} />
+                      <span>Ed25519-Klausur-ZIP herunterladen</span>
+                    </button>
                   </div>
                 </div>
 
-                <div class="oide-ctrl-toolbar">
-                  {actions.map((act) => (
-                    <button
-                      key={act.target}
-                      type="button"
-                      class="oide-btn"
-                      disabled={isBusy}
-                      onClick={() =>
-                        void handleTransitionState(
-                          exam,
-                          act.target,
-                          act.confirm === true,
-                        )
-                      }
-                    >
-                      {act.label}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--primary"
-                    disabled={isBusy}
-                    onClick={() => void handleDownloadArchive(exam)}
-                  >
-                    <DownloadIcon size={14} />
-                    <span>Ed25519-Klausur-ZIP herunterladen</span>
-                  </button>
-                </div>
+                {isExpanded ? (
+                  <ExamGradeReleaseSection
+                    examId={exam.id}
+                    apiFetch={apiFetch}
+                    onNotice={onNotice}
+                    onError={onError}
+                    onChanged={() => void reload()}
+                  />
+                ) : null}
               </div>
             );
           })

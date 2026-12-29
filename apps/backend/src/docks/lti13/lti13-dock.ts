@@ -12,6 +12,10 @@ import type { BackendConfig } from "../../config.js";
 import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import {
+  extractLti13LaunchGrading,
+  LTI_AGS_ENDPOINT_CLAIM,
+} from "../lti-outcomes.js";
+import {
   isTrueParameter,
   resolveLtiLaunchIdentityAndBindings,
   UserLockedError,
@@ -607,6 +611,10 @@ export function registerLti13Dock(
       const resourceLinkTitle = getStringField(resourceLinkClaim, "title");
 
       const assignmentSlug = getStringField(customClaim, "assignment_slug");
+      const examSlug =
+        getStringField(customClaim, "exam_slug") ??
+        getStringField(customClaim, "exam") ??
+        getStringField(customClaim, "pruefung");
       const templateSlug =
         getStringField(customClaim, "template_slug") ??
         getStringField(customClaim, "template");
@@ -617,6 +625,10 @@ export function registerLti13Dock(
         getStringField(customClaim, "module_kind") ??
         getStringField(customClaim, "typ");
       const sharedDevice = isTrueParameter(getStringField(customClaim, "shared_device"));
+      const launchGrading = extractLti13LaunchGrading(
+        payload[LTI_AGS_ENDPOINT_CLAIM],
+        sub,
+      );
 
       const externalUsername = getStringField(payload, "preferred_username");
       const displayName = getStringField(payload, "name");
@@ -650,10 +662,12 @@ export function registerLti13Dock(
             ...(resourceLinkId !== undefined ? { resourceLinkId } : {}),
             ...(resourceLinkTitle !== undefined ? { resourceLinkTitle } : {}),
             ...(assignmentSlug !== undefined ? { assignmentSlug } : {}),
+            ...(examSlug !== undefined ? { examSlug } : {}),
             ...(templateSlug !== undefined ? { templateSlug } : {}),
             ...(continueFromSlug !== undefined ? { continueFromSlug } : {}),
             ...(moduleKind !== undefined ? { moduleKind } : {}),
             sharedDevice,
+            launchGrading,
             claimsJson: {
               roles: rawRoles,
               deploymentId,

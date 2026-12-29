@@ -745,6 +745,40 @@ export function registerGraderRoutes(
             userId: Number.parseInt(principal.userId, 10),
             result,
           });
+          // When staff grades a submitted/frozen exam workspace, record automated test counts
+          // as preliminary points without ever releasing or pushing to Moodle behind their back.
+          if (
+            access.isStaff &&
+            ws.exam_attempt_id !== null &&
+            ws.exam_attempt_state !== "writing" &&
+            result.totalTests > 0
+          ) {
+            const checkedNowIso = new Date().toISOString();
+            dbManager.writeTx((db) => {
+              db.prepare(
+                `UPDATE exam_attempts
+                    SET result_passed = ?,
+                        result_overall = ?,
+                        result_points = COALESCE(result_points, ?),
+                        result_points_max = COALESCE(result_points_max, ?),
+                        checked_at = COALESCE(checked_at, ?),
+                        state = CASE
+                          WHEN state IN ('submitted', 'frozen', 'checking') THEN 'checked'
+                          ELSE state
+                        END,
+                        updated_at = ?
+                  WHERE id = ?`,
+              ).run(
+                result.passedTests,
+                result.totalTests,
+                result.passedTests,
+                result.totalTests,
+                checkedNowIso,
+                checkedNowIso,
+                ws.exam_attempt_id,
+              );
+            }, "grader:record-exam-score");
+          }
         } catch (err) {
           // Learners get their result even if it cannot be stored for the agent.
           request.log.error({ err, workspaceId: ws.id }, "Storing the check result failed");

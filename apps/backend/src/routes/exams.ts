@@ -24,12 +24,23 @@ import {
   initialWorkspaceFiles,
   insertWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
+  readStarterFiles,
 } from "../courses/assignment-files.js";
+import { getAssignment } from "../courses/assignment-store.js";
 import {
   buildExamArchive,
   ensureExamSigningKeypair,
   type ExamArchiveAttemptInput,
 } from "../exams/archive-builder.js";
+import {
+  listExamOutboxEntries,
+  readLatestOutboxByAttempt,
+  releaseExamAttemptGrades,
+  resolveAttemptLmsPassback,
+  retryExamOutboxEntry,
+  retryFailedExamOutboxEntries,
+  type LmsGradeOutboxWorker,
+} from "../docks/lms-grade-outbox.js";
 
 const MAX_START_CODE_FAILURES = 5;
 const START_CODE_LOCKOUT_MS = 5 * 60 * 1000;
@@ -57,6 +68,9 @@ const CreateExamRequestSchema = Type.Object(
     examMode: Type.Optional(ExamModeSchema),
     durationMinutes: Type.Integer({ minimum: 1, maximum: 360 }),
     startCode: Type.Optional(Type.String({ pattern: "^[0-9]{4}$" })),
+    examSlug: Type.Optional(CanonicalSlugSchema),
+    assignmentId: Type.Optional(Type.String({ minLength: 1 })),
+    assignmentSlug: Type.Optional(CanonicalSlugSchema),
     templateASlug: Type.Optional(CanonicalSlugSchema),
     templateBSlug: Type.Optional(CanonicalSlugSchema),
     checkAllowed: Type.Optional(Type.Boolean()),
@@ -100,6 +114,28 @@ const EnterExamRequestSchema = Type.Object(
   { additionalProperties: false },
 );
 type EnterExamRequest = Static<typeof EnterExamRequestSchema>;
+
+const GradeExamAttemptRequestSchema = Type.Object(
+  {
+    points: Type.Number({ minimum: 0, maximum: 10_000 }),
+    pointsMax: Type.Number({ exclusiveMinimum: 0, maximum: 10_000 }),
+    message: Type.Optional(Type.String({ maxLength: 2000 })),
+  },
+  { additionalProperties: false },
+);
+type GradeExamAttemptRequest = Static<typeof GradeExamAttemptRequestSchema>;
+
+const ReleaseExamGradesRequestSchema = Type.Object(
+  {
+    attemptIds: Type.Optional(
+      Type.Array(Type.String({ minLength: 1, maxLength: 32 }), {
+        maxItems: 500,
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+type ReleaseExamGradesRequest = Static<typeof ReleaseExamGradesRequestSchema>;
 
 interface ExamRow {
   id: number;
@@ -146,6 +182,7 @@ interface ExamAttemptRow {
 }
 
 interface ExamSettingsJson {
+  examSlug?: string;
   templateASlug?: string;
   templateBSlug?: string;
   sourceMode?: "template" | "student_workspace";
@@ -270,11 +307,22 @@ function parseExamSettings(raw: string): ExamSettingsJson {
   return {};
 }
 
-function formatExamResponse(exam: ExamRow, includeStaffFields: boolean) {
+function formatExamResponse(
+  exam: ExamRow,
+  includeStaffFields: boolean,
+  assignmentSlug?: string | null,
+) {
   const settings = parseExamSettings(exam.settings_json);
   return {
     id: String(exam.id),
     courseId: String(exam.course_id),
+    ...(exam.assignment_id !== null
+      ? { assignmentId: String(exam.assignment_id) }
+      : {}),
+    ...(assignmentSlug !== undefined && assignmentSlug !== null
+      ? { assignmentSlug }
+      : {}),
+    ...(settings.examSlug !== undefined ? { examSlug: settings.examSlug } : {}),
     title: exam.title,
     moduleKind: exam.kind,
     examMode: exam.exam_mode,
@@ -305,13 +353,21 @@ export interface RegisterExamRoutesOptions {
   readonly gitStore: GitObjectStore;
   readonly broker: RealtimeBroker;
   readonly collabAuthority?: CollabAuthority;
+  readonly gradeOutboxWorker?: LmsGradeOutboxWorker;
 }
 
 export function registerExamRoutes(
   app: FastifyInstance,
   options: RegisterExamRoutesOptions,
 ): void {
-  const { dbManager, casStore, gitStore, broker, collabAuthority } = options;
+  const {
+    dbManager,
+    casStore,
+    gitStore,
+    broker,
+    collabAuthority,
+    gradeOutboxWorker,
+  } = options;
 
   // POST /api/v2/courses/:courseId/exams — Create test or klausur exam (staff only).
   app.post(
@@ -366,6 +422,7 @@ export function registerExamRoutes(
       const userId = Number.parseInt(principal.userId, 10);
 
       const settings: ExamSettingsJson = {
+        ...(body.examSlug !== undefined ? { examSlug: body.examSlug } : {}),
         ...(body.templateASlug !== undefined
           ? { templateASlug: body.templateASlug }
           : {}),
@@ -381,7 +438,91 @@ export function registerExamRoutes(
           : {}),
       };
 
-      const created = dbManager.writeTx((db) => {
+      const createTxResult = dbManager.writeTx((db) => {
+        let linkedAssignmentId: number | null = null;
+        let linkedAssignmentSlug: string | null = null;
+
+        if (body.assignmentId !== undefined) {
+          const parsedAssignId = parsePositiveIntId(body.assignmentId);
+          if (parsedAssignId === null) {
+            return {
+              kind: "error" as const,
+              status: 400,
+              code: "invalid_assignment_id",
+              message: "Invalid assignmentId",
+            };
+          }
+          const assign = db
+            .prepare(
+              "SELECT id, slug FROM assignments WHERE id = ? AND course_id = ?",
+            )
+            .get(parsedAssignId, course.id) as
+            | { id: number; slug: string }
+            | undefined;
+          if (assign === undefined) {
+            return {
+              kind: "error" as const,
+              status: 404,
+              code: "assignment_not_found",
+              message: "Assignment not found in this course",
+            };
+          }
+          linkedAssignmentId = assign.id;
+          linkedAssignmentSlug = assign.slug;
+        } else if (body.assignmentSlug !== undefined) {
+          const assign = db
+            .prepare(
+              "SELECT id, slug FROM assignments WHERE slug = ? AND course_id = ?",
+            )
+            .get(body.assignmentSlug, course.id) as
+            | { id: number; slug: string }
+            | undefined;
+          if (assign === undefined) {
+            return {
+              kind: "error" as const,
+              status: 404,
+              code: "assignment_not_found",
+              message: "Assignment not found in this course",
+            };
+          }
+          linkedAssignmentId = assign.id;
+          linkedAssignmentSlug = assign.slug;
+        }
+
+        if (linkedAssignmentId !== null) {
+          const existingLinked = db
+            .prepare("SELECT id FROM exams WHERE assignment_id = ? LIMIT 1")
+            .get(linkedAssignmentId) as { id: number } | undefined;
+          if (existingLinked !== undefined) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "assignment_already_linked",
+              message: "This assignment is already linked to another exam",
+            };
+          }
+        }
+
+        if (body.examSlug !== undefined) {
+          const slugConflict = db
+            .prepare(
+              `SELECT id FROM exams
+                WHERE course_id = ?
+                  AND state != 'archived'
+                  AND json_extract(settings_json, '$.examSlug') = ?
+                LIMIT 1`,
+            )
+            .get(course.id, body.examSlug) as { id: number } | undefined;
+          if (slugConflict !== undefined) {
+            return {
+              kind: "error" as const,
+              status: 409,
+              code: "exam_slug_taken",
+              message: `Exam slug '${body.examSlug}' is already used in this course`,
+            };
+          }
+        }
+
         const templateAId =
           body.templateASlug !== undefined
             ? ((
@@ -410,14 +551,15 @@ export function registerExamRoutes(
         const res = db
           .prepare(
             `INSERT INTO exams (
-               school_id, course_id, title, kind, exam_mode, state,
+               school_id, course_id, assignment_id, title, kind, exam_mode, state,
                duration_minutes, start_code, template_a_id, template_b_id,
                check_allowed, retention_days, settings_json, created_by
-             ) VALUES (?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?)`,
+             ) VALUES (?, ?, ?, ?, ?, ?, 'preparing', ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             course.school_id,
             course.id,
+            linkedAssignmentId,
             body.title,
             body.moduleKind,
             examMode,
@@ -431,12 +573,28 @@ export function registerExamRoutes(
             userId,
           );
         const examId = Number(res.lastInsertRowid);
-        return db
+        const row = db
           .prepare("SELECT * FROM exams WHERE id = ?")
           .get(examId) as unknown as ExamRow;
+        return { kind: "ok" as const, row, linkedAssignmentSlug };
       }, "exams:create");
 
-      return reply.code(201).send(formatExamResponse(created, true));
+      if (createTxResult.kind === "error") {
+        return reply.code(createTxResult.status).send({
+          code: createTxResult.code,
+          message: createTxResult.message,
+        });
+      }
+
+      return reply
+        .code(201)
+        .send(
+          formatExamResponse(
+            createTxResult.row,
+            true,
+            createTxResult.linkedAssignmentSlug,
+          ),
+        );
     },
   );
 
@@ -493,16 +651,25 @@ export function registerExamRoutes(
       const rows = dbManager.read((db) => {
         const exams = db
           .prepare(
-            "SELECT * FROM exams WHERE course_id = ? ORDER BY created_at DESC, id DESC",
+            `SELECT e.*, a.slug AS linked_assignment_slug
+               FROM exams e
+               LEFT JOIN assignments a ON a.id = e.assignment_id
+              WHERE e.course_id = ?
+              ORDER BY e.created_at DESC, e.id DESC`,
           )
-          .all(courseId) as unknown as ExamRow[];
+          .all(courseId) as unknown as Array<
+          ExamRow & { linked_assignment_slug: string | null }
+        >;
 
         return exams.map((exam) => {
           const stats = db
             .prepare(
               `SELECT COUNT(*) AS total,
                       SUM(CASE WHEN state = 'writing' THEN 1 ELSE 0 END) AS writing,
-                      SUM(CASE WHEN state IN ('submitted','frozen','checking','checked','sent') THEN 1 ELSE 0 END) AS submitted
+                      SUM(CASE WHEN state IN ('submitted','frozen','checking','checked','sent','error') THEN 1 ELSE 0 END) AS submitted,
+                      SUM(CASE WHEN result_points IS NOT NULL AND result_points_max IS NOT NULL THEN 1 ELSE 0 END) AS graded,
+                      SUM(CASE WHEN result_points IS NOT NULL AND result_points_max IS NOT NULL AND released_at IS NULL THEN 1 ELSE 0 END) AS ready_to_release,
+                      SUM(CASE WHEN released_at IS NOT NULL THEN 1 ELSE 0 END) AS released
                  FROM exam_attempts
                 WHERE exam_id = ? AND state != 'archived'`,
             )
@@ -510,14 +677,59 @@ export function registerExamRoutes(
             total: number;
             writing: number | null;
             submitted: number | null;
+            graded: number | null;
+            ready_to_release: number | null;
+            released: number | null;
           };
+
+          let gradeSummary:
+            | {
+                readonly graded: number;
+                readonly readyToRelease: number;
+                readonly released: number;
+                readonly outboxPending: number;
+                readonly outboxSent: number;
+                readonly outboxRetrying: number;
+                readonly outboxFailed: number;
+              }
+            | undefined;
+
+          if (isStaff) {
+            const latestOutbox = readLatestOutboxByAttempt(db, exam.id);
+            let outboxPending = 0;
+            let outboxSent = 0;
+            let outboxRetrying = 0;
+            let outboxFailed = 0;
+            for (const entry of latestOutbox.values()) {
+              if (entry.status === "pending" || entry.status === "sending") {
+                outboxPending += 1;
+              } else if (entry.status === "sent") {
+                outboxSent += 1;
+              } else if (entry.status === "failed_retryable") {
+                outboxRetrying += 1;
+              } else if (entry.status === "failed_permanent") {
+                outboxFailed += 1;
+              }
+            }
+            gradeSummary = {
+              graded: stats.graded ?? 0,
+              readyToRelease: stats.ready_to_release ?? 0,
+              released: stats.released ?? 0,
+              outboxPending,
+              outboxSent,
+              outboxRetrying,
+              outboxFailed,
+            };
+          }
+
           return {
-            ...formatExamResponse(exam, isStaff),
+            ...formatExamResponse(exam, isStaff, exam.linked_assignment_slug),
             attemptSummary: {
               total: stats.total,
               writing: stats.writing ?? 0,
               submitted: stats.submitted ?? 0,
             },
+            ...(gradeSummary !== undefined ? { gradeSummary } : {}),
           };
         });
       });
@@ -547,20 +759,34 @@ export function registerExamRoutes(
         });
       }
 
-      const exam = dbManager.read((db) => {
+      const examRecord = dbManager.read((db) => {
         return db
-          .prepare("SELECT * FROM exams WHERE id = ?")
-          .get(examId) as unknown as ExamRow | undefined;
+          .prepare(
+            `SELECT e.*, a.slug AS linked_assignment_slug
+               FROM exams e
+               LEFT JOIN assignments a ON a.id = e.assignment_id
+              WHERE e.id = ?`,
+          )
+          .get(examId) as unknown as
+          | (ExamRow & { linked_assignment_slug: string | null })
+          | undefined;
       });
-      if (exam === undefined) {
+      if (examRecord === undefined) {
         return reply.code(404).send({
           code: "exam_not_found",
           message: "Exam not found",
         });
       }
+      const exam = examRecord;
 
       const principal = request.authContext!.principal;
       const isStaff = isProctorOrStaff(dbManager, principal, exam);
+      const canGrade = canManageCourse(
+        dbManager,
+        principal,
+        exam.course_id,
+        exam.school_id,
+      );
       if (
         !isStaff &&
         !isEnrolledInCourse(dbManager, principal, exam.course_id, exam.school_id)
@@ -572,89 +798,238 @@ export function registerExamRoutes(
       }
 
       const userId = Number.parseInt(principal.userId, 10);
-      const attempts = dbManager.read((db) => {
-        if (isStaff) {
-          return db
-            .prepare(
-              `SELECT ea.id, ea.user_id, u.username, u.display_name,
-                      ea.state, ea.variant, ea.workspace_id,
-                      ea.allowance_minutes, ea.started_at, ea.deadline_at,
-                      ea.submitted_at, ea.frozen_at, ea.frozen_commit_oid, ea.receipt_sha256
-                 FROM exam_attempts ea
-                 JOIN users u ON u.id = ea.user_id
-                WHERE ea.exam_id = ?
-                ORDER BY ea.id ASC`,
-            )
-            .all(examId) as Array<{
-            id: number;
-            user_id: number;
-            username: string;
-            display_name: string;
-            state: string;
-            variant: string;
-            workspace_id: number | null;
-            allowance_minutes: number;
-            started_at: string | null;
-            deadline_at: string | null;
-            submitted_at: string | null;
-            frozen_at: string | null;
-            frozen_commit_oid: string | null;
-            receipt_sha256: string | null;
-          }>;
+      interface DetailedAttemptRow {
+        id: number;
+        user_id: number;
+        username: string;
+        display_name: string;
+        state: string;
+        variant: string;
+        workspace_id: number | null;
+        allowance_minutes: number;
+        started_at: string | null;
+        deadline_at: string | null;
+        submitted_at: string | null;
+        frozen_at: string | null;
+        frozen_commit_oid: string | null;
+        receipt_sha256: string | null;
+        checked_at: string | null;
+        result_passed: number | null;
+        result_overall: number | null;
+        result_points: number | null;
+        result_points_max: number | null;
+        result_message: string | null;
+        released_at: string | null;
+        sent_at: string | null;
+        sent_score: number | null;
+        error_text: string | null;
+      }
+
+      const detailData = dbManager.read((db) => {
+        const attempts = (
+          isStaff
+            ? db
+                .prepare(
+                  `SELECT ea.id, ea.user_id, u.username, u.display_name,
+                          ea.state, ea.variant, ea.workspace_id,
+                          ea.allowance_minutes, ea.started_at, ea.deadline_at,
+                          ea.submitted_at, ea.frozen_at, ea.frozen_commit_oid, ea.receipt_sha256,
+                          ea.checked_at, ea.result_passed, ea.result_overall,
+                          ea.result_points, ea.result_points_max, ea.result_message,
+                          ea.released_at, ea.sent_at, ea.sent_score, ea.error_text
+                     FROM exam_attempts ea
+                     JOIN users u ON u.id = ea.user_id
+                    WHERE ea.exam_id = ?
+                    ORDER BY ea.id ASC`,
+                )
+                .all(examId)
+            : db
+                .prepare(
+                  `SELECT ea.id, ea.user_id, u.username, u.display_name,
+                          ea.state, ea.variant, ea.workspace_id,
+                          ea.allowance_minutes, ea.started_at, ea.deadline_at,
+                          ea.submitted_at, ea.frozen_at, ea.frozen_commit_oid, ea.receipt_sha256,
+                          ea.checked_at, ea.result_passed, ea.result_overall,
+                          ea.result_points, ea.result_points_max, ea.result_message,
+                          ea.released_at, ea.sent_at, ea.sent_score, ea.error_text
+                     FROM exam_attempts ea
+                     JOIN users u ON u.id = ea.user_id
+                    WHERE ea.exam_id = ? AND ea.user_id = ?
+                    ORDER BY ea.id ASC`,
+                )
+                .all(examId, userId)
+        ) as unknown as DetailedAttemptRow[];
+
+        if (!isStaff) {
+          return {
+            formattedAttempts: attempts.map((a) => ({
+              attemptId: String(a.id),
+              userId: String(a.user_id),
+              username: a.username,
+              displayName:
+                a.display_name.length > 0 ? a.display_name : a.username,
+              state: a.state,
+              variant: a.variant,
+              ...(a.workspace_id !== null
+                ? { workspaceId: String(a.workspace_id) }
+                : {}),
+              allowanceMinutes: a.allowance_minutes,
+              ...(a.started_at !== null ? { startedAt: a.started_at } : {}),
+              ...(a.deadline_at !== null ? { deadlineAt: a.deadline_at } : {}),
+              ...(a.submitted_at !== null ? { submittedAt: a.submitted_at } : {}),
+              ...(a.frozen_at !== null ? { frozenAt: a.frozen_at } : {}),
+              ...(a.frozen_commit_oid !== null
+                ? { frozenCommitOid: a.frozen_commit_oid }
+                : {}),
+              ...(a.receipt_sha256 !== null
+                ? { receiptSha256: a.receipt_sha256 }
+                : {}),
+              // Learners only see points & feedback once explicitly released by the teacher.
+              ...(a.released_at !== null
+                ? {
+                    releasedAt: a.released_at,
+                    ...(a.result_points !== null
+                      ? { resultPoints: a.result_points }
+                      : {}),
+                    ...(a.result_points_max !== null
+                      ? { resultPointsMax: a.result_points_max }
+                      : {}),
+                    ...(a.result_message !== null
+                      ? { resultMessage: a.result_message }
+                      : {}),
+                  }
+                : {}),
+            })),
+            ltiSummary: undefined,
+          };
         }
-        return db
-          .prepare(
-            `SELECT ea.id, ea.user_id, u.username, u.display_name,
-                    ea.state, ea.variant, ea.workspace_id,
-                    ea.allowance_minutes, ea.started_at, ea.deadline_at,
-                    ea.submitted_at, ea.frozen_at, ea.frozen_commit_oid, ea.receipt_sha256
-               FROM exam_attempts ea
-               JOIN users u ON u.id = ea.user_id
-              WHERE ea.exam_id = ? AND ea.user_id = ?
-              ORDER BY ea.id ASC`,
-          )
-          .all(examId, userId) as Array<{
-          id: number;
-          user_id: number;
-          username: string;
-          display_name: string;
-          state: string;
-          variant: string;
-          workspace_id: number | null;
-          allowance_minutes: number;
-          started_at: string | null;
-          deadline_at: string | null;
-          submitted_at: string | null;
-          frozen_at: string | null;
-          frozen_commit_oid: string | null;
-          receipt_sha256: string | null;
-        }>;
+
+        const latestOutbox = readLatestOutboxByAttempt(db, examId);
+        let readyToReleaseCount = 0;
+        let pendingCount = 0;
+        let sentCount = 0;
+        let retryableCount = 0;
+        let failedCount = 0;
+        let ungradedCount = 0;
+        let hasGradedLtiBindings = false;
+
+        const formattedAttempts = attempts.map((a) => {
+          const passback = resolveAttemptLmsPassback(
+            db,
+            exam.id,
+            exam.assignment_id,
+            a.user_id,
+          );
+          const outbox = latestOutbox.get(a.id);
+
+          if (passback.mode === "lti11" || passback.mode === "lti13") {
+            hasGradedLtiBindings = true;
+          } else if (passback.mode === "ungraded") {
+            ungradedCount += 1;
+          }
+
+          if (
+            a.result_points !== null &&
+            a.result_points_max !== null &&
+            a.released_at === null
+          ) {
+            readyToReleaseCount += 1;
+          }
+
+          if (outbox !== undefined) {
+            if (outbox.status === "pending" || outbox.status === "sending") {
+              pendingCount += 1;
+            } else if (outbox.status === "sent") {
+              sentCount += 1;
+            } else if (outbox.status === "failed_retryable") {
+              retryableCount += 1;
+            } else if (outbox.status === "failed_permanent") {
+              failedCount += 1;
+            }
+          }
+
+          return {
+            attemptId: String(a.id),
+            userId: String(a.user_id),
+            username: a.username,
+            displayName: a.display_name.length > 0 ? a.display_name : a.username,
+            state: a.state,
+            variant: a.variant,
+            ...(a.workspace_id !== null
+              ? { workspaceId: String(a.workspace_id) }
+              : {}),
+            allowanceMinutes: a.allowance_minutes,
+            ...(a.started_at !== null ? { startedAt: a.started_at } : {}),
+            ...(a.deadline_at !== null ? { deadlineAt: a.deadline_at } : {}),
+            ...(a.submitted_at !== null ? { submittedAt: a.submitted_at } : {}),
+            ...(a.frozen_at !== null ? { frozenAt: a.frozen_at } : {}),
+            ...(a.frozen_commit_oid !== null
+              ? { frozenCommitOid: a.frozen_commit_oid }
+              : {}),
+            ...(a.receipt_sha256 !== null
+              ? { receiptSha256: a.receipt_sha256 }
+              : {}),
+            ...(a.checked_at !== null ? { checkedAt: a.checked_at } : {}),
+            ...(a.result_passed !== null
+              ? { resultPassed: a.result_passed }
+              : {}),
+            ...(a.result_overall !== null
+              ? { resultOverall: a.result_overall }
+              : {}),
+            ...(a.result_points !== null
+              ? { resultPoints: a.result_points }
+              : {}),
+            ...(a.result_points_max !== null
+              ? { resultPointsMax: a.result_points_max }
+              : {}),
+            ...(a.result_message !== null
+              ? { resultMessage: a.result_message }
+              : {}),
+            ...(a.released_at !== null ? { releasedAt: a.released_at } : {}),
+            ...(a.sent_at !== null ? { sentAt: a.sent_at } : {}),
+            ...(a.sent_score !== null ? { sentScore: a.sent_score } : {}),
+            ...(a.error_text !== null ? { errorText: a.error_text } : {}),
+            lmsPassback: {
+              mode: passback.mode,
+              ...(outbox !== undefined
+                ? {
+                    outboxId: outbox.outboxId,
+                    outboxStatus: outbox.status,
+                    attempts: outbox.attempts,
+                    nextRetryAt: outbox.nextRetryAt,
+                    ...(outbox.lastError !== undefined
+                      ? { lastError: outbox.lastError }
+                      : {}),
+                    ...(outbox.sentAt !== undefined
+                      ? { sentAt: outbox.sentAt }
+                      : {}),
+                  }
+                : {}),
+            },
+          };
+        });
+
+        return {
+          formattedAttempts,
+          ltiSummary: {
+            hasGradedLtiBindings,
+            readyToReleaseCount,
+            pendingCount,
+            sentCount,
+            retryableCount,
+            failedCount,
+            ungradedCount,
+          },
+        };
       });
 
       return reply.code(200).send({
-        ...formatExamResponse(exam, isStaff),
-        attempts: attempts.map((a) => ({
-          attemptId: String(a.id),
-          userId: String(a.user_id),
-          username: a.username,
-          displayName: a.display_name.length > 0 ? a.display_name : a.username,
-          state: a.state,
-          variant: a.variant,
-          ...(a.workspace_id !== null
-            ? { workspaceId: String(a.workspace_id) }
-            : {}),
-          allowanceMinutes: a.allowance_minutes,
-          ...(a.started_at !== null ? { startedAt: a.started_at } : {}),
-          ...(a.deadline_at !== null ? { deadlineAt: a.deadline_at } : {}),
-          ...(a.submitted_at !== null ? { submittedAt: a.submitted_at } : {}),
-          ...(a.frozen_at !== null ? { frozenAt: a.frozen_at } : {}),
-          ...(a.frozen_commit_oid !== null
-            ? { frozenCommitOid: a.frozen_commit_oid }
-            : {}),
-          ...(a.receipt_sha256 !== null
-            ? { receiptSha256: a.receipt_sha256 }
-            : {}),
-        })),
+        ...formatExamResponse(exam, isStaff, exam.linked_assignment_slug),
+        canManage: canGrade,
+        attempts: detailData.formattedAttempts,
+        ...(detailData.ltiSummary !== undefined
+          ? { ltiSummary: detailData.ltiSummary }
+          : {}),
       });
     },
   );
@@ -1100,6 +1475,15 @@ export function registerExamRoutes(
         } else {
           starterFiles = settings.starterFiles ?? [];
         }
+      } else if (
+        (settings.starterFiles === undefined || settings.starterFiles.length === 0) &&
+        exam.assignment_id !== null
+      ) {
+        const linkedAssignmentId = exam.assignment_id;
+        starterFiles = dbManager.read((db) => {
+          const linked = getAssignment(db, linkedAssignmentId);
+          return linked !== undefined ? readStarterFiles(linked) : [];
+        });
       } else {
         starterFiles = settings.starterFiles ?? [];
       }
@@ -1479,6 +1863,405 @@ export function registerExamRoutes(
         state: "frozen",
         frozenCommitOid: frozenCommit.oid,
         receiptSha256,
+      });
+    },
+  );
+
+  // PUT /api/v2/exams/:examId/attempts/:attemptId/grade — Teacher sets/updates attempt score (NEVER auto-pushes!).
+  app.put(
+    `${OIDE_API_PREFIX}/exams/:examId/attempts/:attemptId/grade`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: GradeExamAttemptRequestSchema,
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { examId: string; attemptId: string };
+      const examId = parsePositiveIntId(params.examId);
+      const attemptId = parsePositiveIntId(params.attemptId);
+      if (examId === null || attemptId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid examId or attemptId",
+        });
+      }
+
+      const body = request.body as GradeExamAttemptRequest;
+      if (
+        !Number.isFinite(body.points) ||
+        !Number.isFinite(body.pointsMax) ||
+        body.points > body.pointsMax
+      ) {
+        return reply.code(400).send({
+          code: "invalid_score",
+          message: "points must be between 0 and pointsMax",
+        });
+      }
+
+      const exam = dbManager.read((db) => {
+        return db
+          .prepare("SELECT * FROM exams WHERE id = ?")
+          .get(examId) as unknown as ExamRow | undefined;
+      });
+      if (exam === undefined) {
+        return reply.code(404).send({
+          code: "exam_not_found",
+          message: "Exam not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, exam.course_id, exam.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to grade attempts in this exam",
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const gradableStates = new Set([
+        "submitted",
+        "frozen",
+        "checking",
+        "checked",
+        "sent",
+        "error",
+      ]);
+      if (exam.state === "collecting" || exam.state === "closed") {
+        gradableStates.add("writing");
+      }
+
+      const txResult = dbManager.writeTx((db) => {
+        const attempt = db
+          .prepare(
+            `SELECT id, state, result_message
+               FROM exam_attempts
+              WHERE id = ? AND exam_id = ?`,
+          )
+          .get(attemptId, examId) as
+          | { id: number; state: string; result_message: string | null }
+          | undefined;
+
+        if (attempt === undefined) {
+          return { kind: "not_found" as const };
+        }
+        if (!gradableStates.has(attempt.state)) {
+          return { kind: "not_gradable" as const, state: attempt.state };
+        }
+
+        const nextMessage =
+          body.message !== undefined ? body.message.trim() : attempt.result_message;
+
+        db.prepare(
+          `UPDATE exam_attempts
+              SET state = 'checked',
+                  check_generation = check_generation + 1,
+                  checked_at = ?,
+                  result_points = ?,
+                  result_points_max = ?,
+                  result_message = ?,
+                  released_at = NULL,
+                  error_text = NULL,
+                  updated_at = ?
+            WHERE id = ? AND exam_id = ?`,
+        ).run(
+          nowIso,
+          body.points,
+          body.pointsMax,
+          nextMessage !== null && nextMessage.length > 0 ? nextMessage : null,
+          nowIso,
+          attemptId,
+          examId,
+        );
+
+        return {
+          kind: "ok" as const,
+          checkedAt: nowIso,
+          message:
+            nextMessage !== null && nextMessage.length > 0 ? nextMessage : undefined,
+        };
+      }, "exams:grade-attempt");
+
+      if (txResult.kind === "not_found") {
+        return reply.code(404).send({
+          code: "attempt_not_found",
+          message: "Exam attempt not found",
+        });
+      }
+      if (txResult.kind === "not_gradable") {
+        return reply.code(409).send({
+          code: "attempt_not_gradable",
+          message: `Cannot grade attempt in state '${txResult.state}'`,
+        });
+      }
+
+      return reply.code(200).send({
+        attemptId: String(attemptId),
+        examId: String(examId),
+        state: "checked",
+        resultPoints: body.points,
+        resultPointsMax: body.pointsMax,
+        ...(txResult.message !== undefined ? { resultMessage: txResult.message } : {}),
+        checkedAt: txResult.checkedAt,
+        releasedAt: null,
+      });
+    },
+  );
+
+  // POST /api/v2/exams/:examId/grades/release — Explicit teacher gate: releases grades & enqueues LTI passback.
+  app.post(
+    `${OIDE_API_PREFIX}/exams/:examId/grades/release`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+      schema: {
+        body: Type.Optional(ReleaseExamGradesRequestSchema),
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { examId: string };
+      const examId = parsePositiveIntId(params.examId);
+      if (examId === null) {
+        return reply.code(400).send({
+          code: "invalid_exam_id",
+          message: "Invalid examId",
+        });
+      }
+
+      const exam = dbManager.read((db) => {
+        return db
+          .prepare("SELECT * FROM exams WHERE id = ?")
+          .get(examId) as unknown as ExamRow | undefined;
+      });
+      if (exam === undefined) {
+        return reply.code(404).send({
+          code: "exam_not_found",
+          message: "Exam not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, exam.course_id, exam.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to release grades for this exam",
+        });
+      }
+
+      const body = (request.body ?? {}) as ReleaseExamGradesRequest;
+      let parsedAttemptIds: number[] | undefined;
+      if (body.attemptIds !== undefined) {
+        parsedAttemptIds = [];
+        for (const rawId of body.attemptIds) {
+          const parsed = parsePositiveIntId(rawId);
+          if (parsed === null) {
+            return reply.code(400).send({
+              code: "invalid_attempt_id",
+              message: `Invalid attemptId '${rawId}'`,
+            });
+          }
+          parsedAttemptIds.push(parsed);
+        }
+      }
+
+      const released = releaseExamAttemptGrades(dbManager, {
+        examId,
+        ...(parsedAttemptIds !== undefined
+          ? { attemptIds: parsedAttemptIds }
+          : {}),
+      });
+
+      if (released.enqueuedCount > 0) {
+        gradeOutboxWorker?.scheduleImmediateDrain();
+      }
+
+      return reply.code(200).send({
+        examId: String(examId),
+        ...released,
+      });
+    },
+  );
+
+  // GET /api/v2/exams/:examId/grades/outbox — Inspect LMS grade delivery queue & failure reasons.
+  app.get(
+    `${OIDE_API_PREFIX}/exams/:examId/grades/outbox`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { examId: string };
+      const examId = parsePositiveIntId(params.examId);
+      if (examId === null) {
+        return reply.code(400).send({
+          code: "invalid_exam_id",
+          message: "Invalid examId",
+        });
+      }
+
+      const exam = dbManager.read((db) => {
+        return db
+          .prepare("SELECT * FROM exams WHERE id = ?")
+          .get(examId) as unknown as ExamRow | undefined;
+      });
+      if (exam === undefined) {
+        return reply.code(404).send({
+          code: "exam_not_found",
+          message: "Exam not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, exam.course_id, exam.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to inspect grade passback outbox for this exam",
+        });
+      }
+
+      const outbox = listExamOutboxEntries(dbManager, examId);
+      return reply.code(200).send({
+        examId: String(examId),
+        summary: outbox.summary,
+        items: outbox.items,
+      });
+    },
+  );
+
+  // POST /api/v2/exams/:examId/grades/outbox/:outboxId/retry — Requeue one failed outbox item.
+  app.post(
+    `${OIDE_API_PREFIX}/exams/:examId/grades/outbox/:outboxId/retry`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { examId: string; outboxId: string };
+      const examId = parsePositiveIntId(params.examId);
+      const outboxId = parsePositiveIntId(params.outboxId);
+      if (examId === null || outboxId === null) {
+        return reply.code(400).send({
+          code: "invalid_id",
+          message: "Invalid examId or outboxId",
+        });
+      }
+
+      const exam = dbManager.read((db) => {
+        return db
+          .prepare("SELECT * FROM exams WHERE id = ?")
+          .get(examId) as unknown as ExamRow | undefined;
+      });
+      if (exam === undefined) {
+        return reply.code(404).send({
+          code: "exam_not_found",
+          message: "Exam not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, exam.course_id, exam.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to retry grade passback for this exam",
+        });
+      }
+
+      const result = retryExamOutboxEntry(dbManager, examId, outboxId);
+      if (result.kind === "not_found") {
+        return reply.code(404).send({
+          code: "outbox_entry_not_found",
+          message: "Grade outbox entry not found for this exam",
+        });
+      }
+      if (result.kind === "already_sent") {
+        return reply.code(409).send({
+          code: "outbox_already_sent",
+          message: "Grade has already been delivered to the LMS",
+        });
+      }
+      if (result.kind === "in_progress") {
+        return reply.code(409).send({
+          code: "outbox_in_progress",
+          message: "Grade delivery is currently in progress",
+        });
+      }
+
+      gradeOutboxWorker?.scheduleImmediateDrain();
+      return reply.code(200).send({
+        retried: true,
+        outboxId: result.outboxId,
+        status: "pending",
+      });
+    },
+  );
+
+  // POST /api/v2/exams/:examId/grades/outbox/retry-failed — Requeue all failed/retryable items for an exam.
+  app.post(
+    `${OIDE_API_PREFIX}/exams/:examId/grades/outbox/retry-failed`,
+    {
+      config: {
+        policy: {
+          zones: ["ide", "control"],
+          auth: "user",
+        },
+      },
+    },
+    async (request, reply) => {
+      const params = request.params as { examId: string };
+      const examId = parsePositiveIntId(params.examId);
+      if (examId === null) {
+        return reply.code(400).send({
+          code: "invalid_exam_id",
+          message: "Invalid examId",
+        });
+      }
+
+      const exam = dbManager.read((db) => {
+        return db
+          .prepare("SELECT * FROM exams WHERE id = ?")
+          .get(examId) as unknown as ExamRow | undefined;
+      });
+      if (exam === undefined) {
+        return reply.code(404).send({
+          code: "exam_not_found",
+          message: "Exam not found",
+        });
+      }
+
+      const principal = request.authContext!.principal;
+      if (!canManageCourse(dbManager, principal, exam.course_id, exam.school_id)) {
+        return reply.code(403).send({
+          code: "forbidden",
+          message: "Not authorized to retry grade passback for this exam",
+        });
+      }
+
+      const { retriedIds } = retryFailedExamOutboxEntries(dbManager, examId);
+      if (retriedIds.length > 0) {
+        gradeOutboxWorker?.scheduleImmediateDrain();
+      }
+      return reply.code(200).send({
+        examId: String(examId),
+        retriedCount: retriedIds.length,
+        retriedIds,
       });
     },
   );

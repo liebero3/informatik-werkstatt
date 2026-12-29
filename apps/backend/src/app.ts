@@ -46,12 +46,16 @@ import {
   type Lti13JwksResolver,
 } from "./docks/lti13/lti13-dock.js";
 import { registerLti11Dock } from "./docks/lti11/lti11-dock.js";
+import { LmsGradeOutboxWorker } from "./docks/lms-grade-outbox.js";
 import type { JWTVerifyGetKey } from "jose";
 
 export interface CreateAppOverrides {
   readonly oidcJwks?: JWTVerifyGetKey;
   readonly oidcTokenExchanger?: OidcTokenExchanger;
   readonly lti13JwksResolver?: Lti13JwksResolver;
+  readonly ltiGradeFetch?: typeof fetch;
+  readonly gradeOutboxPollIntervalMs?: number;
+  readonly gradeOutboxAutoDrain?: boolean;
   readonly onZoneCookieViolation?: RegisterSecurityOptions["onZoneCookieViolation"];
   /** Receives the log lines instead of stdout. */
   readonly logStream?: { write(line: string): void };
@@ -73,6 +77,7 @@ export interface BackendApp {
   readonly agentAuthService: AgentAuthService;
   readonly oidcAdapter: OidcAdapter | undefined;
   readonly graderService: UnifiedGraderService;
+  readonly gradeOutboxWorker: LmsGradeOutboxWorker;
   readonly shutdownCoordinator: ShutdownCoordinator;
   readonly close: () => Promise<void>;
 }
@@ -259,7 +264,34 @@ export function createApp(
     dbManager,
     ...overrides?.graderRoutes,
   });
-  registerExamRoutes(app, { dbManager, casStore, gitStore, broker, collabAuthority });
+  const gradeOutboxWorker = new LmsGradeOutboxWorker({
+    dbManager,
+    config,
+    ...(overrides?.ltiGradeFetch !== undefined
+      ? { fetchImpl: overrides.ltiGradeFetch }
+      : {}),
+    ...(overrides?.gradeOutboxPollIntervalMs !== undefined
+      ? { pollIntervalMs: overrides.gradeOutboxPollIntervalMs }
+      : {}),
+    ...(overrides?.gradeOutboxAutoDrain !== undefined
+      ? { autoDrain: overrides.gradeOutboxAutoDrain }
+      : {}),
+    log: app.log,
+  });
+  app.addHook("onReady", async () => {
+    gradeOutboxWorker.start();
+  });
+  app.addHook("preClose", async () => {
+    await gradeOutboxWorker.stop();
+  });
+  registerExamRoutes(app, {
+    dbManager,
+    casStore,
+    gitStore,
+    broker,
+    collabAuthority,
+    gradeOutboxWorker,
+  });
   registerCollabRoutes(app, { dbManager, collabAuthority });
   registerHelpQueueRoutes(app, { dbManager, broker, helpQueueService });
   if (config.enabledDocks.includes("agent")) {
@@ -358,6 +390,7 @@ export function createApp(
     agentAuthService,
     oidcAdapter,
     graderService,
+    gradeOutboxWorker,
     shutdownCoordinator,
     close: async () => {
       await shutdownCoordinator.shutdown();

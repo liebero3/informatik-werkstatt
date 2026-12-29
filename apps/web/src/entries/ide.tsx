@@ -91,9 +91,20 @@ import type {
   SnapshotSummaryItem,
 } from "@oide/ui/snapshot-history";
 
+import type {
+  ExamEntryPanelProps,
+  MissingExamPanelProps,
+} from "./ExamEntryPanel.js";
+import {
+  parseMissingExamLink,
+  type MissingExamLink,
+} from "./exam-entry-helpers.js";
+
 let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null = null;
 let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
 let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
+let cachedExamEntryPanel: ComponentType<ExamEntryPanelProps> | null = null;
+let cachedMissingExamPanel: ComponentType<MissingExamPanelProps> | null = null;
 import {
   createDefaultJavaClassContent,
   DEFAULT_JAVA_SOURCE,
@@ -604,6 +615,18 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   } | null>(null);
   /** Set after an LTI launch whose link names no valid assignment; the start page explains it. */
   const [unusableLink, setUnusableLink] = useState<UnusableLink | null>(null);
+  /** Set after an LTI launch whose `exam_slug` does not match an exam yet (#187). */
+  const [missingExamLink, setMissingExamLink] = useState<MissingExamLink | null>(null);
+  /** Active exam id while writing an exam workspace entered from `/app/pruefung/:examId`. */
+  const [activeExamId, setActiveExamId] = useState<string | null>(null);
+  const [examSubmitBusy, setExamSubmitBusy] = useState<boolean>(false);
+  const [examSubmitError, setExamSubmitError] = useState<string | null>(null);
+  const [ExamEntryPanelComp, setExamEntryPanelComp] = useState<
+    ComponentType<ExamEntryPanelProps> | null
+  >(() => cachedExamEntryPanel);
+  const [MissingExamPanelComp, setMissingExamPanelComp] = useState<
+    ComponentType<MissingExamPanelProps> | null
+  >(() => cachedMissingExamPanel);
   const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
@@ -1202,7 +1225,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // An assignment in exam mode (#212) restricts the tools, but it is no exam session: nobody hands
   // it in, so it must stay possible to leave it.
   const isExamAttempt =
-    activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined;
+    activeWorkspace?.examId !== undefined ||
+    (activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined);
+  const effectiveActiveExamId = activeExamId ?? activeWorkspace?.examId ?? null;
   const hasActiveExamSession =
     activeWorkspace?.frozen === true ||
     isExamAttempt ||
@@ -1311,6 +1336,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         resetMissingAssignment();
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        setMissingExamLink(null);
+        setActiveExamId(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1343,6 +1370,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (state.principal === null) {
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        setMissingExamLink(null);
+        setActiveExamId(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
         changeWorkspaceFiles(() => []);
@@ -1374,6 +1403,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         suggestions: parseAssignmentSuggestions(params),
       };
       setUnusableLink(parseUnusableLink(params));
+      setMissingExamLink(parseMissingExamLink(params));
       const redeemCode = () => {
         setAuthPending(true);
         void authClient
@@ -1387,6 +1417,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             // Without a valid code nothing vouches for the rest of the fragment.
             launchSuggestionsRef.current = null;
             setUnusableLink(null);
+            setMissingExamLink(null);
             setAuthError(
               `Einmal-Anmeldecode ungültig oder abgelaufen. ${
                 cameFromLms()
@@ -2251,6 +2282,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return;
     }
 
+    if (route.kind === "exam") {
+      const key = `exam:${route.examId}:${route.mode}`;
+      if (appliedRouteKeyRef.current !== key) {
+        appliedRouteKeyRef.current = key;
+        setRouteStatusNotice(null);
+        closeActiveWorkspace();
+      }
+      return;
+    }
+
     if (route.kind === "workspace") {
       const key = `workspace:${route.workspaceId}`;
       if (
@@ -2434,8 +2475,77 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   useEffect(() => {
     if (route.kind !== "home") {
       setUnusableLink(null);
+      setMissingExamLink(null);
     }
   }, [route.kind]);
+
+  // Lazy-load exam entry & missing-exam panels so Zone-1 eager bundle stays unaffected.
+  useEffect(() => {
+    if (
+      (route.kind !== "exam" && missingExamLink === null) ||
+      (ExamEntryPanelComp !== null && MissingExamPanelComp !== null)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void import("./ExamEntryPanel.js")
+      .then((mod) => {
+        cachedExamEntryPanel = mod.ExamEntryPanel;
+        cachedMissingExamPanel = mod.MissingExamPanel;
+        if (!cancelled) {
+          setExamEntryPanelComp(() => mod.ExamEntryPanel);
+          setMissingExamPanelComp(() => mod.MissingExamPanel);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [ExamEntryPanelComp, MissingExamPanelComp, missingExamLink, route.kind]);
+
+  const handleSubmitActiveExam = useCallback(async () => {
+    const ws = activeWorkspace;
+    if (effectiveActiveExamId === null || ws === null || ws.frozen || examSubmitBusy) {
+      return;
+    }
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(
+        "Möchtest du deine Prüfung jetzt verbindlich abgeben? Danach kannst du nichts mehr ändern.",
+      )
+    ) {
+      return;
+    }
+    setExamSubmitBusy(true);
+    setExamSubmitError(null);
+    try {
+      await saveEngine.flushAll(ws.id).catch(() => {});
+      const res = await apiFetch(
+        `${OIDE_API_PREFIX}/exams/${encodeURIComponent(effectiveActiveExamId)}/submit`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { message?: string };
+        throw new Error(
+          body.message ?? `Abgabe fehlgeschlagen (HTTP ${res.status}).`,
+        );
+      }
+      setActiveWorkspace((prev) =>
+        prev !== null && prev.id === ws.id ? { ...prev, frozen: true } : prev,
+      );
+      setSaveState("exam_frozen");
+      const submittedExamId = effectiveActiveExamId;
+      setActiveExamId(null);
+      await authClient.fetchMe().catch(() => {});
+      showRoute({ kind: "exam", examId: submittedExamId, mode: "entry" }, "replace");
+    } catch (err: unknown) {
+      setExamSubmitError(
+        err instanceof Error ? err.message : "Prüfung konnte nicht abgegeben werden.",
+      );
+    } finally {
+      setExamSubmitBusy(false);
+    }
+  }, [activeWorkspace, apiFetch, authClient, effectiveActiveExamId, examSubmitBusy, saveEngine, setSaveState, showRoute]);
 
   const handleRetryAssignmentRoute = useCallback(() => {
     setRouteRetryPending(true);
@@ -4259,20 +4369,46 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }}
       />
     ) : null;
+  const missingExamCourse =
+    principal !== null && route.kind === "home" && missingExamLink !== null
+      ? courses.find((course) => course.id === missingExamLink.courseId)
+      : undefined;
+  const missingExamPanel =
+    principal !== null &&
+    missingExamLink !== null &&
+    missingExamCourse !== undefined &&
+    MissingExamPanelComp !== null ? (
+      <MissingExamPanelComp
+        courseTitle={missingExamCourse.title}
+        courseId={missingExamCourse.id}
+        canManage={canManageCourse(missingExamCourse.role, principal.schoolRole)}
+        slug={missingExamLink.slug}
+        onShowCourse={() => {
+          setMissingExamLink(null);
+          scrollToCourses();
+        }}
+      />
+    ) : null;
 
   /** Keeps the free workshop, which offers more than an exam does, out of sight until then. */
+  const isExamRoutePendingAuth =
+    route.kind === "exam" && principal === null && authPending;
+  const isExamRouteView = route.kind === "exam" && principal !== null;
   const isTaskLoading =
-    (route.kind === "assignment" || route.kind === "workspace") &&
-    activeWorkspace === null &&
-    routeStatusNotice === null;
+    isExamRoutePendingAuth ||
+    ((route.kind === "assignment" || route.kind === "workspace") &&
+      activeWorkspace === null &&
+      routeStatusNotice === null);
   const showHomeStartView =
     !isTaskLoading &&
+    !isExamRouteView &&
     !isNavigationLocked &&
     (route.kind === "home" ||
+      (route.kind === "exam" && principal === null) ||
       ((route.kind === "assignment" || route.kind === "workspace") &&
         (principal === null ||
           (routeStatusNotice !== null && activeWorkspace === null))));
-  const isWorkbenchVisible = !showHomeStartView && !isTaskLoading;
+  const isWorkbenchVisible = !showHomeStartView && !isTaskLoading && !isExamRouteView;
 
   const isActiveEditorReadOnly =
     activeWorkspace?.frozen === true ||
@@ -6861,6 +6997,43 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     );
   }
 
+  if (isExamRouteView && route.kind === "exam") {
+    return (
+      <div
+        class="oide-shell"
+        data-theme={theme}
+        data-profile={config.id}
+        style={{
+          minHeight: "100dvh",
+          overflow: "auto",
+          padding: "16px",
+          background: "var(--oide-bg)",
+          color: "var(--oide-fg)",
+        }}
+      >
+        {ExamEntryPanelComp !== null ? (
+          <ExamEntryPanelComp
+            examId={route.examId}
+            mode={route.mode}
+            apiFetch={apiFetch}
+            onEnteredExam={(enteredExamId, workspaceId) => {
+              setActiveExamId(enteredExamId);
+              setExamSubmitError(null);
+              void authClient.fetchMe().catch(() => {});
+              showRoute({ kind: "workspace", workspaceId }, "push");
+            }}
+            onOpenWorkspace={(workspaceId) =>
+              navigateToRoute({ kind: "workspace", workspaceId }, "push")
+            }
+            onGoHome={() => navigateToRoute({ kind: "home" }, "push")}
+          />
+        ) : (
+          <WorkshopSkeleton labelDe="Prüfung wird geladen…" />
+        )}
+      </div>
+    );
+  }
+
   if (showHomeStartView) {
     return (
       <>
@@ -6873,7 +7046,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           schoolLogin={schoolLogin}
           signInStatus={signInStatus}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
-          pendingRoutePanel={accountBanner ?? missingAssignmentPanel ?? unusableLinkPanel}
+          pendingRoutePanel={
+            accountBanner ??
+            missingAssignmentPanel ??
+            missingExamPanel ??
+            unusableLinkPanel
+          }
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           coursesLoading={coursesLoading}
@@ -7017,6 +7195,23 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                   <span style={{ color: "var(--oide-fg-muted)" }}>
                     Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit{isNavigationLocked ? ", Startseite" : ""}
                   </span>
+                  {effectiveActiveExamId !== null && isExamAttempt && !activeWorkspace?.frozen ? (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                      {examSubmitError !== null ? (
+                        <span role="alert" style={{ color: "var(--oide-danger)" }}>
+                          {examSubmitError}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        disabled={examSubmitBusy}
+                        onClick={() => void handleSubmitActiveExam()}
+                      >
+                        {examSubmitBusy ? "Wird abgegeben…" : "Prüfung abgeben"}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               {accountBanner}

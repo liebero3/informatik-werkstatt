@@ -315,6 +315,36 @@ interface AccountCockpitProps {
   readonly onLogout: (isFollowing: boolean) => void;
 }
 
+const VALID_COCKPIT_TABS: ReadonlySet<string> = new Set<CockpitTab>([
+  "lesson",
+  "help",
+  "beamer",
+  "speedgrader",
+  "exams",
+  "ai-drafts",
+  "oral",
+  "bugs",
+]);
+
+function readInitialCockpitQuery(): {
+  readonly tab: CockpitTab;
+  readonly courseId: string;
+  readonly examId: string;
+} {
+  if (typeof window === "undefined") {
+    return { tab: "lesson", courseId: "", examId: "" };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = params.get("tab")?.trim() ?? "";
+  const rawCourse = params.get("course")?.trim() ?? "";
+  const rawExam = params.get("exam")?.trim() ?? "";
+  return {
+    tab: VALID_COCKPIT_TABS.has(rawTab) ? (rawTab as CockpitTab) : "lesson",
+    courseId: /^\d+$/.test(rawCourse) ? rawCourse : "",
+    examId: /^\d+$/.test(rawExam) ? rawExam : "",
+  };
+}
+
 function AccountCockpit({
   authClient,
   principal,
@@ -328,7 +358,8 @@ function AccountCockpit({
   onLogout,
 }: AccountCockpitProps) {
   const userId = principal?.userId ?? null;
-  const [tab, setTab] = useState<CockpitTab>("lesson");
+  const initialQuery = useMemo(() => readInitialCockpitQuery(), []);
+  const [tab, setTab] = useState<CockpitTab>(initialQuery.tab);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -342,7 +373,9 @@ function AccountCockpit({
 
   // Shared Course & Assignment selection (persists across all tabs)
   const [courses, setCourses] = useState<readonly CourseSummary[]>([]);
-  const [selectedCourseId, setSelectedCourseId] = useState<string>("");
+  const [selectedCourseId, setSelectedCourseId] = useState<string>(
+    initialQuery.courseId,
+  );
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>(
     [],
   );
@@ -2076,6 +2109,7 @@ function AccountCockpit({
                   selectedCourseId={selectedCourseId}
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
+                  initialExamId={initialQuery.examId}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                   onNotice={setNotice}
