@@ -1,10 +1,14 @@
 import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
 import { assertNoHorizontalOverflow, trackPageErrors, VIEWPORTS } from "./helpers.js";
 
-const SHARED_COURSE_SLUG = "2026-27/kl6-blocks";
+// The other courses have tests that open their first assignment.
+const SHARED_COURSE_SLUG = "2026-27/diff9-python-web";
 const CODE = "class Main {\n  int erstes(int[] a) {\n    return a[0];\n  }\n}\n";
 
 type Headers = Readonly<Record<string, string>>;
+
+/** By workspace id: other tests sign the same accounts in and rename them meanwhile. */
+const learnerNames = new Map<string, string>();
 
 async function signIn(request: APIRequestContext, account: object): Promise<Headers> {
   const res = await request.post("/api/v2/auth/dev-login", { data: { mode: "bearer", ...account } });
@@ -28,15 +32,16 @@ async function prepare(request: APIRequestContext, visibility: "draft" | "teache
   });
   expect(created.status()).toBe(201);
   const { id } = (await created.json()) as { id: string };
-  for (const account of [
-    { role: "student" },
-    { role: "student", username: "ben@preview.local", displayName: "Ben B." },
-  ]) {
+  for (const [learner, account] of [
+    ["Demo Student", { role: "student" }],
+    ["Ben B.", { role: "student", username: "ben@preview.local" }],
+  ] as const) {
     const opened = await request.post(`/api/v2/assignments/${id}/open`, {
       headers: await signIn(request, account),
       data: {},
     });
     expect(opened.ok()).toBe(true);
+    learnerNames.set(((await opened.json()) as { id: string }).id, learner);
   }
 
   const key = await request.post("/api/v2/cockpit/agent-keys", {
@@ -90,15 +95,21 @@ async function prepare(request: APIRequestContext, visibility: "draft" | "teache
   return { id, slug, courseTitle: course.title };
 }
 
-async function rejectElsewhere(request: APIRequestContext, id: string, learner: string): Promise<void> {
+type Prepared = Awaited<ReturnType<typeof prepare>>;
+
+async function rejectElsewhere(
+  request: APIRequestContext,
+  { id }: Prepared,
+  learner: string,
+): Promise<void> {
   const headers = await signIn(request, { role: "teacher" });
   const url = `/api/v2/assignments/${id}/ai-drafts`;
   const { groups } = (await (await request.get(url, { headers })).json()) as {
-    groups: { hints: { issueId: string; updatedAt: string; studentLabel: string }[] }[];
+    groups: { hints: { issueId: string; updatedAt: string; workspaceId: string }[] }[];
   };
   const { issueId, updatedAt } = groups
     .flatMap(({ hints }) => hints)
-    .find(({ studentLabel }) => studentLabel === learner)!;
+    .find(({ workspaceId }) => learnerNames.get(workspaceId) === learner)!;
   const rejected = await request.post(`${url}/decisions`, {
     headers,
     data: { action: "reject", hints: [{ issueId, updatedAt }] },
@@ -122,16 +133,49 @@ function holdBack() {
   };
 }
 
-async function openInCockpit(page: Page, courseTitle: string, assignmentId: string): Promise<void> {
+async function openInCockpit(page: Page, prepared: Prepared): Promise<void> {
+  await page.route(/\/ai-drafts(\/decisions)?$/, async (route) => {
+    const response = await route.fetch();
+    const answer = (await response.json()) as {
+      groups?: { hints: { workspaceId: string; studentLabel: string }[] }[];
+    };
+    for (const hint of answer.groups?.flatMap(({ hints }) => hints) ?? []) {
+      hint.studentLabel = learnerNames.get(hint.workspaceId) ?? hint.studentLabel;
+    }
+    await route.fulfill({ response, json: answer });
+  });
   await page.goto("/cockpit", { waitUntil: "domcontentloaded" });
+  await signInToCockpit(page, prepared);
+}
+
+/** Signs in on the page as it is and selects the assignment there. */
+async function signInToCockpit(page: Page, { courseTitle, id }: Prepared): Promise<void> {
   await page.getByRole("button", { name: /Dev-Login/i }).first().click();
   await page.getByRole("button", { name: courseTitle, exact: true }).click();
-  await page.getByLabel("Aktuelle Aufgabe").selectOption(assignmentId);
+  await page.getByLabel("Aktuelle Aufgabe").selectOption(id);
+}
+
+async function openDrafts(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Mehr" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: /KI-Entwürfe/ }).click();
+}
+
+/** The server refuses the next request of this kind, because the session has ended. */
+async function endSession(page: Page, method: string, url: string): Promise<void> {
+  await page.route(
+    url,
+    (route) =>
+      route.request().method() === method
+        ? route.fulfill({ status: 401, json: { code: "unauthorized", message: "Expired" } })
+        : route.fallback(),
+    { times: 1 },
+  );
 }
 
 test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async ({ page, browser, request }) => {
   const errors = trackPageErrors(page);
-  const { id, slug, courseTitle } = await prepare(request);
+  const prepared = await prepare(request);
+  const { slug } = prepared;
 
   const learnerContext = await browser.newContext({ viewport: VIEWPORTS.laptop });
   const learner = await learnerContext.newPage();
@@ -144,9 +188,8 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
   await expect(learnerHints).toHaveCount(0);
 
   await page.setViewportSize(VIEWPORTS.phonePortrait);
-  await openInCockpit(page, courseTitle, id);
-  await page.getByRole("button", { name: "Mehr" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: /KI-Entwürfe/ }).click();
+  await openInCockpit(page, prepared);
+  await openDrafts(page);
   const group = page.getByRole("region", { name: "Leeres Feld nicht beachtet" });
   await expect(group.getByRole("checkbox")).toHaveCount(2);
   await expect(group.locator(".oide-ctrl-code-line--meant")).toHaveText(["3    return a[0];", "3    return a[0];"]);
@@ -178,7 +221,7 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
   await group.getByRole("button", { name: "Gemeinsamen Text schreiben" }).click();
   await expect(group.getByText("Der Text gilt für 2 Hinweise.")).toBeVisible();
   await expect(group.getByRole("checkbox", { name: "Ben B." })).toBeDisabled();
-  await rejectElsewhere(request, id, "Ben B.");
+  await rejectElsewhere(request, prepared, "Ben B.");
   await group.getByRole("button", { name: "Text speichern" }).click();
   await expect(group.getByText("Der Text gilt für 1 Hinweis.")).toBeVisible();
   await group.getByRole("button", { name: "Abbrechen" }).click();
@@ -190,7 +233,7 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
   // Somebody else rejects the hint while its text is being changed.
   await group.getByRole("button", { name: "Text für Ben B. ändern" }).click();
   await group.getByRole("textbox", { name: "Hinweis" }).fill("Mein halber Satz");
-  await rejectElsewhere(request, id, "Ben B.");
+  await rejectElsewhere(request, prepared, "Ben B.");
   await group.getByRole("button", { name: "Text speichern" }).click();
   const unsaved = page.getByRole("region", { name: "Nicht gespeicherter Text" });
   await expect(unsaved.getByRole("textbox", { name: "Hinweis" })).toHaveValue("Mein halber Satz");
@@ -249,11 +292,10 @@ test("Lehrkraft prüft KI-Hinweise, Lernende sehen nur die freigegebenen", async
 
 test("Eine zurückgeholte Notiz für die Lehrkraft geht nicht mit der nächsten Freigabe hinaus", async ({ page, request }) => {
   const errors = trackPageErrors(page);
-  const { id, courseTitle } = await prepare(request, "teacher_only");
+  const prepared = await prepare(request, "teacher_only");
   await page.setViewportSize(VIEWPORTS.phonePortrait);
-  await openInCockpit(page, courseTitle, id);
-  await page.getByRole("button", { name: "Mehr" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: /KI-Entwürfe/ }).click();
+  await openInCockpit(page, prepared);
+  await openDrafts(page);
   const panel = page.getByRole("region", { name: "KI-Entwürfe" });
   const group = page.getByRole("region", { name: "Leeres Feld nicht beachtet" });
   const tick = group.getByRole("checkbox", { name: "Ben B." });
@@ -274,8 +316,8 @@ test("Eine zurückgeholte Notiz für die Lehrkraft geht nicht mit der nächsten 
 
 test("Plenumsvorschlag bringt eine Lösung auf den Beamer", async ({ page, context, request }) => {
   const errors = trackPageErrors(page);
-  const { id, courseTitle } = await prepare(request);
-  await openInCockpit(page, courseTitle, id);
+  const prepared = await prepare(request);
+  await openInCockpit(page, prepared);
   await page.getByRole("tab", { name: "Beamer" }).click();
   const draft = page.getByRole("region", { name: "Plenumsvorschlag" });
   await expect(draft).toContainText("Leitfrage: Wann gibt es a[0] nicht?");
@@ -309,4 +351,163 @@ test("Plenumsvorschlag bringt eine Lösung auf den Beamer", async ({ page, conte
   await expect(draft).toHaveCount(0);
   await expect(page.getByText("Ausgeblendete Plenumsvorschläge (1)")).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("Ein angefangener Text überlebt jeden Wechsel und eine neue Anmeldung, aber nicht das Abmelden", async ({ page, request }) => {
+  const errors = trackPageErrors(page);
+  const prepared = await prepare(request);
+  const other = await prepare(request);
+  await page.setViewportSize(VIEWPORTS.tabletLandscape);
+  await openInCockpit(page, prepared);
+  await openDrafts(page);
+  const group = page.getByRole("region", { name: "Leeres Feld nicht beachtet" });
+  const text = group.getByRole("textbox", { name: "Hinweis" });
+  const benTick = group.getByRole("checkbox", { name: "Ben B." });
+  const assignmentPicker = page.getByLabel("Aufgabe für KI-Entwürfe");
+  const coursePicker = page.getByLabel("Kurs für KI-Entwürfe");
+  const unsaved = page.getByRole("group", { name: "Nicht gespeicherte Texte" });
+
+  await benTick.uncheck();
+  await group.getByRole("button", { name: "Text für Demo Student ändern" }).click();
+  await expect(group.getByRole("textbox", { name: "Überschrift (optional)" })).toBeFocused();
+  await text.fill("Nur halb fertig");
+
+  // Another assignment has its own ticks and texts, and says where the unsaved one is.
+  await assignmentPicker.selectOption(other.id);
+  await expect(benTick).toBeChecked();
+  await expect(text).toHaveCount(0);
+  await expect(unsaved.getByRole("button")).toHaveCount(1);
+  await assertNoHorizontalOverflow(page, "Nicht gespeicherte Texte");
+  await unsaved.getByRole("button").click();
+  await expect(text).toHaveValue("Nur halb fertig");
+  await expect(benTick).not.toBeChecked();
+  await expect(unsaved).toHaveCount(0);
+
+  // Another course and another area.
+  const courseId = await coursePicker.inputValue();
+  await coursePicker.selectOption({ index: (await coursePicker.locator("option").count()) - 1 });
+  if ((await coursePicker.inputValue()) === courseId) {
+    await coursePicker.selectOption({ index: 0 });
+  }
+  await expect(unsaved).toContainText("1 in anderen Kursen");
+  await coursePicker.selectOption(courseId);
+  await assignmentPicker.selectOption(prepared.id);
+  await page.getByRole("tab", { name: "Unterricht" }).click();
+  await openDrafts(page);
+  await expect(text).toHaveValue("Nur halb fertig");
+  // Coming back does not pull the focus into the editor.
+  await expect(group.getByRole("textbox", { name: "Überschrift (optional)" })).not.toBeFocused();
+
+  // The session ends while saving: everything stays, and nothing is asked for until signing in.
+  await endSession(page, "PATCH", "**/ai-drafts");
+  await group.getByRole("button", { name: "Text speichern" }).click();
+  const expired = page.getByRole("alert").filter({ hasText: "Deine Anmeldung ist abgelaufen" });
+  await expect(expired).toBeVisible();
+  await expect(page.getByText("Nicht gespeichert, weil deine Anmeldung abgelaufen ist.")).toBeVisible();
+  await expect(text).toHaveValue("Nur halb fertig");
+  const asked: string[] = [];
+  page.on("request", (sent) => asked.push(sent.url()));
+  await page.getByRole("button", { name: "Aktualisieren" }).click();
+  await expect(text).toHaveValue("Nur halb fertig");
+  await assignmentPicker.selectOption(other.id);
+  await expect(page.getByText("Die KI-Entwürfe erscheinen wieder, sobald du angemeldet bist.")).toBeVisible();
+  await assignmentPicker.selectOption(prepared.id);
+  await expect(text).toHaveValue("Nur halb fertig");
+  expect(asked).toEqual([]);
+  await expired.getByRole("button", { name: "Dev-Login" }).click();
+  await expect(expired).toHaveCount(0);
+  await expect(text).toHaveValue("Nur halb fertig");
+  await expect(benTick).not.toBeChecked();
+
+  // The same without the hints it belongs to: the text can still be read and copied.
+  await assignmentPicker.selectOption(other.id);
+  await expect(benTick).toBeChecked();
+  await endSession(page, "GET", "**/ai-drafts");
+  await page.getByRole("button", { name: "Aktualisieren" }).click();
+  await expect(expired).toBeVisible();
+  await assignmentPicker.selectOption(prepared.id);
+  const copy = page.getByRole("region", { name: "Nicht gespeicherter Text" });
+  await expect(copy).toContainText("Dein Text ist noch nicht gespeichert");
+  await expect(copy.getByRole("textbox", { name: "Hinweis" })).toHaveValue("Nur halb fertig");
+  await expired.getByRole("button", { name: "Dev-Login" }).click();
+  await expect(copy).toHaveCount(0);
+  await expect(text).toHaveValue("Nur halb fertig");
+
+  // What is typed while saving stays as well.
+  const save = holdBack();
+  await page.route("**/ai-drafts", save.handler, { times: 1 });
+  await group.getByRole("button", { name: "Text speichern" }).click();
+  await save.fetched;
+  await text.fill("Nur halb fertig, und noch ein Satz");
+  await save.deliver();
+  await expect(page.getByText("Text von 1 Hinweis geändert.")).toBeVisible();
+  await expect(text).toHaveValue("Nur halb fertig, und noch ein Satz");
+
+  // Signing out asks first; afterwards nothing is left for the next person.
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await page.getByRole("button", { name: "Abmelden" }).click();
+  await expect(text).toHaveValue("Nur halb fertig, und noch ein Satz");
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "Abmelden" }).click();
+  await expect(page.getByText("Abgemeldet.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "KI-Entwürfe" })).toHaveCount(0);
+  await signInToCockpit(page, prepared);
+  await openDrafts(page);
+  await expect(benTick).toBeChecked();
+  await expect(text).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("Plenumsvorschläge erscheinen nach neuer Anmeldung von selbst wieder", async ({ page, request }) => {
+  const prepared = await prepare(request);
+  await openInCockpit(page, prepared);
+  await endSession(page, "GET", "**/plenum-drafts");
+  await page.getByRole("tab", { name: "Beamer" }).click();
+  const expired = page.getByRole("alert").filter({ hasText: "Deine Anmeldung ist abgelaufen" });
+  const draft = page.getByRole("region", { name: "Plenumsvorschlag" });
+  await expect(expired).toBeVisible();
+  await expect(draft).toHaveCount(0);
+  await expired.getByRole("button", { name: "Dev-Login" }).click();
+  await expect(draft).toContainText("Leitfrage");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.getByRole("button", { name: "Abmelden" }).click();
+  await expect(page.getByText("Abgemeldet.")).toBeVisible();
+  await expect(draft).toHaveCount(0);
+});
+
+test("Lernende behalten ihren Hinweis bei abgelaufener Anmeldung, nach „iPad leeren“ ist er weg", async ({ page, request }) => {
+  const prepared = await prepare(request);
+  const headers = await signIn(request, { role: "teacher" });
+  const url = `/api/v2/assignments/${prepared.id}/ai-drafts`;
+  const { groups } = (await (await request.get(url, { headers })).json()) as {
+    groups: { hints: { issueId: string; updatedAt: string }[] }[];
+  };
+  const hints = groups.flatMap((group) =>
+    group.hints.map(({ issueId, updatedAt }) => ({ issueId, updatedAt })),
+  );
+  const released = await request.post(`${url}/decisions`, { headers, data: { action: "release", hints } });
+  expect(released.status()).toBe(200);
+
+  await page.goto(`/app/kurs/${encodeURIComponent(SHARED_COURSE_SLUG)}/${encodeURIComponent(prepared.slug)}`);
+  await page.getByRole("checkbox", { name: /Gemeinsames Gerät/ }).first().check();
+  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).click();
+  await expect(page.locator(".cm-content").first()).toContainText("erstes");
+  await page.getByRole("tab", { name: /^Aufgabe/ }).first().click();
+  const panel = page.getByRole("region", { name: "KI-Hinweise" });
+  await expect(panel).toContainText("KI-Hinweis · Fehler");
+
+  await endSession(page, "GET", "**/ai-hints");
+  await Promise.all([
+    page.waitForResponse("**/ai-hints"),
+    page.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))),
+  ]);
+  await expect(page.getByText("Deine Anmeldung ist abgelaufen").first()).toBeVisible();
+  await expect(panel).toBeVisible();
+
+  await page.getByRole("button", { name: "Weitere Aktionen" }).click();
+  await page.getByText("iPad leeren", { exact: true }).click();
+  await page.getByRole("button", { name: "Jetzt leeren" }).click();
+  await page.getByRole("button", { name: "Dev: Schüler", exact: true }).waitFor();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByText("Was passiert bei einem")).toHaveCount(0);
 });

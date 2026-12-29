@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type AiDraftsDecisionRequest,
@@ -11,6 +11,13 @@ import {
   type CourseSummary,
 } from "@oide/contracts";
 import { CheckIcon, HistoryIcon, SafeMarkdown, TrashIcon } from "@oide/ui";
+import {
+  BLANK_HINT_REVIEW,
+  hasUnsavedHintText,
+  type HintDesk,
+  type HintTextDraft,
+} from "./grading-drafts.js";
+import { useLoaded } from "./use-loaded.js";
 import {
   countHints,
   describePlace,
@@ -29,6 +36,9 @@ export interface AiDraftsPanelProps {
   readonly assignments: readonly AssignmentSummary[];
   readonly selectedAssignmentId: string;
   readonly onSelectAssignment: (assignmentId: string) => void;
+  /** Kept above, so that nothing begun gets lost here. */
+  readonly desk: HintDesk;
+  readonly sessionExpired: boolean;
   readonly apiFetch: ApiFetch;
 }
 
@@ -40,8 +50,15 @@ export function AiDraftsPanel({
   assignments,
   selectedAssignmentId,
   onSelectAssignment,
+  desk,
+  sessionExpired,
   apiFetch,
 }: AiDraftsPanelProps) {
+  const unsavedElsewhere = Object.keys(desk.drafts).filter(
+    (id) => id !== selectedAssignmentId && hasUnsavedHintText(desk.drafts[id]!),
+  );
+  const unsavedHere = assignments.filter(({ id }) => unsavedElsewhere.includes(id));
+  const otherCount = unsavedElsewhere.length - unsavedHere.length;
   return (
     <section class="oide-ctrl-section" aria-label="KI-Entwürfe">
       <div class="oide-ctrl-section-header">
@@ -81,6 +98,24 @@ export function AiDraftsPanel({
           </select>
         </div>
       </div>
+      {unsavedElsewhere.length > 0 ? (
+        <div role="group" aria-label="Nicht gespeicherte Texte" class="oide-ctrl-row">
+          <span class="oide-ctrl-subtitle">Nicht gespeichert:</span>
+          {unsavedHere.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              class="oide-btn oide-ctrl-touch-btn"
+              onClick={() => onSelectAssignment(a.id)}
+            >
+              {a.title}
+            </button>
+          ))}
+          {otherCount > 0 ? (
+            <span class="oide-ctrl-subtitle">{otherCount} in anderen Kursen</span>
+          ) : null}
+        </div>
+      ) : null}
       {selectedAssignmentId.length === 0 ? (
         <div class="oide-ctrl-empty">Wähle eine Aufgabe, um ihre KI-Entwürfe zu sehen.</div>
       ) : (
@@ -88,6 +123,8 @@ export function AiDraftsPanel({
         <AiDraftsReview
           key={selectedAssignmentId}
           assignmentId={selectedAssignmentId}
+          desk={desk}
+          sessionExpired={sessionExpired}
           apiFetch={apiFetch}
         />
       )}
@@ -101,12 +138,6 @@ interface Message {
   readonly undo?: () => void;
 }
 
-interface Editing {
-  readonly hints: readonly AiHintDraft[];
-  readonly title: string;
-  readonly body: string;
-}
-
 const DECISION_DONE_DE: Readonly<Record<Decision, string>> = {
   release: "freigegeben",
   reject: "verworfen",
@@ -115,58 +146,71 @@ const DECISION_DONE_DE: Readonly<Record<Decision, string>> = {
 
 function AiDraftsReview({
   assignmentId,
+  desk: { drafts, change, loaded, setLoaded },
+  sessionExpired,
   apiFetch,
 }: {
   readonly assignmentId: string;
+  readonly desk: HintDesk;
+  readonly sessionExpired: boolean;
   readonly apiFetch: ApiFetch;
 }) {
-  const [data, setData] = useState<AiDraftsResponse | null>(null);
+  const { ticks, editing } = drafts[assignmentId] ?? BLANK_HINT_REVIEW;
   const [message, setMessage] = useState<Message | null>(null);
-  const [busy, setBusy] = useState<boolean>(false);
-  /** Only what differs from `isTickedAtFirst`. */
-  const [ticks, setTicks] = useState<Readonly<Record<string, boolean>>>({});
-  const [editing, setEditing] = useState<Editing | null>(null);
+  const [saving, setSaving] = useState<boolean>(false);
   const messageRef = useRef<HTMLDivElement | null>(null);
+  /** Only a button moves the focus into the editor, not coming back to an open one. */
+  const editorWantsFocusRef = useRef<boolean>(false);
   const url = `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignmentId)}/ai-drafts`;
+  const setEditing = (next: HintTextDraft | null) => change(assignmentId, () => ({ editing: next }));
+
+  const showError = useCallback(
+    (text: string | null) => setMessage(text !== null ? { text, failed: true } : null),
+    [],
+  );
+  const { data, loading, reload, refresh } = useLoaded({
+    loaded,
+    setLoaded,
+    apiFetch,
+    url,
+    sessionExpired,
+    failureDe: "KI-Entwürfe konnten nicht geladen werden",
+    onError: showError,
+  });
+  const busy = saving || loading;
 
   /** Returns the new state of all hints, or `null` after a failure, which is on display then. */
-  const send = async (path: string, init?: RequestInit): Promise<AiDraftsResponse | null> => {
-    setBusy(true);
+  const send = async (path: string, init: RequestInit): Promise<AiDraftsResponse | null> => {
+    setSaving(true);
     try {
       const res = await apiFetch(path, init);
       if (!res.ok) {
         const error = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
         if (error.code === "drafts_changed") {
-          const fresh = await apiFetch(url);
-          if (fresh.ok) {
-            setData((await fresh.json()) as AiDraftsResponse);
-          }
+          await refresh();
         }
         setMessage({
-          text: error.message ?? `Der Server hat abgelehnt (HTTP ${res.status}).`,
+          text:
+            res.status === 401
+              ? "Nicht gespeichert, weil deine Anmeldung abgelaufen ist."
+              : (error.message ?? `Der Server hat abgelehnt (HTTP ${res.status}).`),
           failed: true,
         });
         return null;
       }
       const next = (await res.json()) as AiDraftsResponse;
-      setData(next);
+      // The answer may come when another assignment is open. Its hints stay on display.
+      setLoaded((current) =>
+        current === null || current.url === url ? { url, data: next } : current,
+      );
       return next;
     } catch {
       setMessage({ text: "Der Server ist gerade nicht erreichbar.", failed: true });
       return null;
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   };
-
-  const load = async () => {
-    setMessage(null);
-    await send(url);
-  };
-  useEffect(() => {
-    void load();
-    // The component is mounted anew for every assignment.
-  }, []);
 
   // The buttons just used are often gone; keyboard and screen reader users go on from here.
   useEffect(() => {
@@ -185,11 +229,13 @@ function AiDraftsReview({
     });
     if (next !== null) {
       // Taken back, a hint has to be ticked anew: it may have been released by mistake.
-      setTicks((current) =>
-        Object.fromEntries(
-          Object.entries(current).filter(([id]) => !hints.some(({ issueId }) => issueId === id)),
+      change(assignmentId, (current) => ({
+        ticks: Object.fromEntries(
+          Object.entries(current.ticks).filter(
+            ([id]) => !hints.some(({ issueId }) => issueId === id),
+          ),
         ),
-      );
+      }));
       setMessage({
         text: `${countHints(hints.length)} ${DECISION_DONE_DE[action]}.`,
         failed: false,
@@ -209,7 +255,14 @@ function AiDraftsReview({
       return;
     }
     if (before !== undefined) {
-      setEditing(null); // Undoing an earlier change leaves a text begun since then alone.
+      // Undoing an earlier change leaves a text begun since then alone, and so does saving with
+      // what was typed meanwhile.
+      const saved = changed[0]!;
+      change(assignmentId, ({ editing: now }) =>
+        now !== null && now.title === saved.title && now.body === saved.body
+          ? { editing: null }
+          : {},
+      );
     }
     setMessage({
       text:
@@ -239,8 +292,16 @@ function AiDraftsReview({
 
   const isTicked = (hint: AiHintDraft) => ticks[hint.issueId] ?? isTickedAtFirst(hint);
 
-  const openEditor = (hints: readonly AiHintDraft[]) =>
+  const openEditor = (hints: readonly AiHintDraft[]) => {
+    editorWantsFocusRef.current = true;
     setEditing({ hints, title: hints[0]!.title ?? "", body: hints[0]!.body });
+  };
+  const focusOnce = useCallback((element: HTMLElement | null) => {
+    if (element !== null && editorWantsFocusRef.current) {
+      editorWantsFocusRef.current = false;
+      element.focus();
+    }
+  }, []);
 
   const allHints = data?.groups.flatMap(({ hints }) => hints) ?? [];
   // As they are now: somebody else may have decided or replaced some since the editor was opened.
@@ -249,7 +310,7 @@ function AiDraftsReview({
       ? []
       : allHints.filter((hint) => hint.state === "open" && isSameHint(editing.hints, hint));
 
-  const renderEditor = ({ hints, title, body }: Editing) => (
+  const renderEditor = ({ hints, title, body }: HintTextDraft) => (
     <form
       class="oide-ctrl-ai-editor"
       aria-label="Text ändern"
@@ -308,9 +369,10 @@ function AiDraftsReview({
             type="checkbox"
             checked={isTicked(hint)}
             disabled={isGroupEdited}
-            onChange={(e) =>
-              setTicks({ ...ticks, [hint.issueId]: e.currentTarget.checked })
-            }
+            onChange={(e) => {
+              const { checked } = e.currentTarget;
+              change(assignmentId, (now) => ({ ticks: { ...now.ticks, [hint.issueId]: checked } }));
+            }}
           />
           <span>{hint.studentLabel}</span>
         </label>
@@ -443,14 +505,16 @@ function AiDraftsReview({
           {data === null
             ? busy
               ? "KI-Entwürfe werden geladen…"
-              : ""
+              : sessionExpired
+                ? "Die KI-Entwürfe erscheinen wieder, sobald du angemeldet bist."
+                : ""
             : `${countHints(allHints.filter(({ state }) => state === "open").length)} zu prüfen`}
         </p>
         <button
           type="button"
           class="oide-btn oide-ctrl-touch-btn"
           disabled={busy}
-          onClick={() => void load()}
+          onClick={() => void reload()}
         >
           <HistoryIcon size={14} />
           <span>Aktualisieren</span>
@@ -478,15 +542,17 @@ function AiDraftsReview({
         </div>
       ) : null}
 
-      {editing !== null && edited.length === 0 ? (
+      {editing !== null && edited.length === 0 && (data !== null || !busy) ? (
         <section
           class="oide-ctrl-ai-editor"
           aria-label="Nicht gespeicherter Text"
           ref={bringIntoView}
         >
           <p class="oide-ctrl-subtitle">
-            Dein Text wurde nicht gespeichert, denn der Hinweis ist kein offener Entwurf mehr. Du
-            kannst den Text hier kopieren.
+            {data !== null
+              ? "Dein Text wurde nicht gespeichert, denn der Hinweis ist kein offener Entwurf mehr."
+              : "Dein Text ist noch nicht gespeichert, und die KI-Entwürfe sind gerade nicht geladen."}{" "}
+            Du kannst den Text hier kopieren.
           </p>
           {editing.title.length > 0 ? (
             <label class="oide-ctrl-field">
@@ -525,10 +591,6 @@ function AiDraftsReview({
       {renderHandled("rejected", "Verworfen", "Wiederherstellen")}
     </>
   );
-}
-
-function focusOnce(element: HTMLElement | null): void {
-  element?.focus();
 }
 
 /** Not to the top: the message stays there. */

@@ -2048,6 +2048,8 @@ function AccountCockpit({
                   assignments={assignments}
                   selectedAssignmentId={activeAssignmentId}
                   onSelectAssignment={setSelectedAssignmentId}
+                  desk={grading.aiHints}
+                  sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
                 />
               ) : null}
@@ -2173,6 +2175,7 @@ function AccountCockpit({
                     <PlenumDraftsPanel
                       key={activeAssignmentId}
                       assignmentId={activeAssignmentId}
+                      sessionExpired={sessionExpired}
                       apiFetch={apiFetch}
                       candidates={beamerCandidates}
                       onShow={handleShowSolution}

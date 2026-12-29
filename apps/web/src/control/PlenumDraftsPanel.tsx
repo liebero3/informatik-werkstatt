@@ -10,6 +10,8 @@ import { EyeIcon, SafeMarkdown } from "@oide/ui";
 
 export interface PlenumDraftsPanelProps {
   readonly assignmentId: string;
+  /** Signing in again loads what could not be loaded meanwhile. */
+  readonly sessionExpired: boolean;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   /** What the running beamer session may show. */
   readonly candidates: readonly { readonly workspaceId: string; readonly anonymousLabel: string }[];
@@ -22,6 +24,7 @@ export interface PlenumDraftsPanelProps {
  */
 export function PlenumDraftsPanel({
   assignmentId,
+  sessionExpired,
   apiFetch,
   candidates,
   onShow,
@@ -52,9 +55,11 @@ export function PlenumDraftsPanel({
     }
   };
   useEffect(() => {
-    send(url);
+    if (!sessionExpired) {
+      send(url);
+    }
     // The component is mounted anew for every assignment.
-  }, []);
+  }, [sessionExpired]);
 
   const setStatus = (draft: PlenumDraft, status: PlenumDraftPatch["status"]) =>
     send(`${url}/${encodeURIComponent(draft.briefingId)}`, {

@@ -5618,6 +5618,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const aiHints = useReleasedAiHints(
     activeWorkspace?.assignmentId !== undefined && principal !== null ? activeWorkspace.id : null,
     apiFetch,
+    sessionEnd !== null,
   );
 
   const taskInspectorTab: WorkbenchInspectorTab = useMemo(

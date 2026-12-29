@@ -7,17 +7,28 @@ import {
 import { SafeMarkdown } from "@oide/ui";
 import { describePlace, HINT_CATEGORY_LABELS_DE } from "../ai-hint-helpers.js";
 
-/** The AI hints a teacher has released for this submission; `null` stands for no submission. */
+type ApiFetch = (path: string, init?: RequestInit) => Promise<Response>;
+
+const NO_HINTS: readonly ReleasedAiHint[] = [];
+
+/**
+ * The AI hints a teacher has released for this submission; `null` stands for no submission.
+ * `apiFetch` belongs to one account and has to change with it.
+ */
 export function useReleasedAiHints(
   workspaceId: string | null,
-  apiFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  apiFetch: ApiFetch,
+  sessionExpired: boolean,
 ): readonly ReleasedAiHint[] {
-  const [hints, setHints] = useState<readonly ReleasedAiHint[]>([]);
+  const [loaded, setLoaded] = useState<{
+    readonly workspaceId: string;
+    readonly apiFetch: ApiFetch;
+    readonly hints: readonly ReleasedAiHint[];
+  } | null>(null);
 
   useEffect(() => {
-    setHints([]);
-    if (workspaceId === null) {
-      return;
+    if (workspaceId === null || sessionExpired) {
+      return; // The page of an expired session keeps what it shows.
     }
     let cancelled = false;
     let lastRequest = 0;
@@ -27,14 +38,14 @@ export function useReleasedAiHints(
       const res = await apiFetch(
         `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(workspaceId)}/ai-hints`,
       );
-      if (!res.ok && ![401, 403, 404].includes(res.status)) {
-        return; // Overloaded or restarting: what is on display stays.
+      if (!res.ok && ![403, 404].includes(res.status)) {
+        return; // Overloaded, restarting or signed out: what is on display stays.
       }
-      const loaded = res.ok ? ((await res.json()) as ReleasedAiHintsResponse).hints : [];
+      const hints = res.ok ? ((await res.json()) as ReleasedAiHintsResponse).hints : NO_HINTS;
       // Answers may overtake each other; an older one could bring back a hint that was withdrawn.
       if (!cancelled && request > lastShown) {
         lastShown = request;
-        setHints(loaded);
+        setLoaded({ workspaceId, apiFetch, hints });
       }
     };
     const reload = () => {
@@ -50,9 +61,12 @@ export function useReleasedAiHints(
       cancelled = true;
       document.removeEventListener("visibilitychange", reload);
     };
-  }, [apiFetch, workspaceId]);
+  }, [apiFetch, sessionExpired, workspaceId]);
 
-  return hints;
+  // Not one frame of another submission or account.
+  return loaded !== null && loaded.workspaceId === workspaceId && loaded.apiFetch === apiFetch
+    ? loaded.hints
+    : NO_HINTS;
 }
 
 /** Shows nothing if there are no hints. */
