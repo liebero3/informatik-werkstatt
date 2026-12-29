@@ -90,7 +90,9 @@ async function makeSchool() {
       expect(res.status).toBe(302);
       const authorization = new URL(res.location).searchParams;
       // On a shared device the sign-on server must not just let the previous person in again.
-      expect(authorization.get("prompt")).toBe(query.includes("sharedDevice=true") ? "login" : null);
+      expect(authorization.get("prompt")).toBe(
+        /sharedDevice=true|prompt=login/.test(query) ? "login" : null,
+      );
       nonce = authorization.get("nonce")!;
       return authorization.get("state")!;
     };
@@ -199,6 +201,11 @@ describe("school login", () => {
     expect(inApp.location).toMatch(/^\/app\/dock-handoff#code=/);
     expect(fragmentOf(inApp.location).get("next")).toBe("/app/kurs/q1/listen");
     expect(app.jar.size).toBe(0);
+
+    // A page that needs its account back has the sign-on server ask, but still stays signed in.
+    const again = school.makeBrowser();
+    await again.logIn("redirectTo=/app/login-window&prompt=login");
+    expect(again.jar.size).toBe(1);
 
     // A frame without cookies, or somebody else's login link: only the page itself is signed in.
     const state = await school.makeBrowser().startLogin("redirectTo=/cockpit");

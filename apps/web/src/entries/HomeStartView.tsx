@@ -34,6 +34,7 @@ import {
   type HomeSummaryResponse,
   type WorkStatusBadgeMeta,
 } from "./home-start-helpers.js";
+import type { SchoolLoginLink } from "./session-expired.js";
 import { AiFeedbackSettingPanel, type ApiFetch } from "./AiFeedbackSettingPanel.js";
 
 export interface HomeStartViewProps {
@@ -43,7 +44,9 @@ export interface HomeStartViewProps {
   readonly devSharedDeviceChecked: boolean;
   readonly devAuthEnabled?: boolean;
   readonly authError: string | null;
-  readonly schoolLoginHref: string;
+  readonly schoolLogin: SchoolLoginLink;
+  /** Shown instead of the login while it is not known whether somebody is signed in. */
+  readonly signInStatus: string | null;
   readonly pendingRouteNotice: string | null;
   /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
   readonly pendingRoutePanel?: ComponentChildren;
@@ -236,7 +239,8 @@ export function HomeStartView({
   devSharedDeviceChecked,
   devAuthEnabled = true,
   authError,
-  schoolLoginHref,
+  schoolLogin,
+  signInStatus,
   pendingRouteNotice,
   pendingRoutePanel = null,
   hasPendingDrafts = false,
@@ -750,7 +754,11 @@ export function HomeStartView({
           ))}
         </nav>
 
-        {principal === null ? (
+        {signInStatus !== null ? (
+          <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+            {signInStatus}
+          </p>
+        ) : principal === null ? (
           <section
             aria-label="Anmeldung"
             style={{
@@ -795,7 +803,7 @@ export function HomeStartView({
               }}
             >
               <a
-                href={schoolLoginHref}
+                {...schoolLogin}
                 class="oide-btn oide-btn--primary"
               >
                 Schul-Login (OIDC)
