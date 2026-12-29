@@ -49,6 +49,7 @@ import {
   AI_OPT_OUT_SQL,
   ASSIGNMENT_ACCESS_SQL,
   LEARNER_SQL,
+  readTaskTexts,
   visibleStarterFiles,
   SUBMISSIONS_NOTICE,
   assignmentAccessParams,
@@ -186,6 +187,7 @@ function readTeacherTexts(db: DatabaseSync, assignment: ResolvedAssignment) {
   const filter = new SubmissionPseudonymizer(
     new NameIndex(readAssignmentPeople(db, assignment)),
     nobody,
+    readTaskTexts(assignment),
   );
   const files = visibleStarterFiles(assignment);
   const redactions = filter.redactFiles(files.map((file) => ({ ...file, keepPath: true })));
@@ -444,7 +446,7 @@ export function registerAgentAssignmentRoutes(
         const isUnchanged = createStarterComparison(db, assignment);
         const readSubmission = createSubmissionReader(db, assignment);
         const submissions = page.map(({ head, contentRevision, pending }): AgentSubmission => {
-          const { files, createReportFilter } = readSubmission(head.id, head.ownerId);
+          const { files, placeholderLabels, createReportFilter } = readSubmission(head.id, head.ownerId);
           return {
             submissionId: submissionIdOf(ctx, assignment.id, head.id),
             moduleKind: head.kind,
@@ -454,6 +456,7 @@ export function registerAgentAssignmentRoutes(
             unchangedFromStarter: isUnchanged(head),
             pending,
             latestCheck: readLatestCheck(db, head.id, createReportFilter),
+            placeholderLabels,
             files: files.map(({ redaction, readOnly, sha256, updatedAt }) => ({
               path: { untrusted: redaction.path },
               content: { untrusted: redaction.content },

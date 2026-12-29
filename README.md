@@ -19,7 +19,7 @@ Informatik-Werkstatt unifies seven interactive computer science workbenches, a s
 | `@oide/sql-engine` | `node:sqlite` sandboxed SQL execution & Authorizer lockdown, query stepper, ER-diagram generator, equivalence grader, and live NRW Q2 `DatabaseConnector` ↔ SQLite bridge. |
 | `@oide/edu-modules` | All 7 interactive instructional workbenches plus Touch Pixel/Sprite Editor (`oide.sprite.v1`) and GridWorld Level Editor (`oide.gridworld.v1`). |
 | `@oide/ui` | Preact 11 + `@preact/signals` + CodeMirror 6 workbench shell, accessible UI primitives, SpeedGrader, Beamer showcase, Quiet Live-Help Queue, and didactic widgets. |
-| `@oide/cli` | `oide` CLI: `oide verify` (offline Course-as-Code validator), `oide sync` (fills a course from a directory of task files), `oide mcp` (Model Context Protocol stdio server), and `oide import-legacy-db` (read-only legacy database importer). |
+| `@oide/cli` | `oide` CLI: `oide verify` (offline Course-as-Code validator), `oide sync` (fills a course from a directory of task files), `oide mcp` (Model Context Protocol stdio server), `oide ai-batch` (draft hints on all submissions of an assignment with a language model), and `oide import-legacy-db` (read-only legacy database importer). |
 
 ### Applications (`apps/*`)
 
@@ -94,11 +94,13 @@ node packages/cli/dist/bin.js mcp
 node packages/cli/dist/bin.js --help
 ```
 
+Unknown options and missing values end with exit code 1 before anything happens.
+
 #### Filling a course from files (`oide sync`)
 
 ```bash
 export OIDE_API_URL=https://werkstatt.example
-export OIDE_AGENT_TOKEN=...            # agent key with the scope templates:sync
+export OIDE_AGENT_TOKEN=...            # agent key with the scope templates:sync, or use --token-file <file>
 
 # Show what would change; nothing is written
 node packages/cli/dist/bin.js sync --dir ./curriculum --dry-run
@@ -141,6 +143,44 @@ Teachers who only hold the course role (LTI launch) also name their courses. Suc
 - **Exam tasks** are created as drafts that learners cannot see. To release one, choose "Archivieren" and then "Wieder sichtbar machen" in the cockpit.
 - **Tasks that belong to an exam** in the exam panel cannot be synced until that exam is archived, and the sync stops as a whole. `--skip <task-slug>` leaves them out: they stay exactly as they are, and everything else is synced.
 - **Limits:** 8 MiB per sync, 1 MiB and UTF-8 text per file, 30 files per task.
+
+#### Draft hints on all submissions (`oide ai-batch`)
+
+One command asks a language model about every submission of an assignment. The answers are stored as drafts: hints for single submissions and one plenum draft with the common mistakes. Nothing is published, learners see a hint only after a teacher has released it. Until the cockpit shows the drafts, `GET /api/v2/agent/assignments/<slug>/hints` lists the hints of a key.
+
+The model runs on any server with an OpenAI-compatible interface that supports `response_format: json_schema`, preferably one of your own.
+
+```bash
+export OIDE_API_URL=https://werkstatt.example
+
+# How many submissions, how many questions? The model is not contacted, nothing is stored
+node packages/cli/dist/bin.js ai-batch --assignment q1-lds/schlange \
+  --token-file ~/.config/oide/agent.key --dry-run
+
+node packages/cli/dist/bin.js ai-batch --assignment q1-lds/schlange \
+  --token-file ~/.config/oide/agent.key \
+  --llm-url http://localhost:8080/v1 --llm-key-file ~/.config/oide/llm.key
+```
+
+Create the agent key with `POST /api/v2/cockpit/agent-keys`:
+
+```json
+{
+  "name": "Nightly hints",
+  "profile": "nightly-daemon",
+  "scopes": ["submissions:read", "hints:draft", "plenum:draft"],
+  "expiresInDays": 90
+}
+```
+
+- **Keys** come from files or from `OIDE_AGENT_TOKEN` and `OIDE_LLM_API_KEY`, never from the command line. The model server may do without a key.
+- **What the model gets:** the task, its starter files, the code of a submission and the result of its last automatic check. Known names and e-mail addresses are replaced by placeholders, other personal details may remain in the code. Choose the server accordingly. Submissions of learners who object to AI feedback, of running exams, and those that have nothing but the starter files (other blank lines do not count) are left out. The submissions are listed again after every pause and otherwise every five minutes, so that an objection during a long run counts as well.
+- **Few questions:** submissions with the same code count once, whatever their line endings and blank lines; each still gets the hint at its own lines. The task comes first in every request, so that the server can reuse it from its prefix cache.
+- **Interruptions:** run the same command again after Ctrl+C, a crash or a power cut. It only asks about what is missing. The same holds the next day: only new and changed submissions are asked about, and drafts nobody has touched are replaced, also those that followed a published hint. If there are fewer hints on the new code than before, the surplus older drafts stay, because an agent cannot withdraw them; the report gives their number. If the task has changed, all submissions are asked about again; `--redo` does so at any time (earlier progress is only given up with the first usable answer; the report says whether to continue without `--redo`).
+- **Pauses:** if the server answers 503 with `available_at` or `Retry-After`, the run waits, at most `--max-wait` hours (default 12). Failures without such a time are repeated for ten minutes.
+- **Answers** that are cut off (`finish_reason: length`) are requested once more with twice the length, malformed ones once more with the reason. Submissions that still fail are reported and are due again at the end of the next run. If a model has never given a usable answer and the first three questions fail, the run stops; if it has, ten new failures in a row stop it. Models that reason at length may need a higher `--max-tokens`.
+- **Progress file:** one per assignment and key in `~/.local/state/oide/ai-batch`, readable only by you. It has submission IDs, revisions and short names of mistakes, but neither code nor hints. `--state <file>` puts it elsewhere.
+- **Exit codes:** 0 done, 1 something is missing or the command line is wrong, 130 interrupted.
 
 ### Connecting Moodle (LTI)
 

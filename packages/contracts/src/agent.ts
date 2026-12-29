@@ -216,6 +216,12 @@ export interface AgentSubmission {
   /** This key has not acknowledged `contentRevision`. */
   readonly pending: boolean;
   readonly latestCheck: AgentLatestCheck | null;
+  /**
+   * Followed by a number they stand for a person, in any case: "Person" for `Person1` and
+   * `person2`. Neither the learner nor the task has such words of its own. Addresses always look
+   * like `person1@example.invalid`.
+   */
+  readonly placeholderLabels: readonly string[];
   readonly files: readonly {
     readonly path: { readonly untrusted: string };
     readonly content: { readonly untrusted: string };
