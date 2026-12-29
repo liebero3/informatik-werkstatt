@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import {
   BEAMER_TOKEN_PREFIX,
   BEARER_SESSION_PREFIX,
@@ -91,6 +91,27 @@ export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+/** The database knows only the hash of a one-time code, so it cannot open what the code seals. */
+function deriveSealKey(rawCode: string): Buffer {
+  return createHash("sha256").update(`oide-handoff-seal:${rawCode}`, "utf8").digest();
+}
+
+function sealToken(rawToken: string, rawCode: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", deriveSealKey(rawCode), iv);
+  const sealed = Buffer.concat([cipher.update(rawToken, "utf8"), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), sealed]).toString("base64url");
+}
+
+function unsealToken(sealedToken: string, rawCode: string): string {
+  const bytes = Buffer.from(sealedToken, "base64url");
+  const decipher = createDecipheriv("aes-256-gcm", deriveSealKey(rawCode), bytes.subarray(0, 12), {
+    authTagLength: 16,
+  });
+  decipher.setAuthTag(bytes.subarray(12, 28));
+  return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8");
+}
+
 function parseSessionScope(json: string): SessionScope {
   try {
     const parsed: unknown = JSON.parse(json);
@@ -125,12 +146,9 @@ function rowToPrincipal(row: SessionJoinRow): Principal {
   };
 }
 
-export function buildSessionCookieHeader(
-  rawToken: string,
-  expiresAtIso: string,
-): string {
-  const expiresUtc = new Date(expiresAtIso).toUTCString();
-  return `${SESSION_COOKIE_NAME}=${rawToken}; Path=/; HttpOnly; Secure; SameSite=Lax; Expires=${expiresUtc}`;
+/** The cookie ends with the browser session; the server ends the session itself after its TTL. */
+export function buildSessionCookieHeader(rawToken: string): string {
+  return `${SESSION_COOKIE_NAME}=${rawToken}; Path=/; HttpOnly; Secure; SameSite=Lax`;
 }
 
 export function buildClearSessionCookieHeader(): string {
@@ -269,10 +287,7 @@ export class SessionService implements AuthAuthenticator {
     };
   }
 
-  private lookupSession(
-    rawToken: string,
-    authKind: "bearer" | "cookie",
-  ): AuthSessionContext | null {
+  private findSession(rawToken: string): SessionJoinRow | null {
     if (!rawToken.startsWith(BEARER_SESSION_PREFIX)) {
       return null;
     }
@@ -294,10 +309,17 @@ export class SessionService implements AuthAuthenticator {
         .get(sessionIdHash, nowIso) as unknown as SessionJoinRow | undefined;
     });
 
-    if (row === undefined || row.is_locked === 1) {
+    return row === undefined || row.is_locked === 1 ? null : row;
+  }
+
+  private lookupSession(
+    rawToken: string,
+    authKind: "bearer" | "cookie",
+  ): AuthSessionContext | null {
+    const row = this.findSession(rawToken);
+    if (row === null) {
       return null;
     }
-
     return {
       sessionIdHash: row.session_id,
       principal: rowToPrincipal(row),
@@ -353,6 +375,31 @@ export class SessionService implements AuthAuthenticator {
     return { code: rawCode, expiresAt };
   }
 
+  /**
+   * Registers a one-time code for the session of `rawToken` itself. Both pages then share it, as tabs
+   * share a cookie: it keeps its end, and signing out ends it everywhere. Returns `false` if the code
+   * is taken already.
+   */
+  registerHandoffCode(rawCode: string, rawToken: string, userId: number): boolean {
+    const expiresAt = new Date(Date.now() + DEFAULT_EXCHANGE_TTL_SECONDS * 1000).toISOString();
+    return this.dbManager.writeTx((db) => {
+      const inserted = db
+        .prepare(
+          `INSERT OR IGNORE INTO ephemeral_tokens
+             (token_key, purpose, user_id, session_id, payload_json, expires_at)
+           VALUES (?, 'tab_handoff', ?, ?, ?, ?)`,
+        )
+        .run(
+          sha256Hex(rawCode),
+          userId,
+          sha256Hex(rawToken),
+          JSON.stringify({ sealedToken: sealToken(rawToken, rawCode) }),
+          expiresAt,
+        );
+      return Number(inserted.changes) === 1;
+    }, "auth:register-handoff-code");
+  }
+
   consumeExchangeCode(
     rawCode: string,
     overrideDeviceKind?: DeviceKind,
@@ -391,6 +438,7 @@ export class SessionService implements AuthAuthenticator {
       }
 
       const payload = JSON.parse(row.payload_json) as {
+        sealedToken?: string;
         authMethod?: AuthMethod;
         sharedDevice?: boolean;
         deviceKind?: DeviceKind;
@@ -399,6 +447,7 @@ export class SessionService implements AuthAuthenticator {
       };
 
       return {
+        sealedToken: payload.sealedToken,
         userId: row.user_id,
         authMethod: payload.authMethod ?? "oidc",
         sharedDevice: payload.sharedDevice === true,
@@ -410,6 +459,19 @@ export class SessionService implements AuthAuthenticator {
 
     if (consumed === null) {
       return null;
+    }
+
+    if (consumed.sealedToken !== undefined) {
+      const accessToken = unsealToken(consumed.sealedToken, rawCode);
+      const row = this.findSession(accessToken);
+      return row === null
+        ? null
+        : {
+            accessToken,
+            tokenType: "Bearer",
+            expiresAt: row.expires_at,
+            principal: rowToPrincipal(row),
+          };
     }
 
     const session = this.createSession({

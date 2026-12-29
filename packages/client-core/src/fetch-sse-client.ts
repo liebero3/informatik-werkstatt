@@ -274,6 +274,8 @@ export class FetchSSEClient {
   private drainRetryAfterMs: number | null = null;
   private reconnectAttempt = 0;
   private connectionGeneration = 0;
+  /** The account that the stream is for; it is not opened again for another one. */
+  private userId: string | null = null;
 
   private activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private activeAbortController: AbortController | null = null;
@@ -325,6 +327,7 @@ export class FetchSSEClient {
       return;
     }
 
+    this.userId = this.authClient?.getPrincipal()?.userId ?? null;
     this.attachVisibilityListener();
     this.reconnectAttempt = 0;
 
@@ -400,12 +403,14 @@ export class FetchSSEClient {
     controller: AbortController,
   ): Promise<void> {
     try {
-      const response = await this.fetchImpl(this.buildStreamUrl(), {
-        method: "GET",
-        headers: this.buildRequestHeaders(),
-        credentials: this.resolveCredentialsMode(),
-        signal: controller.signal,
-      });
+      const request = () =>
+        this.fetchImpl(this.buildStreamUrl(), {
+          method: "GET",
+          headers: this.buildRequestHeaders(),
+          credentials: this.resolveCredentialsMode(),
+          signal: controller.signal,
+        });
+      const response = await (this.authClient?.send(request, this.userId) ?? request());
 
       if (generation !== this.connectionGeneration) {
         void response.body?.cancel().catch(() => {});

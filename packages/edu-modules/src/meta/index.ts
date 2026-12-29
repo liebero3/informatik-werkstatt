@@ -1,4 +1,10 @@
 import type { ModuleKind } from "@oide/contracts";
+import type { AutomatonDocument } from "../automata/engine.js";
+import type { BlockProgramDocument } from "../blocks/ast.js";
+import { hasWebOptOut, setWebOptOut } from "../web/web-doc.js";
+
+export { createDefaultJavaClassContent, JAVA_FILE_NAME_RE } from "./java-file-name.js";
+export { parseWebProjectDocument, serializeWebProjectDocument } from "../web/web-doc.js";
 
 /**
  * Lightweight, dependency-free workshop metadata, starter documents, and
@@ -51,7 +57,7 @@ for i in range(12):
     draw_petal(95)
     t.left(30)
 
-print(f"Fertig! Position: ({t.x:.1f}, {t.y:.1f}), Richtung: {t.heading:.0f}°")
+print(f"Fertig! Position: ({round(t.x)}, {round(t.y)}), Richtung: {t.heading:.0f}°")
 `;
 
 export const DEFAULT_AUTOMATA_SOURCE = `${JSON.stringify(
@@ -239,6 +245,42 @@ function setStruktogrammTopLevelOptOut(source: string, optOut: boolean): string 
   }
 }
 
+/** Nothing drawn yet. The first state a learner adds becomes the start state. */
+export const EMPTY_AUTOMATON: AutomatonDocument = {
+  schema: "oide.automata.v1",
+  kind: "dfa",
+  alphabet: [],
+  states: [],
+  transitions: [],
+};
+
+export const EMPTY_BLOCK_PROGRAM: BlockProgramDocument = {
+  schema: "oide.blocks.v1",
+  mode: "turtle",
+  fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+};
+
+/**
+ * Turns a blank file into an empty document that keeps its `meta`; anything else stays as it is.
+ * Older tasks started with an empty file or `{}`, and the beamer opt-out adds `meta` to that.
+ * New tasks, the editors and the grader all use this, so they agree on what "empty" means.
+ */
+export function completeBlankDocument(kind: "automata" | "blocks", source: string): string {
+  let own: unknown = {};
+  if (source.trim() !== "") {
+    try {
+      own = JSON.parse(source);
+    } catch {
+      return source;
+    }
+  }
+  if (!isPlainRecord(own) || Object.keys(own).some((key) => key !== "meta")) {
+    return source;
+  }
+  const empty = kind === "automata" ? EMPTY_AUTOMATON : EMPTY_BLOCK_PROGRAM;
+  return `${JSON.stringify({ ...empty, ...own }, null, 2)}\n`;
+}
+
 /**
  * Pure, engine-free check whether `source` requests `/beamer` opt-out for `kind`.
  */
@@ -248,8 +290,9 @@ export function hasModuleOptOut(kind: ModuleKind, source: string): boolean {
       return hasStruktogrammTopLevelOptOut(source);
     case "automata":
     case "blocks":
-    case "web":
       return hasJsonMetaOptOut(source);
+    case "web":
+      return hasWebOptOut(source);
     case "python":
       return source.split("\n", 1)[0]?.trim() === PYTHON_BEAMER_OPT_OUT_COMMENT;
     case "java":
@@ -267,8 +310,9 @@ export function setModuleOptOut(kind: ModuleKind, source: string, optOut: boolea
       return setStruktogrammTopLevelOptOut(source, optOut);
     case "automata":
     case "blocks":
-    case "web":
       return setJsonMetaOptOut(source, optOut);
+    case "web":
+      return setWebOptOut(source, optOut);
     case "python":
       return toggleLineCommentOptOut(source, PYTHON_BEAMER_OPT_OUT_COMMENT, optOut);
     case "java":

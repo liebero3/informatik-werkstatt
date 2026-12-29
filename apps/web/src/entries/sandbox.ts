@@ -5,35 +5,31 @@
  * - Fails closed if `nonce` is empty or `allowedParentOrigin` cannot be resolved (`http:`/`https:`).
  * - Sends `{ type: "oide:sandbox:ready", nonce }` strictly to `allowedParentOrigin` (never `"*"`).
  * - Requires `event.source === window.parent && event.origin === allowedParentOrigin && data.nonce === nonce`.
- * - Inlines CSS/JS and uses `data:` URIs for ES-module importmaps and assets (zero `blob:null` errors).
- * - Cleans up on `pagehide` (no deprecated `unload` listener).
+ * - Uses `data:` URIs for CSS, JS, ES-module importmaps and assets (zero `blob:null` errors).
  * - Renders into an inner `<iframe srcdoc="...">` WITHOUT a nested `sandbox` attribute.
- * - Forwards bounded console/error events from the inner srcdoc over the MessagePort.
+ * - Forwards the messages of the bridge (`previewBridge` in `@oide/edu-modules`) from the inner
+ *   srcdoc over the MessagePort.
  */
 
 import {
   buildSandboxSrcdoc,
   isValidSandboxInitEvent,
   isValidSandboxRenderMessage,
+  resolveProjectPath,
   resolveSandboxParentOrigin,
   type SandboxRenderMessage,
 } from "./sandbox-helpers.js";
 
-export function buildSandboxConsoleBridgeScript(runId: number): string {
-  return `<script>(()=>{let n=0,s=(level,m,file,line,col)=>++n>100||parent.postMessage({type:"console",runId:${runId},r:${runId},level,message:(""+m).slice(0,1e3),file,line,col},"*"),v=x=>{try{return x+""===x?x:x?.stack||JSON.stringify(x)}catch{return""+x}};["log","info","warn","error"].map(l=>{let c=console,o=c[l];c[l]=(...a)=>(s(l,a.map(v).join(" ")),o?.(...a))});onerror=(m,f,a,b,e)=>s("error",e?.stack||m,f,a,b);onunhandledrejection=e=>s("error",v(e.reason))})()</script>`;
-}
-
 let innerFrame: HTMLIFrameElement | undefined;
 let port: MessagePort | undefined;
 let runId = 0;
+let page = "";
 
 function renderFiles(msg: SandboxRenderMessage): void {
-  const { html, entryHtml, urlMap } = buildSandboxSrcdoc(
-    msg,
-    buildSandboxConsoleBridgeScript(++runId),
-  );
+  const { html, entryHtml, urlMap } = buildSandboxSrcdoc(msg, ++runId);
+  page = entryHtml;
 
-  port?.postMessage({ type: "console-clear", runId, entryHtml, urlMap });
+  port?.postMessage({ type: "console-clear", runId, urlMap });
 
   if (!innerFrame) {
     innerFrame = document.createElement("iframe");
@@ -55,20 +51,26 @@ if (typeof window !== "undefined") {
       if (!port) {
         const p = e.ports[0];
         if (p && isValidSandboxInitEvent(e, parent, window, allowedOrigin, nonce)) {
+          // Assigning `onmessage` also starts the port.
           (port = p).onmessage = (pe: MessageEvent<unknown>) => {
+            // Heartbeat: answer everything; an endless loop in the preview blocks this thread.
+            p.postMessage(0);
             if (isValidSandboxRenderMessage(pe.data)) renderFiles(pe.data);
           };
-          p.start();
         }
         return;
       }
       const d = e.data as Record<string, unknown> | null;
-      if (e.source === innerFrame?.contentWindow && d?.["type"] === "console" && d["r"] === runId) {
-        port.postMessage(d);
+      if (
+        e.source === innerFrame?.contentWindow &&
+        d?.["type"] === "console" &&
+        d["runId"] === runId
+      ) {
+        // The path is only used for addresses, i.e. for links and files that did not load.
+        port.postMessage({ ...d, path: resolveProjectPath(d["message"] as string, page) });
       }
     };
 
-    onpagehide = () => port?.close();
     parent.postMessage({ type: "oide:sandbox:ready", nonce }, allowedOrigin);
   }
 }

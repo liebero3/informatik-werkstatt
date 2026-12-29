@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { collab, getSyncedVersion, receiveUpdates, sendableUpdates } from "@codemirror/collab";
+import { history, undo } from "@codemirror/commands";
 import { ChangeSet, EditorState } from "@codemirror/state";
 import { ViewPlugin, type EditorView } from "@codemirror/view";
 import {
@@ -10,6 +11,7 @@ import {
   syncAndReconfigureCollab,
   type CollabSyncViewLike,
 } from "./CodeEditorCm6.js";
+import { historyCompartment } from "./file-history.js";
 import {
   applySerializedRemoteUpdates,
   buildRemoteCursorDecorations,
@@ -18,6 +20,8 @@ import {
   getCollabSlotColors,
   remoteCollabAnnotation,
   RemoteCursorWidget,
+  remoteCursorsField,
+  type CollabEditorReceiver,
   type RemoteCollaboratorCursor,
 } from "./collab-extension.js";
 
@@ -373,6 +377,76 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     instance.destroy();
   });
 
+  it("keeps sending edits when known partner cursors are set as soon as the receiver is registered", async () => {
+    const partner: RemoteCollaboratorCursor = {
+      userId: "u2",
+      displayName: "Bob",
+      role: "teacher_guest",
+      colorSlot: 1,
+      anchor: 1,
+      head: 1,
+    };
+    const onPushUpdates = vi.fn();
+    const registered: Array<CollabEditorReceiver | null> = [];
+    const ext = createCollabExtension({
+      startVersion: 1,
+      clientId: "clientA",
+      role: "driver",
+      onPushUpdates,
+      onRegisterReceiver: (receiver) => {
+        registered.push(receiver);
+        receiver?.setRemoteCursors([partner]);
+      },
+    });
+    const plugin = (ext as readonly unknown[]).find(
+      (item) => item instanceof ViewPlugin,
+    ) as unknown as {
+      create: (v: EditorView) => { update: (u: unknown) => void; destroy: () => void };
+    };
+
+    let state = EditorState.create({ doc: "abc", extensions: [ext] });
+    // Same rule as the real EditorView: no dispatch while plugins are being created.
+    let updating = false;
+    const fakeView = {
+      get state() {
+        return state;
+      },
+      dispatch(spec: Parameters<EditorState["update"]>[0]) {
+        if (updating) {
+          throw new Error(
+            "Calls to EditorView.update are not allowed while an update is in progress",
+          );
+        }
+        state = state.update(spec).state;
+      },
+    } as unknown as EditorView;
+    const mount = () => {
+      updating = true;
+      try {
+        return plugin.create(fakeView);
+      } finally {
+        updating = false;
+      }
+    };
+
+    const instance = mount();
+    await Promise.resolve();
+    expect(registered).toHaveLength(1);
+    expect(state.field(remoteCursorsField)).toEqual([partner]);
+
+    state = state.update({ changes: { from: 3, insert: "d" } }).state;
+    instance.update({ docChanged: true, selectionSet: false, state });
+    expect(onPushUpdates).toHaveBeenCalledTimes(1);
+    instance.destroy();
+    expect(registered.at(-1)).toBeNull();
+
+    // A plugin removed right after mounting must not register its dead receiver.
+    registered.length = 0;
+    mount().destroy();
+    await Promise.resolve();
+    expect(registered).toEqual([null]);
+  });
+
   it("replaces stale doc BEFORE mounting collabCompartment so sendableUpdates is [] on join and resync", () => {
     let state = EditorState.create({
       doc: "stale local draft",
@@ -427,5 +501,101 @@ describe("CM6 Collab Extension & Remote Cursors", () => {
     expect(getSyncedVersion(state)).toBe(12);
     expect(sendableUpdates(state)).toEqual([]);
     expect(onPushUpdates).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["above", "a = 1\nb = 2X\nc = 3", "# neu\na = 1\nb = 2\nc = 3"],
+    ["below", "a = 1\nb = 2X\nc = 3", "a = 1\nb = 2\nc = 34"],
+    ["above and below", "a = 1\nb = 2X\nc = 3", "a = 10\nb = 2\nc = 34"],
+  ])("keeps the caret in its line when a resync brings a partner edit %s", (_where, own, server) => {
+    // "X" is the own keystroke the server has not accepted; the caret stands behind it.
+    let state = EditorState.create({
+      doc: own,
+      selection: { anchor: own.indexOf("X") + 1 },
+      extensions: [collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+
+    syncAndReconfigureCollab(fakeView, server, [], {
+      startVersion: 5,
+      clientId: "clientA",
+      role: "driver",
+    });
+    expect(state.doc.toString()).toBe(server);
+    expect(state.selection.main.head).toBe(server.indexOf("b = 2") + "b = 2".length);
+
+    // Windows line breaks from the server must not add blank lines.
+    syncAndReconfigureCollab(fakeView, server.replaceAll("\n", "\r\n"), [], {
+      startVersion: 6,
+      clientId: "clientA",
+      role: "driver",
+    });
+    expect(state.doc.toString()).toBe(server);
+  });
+
+  it("keeps the undo steps if a resync only brings other line endings", () => {
+    let state = EditorState.create({
+      doc: "a = 1\nb = 2",
+      extensions: [historyCompartment.of(history()), collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+    fakeView.dispatch({ changes: { from: 4, to: 5, insert: "9" } });
+    syncAndReconfigureCollab(fakeView, "a = 9\r\nb = 2", [], undefined);
+    undo({ state, dispatch: (tr) => (state = tr.state) });
+    expect(state.doc.toString()).toBe("a = 1\nb = 2");
+  });
+
+  it("undo after a resync leaves the partner's text alone", () => {
+    let state = EditorState.create({
+      doc: "a = 1\nb = 2",
+      extensions: [historyCompartment.of(history()), collabCompartment.of([])],
+    });
+    const fakeView: CollabSyncViewLike = {
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec as Parameters<EditorState["update"]>[0]).state;
+      },
+    };
+    const undoOnce = () => undo({ state, dispatch: (tr) => (state = tr.state) });
+    const session = { clientId: "clientA", role: "driver" } as const;
+
+    // Own deletion of "1", then the server answers with a text the partner has worked on.
+    fakeView.dispatch({ changes: { from: 4, to: 5 } });
+    const server = "a = 7  # Partner\nb = 2";
+    syncAndReconfigureCollab(fakeView, server, [], { ...session, startVersion: 5 });
+    undoOnce();
+    expect(state.doc.toString()).toBe(server);
+
+    // Later own steps are undone, partner edits in between stay.
+    fakeView.dispatch({ changes: { from: state.doc.length, insert: "0" } });
+    fakeView.dispatch(
+      receiveUpdates(state, [
+        { clientID: "clientA", changes: sendableUpdates(state)[0]!.changes },
+        {
+          clientID: "clientB",
+          changes: ChangeSet.of({ from: 0, insert: "# neu\n" }, state.doc.length),
+        },
+      ]),
+    );
+    undoOnce();
+    expect(state.doc.toString()).toBe(`# neu\n${server}`);
+    undoOnce();
+    expect(state.doc.toString()).toBe(`# neu\n${server}`);
   });
 });

@@ -1,7 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
-  OIDE_API_PREFIX,
   type AssignmentSummary,
   type CourseSummary,
   type ModuleKind,
@@ -12,6 +11,7 @@ import {
 } from "@oide/contracts";
 import {
   BookIcon,
+  DialogBox,
   EyeIcon,
   FlaskIcon,
   HistoryIcon,
@@ -19,6 +19,7 @@ import {
   StageIcon,
   TerminalIcon,
   TrashIcon,
+  markdownToText,
 } from "@oide/ui";
 import {
   MODULE_LABELS_DE,
@@ -33,6 +34,7 @@ import {
   type HomeSummaryResponse,
   type WorkStatusBadgeMeta,
 } from "./home-start-helpers.js";
+import type { SchoolLoginLink } from "./session-expired.js";
 import { AiFeedbackSettingPanel, type ApiFetch } from "./AiFeedbackSettingPanel.js";
 
 export interface HomeStartViewProps {
@@ -42,7 +44,9 @@ export interface HomeStartViewProps {
   readonly devSharedDeviceChecked: boolean;
   readonly devAuthEnabled?: boolean;
   readonly authError: string | null;
-  readonly oidcRedirectTo: string;
+  readonly schoolLogin: SchoolLoginLink;
+  /** Shown instead of the login while it is not known whether somebody is signed in. */
+  readonly signInStatus: string | null;
   readonly pendingRouteNotice: string | null;
   /** Replaces the plain `pendingRouteNotice` box when the notice offers actions. */
   readonly pendingRoutePanel?: ComponentChildren;
@@ -153,7 +157,7 @@ const WORKSHOP_CARDS: readonly WorkshopCardSpec[] = [
     shortLabel: "Struktogramm",
     badge: "Algorithmen",
     description:
-      "Nassi-Shneiderman-Diagramme entwerfen, schrittweise nachvollziehen und exportieren.",
+      "Nassi-Shneiderman-Diagramme entwerfen, als Pseudocode lesen und exportieren.",
     icon: <HistoryIcon size={18} />,
   },
 ];
@@ -178,15 +182,7 @@ function extractInstructionsSnippet(markdown: string | undefined): string {
   if (markdown === undefined) {
     return "";
   }
-  const plain = markdown
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/^[-*+]\s+/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const plain = markdownToText(markdown);
   if (plain.length <= 140) {
     return plain;
   }
@@ -243,7 +239,8 @@ export function HomeStartView({
   devSharedDeviceChecked,
   devAuthEnabled = true,
   authError,
-  oidcRedirectTo,
+  schoolLogin,
+  signInStatus,
   pendingRouteNotice,
   pendingRoutePanel = null,
   hasPendingDrafts = false,
@@ -316,24 +313,6 @@ export function HomeStartView({
       setWipeConfirmOpen(false);
     }
   }, [principal, sharedDevice]);
-
-  useEffect(() => {
-    if (!wipeConfirmOpen) {
-      return;
-    }
-    wipeCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setWipeConfirmOpen(false);
-        wipeTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [wipeConfirmOpen]);
 
   const filteredCourses = useMemo(
     () => filterCoursesByQuery(courses, filterQuery),
@@ -775,7 +754,11 @@ export function HomeStartView({
           ))}
         </nav>
 
-        {principal === null ? (
+        {signInStatus !== null ? (
+          <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+            {signInStatus}
+          </p>
+        ) : principal === null ? (
           <section
             aria-label="Anmeldung"
             style={{
@@ -820,7 +803,7 @@ export function HomeStartView({
               }}
             >
               <a
-                href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(oidcRedirectTo)}`}
+                {...schoolLogin}
                 class="oide-btn oide-btn--primary"
               >
                 Schul-Login (OIDC)
@@ -852,11 +835,13 @@ export function HomeStartView({
                 <input
                   type="checkbox"
                   checked={devSharedDeviceChecked}
+                  // Before signing in, only the iPad app itself knows that its device is shared.
+                  disabled={sharedDevice}
                   onChange={(event) =>
                     onDevSharedDeviceChange(event.currentTarget.checked)
                   }
                 />
-                <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+                <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
               </label>
             </div>
           </section>
@@ -1916,10 +1901,12 @@ export function HomeStartView({
             }
           }}
         >
-          <div
+          <DialogBox
+            initialFocusRef={wipeCancelRef}
+            restoreFocusRef={wipeTriggerRef}
+            onEscape={() => setWipeConfirmOpen(false)}
             class="oide-modal"
             role="alertdialog"
-            aria-modal="true"
             aria-labelledby="oide-home-wipe-confirm-title"
             aria-describedby="oide-home-wipe-confirm-desc"
           >
@@ -1981,7 +1968,7 @@ export function HomeStartView({
                 Ja, iPad leeren
               </button>
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
     </div>

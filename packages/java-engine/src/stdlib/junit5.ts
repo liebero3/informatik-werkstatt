@@ -17,8 +17,8 @@ import {
   JUNIT_RUNNER_CLASS_NAME,
   type CompileAndRunOptions,
 } from "../compiler/index.js";
-import { analyzeProgram, type SourceFileInput } from "../semantics/index.js";
-import { VmTrapKind } from "../vm/index.js";
+import { analyzeProgram, JUNIT_RUNNER_URI, type SourceFileInput } from "../semantics/index.js";
+import { VmTrapKind, type VmTrap } from "../vm/index.js";
 import { getStdlibSources, type StdlibInclusionOptions } from "./stdlib-sources.js";
 
 export { JUNIT_ASSERTIONS_SOURCE } from "./junit5-assertions.js";
@@ -48,59 +48,42 @@ export interface JUnitRunReport {
  * by `onReadLine`, but a run never suspends for interactive input.
  */
 export interface RunJUnitOptions
-  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity">,
+  extends Omit<CompileAndRunOptions, "debug" | "interactiveInput" | "deltaRingCapacity" | "timeLimitMs">,
     Omit<StdlibInclusionOptions, "includeAssertions"> {
   /** Runs only test classes declared in these files; all files are compiled together. */
   readonly testFileUris?: ReadonlySet<string>;
+}
+
+/** A failed assertion means a wrong result; all other exceptions are errors of the program. */
+function isFailedAssertion(trap: VmTrap): boolean {
+  return trap.isFailedAssertion ?? trap.kind === VmTrapKind.AssertionFailedError;
 }
 
 function normalizeInputs(files: string | readonly SourceFileInput[]): readonly SourceFileInput[] {
   return typeof files === "string" ? [{ uri: "ws:///Tests.java", source: files }] : files;
 }
 
-/**
- * Discover and execute all JUnit 5 `@Test` methods across `files` with strict `PER_METHOD`
- * isolation (`@BeforeEach` / `@AfterEach` lifecycle, fresh VM & instance per test).
- */
-export function runJUnitTests(
-  files: string | readonly SourceFileInput[],
-  options: RunJUnitOptions = {},
-): JUnitRunReport {
-  const totalStart = Date.now();
-  const userFiles = normalizeInputs(files);
-  const stdlibFiles = getStdlibSources(userFiles, { ...options, includeAssertions: true });
-  const combinedFiles: readonly SourceFileInput[] = [...stdlibFiles, ...userFiles];
+interface DiscoveredTest {
+  readonly className: string;
+  readonly methodName: string;
+  readonly isStatic: boolean;
+  readonly paramCount: number;
+  readonly beforeEach: readonly { readonly name: string; readonly isStatic: boolean }[];
+  readonly afterEach: readonly { readonly name: string; readonly isStatic: boolean }[];
+}
 
-  const model = analyzeProgram(
-    combinedFiles,
-    options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {},
-  );
-
-  if (model.hasErrors) {
-    return {
-      compiled: false,
-      diagnostics: model.diagnostics,
-      total: 0,
-      passed: 0,
-      failed: 0,
-      durationMs: Date.now() - totalStart,
-      cases: [],
-    };
-  }
-
-  interface DiscoveredTest {
-    readonly className: string;
-    readonly methodName: string;
-    readonly isStatic: boolean;
-    readonly paramCount: number;
-    readonly beforeEach: readonly { readonly name: string; readonly isStatic: boolean }[];
-    readonly afterEach: readonly { readonly name: string; readonly isStatic: boolean }[];
-  }
+/** A function of its own, so that the large analysis of the program is gone while the tests run. */
+function discoverTests(
+  files: readonly SourceFileInput[],
+  { compilationMode, testFileUris }: RunJUnitOptions,
+): { readonly discovered: readonly DiscoveredTest[] | null; readonly diagnostics: readonly Diagnostic[] } {
+  const { classes, diagnostics, hasErrors } = analyzeProgram(files, compilationMode !== undefined ? { compilationMode } : {});
+  if (hasErrors) return { discovered: null, diagnostics };
 
   const discovered: DiscoveredTest[] = [];
-  for (const cls of model.classes.values()) {
+  for (const cls of classes.values()) {
     if (cls.uri.startsWith("stdlib:///") || cls.isInterface) continue;
-    if (options.testFileUris?.has(cls.uri) === false) continue;
+    if (testFileUris?.has(cls.uri) === false) continue;
     const beforeEach = cls.methods
       .filter((m) => m.annotations.includes("BeforeEach") && m.params.length === 0)
       .map((m) => ({ name: m.name, isStatic: m.isStatic }));
@@ -120,6 +103,34 @@ export function runJUnitTests(
         });
       }
     }
+  }
+  return { discovered, diagnostics };
+}
+
+/**
+ * Discover and execute all JUnit 5 `@Test` methods across `files` with strict `PER_METHOD`
+ * isolation (`@BeforeEach` / `@AfterEach` lifecycle, fresh VM & instance per test).
+ */
+export function runJUnitTests(
+  files: string | readonly SourceFileInput[],
+  options: RunJUnitOptions = {},
+): JUnitRunReport {
+  const totalStart = Date.now();
+  const userFiles = normalizeInputs(files);
+  const stdlibFiles = getStdlibSources(userFiles, { ...options, includeAssertions: true });
+  const combinedFiles: readonly SourceFileInput[] = [...stdlibFiles, ...userFiles];
+
+  const { discovered, diagnostics } = discoverTests(combinedFiles, options);
+  if (discovered === null) {
+    return {
+      compiled: false,
+      diagnostics,
+      total: 0,
+      passed: 0,
+      failed: 0,
+      durationMs: Date.now() - totalStart,
+      cases: [],
+    };
   }
 
   const cases: JUnitTestCaseResult[] = [];
@@ -154,13 +165,14 @@ export function runJUnitTests(
     lines.push("}");
 
     const runnerFile: SourceFileInput = {
-      uri: `stdlib:///junit/${JUNIT_RUNNER_CLASS_NAME}.java`,
+      uri: JUNIT_RUNNER_URI,
       source: lines.join("\n"),
     };
 
     const exec = compileAndRunJava([...combinedFiles, runnerFile], {
       ...(options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {}),
       ...(options.stepBudget !== undefined ? { stepBudget: options.stepBudget } : {}),
+      ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
       ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
       ...(options.heap !== undefined ? { heap: options.heap } : {}),
       ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
@@ -194,12 +206,12 @@ export function runJUnitTests(
       });
     } else if (exec.exitStatus === "trap") {
       failed++;
-      if (exec.trap?.kind === VmTrapKind.AssertionFailedError) {
+      if (exec.trap !== undefined && isFailedAssertion(exec.trap)) {
         cases.push({
           className: tc.className,
           methodName: tc.methodName,
           status: "failed",
-          message: exec.trap.message,
+          message: exec.trap.message || exec.trap.kind,
           durationMs,
         });
       } else {
@@ -207,7 +219,7 @@ export function runJUnitTests(
           className: tc.className,
           methodName: tc.methodName,
           status: "error",
-          message: exec.trap ? `${exec.trap.kind}: ${exec.trap.message}` : "Runtime trap",
+          message: exec.trap ? [exec.trap.kind, exec.trap.message].filter(Boolean).join(": ") : "Runtime trap",
           durationMs,
         });
       }
@@ -217,7 +229,8 @@ export function runJUnitTests(
         className: tc.className,
         methodName: tc.methodName,
         status: "error",
-        message: "Step limit exceeded (possible infinite loop)",
+        message:
+          "Der Test wurde nach sehr vielen Schritten angehalten. Vielleicht enthält das Programm eine Endlosschleife.",
         durationMs,
       });
     }
@@ -225,7 +238,7 @@ export function runJUnitTests(
 
   return {
     compiled: true,
-    diagnostics: model.diagnostics,
+    diagnostics,
     total: cases.length,
     passed,
     failed,

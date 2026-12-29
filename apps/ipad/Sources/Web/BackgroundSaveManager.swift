@@ -18,6 +18,10 @@ public protocol BackgroundSaveBridgeDelegate: AnyObject {
 public final class BackgroundSaveManager {
     public static let backgroundTaskName = "oide.flushSave"
     public static let defaultTimeoutSeconds: TimeInterval = 12.0
+    /// How long `flushBeforeWipe()` keeps retrying, e.g. until the iPad is back on Wi-Fi.
+    public static let wipeRetrySeconds: TimeInterval = 10.0
+    /// Hard limit for `flushBeforeWipe()`, also if the server accepts uploads but never answers.
+    public static let wipeFlushLimitSeconds: TimeInterval = 30.0
 
     private let configStore: ManagedConfigStore
     private let urlSession: URLSession
@@ -27,6 +31,7 @@ public final class BackgroundSaveManager {
     private var activeTask: Task<Void, Never>?
     private var activeFlushTask: Task<NativeFlushOfflineResult, Never>?
     private var activeBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var isFlushingBeforeWipe = false
     private var purgeGeneration: UInt64 = 0
     private var pendingOfflineQueue: [NativeDirtyFileSnapshot] = []
     private var pendingAcksForWeb: [NativeSaveAckEvent] = []
@@ -120,6 +125,38 @@ public final class BackgroundSaveManager {
         return result
     }
 
+    /// Last chance to save before an idle wipe: repeats the flush while changes remain, because
+    /// the iPad is often not back on Wi-Fi yet when it wakes up. Always returns in the end.
+    public func flushBeforeWipe() async {
+        let generation = purgeGeneration
+        let limit = Task { @MainActor [weak self] in
+            try await Task.sleep(for: .seconds(Self.wipeFlushLimitSeconds), clock: .suspending)
+            try Task.checkCancellation()
+            self?.cancelAllAndPurgeQueue()
+        }
+        isFlushingBeforeWipe = true
+        defer {
+            isFlushingBeforeWipe = false
+            limit.cancel()
+        }
+
+        // A flush that was suspended together with the app only reports its old result and
+        // does not contain later edits.
+        if let suspendedTask = activeFlushTask {
+            _ = await suspendedTask.value
+            if activeFlushTask == suspendedTask {
+                activeFlushTask = nil
+            }
+        }
+
+        let retryUntil = SuspendingClock.now + .seconds(Self.wipeRetrySeconds)
+        while purgeGeneration == generation {
+            let result = await flushNow(timeoutSeconds: 3.0)
+            guard result.remainingCount > 0, SuspendingClock.now < retryUntil else { return }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
     private func executeTrackedFlush(
         timeoutSeconds: TimeInterval,
         generation: UInt64
@@ -172,7 +209,10 @@ public final class BackgroundSaveManager {
             pendingOfflineQueue = remaining
             persistEncryptedOfflineQueue(remaining)
         } else {
-            pendingOfflineQueue = []
+            // Shared devices keep unsent changes in memory until the app is used again, because
+            // iOS may end the page process while the iPad sleeps.
+            let isUnused = isFlushingBeforeWipe || UIApplication.shared.applicationState == .background
+            pendingOfflineQueue = isUnused ? remaining : []
             purgeEncryptedOfflineFile()
         }
 

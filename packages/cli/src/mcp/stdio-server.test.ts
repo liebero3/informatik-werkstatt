@@ -287,6 +287,15 @@ describe("@oide/cli thin stdio MCP adapter (oide mcp)", () => {
     expect(misspelt!.error).toMatchObject({ code: -32602 });
     expect(misspelt!.error!.message).toContain("'since'");
     expect(calls).toHaveLength(7);
+
+    // Imported assignments may have slugs without a slash.
+    await callTool("oide_get_assignment_context", { assignmentId: "warteschlange-1" });
+    expect(calls.at(-1)!.url).toBe(`${base}/warteschlange-1/context`);
+    for (const assignmentId of ["", ".", "..", "../admin", "q1-lds//schlange", 7]) {
+      const invalid = await callTool("oide_get_assignment_context", { assignmentId });
+      expect(invalid!.error).toMatchObject({ code: -32602 });
+    }
+    expect(calls).toHaveLength(8);
   });
 
   it("speaks newline-delimited JSON-RPC 2.0 over stdio streams and forwards plenum/hint calls", async () => {

@@ -1,4 +1,10 @@
 export {
+  DEFAULT_START_TIMEOUT_MS,
+  watchTimeLimits,
+  withCpuLimit,
+  type WorkerTimeLimits,
+} from "./worker-limits.js";
+export {
   executeSqlInLockdown,
   readLinuxProcessRssBytes,
   resolveSqlEngineDistPaths,
@@ -13,4 +19,5 @@ export type {
   SqlExecutePayload,
   SqlExecuteQueryResult,
   SqlExecuteRequest,
+  SqlResultTable,
 } from "./execute-worker-entry.js";

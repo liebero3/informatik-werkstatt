@@ -322,6 +322,101 @@ describe("Quiet Live-Help Queue & Sammel-Hinweis-Alarm", () => {
     expect(afterRes.json<{ requests: Array<{ studentDisplayName: string }> }>().requests).toHaveLength(1);
   });
 
+  it("tells learners how their own request is doing and nothing about the others", async () => {
+    const { config, dir } = makeTempConfig();
+    cleanupDirs.push(dir);
+    const backend = createApp(config);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const teacher = await devLogin(backend, "frau-schmidt", "teacher", "Frau Schmidt");
+    const mia = await devLogin(backend, "mia-m", "student", "Mia M.");
+    const leon = await devLogin(backend, "leon-k", "student", "Leon K.");
+    const outsider = await devLogin(backend, "outsider", "student");
+    const call = (
+      token: string,
+      method: "GET" | "POST" | "PATCH" | "DELETE",
+      url: string,
+      payload?: object,
+    ) =>
+      backend.app.inject({
+        method,
+        url: `/api/v2/courses${url}`,
+        headers: { host: "ide.test.local", authorization: `Bearer ${token}` },
+        ...(payload !== undefined ? { payload } : {}),
+      });
+    const created = await call(teacher.token, "POST", "", {
+      slug: "2026-27/eigene-meldung",
+      title: "Eigene Meldung",
+      schoolYear: "2026/27",
+    });
+    const courseId = created.json<{ id: string }>().id;
+    let workspaceId = 0;
+    backend.dbManager.writeTx((db) => {
+      const enroll = db.prepare(
+        `INSERT INTO course_memberships (course_id, user_id, role, source)
+         VALUES (?, ?, 'student', 'manual')`,
+      );
+      enroll.run(courseId, mia.userId);
+      enroll.run(courseId, leon.userId);
+      workspaceId = Number(
+        db
+          .prepare("INSERT INTO workspaces (owner_id, course_id, kind, name) VALUES (?, ?, 'blocks', 'Leon')")
+          .run(leon.userId, courseId).lastInsertRowid,
+      );
+    }, "test:own-request");
+    const queueUrl = `/${courseId}/help-requests`;
+    const readOwn = async (token: string) => {
+      const res = await call(token, "GET", `${queueUrl}/mine`);
+      expect(res.statusCode).toBe(200);
+      return res.json<{ request: { id: string } | null }>().request;
+    };
+
+    expect(await readOwn(mia.token)).toBeNull();
+    const miasId = (
+      await call(mia.token, "POST", queueUrl, { topicTag: "syntax", note: "Geheime Notiz" })
+    ).json<{ id: string }>().id;
+    const leonsId = (
+      await call(leon.token, "POST", queueUrl, {
+        topicTag: "logic",
+        workspaceId: String(workspaceId),
+      })
+    ).json<{ id: string }>().id;
+    expect(await readOwn(mia.token)).toEqual({
+      id: miasId,
+      status: "open",
+      topicTag: "syntax",
+      note: "Geheime Notiz",
+      position: 1,
+    });
+    expect(await readOwn(leon.token)).toEqual({
+      id: leonsId,
+      status: "open",
+      topicTag: "logic",
+      position: 2,
+    });
+
+    // Staff see which kind of work is behind a request.
+    const queue = (await call(teacher.token, "GET", queueUrl)).json<{
+      requests: { workspaceKind?: string }[];
+    }>();
+    expect(queue.requests.map((r) => r.workspaceKind)).toEqual([undefined, "blocks"]);
+
+    // Somebody takes care of Mia, so Leon is next.
+    await call(teacher.token, "PATCH", `${queueUrl}/${miasId}`, { status: "claimed" });
+    expect(await readOwn(mia.token)).toEqual({
+      id: miasId,
+      status: "claimed",
+      topicTag: "syntax",
+      note: "Geheime Notiz",
+    });
+    expect(await readOwn(leon.token)).toMatchObject({ position: 1 });
+
+    await call(teacher.token, "PATCH", `${queueUrl}/${miasId}`, { status: "resolved" });
+    expect(await readOwn(mia.token)).toBeNull();
+    expect((await call(outsider.token, "GET", `${queueUrl}/mine`)).statusCode).toBe(403);
+  });
+
   it("enforces staff-only GET/PATCH (403 for students), cross-school 403, cross-course 404, and CSRF protection", async () => {
     const { config, dir } = makeTempConfig();
     cleanupDirs.push(dir);

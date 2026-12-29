@@ -11,8 +11,7 @@
  * - Zero DOM types, zero `node:*` imports, zero external dependencies.
  */
 
-import type { SourceFileInput } from "../semantics/index.js";
-import { extractDeclaredTypeNames } from "./source-scan.js";
+import { usesExceptions, type SourceFileInput } from "../semantics/index.js";
 
 export const NRW_NET_HUB_SOURCE = `class $OideNetHub {
   private static int[] serverPorts;
@@ -151,50 +150,53 @@ export const NRW_NET_HUB_SOURCE = `class $OideNetHub {
       return;
     }
     dispatching = true;
-    int processed = 0;
-    int maxEvents = 10000;
-    while (qHead < qTail && processed < maxEvents) {
-      int k = evKind[qHead];
-      Server s = evServer[qHead];
-      Client c = evClient[qHead];
-      String ipAddr = evIp[qHead];
-      int p = evPort[qHead];
-      String m = evMsg[qHead];
-      evServer[qHead] = null;
-      evClient[qHead] = null;
-      evIp[qHead] = null;
-      evMsg[qHead] = null;
-      qHead = qHead + 1;
-      processed = processed + 1;
-      if (k == 0) {
-        if (s != null && s.isOpen() && c != null && c.isConnected()) {
-          s.processNewConnection(ipAddr, p);
-        }
-      } else if (k == 1) {
-        if (s != null && s.isOpen() && c != null && c.isConnected()) {
-          s.processMessage(ipAddr, p, m);
-        }
-      } else if (k == 2) {
-        if (s != null && s.isOpen() && c != null && c.isConnected()) {
-          c.processMessage(m);
-        }
-      } else if (k == 3) {
-        if (s != null) {
-          s.processClosingConnection(ipAddr, p);
+    /* try */ {
+      int processed = 0;
+      int maxEvents = 10000;
+      while (qHead < qTail && processed < maxEvents) {
+        int k = evKind[qHead];
+        Server s = evServer[qHead];
+        Client c = evClient[qHead];
+        String ipAddr = evIp[qHead];
+        int p = evPort[qHead];
+        String m = evMsg[qHead];
+        evServer[qHead] = null;
+        evClient[qHead] = null;
+        evIp[qHead] = null;
+        evMsg[qHead] = null;
+        qHead = qHead + 1;
+        processed = processed + 1;
+        if (k == 0) {
+          if (s != null && s.isOpen() && c != null && c.isConnected()) {
+            s.processNewConnection(ipAddr, p);
+          }
+        } else if (k == 1) {
+          if (s != null && s.isOpen() && c != null && c.isConnected()) {
+            s.processMessage(ipAddr, p, m);
+          }
+        } else if (k == 2) {
+          if (s != null && s.isOpen() && c != null && c.isConnected()) {
+            c.processMessage(m);
+          }
+        } else if (k == 3) {
+          if (s != null) {
+            s.processClosingConnection(ipAddr, p);
+          }
         }
       }
+    } /* finally */ {
+      // Always clear any remaining queued events (e.g. when maxEvents cap is hit)
+      // so leftover ping-pong traffic never leaks into subsequent send() calls.
+      for (int i = qHead; i < qTail; i++) {
+        evServer[i] = null;
+        evClient[i] = null;
+        evIp[i] = null;
+        evMsg[i] = null;
+      }
+      qHead = 0;
+      qTail = 0;
+      dispatching = false;
     }
-    // Always clear any remaining queued events (e.g. when maxEvents cap is hit)
-    // so leftover ping-pong traffic never leaks into subsequent send() calls.
-    for (int i = qHead; i < qTail; i++) {
-      evServer[i] = null;
-      evClient[i] = null;
-      evIp[i] = null;
-      evMsg[i] = null;
-    }
-    qHead = 0;
-    qTail = 0;
-    dispatching = false;
   }
 }
 `;
@@ -393,25 +395,14 @@ export const NRW_CLIENT_SOURCE = `public abstract class Client {
 }
 `;
 
-/**
- * Returns `SourceFileInput[]` for NRW Q2 `Server` and `Client` classes (plus internal
- * `$OideNetHub`), omitting any class already declared by the user.
- */
-export function getNetStdlibSources(
-  userFiles: readonly SourceFileInput[] = [],
-): readonly SourceFileInput[] {
-  const userDeclared = extractDeclaredTypeNames(userFiles);
-  // Coupled bundle: if the user declares any of Server, Client, or $OideNetHub,
-  // omit the entire net-bridge bundle to avoid partial-override type collisions.
-  if (
-    userDeclared.has("Server") ||
-    userDeclared.has("Client") ||
-    userDeclared.has("$OideNetHub")
-  ) {
-    return [];
-  }
+/** Returns `SourceFileInput[]` for NRW Q2 `Server` and `Client` classes (plus internal `$OideNetHub`). */
+export function getNetStdlibSources(userFiles: readonly SourceFileInput[] = []): readonly SourceFileInput[] {
+  // Otherwise the network would stay silent after an exception the program has caught.
+  const hubSource = userFiles.some((f) => usesExceptions(f.source))
+    ? NRW_NET_HUB_SOURCE.replace("/* try */", "try").replace("/* finally */", "finally")
+    : NRW_NET_HUB_SOURCE;
   return [
-    { uri: "stdlib:///nrw/$OideNetHub.java", source: NRW_NET_HUB_SOURCE },
+    { uri: "stdlib:///nrw/$OideNetHub.java", source: hubSource },
     { uri: "stdlib:///nrw/Server.java", source: NRW_SERVER_SOURCE },
     { uri: "stdlib:///nrw/Client.java", source: NRW_CLIENT_SOURCE },
   ];

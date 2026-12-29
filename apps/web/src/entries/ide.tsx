@@ -1,8 +1,9 @@
 import { render, type ComponentType } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
   OIDE_API_PREFIX,
+  isStoredWebProject,
   type AssignmentSummary,
   type CollabHandoverRequestState,
   type CollabParticipant,
@@ -32,6 +33,7 @@ import {
   ReproCaptureService,
   SaveEngine,
   createDirtyJournal,
+  isConnectionError,
   type IndexedDbFactoryLike,
   type KnownPiiIdentifiers,
 } from "@oide/client-core";
@@ -42,6 +44,7 @@ import {
   CloseIcon,
   LockIcon,
   CodeSymbolBar,
+  DialogBox,
   DEFAULT_EDITOR_FONT_SIZE_PX,
   DEFAULT_EDITOR_TAB_SIZE,
   DEFAULT_EDITOR_WORD_WRAP,
@@ -54,6 +57,7 @@ import {
   ParsonsWidget,
   PlayIcon,
   PrimmPhaseStepper,
+  SafeInlineMarkdown,
   SafeMarkdown,
   TaskStepPinBar,
   TieredHintsPanel,
@@ -95,6 +99,7 @@ let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null 
 let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
 let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
 import {
+  createDefaultJavaClassContent,
   DEFAULT_JAVA_SOURCE,
   getDefaultWorkshopSpec,
   hasModuleOptOut,
@@ -127,6 +132,17 @@ import {
   type UnusableLink,
 } from "./missing-assignment-helpers.js";
 import { canManageCourse } from "../course-permissions.js";
+import { lookForOwnLogin, tellOtherTabs } from "../account-tabs.js";
+import {
+  CONNECTION_LOST_DE,
+  describeLoginError,
+  devLogin,
+  isSharedAppDevice,
+  LOGOUT_FAILED_DE,
+  wasSignedInByCode,
+  type SignInHistoryState,
+} from "../school-login.js";
+import { followLink, keepLinksSignedIn } from "../signed-in-links.js";
 import type {
   HomeContinueItem,
   HomeDueItem,
@@ -148,6 +164,10 @@ import {
   workshopRegistry,
   type LoadedWorkshopExports,
 } from "./module-loader.js";
+import { COLLAB_SUPPORTED_MODULES } from "../collab-modules.js";
+import { POLL_REQUEST_TIMEOUT_MS, usePolling } from "../use-polling.js";
+import { HELP_HAND_LABELS_DE, HelpHandPanel, useHelpHand } from "./HelpHandPanel.js";
+import { isWatchedWorkspace, lockIfWatched, WatchingNotice } from "./watched-workspace.js";
 import type * as CollabClientModule from "./collab-client.js";
 import type {
   CollabClient,
@@ -159,18 +179,45 @@ import type {
 } from "./collab-client.js";
 import {
   applyUpdatedWebProjectFiles,
+  beamerOptOutAfterEdit,
+  buildPythonDataFiles,
   buildSearchableProjectFiles,
   classifySnapshotListHttpError,
   collabSyncStatusLabelDe,
   mapWorkspaceSnapshotSummary,
   offsetToLineColumn,
+  replaceBlockedReasonDe,
   resolveActiveDriverName,
 } from "./ide-integration-helpers.js";
+import { useUnloadQuestion } from "./leave-guard.js";
 import {
+  ConnectionLostBanner,
+  LoginWindow,
+  SessionExpiredBanner,
+  buildSchoolLoginLink,
+  readLoginWindow,
+  useAccountTabs,
+} from "./session-expired.js";
+import {
+  SaveConflictPanel,
+  findOpenConflict,
+  useSaveConflicts,
+  type SaveConflict,
+} from "./save-conflicts.js";
+import { readSaveState, type SaveIndicatorState } from "./save-status.js";
+import {
+  createCopyStore,
   findOwnFile,
   pickInitialFile,
   refreshTaskFiles as carryOutTaskFileRefresh,
 } from "./task-file-refresh.js";
+import {
+  collectNewerText,
+  describeUnsavedText,
+  readUnsavedText,
+  withUnsavedText,
+  type UnsavedText,
+} from "./unsaved-text.js";
 import { pickWorkspaceHelp, WorkspaceHintsSection, type WorkspaceHelp } from "./workspace-hints.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
@@ -188,7 +235,7 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
 const MISSING_ASSIGNMENT_NOTICE_DE = "Diese Aufgabe steht noch nicht bereit.";
 
 /** Marks the history entry of an LMS launch; survives a reload without any browser storage. */
-interface LaunchHistoryState {
+interface LaunchHistoryState extends SignInHistoryState {
   readonly oideLmsLaunch?: boolean;
 }
 
@@ -207,12 +254,6 @@ interface MissingAssignment {
   /** Time of the latest look after a manual retry, `null` before that. */
   readonly recheckedAt: Date | null;
 }
-
-const COLLAB_SUPPORTED_MODULES: ReadonlySet<ModuleKind> = new Set([
-  "java",
-  "python",
-  "sql",
-]);
 
 /** Okabe-Ito colorblind-safe 8-slot stroke palette for collaborator dots (keeps collab-extension lazy). */
 const COLLAB_DOT_COLORS: readonly string[] = [
@@ -258,12 +299,6 @@ interface ActiveCollabSession {
   readonly pendingHandover: CollabHandoverRequestState | null;
   readonly sessionNote: string;
   readonly syncStatus: CollabSyncStatus;
-}
-
-function createDefaultJavaClassContent(filePath: string): string {
-  const baseName = filePath.replace(/\.java$/i, "").replace(/[^A-Za-z0-9_]/g, "");
-  const className = baseName.length > 0 ? baseName : "Klasse";
-  return `public class ${className} {\n\n}\n`;
 }
 
 /** Why an assignment could not be opened, in words for learners. */
@@ -336,6 +371,14 @@ export function resolveNonCollidingJavaFileName(
   return `${stem}${suffix}.java`;
 }
 
+let lastFreeJavaFileId = 1;
+
+/** Never the id of a deleted file, because the editor tells files apart by it. The template file has id 1. */
+function newFreeJavaFileId(files: readonly JavaProjectFile[]): number {
+  lastFreeJavaFileId = Math.max(lastFreeJavaFileId, ...files.map((file) => file.id)) + 1;
+  return lastFreeJavaFileId;
+}
+
 export function prepareParsonsJavaDraft(
   existingDraft: FreeWorkshopDraft | undefined,
   parsonsCode: string,
@@ -352,11 +395,9 @@ export function prepareParsonsJavaDraft(
       : "QueueZaehler.java";
   const className = targetFilePath.replace(/\.java$/i, "");
   const wrappedCode = `public class ${className} {\n${parsonsCode}\n}\n`;
-  const nextId =
-    existingFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
   const nextFiles: readonly JavaProjectFile[] = [
     ...existingFiles,
-    { id: nextId, path: targetFilePath, content: wrappedCode },
+    { id: newFreeJavaFileId(existingFiles), path: targetFilePath, content: wrappedCode },
   ];
   return {
     source: wrappedCode,
@@ -506,30 +547,11 @@ const PROFILES: readonly { readonly id: UiProfileId; readonly label: string }[] 
   { id: "sek2", label: "Sek II / Abitur" },
 ];
 
-type HelpTopicTag =
-  | "syntax"
-  | "logic"
-  | "pointers"
-  | "sql"
-  | "understanding"
-  | "other";
+const COLLAB_UNSAVED_MESSAGE =
+  "Es ist noch nicht alles gespeichert. Versuche es noch einmal, sobald „Gespeichert“ angezeigt wird.";
 
-const HELP_TOPICS: readonly { readonly id: HelpTopicTag; readonly label: string }[] = [
-  { id: "syntax", label: "Syntax" },
-  { id: "logic", label: "Logik" },
-  { id: "pointers", label: "Zeiger" },
-  { id: "sql", label: "SQL" },
-  { id: "understanding", label: "Verständnis" },
-  { id: "other", label: "Sonstiges" },
-];
-
-type SaveIndicatorState =
-  | "idle"
-  | "saving"
-  | "saved"
-  | "conflict"
-  | "exam_frozen"
-  | "error";
+/** How long leaving a workspace waits for its last changes to be saved before it asks. */
+const LEAVE_SAVE_TIMEOUT_MS = 3_000;
 
 function saveIndicatorLabel(state: SaveIndicatorState): string {
   switch (state) {
@@ -548,17 +570,44 @@ function saveIndicatorLabel(state: SaveIndicatorState): string {
   }
 }
 
-function IdeApp() {
-  const initialRoute = useMemo(
-    () => parseIdeRoute(window.location.pathname, window.location.search),
-    [],
-  );
+function readLocationRoute(): IdeRoute {
+  return parseIdeRoute(window.location.pathname, window.location.search);
+}
+
+/** Reads the one-time code and the target that a login or an LMS start leaves in the fragment. */
+function readAuthHandoff(): {
+  readonly code: string;
+  readonly target: URL;
+  /** The whole fragment; LTI launches add details about the link. */
+  readonly params: URLSearchParams;
+} | null {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const code = params.get("code");
+  if (code === null || code.length === 0) {
+    return null;
+  }
+  return {
+    code,
+    target: new URL(sanitizeAppReturnPath(params.get("next")), window.location.origin),
+    params,
+  };
+}
+
+function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
+  const initialRoute = useMemo(() => {
+    const { pathname, search } = readAuthHandoff()?.target ?? window.location;
+    return parseIdeRoute(pathname, search);
+  }, []);
   const initialWorkshopKind: ModuleKind =
     initialRoute.kind === "workshop" ? initialRoute.moduleKind : "java";
   const initialWorkshopSpec = getDefaultWorkshopSpec(initialWorkshopKind);
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
+  /** Until the first answer about the session, a link to a task shows neither login nor editor. */
+  const [authPending, setAuthPending] = useState<boolean>(true);
+  /** Set when the server could not be asked who is signed in; asks again. */
+  const [retrySignIn, setRetrySignIn] = useState<(() => void) | null>(null);
   /** Set while the course of an assignment route lacks that assignment (#182). */
   const [missingAssignment, setMissingAssignment] = useState<MissingAssignment | null>(null);
   /** Bumped to look for a missing assignment again. */
@@ -571,7 +620,6 @@ function IdeApp() {
   } | null>(null);
   /** Set after an LTI launch whose link names no valid assignment; the start page explains it. */
   const [unusableLink, setUnusableLink] = useState<UnusableLink | null>(null);
-  const [codeExchangePending, setCodeExchangePending] = useState<boolean>(false);
   const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
@@ -595,8 +643,11 @@ function IdeApp() {
   const [beamerOptOut, setBeamerOptOut] = useState<boolean>(false);
   const [bugModalOpen, setBugModalOpen] = useState<boolean>(false);
   const [iceFingerprint, setIceFingerprint] = useState<string | null>(null);
-  const [sharedDevice, setSharedDevice] = useState<boolean>(false);
-  const [devSharedDeviceChecked, setDevSharedDeviceChecked] = useState<boolean>(false);
+  const [isSharedSession, setSharedDevice] = useState<boolean>(false);
+  const sharedDevice = isSharedApp || isSharedSession;
+  /** Outlives signing out, so that the next person at a shared device finds the box ticked. */
+  const [sharedDeviceTicked, setDevSharedDeviceChecked] = useState<boolean>(false);
+  const devSharedDeviceChecked = isSharedApp || sharedDeviceTicked;
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -631,7 +682,11 @@ function IdeApp() {
   const [guestJavaFiles, setGuestJavaFiles] = useState<readonly JavaProjectFile[]>(() => [
     { id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE },
   ]);
-  const [saveState, setSaveState] = useState<SaveIndicatorState>("idle");
+  // A new object each time: the save engine may have changed although the report is the same.
+  const [saveReport, setSaveReport] = useState<{ readonly state: SaveIndicatorState }>({
+    state: "idle",
+  });
+  const setSaveState = useCallback((state: SaveIndicatorState) => setSaveReport({ state }), []);
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
 
   // Lazy-loaded workshop state (#57)
@@ -652,6 +707,7 @@ function IdeApp() {
   const [historyNextBeforeSeq, setHistoryNextBeforeSeq] = useState<string | null>(null);
   const [historyLoadingMore, setHistoryLoadingMore] = useState<boolean>(false);
   const [historyCreatingSnapshot, setHistoryCreatingSnapshot] = useState<boolean>(false);
+  const [historyCreateError, setHistoryCreateError] = useState<string | null>(null);
   const [historyRestoring, setHistoryRestoring] = useState<boolean>(false);
   const [HistoryModalComp, setHistoryModalComp] = useState<
     ComponentType<SnapshotHistoryModalProps> | null
@@ -734,11 +790,6 @@ function IdeApp() {
 
   // Quiet Live-Help Queue state (strictly ephemeral in RAM, 0 local browser storage)
   const [helpPanelOpen, setHelpPanelOpen] = useState<boolean>(false);
-  const [helpRaised, setHelpRaised] = useState<boolean>(false);
-  const [helpTopic, setHelpTopic] = useState<HelpTopicTag>("understanding");
-  const [helpNote, setHelpNote] = useState<string>("");
-  const [helpBusy, setHelpBusy] = useState<boolean>(false);
-  const [helpStatus, setHelpStatus] = useState<string | null>(null);
 
   // Zone-1 server-grader state (strictly ephemeral in RAM)
   const [gradeBusy, setGradeBusy] = useState<boolean>(false);
@@ -750,6 +801,8 @@ function IdeApp() {
   // Pure in-memory RAM drafts for free workshops (#96, 0 bytes browser storage)
   const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
   const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
+  /** Counts replaced projects: undo steps of the old one must not reach the new one. */
+  const [projectReplacements, setProjectReplacements] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
 
@@ -769,6 +822,19 @@ function IdeApp() {
     readonly line: number;
     readonly column: number;
   } | null>(null);
+
+  /** Leaving `workspaceId` waits for a decision because its last changes are not saved. */
+  const [blockedLeave, setBlockedLeave] = useState<{
+    readonly workspaceId: string;
+    readonly proceed: () => void;
+  } | null>(null);
+  const leaveSeqRef = useRef<number>(0);
+  const saveConflicts = useSaveConflicts();
+  const {
+    open: openSaveConflicts,
+    report: reportSaveConflict,
+    start: startSaveConflicts,
+  } = saveConflicts;
 
   // Collapsible Partnerarbeit details for small viewports (#116)
   const [collabDetailsExpanded, setCollabDetailsExpanded] = useState<boolean>(true);
@@ -943,6 +1009,7 @@ function IdeApp() {
     setHistoryNextBeforeSeq(null);
     setHistoryLoadingMore(false);
     setHistoryCreatingSnapshot(false);
+    setHistoryCreateError(null);
     setHistoryRestoring(false);
     setSnapshotStatus(null);
   }, []);
@@ -981,6 +1048,15 @@ function IdeApp() {
     [],
   );
 
+  const hasPendingFreeDraft = useCallback(
+    () => [...freeDraftsRef.current.values()].some((draft) => draft.dirty),
+    [],
+  );
+  const hasAnyPendingFreeDraft = useMemo(() => {
+    void freeDraftRevision;
+    return hasPendingFreeDraft();
+  }, [freeDraftRevision, hasPendingFreeDraft]);
+
   const clearAllFreeDrafts = useCallback(() => {
     freeDraftsRef.current.clear();
     setFreeDraftRevision((rev) => rev + 1);
@@ -997,6 +1073,8 @@ function IdeApp() {
   const nativeHost = useMemo(() => new NativeHostAdapter(), []);
   const viewport = useVisualViewport();
 
+  // Not the whole principal: a new engine would not know the versions of the open files.
+  const principalUserId = principal?.userId;
   const dirtyJournal = useMemo(() => {
     const idbFactory =
       !sharedDevice && typeof globalThis.indexedDB !== "undefined"
@@ -1004,10 +1082,10 @@ function IdeApp() {
         : null;
     return createDirtyJournal({
       sharedDevice,
-      ...(principal !== null ? { userId: principal.userId } : {}),
+      ...(principalUserId !== undefined ? { userId: principalUserId } : {}),
       idbFactory,
     });
-  }, [principal, sharedDevice]);
+  }, [principalUserId, sharedDevice]);
 
   const keepaliveScheduler = useMemo(
     () => new KeepaliveBudgetScheduler({ nativeAdapter: nativeHost }),
@@ -1026,9 +1104,6 @@ function IdeApp() {
             return;
           }
           setBeamerOptOut(evt.showcaseOptOut);
-          if (saveEngineRef.current?.hasPendingOrFailedChanges(evt.workspaceId) === true) {
-            return;
-          }
           setSaveState("saved");
         },
         onConflict: (evt) => {
@@ -1036,6 +1111,7 @@ function IdeApp() {
             return;
           }
           setSaveState("conflict");
+          reportSaveConflict(evt);
         },
         onExamLateSave: (evt) => {
           if (evt.workspaceId !== activeWorkspaceIdRef.current) {
@@ -1054,7 +1130,7 @@ function IdeApp() {
           }
         },
       }),
-    [authClient, dirtyJournal, keepaliveScheduler, sharedDevice],
+    [authClient, dirtyJournal, keepaliveScheduler, reportSaveConflict, sharedDevice],
   );
   saveEngineRef.current = saveEngine;
 
@@ -1081,21 +1157,11 @@ function IdeApp() {
           }
           const wsId = activeWorkspaceIdRef.current;
           if (wsId !== null && saveEngine.hasRetryableDirtyChanges(wsId)) {
-            const result = await saveEngine.flushAll(wsId, {
-              skipConflictAndFrozen: true,
-            });
+            await saveEngine.flushAll(wsId);
             if (activeWorkspaceIdRef.current !== wsId) {
               return;
             }
-            if (result.conflictFileIds.length > 0) {
-              setSaveState("conflict");
-            } else if (result.frozenFileIds.length > 0) {
-              setSaveState("exam_frozen");
-            } else if (!result.ok) {
-              setSaveState("error");
-            } else {
-              setSaveState("saved");
-            }
+            setSaveState("saved");
           }
           await refreshTaskFilesRef.current();
         })();
@@ -1118,10 +1184,20 @@ function IdeApp() {
       ? "lti-iframe"
       : "standalone";
 
+  // An assignment in exam mode (#212) restricts the tools, but it is no exam session: nobody hands
+  // it in, so it must stay possible to leave it.
+  const isExamAttempt =
+    activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined;
   const hasActiveExamSession =
     activeWorkspace?.frozen === true ||
-    activeWorkspace?.preset === "exam" ||
+    isExamAttempt ||
     principal?.sessionScope.kind === "exam_only";
+  /** Only for the person writing the exam and only until it is handed in, never for teachers. */
+  const isNavigationLocked =
+    principal?.sessionScope.kind === "exam_only" ||
+    (isExamAttempt &&
+      !activeWorkspace.frozen &&
+      principal?.examLockAttemptId !== undefined);
 
   const config = useMemo(
     () =>
@@ -1157,69 +1233,40 @@ function IdeApp() {
     }
   }, [isPracticeHidden]);
 
-  useEffect(() => {
-    if (!resetDraftConfirmOpen || typeof document === "undefined") {
-      return;
-    }
-    resetDraftCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setResetDraftConfirmOpen(false);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [resetDraftConfirmOpen]);
-
-  useEffect(() => {
-    if (pendingParsonsHandoff === null || typeof document === "undefined") {
-      return;
-    }
-    parsonsCancelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setPendingParsonsHandoff(null);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [pendingParsonsHandoff]);
-
-  useEffect(() => {
-    if (!practiceOpen || pendingParsonsHandoff !== null || typeof document === "undefined") {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setPracticeOpen(false);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [pendingParsonsHandoff, practiceOpen]);
-
   // Execute deferred diagnostic jump after switching to another Java file (#115).
   useEffect(() => {
     const pending = pendingDiagnosticJumpRef.current;
     if (pending === null || pending.path !== activeFilePath) {
+      pendingDiagnosticJumpRef.current = null;
       return;
     }
-    pendingDiagnosticJumpRef.current = null;
+    // The editor shows the file only after its own effects.
     const rafId = requestAnimationFrame(() => {
-      editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
+      if (pendingDiagnosticJumpRef.current === pending) {
+        pendingDiagnosticJumpRef.current = null;
+        editorApiRef.current?.jumpToPosition(pending.line, pending.column, { focus: true });
+      }
     });
     return () => {
       cancelAnimationFrame(rafId);
     };
   }, [activeFilePath]);
+
+  // On a slow device that takes a while. Whoever types or clicks until then is not moved any more.
+  useEffect(() => {
+    const dropPendingJump = () => {
+      pendingDiagnosticJumpRef.current = null;
+    };
+    const inputEvents = ["pointerdown", "keydown", "beforeinput"] as const;
+    for (const type of inputEvents) {
+      document.addEventListener(type, dropPendingJump, true);
+    }
+    return () => {
+      for (const type of inputEvents) {
+        document.removeEventListener(type, dropPendingJump, true);
+      }
+    };
+  }, []);
 
   // Clear wipe handover notice once the user leaves the Startseite (#101).
   useEffect(() => {
@@ -1239,6 +1286,8 @@ function IdeApp() {
     const unsubscribe = authClient.onAuthChange((state) => {
       const nextUserId = state.principal?.userId ?? null;
       const prevUserId = lastPrincipalUserIdRef.current;
+      // After a wipe, the one-time code of the previous person must not be tried again.
+      setRetrySignIn(null);
       if (nextUserId !== null) {
         setWipeHandoverNotice(null);
       }
@@ -1267,7 +1316,15 @@ function IdeApp() {
       lastPrincipalUserIdRef.current = nextUserId;
 
       setSharedDevice(state.sharedDevice);
+      if (state.principal !== null) {
+        setDevSharedDeviceChecked(state.sharedDevice);
+      }
       setPrincipal(state.principal);
+      setAuthPending(false);
+      if (nextUserId !== null && nextUserId !== prevUserId) {
+        // In the same render, or the start page with its call to sign in would show up once more.
+        setRouteStatusNotice(null);
+      }
       if (state.principal === null) {
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
@@ -1284,67 +1341,98 @@ function IdeApp() {
       }
     });
 
-    const hash = window.location.hash;
-    if (hash.startsWith("#")) {
-      const params = new URLSearchParams(hash.slice(1));
-      const code = params.get("code");
-      if (code !== null && code.length > 0) {
-        const nextTarget = sanitizeAppReturnPath(params.get("next"));
-        const parsedTarget = new URL(nextTarget, window.location.origin);
-        // Only LTI launches carry the course; the OIDC callback uses the same handoff.
-        const launchState: LaunchHistoryState | null = params.has("course")
-          ? { oideLmsLaunch: true }
-          : null;
-        window.history.replaceState(
-          launchState,
-          "",
-          `${parsedTarget.pathname}${parsedTarget.search}`,
-        );
-        const nextRoute = parseIdeRoute(parsedTarget.pathname, parsedTarget.search);
-        routeRef.current = nextRoute;
-        setRoute(nextRoute);
-        launchSuggestionsRef.current = {
-          route: nextRoute,
-          suggestions: parseAssignmentSuggestions(params),
-        };
-        setUnusableLink(parseUnusableLink(params));
-        setCodeExchangePending(true);
+    const handoff = readAuthHandoff();
+    if (handoff !== null) {
+      const { params } = handoff;
+      const { pathname, search } = handoff.target;
+      // Only LTI launches carry the course; school logins and links use the same handoff.
+      const launchState: LaunchHistoryState = {
+        oideCodeLogin: true,
+        ...(params.has("course") ? { oideLmsLaunch: true } : {}),
+      };
+      window.history.replaceState(launchState, "", `${pathname}${search}`);
+      const nextRoute = parseIdeRoute(pathname, search);
+      routeRef.current = nextRoute;
+      setRoute(nextRoute);
+      launchSuggestionsRef.current = {
+        route: nextRoute,
+        suggestions: parseAssignmentSuggestions(params),
+      };
+      setUnusableLink(parseUnusableLink(params));
+      const redeemCode = () => {
+        setAuthPending(true);
         void authClient
-          .exchangeOneTimeCode(code)
-          .catch(() => {
+          .signIn(authClient.redeemOneTimeCode(handoff.code))
+          .catch((error: unknown) => {
+            if (isConnectionError(error)) {
+              setRetrySignIn(() => redeemCode);
+              return;
+            }
+            setRetrySignIn(null);
             // Without a valid code nothing vouches for the rest of the fragment.
             launchSuggestionsRef.current = null;
             setUnusableLink(null);
-            setAuthError("Einmal-Anmeldecode ungültig oder abgelaufen.");
+            setAuthError(
+              `Einmal-Anmeldecode ungültig oder abgelaufen. ${
+                cameFromLms()
+                  ? "Öffne die Aufgabe bitte neu aus Moodle."
+                  : "Bitte melde dich noch einmal an."
+              }`,
+            );
           })
-          .finally(() => setCodeExchangePending(false));
-        return unsubscribe;
-      }
+          .finally(() => setAuthPending(false));
+      };
+      redeemCode();
+      return unsubscribe;
     }
 
-    void authClient
-      .fetchMe()
-      .then((me) => {
-        if (me !== null && !me.principal.sharedDevice) {
-          hydratedUserIdRef.current = me.principal.userId;
-          applyHydratedPreferences(me.preferences);
-        }
-      })
-      .catch(() => {
-        // Offline / unauthenticated standalone mode remains usable.
-      });
+    const loginError = describeLoginError(window.location.hash);
+    if (loginError !== null) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+    if (wasSignedInByCode() || nativeHost.isAvailable()) {
+      // The iPad app needs a token; a window it opened may have left a cookie.
+      setAuthError(loginError);
+      setAuthPending(false);
+      return unsubscribe;
+    }
+
+    const findSession = () => {
+      setAuthPending(true);
+      void authClient
+        .fetchMe()
+        .then((me) => {
+          setRetrySignIn(null);
+          if (me === null) {
+            setAuthError(loginError);
+          } else if (!me.principal.sharedDevice) {
+            hydratedUserIdRef.current = me.principal.userId;
+            applyHydratedPreferences(me.preferences);
+          }
+        })
+        .catch(() => {
+          // The free workshops remain usable meanwhile.
+          setAuthError(loginError);
+          setRetrySignIn(() => findSession);
+        })
+        .finally(() => setAuthPending(false));
+    };
+    findSession();
     return unsubscribe;
   }, [
     applyHydratedPreferences,
     authClient,
     clearAllFreeDrafts,
+    nativeHost,
     resetGradeState,
     resetMissingAssignment,
     resetUiPreferences,
   ]);
 
+  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+
   const apiFetch = useCallback(
-    async (path: string, init: RequestInit = {}): Promise<Response> => {
+    (path: string, init: RequestInit = {}) => authClient.send(() => {
       const headers = authClient.buildAuthHeaders({
         includeCsrf: init.method !== undefined && init.method !== "GET",
         extra: {
@@ -1352,22 +1440,18 @@ function IdeApp() {
           ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
         },
       });
-      return fetch(path, {
-        ...init,
-        headers,
-        credentials: authClient.getCredentialsMode(),
-      });
-    },
-    [authClient],
+      return fetch(path, { ...init, headers, credentials: authClient.getCredentialsMode() });
+    }, principalUserId ?? null),
+    [authClient, principalUserId],
   );
 
   // Latest auth/preference refs for explicit user-action debounced saves (0 effect-driven PATCHes).
   const prefsAuthRef = useRef({
     principal,
     sharedDevice,
-    isExamMode,
+    hasActiveExamSession,
   });
-  prefsAuthRef.current = { principal, sharedDevice, isExamMode };
+  prefsAuthRef.current = { principal, sharedDevice, hasActiveExamSession };
 
   const prefsValuesRef = useRef<Required<UserUiPreferences>>({
     theme,
@@ -1398,7 +1482,7 @@ function IdeApp() {
       if (
         auth.principal === null ||
         auth.sharedDevice ||
-        auth.isExamMode ||
+        auth.hasActiveExamSession ||
         !prefsHydratedRef.current
       ) {
         return;
@@ -1420,7 +1504,7 @@ function IdeApp() {
         if (
           latestAuth.principal === null ||
           latestAuth.sharedDevice ||
-          latestAuth.isExamMode ||
+          latestAuth.hasActiveExamSession ||
           !prefsHydratedRef.current
         ) {
           return;
@@ -1438,7 +1522,8 @@ function IdeApp() {
 
   // Hydrate persisted preferences when a non-shared user signs in via exchange/dev-login.
   useEffect(() => {
-    if (principal === null || sharedDevice) {
+    // Effects run a little later: for a guest, asking would sign in with the cookie.
+    if (principal === null || sharedDevice || authClient.getPrincipal() === null) {
       return;
     }
     if (hydratedUserIdRef.current === principal.userId) {
@@ -1488,6 +1573,7 @@ function IdeApp() {
         return;
       }
       setCourses(list);
+      setCoursesLoaded(true);
       setSelectedCourseId((prev) =>
         prev.length > 0 && list.some((c) => c.id === prev) ? prev : (list[0]?.id ?? ""),
       );
@@ -1498,7 +1584,6 @@ function IdeApp() {
     } finally {
       if (seq === coursesReqSeqRef.current && !loggingOutRef.current) {
         setCoursesLoading(false);
-        setCoursesLoaded(true);
       }
     }
   }, [apiFetch]);
@@ -1681,47 +1766,34 @@ function IdeApp() {
     };
   }, [practiceCatalog, practiceCatalogRetryTick, practiceOpen, route.kind]);
 
+  /** Signing in again after the session has ended is for the same kind of device. */
+  const isSharedLogin = principal !== null ? sharedDevice : devSharedDeviceChecked;
   const handleDevLogin = useCallback(
     async (role: SchoolRole) => {
       setAuthError(null);
-      const res = await fetch(`${OIDE_API_PREFIX}/auth/dev-login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        credentials: "omit",
-        body: JSON.stringify({
-          username: role === "teacher" ? "demo-teacher" : "demo-student",
-          displayName: role === "teacher" ? "Lehrkraft (Dev)" : "Schüler:in (Dev)",
-          role,
-          sharedDevice: devSharedDeviceChecked,
-          mode: "bearer",
-        }),
-      });
-      if (res.status === 404) {
-        setAuthError("Dev-Login ist auf diesem Server deaktiviert.");
-        return;
-      }
-      if (!res.ok) {
-        setAuthError(`Dev-Login fehlgeschlagen (HTTP ${res.status})`);
-        return;
-      }
-      const data = (await res.json()) as {
-        accessToken: string;
-        expiresAt: string;
-      };
-      authClient.setAccessToken(data.accessToken, data.expiresAt);
-      await authClient.fetchMe();
+      setAuthError(await devLogin(authClient, role, isSharedLogin));
     },
-    [authClient, devSharedDeviceChecked],
+    [authClient, isSharedLogin],
   );
 
+  /** Helpers who open a module without shared typing watch the learner's saved work. */
+  const isWatching = activeWorkspace !== null && isWatchedWorkspace(route, activeWorkspace);
+
   const applyLoadedWorkspace = useCallback(
-    (ws: WorkspaceDetail, statusMessage?: string, preferredPath?: string) => {
+    (
+      loaded: WorkspaceDetail,
+      statusMessage?: string,
+      preferredPath?: string,
+      unsaved: readonly UnsavedText[] = [],
+    ) => {
+      const ws = withUnsavedText(loaded, unsaved);
+      startSaveConflicts(loaded, unsaved);
       activeWorkspaceIdRef.current = ws.id;
       resetHistoryState();
       setProjectSearchOpen(false);
       setParsonsReturnContext(null);
       setPinnedTaskStepId(null);
-      setTaskFileNotice(null);
+      setTaskFileNotice(describeUnsavedText(unsaved, ws.frozen));
       setActiveWorkspace(ws);
       setWorkspaceHelp(pickWorkspaceHelp(ws));
       setWorkspaceFiles(ws.files);
@@ -1739,6 +1811,13 @@ function IdeApp() {
           priority: ws.frozen ? "exam_code" : "practice_code",
         });
       }
+      if (unsaved.length > 0) {
+        setSaveState("saving");
+        for (const item of unsaved) {
+          saveEngine.markDirty(ws.id, item.fileId, item.content, item.typedAt);
+        }
+        void saveEngine.flushAll(ws.id);
+      }
 
       const selectedFile =
         (preferredPath !== undefined
@@ -1751,32 +1830,15 @@ function IdeApp() {
         setConsoleOutput(statusMessage);
       }
     },
-    [resetHistoryState, saveEngine],
+    [resetHistoryState, saveEngine, startSaveConflicts],
   );
 
-  // Fetches read-only files the teacher changed while this workspace was open (#186).
-  const refreshTaskFiles = useCallback(async (): Promise<void> => {
-    const wsId = activeWorkspaceIdRef.current;
-    if (wsId === null || activeWorkspace?.assignmentId === undefined || hasActiveExamSession) {
-      return;
-    }
-    const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
-    const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
-    const res = await apiFetch(filesUrl);
-    if (!res.ok) {
-      return;
-    }
-    const detail = (await res.json()) as WorkspaceDetail;
-    if (activeWorkspaceIdRef.current !== wsId) {
-      return;
-    }
-    setWorkspaceHelp(pickWorkspaceHelp(detail));
-    if (detail.frozen) {
-      return;
-    }
-    const show = (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
+  /** Shows new versions of the open files; `adopted` are those whose text now comes from the server. */
+  const showWorkspaceFiles = useCallback(
+    (files: readonly WorkspaceFile[], adopted: readonly WorkspaceFile[]) => {
       const activeId = activeFileIdRef.current;
-      const active = files.find((f) => f.id === activeId) ?? pickInitialFile(files, detail.moduleKind);
+      const active =
+        files.find((f) => f.id === activeId) ?? pickInitialFile(files, moduleKindRef.current);
       const isAdopted = adopted.some((f) => f.id === active?.id);
       workspaceFilesRef.current = files;
       setWorkspaceFiles(files);
@@ -1801,37 +1863,80 @@ function IdeApp() {
             : prev,
         );
       }
-    };
+    },
+    [],
+  );
+
+  const showServerText = useCallback(
+    (conflict: SaveConflict, copy: WorkspaceFile | null) => {
+      const adopted: WorkspaceFile[] = copy === null ? [] : [copy];
+      const files = workspaceFilesRef.current.map((file) => {
+        if (file.id !== conflict.fileId) {
+          return file;
+        }
+        const next = {
+          ...file,
+          content: conflict.serverContent,
+          version: conflict.serverVersion,
+        };
+        adopted.push(next);
+        return next;
+      });
+      showWorkspaceFiles(copy === null ? files : [...files, copy], adopted);
+      if (copy !== null) {
+        setTaskFileNotice(`Deine Fassung liegt jetzt in der neuen Datei „${copy.path}“.`);
+      }
+    },
+    [showWorkspaceFiles],
+  );
+
+  // Fetches read-only files the teacher changed while this workspace was open (#186).
+  const refreshTaskFiles = useCallback(async (): Promise<void> => {
+    const wsId = activeWorkspaceIdRef.current;
+    if (
+      wsId === null ||
+      (!isWatching && (activeWorkspace?.assignmentId === undefined || hasActiveExamSession))
+    ) {
+      return;
+    }
+    const filesUrl = `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(wsId)}`;
+    const requestedIds = new Set(workspaceFilesRef.current.map((f) => f.id));
+    const res = await apiFetch(filesUrl, { signal: AbortSignal.timeout(POLL_REQUEST_TIMEOUT_MS) });
+    if (!res.ok) {
+      return;
+    }
+    const detail = lockIfWatched(routeRef.current, (await res.json()) as WorkspaceDetail);
+    if (activeWorkspaceIdRef.current !== wsId) {
+      return;
+    }
+    setWorkspaceHelp(pickWorkspaceHelp(detail));
+    if (detail.frozen) {
+      return;
+    }
     const notice = await carryOutTaskFileRefresh({
       workspaceId: wsId,
       server: detail.files,
       requestedIds,
       saveEngine,
       readFiles: () => workspaceFilesRef.current,
-      show,
-      storeCopy: async (path, content) => {
-        const copy = await apiFetch(`${filesUrl}/files`, {
-          method: "POST",
-          body: JSON.stringify({ path, content }),
-        }).catch(() => null);
-        if (copy?.ok !== true) {
-          return copy?.status === 409 ? "taken" : "failed";
-        }
-        return ((await copy.json()) as WorkspaceFileMutationResponse).file ?? "failed";
-      },
+      show: showWorkspaceFiles,
+      storeCopy: createCopyStore(apiFetch, wsId),
       isStillOpen: () => activeWorkspaceIdRef.current === wsId,
     });
     if (activeWorkspaceIdRef.current !== wsId) {
       return;
     }
-    if (notice !== null) {
+    if (notice !== null && !isWatching) {
       setTaskFileNotice(notice);
     }
-    if (!saveEngine.hasPendingOrFailedChanges(wsId)) {
-      // No save is left that could report back.
-      setSaveState((state) => (state === "error" || state === "saving" ? "saved" : state));
-    }
-  }, [activeWorkspace?.assignmentId, apiFetch, hasActiveExamSession, saveEngine]);
+  }, [
+    activeWorkspace?.assignmentId,
+    apiFetch,
+    hasActiveExamSession,
+    isWatching,
+    saveEngine,
+    showWorkspaceFiles,
+  ]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
   const refreshTaskFilesQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -1842,6 +1947,7 @@ function IdeApp() {
       .catch(() => {});
     return refreshTaskFilesQueueRef.current;
   };
+  usePolling(useCallback(() => refreshTaskFilesRef.current(), []), isWatching);
 
   const applyFreeWorkshop = useCallback(
     (kind: ModuleKind) => {
@@ -1896,6 +2002,7 @@ function IdeApp() {
       }
       freeDraftsRef.current.delete(moduleKind);
       setFreeDraftRevision((rev) => rev + 1);
+      setProjectReplacements((count) => count + 1);
       setResetDraftConfirmOpen(false);
       const spec = getDefaultWorkshopSpec(moduleKind);
       setActiveFilePath(spec.filePath);
@@ -1911,73 +2018,160 @@ function IdeApp() {
     [activeWorkspace, moduleKind],
   );
 
-  const navigateToRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
-      if (isExamMode && !ideRoutesEqual(routeRef.current, nextRoute)) {
-        return;
-      }
-      if (activeWorkspaceIdRef.current !== null && !ideRoutesEqual(routeRef.current, nextRoute)) {
-        void saveEngine.flushAll().catch(() => {
-          // Best-effort flush before navigating away.
-        });
-      }
+  /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
+  const showRoute = useCallback(
+    (nextRoute: IdeRoute, mode: "push" | "replace") => {
       const targetPath = formatIdeRoute(nextRoute);
       const nextUrl = hasAuthHandoffQuery(window.location.search)
         ? preserveAuthHandoffQuery(targetPath, window.location.search)
         : targetPath;
       if (mode === "push") {
-        if (
-          !ideRoutesEqual(routeRef.current, nextRoute) ||
-          window.location.pathname !== targetPath
-        ) {
-          window.history.pushState({ oideRoute: nextRoute }, "", nextUrl);
+        // After Back and Forward the address is already the new one.
+        if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
+          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
         }
       } else if (
         window.location.pathname !== targetPath ||
         window.location.search !== ""
       ) {
-        window.history.replaceState({ oideRoute: nextRoute }, "", nextUrl);
+        window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
       }
       routeRef.current = nextRoute;
       setRoute(nextRoute);
     },
-    [isExamMode, saveEngine],
+    [],
   );
 
-  // Sync browser Back/Forward navigation cleanly via popstate.
-  useEffect(() => {
-    const handlePopState = () => {
-      if (isExamMode) {
-        window.history.pushState(null, "", formatIdeRoute(routeRef.current));
+  /** The browser's own buttons change the address before anyone can object. */
+  const restoreAddress = useCallback(() => {
+    if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
+      window.history.pushState(
+        { ...window.history.state, oideRoute: routeRef.current },
+        "",
+        formatIdeRoute(routeRef.current),
+      );
+    }
+  }, []);
+
+  /** Text after the end of an exam needs no decision, the server keeps it as handed in late. */
+  const hasTextToDecide = useCallback(
+    (workspaceId: string) =>
+      saveEngine.hasRetryableDirtyChanges(workspaceId) ||
+      saveEngine.getFailureKind(workspaceId) === "conflict",
+    [saveEngine],
+  );
+
+  /**
+   * Runs `proceed`, which leaves the open workspace, once everything typed there has reached the
+   * server. If that fails or takes too long, a banner asks what to do.
+   */
+  const leaveWorkspace = useCallback(
+    (proceed: () => void) => {
+      const seq = ++leaveSeqRef.current;
+      setBlockedLeave(null);
+      const workspaceId = activeWorkspaceIdRef.current;
+      if (workspaceId === null || !saveEngine.hasPendingOrFailedChanges(workspaceId)) {
+        proceed();
         return;
       }
-      if (activeWorkspaceIdRef.current !== null) {
-        void saveEngine.flushAll().catch(() => {
-          // Best-effort flush before navigating away.
-        });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS);
+      });
+      const saved = lookForOwnLogin(authClient)
+        .then(() => saveEngine.flushAll(workspaceId))
+        .catch(() => {});
+      void Promise.race([saved, timeout]).then(() => {
+        clearTimeout(timer);
+        if (leaveSeqRef.current !== seq || activeWorkspaceIdRef.current !== workspaceId) {
+          return;
+        }
+        if (!hasTextToDecide(workspaceId)) {
+          proceed();
+          return;
+        }
+        restoreAddress();
+        setBlockedLeave({ workspaceId, proceed });
+      });
+    },
+    [authClient, hasTextToDecide, restoreAddress, saveEngine],
+  );
+
+  /** The browser can only ask before it leaves the page; it does not wait for a save. */
+  const handleCockpitClick = (event: MouseEvent): void => {
+    const opensElsewhere =
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || window.self !== window.top;
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (!opensElsewhere && workspaceId !== null && hasTextToDecide(workspaceId)) {
+      event.preventDefault();
+      leaveWorkspace(() => followLink("/cockpit"));
+    }
+  };
+
+  /** Decides for every change of route, also by the browser's buttons, whether the task is left. */
+  const navigateToRoute = useCallback(
+    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
+      if (ideRoutesEqual(routeRef.current, nextRoute)) {
+        // Staying also calls off a leave that is still waiting for its save.
+        leaveSeqRef.current += 1;
+        setBlockedLeave(null);
+        showRoute(nextRoute, mode);
+      } else if (isNavigationLocked) {
+        restoreAddress();
+      } else {
+        leaveWorkspace(() => showRoute(nextRoute, mode));
       }
-      const parsed = parseIdeRoute(window.location.pathname, window.location.search);
-      routeRef.current = parsed;
-      setRoute(parsed);
-    };
+    },
+    [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
+  );
+
+  // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
+  // sees the exam can no longer leave it, and no step back gets lost while the page starts.
+  useLayoutEffect(() => {
+    const handlePopState = () => navigateToRoute(readLocationRoute());
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [isExamMode, saveEngine]);
+  }, [navigateToRoute]);
 
-  // Every address starts with a first look of its own. Must run before the effect below.
+  // Saving, restoring, deleting or refetching files can settle what the question was about. No
+  // dependencies: the engine is no state, but each of these changes renders again.
   useEffect(() => {
-    resetMissingAssignment();
-  }, [resetMissingAssignment, route]);
+    if (blockedLeave !== null && !hasTextToDecide(blockedLeave.workspaceId)) {
+      setBlockedLeave(null);
+    }
+  });
 
   const closeActiveWorkspace = useCallback(() => {
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (workspaceId === null) {
+      return;
+    }
+    // `leaveWorkspace` has saved everything; this is only for a key pressed since then.
+    void saveEngine
+      .flushAll(workspaceId)
+      .catch(() => {})
+      .finally(() => {
+        if (activeWorkspaceIdRef.current !== workspaceId) {
+          saveEngine.resetFiles(workspaceId);
+        }
+      });
     activeWorkspaceIdRef.current = null;
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
     setActiveFileId(null);
     resetGradeState();
-  }, [resetGradeState]);
+    resetHistoryState();
+    setProjectSearchOpen(false);
+    setPinnedTaskStepId(null);
+  }, [resetGradeState, resetHistoryState, saveEngine]);
+
+  // Every address starts with a first look of its own. Must run before the effect below.
+  useEffect(() => {
+    resetMissingAssignment();
+    setRouteStatusNotice(null);
+  }, [resetMissingAssignment, route]);
 
   // Reconcile active workshop / workspace / assignment whenever route or auth changes.
   useEffect(() => {
@@ -1990,10 +2184,7 @@ function IdeApp() {
         resetHistoryState();
         setProjectSearchOpen(false);
         setPinnedTaskStepId(null);
-        if (activeWorkspaceIdRef.current !== null) {
-          void saveEngine.flushAll().catch(() => {});
-          closeActiveWorkspace();
-        }
+        closeActiveWorkspace();
       }
       return;
     }
@@ -2009,15 +2200,17 @@ function IdeApp() {
     }
 
     if (principal === null) {
-      if (codeExchangePending) {
+      if (authPending) {
         return;
       }
       setRouteStatusNotice(
-        cameFromLms()
-          ? "Du bist hier nicht mehr angemeldet. Öffne die Aufgabe bitte neu aus Moodle."
-          : route.kind === "workspace"
-            ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
-            : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
+        retrySignIn !== null
+          ? CONNECTION_LOST_DE
+          : cameFromLms()
+            ? "Du bist hier nicht mehr angemeldet. Öffne die Aufgabe bitte neu aus Moodle."
+            : route.kind === "workspace"
+              ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
+              : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
       );
       return;
     }
@@ -2031,11 +2224,10 @@ function IdeApp() {
         setRouteStatusNotice(null);
         return;
       }
+      // Nobody goes on typing into the previous task while the next one is loading.
+      closeActiveWorkspace();
       void (async () => {
         try {
-          if (activeWorkspaceIdRef.current !== null) {
-            await saveEngine.flushAll().catch(() => {});
-          }
           const res = await apiFetch(
             `${OIDE_API_PREFIX}/workspaces/${encodeURIComponent(route.workspaceId)}`,
           );
@@ -2049,13 +2241,21 @@ function IdeApp() {
             return;
           }
           const ws = (await res.json()) as WorkspaceDetail;
+          const unsaved = isWatchedWorkspace(route, ws)
+            ? []
+            : await readUnsavedText(dirtyJournal, ws);
           if (navSeqRef.current !== seq) {
             return;
           }
           appliedRouteKeyRef.current = key;
           setRouteStatusNotice(null);
           resetGradeState();
-          applyLoadedWorkspace(ws, `Arbeitsbereich „${ws.title}“ geladen.`);
+          applyLoadedWorkspace(
+            lockIfWatched(route, ws),
+            `Arbeitsbereich „${ws.title}“ geladen.`,
+            pickInitialFile(ws.files, ws.moduleKind)?.path,
+            unsaved,
+          );
         } catch {
           if (navSeqRef.current === seq) {
             setRouteStatusNotice("Arbeitsbereich konnte nicht geladen werden.");
@@ -2071,7 +2271,14 @@ function IdeApp() {
       setRouteStatusNotice(null);
       return;
     }
-    if (!coursesLoaded) {
+    closeActiveWorkspace();
+    if (coursesError !== null) {
+      setRouteStatusNotice(
+        "Die Aufgabe konnte nicht geladen werden, weil deine Kurse fehlen. Prüfe die Verbindung und tippe bei den Kursen auf „Erneut versuchen“.",
+      );
+      return;
+    }
+    if (!coursesLoaded || coursesLoading) {
       return;
     }
     const matchedCourse = courses.find(
@@ -2108,29 +2315,6 @@ function IdeApp() {
           (item) => item.slug === route.assignmentSlug,
         );
         if (matchedAssignment === undefined) {
-          if (activeWorkspaceIdRef.current !== null) {
-            // Reached by browser history while another assignment is open, which would hide the
-            // notice. Close it, but never at the cost of unsaved input.
-            const saved = await saveEngine.flushAll().catch(() => null);
-            if (navSeqRef.current !== seq) {
-              return;
-            }
-            if (
-              saved === null ||
-              saved.failedFileIds.length > 0 ||
-              saved.conflictFileIds.length > 0
-            ) {
-              setRouteStatusNotice(
-                "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die bisherige Aufgabe geöffnet.",
-              );
-              return;
-            }
-            appliedRouteKeyRef.current = key;
-            resetHistoryState();
-            setProjectSearchOpen(false);
-            setPinnedTaskStepId(null);
-            closeActiveWorkspace();
-          }
           setMissingAssignment({
             course: matchedCourse,
             assignmentSlug: route.assignmentSlug,
@@ -2138,9 +2322,6 @@ function IdeApp() {
           });
           setRouteStatusNotice(MISSING_ASSIGNMENT_NOTICE_DE);
           return;
-        }
-        if (activeWorkspaceIdRef.current !== null) {
-          await saveEngine.flushAll().catch(() => {});
         }
         const openRes = await apiFetch(
           `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(matchedAssignment.id)}/open`,
@@ -2158,6 +2339,7 @@ function IdeApp() {
           return;
         }
         const ws = (await openRes.json()) as WorkspaceDetail;
+        const unsaved = await readUnsavedText(dirtyJournal, ws);
         if (navSeqRef.current !== seq) {
           return;
         }
@@ -2168,6 +2350,8 @@ function IdeApp() {
         applyLoadedWorkspace(
           ws,
           `Aufgabe „${matchedAssignment.title}“ geladen (${ws.moduleKind}).`,
+          undefined,
+          unsaved,
         );
       } catch {
         if (navSeqRef.current === seq) {
@@ -2183,14 +2367,18 @@ function IdeApp() {
     apiFetch,
     applyFreeWorkshop,
     applyLoadedWorkspace,
+    authPending,
     closeActiveWorkspace,
-    codeExchangePending,
     courses,
+    coursesError,
     coursesLoaded,
+    coursesLoading,
+    dirtyJournal,
     principal,
     resetGradeState,
     resetHistoryState,
     resetMissingAssignment,
+    retrySignIn,
     route,
     routeRetryTick,
     saveEngine,
@@ -2260,63 +2448,17 @@ function IdeApp() {
   };
 
   const handleOpenAssignment = useCallback(
-    async (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
-      if (isExamMode) {
-        return;
-      }
-      setSnapshotStatus(null);
-      resetGradeState();
-      try {
-        await saveEngine.flushAll();
-      } catch {
-        // Best-effort flush before switching workspace.
-      }
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/assignments/${encodeURIComponent(assignment.id)}/open`,
-        { method: "POST" },
-      );
-      if (!res.ok) {
-        setConsoleOutput(await describeOpenFailure(res));
-        return;
-      }
-      const ws = (await res.json()) as WorkspaceDetail;
-      const targetCourse =
-        courseOverride ?? courses.find((c) => c.id === assignment.courseId);
-      if (targetCourse !== undefined) {
-        const nextRoute: IdeRoute = {
+    (assignment: AssignmentSummary, courseOverride?: CourseSummary) => {
+      const course = courseOverride ?? courses.find((c) => c.id === assignment.courseId);
+      if (course !== undefined) {
+        navigateToRoute({
           kind: "assignment",
-          courseSlug: targetCourse.slug,
+          courseSlug: course.slug,
           assignmentSlug: assignment.slug,
-        };
-        appliedRouteKeyRef.current = `assignment:${targetCourse.slug}:${assignment.slug}`;
-        applyLoadedWorkspace(
-          ws,
-          `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
-        );
-        navigateToRoute(nextRoute, "push");
-      } else {
-        const nextRoute: IdeRoute = {
-          kind: "workspace",
-          workspaceId: ws.id,
-        };
-        appliedRouteKeyRef.current = `workspace:${ws.id}`;
-        applyLoadedWorkspace(
-          ws,
-          `Aufgabe „${assignment.title}“ geladen (${ws.moduleKind}).`,
-        );
-        navigateToRoute(nextRoute, "push");
+        });
       }
     },
-    [
-      apiFetch,
-      applyLoadedWorkspace,
-      courses,
-      isExamMode,
-      navigateToRoute,
-      resetGradeState,
-      resetHistoryState,
-      saveEngine,
-    ],
+    [courses, navigateToRoute],
   );
 
   const handleContentChange = useCallback(
@@ -2325,7 +2467,7 @@ function IdeApp() {
         return;
       }
       setSource(nextValue);
-      setBeamerOptOut(hasModuleOptOut(moduleKind, nextValue));
+      setBeamerOptOut((on) => beamerOptOutAfterEdit(moduleKind, nextValue, on));
 
       if (activeWorkspace !== null && activeFile !== null) {
         setWorkspaceFiles((prev) =>
@@ -2485,13 +2627,18 @@ function IdeApp() {
 
     try {
       // Flush any pending solo SaveEngine edits before handing authority to CollabAuthority.
-      await saveEngine.flushAll().catch(() => {});
+      const saved = await saveEngine.flushAll(targetWsId).catch(() => null);
       if (
         collabLifecycleGenRef.current !== gen ||
         activeWorkspaceIdRef.current !== targetWsId
       ) {
         return;
       }
+      // A solo save that is still due would later overwrite the shared text.
+      if (saved?.ok !== true) {
+        throw new Error(COLLAB_UNSAVED_MESSAGE);
+      }
+      const savedSeq = saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq;
 
       // Lazy-load CollabClient + FetchSSEClient only when collaboration is activated.
       const collabMod = await import("./collab-client.js");
@@ -2810,6 +2957,14 @@ function IdeApp() {
         return;
       }
 
+      // Something was typed while joining; even if it is saved by now, fileState may lack it.
+      if (
+        saveEngine.hasPendingOrFailedChanges(targetWsId) ||
+        saveEngine.getFileState(targetWsId, targetFileId)?.clientSeq !== savedSeq
+      ) {
+        throw new Error(COLLAB_UNSAVED_MESSAGE);
+      }
+
       setSource(fileState.content);
       setWorkspaceFiles((prev) =>
         prev.map((f) =>
@@ -2845,7 +3000,12 @@ function IdeApp() {
         const failedClient = collabClientRef.current;
         collabClientRef.current = null;
         if (failedClient !== null) {
-          void failedClient.destroy().catch(() => {});
+          // A new attempt has to wait: until the server has ended this session, it answers with the
+          // old text, and leaving late would end the new session.
+          await failedClient.destroy().catch(() => {});
+          if (collabLifecycleGenRef.current !== gen) {
+            return;
+          }
         }
         const message =
           err instanceof Error && err.message.length > 0
@@ -3377,6 +3537,14 @@ function IdeApp() {
     );
   }, [activeFile?.id, activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
+  const pythonDataFiles: Readonly<Record<string, string>> = useMemo(
+    () =>
+      moduleKind === "python" && activeWorkspace !== null
+        ? buildPythonDataFiles(workspaceFiles)
+        : {},
+    [activeWorkspace, moduleKind, workspaceFiles],
+  );
+
   const handleSelectJavaFile = useCallback(
     (targetPath: string) => {
       if (targetPath === activeFilePath) {
@@ -3391,7 +3559,9 @@ function IdeApp() {
         setActiveFileId(target.id);
         setActiveFilePath(target.path);
         setSource(target.content);
-        setBeamerOptOut(hasModuleOptOut(moduleKind, target.content));
+        if (moduleKind !== "web") {
+          setBeamerOptOut(hasModuleOptOut(moduleKind, target.content));
+        }
         return;
       }
       const guestTarget = guestJavaFiles.find((f) => f.path === targetPath);
@@ -3406,9 +3576,26 @@ function IdeApp() {
     [activeFilePath, activeWorkspace, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
+  /** Shows a file the server has just created and leaves the others with their unsaved text alone. */
+  const addWorkspaceFile = useCallback(
+    (workspaceId: string, file: WorkspaceFile, priority: "exam_code" | "practice_code") => {
+      saveEngine.registerFile({
+        workspaceId,
+        fileId: file.id,
+        content: file.content,
+        version: file.version,
+        priority,
+      });
+      setWorkspaceFiles((prev) => [...prev, file]);
+      setActiveFileId(file.id);
+      setActiveFilePath(file.path);
+      setSource(file.content);
+    },
+    [saveEngine],
+  );
+
   const handleCreateJavaFile = useCallback(
-    async (newPath: string) => {
-      const initialContent = createDefaultJavaClassContent(newPath);
+    async (newPath: string, initialContent = createDefaultJavaClassContent(newPath)) => {
       if (activeWorkspace !== null) {
         const targetWsId = activeWorkspace.id;
         const targetFrozen = activeWorkspace.frozen;
@@ -3423,7 +3610,7 @@ function IdeApp() {
             body: JSON.stringify({
               path: newPath,
               content: initialContent,
-              mimeType: "text/x-java-source",
+              ...(moduleKind === "java" ? { mimeType: "text/x-java-source" } : {}),
             }),
           },
         );
@@ -3443,17 +3630,7 @@ function IdeApp() {
           return;
         }
         const created = data.file;
-        saveEngine.registerFile({
-          workspaceId: targetWsId,
-          fileId: created.id,
-          content: created.content,
-          version: created.version,
-          priority: targetFrozen ? "exam_code" : "practice_code",
-        });
-        setWorkspaceFiles((prev) => [...prev, created]);
-        setActiveFileId(created.id);
-        setActiveFilePath(created.path);
-        setSource(created.content);
+        addWorkspaceFile(targetWsId, created, targetFrozen ? "exam_code" : "practice_code");
         setConsoleOutput(`Datei „${created.path}“ angelegt.`);
         return;
       }
@@ -3462,17 +3639,16 @@ function IdeApp() {
       if (prevFiles.some((f) => f.path === newPath)) {
         return;
       }
-      const nextId = prevFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
       const nextFiles: readonly JavaProjectFile[] = [
         ...prevFiles,
-        { id: nextId, path: newPath, content: initialContent },
+        { id: newFreeJavaFileId(prevFiles), path: newPath, content: initialContent },
       ];
       setGuestJavaFiles(nextFiles);
       setActiveFilePath(newPath);
       setSource(initialContent);
       saveFreeDraft("java", initialContent, nextFiles, newPath);
     },
-    [activeWorkspace, apiFetch, saveEngine, saveFreeDraft],
+    [activeWorkspace, addWorkspaceFile, apiFetch, moduleKind, saveEngine, saveFreeDraft],
   );
 
   const handleRenameJavaFile = useCallback(
@@ -3576,7 +3752,7 @@ function IdeApp() {
         let nextFallback: WorkspaceFile | null = null;
         setWorkspaceFiles((prev) => {
           const remaining = prev.filter((f) => f.id !== target.id);
-          nextFallback = pickInitialFile(remaining, "java");
+          nextFallback = pickInitialFile(remaining, moduleKind);
           return remaining;
         });
         if (activeFileIdRef.current === target.id) {
@@ -3609,7 +3785,7 @@ function IdeApp() {
       }
       saveFreeDraft("java", nextSource, remaining, nextActivePath);
     },
-    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, saveEngine, saveFreeDraft, workspaceFiles],
+    [activeFilePath, activeWorkspace, apiFetch, guestJavaFiles, moduleKind, saveEngine, saveFreeDraft, workspaceFiles],
   );
 
   // Fast Snapshot History & Diff wiring (#70, #125 — immediate summaries, on-demand details, pagination, single-file restore)
@@ -3710,6 +3886,7 @@ function IdeApp() {
     setHistoryModalOpen(true);
     setHistoryListState("loading");
     setHistoryListError(null);
+    setHistoryCreateError(null);
     await saveEngine.flushAll().catch(() => {});
     if (activeWorkspaceIdRef.current !== targetWsId) {
       return;
@@ -3784,8 +3961,12 @@ function IdeApp() {
         )?.id ?? snapshotIdOrOid;
       setHistoryRestoring(true);
       try {
-        await saveEngine.flushAll().catch(() => {});
+        const saved = await saveEngine.flushAll(targetWsId);
         if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        if (!saved.ok) {
+          setSnapshotStatus("Nicht wiederhergestellt: Dein Text ist noch nicht gespeichert.");
           return;
         }
         const res = await apiFetch(
@@ -3810,6 +3991,7 @@ function IdeApp() {
           data.workspace,
           `Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`,
           activeFilePath,
+          collectNewerText(saveEngine, data.workspace),
         );
         setSnapshotStatus(`Wiederhergestellt (${data.restoredSnapshotId.slice(0, 7)})`);
       } catch {
@@ -3846,8 +4028,13 @@ function IdeApp() {
         )?.id ?? snapshotIdOrOid;
       setHistoryRestoring(true);
       try {
-        await saveEngine.flushAll().catch(() => {});
+        const saved = await saveEngine.flushAll(targetWsId);
         if (activeWorkspaceIdRef.current !== targetWsId) {
+          return;
+        }
+        // A copy leaves the open files alone, everything else replaces them.
+        if (!saved.ok && mode !== "copy") {
+          setSnapshotStatus("Nicht wiederhergestellt: Dein Text ist noch nicht gespeichert.");
           return;
         }
         const res = await apiFetch(
@@ -3889,7 +4076,22 @@ function IdeApp() {
           mode === "copy"
             ? `Datei als Kopie „${nextFocusPath}“ übernommen (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`
             : `Datei „${nextFocusPath}“ aus Stand ${data.restoredSnapshotId.slice(0, 7)} wiederhergestellt (Sicherung: ${data.safetySnapshotId.slice(0, 7)}).`;
-        applyLoadedWorkspace(data.workspace, actionMsg, nextFocusPath);
+        const copy =
+          mode === "copy"
+            ? data.workspace.files.find((f) => f.path === nextFocusPath)
+            : undefined;
+        if (copy !== undefined) {
+          resetHistoryState();
+          addWorkspaceFile(targetWsId, copy, "practice_code");
+          setConsoleOutput(actionMsg);
+        } else {
+          applyLoadedWorkspace(
+            data.workspace,
+            actionMsg,
+            nextFocusPath,
+            collectNewerText(saveEngine, data.workspace),
+          );
+        }
         setSnapshotStatus(
           mode === "copy"
             ? `Kopie angelegt (${nextFocusPath})`
@@ -3903,28 +4105,44 @@ function IdeApp() {
     },
     [
       activeWorkspace,
+      addWorkspaceFile,
       apiFetch,
       applyLoadedWorkspace,
       historyRestoring,
       historySummaries,
+      resetHistoryState,
       saveEngine,
     ],
   );
 
   const handleCreateSnapshot = useCallback(
-    async (label?: string) => {
+    async (label?: string): Promise<boolean> => {
       if (activeWorkspace === null || historyCreatingSnapshot) {
         if (activeWorkspace === null) {
           setSnapshotStatus("Bitte zuerst eine Aufgabe öffnen.");
         }
-        return;
+        return false;
       }
       const targetWsId = activeWorkspace.id;
+      const fail = (message: string): false => {
+        setSnapshotStatus(message);
+        setHistoryCreateError(message);
+        return false;
+      };
       setHistoryCreatingSnapshot(true);
+      setHistoryCreateError(null);
       try {
-        await saveEngine.flushAll();
+        const saved = await saveEngine.flushAll(targetWsId);
         if (activeWorkspaceIdRef.current !== targetWsId) {
-          return;
+          return false;
+        }
+        if (!saved.ok) {
+          // The server would store its own older text under this name.
+          return fail(
+            saved.conflictFileIds.length > 0
+              ? "Stand nicht gesichert: Entscheide zuerst, welche Fassung gelten soll."
+              : "Stand nicht gesichert: Dein Text ist noch nicht gespeichert.",
+          );
         }
         const trimmedLabel = label?.trim();
         const res = await apiFetch(
@@ -3940,14 +4158,13 @@ function IdeApp() {
           },
         );
         if (activeWorkspaceIdRef.current !== targetWsId) {
-          return;
+          return false;
         }
         if (!res.ok) {
           if (res.status === 423) {
             setSaveState("exam_frozen");
           }
-          setSnapshotStatus(`Snapshot fehlgeschlagen (HTTP ${res.status})`);
-          return;
+          return fail(`Stand nicht gesichert (HTTP ${res.status}).`);
         }
         const created = (await res.json()) as { oid: string };
         const labelSuffix =
@@ -3959,8 +4176,9 @@ function IdeApp() {
         if (historyModalOpen) {
           await loadHistoryPage(targetWsId, { append: false });
         }
+        return true;
       } catch {
-        setSnapshotStatus("Snapshot fehlgeschlagen.");
+        return fail("Stand nicht gesichert: Die Verbindung ist gestört.");
       } finally {
         setHistoryCreatingSnapshot(false);
       }
@@ -4003,6 +4221,9 @@ function IdeApp() {
     gradeSnapshotHash !== null &&
     currentWorkspaceFingerprint !== null &&
     gradeSnapshotHash !== currentWorkspaceFingerprint;
+
+  /** Not a verdict: neither green nor red. */
+  const isGradeNeutral = gradeBusy || (gradeOutcome?.ok === true && gradeOutcome.unchecked);
 
   const canServerGrade =
     principal !== null &&
@@ -4052,10 +4273,13 @@ function IdeApp() {
       }
 
       if (!flushResult.ok || saveEngine.hasPendingOrFailedChanges(targetWsId)) {
-        const saveBlockedOutcome = createSavePendingGradeError({
-          conflict: flushResult.conflictFileIds.length > 0,
-          frozen: flushResult.frozenFileIds.length > 0,
-        });
+        const saveBlockedOutcome =
+          authClient.getState().sessionEnd !== null
+            ? parseGradeHttpResponse(401, null, gradeReq.engine)
+            : createSavePendingGradeError({
+                conflict: flushResult.conflictFileIds.length > 0,
+                frozen: flushResult.frozenFileIds.length > 0,
+              });
         setGradeOutcome(saveBlockedOutcome);
         setGradeSnapshotHash(null);
         setConsoleOutput(`[Prüfung] ${saveBlockedOutcome.statusBannerDe}`);
@@ -4110,61 +4334,19 @@ function IdeApp() {
     }
   }, [activeFilePath, activeWorkspace, apiFetch, moduleKind, principal, saveEngine]);
 
-  const handleRaiseHand = useCallback(async () => {
-    setHelpBusy(true);
-    try {
-      const trimmedNote = helpNote.trim().slice(0, 200);
-      if (principal !== null && selectedCourseId.length > 0) {
-        const res = await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              topicTag: helpTopic,
-              ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
-              ...(activeWorkspace !== null &&
-              activeWorkspace.courseId === selectedCourseId
-                ? { workspaceId: activeWorkspace.id }
-                : {}),
-            }),
-          },
-        );
-        if (!res.ok) {
-          setHelpStatus(`Meldung fehlgeschlagen (HTTP ${res.status}).`);
-          return;
-        }
-        setHelpRaised(true);
-        setHelpStatus("Ruhig gemeldet — Lehrkraft sieht deine Anfrage.");
-      } else {
-        setHelpRaised(true);
-        setHelpStatus("Hand lokal gehoben (Offline-/Vorschau-Modus).");
-      }
-    } catch {
-      setHelpRaised(true);
-      setHelpStatus("Hand lokal gehoben (Server nicht erreichbar).");
-    } finally {
-      setHelpBusy(false);
-    }
-  }, [activeWorkspace, apiFetch, helpNote, helpTopic, principal, selectedCourseId]);
+  const helpCourseId = activeWorkspace?.courseId ?? selectedCourseId;
+  const helpHand = useHelpHand({
+    apiFetch,
+    userId: principal?.userId ?? null,
+    courseId: helpCourseId.length > 0 ? helpCourseId : null,
+    workspaceId: activeWorkspace?.courseId !== undefined ? activeWorkspace.id : null,
+  });
 
-  const handleLowerHand = useCallback(async () => {
-    setHelpBusy(true);
-    try {
-      if (principal !== null && selectedCourseId.length > 0) {
-        await apiFetch(
-          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(selectedCourseId)}/help-requests/mine`,
-          { method: "DELETE" },
-        ).catch(() => {});
-      }
-      setHelpRaised(false);
-      setHelpNote("");
-      setHelpStatus("Meldung zurückgezogen.");
-    } finally {
-      setHelpBusy(false);
+  /** `isFollowing`: another tab has signed this browser out, only this page is left to clear. */
+  const handleSharedWipe = useCallback((isFollowing: boolean) => {
+    if (!isFollowing) {
+      tellOtherTabs({ kind: "signed-out", isWipe: true });
     }
-  }, [apiFetch, principal, selectedCourseId]);
-
-  const handleSharedWipe = useCallback(() => {
     // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
     loggingOutRef.current = true;
     coursesAbortRef.current?.abort();
@@ -4184,6 +4366,7 @@ function IdeApp() {
     activeWorkspaceIdRef.current = null;
     const teardownPromise = teardownCollabSession(null);
     setCollabNotice(null);
+    setAuthError(null);
     resetHistoryState();
     setProjectSearchOpen(false);
     setPinnedTaskStepId(null);
@@ -4192,16 +4375,26 @@ function IdeApp() {
     clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
-    void Promise.race([
+    const lastRequests = Promise.race([
       teardownPromise,
       new Promise<void>((resolve) => {
         setTimeout(resolve, 800);
       }),
-    ]).finally(() => {
-      void authClient.logout();
-    });
+    ]);
+    void (isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests))
+      .then(
+        () =>
+          setWipeHandoverNotice(
+            // Only the other tab knows whether the whole device is ready.
+            isFollowing
+              ? "In einem anderen Tab wurde abgemeldet. Auch diese Seite ist jetzt leer."
+              : "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+          ),
+        () => setAuthError(LOGOUT_FAILED_DE),
+      )
+      // The app throws this page away, and with it a logout that is still on its way.
+      .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
-    void nativeHost.wipeSharedDevice();
     setActiveWorkspace(null);
     setWorkspaceFiles([]);
     setActiveFileId(null);
@@ -4210,10 +4403,7 @@ function IdeApp() {
     setActiveFilePath("Main.java");
     setSource(DEFAULT_JAVA_SOURCE);
     setSaveState("idle");
-    setHelpRaised(false);
     setHelpPanelOpen(false);
-    setHelpNote("");
-    setHelpStatus(null);
     setGlossaryOpen(false);
     setPracticeOpen(false);
     setPrimmPhase("predict");
@@ -4225,9 +4415,6 @@ function IdeApp() {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
-    setWipeHandoverNotice(
-      "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
-    );
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
@@ -4243,7 +4430,15 @@ function IdeApp() {
     teardownCollabSession,
   ]);
 
-  const handleLogout = useCallback(() => {
+  const handleLogout = useCallback((isFollowing: boolean) => {
+    if (isSharedApp) {
+      // The app still holds the cookies of the school login, which only a wipe removes.
+      handleSharedWipe(isFollowing);
+      return;
+    }
+    if (!isFollowing) {
+      tellOtherTabs({ kind: "signed-out", isWipe: false });
+    }
     // Prevent any route-triggered home-summary/course fetch from firing with the outgoing token.
     loggingOutRef.current = true;
     coursesAbortRef.current?.abort();
@@ -4263,6 +4458,7 @@ function IdeApp() {
     activeWorkspaceIdRef.current = null;
     const teardownPromise = teardownCollabSession(null);
     setCollabNotice(null);
+    setAuthError(null);
     resetHistoryState();
     setProjectSearchOpen(false);
     setPinnedTaskStepId(null);
@@ -4278,20 +4474,22 @@ function IdeApp() {
     setPrimmPhase("predict");
     setPrimmPrediction("");
     setPrimmSavedPrediction(null);
+    setHelpPanelOpen(false);
     setPrimmSelfCheckOpen(false);
     setHomeSummary(null);
     setHomeSummaryError(null);
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
-    void Promise.race([
+    const lastRequests = Promise.race([
       teardownPromise,
       new Promise<void>((resolve) => {
         setTimeout(resolve, 800);
       }),
-    ]).finally(() => {
-      void authClient.logout();
-    });
+    ]);
+    void (
+      isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests)
+    ).catch(() => setAuthError(LOGOUT_FAILED_DE));
     nativeHost.setAuthToken(null);
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
@@ -4299,6 +4497,8 @@ function IdeApp() {
   }, [
     authClient,
     clearAllFreeDrafts,
+    handleSharedWipe,
+    isSharedApp,
     nativeHost,
     resetGradeState,
     resetHistoryState,
@@ -4365,27 +4565,45 @@ function IdeApp() {
       />
     ) : null;
 
+  /** Keeps the free workshop, which offers more than an exam does, out of sight until then. */
+  const isTaskLoading =
+    (route.kind === "assignment" || route.kind === "workspace") &&
+    activeWorkspace === null &&
+    routeStatusNotice === null;
   const showHomeStartView =
-    !isExamMode &&
+    !isTaskLoading &&
+    !isNavigationLocked &&
     (route.kind === "home" ||
       ((route.kind === "assignment" || route.kind === "workspace") &&
         (principal === null ||
           (routeStatusNotice !== null && activeWorkspace === null))));
-  const isWorkbenchVisible = !showHomeStartView;
+  const isWorkbenchVisible = !showHomeStartView && !isTaskLoading;
 
   const isActiveEditorReadOnly =
     activeWorkspace?.frozen === true ||
     activeFile?.readOnly === true ||
     editorCollabConfig?.role === "navigator";
-  const hasOpenModal =
+  const saveState =
+    activeWorkspace !== null
+      ? readSaveState(saveEngine, activeWorkspace, saveReport.state)
+      : saveReport.state;
+  const hasOtherModal =
     bugModalOpen ||
     historyModalOpen ||
     projectSearchOpen ||
     practiceOpen ||
     resetDraftConfirmOpen ||
     pendingParsonsHandoff !== null;
+  // Waits behind another dialog, so that Escape and Tab only ever belong to one.
+  const shownConflict =
+    saveConflicts.isOpen && !hasOtherModal
+      ? findOpenConflict(saveConflicts.list, saveEngine, activeWorkspace?.id)
+      : undefined;
+  const hasOpenModal = hasOtherModal || shownConflict !== undefined;
   const effectiveEditorFilePath =
-    moduleKind === "web" ? webActiveFilePath : activeFilePath;
+    moduleKind === "web" && (activeFile === null || isStoredWebProject(source))
+      ? webActiveFilePath
+      : activeFilePath;
 
   const handleOpenProjectSearch = useCallback(() => {
     setProjectSearchOpen(true);
@@ -4422,24 +4640,83 @@ function IdeApp() {
   }, []);
 
   const handleManualSave = useCallback(async () => {
-    if (activeWorkspace === null || activeWorkspace.frozen) {
+    if (activeWorkspace === null) {
+      return;
+    }
+    // Late text of a finished exam can still be handed in.
+    if (activeWorkspace.frozen && !saveEngine.hasRetryableDirtyChanges(activeWorkspace.id)) {
       return;
     }
     setSaveState("saving");
-    const result = await saveEngine.flushAll(activeWorkspace.id);
+    await lookForOwnLogin(authClient);
+    const result = await saveEngine.flushAll(activeWorkspace.id, { retryConflicts: true });
     if (activeWorkspaceIdRef.current !== activeWorkspace.id) {
       return;
     }
+    setSaveState("saved");
     if (result.conflictFileIds.length > 0) {
-      setSaveState("conflict");
-    } else if (result.frozenFileIds.length > 0) {
-      setSaveState("exam_frozen");
-    } else if (!result.ok) {
-      setSaveState("error");
-    } else {
-      setSaveState("saved");
+      openSaveConflicts();
     }
-  }, [activeWorkspace, saveEngine]);
+  }, [activeWorkspace, authClient, openSaveConflicts, saveEngine]);
+
+  /**
+   * The person at the other tab is done, but text that could not be saved waits for its account,
+   * unless the device is for everybody or is to be ready for the next person.
+   */
+  const followSignOut = async (isWipe: boolean) => {
+    if (principal === null) {
+      if (isWipe) {
+        handleSharedWipe(true);
+      } else {
+        // The program stays, but a sign-in that is under way or could be tried again does not count.
+        void authClient.endOwnSession();
+        setRetrySignIn(null);
+        launchSuggestionsRef.current = null;
+        setUnusableLink(null);
+      }
+      return;
+    }
+    await Promise.race([
+      saveEngine.flushAll().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, LEAVE_SAVE_TIMEOUT_MS)),
+    ]);
+    if (loggingOutRef.current || authClient.getPrincipal()?.userId !== principal.userId) {
+      // Signed out here in the meantime, and perhaps somebody else is signed in already.
+      return;
+    }
+    const workspaceId = activeWorkspaceIdRef.current;
+    if (isWipe || sharedDevice) {
+      handleSharedWipe(true);
+    } else if (
+      hasPendingFreeDraft() ||
+      (workspaceId !== null && hasTextToDecide(workspaceId))
+    ) {
+      void authClient.endOwnSession();
+    } else {
+      handleLogout(true);
+    }
+  };
+  const sessionEnd = useAccountTabs({
+    authClient,
+    onResumed: () => {
+      setAuthError(null);
+      if (coursesError !== null) {
+        void loadCourses();
+      }
+      setRouteRetryTick((tick) => tick + 1);
+      void handleManualSave();
+    },
+    onSignedOut: (isWipe) => void followSignOut(isWipe),
+    onLoginMessage: setAuthError,
+  });
+  const settleSaveConflict = saveConflicts.settle;
+  const handleConflictSettled = useCallback(
+    (conflict: SaveConflict) => {
+      settleSaveConflict(conflict);
+      setSaveState("saved");
+    },
+    [settleSaveConflict],
+  );
 
   // Clear stale editorApiRef when leaving a text code workbench (#103, #111).
   useEffect(() => {
@@ -4521,7 +4798,7 @@ function IdeApp() {
         isWorkbenchVisible,
         moduleKind,
         readOnly: isActiveEditorReadOnly,
-        inExam: isExamMode,
+        inExam: hasActiveExamSession,
         filePath: effectiveEditorFilePath,
         canRunTests: canServerGrade,
         tabSize: editorTabSize,
@@ -4533,10 +4810,10 @@ function IdeApp() {
     canServerGrade,
     editorTabSize,
     effectiveEditorFilePath,
+    hasActiveExamSession,
     hasForeignFocus,
     hasOpenModal,
     isActiveEditorReadOnly,
-    isExamMode,
     isWorkbenchVisible,
     moduleKind,
     nativeHost,
@@ -4699,7 +4976,7 @@ function IdeApp() {
 
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
-      ...(!isExamMode
+      ...(!isNavigationLocked
         ? [
             {
               id: "home",
@@ -4715,8 +4992,9 @@ function IdeApp() {
               id: "run",
               labelDe:
                 moduleKind === "struktogramm"
-                  ? "Struktur aktualisieren"
+                  ? "Aktualisieren"
                   : "Ausführen",
+              ...(moduleKind === "struktogramm" ? { ariaLabel: "Struktur aktualisieren" } : {}),
               icon: <PlayIcon size={14} />,
               variant: "primary" as const,
               priority: "primary" as const,
@@ -4743,14 +5021,15 @@ function IdeApp() {
         icon: beamerOptOut ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />,
         priority: "secondary",
         pressed: beamerOptOut,
+        disabled: isWatching,
         onClick: handleToggleBeamerOptOut,
       },
       {
         id: "help-hand",
-        labelDe: helpRaised ? "Hand gehoben" : "Hand heben",
+        labelDe: HELP_HAND_LABELS_DE[helpHand.status],
         icon: <HandIcon size={15} />,
         priority: "secondary",
-        pressed: helpRaised,
+        pressed: helpHand.status === "open" || helpHand.status === "claimed",
         onClick: () => setHelpPanelOpen((prev) => !prev),
       },
       {
@@ -4806,7 +5085,7 @@ function IdeApp() {
         labelDe: "Snapshot speichern",
         icon: <HistoryIcon size={15} />,
         priority: "overflow",
-        disabled: activeWorkspace === null,
+        disabled: activeWorkspace === null || isWatching,
         onClick: () => void handleCreateSnapshot(),
       },
     ],
@@ -4827,8 +5106,10 @@ function IdeApp() {
       handleRun,
       handleServerGrade,
       handleToggleBeamerOptOut,
-      helpRaised,
+      helpHand.status,
       isExamMode,
+      isNavigationLocked,
+      isWatching,
       moduleKind,
       navigateToRoute,
       usesSelfContainedView,
@@ -5069,7 +5350,7 @@ function IdeApp() {
 
               <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
-                  Vorhersage (Predict): {entry.predictQuestionDe}
+                  Vorhersage (Predict): <SafeInlineMarkdown markdown={entry.predictQuestionDe} />
                 </span>
                 <input
                   type="text"
@@ -5189,7 +5470,7 @@ function IdeApp() {
                           color: "var(--oide-fg-muted)",
                         }}
                       >
-                        {entry.expectedResultDe}
+                        <SafeInlineMarkdown markdown={entry.expectedResultDe} />
                       </p>
                     ) : null}
                   </div>
@@ -5257,10 +5538,10 @@ function IdeApp() {
                     }}
                   >
                     <summary style={{ cursor: "pointer", fontWeight: 500 }}>
-                      {item.promptDe}
+                      <SafeInlineMarkdown markdown={item.promptDe} />
                     </summary>
                     <p style={{ margin: "6px 0 0", color: "var(--oide-fg-muted)" }}>
-                      {item.answerDe}
+                      <SafeInlineMarkdown markdown={item.answerDe} />
                     </p>
                   </details>
                 ))}
@@ -5393,6 +5674,34 @@ function IdeApp() {
   );
 
   const isGuestUser = principal === null;
+  const schoolLogin = buildSchoolLoginLink({
+    returnTo: formatIdeRoute(route),
+    sharedDevice: isSharedLogin,
+    keepsPageOpen: principal !== null || hasAnyPendingFreeDraft,
+    asksWho: principal !== null,
+  });
+  /** Until it is known whether somebody is signed in, a login would lose the one-time code. */
+  const signInStatus =
+    principal !== null
+      ? null
+      : authPending
+        ? "Anmeldung wird geprüft…"
+        : retrySignIn !== null
+          ? "Ohne Verbindung kannst du dich nicht anmelden."
+          : null;
+  const accountBanner =
+    principal !== null && sessionEnd !== null ? (
+      <SessionExpiredBanner
+        sessionEnd={sessionEnd}
+        principal={principal}
+        loginLink={cameFromLms() || principal.authMethod.startsWith("lti") ? null : schoolLogin}
+        onDevLogin={() =>
+          void handleDevLogin(principal.schoolRole === "student" ? "student" : "teacher")
+        }
+      />
+    ) : principal === null && retrySignIn !== null ? (
+      <ConnectionLostBanner isRetrying={authPending} onRetry={retrySignIn} />
+    ) : null;
   const handleRequestLogin = useCallback(() => {
     navigateToRoute({ kind: "home" }, "push");
   }, [navigateToRoute]);
@@ -5501,6 +5810,9 @@ function IdeApp() {
     () => (isPracticeHidden ? [taskInspectorTab] : [taskInspectorTab, practiceInspectorTab]),
     [isPracticeHidden, practiceInspectorTab, taskInspectorTab],
   );
+
+  // Selection, insertion mark and undo steps belong to one file and must not follow into another.
+  const programKey = `${activeWorkspace?.id ?? "free"}:${activeFile?.id ?? activeFilePath}`;
 
   const activeModule: WorkbenchModule = useMemo(() => {
     const title = activeWorkspace?.title ?? WORKSHOP_TITLES_DE[moduleKind];
@@ -5638,8 +5950,10 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <AutomataView
+            key={programKey}
             source={source}
             theme={theme}
+            examMode={isExamMode}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
@@ -5659,9 +5973,11 @@ function IdeApp() {
         title,
         PrimaryView: (ctx) => (
           <BlocksView
+            key={programKey}
             source={source}
             theme={theme}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
+            filePath={activeFilePath}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5681,12 +5997,20 @@ function IdeApp() {
         PrimaryView: (ctx) => (
           <WebView
             source={source}
+            {...(activeFile !== null
+              ? { files: workspaceFiles, activeFilePath: activeFile.path, onSelectFile: handleSelectJavaFile }
+              : {})}
+            {...(activeFile !== null && activeWorkspace?.frozen !== true && !isWatching
+              ? { onCreateFile: handleCreateJavaFile, onDeleteFile: handleDeleteJavaFile }
+              : {})}
             theme={theme}
+            key={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             onChange={handleContentChange}
+            onProjectReplaced={() => setProjectReplacements((count) => count + 1)}
             onEditorReady={handleWebEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5716,6 +6040,7 @@ function IdeApp() {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             {...(editorCollabConfig !== undefined ? { collab: editorCollabConfig } : {})}
+            dataFiles={pythonDataFiles}
             onChange={handleContentChange}
             onEditorReady={handleEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
@@ -5761,9 +6086,11 @@ function IdeApp() {
       InspectorTabs: moduleInspectorTabs,
     };
   }, [
+    activeFile?.path,
     activeFile?.readOnly,
     activeFilePath,
     activeWorkspace?.frozen,
+    isWatching,
     activeWorkspace?.title,
     config.showVmMetrics,
     consoleOutput,
@@ -5789,11 +6116,14 @@ function IdeApp() {
     moduleKind,
     practiceInspectorTab,
     profile,
+    pythonDataFiles,
+    programKey,
     saveEngine,
     source,
     taskInspectorTab,
     theme,
     workshopLoadError,
+    workspaceFiles,
     workspaceSessionKey,
   ]);
 
@@ -5807,7 +6137,7 @@ function IdeApp() {
       browserFamily: "web",
       viewportWidth: window.innerWidth,
       viewportHeight: viewport.viewportHeight,
-      appBuildSha: "dev",
+      appBuildSha: import.meta.env.VITE_APP_BUILD_SHA || "dev",
     }),
     [activeModule.kind, config.id, nativeHost, viewport.viewportHeight],
   );
@@ -5844,8 +6174,12 @@ function IdeApp() {
     ],
   );
 
+  const replaceBlockedReason = replaceBlockedReasonDe(moduleKind);
   const canReplaceInProjectSearch =
-    !isActiveEditorReadOnly && !isExamMode && activeWorkspace?.frozen !== true;
+    replaceBlockedReason === null &&
+    !isActiveEditorReadOnly &&
+    !isExamMode &&
+    activeWorkspace?.frozen !== true;
 
   const handleSelectProjectFile = useCallback(
     (targetPath: string) => {
@@ -5872,7 +6206,7 @@ function IdeApp() {
   const handleJumpToProjectSearchMatch = useCallback(
     (match: ProjectSearchMatch) => {
       if (moduleKind === "web") {
-        if (match.path !== webActiveFilePath) {
+        if (match.path !== effectiveEditorFilePath) {
           handleSelectProjectFile(match.path);
           requestAnimationFrame(() => {
             requestAnimationFrame(() => {
@@ -5895,7 +6229,7 @@ function IdeApp() {
       }
       editorApiRef.current?.jumpToPosition(match.line, match.column, { focus: true });
     },
-    [activeFilePath, handleSelectProjectFile, moduleKind, webActiveFilePath],
+    [activeFilePath, effectiveEditorFilePath, handleSelectProjectFile, moduleKind],
   );
 
   const handleApplyProjectSearchFiles = useCallback(
@@ -5910,8 +6244,8 @@ function IdeApp() {
         const nextWebSource = applyUpdatedWebProjectFiles(sourceRef.current, nextFiles);
         if (nextWebSource !== null) {
           handleContentChange(nextWebSource);
+          return;
         }
-        return;
       }
       const nextByPath = new Map<string, SearchableProjectFile>();
       for (const f of nextFiles) {
@@ -5987,7 +6321,7 @@ function IdeApp() {
 
   const drawerContent = (
     <div class="oide-stack" style={{ gap: "14px" }}>
-      {!isExamMode ? (
+      {!isNavigationLocked ? (
         <section aria-label="Navigation">
           <button
             type="button"
@@ -6002,15 +6336,6 @@ function IdeApp() {
 
       <section aria-label="Anmeldung">
         <h3 class="oide-section-heading">Konto</h3>
-        {authError !== null ? (
-          <p
-            role="alert"
-            style={{ color: "var(--oide-danger)", margin: "0 0 8px 0", fontSize: "0.85rem" }}
-          >
-            {authError}
-          </p>
-        ) : null}
-
         {principal !== null ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <div style={{ fontSize: "13px" }}>
@@ -6022,23 +6347,31 @@ function IdeApp() {
             </div>
             <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
               {principal.schoolRole !== "student" ? (
-                <a href="/cockpit" class="oide-btn oide-btn--primary oide-btn--compact">
+                <a
+                  href="/cockpit"
+                  class="oide-btn oide-btn--primary oide-btn--compact"
+                  onClick={handleCockpitClick}
+                >
                   Lehrer-Cockpit
                 </a>
               ) : null}
               <button
                 type="button"
                 class="oide-btn oide-btn--compact"
-                onClick={handleLogout}
+                onClick={() => leaveWorkspace(() => handleLogout(false))}
               >
                 Abmelden
               </button>
             </div>
           </div>
+        ) : signInStatus !== null ? (
+          <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+            {signInStatus}
+          </p>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
             <a
-              href={`${OIDE_API_PREFIX}/auth/oidc/login?redirectTo=${encodeURIComponent(formatIdeRoute(route))}`}
+              {...schoolLogin}
               class="oide-btn oide-btn--primary"
             >
               Schul-Login (OIDC)
@@ -6047,9 +6380,10 @@ function IdeApp() {
               <input
                 type="checkbox"
                 checked={devSharedDeviceChecked}
+                disabled={isSharedApp}
                 onChange={(e) => setDevSharedDeviceChecked(e.currentTarget.checked)}
               />
-              <span>Gemeinsames Gerät (0-Byte-Modus)</span>
+              <span>Gemeinsames Gerät: nicht angemeldet bleiben</span>
             </label>
             <div style={{ display: "flex", gap: "6px" }}>
               <button
@@ -6073,7 +6407,7 @@ function IdeApp() {
         )}
       </section>
 
-      {!isExamMode && principal !== null ? (
+      {!isNavigationLocked && principal !== null ? (
         <section
           aria-label="Kurse und Aufgaben"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -6113,7 +6447,7 @@ function IdeApp() {
                       onPointerEnter={() => prefetchModule(a.moduleKind)}
                       onFocus={() => prefetchModule(a.moduleKind)}
                       onTouchStart={() => prefetchModule(a.moduleKind)}
-                      onClick={() => void handleOpenAssignment(a)}
+                      onClick={() => handleOpenAssignment(a)}
                     >
                       <span
                         style={{
@@ -6142,7 +6476,7 @@ function IdeApp() {
         </section>
       ) : null}
 
-      {!isExamMode ? (
+      {!isNavigationLocked ? (
         <section
           aria-label="Schnellstart-Module"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -6404,15 +6738,14 @@ function IdeApp() {
     }));
 
     const taskItems: CommandPaletteItem[] =
-      !isExamMode && principal !== null
+      !isNavigationLocked && principal !== null
         ? activeAssignments.map((a) => ({
             id: `open-assignment-${a.id}`,
             labelDe: a.title,
             group: "task" as const,
             descriptionDe: `Aufgabe (${WORKSHOP_TITLES_DE[a.moduleKind]})`,
             keywords: [a.title, a.slug, a.moduleKind, "aufgabe", "task"],
-            hideInExam: true,
-            onSelect: () => void handleOpenAssignment(a),
+            onSelect: () => handleOpenAssignment(a),
           }))
         : [];
 
@@ -6431,7 +6764,7 @@ function IdeApp() {
       labelDe: w.label,
       group: "module" as const,
       keywords: w.keywords,
-      hideInExam: true,
+      hideInExam: isNavigationLocked,
       onSelect: () => navigateToRoute({ kind: "workshop", moduleKind: w.kind }, "push"),
     }));
 
@@ -6475,7 +6808,7 @@ function IdeApp() {
         labelDe: "Zur Startseite wechseln",
         group: "action",
         keywords: ["startseite", "home", "kurse", "uebersicht"],
-        hideInExam: true,
+        hideInExam: isNavigationLocked,
         onSelect: () => navigateToRoute({ kind: "home" }, "push"),
       },
       {
@@ -6518,7 +6851,7 @@ function IdeApp() {
         labelDe: "Manuellen Snapshot speichern",
         group: "action",
         keywords: ["snapshot", "sichern", "speichern", "commit"],
-        disabled: activeWorkspace === null,
+        disabled: activeWorkspace === null || isWatching,
         onSelect: () => void handleCreateSnapshot(),
       },
       {
@@ -6526,6 +6859,7 @@ function IdeApp() {
         labelDe: beamerOptOut ? "Beamer-Schutz deaktivieren" : "Beamer-Schutz aktivieren",
         group: "action",
         keywords: ["beamer", "schutz", "nicht zeigen", "opt-out"],
+        disabled: isWatching,
         onSelect: handleToggleBeamerOptOut,
       },
       {
@@ -6581,7 +6915,9 @@ function IdeApp() {
     handleSelectProjectFile,
     handleToggleBeamerOptOut,
     isExamMode,
+    isNavigationLocked,
     isPracticeHidden,
+    isWatching,
     moduleKind,
     navigateToRoute,
     principal,
@@ -6626,15 +6962,7 @@ function IdeApp() {
     return [{ path: activeFilePath, content: source, isActive: true }];
   }, [activeFile?.id, activeFilePath, guestJavaFiles, moduleKind, source, workspaceFiles]);
 
-  const hasAnyPendingFreeDraft = useMemo(() => {
-    void freeDraftRevision;
-    for (const draft of freeDraftsRef.current.values()) {
-      if (draft.dirty) {
-        return true;
-      }
-    }
-    return false;
-  }, [freeDraftRevision]);
+  useUnloadQuestion(hasAnyPendingFreeDraft);
 
   const currentFreeDraftDirty = useMemo(() => {
     void freeDraftRevision;
@@ -6642,10 +6970,10 @@ function IdeApp() {
   }, [activeWorkspace, freeDraftRevision, moduleKind]);
 
   const practiceModal = practiceOpen && !isPracticeHidden ? (
-    <div
+    <DialogBox
+      onEscape={() => setPracticeOpen(false)}
       class="oide-modal-backdrop"
       role="dialog"
-      aria-modal="true"
       aria-label="Üben (PRIMM & Parsons)"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
@@ -6676,19 +7004,32 @@ function IdeApp() {
         </div>
         {practiceInspectorTab.render()}
       </div>
-    </div>
+    </DialogBox>
   ) : null;
 
+  const isLeaveBlocked = blockedLeave !== null && blockedLeave.workspaceId === activeWorkspace?.id;
+  // The task was changed elsewhere, so trying again cannot help.
+  const isLeaveConflict =
+    isLeaveBlocked &&
+    saveState === "conflict" &&
+    !saveEngine.hasRetryableDirtyChanges(blockedLeave.workspaceId);
   const isTaskFileReadOnly =
-    activeWorkspace !== null && !activeWorkspace.frozen && activeFile?.readOnly === true;
+    activeWorkspace !== null &&
+    !activeWorkspace.frozen &&
+    !isWatching &&
+    activeFile?.readOnly === true;
   const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
     isExamMode ||
+    accountBanner !== null ||
+    isLeaveBlocked ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
     collabSession !== null ||
     collabNotice !== null ||
     taskFileNotice !== null ||
     isTaskFileReadOnly ||
+    isWatching ||
+    authError !== null ||
     routeStatusNotice !== null ||
     iceFingerprint !== null ||
     helpPanelOpen ||
@@ -6704,7 +7045,7 @@ function IdeApp() {
 
   const handleJumpToGradeDiagnostic = useCallback(
     (file: string | undefined, line: number | undefined, column: number | undefined) => {
-      if (file !== undefined && moduleKind === "java" && file !== activeFilePath) {
+      if (file !== undefined && file !== activeFilePath) {
         const match = workspaceFiles.find((f) => f.path === file || f.path.endsWith(`/${file}`));
         if (match !== undefined) {
           if (line !== undefined) {
@@ -6722,7 +7063,7 @@ function IdeApp() {
         editorApiRef.current?.jumpToPosition(line, column ?? 1, { focus: true });
       }
     },
-    [activeFilePath, handleSelectJavaFile, moduleKind, workspaceFiles],
+    [activeFilePath, handleSelectJavaFile, workspaceFiles],
   );
 
   const parsonsHandoffModal =
@@ -6738,10 +7079,11 @@ function IdeApp() {
           }
         }}
       >
-        <div
+        <DialogBox
+          initialFocusRef={parsonsCancelRef}
+          onEscape={() => setPendingParsonsHandoff(null)}
           class="oide-modal"
           role="alertdialog"
-          aria-modal="true"
           aria-labelledby="oide-parsons-handoff-title"
           aria-describedby="oide-parsons-handoff-desc"
         >
@@ -6786,9 +7128,32 @@ function IdeApp() {
               Freien Entwurf ersetzen
             </button>
           </div>
-        </div>
+        </DialogBox>
       </div>
     ) : null;
+
+  if (isTaskLoading) {
+    return (
+      <div
+        class="oide-shell"
+        data-theme={theme}
+        data-profile={config.id}
+      >
+        {!isNavigationLocked ? (
+          <header style={{ padding: "8px 12px" }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              onClick={() => navigateToRoute({ kind: "home" }, "push")}
+            >
+              ← Zur Startseite
+            </button>
+          </header>
+        ) : null}
+        <WorkshopSkeleton labelDe="Aufgabe wird geladen…" />
+      </div>
+    );
+  }
 
   if (showHomeStartView) {
     return (
@@ -6799,9 +7164,10 @@ function IdeApp() {
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}
           authError={authError}
-          oidcRedirectTo={formatIdeRoute(route)}
+          schoolLogin={schoolLogin}
+          signInStatus={signInStatus}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
-          pendingRoutePanel={missingAssignmentPanel ?? unusableLinkPanel}
+          pendingRoutePanel={accountBanner ?? missingAssignmentPanel ?? unusableLinkPanel}
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           coursesLoading={coursesLoading}
@@ -6817,7 +7183,7 @@ function IdeApp() {
           profile={profile}
           onSelectCourse={setSelectedCourseId}
           onOpenAssignment={(course, assignment) =>
-            void handleOpenAssignment(assignment, course)
+            handleOpenAssignment(assignment, course)
           }
           onContinueItem={(item: HomeContinueItem) =>
             navigateToRoute(
@@ -6857,8 +7223,8 @@ function IdeApp() {
           }}
           onDevSharedDeviceChange={setDevSharedDeviceChecked}
           onDevLogin={(role) => void handleDevLogin(role)}
-          onLogout={handleLogout}
-          onSharedWipe={handleSharedWipe}
+          onLogout={() => handleLogout(false)}
+          onSharedWipe={() => handleSharedWipe(false)}
           onThemeChange={(nextTheme) => {
             setTheme(nextTheme);
             schedulePreferencesSave({ theme: nextTheme });
@@ -6881,6 +7247,8 @@ function IdeApp() {
         theme={theme}
         module={activeModule}
         activeFilePath={effectiveEditorFilePath}
+        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}:${projectReplacements}`}
+        editorFileKey={activeFile?.id ?? String(guestJavaFiles.find((f) => f.path === activeFilePath)?.id ?? activeFilePath)}
         topBarActions={toolbarActions}
         commands={paletteCommands}
         overflowMenuFooter={overflowMenuFooter}
@@ -6936,11 +7304,81 @@ function IdeApp() {
                   <strong>
                     {activeWorkspace?.frozen
                       ? "Klausur eingefroren — schreibgeschützt"
-                      : "Prüfungsmodus aktiv"}
+                      : hasActiveExamSession
+                        ? "Prüfungsmodus aktiv"
+                        : "Klausuraufgabe"}
                   </strong>
                   <span style={{ color: "var(--oide-fg-muted)" }}>
-                    Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit, Startseite
+                    Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit{isNavigationLocked ? ", Startseite" : ""}
                   </span>
+                </div>
+              ) : null}
+              {accountBanner}
+              {isLeaveBlocked ? (
+                <div
+                  role="alert"
+                  aria-label="Noch nicht gespeichert"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-danger)",
+                    background: "var(--oide-danger-soft)",
+                    color: "var(--oide-fg)",
+                    fontSize: "13px",
+                  }}
+                >
+                  <span>
+                    {isLeaveConflict
+                      ? "Die Aufgabe wurde an anderer Stelle geändert. Dein Text hier ist nicht gespeichert: Entscheide, welche Fassung gelten soll."
+                      : "Deine letzten Änderungen sind noch nicht gespeichert. Deshalb bleibt die Aufgabe geöffnet."}
+                  </span>
+                  <div style={{ display: "inline-flex", flexWrap: "wrap", gap: "6px" }}>
+                    {!isLeaveConflict ? (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => {
+                          saveEngine.resendRunningSaves(blockedLeave.workspaceId);
+                          leaveWorkspace(blockedLeave.proceed);
+                        }}
+                      >
+                        Erneut versuchen
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        onClick={() => void handleManualSave()}
+                      >
+                        Fassungen vergleichen
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => setBlockedLeave(null)}
+                    >
+                      Hier bleiben
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      onClick={() => {
+                        setBlockedLeave(null);
+                        saveEngine.discardChanges(blockedLeave.workspaceId);
+                        // Never keep an editor open whose files the engine no longer knows.
+                        closeActiveWorkspace();
+                        blockedLeave.proceed();
+                      }}
+                    >
+                      Ohne Speichern verlassen
+                    </button>
+                  </div>
                 </div>
               ) : null}
               {parsonsReturnContext !== null &&
@@ -7420,6 +7858,7 @@ function IdeApp() {
                 </button>
               </div>
             ) : null}
+            {isWatching ? <WatchingNotice /> : null}
             {isTaskFileReadOnly ? (
               <div
                 role="note"
@@ -7453,6 +7892,39 @@ function IdeApp() {
                     Zu meiner Datei
                   </button>
                 ) : null}
+              </div>
+            ) : null}
+            {authError !== null ? (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "6px 12px",
+                  borderBottom: "1px solid var(--oide-border)",
+                  borderLeft: "3px solid var(--oide-danger)",
+                  background: "var(--oide-danger-soft)",
+                  color: "var(--oide-fg)",
+                  fontSize: "13px",
+                }}
+              >
+                <span role="alert">{authError}</span>
+                <div style={{ display: "inline-flex", gap: "6px" }}>
+                  {principal === null && signInStatus === null ? (
+                    <a {...schoolLogin} class="oide-btn oide-btn--primary oide-btn--compact">
+                      Erneut anmelden
+                    </a>
+                  ) : null}
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={() => setAuthError(null)}
+                  >
+                    Schließen
+                  </button>
+                </div>
               </div>
             ) : null}
             {routeStatusNotice !== null ? (
@@ -7489,97 +7961,7 @@ function IdeApp() {
               onDismiss={() => setIceFingerprint(null)}
             />
             {helpPanelOpen ? (
-              <div
-                role="region"
-                aria-label="Ruhig Hand heben"
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  gap: "8px",
-                  padding: "8px 12px",
-                  borderBottom: "1px solid var(--oide-border)",
-                  background: helpRaised
-                    ? "var(--oide-warning-soft)"
-                    : "var(--oide-surface-raised)",
-                }}
-              >
-                <strong
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    fontSize: "13px",
-                  }}
-                >
-                  <HandIcon size={15} />
-                  <span>Ruhige Live-Hilfe</span>
-                </strong>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                  <span class="oide-sr-only">Thema der Frage</span>
-                  <select
-                    aria-label="Thema der Frage"
-                    class="oide-select"
-                    value={helpTopic}
-                    onChange={(e) => setHelpTopic(e.currentTarget.value as HelpTopicTag)}
-                  >
-                    {HELP_TOPICS.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <input
-                  type="text"
-                  maxLength={200}
-                  aria-label="Kurze Notiz (optional)"
-                  placeholder="Optional: kurze Stichworte (max. 200 Zeichen)"
-                  value={helpNote}
-                  onInput={(e) => setHelpNote(e.currentTarget.value)}
-                  style={{
-                    flex: "1 1 180px",
-                    height: "32px",
-                    padding: "0 10px",
-                    borderRadius: "8px",
-                    border: "1px solid var(--oide-border)",
-                    background: "var(--oide-surface)",
-                    color: "var(--oide-fg)",
-                    fontSize: "13px",
-                  }}
-                />
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--primary oide-btn--compact"
-                  disabled={helpBusy}
-                  onClick={() => void handleRaiseHand()}
-                >
-                  {helpRaised ? "Aktualisieren" : "Hand heben"}
-                </button>
-                {helpRaised ? (
-                  <button
-                    type="button"
-                    class="oide-btn oide-btn--compact"
-                    disabled={helpBusy}
-                    onClick={() => void handleLowerHand()}
-                  >
-                    Erledigt
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
-                  aria-label="Hilfeleiste schließen"
-                  onClick={() => setHelpPanelOpen(false)}
-                >
-                  <CloseIcon size={14} />
-                </button>
-                {helpStatus !== null ? (
-                  <span role="status" style={{ fontSize: "12.5px", fontWeight: 500 }}>
-                    {helpStatus}
-                  </span>
-                ) : null}
-              </div>
+              <HelpHandPanel help={helpHand} onClose={() => setHelpPanelOpen(false)} />
             ) : null}
             {gradePanelOpen && (gradeBusy || gradeOutcome !== null) ? (
               <section
@@ -7592,7 +7974,7 @@ function IdeApp() {
                   padding: "8px 12px",
                   borderBottom: "1px solid var(--oide-border)",
                   borderLeft: `3px solid ${
-                    gradeBusy
+                    isGradeNeutral
                       ? "var(--oide-border-strong)"
                       : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                         ? "var(--oide-success)"
@@ -7623,14 +8005,14 @@ function IdeApp() {
                         borderRadius: "999px",
                         fontSize: "12px",
                         fontWeight: 600,
-                        background: gradeBusy
+                        background: isGradeNeutral
                           ? "var(--oide-surface-subtle)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "var(--oide-success-soft)"
                             : gradeOutcome !== null && !gradeOutcome.ok
                               ? "var(--oide-warning-soft)"
                               : "var(--oide-danger-soft)",
-                        color: gradeBusy
+                        color: isGradeNeutral
                           ? "var(--oide-fg)"
                           : gradeOutcome !== null && gradeOutcome.ok && gradeOutcome.passed
                             ? "var(--oide-success)"
@@ -7646,10 +8028,10 @@ function IdeApp() {
                           <CheckIcon size={12} />
                           <span>Bestanden</span>
                         </>
-                      ) : gradeOutcome !== null && gradeOutcome.ok ? (
+                      ) : gradeOutcome !== null && gradeOutcome.ok && !gradeOutcome.unchecked ? (
                         <>
                           <CloseIcon size={12} />
-                          <span>Nicht bestanden</span>
+                          <span>{gradeOutcome.badgeDe}</span>
                         </>
                       ) : (
                         gradeOutcome?.badgeDe ?? "Hinweis"
@@ -7920,14 +8302,14 @@ function IdeApp() {
             ) : (
               <>
                 <span>{saveIndicatorLabel(saveState)}</span>
-                {saveState === "error" ? (
+                {saveState === "error" || saveState === "conflict" ? (
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact"
                     style={{ padding: "0 8px", minHeight: "var(--oide-touch-min, 44px)", fontSize: "11.5px" }}
                     onClick={() => void handleManualSave()}
                   >
-                    Erneut speichern
+                    {saveState === "conflict" ? "Fassungen vergleichen" : "Erneut speichern"}
                   </button>
                 ) : null}
               </>
@@ -7941,7 +8323,7 @@ function IdeApp() {
           </>
         }
         onBugReportClick={() => setBugModalOpen(true)}
-        onSharedWipeClick={handleSharedWipe}
+        onSharedWipeClick={() => leaveWorkspace(() => handleSharedWipe(false))}
       />
 
       {practiceModal}
@@ -7958,10 +8340,11 @@ function IdeApp() {
             }
           }}
         >
-          <div
+          <DialogBox
+            initialFocusRef={resetDraftCancelRef}
+            onEscape={() => setResetDraftConfirmOpen(false)}
             class="oide-modal"
             role="alertdialog"
-            aria-modal="true"
             aria-labelledby="oide-reset-draft-title"
             aria-describedby="oide-reset-draft-desc"
           >
@@ -7991,14 +8374,14 @@ function IdeApp() {
                 Auf Vorlage zurücksetzen
               </button>
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
 
       {parsonsHandoffModal}
 
       <CodeSymbolBar
-        keyboardInsetPx={viewport.keyboardInsetPx}
+        isKeyboardOpen={viewport.isKeyboardOpen}
         hasNativeAccessoryBar={nativeHost.isAvailable()}
         tabSize={editorTabSize}
         enabled={shouldEnableCodeSymbolBar({
@@ -8028,9 +8411,27 @@ function IdeApp() {
         moduleKind={activeModule.kind}
         files={bugReportFiles}
         diagnostics={[]}
-        examMode={config.examMode}
+        examMode={hasActiveExamSession}
         {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
       />
+
+      {shownConflict !== undefined ? (
+        <SaveConflictPanel
+          key={`${shownConflict.fileId}:${shownConflict.serverVersion}`}
+          conflict={shownConflict}
+          times={saveConflicts.times}
+          filePath={workspaceFiles.find((f) => f.id === shownConflict.fileId)?.path ?? activeFilePath}
+          moduleKind={moduleKind}
+          saveEngine={saveEngine}
+          apiFetch={apiFetch}
+          theme={theme}
+          profileId={profile}
+          motionMode={resolveShellMotionMode(isExamMode)}
+          showServerText={showServerText}
+          onSettled={handleConflictSettled}
+          onLater={saveConflicts.putOff}
+        />
+      ) : null}
 
       {historyModalOpen && HistoryModalComp !== null ? (
         <HistoryModalComp
@@ -8040,18 +8441,20 @@ function IdeApp() {
           currentFiles={currentFilesMap}
           workspaceKey={activeWorkspace?.id ?? "none"}
           initialFilePath={activeFilePath}
-          readOnly={isExamMode || activeWorkspace?.frozen === true}
+          readOnly={isExamMode || activeWorkspace?.frozen === true || isWatching}
           restoring={historyRestoring}
           hasUnsavedChanges={
             activeWorkspace !== null
               ? saveEngine.hasPendingOrFailedChanges(activeWorkspace.id)
               : false
           }
+          hasConflict={saveState === "conflict"}
           listState={historyListState}
           listError={historyListError}
           hasMore={historyHasMore}
           loadingMore={historyLoadingMore}
           creatingSnapshot={historyCreatingSnapshot}
+          createError={historyCreateError}
           theme={theme}
           profileId={profile}
           motionMode={resolveShellMotionMode(isExamMode)}
@@ -8075,10 +8478,10 @@ function IdeApp() {
             }
           }}
         >
-          <div
+          <DialogBox
+            onEscape={() => setHistoryModalOpen(false)}
             class="oide-modal oide-history-modal"
             role="dialog"
-            aria-modal="true"
             aria-label="Verlauf & Vergleich"
           >
             <div class="oide-empty-state" role={historyChunkError !== null ? "alert" : "status"}>
@@ -8106,7 +8509,7 @@ function IdeApp() {
                 "Verlaufsansicht wird geladen…"
               )}
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
       {projectSearchOpen && ProjectSearchModalComp !== null ? (
@@ -8116,6 +8519,9 @@ function IdeApp() {
           files={searchableProjectFiles}
           activeFilePath={effectiveEditorFilePath}
           canReplace={canReplaceInProjectSearch}
+          {...(replaceBlockedReason !== null
+            ? { replaceDisabledReasonDe: replaceBlockedReason }
+            : {})}
           theme={theme}
           profileId={profile}
           motionMode={resolveShellMotionMode(isExamMode)}
@@ -8135,10 +8541,10 @@ function IdeApp() {
             }
           }}
         >
-          <div
+          <DialogBox
+            onEscape={() => setProjectSearchOpen(false)}
             class="oide-modal oide-search-modal"
             role="dialog"
-            aria-modal="true"
             aria-label="Suchen & Ersetzen"
           >
             <div
@@ -8169,7 +8575,7 @@ function IdeApp() {
                 "Suchdialog wird geladen…"
               )}
             </div>
-          </div>
+          </DialogBox>
         </div>
       ) : null}
     </>
@@ -8179,6 +8585,13 @@ function IdeApp() {
 if (typeof document !== "undefined") {
   const root = document.getElementById("app");
   if (root !== null) {
-    render(<IdeApp />, root);
+    const loginWindow = readLoginWindow(window.location);
+    if (loginWindow !== null) {
+      render(<LoginWindow {...loginWindow} />, root);
+    } else {
+      void isSharedAppDevice().then((isSharedApp) =>
+        render(<IdeApp isSharedApp={isSharedApp} />, root),
+      );
+    }
   }
 }

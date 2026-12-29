@@ -177,6 +177,12 @@ function extractReferencedColumns(
   return found;
 }
 
+function namedStepColumns(
+  step: QueryStepSnapshot,
+): readonly { readonly label: string; readonly name: string }[] {
+  return step.columns.map((label, idx) => ({ label, name: step.sqlNames?.[idx] ?? label }));
+}
+
 /**
  * Derives reliable per-step row count deltas (e.g. `42 -> 7 Zeilen`) and
  * affected/changed columns from existing `QueryStepSnapshot[]` data (#124).
@@ -200,24 +206,25 @@ export function computeQueryStepDeltas(
       rowDeltaLabelDe = `${prevRowCount} → ${step.rowCount} ${unit} (${sign}${rowDelta})`;
     }
 
-    const prevColSet = new Set(prev?.columns ?? []);
-    const currColSet = new Set(step.columns);
-    const addedColumns =
-      prev !== null ? step.columns.filter((col) => !prevColSet.has(col)) : [];
-    const removedColumns =
-      prev !== null ? prev.columns.filter((col) => !currColSet.has(col)) : [];
+    // Steps are matched by plain SQL names: `users.id` may be labelled `id` in the next step.
+    const prevCols = prev !== null ? namedStepColumns(prev) : [];
+    const currCols = namedStepColumns(step);
+    const prevNames = new Set(prevCols.map((col) => col.name));
+    const currNames = new Set(currCols.map((col) => col.name));
+    const added = prev !== null ? currCols.filter((col) => !prevNames.has(col.name)) : [];
+    const removed = prevCols.filter((col) => !currNames.has(col.name));
 
-    const candidateCols = [...step.columns, ...removedColumns];
-    const referenced = extractReferencedColumns(step.sqlFragment, candidateCols);
+    const candidates = [...currCols, ...removed];
+    const referencedNames = new Set(
+      extractReferencedColumns(step.sqlFragment, candidates.map((col) => col.name)),
+    );
+    const referenced = candidates.filter((col) => referencedNames.has(col.name));
 
-    const affectedSet = new Set<string>();
-    const affectedColumns: string[] = [];
-    for (const col of [...addedColumns, ...referenced]) {
-      if (!affectedSet.has(col)) {
-        affectedSet.add(col);
-        affectedColumns.push(col);
-      }
-    }
+    const addedColumns = added.map((col) => col.label);
+    const removedColumns = removed.map((col) => col.label);
+    const affectedColumns = [
+      ...new Set([...added, ...referenced].map((col) => col.label)),
+    ];
 
     return {
       stepIndex: idx,

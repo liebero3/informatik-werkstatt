@@ -98,6 +98,7 @@ describe("Multi-File Workspace CRUD & Snapshot History/Restore", () => {
   it("rejects traversal, absolute, backslash, NUL/control, over-deep, and over-long paths", () => {
     expect(validateWorkspaceFilePath("Main.java").ok).toBe(true);
     expect(validateWorkspaceFilePath("src/model/Queue.java").ok).toBe(true);
+    expect(validateWorkspaceFilePath("Übung.java").ok).toBe(true);
 
     const invalidPaths = [
       "",

@@ -547,6 +547,32 @@ describe("oide ai-batch", () => {
       expect(outdated).toContain("kein Ergebnis");
     });
 
+    it("does not count a check without tests as failed", async () => {
+      werkstatt.add("a", code("int x;"), {
+        latestCheck: {
+          checkedAt: "2026-12-01T10:00:00.000Z",
+          isCurrent: true,
+          passed: false,
+          totalTests: 0,
+          passedTests: 0,
+          failedTests: 0,
+          errorCode: null,
+          details: {
+            untrusted: {
+              summary: "",
+              tests: [],
+              diagnostics: [{ severity: "error", message: "';' fehlt", file: "Queue.java", line: 2 }],
+            },
+          },
+        },
+      });
+      await run();
+      const question = llm.questions[0]!.messages[1]!.content;
+      expect(question).toContain("Es lief kein Test.");
+      expect(question).not.toContain("bestanden");
+      expect(question).toContain("Meldung (error) in \"Queue.java\", Zeile 2: \"';' fehlt\"");
+    });
+
     it("anchors hints about structograms to the whole submission", async () => {
       werkstatt.add("a", '{"code": "x"}', { moduleKind: "struktogramm" });
       await run();
@@ -1071,8 +1097,44 @@ describe("oide ai-batch", () => {
           return { status: 503, body: {}, headers: { "Retry-After": "0" } };
         },
       ];
-      await run();
+      expect((await run()).submissions).toMatchObject({ total: 0, doneBefore: 0, open: 0 });
       expect(readFileSync(stateFile, "utf8")).not.toMatch(/sub_[cd]/);
+    });
+
+    it("counts nobody who objects or deletes a submission during the run", async () => {
+      werkstatt.add("before", code("int before;"));
+      await run();
+      werkstatt.add("starter", STARTER);
+      werkstatt.add("failed", code("int failed;"));
+      werkstatt.add("done", code("int done;"));
+      werkstatt.add("last", code("int last;"));
+      let hasPaused = false;
+      llm.replies = [
+        ({ messages }) => {
+          const question = messages[1]!.content;
+          if (question.includes("int failed;")) {
+            return { content: "kein JSON" };
+          }
+          if (question.includes("int last;") && !hasPaused) {
+            hasPaused = true;
+            for (const id of ["sub_before", "sub_starter", "sub_done"]) {
+              werkstatt.aiOptOuts.add(id);
+            }
+            const index = werkstatt.submissions.findIndex((s) => s.submissionId === "sub_failed");
+            werkstatt.submissions.splice(index, 1);
+            return { status: 503, body: {}, headers: { "Retry-After": "0" } };
+          }
+          return answerOf(hint());
+        },
+      ];
+      const report = await run({ concurrency: 1 });
+      expect(report).toMatchObject({
+        failures: [],
+        submissions: {
+          total: 1, omittedByAiOptOut: 3, unchanged: 0, doneBefore: 0, open: 1, done: 1, failed: 0,
+        },
+      });
+      expect(formatReport(report)[0]).toContain("1 von 1 bearbeiteten Abgaben");
     });
 
     it.each([
@@ -1084,7 +1146,10 @@ describe("oide ai-batch", () => {
       }
       werkstatt.withdrawnBeforePlenum = { submissionId: "sub_a", code: code_ };
       const report = await run();
-      expect(report).toMatchObject({ plenum: "saved", submissions: { omittedByAiOptOut: omitted } });
+      expect(report).toMatchObject({
+        plenum: "saved",
+        submissions: { total: 2, open: 2, done: 2, omittedByAiOptOut: omitted },
+      });
       expect(readFileSync(stateFile, "utf8")).not.toContain("sub_a");
       const [draft] = werkstatt.plenumDrafts.values();
       expect(draft!.summaryMd).toContain("Ausgewertet: 2 von 2 bearbeiteten Abgaben.");

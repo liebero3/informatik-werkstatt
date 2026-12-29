@@ -16,6 +16,7 @@ describe("deploy/ hardened production templates", () => {
     expect(COMPOSE_TEXT).toMatch(/user:\s*["']?1000:1000["']?/);
     expect(COMPOSE_TEXT).toMatch(/mem_limit:\s*1536m/);
     expect(COMPOSE_TEXT).toMatch(/pids_limit:\s*256/);
+    expect(COMPOSE_TEXT).toMatch(/max-size:\s*"10m"\s*\n\s*max-file:\s*"5"/);
     expect(COMPOSE_TEXT).toMatch(/restart:\s*unless-stopped/);
     expect(COMPOSE_TEXT).toMatch(/\/health\/live/);
     expect(COMPOSE_TEXT).toContain("||'localhost'");
@@ -52,6 +53,7 @@ describe("deploy/ hardened production templates", () => {
     expect(ENV_TEXT).toContain("OIDE_IDE_HOST=ide.example.org");
     expect(ENV_TEXT).toContain("OIDE_EMBED_HOST=embed.example.org");
     expect(ENV_TEXT).toContain("OIDE_SANDBOX_HOST=sandbox.example.org");
+    expect(ENV_TEXT).toContain("OIDE_SANDBOX_ORIGIN=https://sandbox.example.org");
     expect(ENV_TEXT).toContain("OIDE_DATA_DIR=/data");
     expect(ENV_TEXT).toMatch(/^OIDE_TRUST_PROXY=loopback,uniquelocal$/m);
     expect(ENV_TEXT).toContain("OIDE_OIDC_ISSUER=https://sso.example.org");

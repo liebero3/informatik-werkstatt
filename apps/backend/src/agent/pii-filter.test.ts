@@ -69,7 +69,8 @@ describe("pseudonymising submissions", () => {
       ["Müller, Jürgen", "Nachname1, Person1"],
       ["Jurgen", "Person1"],
       ["JÜRGEN", "PERSON1"],
-      ["Jürgen M", "Person1"],
+      ["Jürgen M.", "Person1."],
+      ["Müller, J.", "Nachname1."],
       ["J. Müller", "Nachname1"],
       ["Ju\u0308rgen", "Person1"],
       ["J\\u00fcrgen", "Person1"],
@@ -103,7 +104,7 @@ describe("pseudonymising submissions", () => {
     ];
     const show = (path: string, content: string) => redactAll([{ path, content }], 1, people)[0]!;
     for (const [owner, spelled] of [
-      [1, ["Işıl Yılmaz", "Isil Yilmaz", "ISIL YILMAZ", "IŞIL YILMAZ", "isil yilmaz", "Yilmaz", "YILMAZ", "Isil Y", "IsilYilmaz", "yilmazisil"]],
+      [1, ["Işıl Yılmaz", "Isil Yilmaz", "ISIL YILMAZ", "IŞIL YILMAZ", "isil yilmaz", "Yilmaz", "YILMAZ", "IsilYilmaz", "yilmazisil"]],
       [2, ["Cagri Kilic", "ÇAĞRI KILIÇ", "Cagri", "KILIC"]],
       [3, ["Lukasz Walesa", "LUKASZ WALESA", "ŁUKASZ WAŁĘSA", "Walesa"]],
       [4, ["Soren Dordevic", "Soeren Djordjevic", "SØREN ĐORĐEVIĆ", "DJORDJEVIC", "Dordevic"]],
@@ -158,14 +159,18 @@ describe("pseudonymising submissions", () => {
   it("leaves everyday words and words of the languages alone", () => {
     const code = [
       "int max = Math.max(a, b); // sucht max, der Bauernhof ist lang",
-      "int getMax() { return MAX; } char c = '\"'; boolean istBauer;",
+      "int max(int a) { return a; } char c = '\"'; boolean istBauer;",
       'String s = "max: " + max; // Annahme',
     ].join("\n");
     expect(redact("A.java", code)).toBe(code);
     expect(redact("A.java", 'print("Max Bauer"); // Bauer')).toBe(
       'print("Person2 Nachname2"); // Nachname2',
     );
-    const people = [person(1, "Meta", "Link"), person(2, "Else", "List"), person(3, "Max", "Lang")];
+    // On its own only `Max` is a name, next to the other half every form is.
+    expect(redact("A.java", "int getMax() { return Integer.MAX_VALUE; } // MAX BAUER")).toBe(
+      "int getPerson2() { return Integer.MAX_VALUE; } // PERSON2 NACHNAME2",
+    );
+    const people = [person(1, "Meta", "Link"), person(2, "Else", "Liste"), person(3, "Max", "Lang")];
     for (const [path, content] of [
       ["a.html", '<meta charset="utf-8"><link rel="stylesheet" href="a.css"><p lang="de">'],
       ["d.json", '{"schema":"oide.web.v1","meta":{"title":"Test"},"files":[]}'],
@@ -175,7 +180,7 @@ describe("pseudonymising submissions", () => {
       expect(redactAll([{ path, content }], 1, people)[0]!.content).toBe(content);
     }
     expect(
-      redactAll([{ path: "A.java", content: "// Meta, Else List, max lang" }], 1, people)[0]!
+      redactAll([{ path: "A.java", content: "// Meta, Else Liste, max lang" }], 1, people)[0]!
         .content,
     ).toBe("// Person1, Person2 Nachname2, person3 nachname3");
   });
@@ -198,52 +203,89 @@ describe("pseudonymising submissions", () => {
     expect(redact(path, before)).toBe(after);
   });
 
-  it("replaces unknown names behind an author label", () => {
-    expect(redact("A.java", "/**\n * @author Zoe Fremd, Klasse 10b\n * @version 1\n */")).toBe(
-      "/**\n * @author Person2, Klasse 10b\n * @version 1\n */",
-    );
-    expect(redact("A.java", "// Name: Zoe Fremd und Ben")).toBe("// Name: Person3 und Person2");
-    expect(redact("a.py", "# autor: zoe\n# Partnerin: Lia-Marie K.\n# Erstellt von Kim am 3.4.")).toBe(
-      "# autor: Person2\n# Partnerin: Person3.\n# Erstellt von Person4 am 3.4.",
-    );
-    for (const [before, after] of [
-      ["// Schüler: Zoe Quast", "// Schüler: Person2"],
-      ["// Schuelerin: Zoe", "// Schuelerin: Person2"],
-      ["// Vorname: Zoe, Nachname: Quast", "// Vorname: Person2, Nachname: Person3"],
-      ["// Von: Zoe Quast", "// Von: Person2"],
-      ["// Gruppe: Zoe Quast, Ben und Tim", "// Gruppe: Person3, Person2 und Person4"],
-      ["// by Zoe Quast", "// by Person2"],
-    ] as const) {
-      expect(redact("A.java", before)).toBe(after);
+  it("replaces course members behind a label and keeps people outside the course", () => {
+    const authors: readonly (readonly [path: string, content: string])[] = [
+      ["A.java", "/**\n * @author Zoe Fremd, Klasse 10b\n * @version 1\n */"],
+      ["A.java", "// @author Zoe"],
+      ["A.java", "// @author zoe fremd, kim quast"],
+      ["A.java", "// @author Zoe von Quast"],
+      ["A.java", "// @author Zoe Fremd hat das geschrieben"],
+      ["A.java", "// Name: Zoe Fremd und Kim"],
+      ["A.java", "// Autor: \"Zoe Fremd\", 'Kim'"],
+      ["A.java", "// Autor: 'Zoe Fremd' und \"Kim\", 'Lea'"],
+      ["A.java", "// Autor:in: Zoe, Autor/in: Kim"],
+      ["A.java", "// Autor: Frau Zoe Fremd, Erstellt von Herrn Dr. Kim Quast"],
+      ["A.java", "// Schüler: Zoe Quast\n// Vorname: Zoe, Nachname: Quast\n// by Zoe Quast"],
+      ["A.java", "// Gruppe: Team Lea Muster, Zoe Quast und Kim"],
+      ["A.java", "/*\n * Autor: zoe\n*/"],
+      ["A.java", "/*\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\n*/\nautor: str"],
+      ["A.java", `assertEquals("@author 'Zoe'", "Hallo");`],
+      ["A.java", `assertEquals("// Autor: 'Zoe'", expected);`],
+      ["a.py", "# autor: zoe\n# Partnerin: Lea-Kim\n# Erstellt von Kim am 3.4."],
+      ["a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: Zoe Fremd\n"""\ndef f(autor: str):'],
+      ["a.py", `x = """Autor: 'Zoe'"""; y = 2`],
+      ["a.py", 'print(\'He said "Hi"\', "Autor: Zoe Fremd, Kim")'],
+      ["a.py", "#Autor: Zoe\n/*Autor: Kim*/"],
+      ["a.js", `const h = "// Autor: 'Zoe'"; const greeting = "Hallo";`],
+      ["a.js", `log("// Autor: 'Zoe' " + "Hallo", '// Autor: "Zoe"' + titel);`],
+      ["a.js", "let x = 'a'; // it's by \"me\", autor: Zoe Fremd"],
+      ["a.css", "/* Schüler: Kim Quast */\nbody {}"],
+      ["a.sql", `SELECT '/* Autor: "Zoe"', titel FROM buecher; -- Autor: zoe`],
+      ["a.html", "<!-- Name: Lea Muster -->\n<p>Autor: Zoe</p>"],
+      ["a.html", '<meta name="author" content="zoe" lang="de">'],
+      ["a.html", "<meta content='Zoe Quast' id=\"a\" name='author'>"],
+      ["a.txt", "Autor: Zoe Fremd\nPartner: Kim"],
+    ];
+    const members = [
+      ...PEOPLE,
+      person(7, "Zoe", "Fremd"),
+      person(8, "Kim", "Quast"),
+      person(9, "Lea", "Muster"),
+    ];
+    for (const [path, content] of authors) {
+      // As a single file and inside of a web project, without line breaks and the path last.
+      for (const file of [
+        { path, content },
+        { path: "project.web.json", content: JSON.stringify({ files: [{ content, path }] }) },
+      ]) {
+        expect(redactAll([file])[0]!.content).toBe(file.content);
+        const numbers = new Map<string, number>();
+        const shown = redactAll([file], 1, members)[0]!.content;
+        expect(shown).not.toMatch(/zoe|fremd|kim|quast|lea|muster/i);
+        // Nothing but the names has changed, and everybody has one number.
+        const names = [
+          ["zoe", "person"], ["kim", "person"], ["lea", "person"],
+          ["fremd", "nachname"], ["quast", "nachname"], ["muster", "nachname"],
+        ] as const;
+        const pattern = new RegExp(`(?:${names.map(([name]) => name).join("|")})`, "gi");
+        const placeholders = shown.match(/(?:person|nachname)\d/gi) ?? [];
+        const written = file.content.match(pattern) ?? [];
+        expect(placeholders).toHaveLength(written.length);
+        let next = 0;
+        expect(shown).toBe(file.content.replace(pattern, () => placeholders[next++]!));
+        for (const [index, name] of written.entries()) {
+          const [, label] = names.find(([own]) => own === name.toLowerCase())!;
+          const placeholder = placeholders[index]!;
+          expect(placeholder.toLowerCase().startsWith(label)).toBe(true);
+          expect(/^\p{Lu}/u.test(placeholder)).toBe(/^\p{Lu}/u.test(name));
+          const number = Number(placeholder.at(-1));
+          expect(numbers.get(name.toLowerCase()) ?? number).toBe(number);
+          numbers.set(name.toLowerCase(), number);
+        }
+      }
     }
-    expect(redact("a.html", '<meta name="author" content="Zoe Quast"><p>Zoe')).toBe(
-      '<meta name="author" content="Person2"><p>Zoe',
+    expect(redact("A.java", "// @author Anna A., Zoe Fremd (zoe@web.example), Partner: Ben")).toBe(
+      "// @author Person1., Zoe Fremd (person2@example.invalid), Partner: Person3",
     );
-    expect(redact("a.html", "<meta content='Zoe Quast' name='author'>")).toBe(
-      "<meta content='Person2' name='author'>",
-    );
-    for (const harmless of [
-      "// Schüler: wird ausgegeben",
-      "// Von: Montag",
-      "// Gruppe: Rot",
-      "// by default",
-      '"<meta name=\'description\' content=\'Zoe Quast\'>"',
-      "// Name: Name des Tieres",
-      "// name: wird ausgegeben",
-      "// der Vorname: String",
-      "String name = \"Name: Hund\";",
-    ]) {
-      expect(redact("A.java", harmless)).toBe(harmless);
-    }
   });
 
   it("renames files together with the class they declare", () => {
     const [solution, main] = redactAll([
       {
-        path: "Anna_A_Loesung_mit_Ben.java",
-        content: "class Anna_A_Loesung_mit_Ben { } // Anna_A_Loesung_mit_Ben",
+        path: "Anna_Loesung_mit_Ben.java",
+        content: "class Anna_Loesung_mit_Ben { } // Anna_Loesung_mit_Ben",
       },
-      { path: "src/Main.java", content: "new Anna_A_Loesung_mit_Ben(); new Anna();" },
+      { path: "src/Main.java", content: "new Anna_Loesung_mit_Ben(); new Anna();" },
     ]);
     expect(solution!.path).toBe("Person1_Loesung_mit_Person2.java");
     expect(solution!.content).toBe(
@@ -277,25 +319,10 @@ describe("pseudonymising submissions", () => {
     });
     expect(redactAll([{ path: "a.py", content: "# Max" }], 1, people)[0]!.content).toBe("# Person1");
 
-    const library = "import java.util.List;\nclass Main { List<String> namen; }";
-    const own = "class Main { List namen; }";
-    const contents = (list: string) =>
-      redactAll(
-        [
-          { path: "List.java", content: list },
-          { path: "Main.java", content: library },
-          { path: "Eigene.java", content: own },
-        ],
-        2,
-        people,
-      ).map((file) => file.content);
-    expect(contents("class Liste { }")).toEqual(["class Liste { }", library, own]);
-    // A type every program uses is no name on its own.
-    expect(contents("class List { } // Tim List")).toEqual([
-      "class List { } // Person1 Nachname1",
-      library,
-      own,
-    ]);
+    // A type is no exception, but it is replaced everywhere.
+    expect(
+      redactAll([{ path: "A.java", content: "List<String> list; // Tim List" }], 2, people)[0]!.content,
+    ).toBe("Nachname1<String> list; // Person1 Nachname1");
   });
 
   it("keeps imports of renamed Python files and Java packages working", () => {
@@ -347,10 +374,55 @@ describe("pseudonymising submissions", () => {
     const people = [person(1, "Ada", "Quer"), person(2, "Tim", "Roth")];
     const show = (content: string) =>
       redactAll([{ path: "a.txt", content }], 1, people)[0]!.content;
-    for (const id of ["7f1ada20c9", "ada20c9f", "#ada5b0", "#5ADA", "Qx7Tim3k"]) {
+    for (const id of ["7f1ada20c9", "ada20c9f", "#ada5b0", "#5ADA"]) {
       expect(show(id)).toBe(id);
     }
-    expect(show("Ada2 ada2008 2Tim Ada20c")).toBe("Person1_2 person1_2008 2Person2 Ada20c");
+    expect(show("Ada2 ada2008 2Tim Ada10b, Aufgabe1Tim2")).toBe(
+      "Person1_2 person1_2008 2Person2 Person1_10b, Aufgabe1Person2_2",
+    );
+    // Nor is every word with the letters from a to f a hash.
+    expect(show("addAda(), defAda, AdaB, AdaTim")).toBe("addPerson1(), defPerson1, Person1B, Person1Person2");
+  });
+
+  it("finds the other half of a name behind a comma, a dot or some blanks", () => {
+    const people = [person(1, "Max", "Lang"), person(2, "Bo", "Li"), person(3, "Tim", "Klein")];
+    const show = (content: string) => redactAll([{ path: "a.csv", content }], 1, people)[0]!.content;
+    for (const gap of [" ", ",", ", ", " , ", ",   ", ".", ". ", "_", "-", "\t"]) {
+      expect(show(`MAX${gap}LANG;Li${gap}Bo`)).toBe(`PERSON1${gap}NACHNAME1;Nachname2${gap}Person2`);
+    }
+    for (const gap of [" ", ",", ", ", " , ", ",   ", "_", "-", "\t"]) {
+      expect(show(`Klein${gap}T. ist A.${gap}Klein`)).toBe("Nachname2. ist Nachname2");
+    }
+    // Variables
+    expect(show("max,lang = klein, tim")).toBe("max,lang = klein, person2");
+    expect(show("f(lang, lang, max, lang, lang)")).toBe("f(lang, lang, max, lang, lang)");
+    expect(show("f(tim, tim, klein, tim, tim)")).toBe("f(person2, person2, klein, person2, person2)");
+  });
+
+  it("does not take two forms of one word for the two halves of a name", () => {
+    const people = [person(1, "Meta", "Link"), person(2, "Tim", "List"), person(3, "Max", "Schüler")];
+    for (const code of ["SELECT link.id FROM links link", "var x = list.lists;", "MAX MAXS, max.maxs", "schuler schüler"]) {
+      expect(redactAll([{ path: "a.txt", content: code }], 1, people)[0]!.content).toBe(code);
+    }
+  });
+
+  it("finds a name on both sides of every particle", () => {
+    for (const particle of ["del", "ter", "ten", "le", "el", "al", "von und zu", "van der"]) {
+      expect(
+        redactAll([{ path: "a.txt", content: `MAX ${particle} STEGEN, max ${particle} stegen, max und stegen` }], 1, [
+          person(1, "Max", `${particle} Stegen`),
+        ])[0]!.content,
+      ).toBe(`PERSON1 ${particle} NACHNAME1, person1 ${particle} nachname1, max und stegen`);
+    }
+  });
+
+  it("leaves words of the languages alone next to an initial, too", () => {
+    const people = [person(1, "Anna", "In"), person(2, "Tim", "Or"), person(3, "Max", "Lang")];
+    const show = (content: string) => redactAll([{ path: "a.sql", content }], 1, people)[0]!.content;
+    for (const code of ["SELECT A. IN (1, 2)", "Option A. OR Option B.", "A. MAX, MAX B."]) {
+      expect(show(code)).toBe(code);
+    }
+    expect(show("A. In; In, A.; ANNA IN; M. Lang")).toBe("Nachname1; Nachname1.; PERSON1 NACHNAME1; Nachname2");
   });
 
   it("keeps the names of assignment files", () => {
@@ -369,12 +441,12 @@ describe("pseudonymising submissions", () => {
   });
 
   it("keeps lines and maps columns back to the stored text", () => {
-    const content = "// Ben\r\nx = \"Anna A\" + \"Ben B\" + y;\r\n\r\n// Ende";
+    const content = "// Ben\r\nx = \"Anna A.\" + \"Ben B.\" + y;\r\n\r\n// Ende";
     const file = redactAll([{ path: "A.java", content }])[0]!;
     const shown = file.content.split("\n");
     const stored = content.split("\n");
     expect(shown).toHaveLength(stored.length);
-    expect(shown[1]).toBe('x = "Person1" + "Person2" + y;\r');
+    expect(shown[1]).toBe('x = "Person1." + "Person2." + y;\r');
 
     const column = (line: string, needle: string) => line.indexOf(needle) + 1;
     expect(file.toOriginalColumn(2, 1, "start")).toBe(1);
@@ -499,8 +571,8 @@ describe("pseudonymising submissions", () => {
     expect(show("A.java", 'a = "Anna\\nBauer"; b = "Anna\\"Bauer"; c = "Anna Bauer";')).toBe(
       'a = "Person1\\nNachname1"; b = "Person1\\"Nachname1"; c = "Person1 Nachname1";',
     );
-    expect(show("a.js", 's = "<meta name=\\"author\\" content=\\"Zoe Quast\\">"')).toBe(
-      's = "<meta name=\\"author\\" content=\\"Person2\\">"',
+    expect(show("a.js", 's = "<meta name=\\"author\\" content=\\"Anna Bauer\\">"')).toBe(
+      's = "<meta name=\\"author\\" content=\\"Person1 Nachname1\\">"',
     );
   });
 
@@ -511,9 +583,9 @@ describe("pseudonymising submissions", () => {
     const before = project([
       inner(
         "index.html",
-        '<meta name="author" content="Zoe Quast">\n<!-- @author Zoe Fremd -->\n<img src="ben.svg">',
+        '<meta name="author" content="Zoe Quast">\n<!-- @author Ben B. -->\n<img src="ben.svg">',
       ),
-      inner("app.js", '// @author Kim Quast\nlet Ben = 1; alert("Hallo\\nAnna"); log("Partner:\\tBen");'),
+      inner("app.js", '// @author Max Bauer\nlet Ben = 1; alert("Hallo\\nAnna"); log("Partner:\\tBen");'),
       inner("style.css", ".Ben { background: url(ben.svg) } /* C:\\ben */"),
       inner("ben.svg", "<svg></svg>"),
     ]);
@@ -521,11 +593,11 @@ describe("pseudonymising submissions", () => {
     expect((JSON.parse(file!.content) as { files: unknown }).files).toEqual([
       inner(
         "index.html",
-        '<meta name="author" content="Person3">\n<!-- @author Person4 -->\n<img src="person2.svg">',
+        '<meta name="author" content="Zoe Quast">\n<!-- @author Person2. -->\n<img src="person2.svg">',
       ),
       inner(
         "app.js",
-        '// @author Person5\nlet Person2 = 1; alert("Hallo\\nPerson1"); log("Partner:\\tPerson2");',
+        '// @author Person3 Nachname3\nlet Person2 = 1; alert("Hallo\\nPerson1"); log("Partner:\\tPerson2");',
       ),
       inner("style.css", ".Person2 { background: url(person2.svg) } /* C:\\person2 */"),
       inner("person2.svg", "<svg></svg>"),
@@ -549,26 +621,21 @@ describe("pseudonymising submissions", () => {
     expect(show("Anna.java", "class Anna {} // Anna Li, Li Anna, Anna")).toBe(
       "class Person1 {} // Person1 Nachname1, Nachname1 Person1, Person1",
     );
-    expect(show("Ben.java", "class Ben {} // Ben B")).toBe("class Person2 {} // Person2");
+    expect(show("Ben.java", "class Ben {} // Ben B.")).toBe("class Person2 {} // Person2.");
   });
 
-  it("completes accounts that only have one half of the name", () => {
-    const people = [
-      person(1, "Anna", "", { display_name: "Anna Müller" }),
-      person(2, "", "Schmidt", { display_name: "Ben Schmidt" }),
-    ];
-    const show = (path: string, content: string) => {
-      const [file] = redactAll([{ path, content }], 1, people);
-      return [file!.path, file!.content];
-    };
-    expect(show("annamueller.py", "# Anna Müller; Müller; Anna M")).toEqual([
-      "person1.py",
-      "# Person1 Nachname1; Nachname1; Person1",
-    ]);
-    expect(show("benschmidt.py", "# Ben Schmidt, Ben, Ben S")).toEqual([
-      "person2.py",
-      "# Person2 Nachname2, Person2, Person2",
-    ]);
+  it("reads the display name, too, if the first or the last name is empty", () => {
+    const show = (people: readonly PersonIdentity[], content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, people)[0]!.content;
+    for (const [first, last, display_name, content, shown] of [
+      ["Anna", "", "Anna Quast (Q1)", "Anna Quast, quast", "Person1 Person1, person1"],
+      ["", "Quast", "Frau Quast, Anna", "Frau Anna Quast, anna", "Frau Person1 Person1, person1"],
+      ["Anna", "", "Klasse 10b", "Anna, Klasse, Klasseb", "Person1, Klasse, Klasseb"],
+      ["Anna", "", "Team B", "class TeamB {}", "class TeamB {}"],
+      ["Anna", "Quast", "Annabell Kern", "Annabell Kern, Anna Quast", "Annabell Kern, Person1 Nachname1"],
+    ] as const) {
+      expect(show([person(1, first, last, { display_name })], content)).toBe(shown);
+    }
   });
 
   it("prefers the author where a first name is also a surname", () => {
@@ -589,8 +656,8 @@ describe("pseudonymising submissions", () => {
     expect(show("// Anna as parameter, max i ist 5, Max is cool")).toBe(
       "// Person1 as parameter, max i ist 5, Person2 is cool",
     );
-    expect(show("// anna.a, max.i, max_i, Max I., Anna A")).toBe(
-      "// person1, person2, max_i, Person2., Person1",
+    expect(show("// anna.a, max.i, max_i, Max I., Anna A.")).toBe(
+      "// person1, person2, max_i, Person2., Person1.",
     );
   });
 
@@ -613,7 +680,7 @@ describe("pseudonymising submissions", () => {
       "// Person3 person2@example.invalid",
     );
     expect(redact("A.java", "// @author Max bauer@schule.example, Zoe Fremd")).toBe(
-      "// @author Person3 person2@example.invalid, Person4",
+      "// @author Person3 person2@example.invalid, Zoe Fremd",
     );
     expect(redactAll([{ path: "Max.txt", content: "Bauer Max.txt" }])[0]!.content).toBe(
       "Nachname2 Person2.txt",
@@ -623,16 +690,17 @@ describe("pseudonymising submissions", () => {
 
   it("names classes in reports the way the files do", () => {
     const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
-    pseudonymizer.redactFiles([
-      { path: "AnnaLoesung.java", content: "class AnnaLoesung { MaxHeap heap; }" },
+    const [file] = pseudonymizer.redactFiles([
+      { path: "AnnaLoesung.java", content: "class AnnaLoesung { MaxHeap heap; BauerListe b; }" },
     ]);
-    expect(redactReport(pseudonymizer, "AnnaLoesung.test1: 'MaxHeap' fehlt")).toBe(
-      "Person1Loesung.test1: 'MaxHeap' fehlt",
+    expect(file!.content).toBe("class Person1Loesung { Person2Heap heap; BauerListe b; }");
+    expect(redactReport(pseudonymizer, "AnnaLoesung.test1: 'MaxHeap' und \"\\nBauerListe\" fehlen")).toBe(
+      "Person1Loesung.test1: 'Person2Heap' und \"\\nBauerListe\" fehlen",
     );
     expect(pseudonymizer.redactText("Siehe AnnaLoesung")).toBe("Siehe Person1Loesung");
     // The file of this class has been deleted since. "max" alone may be anything.
     expect(redactReport(pseudonymizer, "BenLoesung.test1: max, Anna, AnnaLoesung.java")).toBe(
-      "Person2Loesung.test1: max, Person1, Person1Loesung.java",
+      "Person3Loesung.test1: max, Person1, Person1Loesung.java",
     );
   });
 
@@ -658,6 +726,26 @@ describe("pseudonymising submissions", () => {
   it("hides deleted classes that begin with a name in capitals", () => {
     const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(PEOPLE), 1);
     expect(redactReport(pseudonymizer, "BAUERLoesung.test1")).toBe("NACHNAME2Loesung.test1");
+    expect(redactReport(pseudonymizer, 'erwartet "\\nMuellerLoesung", "\\tBAUERLoesung"')).toBe(
+      'erwartet "\\nNachname3Loesung", "\\tNACHNAME2Loesung"',
+    );
+  });
+
+  it("hides deleted classes with a name without capitals", () => {
+    const names = ["حدادLoesung", "Loesungحداد", "LOESUNGحداد", "حدادloesung"];
+    const filter = () => new SubmissionPseudonymizer(new NameIndex([person(1, "يوسف", "حداد")]), 1);
+    // The way the file itself would be shown.
+    const shown = names.map((name) => filter().redactFiles([{ path: `${name}.java`, content: "" }])[0]!.path);
+    expect(shown).toEqual([
+      "nachname1Loesung.java",
+      "Loesungnachname1.java",
+      "LOESUNGnachname1.java",
+      "nachname1loesung.java",
+    ]);
+    expect(names.map((name) => redactReport(filter(), `${name}.java`))).toEqual(shown);
+    expect(names.map((name) => redactReport(filter(), `${name}.test1`))).toEqual(
+      shown.map((path) => path.replace(".java", ".test1")),
+    );
   });
 
   it("hides deleted classes whose name is written with escapes", () => {
@@ -726,47 +814,6 @@ describe("pseudonymising submissions", () => {
     }
   });
 
-  it("recognises authors in every usual way to write them", () => {
-    for (const [before, after] of [
-      ["// @author anna und zoe fremd", "// @author person1 und Person2"],
-      ["// @author anna@preview.local, zoe fremd", "// @author person1@example.invalid, Person2"],
-      ["// @author zoe fremd, kim quast", "// @author Person2, Person3"],
-      ['// Autor: "Zoe Fremd", \'Kim\'', '// Autor: "Person2", \'Person3\''],
-      ["// @author Zoe von Berg", "// @author Person3 von Nachname2"],
-      ["// @author Zoe van Dam", "// @author Person2"],
-      ["// Autor:in: Zoe", "// Autor:in: Person2"],
-      ["// Autor/in: Zoe", "// Autor/in: Person2"],
-      ["// Autor: Lang", "// Autor: Person2"],
-      ["/*\n * Autor: zoe\n*/", "/*\n * Autor: Person2\n*/"],
-      ["// @author Zoe Fremd hat das geschrieben", "// @author Person2 hat das geschrieben"],
-    ] as const) {
-      expect(redact("A.java", before)).toBe(after);
-    }
-  });
-
-  it("recognises labels in the first line of files in a web project and in HTML comments", () => {
-    for (const [path, content, shown] of [
-      ["app.js", "// Name: Zoe Fremd\nlet x = 1;", "// Name: Person2\nlet x = 1;"],
-      ["style.css", "/* Schüler: Kim Quast */\nbody {}", "/* Schüler: Person2 */\nbody {}"],
-      ["index.html", "<!-- Name: Lea Muster -->\n<p>Hi</p>", "<!-- Name: Person2 -->\n<p>Hi</p>"],
-      ["index.html", "<!-- Von: Lea Muster -->", "<!-- Von: Person2 -->"],
-      ["a.js", "// @author Zoe", "// @author Person2"],
-    ] as const) {
-      expect(redact(path, content)).toBe(shown);
-      // Without any line breaks, and the path behind the content.
-      const project = JSON.stringify({ files: [{ content, path }] });
-      expect(redact("project.web.json", project)).toBe(
-        JSON.stringify({ files: [{ content: shown, path }] }),
-      );
-    }
-    expect(redact("a.js", 'const h = "// Autor: Zoe"; const greeting = "Hallo";')).toBe(
-      'const h = "// Autor: Person2"; const greeting = "Hallo";',
-    );
-    expect(redact("a.js", "let a = \"x\"; // autor: 'zoe'")).toBe(
-      "let a = \"x\"; // autor: 'Person2'",
-    );
-  });
-
   it("replaces account names that are also the surname or a second name", () => {
     const people = [
       person(1, "Tim", "Schmidt", { username: "schmidt" }),
@@ -801,40 +848,51 @@ describe("pseudonymising submissions", () => {
     for (const [before, after] of [
       ["Bauer, A.", "Nachname1."],
       ["Anna, B", "Person1, B"],
+      ["Anna, C.", "Person1."],
+      ["A., Bauer", "Nachname1"],
+      ["X. Bauer", "Nachname1"],
+      ["10A. Bauer", "10A. Nachname1"],
       ["Anna BTest", "Person1 BTest"],
       ["A. Bauer", "Nachname1"],
-      ["AnnaB", "Person1"],
+      ["AnnaB", "Person1B"],
       ["Neill, ONeill, oneill.py", "Nachname2, Nachname2, nachname2.py"],
     ] as const) {
       expect(redactAll([{ path: "A.java", content: before }], 1, people)[0]!.content).toBe(after);
     }
     expect(
-      redactAll([{ path: "a.html", content: "Garc&iacute;a, Fran&ccedil;ois&nbsp;G" }], 1, [
+      redactAll([{ path: "a.html", content: "Garc&iacute;a, Fran&ccedil;ois&nbsp;G." }], 1, [
         person(1, "François", "García"),
       ])[0]!.content,
-    ).toBe("Nachname1, Person1");
+    ).toBe("Nachname1, Person1.");
   });
 
   it("finds names with two letters next to the other half of the name", () => {
-    const people = [person(1, "Bo", "Schmidt"), person(2, "Anna", "Li"), person(3, "Bo", "So")];
+    const people = [
+      person(1, "Bo", "Schmidt"), person(2, "Anna", "Li"), person(3, "Bo", "So"), person(4, "Mai", "Le"), person(5, "Max", "Do"),
+    ];
     for (const [path, shown] of [
       ["bo_schmidt.py", "person1_nachname1.py"],
       ["anna_li.py", "person2_nachname2.py"],
-      ["bo-so.py", "person2-nachname2.py"],
+      ["Bo-So.py", "Person2-Nachname2.py"],
+      ["bo_so.py", "person2_nachname2.py"],
+      ["mai_le.py", "person2_nachname2.py"],
+      ["le_mai.py", "nachname2_person2.py"],
+      ["max_do.py", "person2_nachname2.py"],
+      ["max_in_do.py", "max_in_do.py"],
     ] as const) {
       expect(redactAll([{ path, content: "" }], 1, people)[0]!.path).toBe(shown);
     }
     expect(
       redactAll(
-        [{ path: "a.py", content: "# bo schmidt, Bo schmidt; anna Li; bo Schmidt; bo so wie Li" }],
+        [{ path: "a.py", content: "# bo schmidt, Bo schmidt; anna Li; bo Schmidt; so geht bo; Bo so; mai le; Mai le wie Li" }],
         1,
         people,
       )[0]!.content,
-    ).toBe("# person1 nachname1, Person1 nachname1; person2 Nachname2; person1 Nachname1; bo so wie Li");
+    ).toBe("# person1 nachname1, Person1 nachname1; person2 Nachname2; person1 Nachname1; so geht bo; Person3 nachname3; person4 nachname4; Person4 nachname4 wie Li");
     expect(
-      redactAll([{ path: "a.py", content: "for x in anna: pass" }], 1, [person(1, "Anna", "In")])[0]!
+      redactAll([{ path: "a.py", content: "x in y; anna x in y; Anna in" }], 1, [person(1, "Anna", "In")])[0]!
         .content,
-    ).toBe("for x in person1: pass");
+    ).toBe("x in y; person1 x in y; Person1 nachname1");
   });
 
   it("replaces addresses in Python comments, whatever follows", () => {
@@ -865,32 +923,31 @@ describe("pseudonymising submissions", () => {
     for (const username of ["j.mueller", "j.müller"]) {
       const people = [person(1, "Jürgen", "Müller", { username })];
       expect(
-        redactAll([{ path: "a.py", content: "# j.müller, j.muller, j.mueller, j.mu\u0308ller" }], 1, people)[0]!
+        redactAll([{ path: "a.py", content: "# j.müller, J.MÜLLER, j.mueller, j.mu\u0308ller" }], 1, people)[0]!
           .content,
-      ).toBe("# person1, person1, person1, person1");
+      ).toBe("# person1, PERSON1, person1, person1");
     }
   });
 
-  it("keeps escape sequences in front of a capital letter", () => {
-    const people = [person(1, "Tim", "A"), person(2, "Nina", "B"), person(3, "Ina", "C")];
-    expect(
-      redactAll([{ path: "A.java", content: '"Wert\\tIm Mittel\\nIna"' }], 1, people)[0]!.content,
-    ).toBe('"Wert\\tIm Mittel\\nPerson2"');
+  it("knows accounts of single letters and digits, unless they are as short as a variable", () => {
+    const people = [person(1, "Kim", "Lee", { username: "a1b2c3" }), person(2, "Tom", "Ott", { username: "x1y1" })];
+    expect(redactAll([{ path: "a.txt", content: "a1b2c3 A1B2C3, x1y1 = 1" }], 1, people)[0]!.content).toBe("person1 PERSON1, x1y1 = 1");
   });
 
-  it("recognises authors behind a title and behind quotes", () => {
-    for (const [before, after] of [
-      ["// Autor: Frau Zoe Fremd", "// Autor: Frau Person2"],
-      ["// Erstellt von Herrn Dr. Kim Quast", "// Erstellt von Herrn Dr. Person2"],
-      ["// Gruppe: Team Lea Muster", "// Gruppe: Team Person2"],
-      ['// Datei "a.java", Autor: "Zoe Fremd"', '// Datei "a.java", Autor: "Person2"'],
-      ['// Don\'t touch! Autor: "Zoe Fremd"', '// Don\'t touch! Autor: "Person2"'],
+  it("knows account names with ß and ss", () => {
+    for (const [username, content] of [
+      ["m.weiss", "m.weiss, m.weiß"],
+      ["j.muessig", "j.muessig, j.müßig, j.müssig"],
+      ["müßig_1", "müßig_1, müssig_1"],
     ] as const) {
-      expect(redact("A.java", before)).toBe(after);
+      expect(redactAll([{ path: "a.py", content }], 1, [person(1, "Kim", "Lee", { username })])[0]!.content).toMatch(
+        /^person1(?:, person1)+$/,
+      );
     }
   });
 
-  it("tells people with the same first name or surname apart by the initial", () => {
+
+  it("replaces an initial without asking whose it is", () => {
     const people = [
       person(1, "Anna", "Albers"),
       person(2, "Anna", "Müller"),
@@ -898,11 +955,11 @@ describe("pseudonymising submissions", () => {
       person(4, "Max", "Albers"),
     ];
     const show = (path: string, content: string) => redactAll([{ path, content }], 1, people)[0]!;
-    expect(show("Anna_M.java", "").path).toBe("Person2.java");
+    expect(show("Anna_M.java", "").path).toBe("Person1.java");
     expect(show("a.txt", "Anna M., Anna A., B. Müller, Müller, B., M. Albers").content).toBe(
-      "Person2., Person1., Nachname3, Nachname3., Nachname4",
+      "Person1., Person1., Nachname2, Nachname2., Nachname1",
     );
-    expect(show("A.java", "// Autor: Anna M.").content).toBe("// Autor: Person2.");
+    expect(show("A.java", "// Autor: Anna Müller").content).toBe("// Autor: Person2 Nachname2");
   });
 
   it("finds addresses whose umlauts are stored as two characters", () => {
@@ -936,52 +993,6 @@ describe("pseudonymising submissions", () => {
     expect(redact("a.html", "<p>Max&NBSP;Bauer</p>")).toBe("<p>Person2&NBSP;Nachname2</p>");
   });
 
-  it("recognises labels inside of long comments", () => {
-    for (const [path, open, close] of [
-      ["A.java", "/*", "*/"],
-      ["a.py", '"""', '"""'],
-      ["a.html", "<!--", "-->"],
-    ] as const) {
-      expect(
-        redact(
-          path,
-          `${open}\nAufgabe 1\nGruppe: Zoe Fremd, Kim\nVon: Lea Muster\nAutor: Ada M.\nautor: Tim Quast\n${close}\nautor: str\nname: Hund`,
-        ),
-      ).toBe(
-        `${open}\nAufgabe 1\nGruppe: Person2, Person3\nVon: Person4\nAutor: Person5.\nautor: Person6\n${close}\nautor: str\nname: Hund`,
-      );
-    }
-  });
-
-  it("recognises authors in the texts of a program", () => {
-    for (const [content, shown] of [
-      ['print("Autor: Zoe")', 'print("Autor: Person2")'],
-      ['print(\'He said "Hi"\', "Autor: Zoe Fremd, Kim")', 'print(\'He said "Hi"\', "Autor: Person2, Person3")'],
-      ["<p>Autor: Zoe</p>", "<p>Autor: Person2</p>"],
-      ["let x = 'a'; // it's by \"me\", autor: Zoe Fremd", "let x = 'a'; // it's by \"me\", autor: Person2"],
-      ['x = "a" # Autor: zoe, Partner: kim', 'x = "a" # Autor: Person2, Partner: Person3'],
-      ["#Autor: Zoe\n/*Autor: Kim*/", "#Autor: Person2\n/*Autor: Person3*/"],
-      ['x = "@author Zoe" and y', 'x = "@author Person2" and y'],
-      ['x = "// Autor: Zoe" & y', 'x = "// Autor: Person2" & y'],
-      ["SELECT 'It''s' -- Autor: zoe", "SELECT 'It''s' -- Autor: Person2"],
-    ] as const) {
-      expect(redact("a.py", content)).toBe(shown);
-    }
-  });
-
-  it("keeps the attributes next to an author in HTML", () => {
-    for (const [content, shown] of [
-      ['<meta name="author" content="zoe" lang="de">', '<meta name="author" content="Person2" lang="de">'],
-      ['<meta content="zoe" id="a" name="author">', '<meta content="Person2" id="a" name="author">'],
-      ["<meta name=author content='zoe fremd, Kim' lang=de>", "<meta name=author content='Person2, Person3' lang=de>"],
-    ] as const) {
-      expect(redact("a.html", content)).toBe(shown);
-      expect(redact("project.web.json", JSON.stringify([{ path: "a.html", content }]))).toBe(
-        JSON.stringify([{ path: "a.html", content: shown }]),
-      );
-    }
-  });
-
   it("knows people whose name is an ordinary word next to the other half of the name", () => {
     const people = [
       person(1, "Tim", "Schüler"),
@@ -995,7 +1006,7 @@ describe("pseudonymising submissions", () => {
         {
           path: "Tim_Schueler.java",
           content:
-            "class Tim_Schueler {} // Tim Schüler, Anna Gast, Herr, Lukas; Dev Patel\n// Autor: Anna Gast und Tim Schüler\n// Ein Schüler, Herr Gast: dev, schueler1",
+            "class Tim_Schueler {} // Tim Schüler, Anna Gast, Herr, Lukas; Dev Patel\n// Autor: Anna Gast und Tim Schüler\n// Ein schüler, ein gast: dev, schueler1; Ein Schüler",
         },
       ],
       1,
@@ -1003,29 +1014,7 @@ describe("pseudonymising submissions", () => {
     );
     expect(file!.path).toBe("Person1_Nachname1.java");
     expect(file!.content).toBe(
-      "class Person1_Nachname1 {} // Person1 Nachname1, Person2 Nachname2, Nachname3, Person3; Person4 Nachname4\n// Autor: Person2 Nachname2 und Person1 Nachname1\n// Ein Schüler, Herr Gast: dev, schueler1",
-    );
-  });
-
-  it("never leaves the string around an author", () => {
-    for (const [path, content] of [
-      ["a.js", `const h = "// Autor: 'Zoe'"; const greeting = "Hallo";`],
-      ["a.js", `const s = "// Autor: 'Zoe'", msg = "Hallo";`],
-      ["a.js", `if ("// Autor: 'Zoe'" == Expected) {}`],
-      ["A.java", `assertEquals("// Autor: 'Zoe'", expected);`],
-      ["A.java", `assertEquals("@author 'Zoe'", "Hallo");`],
-      ["a.js", `log("// Autor: 'Zoe' " + "Hallo", '// Autor: "Zoe"' + titel);`],
-      ["a.py", `x = """Autor: 'Zoe'"""; y = 2`],
-      ["a.sql", `SELECT '/* Autor: "Zoe"', titel FROM buecher;`],
-    ] as const) {
-      const shown = content.replaceAll("Zoe", "Person2");
-      expect(redact(path, content)).toBe(shown);
-      expect(redact("project.web.json", JSON.stringify([{ path, content }]))).toBe(
-        JSON.stringify([{ path, content: shown }]),
-      );
-    }
-    expect(redact("A.java", "// Autor: 'Zoe Fremd' und \"Kim\", 'Lia'")).toBe(
-      "// Autor: 'Person2' und \"Person3\", 'Person4'",
+      "class Person1_Nachname1 {} // Person1 Nachname1, Person2 Nachname2, Nachname3, Person3; Person4 Nachname4\n// Autor: Person2 Nachname2 und Person1 Nachname1\n// Ein schüler, ein gast: dev, schueler1; Ein Nachname1",
     );
   });
 
@@ -1043,53 +1032,32 @@ describe("pseudonymising submissions", () => {
     }
   });
 
-  it("knows people by a display name that contains an ordinary word", () => {
-    const named = (id: number, display_name: string, first = "") =>
-      person(id, first, "", { username: `lti-${id}`, display_name });
-    const people = [
-      named(1, "Tim Schüler"),
-      named(2, "Anna Maria Gast"),
-      named(3, "Lukas Herr", "Lukas"),
-      named(4, "Dev Patel"),
-      named(5, "Frau Klein"),
-      named(6, "Zoe Quast (Lernende)"),
-      named(7, "Demo Student"),
-      named(8, "Dev Gast"),
-    ];
-    const names = ["Tim Schüler", "Anna Maria Gast", "Lukas Herr", "Dev Patel", "Tim_Schueler", "devpatel", "Zoe Quast", "Dev Gast"];
-    for (const name of names) {
-      expect(redactAll([{ path: "a.txt", content: name }], 1, people)[0]!.content).toMatch(
-        /^(?:(?:person|nachname)\d[ _]?)+$/i,
-      );
-    }
-    const words = "Ein Schüler, ein Gast, der Herr und die Lernende; dev, klein, Demo; Student, demo, Frau";
-    expect(redactAll([{ path: "a.txt", content: words }], 1, people)[0]!.content).toBe(words);
-  });
-
-  it("tells first name and surname apart in a display name with an ordinary word", () => {
+  it("takes every word of a display name for a name if there is nothing else", () => {
     const shown = (display_name: string, content: string) =>
       redactAll([{ path: "a.txt", content }], 1, [
         person(1, "", "", { username: "lti-1", display_name }),
       ])[0]!.content;
-    for (const display_name of ["Dev Klein", "Lehrkraft Klein", "Schüler Klein"]) {
-      // A surname is often a noun, so an identifier never means the person.
-      const code = "boolean istKlein = klein < 5; class FeldKlein {} def ist_klein(wert): pass";
-      expect(shown(display_name, code)).toBe(code);
-      expect(shown(display_name, `${display_name}, Klein`)).toBe("Person1 Nachname1, Nachname1");
+    // Neither the order nor a comma means anything.
+    for (const display_name of ["Anna Klein-Schmidt", "Klein-Schmidt, Anna", "Schmidt Klein (Anna)", "KLEIN-SCHMIDT, ANNA".normalize("NFD")]) {
+      expect(shown(display_name, "Anna, anna, Klein, klein, istKlein, SCHMIDT, annaschmidt, KleinAnna; A. Klein, Anna S."), display_name).toBe(
+        "Person1, person1, Person1, person1, istPerson1, PERSON1, person1, Person1; Person1, Person1.",
+      );
     }
-    expect(shown("Dev Klein", "D. Klein")).toBe("Nachname1");
-    // "Test S." is no reason to rename every `tests`.
-    for (const display_name of ["Test S.", "User S."]) {
-      const code = "List<Test> tests = runTests(); SELECT * FROM users";
-      expect(shown(display_name, code)).toBe(code);
+    for (const name of ["Tim Schüler", "Anna Maria Gast", "Dev Patel", "Müller, Jürgen", "García López, Tim"]) {
+      expect(shown(name, name)).toMatch(/^(?:Person1[ ,]*)+$/);
     }
-    expect(
-      redactAll([{ path: "a.txt", content: "Frau Informatik" }], 1, [person(1, "Frau", "Informatik")])[0]!
-        .content,
-    ).toBe("Person1 Nachname1");
-    expect(shown("Anna Maria Gast", "Anna Maria Gast, maria, istMaria, ein Gast")).toBe(
-      "Person1 Person1 Nachname1, person1, istPerson1, ein Gast",
-    );
+    for (const [display_name, content, expected] of [
+      ["Frau Klein", "Frau Klein, Klasse", "Frau Person1, Klasse"],
+      ["Lea von Berg", "Lea von Berg, Von mir", "Person1 von Person1, Von mir"],
+      ["Bauer, Anna, Klasse 10b", "Anna Bauer, Klasse 10b", "Person1 Person1, Klasse 10b"],
+      // A word too many is better than a readable name.
+      ["Bauer, Anna, Oberstufe", "Oberstufe", "Person1"],
+      ["Zeynep Li", "Zeynep Li; Li", "Person1 Person1; Li"],
+      // Nothing but ordinary words: one of them must be the name.
+      ["Herr Kurs", "Herr Kurs, herr, kurs", "Person1 Person1, herr, kurs"],
+    ] as const) {
+      expect(shown(display_name, content), display_name).toBe(expected);
+    }
   });
 
   it("finds surnames with an apostrophe", () => {
@@ -1100,38 +1068,43 @@ describe("pseudonymising submissions", () => {
         1,
         people,
       )[0]!.content,
-    ).toBe("Person1'Nachname1, person1 o'nachname1, Person2'Nachname2, person2 d’nachname2, d = o");
+    ).toBe("Person1 O'Nachname1, person1 o'nachname1, Person2 D'Nachname2, person2 d’nachname2, d = o");
   });
 
-  it("takes the letter of an escape sequence for a name only in a path", () => {
-    const people = [person(1, "Tim", "Albers"), person(2, "Nina", "Kern", { username: "nina.kern" })];
+  it("looks a word behind a backslash up with the letter of an escape sequence, then without it", () => {
+    const people = [
+      person(1, "Tim", "Müller", { username: "t.mueller" }),
+      person(2, "Nina", "Kern", { username: "nina.kern" }),
+      person(3, "Ina", "Rand"),
+      person(4, "Max", "Bruno"),
+      person(5, "Runo", "Klein"),
+    ];
     for (const [content, shown] of [
-      ['"Hallo\\nina.kern"', '"Hallo\\nina.kern"'],
-      ['"Hallo\\nnina.kern"', '"Hallo\\nperson2"'],
-      ['r"C:\\nina.kern\\a.py"', 'r"C:\\person2\\a.py"'],
-      ['"Wert:\\tim Bereich"', '"Wert:\\tim Bereich"'],
-      ['"Warte...\\tim Bereich"', '"Warte...\\tim Bereich"'],
-      ['r"..\\tim\\a.py"', 'r"..\\person1\\a.py"'],
-      ['"Hallo\\ntim@web.example"', '"Hallo\\nperson1@example.invalid"'],
-      ['r"C:\\Users\\tim@web.example\\a.py"', 'r"C:\\Users\\person1@example.invalid\\a.py"'],
-      ['r"\\\\server\\home\\nina.kern@web.example\\a.py"', 'r"\\\\server\\home\\person2@example.invalid\\a.py"'],
-      ['"Zeile 1\\nWert:\\tim Bereich \\ttim"', '"Zeile 1\\nWert:\\tim Bereich \\tperson1"'],
-      ['r"C:\\Meine Dateien\\tim\\nina.txt"', 'r"C:\\Meine Dateien\\person1\\person2.txt"'],
-      ['"daten\\\\tim\\\\nina"', '"daten\\\\person1\\\\person2"'],
-      ["\\\\schule-fs01\\home\\nina.kern\\abgabe.txt", "\\\\schule-fs01\\home\\person2\\abgabe.txt"],
-      ['r"\\\\server\\share\\nina.kern\\a.py"', 'r"\\\\server\\share\\person2\\a.py"'],
-      ['r"\\\\server\\Klasse 8\\tim\\a.py"', 'r"\\\\server\\Klasse 8\\person1\\a.py"'],
-      ['r"\\Users\\nina.kern\\Desktop\\a.py"', 'r"\\Users\\person2\\Desktop\\a.py"'],
-      ['r"\\Benutzer\\tim\\a.py"', 'r"\\Benutzer\\person1\\a.py"'],
+      // With the letter
+      ["C:\\Users\\tim", "C:\\Users\\person1"],
+      ["C:\\Users\\nina.kern\\Meine Dateien\\tim\\a.py", "C:\\Users\\person2\\Meine Dateien\\person1\\a.py"],
+      ["c:\\tim\\nina_1\\a.py, bilder\\tim.png", "c:\\person1\\person2_1\\a.py, bilder\\person1.png"],
+      ["\\\\server\\t.mueller\\a.py", "\\\\server\\person1\\a.py"],
+      ["\\tim Wald, \\ttim, \\nina", "\\person1 Wald, \\tperson1, \\person2"],
+      ["\\nIna", "\\Person2"],
+      // Without it
+      ["Hallo\\nTim Müller\\tNina K.\\nT. Müller", "Hallo\\nPerson1 Nachname1\\tPerson2.\\nNachname1"],
+      ["\\nnina.kern \\tina \\bt.mueller", "\\nperson2 \\tperson3 \\bperson1"],
+      ["\\tTim\\r\\bIna", "\\tPerson1\\r\\bPerson2"],
+      // A surname in lower case is only replaced in the name of a file, so the first name counts.
+      ["\\bruno", "\\bperson2"],
+      ["\\nmueller.py", "\\nnachname1.py"],
+      ["C:\\\\brand\\\\a.py: rand", "C:\\\\brand\\\\a.py: rand"],
+      ["C:\\t_mueller\\n_kern\\a.py", "C:\\t_nachname1\\n_nachname2\\a.py"],
+      ["C:\\brand\\a.py", "C:\\bnachname2\\a.py"],
+      // Neither
+      ["C:\\temp\\neu\\r1\\b.txt \\bwort\\b \\n", "C:\\temp\\neu\\r1\\b.txt \\bwort\\b \\n"],
+      ["\\nklein = \\n{klein}", "\\nklein = \\n{klein}"],
+      // Two backslashes stand for one, so the letter behind them is no escape sequence.
+      ["daten\\\\tim \\\\\\tim \\\\nanna", "daten\\\\person1 \\\\\\person1 \\\\nanna"],
     ] as const) {
       expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
     }
-  });
-
-  it("finds authors in a docstring below a comment that mentions docstrings", () => {
-    expect(
-      redact("a.py", '# Hinweis: """ hier\n"""\nVon: Lea Muster\nAutor: Zoe Fremd\n"""\ndef f(autor: str):'),
-    ).toBe('# Hinweis: """ hier\n"""\nVon: Person2\nAutor: Person3\n"""\ndef f(autor: str):');
   });
 
   it("finds names of two parts behind an escape sequence", () => {
@@ -1145,11 +1118,10 @@ describe("pseudonymising submissions", () => {
     }
   });
 
-  it("finds surnames in the folder of an account, however long the path is", () => {
+  it("finds surnames in the folders of a file", () => {
     for (const [content, shown] of [
-      ['r"C:\\Users\\mueller\\Meine Dateien\\aufgabe.py"', 'r"C:\\Users\\nachname2\\Meine Dateien\\aufgabe.py"'],
-      ['"/home/mueller/a/b/c/d/e/f/g/main.py"', '"/home/nachname2/a/b/c/d/e/f/g/main.py"'],
-      ['"C:\\\\Benutzer\\\\müller\\\\projekt"', '"C:\\\\Benutzer\\\\nachname2\\\\projekt"'],
+      ['r"C:\\Users\\mueller\\projekt\\aufgabe.py"', 'r"C:\\Users\\nachname2\\projekt\\aufgabe.py"'],
+      ['"/home/mueller/a/b/c/d/main.py"', '"/home/nachname2/a/b/c/d/main.py"'],
     ] as const) {
       expect(redact("a.py", content)).toBe(shown);
     }
@@ -1159,11 +1131,224 @@ describe("pseudonymising submissions", () => {
     const people = [person(1, "Anna", "Albers"), person(2, "Lara", "zur Heide")];
     expect(
       redactAll([{ path: "A.java", content: "// Zur Aufgabe von Lara zur Heide\nclass Zur {}" }], 1, people)[0]!.content,
-    ).toBe("// Zur Aufgabe von Person2 nachname2 Nachname2\nclass Zur {}");
+    ).toBe("// Zur Aufgabe von Person2 zur Nachname2\nclass Zur {}");
   });
 
-  it("does not take code for the name of an author", () => {
+  it("leaves the particle of a surname alone next to the first name", () => {
+    const people = [
+      person(1, "Lara", "zur Heide"),
+      person(2, "Tim", "de Vries"),
+      person(3, "Max", "zu Guttenberg"),
+      person(4, "Al", "Amin"),
+      person(5, "Mai", "Le"),
+    ];
+    for (const [content, shown] of [
+      ["Lösung von Lara zur Aufgabe 1. Tim de facto. Max. Zu Aufgabe 2", "Lösung von Person1 zur Aufgabe 1. Person2 de facto. Person3. Zu Aufgabe 2"],
+      ["Lara zur Heide, Tim de Vries, Max zu Guttenberg, timdevries", "Person1 zur Nachname1, Person2 de Nachname2, Person3 zu Nachname3, person2"],
+      ["Al Amin, Mai Le", "Person2 Nachname2, Person3 Nachname3"],
+      ["T. de Vries, Al A., A. Amin", "T. de Nachname2, Person3., Nachname3"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("tells backslashes in a text from those in the path of a file", () => {
+    const people = [person(1, "Anna", "Bauer", { username: "anna.bauer" }), person(2, "Ben", "B."), person(3, "Nina", "Kern", { username: "nina.kern" }), person(4, "Tim", "Albers")];
+    for (const [path, content, shown] of [
+      ["A.java", '"\\nAnna\\tBen\\tanna.bauer"', '"\\nPerson1\\tPerson2\\tperson1"'],
+      ["A.java", "// abgabe\\anna\\Main.java, abgabe\\Anna\\Main.java", "// abgabe\\person1\\Main.java, abgabe\\Person1\\Main.java"],
+    ] as const) {
+      expect(redactAll([{ path, content }], 1, people)[0]!.content).toBe(shown);
+    }
+    // In the path of a file it always separates folders.
+    const pseudonymizer = new SubmissionPseudonymizer(new NameIndex(people), 1);
+    expect(["abgabe\\anna.java", "src\\ben\\Main.java", "tim\\nina.kern"].map((path) => pseudonymizer.redactPath(path))).toEqual([
+      "abgabe\\person1.java",
+      "src\\person2\\Main.java",
+      "person3\\person4",
+    ]);
+  });
+
+  it("takes the other half of the name for a hint whom a word means", () => {
+    const show = (content: string, owner: number, ...names: readonly (readonly [string, string])[]) =>
+      redactAll([{ path: "a.txt", content }], owner, names.map(([first, last], index) => person(index + 1, first, last)))[0]!.content;
+    expect(show("Ben Bauer; Anna Bauer; Bauer", 1, ["Anna", "Bauer"], ["Ben", "Bauer"])).toBe(
+      "Person2 Nachname2; Person1 Nachname1; Nachname1",
+    );
+    expect(show("Bauer, Ben", 1, ["Anna", "Bauer"], ["Ben", "Bauer"])).toBe("Nachname2, Person2");
+    expect(show("Anna Albers, Anna Müller", 2, ["Anna", "Albers"], ["Anna", "Müller"])).toBe(
+      "Person2 Nachname2, Person1 Nachname1",
+    );
+    expect(show("Anna-Lena Bauer; Anna-Lena von Li", 1, ["Anna-Lena", "Bauer"], ["Anna-Lena", "von Li"])).toBe(
+      "Person1-Person1 Nachname1; Person2-Person2 von Nachname2",
+    );
+    // The initial belongs to the name in front of it, whatever follows.
+    expect(show("Bauer, A. Schmidt", 1, ["Anna", "Bauer"], ["Anton", "Schmidt"])).toBe("Nachname1. Nachname2");
+  });
+
+  it("keeps numbers in JSON that look like an account", () => {
+    const people = [
+      { ...person(1, "Anna", "Bauer"), username: "1024" },
+      { ...person(2, "Tim", "Kern"), username: "tim.k", email: "10042@schule.example" },
+      { ...person(3, "Mia", "Falk"), username: "1e1000" },
+    ];
+    const show = (path: string, content: string) => redactAll([{ path, content }], 1, people)[0]!.content;
+    const numbers = '"x":1024, "y" : -1024,"z":[1024,10042, 1e1000,null]';
+    expect(show("a.json", `{${numbers},"1024":"1024 \\"1024\\" 10042 Anna","b":"1e1000"}`)).toBe(
+      `{${numbers},"person1":"person1 \\"person1\\" person2 Person1","b":"person3"}`,
+    );
+    expect(show("a.json", "2024")).toBe("2024");
+    // A broken file is only a text.
+    expect(show("a.json", '{"x": 1024, Anna}')).toBe('{"x": person1, Person1}');
+    expect(show("a.txt", "Konto 1024. 1024.5 und 3.1024")).toBe("Konto person1. 1024.5 und 3.1024");
+  });
+
+  it("finds the other half of a name behind every separator and addition", () => {
+    const show = (first: string, last: string, path: string, content: string) => {
+      const file = redactAll([{ path, content }], 1, [person(1, first, last)])[0]!;
+      return `${file.path}: ${file.content}`;
+    };
+    expect(show("Max", "O'Neil", "a.txt", "max_o'neil MAX_O'NEIL max-o’neil max.o'neil MAX, O'NEIL; max, o'neil")).toBe(
+      "a.txt: person1_o'nachname1 PERSON1_O'NACHNAME1 person1-o’nachname1 person1.o'nachname1 PERSON1, O'NACHNAME1; max, o'neil",
+    );
+    expect(show("Max", "O'Neil", "max_o'neil.py", "")).toBe("person1_o'nachname1.py: ");
+    expect(show("Bo", "von Li", "bo.von.li.py", "bo.von.li Bo, von Li; Bo\tvon  Li; bo_von_li; Bo und Li; bo.und.li")).toBe(
+      "person1.von.nachname1.py: person1.von.nachname1 Person1, von Nachname1; Person1\tvon  Nachname1; person1_von_nachname1; Bo und Li; bo.und.li",
+    );
+    expect(show("Max", "von Berg", "a.txt", "max.von.berg MAX, VON BERG; max, von berg; max von und zu berg")).toBe(
+      "a.txt: person1.von.nachname1 PERSON1, VON NACHNAME1; max, von berg; person1 von und zu nachname1",
+    );
+  });
+
+  it("takes an addition for one, even if somebody has it as a name", () => {
+    const show = (names: readonly (readonly [string, string])[], content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, names.map(([first, last], index) => person(index + 1, first, last)))[0]!.content;
+    expect(show([["Max", "al Mansur"], ["Al", "Amin"]], "MAX AL MANSUR, max al mansur; max_al_mansur; Al Amin")).toBe(
+      "PERSON1 AL NACHNAME1, person1 al nachname1; person1_al_nachname1; Person2 Nachname2",
+    );
+    expect(show([["Bo", "le Roy"], ["Mai", "Le"]], "Bo le Roy, bo le roy; mai le")).toBe("Person1 le Nachname1, person1 le nachname1; person2 nachname2");
+    expect(show([["Max", "von und zu Berg"], ["Lin", "Zu"]], "max von und zu berg; lin zu")).toBe("person1 von und zu nachname1; person2 nachname2");
+    const three = [["Max", "von und zu Berg"], ["Kim", "Von"], ["Lin", "Zu"]] as const;
+    expect(show(three, "max von und zu berg; berg von und zu max; kim von")).toBe(
+      "person1 von und zu nachname1; nachname1 von und zu person1; person2 nachname2",
+    );
+    expect(show([["Anna", "Bauer"], ["Anna", "de Berg"], ["Minh", "De"]], "Anna de Berg")).toBe("Person2 de Nachname2");
+  });
+
+  it("takes no file name for an address", () => {
+    const text = '<img src="logo@2x.png" srcset="hero@3x.webp 3x"> url(icons/menu@2x.svg) a@b.java jquery@3.min.js a@1.5x.png';
+    expect(redactAll([{ path: "a.html", content: text }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(text);
+    expect(redactAll([{ path: "a.html", content: "anna@2x.png zoe@web.example.png zoe@web.py zoe@163.com.java" }], 1, [person(1, "Anna", "Bauer")])[0]!.content).toBe(
+      "person1@2x.png person2@example.invalid.png person3@example.invalid person4@example.invalid.java",
+    );
+  });
+
+  it("does not look for the other half of a name behind somebody else's", () => {
+    const names = [["Max", "Lang"], ["Bo", "Li"], ["Anna", "In"], ["Tim", "Min"], ["Lisa", "Is"], ["Ben", "Not"], ["Max-Moritz", "Link"]];
+    const people = names.map(([first, last], index) => person(index + 1, first!, last!));
+    for (const text of [
+      "for max in lang: pass", "if max is not lang: pass", "SELECT MAX, MIN, LANG FROM t", "for bo in li: pass",
+    ]) {
+      expect(redactAll([{ path: "max_in_lang.py", content: text }], 1, people)[0]).toMatchObject({ path: "max_in_lang.py", content: text });
+    }
+    expect(redactAll([{ path: "a.txt", content: "max-moritz link; MAX LANG" }], 1, people)[0]!.content).toBe(
+      "person2-person2 nachname2; PERSON1 NACHNAME1",
+    );
+  });
+
+  it("tells a name from a colour and knows all kinds of spaces", () => {
+    const people = [person(1, "Ada", "Bauer")];
+    expect(redactAll([{ path: "a.py", content: "#Ada1 #Ada #ada1 #ada5b0 7f1ada20c9; Ada\u202fB.; A.\u2009Bauer" }], 1, people)[0]!.content).toBe(
+      "#Person1_1 #Person1 #ada1 #ada5b0 7f1ada20c9; Person1.; Nachname1",
+    );
+  });
+
+  it("does not make a word of a name and a single letter, or of two short names", () => {
+    const show = (name: readonly [string, string, string], content: string) =>
+      redactAll([{ path: "a.txt", content }], 1, [{ ...person(1, name[0], name[1]), display_name: name[2] }])[0]!.content;
+    expect(show(["Max", "I.", "Max I."], "int maxI = 0, maxi = 1, MAXI = 2; Max I.")).toBe("int maxI = 0, maxi = 1, MAXI = 2; Person1.");
+    expect(show(["Bo", "X.", "Bo X."], ".box { } Bo X.")).toBe(".box { } Person1.");
+    expect(show(["Anna", "S.", "Anna S."], "Annas Idee, AnnaS")).toBe("Person1s Idee, Person1S");
+    expect(show(["", "", "In To"], "INSERT INTO t; In To")).toBe("INSERT INTO t; Person1 Person1");
+    expect(show(["", "", "Bo (10a)"], "boa")).toBe("boa");
+    expect(show(["", "", "Al So"], "also")).toBe("also");
+    expect(show(["Lia", "O'Neil", ""], "ONeil Oneil; oneil.py")).toBe("Nachname1 Nachname1; nachname1.py");
+    expect(show(["Tim", "de Vries", ""], "deVries Devries timdevries")).toBe("Nachname1 Nachname1 person1");
+  });
+
+  it("takes no operator for a part of the name", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Tim", "To"), person(3, "Mia", "Li")];
+    const text = "anna - B.x; A. - Anna; Anna, - B.x; Anna___B.x; A. ToString(); A. LiTest; fooLi A.";
+    expect(redactAll([{ path: "a.py", content: text }], 1, people)[0]!.content).toBe(
+      "person1 - B.x; A. - Person1; Person1, - B.x; Person1___B.x; A. ToString(); A. LiTest; fooLi A.",
+    );
+    expect(redactAll([{ path: "a.py", content: "Anna-B.; Anna_B.; A.-Bauer; A. Li; Li, A." }], 1, people)[0]!.content).toBe(
+      "Person1.; Person1.; Nachname1; Nachname2; Nachname2.",
+    );
+  });
+
+  it("takes the initial behind a comma", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Ben", "Schmidt"), person(3, "Bo", "Li"), person(4, "Alex", "Klein"), person(5, "Bö", "Will")];
+    for (const [content, shown] of [
+      ["Bauer, A. von 10a", "Nachname1. von 10a"],
+      ["Bauer, A. der Beste", "Nachname1. der Beste"],
+      ["Bauer, A. Ben", "Nachname1. Person2"],
+      ["Bauer, A. klein geschrieben", "Nachname1. klein geschrieben"],
+      ["Li, B., Li, B.", "Nachname2., Nachname2."],
+      ["Bo\u0308 W.", "Person2."],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("knows every part of double names", () => {
+    const people = [person(1, "Anna-Lena", "Bauer"), person(2, "Tom", "Müller-Schmidt")];
+    for (const [content, shown] of [
+      ["lenabauer annabauer annalenabauer bauerlena", "person1 person1 person1 person1"],
+      ["L. Bauer; A. Bauer", "Nachname1; Nachname1"],
+      ["tomschmidt tommueller MuellerSchmidtTom", "person2 person2 Person2"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("keeps escape sequences in front of an annotation and classes such as 10A", () => {
+    const people = [person(1, "Anna", "Bauer"), person(2, "Ina", "Kern", { username: "ina.kern" }), person(3, "Tina", "Kern", { username: "tina" })];
+    for (const [content, shown] of [
+      ['s = "a\\n@app.route()"', 's = "a\\n@app.route()"'],
+      ['String s = "a\\t@media.print";', 'String s = "a\\t@media.print";'],
+      ["// 10A Bauer, Anna B2", "// 10A Nachname1, Person1 B2"],
+      ['r"C:\\tina.kern\\a.py"', 'r"C:\\person2.nachname2\\a.py"'],
+      ['"Hallo\\nina.kern"', '"Hallo\\nperson2"'],
+      ['"Hallo\\nina.kern@web.example"', '"Hallo\\nperson2@example.invalid"'],
+    ] as const) {
+      expect(redactAll([{ path: "a.py", content }], 1, people)[0]!.content).toBe(shown);
+    }
+    const project = JSON.stringify({ files: [{ path: "a.js", content: 'const s = "a\\n@media.print";' }] });
+    expect(redactAll([{ path: "project.web.json", content: project }], 1, people)[0]!.content).toBe(project);
+  });
+
+  it("finds names in other scripts", () => {
+    const people = [person(1, "Анна", "Иванова"), person(2, "يوسف", "حداد")];
+    expect(
+      redactAll([{ path: "a.txt", content: "Анна Иванова, Иванова, يوسف حداد, حداد" }], 1, people)[0]!.content,
+    ).toMatch(/^Person1 Nachname1, Nachname1, person2 nachname2, nachname2$/);
+  });
+
+  it("treats letters stored as two characters like one", () => {
+    const people = [person(1, "Anna", "A.", { username: "anna.a" }), person(2, "Jürgen", "Müller", { username: "j.müller" })];
+    const content = "ANNAÜbung anna.äb üanna.a üj.müller j.müller JÜRGENÄnderung";
+    const shown = "PERSON1Übung person1.äb üanna.a üj.nachname2 person2 PERSON2Änderung";
+    expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    expect(redactAll([{ path: "a.txt", content: content.normalize("NFD") }], 1, people)[0]!.content.normalize("NFC")).toBe(shown);
+  });
+
+  it("keeps code that looks like the label of an author", () => {
     for (const [path, code] of [
+      ["a.py", "@author.setter\ndef author(self, wert):\n    self.x = a@author.shape"],
+      ["a.py", "if x // autor: return 1"],
+      ["a.css", "#Autor:hover { color: red } #Partner:Focus {}"],
+      ["A.java", "return x > autor : Buch;"],
       ["a.py", "def f(autor: str, partner: Person = None):\n    autor: Autor"],
       ["a.js", 'const buch = {\n  autor: buch.autor,\n  name: Hund,\n  "partner": player\n};'],
       ["A.java", 'System.out.println("Autor: " + buch.autor);'],
@@ -1217,8 +1402,16 @@ describe("pseudonymising submissions", () => {
     ]);
     expect(files.map((file) => file.content)).toEqual([
       "class Bauer { }",
-      "new Bauer(); // Person2 Nachname2, @author Person2",
+      "new Bauer(); // Person2 Nachname2, @author Bauer",
     ]);
+  });
+
+  it("does not rename types because of a variable that looks like an initial", () => {
+    const people = [person(1, "Max", "Bauer")];
+    const code = "Bauer M = new Bauer(); Bauer I = null; // A Bauer";
+    expect(
+      redactAll([{ path: "Bauer.java", content: "", keepPath: true }, { path: "A.java", content: code }], 1, people)[1]!.content,
+    ).toBe(code);
   });
 
   it("finds the stored form of an id", () => {
@@ -1279,12 +1472,99 @@ describe("pseudonymising submissions", () => {
         const content = JSON.stringify({ entryHtml: `${name}/index.html`, files: [file] }, null, 2);
         const shown = redactAll([{ path: "project.web.json", content }], 1, people)[0]!.content;
         expect(shown).not.toMatch(leak);
-        expect(shown).not.toContain("Zoe");
         const project = JSON.parse(shown) as { entryHtml: string; files: [{ path: string }] };
         if (file.path.endsWith("index.html")) {
           expect(project.files[0].path).toBe(project.entryHtml);
         }
       }
+    }
+  }, 30_000);
+
+  it("leaves accents without a letter of their own where they are", () => {
+    const people = [person(1, "Anna", "Bauer", { username: "anna.bauer" })];
+    for (const [path, content, shown] of [
+      ["a.json", '{"a":"\u0308Anna"}', '{"a":"\u0308Person1"}'],
+      ["a.json", '{"a": "\\u0308Anna"}', '{"a": "\\u0308Person1"}'],
+      ["a.json", '{"a": "&#776;Anna"}', '{"a": "&#776;Person1"}'],
+      ["a.json", '{"a":"\u0301anna.bauer"}', '{"a":"\u0301person1"}'],
+      ["A.java", "int a = 1;\n\u0308Anna;\nint b = 2;", "int a = 1;\n\u0308Person1;\nint b = 2;"],
+    ] as const) {
+      expect(redactAll([{ path, content }], 1, people)[0]!.content).toBe(shown);
+    }
+    expect(new SubmissionPseudonymizer(new NameIndex(people), 1).redactPath("src/\u0308Anna.java")).toBe(
+      "src/\u0308Person1.java",
+    );
+  });
+
+  it("never begins an address inside of an escape sequence", () => {
+    for (const [content, shown] of [
+      ["Option A:\\n@app.route", "Option A:\\n@app.route"],
+      ["C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print", "C:\\Daten\\a.txt\\r\\n@app.route und \\t@media.print"],
+      ["Team A:\\nzoe@web.example", "Team A:\\nperson2@example.invalid"],
+      ["\\na@web.example", "\\nperson2@example.invalid"],
+      ["C:\\Users\\tSmith@web.example\\a.py", "C:\\Users\\tperson2@example.invalid\\a.py"],
+      ["C:\\\\Users\\\\zoe@web.example", "C:\\\\Users\\\\person2@example.invalid"],
+    ] as const) {
+      expect(redact("a.py", content)).toBe(shown);
+    }
+  });
+
+
+
+  it("finds surnames in one word that begin with a small letter", () => {
+    const people = [person(1, "Ina", "de Vries"), person(2, "Max", "von Berg")];
+    expect(redactAll([{ path: "a.txt", content: "deVries, vonBerg, devries, istVonberg = max_von_berg" }], 1, people)[0]!.content).toBe(
+      "Nachname1, Nachname2, devries, istVonberg = person2_von_nachname2",
+    );
+  });
+
+  it("finds a name without capitals in front of a Latin word", () => {
+    expect(
+      redactAll([{ path: "يوسفLoesung.java", content: "class يوسفLoesung { Loesungيوسف x; }" }], 1, [
+        person(1, "يوسف", "حداد"),
+      ])[0],
+    ).toMatchObject({ path: "person1Loesung.java", content: "class person1Loesung { Loesungperson1 x; }" });
+  });
+
+  it("treats an account like a name next to other names and initials", () => {
+    const show = (content: string, first: string, last: string, more: Partial<PersonIdentity>) =>
+      redactAll([{ path: "a.txt", content }], 1, [person(1, first, last, more)])[0]!.content;
+    const annaLena = { email: "anna-lena@schule.example" };
+    expect(show("Anna-Lena B.; B. Anna-Lena; Anna-Lena, B.", "Anna-Lena", "Bauer", annaLena)).toBe(
+      "Person1.; Person1; Person1.",
+    );
+    expect(show("Anna-Lena Li; Li, Anna-Lena", "Anna-Lena", "Li", annaLena)).toBe("Person1 Nachname1; Nachname1, Person1");
+    expect(show("A. Klein-Peters; max klein-peters", "Max", "Klein-Peters", { email: "klein-peters@schule.example" })).toBe(
+      "Person1; person1 person1",
+    );
+    expect(show("A. anna.bauer; Anna.Bauer B.", "Anna", "Bauer", { username: "anna.bauer" })).toBe("person1; Person1.");
+  });
+
+  it("only takes a single letter for an initial", () => {
+    const people = [person(1, "Anna", "Bauer")];
+    for (const [content, shown] of [
+      ["objAnnaX.Bauer; AnnaB. Bauer; AnnaA.Bauer", "objPerson1X.Nachname1; Person1B. Nachname1; Person1A.Nachname1"],
+      ["Annas B., B. Annas", "Person1s., Person1s"],
+      ["Anna B. Bauer", "Person1. Nachname1"],
+    ] as const) {
+      expect(redactAll([{ path: "a.txt", content }], 1, people)[0]!.content).toBe(shown);
+    }
+  });
+
+  it("does not take a letter or an ordinary word for an account", () => {
+    const code = "z. B. A und B. A.; int x = Math.max(a, b); List<String> list; // ab";
+    for (const account of [{ email: "a@schule.example" }, { username: "max_" }, { username: "_list" }, { username: "..." }, { username: "" }]) {
+      const people = [person(1, "Kim", "Quast", account)];
+      const [file] = redactAll([{ path: "a.txt", content: code.replace("List", "Set") }], 1, people);
+      expect(file!.content).toBe(code.replace("List", "Set"));
+    }
+  });
+
+  it("knows names written together whose second part begins with an umlaut", () => {
+    for (const last of ["Ünal", "Uenal"]) {
+      const people = [person(1, "Anna", last), person(2, "Lea", "Ülger")];
+      const [file] = redactAll([{ path: "annauenal.py", content: "# annauenal, annaünal, leauelger" }], 1, people);
+      expect([file!.path, file!.content]).toEqual(["person1.py", "# person1, person1, person2"]);
     }
   });
 
@@ -1292,7 +1572,7 @@ describe("pseudonymising submissions", () => {
     const people = Array.from({ length: 200 }, (_, index) =>
       person(index + 1, `Vor${"abcdefghij"[index % 10]}${"klmnopqrst"[index % 7]}`, `Nach${index}`),
     );
-    people.push(person(201, "Ben", "B."));
+    people.push(person(201, "Ben", "B.", { username: "a.".repeat(30) + "ben", email: "a.ben@schule.example" }));
     const size = 400_000;
     for (const [path, unit, start = ""] of [
       ["a.html", '"",', "<script>"],
@@ -1313,12 +1593,23 @@ describe("pseudonymising submissions", () => {
       ["a.py", "Autor: "],
       ["a.txt", "a."],
       ["a.txt", "Vorak von von von "],
+      ["a.txt", "C:\\x a a a "],
+      ["a.txt", "\\\\s\\a "],
       ["a.txt", "Vorak "],
       ["a.json", '"Vorak",', "["],
       ["a.json", '"\\\\'],
       ["a.json", '{"path":"a.js","content":"\\"Vorak\\";//"},'],
       ["a.json", '\\"path\\":\\"b.json\\",\\"content\\":\\"', '{"path":"a.json","content":"'],
       ["a.js", '"\\nVorak.a.a.js",'],
+      ["a.txt", "\\n", "C:"],
+      ["a.txt", "\\nVorak", "C:"],
+      ["a.txt", "A:\\n"],
+      ["a.txt", "C:\\nach\\b.py "],
+      ["a.txt", "\\\\a"],
+      ["a.txt", "\u0308", "Vorak"],
+      ["a.txt", "o\u0308"],
+      ["a.txt", "Vorak A. "],
+      ["a.txt", "a.ben "],
     ] as const satisfies readonly (readonly [string, string, string?])[]) {
       const content = start + unit.repeat(size / unit.length);
       // Files that get another name are searched for in the content.

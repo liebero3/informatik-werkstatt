@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { ThemeId } from "@oide/contracts";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { isHtmlPath, type ThemeId } from "@oide/contracts";
 import {
   CloseIcon,
   CodeEditorCm6,
+  createSizeLimit,
+  EditorDocumentContext,
   EyeIcon,
   formatRunTooltipDe,
   isRunShortcutEvent,
+  LockIcon,
   PlayIcon,
   resolveEditorLanguage,
   RUN_SHORTCUT_ARIA,
@@ -18,32 +21,63 @@ import {
 } from "@oide/ui";
 import {
   MAX_WEB_FILES,
+  MAX_WEB_FILE_BYTES,
   createSandboxHandshakeConfig,
   inferMimeTypeFromPath,
   normalizeWebFilePath,
-  parseWebProjectDocument,
+  openWebProject,
+  resolveSandboxUrl,
   serializeWebProjectDocument,
   type WebProjectDocument,
   type WebProjectFile,
+  type WebWorkspaceFile,
 } from "./web-doc.js";
 import { WEB_PRESETS, getWebPreset, type WebPresetId } from "./examples.js";
+import { describeDeadLink, describeLoadProblem, type PreviewAddress } from "./preview-messages.js";
 
 export interface WebWorkspaceViewProps {
+  /** Text of the open file: a whole project (`oide.web.v1`) or one file of `files`. */
   readonly source: string;
+  /** All files of the workspace. Without them, `source` is the only one. */
+  readonly files?: readonly WebWorkspaceFile[];
+  /** Path of the open file within `files`. */
+  readonly activeFilePath?: string;
+  readonly onSelectFile?: (path: string) => void;
+  /**
+   * Missing if files cannot be added or deleted. Both reject with a German message or, without a
+   * connection, with a `TypeError`.
+   */
+  readonly onCreateFile?: (path: string, content: string) => Promise<void>;
+  readonly onDeleteFile?: (path: string) => Promise<void>;
   readonly theme?: ThemeId;
+  /** The open file must not be changed. */
   readonly readOnly?: boolean;
   readonly fontSizePx?: number;
   readonly wordWrap?: boolean;
   readonly tabSize?: number;
-  /** Optional Zone-4 sandbox bootstrap URL or relative path. @default "/sandbox.html" */
+  /** Optional Zone-4 sandbox bootstrap URL or relative path. @default `resolveSandboxUrl()` */
   readonly sandboxUrl?: string;
   readonly onChange?: (nextSource: string) => void;
+  /** A template has replaced all files: their undo steps end. */
+  readonly onProjectReplaced?: () => void;
   readonly onEditorReady?: (api: CodeEditorApi) => void;
   /** Optional WorkbenchShell split-slot callback to project Sandbox Preview & Console into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
 const SANDBOX_HANDSHAKE_TIMEOUT_MS = 4000;
+const SANDBOX_HEARTBEAT_INTERVAL_MS = 1000;
+/** Unanswered heartbeats before the preview counts as stuck in an endless loop. */
+const SANDBOX_MAX_MISSED_HEARTBEATS = 4;
+/** Shorter limit for a restart while nobody waits for the blocking program any more. */
+const SANDBOX_STALLED_HEARTBEATS = 2;
+/**
+ * Pause without any sandbox iframe before a stuck preview is mounted again. Chromium assigns a
+ * replacement iframe to the same, still blocked process until that process has been discarded
+ * (measured: 400 ms is too short, 700 ms is enough).
+ */
+const SANDBOX_RESTART_DELAY_MS = 1500;
+const STATIC_PREVIEW_DELAY_MS = 300;
 const MAX_WEB_CONSOLE_ENTRIES = 100;
 const LONG_CONSOLE_MESSAGE_CHARS = 160;
 const PREVIEW_STAGE_PADDING_PX = 24;
@@ -125,6 +159,8 @@ export interface WebConsoleEntry {
   readonly col: number;
   readonly count: number;
   readonly timestamp: string;
+  /** About a link or a file of the shown page, not from its JavaScript. */
+  readonly isAboutPage?: boolean;
 }
 
 export type SandboxConsoleInboundMessage =
@@ -142,7 +178,129 @@ export type SandboxConsoleInboundMessage =
       readonly file: string;
       readonly line: number;
       readonly col: number;
-    };
+    }
+  /** The page has reached the limit for output or errors. */
+  | { readonly type: "limit"; readonly runId: number }
+  /** A link was clicked. */
+  | ({ readonly type: "link"; readonly runId: number } & PreviewAddress)
+  /** A file or other content was not loaded, in some cases because of a CSP directive. */
+  | ({ readonly type: "load"; readonly runId: number; readonly directive: string } & PreviewAddress);
+
+/** Dialogs are blocked in the sandbox (no `allow-modals`); the bridge reports the calls instead. */
+const BLOCKED_DIALOG_HINTS_DE: Readonly<Record<string, string>> = {
+  alert:
+    "öffnet in der Vorschau kein Fenster. Nutze console.log(…) oder zeige den Text auf der Seite an.",
+  prompt:
+    "öffnet in der Vorschau kein Fenster und liefert immer null. Nutze ein Eingabefeld (<input>) auf der Seite.",
+  confirm:
+    "öffnet in der Vorschau kein Fenster und liefert immer false. Nutze Schaltflächen (<button>) auf der Seite.",
+};
+
+const ENDLESS_LOOP_MESSAGE_DE =
+  "JavaScript angehalten: Die Vorschau hat nicht mehr geantwortet. Vermutlich läuft eine Endlosschleife. Wird die Bedingung deiner Schleife irgendwann falsch?";
+
+/**
+ * All that Safari reports about JavaScript written into the HTML file, because the preview has an
+ * opaque origin. Errors in script files keep their details.
+ */
+const HIDDEN_ERROR_MESSAGE = "Script error.";
+const HIDDEN_ERROR_HINT_DE =
+  "Fehler im JavaScript in der HTML-Datei. Dieser Browser verrät nicht, wo. Verschiebe den Code in eine eigene Datei wie app.js, dann nennt die Konsole Zeile und Grund.";
+
+/** Turns `a%20b.svg` into `a b.svg`. File names may also contain a `%` that encodes nothing. */
+function decodeUrlPath(path: string): string {
+  try {
+    return path.replace(/(?:%[\da-f]{2})+/gi, decodeURIComponent);
+  } catch {
+    return path;
+  }
+}
+
+/** Finds script files, `<script>`, `onclick="…"` and other handlers, and `javascript:` links. */
+function projectHasJavaScript(doc: WebProjectDocument): boolean {
+  if (doc.files.some((f) => /\.m?js$/i.test(f.path))) {
+    return true;
+  }
+  // A link can open any page of the project.
+  return doc.files.some(
+    (f) =>
+      (f.path === doc.entryHtml || isHtmlPath(f.path)) &&
+      [
+        ...new DOMParser().parseFromString(f.content, "text/html").querySelectorAll("*"),
+      ].some(
+        (el) =>
+          el.localName === "script" ||
+          [...el.attributes].some((a) => /^on/i.test(a.name) || /^\s*javascript:/i.test(a.value)),
+      ),
+  );
+}
+
+/**
+ * Returns the project without any JavaScript for the preview shown while typing: scripts are
+ * removed and a CSP blocks what remains (`onclick="…"`, `javascript:` links). The console
+ * bridge still works because `sandbox.ts` inserts it in front of the CSP.
+ */
+function toStaticPreviewDoc(doc: WebProjectDocument): WebProjectDocument {
+  const files = doc.files
+    .filter((f) => !/\.m?js$/i.test(f.path))
+    .map((f) => {
+      if (f.path !== doc.entryHtml) {
+        return f;
+      }
+      const page = new DOMParser().parseFromString(f.content, "text/html");
+      page.querySelectorAll("script").forEach((el) => el.remove());
+      const csp = page.createElement("meta");
+      csp.httpEquiv = "Content-Security-Policy";
+      csp.content = "script-src 'none'";
+      page.head.prepend(csp);
+      const doctype = page.doctype !== null ? "<!doctype html>" : "";
+      return { ...f, content: doctype + page.documentElement.outerHTML };
+    });
+  return { ...doc, files };
+}
+
+function hasSameFiles(a: WebProjectDocument, b: WebProjectDocument): boolean {
+  return (
+    a.entryHtml === b.entryHtml &&
+    a.files.length === b.files.length &&
+    a.files.every((f, i) => f.path === b.files[i]!.path && f.content === b.files[i]!.content)
+  );
+}
+
+/**
+ * The project with the page that is shown in `rendered`, where a link may have opened another one.
+ * Editing the start page leads back to it.
+ */
+function withShownPage(doc: WebProjectDocument, rendered: WebProjectDocument): WebProjectDocument {
+  const contentOf = (d: WebProjectDocument, path: string) =>
+    d.files.find((f) => f.path === path)?.content;
+  return contentOf(doc, rendered.entryHtml) !== undefined &&
+    contentOf(doc, doc.entryHtml) === contentOf(rendered, doc.entryHtml)
+    ? { ...doc, entryHtml: rendered.entryHtml }
+    : doc;
+}
+
+/**
+ * Whether a page showing `rendered` must be replaced by the static preview of `doc`: HTML or CSS
+ * changed, or the last JavaScript was removed.
+ */
+function needsStaticRefresh(rendered: WebProjectDocument, doc: WebProjectDocument): boolean {
+  return (
+    (projectHasJavaScript(rendered) && !projectHasJavaScript(doc)) ||
+    !hasSameFiles(toStaticPreviewDoc(rendered), toStaticPreviewDoc(doc))
+  );
+}
+
+interface SandboxRender {
+  readonly doc: WebProjectDocument;
+  readonly withJavaScript: boolean;
+  /** Another project was opened since: ignore the output and restart silently if it blocks. */
+  obsolete: boolean;
+}
+
+function isCurrentProgram(render: SandboxRender | null): render is SandboxRender {
+  return render !== null && render.withJavaScript && !render.obsolete;
+}
 
 /**
  * Maps sandbox `blob:` URLs and `about:srcdoc` locations back to virtual project file paths
@@ -167,7 +325,10 @@ export function mapSandboxConsoleSource(
   }
   if (!file && rawFile && rawFile !== "about:srcdoc") {
     const normalized = rawFile.replace(/^\.?\//, "");
-    if (!/^[a-z][a-z0-9+.-]*:/i.test(normalized)) {
+    if (
+      Object.values(urlMap).includes(normalized) ||
+      !/^[a-z][a-z0-9+.-]*:/i.test(normalized)
+    ) {
       file = normalized;
     }
   }
@@ -212,11 +373,34 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
   if (obj["type"] !== "console") {
     return null;
   }
-  const level = obj["level"];
+  const rawLevel = obj["level"];
+  if (rawLevel === "limit") {
+    return { type: "limit", runId };
+  }
+  if (rawLevel === "link" || rawLevel === "load") {
+    const address = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
+    const path = typeof obj["path"] === "string" ? decodeUrlPath(obj["path"]) : null;
+    const directive = typeof obj["directive"] === "string" ? obj["directive"] : "";
+    return rawLevel === "link"
+      ? // Like on a web server, the address of a folder means its index.html.
+        { type: "link", runId, address, path: path?.replace(/(^|\/)$/, "$1index.html") ?? null }
+      : { type: "load", runId, address, path, directive };
+  }
+  const dialogHint =
+    typeof rawLevel === "string" && Object.hasOwn(BLOCKED_DIALOG_HINTS_DE, rawLevel)
+      ? BLOCKED_DIALOG_HINTS_DE[rawLevel]
+      : undefined;
+  const level = dialogHint !== undefined ? "warn" : rawLevel;
   if (level !== "log" && level !== "info" && level !== "warn" && level !== "error") {
     return null;
   }
-  const message = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
+  const rawMessage = typeof obj["message"] === "string" ? obj["message"].slice(0, 1000) : "";
+  const message =
+    dialogHint !== undefined
+      ? `${String(rawLevel)}(${JSON.stringify(rawMessage)}) ${dialogHint}`
+      : level === "error" && rawMessage === HIDDEN_ERROR_MESSAGE
+        ? HIDDEN_ERROR_HINT_DE
+        : rawMessage;
   const file = typeof obj["file"] === "string" ? obj["file"] : "";
   const line =
     typeof obj["line"] === "number" && Number.isFinite(obj["line"]) && obj["line"] >= 0
@@ -239,7 +423,8 @@ export function parseSandboxConsoleMessage(data: unknown): SandboxConsoleInbound
 
 /**
  * Appends a console entry, collapsing consecutive identical entries into a repeat counter
- * and enforcing a bounded maximum entry count against infinite console loops.
+ * and enforcing a bounded maximum entry count against infinite console loops. Errors have a limit
+ * of their own, so that they still appear after a lot of output.
  */
 export function appendWebConsoleEntry(
   entries: readonly WebConsoleEntry[],
@@ -261,7 +446,8 @@ export function appendWebConsoleEntry(
       truncated: false,
     };
   }
-  if (entries.length >= maxEntries) {
+  const isError = next.level === "error";
+  if (entries.filter((e) => (e.level === "error") === isError).length >= maxEntries) {
     return { entries, truncated: true };
   }
   return {
@@ -310,49 +496,68 @@ type PendingConfirmAction =
 
 /**
  * Diffkurs Web multi-file workspace (`oide.web.v1`) with strict Zone-4
- * opaque-origin `<iframe sandbox="allow-scripts">` + `MessageChannel` preview.
+ * opaque-origin `<iframe sandbox="allow-scripts allow-forms">` + `MessageChannel` preview.
+ * Student JavaScript only starts via „Ausführen“; edits merely refresh HTML and CSS.
  * Zero `innerHTML` in Zone 1; tears down `MessagePort` and window listeners cleanly.
  */
 export function WebWorkspaceView({
   source,
+  files,
+  activeFilePath,
+  onSelectFile,
+  onCreateFile,
+  onDeleteFile,
   theme = "light",
   readOnly = false,
   fontSizePx,
   wordWrap,
   tabSize,
-  sandboxUrl = "/sandbox.html",
+  sandboxUrl = resolveSandboxUrl(),
   onChange,
+  onProjectReplaced,
   onEditorReady,
   onSecondarySlotChange,
 }: WebWorkspaceViewProps) {
   const focusSeqRef = useRef<number>(0);
   const [focusTabRequest, setFocusTabRequest] =
     useState<WorkbenchSecondaryTabFocusRequest | null>(null);
-  const parsed = useMemo(() => {
-    try {
-      return { doc: parseWebProjectDocument(source), error: null as string | null };
-    } catch (err) {
-      return {
-        doc: getWebPreset("business-card").document,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }, [source]);
-
-  const doc = parsed.doc;
+  /** The preview stays with this page while a style sheet or script is open. */
+  const openedPageRef = useRef<string | undefined>(undefined);
+  if (activeFilePath !== undefined && isHtmlPath(activeFilePath)) {
+    openedPageRef.current = activeFilePath;
+  }
+  const openedPage = openedPageRef.current;
+  const { doc, startPage, stored, readOnlyPaths, isDamaged } = useMemo(
+    () => openWebProject(source, activeFilePath, files, openedPage),
+    [activeFilePath, files, openedPage, source],
+  );
   const docRef = useRef<WebProjectDocument>(doc);
   docRef.current = doc;
 
-  const [activePath, setActivePath] = useState<string>(doc.entryHtml);
-  const [newFileName, setNewFileName] = useState<string>("");
+  // Separate files are selected by the parent, files inside a stored project only here.
+  const [storedActivePath, setStoredActivePath] = useState<string>(doc.entryHtml);
+  const activePath = stored === null ? activeFilePath : storedActivePath;
   const [fileError, setFileError] = useState<string | null>(null);
+  const selectFile = useCallback(
+    (path: string) => {
+      setFileError(null);
+      if (stored === null) {
+        onSelectFile?.(path);
+      } else {
+        setStoredActivePath(path);
+      }
+    },
+    [onSelectFile, stored],
+  );
+  const [newFileName, setNewFileName] = useState<string>("");
+  const editorDocument = useContext(EditorDocumentContext);
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("desktop");
   const [viewportRotated, setViewportRotated] = useState<boolean>(false);
   const [viewportScaleMode, setViewportScaleMode] = useState<ViewportScaleMode>("fit");
   const [previewContainerWidth, setPreviewContainerWidth] = useState<number>(0);
-  const [sandboxStatus, setSandboxStatus] = useState<"connecting" | "ready" | "timeout">(
-    "connecting",
-  );
+  const [sandboxStatus, setSandboxStatus] = useState<
+    "connecting" | "ready" | "timeout" | "restarting"
+  >("connecting");
   const [reloadCounter, setReloadCounter] = useState<number>(0);
 
   // Real sandbox console state (#123)
@@ -372,6 +577,16 @@ export function WebWorkspaceView({
   const previewStageRef = useRef<HTMLDivElement | null>(null);
   const portRef = useRef<MessagePort | null>(null);
   const lastRenderedDocRef = useRef<WebProjectDocument | null>(null);
+  /** Renders sent to the sandbox that it has not started yet; it answers them in order. */
+  const pendingRendersRef = useRef<SandboxRender[]>([]);
+  /** Last render the sandbox has started, i.e. the program that may be blocking it. */
+  const startedRenderRef = useRef<SandboxRender | null>(null);
+  /** Version „Ausführen“ was clicked for, until the sandbox confirms the start. */
+  const requestedRunRef = useRef<WebProjectDocument | null>(null);
+  const missedHeartbeatsRef = useRef<number>(0);
+  /** Project whose JavaScript the preview currently runs; `null` = HTML/CSS only. */
+  const [runningDoc, setRunningDoc] = useState<WebProjectDocument | null>(null);
+  const [stoppedByLoop, setStoppedByLoop] = useState<boolean>(false);
   const editorApiRef = useRef<CodeEditorApi | null>(null);
   const pendingJumpRef = useRef<{
     readonly path: string;
@@ -383,6 +598,17 @@ export function WebWorkspaceView({
   const effectiveActiveFile = useMemo(() => {
     return doc.files.find((f) => f.path === activePath) ?? doc.files[0]!;
   }, [activePath, doc.files]);
+
+  const isActiveReadOnly = readOnly || readOnlyPaths.has(effectiveActiveFile.path);
+  const canAddFiles = stored === null ? onCreateFile !== undefined : !readOnly;
+  const canDeleteFile = (file: WebProjectFile): boolean =>
+    file.path !== startPage &&
+    !readOnlyPaths.has(file.path) &&
+    (stored !== null
+      ? !readOnly
+      : // One file to work in has to remain.
+        onDeleteFile !== undefined &&
+        doc.files.some((f) => f !== file && !readOnlyPaths.has(f.path)));
 
   // Forward active CodeEditorApi to parent (<CodeSymbolBar> #103) and apply pending console jumps (#123)
   const handleEditorReady = useCallback(
@@ -434,13 +660,33 @@ export function WebWorkspaceView({
     return createSandboxHandshakeConfig(sandboxUrl, parentOrigin);
   }, [parentOrigin, reloadCounter, sandboxUrl]);
 
+  const clearConsole = useCallback(() => {
+    setConsoleEntries([]);
+    setConsoleTruncated(false);
+    setExpandedEntryIds(new Set());
+  }, []);
+
+  const sendRenderToSandbox = useCallback(
+    (port: MessagePort, nextDoc: WebProjectDocument, withJavaScript: boolean) => {
+      port.postMessage(
+        handshake.createRenderMessage(withJavaScript ? nextDoc : toStaticPreviewDoc(nextDoc)),
+      );
+      lastRenderedDocRef.current = nextDoc;
+      pendingRendersRef.current.push({ doc: nextDoc, withJavaScript, obsolete: false });
+      setRunningDoc(withJavaScript ? nextDoc : null);
+    },
+    [handshake],
+  );
+
   // Establish fail-closed one-shot MessageChannel handshake with Zone-4 sandbox.html
   useEffect(() => {
     setSandboxStatus("connecting");
     lastRenderedDocRef.current = null;
+    pendingRendersRef.current = [];
+    startedRenderRef.current = null;
     activeRunIdRef.current = 0;
-    setConsoleEntries([]);
-    setConsoleTruncated(false);
+    missedHeartbeatsRef.current = 0;
+    setRunningDoc(null);
     let settled = false;
 
     const timeoutHandle = setTimeout(() => {
@@ -466,6 +712,8 @@ export function WebWorkspaceView({
       const channel = new MessageChannel();
       portRef.current = channel.port1;
       channel.port1.onmessage = (portEvent: MessageEvent<unknown>) => {
+        // Any message, including the heartbeat answer, proves that the sandbox is responsive.
+        missedHeartbeatsRef.current = 0;
         const parsedMsg = parseSandboxConsoleMessage(portEvent.data);
         if (parsedMsg === null) {
           return;
@@ -473,50 +721,116 @@ export function WebWorkspaceView({
         if (parsedMsg.type === "console-clear") {
           activeRunIdRef.current = parsedMsg.runId;
           sandboxUrlMapRef.current = parsedMsg.urlMap ?? {};
-          sandboxEntryHtmlRef.current = parsedMsg.entryHtml ?? docRef.current.entryHtml;
-          setConsoleEntries([]);
-          setConsoleTruncated(false);
-          setExpandedEntryIds(new Set());
+          const started = pendingRendersRef.current.shift() ?? null;
+          startedRenderRef.current = started;
+          sandboxEntryHtmlRef.current =
+            parsedMsg.entryHtml ?? started?.doc.entryHtml ?? docRef.current.entryHtml;
+          // Output of the last run stays readable while only HTML/CSS is refreshed.
+          if (started?.withJavaScript === true) {
+            clearConsole();
+            if (!pendingRendersRef.current.some((r) => r.withJavaScript)) {
+              requestedRunRef.current = null;
+            }
+          } else {
+            setConsoleEntries((prev) => {
+              const remaining = prev.filter((e) => e.isAboutPage !== true);
+              if (remaining.length === 0) {
+                setConsoleTruncated(false);
+              }
+              return remaining;
+            });
+          }
           return;
         }
-        if (parsedMsg.runId < activeRunIdRef.current) {
+        if (
+          parsedMsg.runId < activeRunIdRef.current ||
+          startedRenderRef.current?.obsolete === true
+        ) {
           return;
         }
         activeRunIdRef.current = parsedMsg.runId;
-        const mapped = mapSandboxConsoleSource(
-          parsedMsg.file,
-          parsedMsg.line,
-          parsedMsg.message,
-          sandboxUrlMapRef.current,
-          sandboxEntryHtmlRef.current,
-        );
-        consoleSeqRef.current += 1;
-        const entryId = consoleSeqRef.current;
-        const timestamp = formatConsoleTimestamp();
-        setConsoleEntries((prev) => {
-          const updated = appendWebConsoleEntry(prev, {
-            id: entryId,
-            runId: parsedMsg.runId,
-            level: parsedMsg.level,
-            message: mapped.message,
-            file: mapped.file,
-            line: parsedMsg.line,
-            col: parsedMsg.col,
-            timestamp,
+        if (parsedMsg.type === "limit") {
+          setConsoleTruncated(true);
+          return;
+        }
+        const appendEntry = (
+          entry: Pick<WebConsoleEntry, "level" | "message" | "file" | "line" | "col" | "isAboutPage">,
+        ): void => {
+          consoleSeqRef.current += 1;
+          const id = consoleSeqRef.current;
+          const timestamp = formatConsoleTimestamp();
+          setConsoleEntries((prev) => {
+            const updated = appendWebConsoleEntry(prev, {
+              ...entry,
+              id,
+              runId: parsedMsg.runId,
+              timestamp,
+            });
+            if (updated.truncated) {
+              setConsoleTruncated(true);
+            }
+            return updated.entries;
           });
-          if (updated.truncated) {
-            setConsoleTruncated(true);
-          }
-          return updated.entries;
+        };
+        if (parsedMsg.type === "console") {
+          const { level, line, col } = parsedMsg;
+          const mapped = mapSandboxConsoleSource(
+            parsedMsg.file,
+            line,
+            parsedMsg.message,
+            sandboxUrlMapRef.current,
+            sandboxEntryHtmlRef.current,
+          );
+          appendEntry({ level, line, col, ...mapped });
+          return;
+        }
+        const started = startedRenderRef.current;
+        const { path } = parsedMsg;
+        // Pupils do not know the addresses that the preview uses for the files of the project.
+        const { message: address } = mapSandboxConsoleSource(
+          "",
+          0,
+          parsedMsg.address,
+          sandboxUrlMapRef.current,
+          "",
+        );
+        const shownDoc = started?.doc ?? docRef.current;
+        const isLink = parsedMsg.type === "link";
+        if (
+          isLink &&
+          path !== null &&
+          isHtmlPath(path) &&
+          shownDoc.files.some((f) => f.path === path)
+        ) {
+          sendRenderToSandbox(
+            channel.port1,
+            { ...shownDoc, entryHtml: path },
+            started?.withJavaScript === true,
+          );
+          return;
+        }
+        appendEntry({
+          level: isLink ? "warn" : "error",
+          message: isLink
+            ? describeDeadLink({ address, path }, shownDoc.files)
+            : describeLoadProblem({ address, path }, parsedMsg.directive, shownDoc.files),
+          file: "",
+          line: 0,
+          col: 0,
+          isAboutPage: true,
         });
       };
       channel.port1.start();
 
       const targetOrigin = handshake.getInitTargetOrigin(event.origin);
       iframeWin?.postMessage(handshake.createInitMessage(), targetOrigin, [channel.port2]);
-      const currentDoc = docRef.current;
-      channel.port1.postMessage(handshake.createRenderMessage(currentDoc));
-      lastRenderedDocRef.current = currentDoc;
+      const requested = requestedRunRef.current;
+      if (requested !== null && !needsStaticRefresh(requested, docRef.current)) {
+        sendRenderToSandbox(channel.port1, requested, true);
+      } else {
+        requestedRunRef.current = null;
+        sendRenderToSandbox(channel.port1, docRef.current, false);
+      }
       setSandboxStatus("ready");
     };
 
@@ -530,34 +844,142 @@ export function WebWorkspaceView({
         portRef.current = null;
       }
     };
-  }, [handshake]);
+  }, [clearConsole, handshake, sendRenderToSandbox]);
 
-  const sendRenderToSandbox = useCallback(
-    (nextDoc: WebProjectDocument) => {
+  // Unmounts the iframe so that the browser can discard a blocked sandbox process
+  const restartSandbox = useCallback(() => {
+    portRef.current?.close();
+    portRef.current = null;
+    setSandboxStatus("restarting");
+  }, []);
+
+  useEffect(() => {
+    if (sandboxStatus !== "restarting") {
+      return;
+    }
+    const restartHandle = setTimeout(
+      () => setReloadCounter((c) => c + 1),
+      SANDBOX_RESTART_DELAY_MS,
+    );
+    return () => clearTimeout(restartHandle);
+  }, [sandboxStatus]);
+
+  // Heartbeat: an endless loop blocks the sandbox, so it stops answering. Counting missed
+  // beats instead of elapsed time avoids false alarms after the device was asleep.
+  useEffect(() => {
+    if (sandboxStatus !== "ready") {
+      return;
+    }
+    const heartbeatHandle = setInterval(() => {
+      const started = startedRenderRef.current;
+      const maxMissed =
+        started?.obsolete === true ? SANDBOX_STALLED_HEARTBEATS : SANDBOX_MAX_MISSED_HEARTBEATS;
+      if (missedHeartbeatsRef.current < maxMissed) {
+        missedHeartbeatsRef.current += 1;
+        portRef.current?.postMessage({ type: "ping" });
+        return;
+      }
+      // A changed program requested while the old one was stuck starts after the restart.
+      const requested = requestedRunRef.current;
+      if (
+        isCurrentProgram(started) &&
+        (requested === null || hasSameFiles(started.doc, requested))
+      ) {
+        requestedRunRef.current = null;
+        setStoppedByLoop(true);
+        consoleSeqRef.current += 1;
+        const entry = {
+          id: consoleSeqRef.current,
+          runId: activeRunIdRef.current,
+          level: "error" as const,
+          message: ENDLESS_LOOP_MESSAGE_DE,
+          file: "",
+          line: 0,
+          col: 0,
+          count: 1,
+          timestamp: formatConsoleTimestamp(),
+        };
+        setConsoleEntries((prev) => [...prev, entry]);
+      }
+      restartSandbox();
+    }, SANDBOX_HEARTBEAT_INTERVAL_MS);
+    return () => clearInterval(heartbeatHandle);
+  }, [handshake, restartSandbox, sandboxStatus]);
+
+  // Refresh HTML/CSS shortly after typing. A running page stays untouched while only its
+  // JavaScript is edited, unless none is left.
+  useEffect(() => {
+    if (sandboxStatus !== "ready") {
+      return;
+    }
+    const refreshHandle = setTimeout(() => {
       const port = portRef.current;
-      if (port !== null) {
-        port.postMessage(handshake.createRenderMessage(nextDoc));
-        lastRenderedDocRef.current = nextDoc;
+      const rendered = lastRenderedDocRef.current;
+      if (port === null || rendered === null || rendered === doc) {
+        return;
+      }
+      const nextDoc = withShownPage(doc, rendered);
+      if (needsStaticRefresh(rendered, nextDoc)) {
+        sendRenderToSandbox(port, nextDoc, false);
+      }
+    }, STATIC_PREVIEW_DELAY_MS);
+    return () => clearTimeout(refreshHandle);
+  }, [doc, sandboxStatus, sendRenderToSandbox]);
+
+  /** Replaces the page of another project or version without attributing its output or loop. */
+  const resetPreview = useCallback(
+    (nextDoc: WebProjectDocument) => {
+      requestedRunRef.current = null;
+      clearConsole();
+      setStoppedByLoop(false);
+      for (const render of [startedRenderRef.current, ...pendingRendersRef.current]) {
+        if (render !== null) {
+          render.obsolete = true;
+        }
+      }
+      const port = portRef.current;
+      if (port === null) {
+        return; // The sandbox shows the current project as soon as it is ready.
+      }
+      if (missedHeartbeatsRef.current >= SANDBOX_STALLED_HEARTBEATS) {
+        restartSandbox();
       } else {
-        setReloadCounter((c) => c + 1);
+        sendRenderToSandbox(port, nextDoc, false);
       }
     },
-    [handshake],
+    [clearConsole, restartSandbox, sendRenderToSandbox],
   );
 
-  // Re-render live preview only when document actually changes after initial handshake render
-  useEffect(() => {
+  // Files that were not edited here are another project or version. Another page also starts anew.
+  // The layout effect runs before the next keystroke can replace `ownDocRef`.
+  const ownDocRef = useRef<WebProjectDocument | null>(null);
+  const previousDocRef = useRef(doc);
+  useLayoutEffect(() => {
+    const previousDoc = previousDocRef.current;
+    previousDocRef.current = doc;
+    const own = ownDocRef.current;
+    // Equal files mean that only another file was opened or metadata such as the Beamer opt-out
+    // was changed. Deleting the shown page leads to another one, although the change was made here.
     if (
-      sandboxStatus === "ready" &&
-      portRef.current !== null &&
-      lastRenderedDocRef.current !== doc
+      previousDoc.entryHtml === doc.entryHtml &&
+      (hasSameFiles(previousDoc, doc) || (own !== null && hasSameFiles(own, doc)))
     ) {
-      portRef.current.postMessage(handshake.createRenderMessage(doc));
-      lastRenderedDocRef.current = doc;
+      return;
     }
-  }, [doc, handshake, sandboxStatus]);
+    ownDocRef.current = null;
+    resetPreview(doc);
+  }, [doc, resetPreview]);
 
-  const commitDoc = useCallback(
+  /** Shows the open file with a new text. */
+  const commitSource = useCallback(
+    (nextSource: string) => {
+      ownDocRef.current = openWebProject(nextSource, activeFilePath, files, openedPage).doc;
+      onChange?.(nextSource);
+    },
+    [activeFilePath, files, onChange, openedPage],
+  );
+
+  const commitStored = useCallback(
     (nextDoc: WebProjectDocument) => {
       // Preserve Beamer-Opt-Out flag across edits & preset switches
       const preserved: WebProjectDocument =
@@ -570,26 +992,86 @@ export function WebWorkspaceView({
               },
             }
           : nextDoc;
-      onChange?.(serializeWebProjectDocument(preserved));
+      commitSource(serializeWebProjectDocument(preserved));
     },
-    [doc.meta?.showcaseOptOut, onChange],
+    [commitSource, doc.meta?.showcaseOptOut],
   );
 
   const handleEditContent = useCallback(
     (nextContent: string) => {
-      if (readOnly) {
+      if (isActiveReadOnly) {
         return;
       }
-      const nextFiles = doc.files.map((f) =>
+      setFileError(null);
+      if (stored === null) {
+        commitSource(nextContent);
+        return;
+      }
+      const nextFiles = stored.files.map((f) =>
         f.path === effectiveActiveFile.path ? { ...f, content: nextContent } : f,
       );
-      commitDoc({ ...doc, files: nextFiles });
+      commitStored({ ...stored, files: nextFiles });
     },
-    [commitDoc, doc, effectiveActiveFile.path, readOnly],
+    [commitSource, commitStored, effectiveActiveFile.path, isActiveReadOnly, stored],
   );
 
-  const handleAddFile = useCallback(() => {
-    if (readOnly) {
+  const sizeLimit = useMemo(
+    () => [
+      createSizeLimit(MAX_WEB_FILE_BYTES, () =>
+        setFileError(
+          `Nicht übernommen: Eine Datei darf höchstens ${MAX_WEB_FILE_BYTES / 1024} KB groß sein. Verkleinere zum Beispiel das Bild.`,
+        ),
+      ),
+    ],
+    [],
+  );
+
+  /** Adds or deletes a file that is stored on its own; only one such request runs at a time. */
+  const fileRequestRunningRef = useRef<boolean>(false);
+  const requestFileChange = useCallback(
+    async (request: () => Promise<void>, nextFiles: readonly WebProjectFile[]) => {
+      if (fileRequestRunningRef.current) {
+        return false;
+      }
+      fileRequestRunningRef.current = true;
+      ownDocRef.current = openWebProject(source, activeFilePath, nextFiles, openedPage).doc;
+      try {
+        await request();
+        return true;
+      } catch (err) {
+        setFileError(
+          err instanceof TypeError || !(err instanceof Error)
+            ? "Der Server ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal."
+            : err.message,
+        );
+        return false;
+      } finally {
+        fileRequestRunningRef.current = false;
+      }
+    },
+    [activeFilePath, openedPage, source],
+  );
+
+  const addFile = useCallback(
+    async (file: WebProjectFile): Promise<boolean> => {
+      if (stored === null) {
+        return (
+          onCreateFile !== undefined &&
+          (await requestFileChange(
+            () => onCreateFile(file.path, file.content),
+            [...doc.files, file],
+          ))
+        );
+      }
+      setStoredActivePath(file.path);
+      commitStored({ ...stored, files: [...stored.files, file] });
+      return true;
+    },
+    [commitStored, doc.files, onCreateFile, requestFileChange, stored],
+  );
+
+  const handleAddFile = useCallback(async () => {
+    if (!canAddFiles) {
       return;
     }
     setFileError(null);
@@ -607,66 +1089,63 @@ export function WebWorkspaceView({
       setFileError(`Datei „${normalized}“ existiert bereits.`);
       return;
     }
-    const nextDoc: WebProjectDocument = {
-      ...doc,
-      files: [
-        ...doc.files,
-        {
-          path: normalized,
-          mimeType: inferMimeTypeFromPath(normalized),
-          content: "",
-        },
-      ],
-    };
-    setNewFileName("");
-    setActivePath(normalized);
-    commitDoc(nextDoc);
-  }, [commitDoc, doc, newFileName, readOnly]);
+    // A deleted file with this name may have left its undo steps. Separate files have ids as keys.
+    if (stored !== null) {
+      editorDocument?.leftFiles.delete(normalized);
+    }
+    const added = await addFile({
+      path: normalized,
+      mimeType: inferMimeTypeFromPath(normalized),
+      content: "",
+    });
+    if (added) {
+      setNewFileName("");
+    }
+  }, [addFile, canAddFiles, doc.files, editorDocument, newFileName, stored]);
 
-  const executeDeleteFile = useCallback(
-    (pathToDelete: string) => {
-      if (readOnly || pathToDelete === doc.entryHtml || doc.files.length <= 1) {
-        return;
-      }
-      const target = doc.files.find((f) => f.path === pathToDelete) ?? null;
-      const remaining = doc.files.filter((f) => f.path !== pathToDelete);
-      if (activePath === pathToDelete) {
-        setActivePath(doc.entryHtml);
-      }
-      setPendingConfirm(null);
-      setLastDeletedFile(target);
-      commitDoc({ ...doc, files: remaining });
-    },
-    [activePath, commitDoc, doc, readOnly],
-  );
-
-  const handleRequestDeleteFile = useCallback(
-    (pathToDelete: string) => {
-      if (readOnly || pathToDelete === doc.entryHtml || doc.files.length <= 1) {
-        return;
-      }
-      setFileError(null);
-      setPendingConfirm({ kind: "delete-file", path: pathToDelete });
-    },
-    [doc.entryHtml, doc.files.length, readOnly],
-  );
-
-  const handleUndoDeleteFile = useCallback(() => {
-    if (readOnly || lastDeletedFile === null) {
+  const executeDeleteFile = async (pathToDelete: string) => {
+    setPendingConfirm(null);
+    const target = doc.files.find((f) => f.path === pathToDelete);
+    if (target === undefined || !canDeleteFile(target)) {
       return;
     }
+    if (stored === null) {
+      const deleted =
+        onDeleteFile !== undefined &&
+        (await requestFileChange(
+          () => onDeleteFile(pathToDelete),
+          doc.files.filter((f) => f !== target),
+        ));
+      if (deleted) {
+        setLastDeletedFile(target);
+      }
+      return;
+    }
+    if (storedActivePath === pathToDelete) {
+      setStoredActivePath(stored.entryHtml);
+    }
+    setLastDeletedFile(target);
+    commitStored({ ...stored, files: stored.files.filter((f) => f.path !== pathToDelete) });
+  };
+
+  const handleRequestDeleteFile = useCallback((pathToDelete: string) => {
+    setFileError(null);
+    setPendingConfirm({ kind: "delete-file", path: pathToDelete });
+  }, []);
+
+  const handleUndoDeleteFile = useCallback(async () => {
+    if (!canAddFiles || lastDeletedFile === null) {
+      return;
+    }
+    setFileError(null);
     if (doc.files.some((f) => f.path === lastDeletedFile.path)) {
       setLastDeletedFile(null);
       return;
     }
-    const restored = lastDeletedFile;
-    setLastDeletedFile(null);
-    setActivePath(restored.path);
-    commitDoc({
-      ...doc,
-      files: [...doc.files, restored],
-    });
-  }, [commitDoc, doc, lastDeletedFile, readOnly]);
+    if (await addFile(lastDeletedFile)) {
+      setLastDeletedFile(null);
+    }
+  }, [addFile, canAddFiles, doc.files, lastDeletedFile]);
 
   const executeLoadPreset = useCallback(
     (presetId: WebPresetId) => {
@@ -674,10 +1153,12 @@ export function WebWorkspaceView({
       setFileError(null);
       setPendingConfirm(null);
       setLastDeletedFile(null);
-      setActivePath(preset.document.entryHtml);
-      commitDoc(preset.document);
+      setStoredActivePath(preset.document.entryHtml);
+      resetPreview(preset.document);
+      commitStored(preset.document);
+      onProjectReplaced?.();
     },
-    [commitDoc],
+    [commitStored, onProjectReplaced, resetPreview],
   );
 
   const handleRequestLoadPreset = useCallback(
@@ -685,7 +1166,7 @@ export function WebWorkspaceView({
       if (readOnly) {
         return;
       }
-      if (isUnmodifiedWebPreset(doc)) {
+      if (isUnmodifiedWebPreset(stored ?? doc)) {
         executeLoadPreset(presetId);
         return;
       }
@@ -697,7 +1178,7 @@ export function WebWorkspaceView({
         labelDe: preset.labelDe,
       });
     },
-    [doc, executeLoadPreset, readOnly],
+    [doc, executeLoadPreset, readOnly, stored],
   );
 
   const handleJumpToConsoleLocation = useCallback(
@@ -712,10 +1193,10 @@ export function WebWorkspaceView({
         editorApiRef.current.jumpToPosition(targetLine, targetCol, { focus: true });
       } else {
         pendingJumpRef.current = { path: filePath, line: targetLine, col: targetCol };
-        setActivePath(filePath);
+        selectFile(filePath);
       }
     },
-    [effectiveActiveFile.path],
+    [effectiveActiveFile.path, selectFile],
   );
 
   const handleFocusConsoleTab = useCallback(() => {
@@ -725,10 +1206,36 @@ export function WebWorkspaceView({
 
   const runTooltip = useMemo(() => formatRunTooltipDe("Ausführen"), []);
   const handleRunPreview = useCallback(() => {
-    sendRenderToSandbox(docRef.current);
+    requestedRunRef.current = docRef.current;
+    setStoppedByLoop(false);
+    const port = portRef.current;
+    const started = startedRenderRef.current;
+    // Clicking again on an unchanged program must not hide that it is an endless loop.
+    const sameProgram = isCurrentProgram(started) && hasSameFiles(started.doc, docRef.current);
+    if (
+      sandboxStatus === "timeout" ||
+      (port !== null &&
+        !sameProgram &&
+        missedHeartbeatsRef.current >= SANDBOX_STALLED_HEARTBEATS)
+    ) {
+      restartSandbox();
+    } else if (port !== null) {
+      sendRenderToSandbox(port, docRef.current, true);
+    }
+    // Otherwise the sandbox is still connecting and runs the project as soon as it is ready.
     focusSeqRef.current += 1;
     setFocusTabRequest({ tabId: "preview", seq: focusSeqRef.current, revealOnCompact: true });
-  }, [sendRenderToSandbox]);
+  }, [restartSandbox, sandboxStatus, sendRenderToSandbox]);
+
+  const hasJavaScript = useMemo(() => projectHasJavaScript(doc), [doc]);
+  const previewHint =
+    doc.entryHtml === ""
+      ? "Für die Vorschau fehlt eine HTML-Datei, zum Beispiel index.html"
+      : stoppedByLoop
+        ? "Angehalten: vermutlich Endlosschleife"
+        : hasJavaScript && (runningDoc === null || !hasSameFiles(runningDoc, withShownPage(doc, runningDoc)))
+          ? "JavaScript startet erst mit „Ausführen“"
+          : null;
 
   const activeLanguage = useMemo(
     () => resolveEditorLanguage({ filePath: effectiveActiveFile.path }),
@@ -857,6 +1364,16 @@ export function WebWorkspaceView({
             </button>
           ) : null}
 
+          {previewHint !== null ? (
+            <span
+              role="status"
+              class="oide-toolbar-meta"
+              style={{ color: stoppedByLoop ? "var(--oide-danger)" : "var(--oide-fg-muted)" }}
+            >
+              {previewHint}
+            </span>
+          ) : null}
+
           <span
             class="oide-toolbar-meta"
             style={{
@@ -871,11 +1388,13 @@ export function WebWorkspaceView({
                 <button
                   type="button"
                   class="oide-btn oide-btn--compact"
-                  onClick={() => setReloadCounter((c) => c + 1)}
+                  onClick={restartSandbox}
                 >
                   Erneut verbinden
                 </button>
               </>
+            ) : sandboxStatus === "restarting" ? (
+              "Vorschau startet neu…"
             ) : (
               "Verbinde…"
             )}
@@ -920,37 +1439,39 @@ export function WebWorkspaceView({
                   }
             }
           >
-            {/* Zone-4 Opaque-Origin Sandbox: strictly `sandbox="allow-scripts"` WITHOUT `allow-same-origin`! */}
-            <iframe
-              key={handshake.nonce}
-              ref={iframeRef}
-              title="Web-Vorschau (Zone-4 Sandbox)"
-              src={handshake.iframeUrl}
-              sandbox="allow-scripts"
-              style={
-                viewportPreset === "desktop"
-                  ? {
-                      width: "100%",
-                      height: "100%",
-                      minHeight: "260px",
-                      border: 0,
-                      display: "block",
-                      background: "#ffffff",
-                    }
-                  : {
-                      width: `${viewportLayout.simulatedWidthPx}px`,
-                      height: `${viewportLayout.simulatedHeightPx}px`,
-                      border: 0,
-                      display: "block",
-                      background: "#ffffff",
-                      transform:
-                        viewportLayout.scale < 1
-                          ? `scale(${viewportLayout.scale})`
-                          : undefined,
-                      transformOrigin: "top left",
-                    }
-              }
-            />
+            {/* Zone-4 Opaque-Origin Sandbox: scripts and forms only, strictly WITHOUT `allow-same-origin`! */}
+            {sandboxStatus !== "restarting" ? (
+              <iframe
+                key={handshake.nonce}
+                ref={iframeRef}
+                title="Web-Vorschau (Zone-4 Sandbox)"
+                src={handshake.iframeUrl}
+                sandbox="allow-scripts allow-forms"
+                style={
+                  viewportPreset === "desktop"
+                    ? {
+                        width: "100%",
+                        height: "100%",
+                        minHeight: "260px",
+                        border: 0,
+                        display: "block",
+                        background: "#ffffff",
+                      }
+                    : {
+                        width: `${viewportLayout.simulatedWidthPx}px`,
+                        height: `${viewportLayout.simulatedHeightPx}px`,
+                        border: 0,
+                        display: "block",
+                        background: "#ffffff",
+                        transform:
+                          viewportLayout.scale < 1
+                            ? `scale(${viewportLayout.scale})`
+                            : undefined,
+                        transformOrigin: "top left",
+                      }
+                }
+              />
+            ) : null}
           </div>
         </div>
       </div>
@@ -962,8 +1483,11 @@ export function WebWorkspaceView({
       handshake.iframeUrl,
       handshake.nonce,
       isSplitSlot,
+      previewHint,
+      restartSandbox,
       runTooltip,
       sandboxStatus,
+      stoppedByLoop,
       viewportLayout.labelDe,
       viewportLayout.scale,
       viewportLayout.scaledHeightPx,
@@ -1002,10 +1526,12 @@ export function WebWorkspaceView({
                 ? "Sandbox bereit"
                 : sandboxStatus === "timeout"
                   ? "Zeitüberschreitung"
-                  : "Verbinde…"}
+                  : sandboxStatus === "restarting"
+                    ? "Startet neu…"
+                    : "Verbinde…"}
             </span>
             <span style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
-              Startdatei: <code>{doc.entryHtml}</code> · {doc.files.length} Datei(en)
+              Startdatei: <code>{doc.entryHtml || "fehlt"}</code> · {doc.files.length} Datei(en)
             </span>
           </div>
 
@@ -1013,11 +1539,7 @@ export function WebWorkspaceView({
             type="button"
             class="oide-btn oide-btn--compact"
             disabled={consoleEntries.length === 0}
-            onClick={() => {
-              setConsoleEntries([]);
-              setConsoleTruncated(false);
-              setExpandedEntryIds(new Set());
-            }}
+            onClick={clearConsole}
           >
             Leeren
           </button>
@@ -1026,7 +1548,7 @@ export function WebWorkspaceView({
         {consoleEntries.length === 0 ? (
           <div class="oide-card" style={{ color: "var(--oide-fg-muted)", fontSize: "13px" }}>
             Noch keine Konsolenausgaben oder Fehler. Verwende <code>console.log(...)</code> in
-            deinem JavaScript — Laufzeitfehler erscheinen hier automatisch.
+            deinem JavaScript und klicke auf „Ausführen“ — Laufzeitfehler erscheinen hier automatisch.
           </div>
         ) : (
           <ul
@@ -1176,6 +1698,7 @@ export function WebWorkspaceView({
       </div>
     ),
     [
+      clearConsole,
       consoleEntries,
       consoleTruncated,
       doc.entryHtml,
@@ -1254,27 +1777,30 @@ export function WebWorkspaceView({
           </button>
         ) : null}
 
-        <select
-          aria-label="Web-Vorlage auswählen"
-          class="oide-select oide-toolbar-select"
-          disabled={readOnly}
-          value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
-          onChange={(e) => {
-            const nextVal = e.currentTarget.value;
-            if (nextVal.length > 0) {
-              handleRequestLoadPreset(nextVal as WebPresetId);
-            }
-          }}
-        >
-          <option value="">Vorlage laden…</option>
-          {WEB_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.labelDe}
-            </option>
-          ))}
-        </select>
+        {/* A template replaces all files at once, which only a stored project can take. */}
+        {stored !== null ? (
+          <select
+            aria-label="Web-Vorlage auswählen"
+            class="oide-select oide-toolbar-select"
+            disabled={readOnly}
+            value={WEB_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? ""}
+            onChange={(e) => {
+              const nextVal = e.currentTarget.value;
+              if (nextVal.length > 0) {
+                handleRequestLoadPreset(nextVal as WebPresetId);
+              }
+            }}
+          >
+            <option value="">Vorlage laden…</option>
+            {WEB_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.labelDe}
+              </option>
+            ))}
+          </select>
+        ) : null}
 
-        {!readOnly ? (
+        {canAddFiles ? (
           <div style={{ display: "inline-flex", gap: "4px", marginLeft: "auto", flexShrink: 0 }}>
             <input
               type="text"
@@ -1286,7 +1812,7 @@ export function WebWorkspaceView({
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  handleAddFile();
+                  void handleAddFile();
                 }
               }}
               style={{ width: "110px" }}
@@ -1294,7 +1820,7 @@ export function WebWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact"
-              onClick={handleAddFile}
+              onClick={() => void handleAddFile()}
             >
               + Datei
             </button>
@@ -1341,7 +1867,7 @@ export function WebWorkspaceView({
                 if (pendingConfirm.kind === "preset") {
                   executeLoadPreset(pendingConfirm.presetId);
                 } else {
-                  executeDeleteFile(pendingConfirm.path);
+                  void executeDeleteFile(pendingConfirm.path);
                 }
               }}
             >
@@ -1370,7 +1896,7 @@ export function WebWorkspaceView({
             <button
               type="button"
               class="oide-btn oide-btn--compact"
-              onClick={handleUndoDeleteFile}
+              onClick={() => void handleUndoDeleteFile()}
             >
               Rückgängig
             </button>
@@ -1386,7 +1912,7 @@ export function WebWorkspaceView({
         </div>
       ) : null}
 
-      {parsed.error !== null || fileError !== null ? (
+      {isDamaged || fileError !== null ? (
         <div
           role="alert"
           class="oide-card--error"
@@ -1396,7 +1922,8 @@ export function WebWorkspaceView({
             borderBottom: "1px solid var(--oide-border)",
           }}
         >
-          {fileError ?? `Ungültiges Web-Projekt (${parsed.error}) — Standard-Vorlage geladen.`}
+          {fileError ??
+            "Dieses Web-Projekt ist beschädigt und lässt sich nicht öffnen. Du siehst den gespeicherten Text, er bleibt unverändert."}
         </div>
       ) : null}
 
@@ -1412,9 +1939,19 @@ export function WebWorkspaceView({
                 role="tab"
                 aria-selected={isActive}
                 class="oide-tab"
-                onClick={() => setActivePath(file.path)}
+                onClick={() => selectFile(file.path)}
               >
                 {file.path}
+                {readOnlyPaths.has(file.path) ? (
+                  <span
+                    role="img"
+                    aria-label="schreibgeschützt"
+                    title="schreibgeschützt"
+                    style={{ marginLeft: "6px" }}
+                  >
+                    <LockIcon size={12} />
+                  </span>
+                ) : null}
               </button>
             );
           })}
@@ -1429,7 +1966,7 @@ export function WebWorkspaceView({
               onChange={(e) => {
                 const nextPath = e.currentTarget.value;
                 if (nextPath.length > 0) {
-                  setActivePath(nextPath);
+                  selectFile(nextPath);
                 }
               }}
             >
@@ -1441,7 +1978,7 @@ export function WebWorkspaceView({
             </select>
           ) : null}
 
-          {!readOnly && effectiveActiveFile.path !== doc.entryHtml ? (
+          {canDeleteFile(effectiveActiveFile) ? (
             <button
               type="button"
               class="oide-btn oide-btn--compact"
@@ -1464,7 +2001,10 @@ export function WebWorkspaceView({
           theme={theme}
           language={activeLanguage}
           filePath={effectiveActiveFile.path}
-          readOnly={readOnly}
+          // Files of a stored project have no id, so the shell only knows the project as a whole.
+          {...(stored !== null ? { fileKey: effectiveActiveFile.path } : {})}
+          readOnly={isActiveReadOnly}
+          extraExtensions={sizeLimit}
           ariaLabel={`Quelltext von ${effectiveActiveFile.path}`}
           {...(fontSizePx !== undefined ? { fontSizePx } : {})}
           {...(wordWrap !== undefined ? { wordWrap } : {})}

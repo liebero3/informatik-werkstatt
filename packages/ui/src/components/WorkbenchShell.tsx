@@ -8,6 +8,11 @@ import type {
   WorkbenchToolbarAction,
 } from "../module-sdk.js";
 import type { EffectiveUiConfig } from "../profiles.js";
+import {
+  EditorDocumentContext,
+  type EditorDocument,
+  type LeftFiles,
+} from "../editor/editor-document.js";
 import { AdaptiveTabBar, type AdaptiveTabItem } from "./AdaptiveTabBar.js";
 import {
   BookIcon,
@@ -38,7 +43,7 @@ import {
   SplitHandle,
   clampSplitPercent,
 } from "./SplitHandle.js";
-import { useDialogFocusTrap } from "./focus-trap.js";
+import { hasOpenDialog, useDialogFocusTrap } from "./focus-trap.js";
 
 export type FullscreenSlot = "none" | "primary" | "stage";
 export type CompactActiveTab = "primary" | "stage";
@@ -167,7 +172,8 @@ function collectNodeText(node: ComponentChildren, out: string[]): void {
     }
     return;
   }
-  if (typeof node === "object" && "props" in node) {
+  // Labels of buttons such as "Erneut speichern" are not part of the status.
+  if (typeof node === "object" && "props" in node && node.type !== "button") {
     const props = (node as { readonly props?: { readonly children?: ComponentChildren } }).props;
     if (props?.children !== undefined) {
       collectNodeText(props.children, out);
@@ -570,12 +576,18 @@ export interface WorkbenchShellProps {
   readonly theme: ThemeId;
   readonly module: WorkbenchModule;
   readonly activeFilePath?: string;
+  /** Account and workspace of the shown file. When it changes, all editor undo steps are dropped. */
+  readonly editorScope?: string;
+  /** Identifies the shown file within `editorScope`; stays the same when it is renamed. */
+  readonly editorFileKey?: string;
   readonly topBarActions?: readonly WorkbenchToolbarAction[];
   readonly overflowMenuFooter?: ComponentChildren;
   readonly hideCompactTabs?: boolean;
-  readonly isKeyboardOpen?: boolean;
+  /** From `useVisualViewport`, the only place that detects the virtual keyboard. */
+  readonly isKeyboardOpen: boolean;
   readonly drawerContent?: ComponentChildren;
   readonly bottomLeft?: ComponentChildren;
+  /** While the status bar is hidden, the menu shows it as well, and the banner in case of an error. */
   readonly bottomRight?: ComponentChildren;
   readonly topBanner?: ComponentChildren;
   readonly onBugReportClick?: () => void;
@@ -640,57 +652,16 @@ function useCompactViewport(): boolean {
   return useMediaQuery("(max-width: 839px)");
 }
 
+function useShortViewport(): boolean {
+  return useMediaQuery("(max-height: 500px)");
+}
+
 function useWideDesktopViewport(): boolean {
   return useMediaQuery("(min-width: 1280px)");
 }
 
 function useThreePaneDesktopViewport(): boolean {
   return useMediaQuery("(min-width: 1366px)");
-}
-
-const VIRTUAL_KEYBOARD_DROP_PX = 150;
-const PINCH_ZOOM_SCALE_THRESHOLD = 1.05;
-
-/**
- * Pure helper detecting an open virtual keyboard from `visualViewport` metrics.
- * Guards against iOS pinch-zoom (`scale > 1.05`) so zooming never falsely hides `.oide-mobile-nav`.
- */
-export function isVirtualKeyboardHeightDrop(
-  innerHeight: number,
-  viewportHeight: number,
-  scale = 1,
-): boolean {
-  if (typeof scale === "number" && scale > PINCH_ZOOM_SCALE_THRESHOLD) {
-    return false;
-  }
-  return innerHeight - viewportHeight > VIRTUAL_KEYBOARD_DROP_PX;
-}
-
-/**
- * Detects an open virtual keyboard via `visualViewport` height drop (> 150px)
- * so `.oide-mobile-nav` hides automatically and never obscures typed code on iOS/iPadOS.
- */
-function useVirtualKeyboardDetected(): boolean {
-  const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    if (typeof window === "undefined" || window.visualViewport === null || window.visualViewport === undefined) {
-      return;
-    }
-    const vv = window.visualViewport;
-    const check = () => {
-      setOpen(isVirtualKeyboardHeightDrop(window.innerHeight, vv.height, vv.scale));
-    };
-    check();
-    vv.addEventListener("resize", check, { passive: true });
-    window.addEventListener("resize", check, { passive: true });
-    return () => {
-      vv.removeEventListener("resize", check);
-      window.removeEventListener("resize", check);
-    };
-  }, []);
-
-  return open;
 }
 
 /**
@@ -837,10 +808,12 @@ export function WorkbenchShell({
   theme,
   module,
   activeFilePath = "Main.java",
+  editorScope,
+  editorFileKey,
   topBarActions,
   overflowMenuFooter,
   hideCompactTabs = false,
-  isKeyboardOpen = false,
+  isKeyboardOpen,
   drawerContent,
   bottomLeft,
   bottomRight,
@@ -866,10 +839,11 @@ export function WorkbenchShell({
   const hasDrawerViews = drawerViews !== undefined && drawerViews.length > 0;
   const hasDrawer = drawerContent !== undefined || hasDrawerViews;
   const isCompact = useCompactViewport();
+  const isShort = useShortViewport();
+  /** CSS hides Zone E there; the menu and the error banner take over its content. */
+  const isStatusBarHidden = (isCompact || isShort) && !hideCompactTabs;
   const isWideDesktop = useWideDesktopViewport();
   const isThreePaneDesktop = useThreePaneDesktopViewport();
-  const detectedKeyboardOpen = useVirtualKeyboardDetected();
-  const keyboardOpen = isKeyboardOpen || detectedKeyboardOpen;
   const [drawerState, setDrawerState] = useState<DrawerState>(() =>
     createInitialDrawerState(hasDrawer, config.pinnableDrawer, isWideDesktop),
   );
@@ -915,6 +889,10 @@ export function WorkbenchShell({
 
   const registerSecondarySlot = useCallback(
     (payload: WorkbenchSecondarySlotPayload | null) => {
+      if (payload === null) {
+        // The view is gone. The next one, e.g. for another file, numbers its focus requests from 1 again.
+        lastHandledFocusSeqRef.current = 0;
+      }
       setSecondarySlotState((prev) => {
         if (payload === null) {
           return prev === null ? prev : null;
@@ -966,6 +944,11 @@ export function WorkbenchShell({
   // Select the module's default secondary tab when its split-slot first registers.
   useEffect(() => {
     if (effectiveSecondarySlot === null) {
+      return;
+    }
+    // The shown file has no output, so there is nothing to see but the editor.
+    if (effectiveSecondarySlot.tabs.length === 0) {
+      setCompactTab("primary");
       return;
     }
     if (slotInitializedModuleRef.current !== module.id) {
@@ -1108,6 +1091,7 @@ export function WorkbenchShell({
       if (
         event.key === "Escape" &&
         !event.defaultPrevented &&
+        !hasOpenDialog() &&
         fullscreen !== "none" &&
         !paletteOpen &&
         !shortcutsOpen &&
@@ -1145,7 +1129,7 @@ export function WorkbenchShell({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !hasOpenDialog()) {
         setDrawerState((prev) => reduceDrawerState(prev, { type: "close" }, canPinDrawer));
         drawerTriggerRef.current?.focus();
       }
@@ -1162,7 +1146,7 @@ export function WorkbenchShell({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !hasOpenDialog()) {
         setOverflowOpen(false);
         overflowTriggerRef.current?.focus();
       }
@@ -1246,11 +1230,11 @@ export function WorkbenchShell({
     maxInlineButtons,
   );
   const hasOverflowFooter = overflowMenuFooter !== undefined && overflowMenuFooter !== null;
-  const hasCompactBugAction = isCompact && config.showBugButton && onBugReportClick !== undefined;
-  const hasCompactStatusInMenu =
-    isCompact &&
-    !hideCompactTabs &&
-    (compactStatus.label.length > 0 || compactStatus.beamerProtected || bottomLeft !== undefined);
+  const hasCompactBugAction = (isCompact || isStatusBarHidden) && config.showBugButton && onBugReportClick !== undefined;
+  const menuStatusRows = isStatusBarHidden
+    ? [bottomLeft, bottomRight].filter((row) => row !== undefined && row !== null)
+    : [];
+  const hasCompactStatusInMenu = menuStatusRows.length > 0;
   const showOverflowTrigger =
     overflowActions.length > 0 || hasOverflowFooter || hasCompactBugAction || hasCompactStatusInMenu;
 
@@ -1292,6 +1276,12 @@ export function WorkbenchShell({
     [mergedInspectorTabs, activeInspector?.id],
   );
 
+  const leftFiles = useMemo<LeftFiles>(() => new Map(), [editorScope]);
+  const editorDocument = useMemo<EditorDocument | null>(
+    () => (editorFileKey === undefined ? null : { fileKey: editorFileKey, leftFiles }),
+    [editorFileKey, leftFiles],
+  );
+
   const primaryViewProps =
     module.focusTarget !== undefined
       ? { activeFilePath, focusTarget: module.focusTarget, registerSecondarySlot }
@@ -1310,7 +1300,7 @@ export function WorkbenchShell({
         data-dragging={draggingSplit ? "true" : "false"}
         data-compact-tab={compactTab}
         data-has-mobile-nav={!hideCompactTabs ? "true" : "false"}
-        data-keyboard-open={keyboardOpen ? "true" : "false"}
+        data-keyboard-open={isKeyboardOpen ? "true" : "false"}
         data-drawer-pinned={effectiveDrawerPinned ? "true" : "false"}
         data-three-pane={isThreePaneActive ? "true" : "false"}
         data-layout-preset={effectiveLayoutPreset}
@@ -1322,7 +1312,7 @@ export function WorkbenchShell({
         aria-label="Werkzeugleiste"
         data-menu-open={overflowOpen ? "true" : "false"}
       >
-        <div class="oide-topbar-inner">
+        <div class="oide-topbar-inner oide-topbar-inner--workbench">
           <div class="oide-topbar-group oide-topbar-left">
             {hasDrawer && (
               <button
@@ -1369,7 +1359,7 @@ export function WorkbenchShell({
                 }}
               >
                 <SearchIcon size={15} />
-                <span>{searchButtonLabelDe}</span>
+                <span class="oide-topbar-secondary-label">{searchButtonLabelDe}</span>
                 <kbd class="oide-kbd oide-topbar-search-kbd">⌘K</kbd>
               </button>
             )}
@@ -1386,7 +1376,7 @@ export function WorkbenchShell({
                   : action.id === "run"
                     ? <PlayIcon size={14} />
                     : null;
-              const compactHideLabel = action.id === "help-hand" && renderedIcon !== null;
+              const isIconEnough = action.variant !== "primary" && renderedIcon !== null;
               return (
                 <button
                   key={action.id}
@@ -1399,9 +1389,7 @@ export function WorkbenchShell({
                   onClick={action.onClick}
                 >
                   {renderedIcon}
-                  <span
-                    class={compactHideLabel ? "oide-topbar-action-label--compact-hide" : undefined}
-                  >
+                  <span class={isIconEnough ? "oide-topbar-secondary-label" : undefined}>
                     {action.labelDe}
                   </span>
                 </button>
@@ -1467,34 +1455,22 @@ export function WorkbenchShell({
                         {overflowActions.length > 0 && (
                           <div class="oide-menu-divider" role="separator" />
                         )}
-                        <div class="oide-menu-status" aria-label="Speicher- und Sitzungsstatus">
-                          {bottomLeft !== undefined && bottomLeft !== null && (
-                            <div class="oide-menu-status-row">{bottomLeft}</div>
-                          )}
-                          {(compactStatus.label.length > 0 || compactStatus.beamerProtected) && (
-                            <div class="oide-menu-status-row">
-                              {compactStatus.label.length > 0 && (
-                                <span
-                                  class={`oide-status-pill ${
-                                    compactStatus.severity === "error"
-                                      ? "oide-status-pill--error"
-                                      : compactStatus.severity === "ok"
-                                        ? "oide-status-pill--ok"
-                                        : compactStatus.severity === "warning"
-                                          ? "oide-status-pill--accent"
-                                          : "oide-status-pill--idle"
-                                  }`}
-                                >
-                                  {compactStatus.label}
-                                </span>
-                              )}
-                              {compactStatus.beamerProtected && (
-                                <span class="oide-status-pill oide-status-pill--accent">
-                                  Beamer-Schutz aktiv
-                                </span>
-                              )}
+                        <div
+                          class="oide-menu-status"
+                          aria-label="Speicher- und Sitzungsstatus"
+                          onClick={(event) => {
+                            // Its buttons can open a dialog, which must not share Escape with the menu.
+                            if ((event.target as Element).closest("button") !== null) {
+                              setOverflowOpen(false);
+                              overflowTriggerRef.current?.focus();
+                            }
+                          }}
+                        >
+                          {menuStatusRows.map((row, index) => (
+                            <div key={index} class="oide-menu-status-row">
+                              {row}
                             </div>
-                          )}
+                          ))}
                         </div>
                       </>
                     )}
@@ -1541,20 +1517,19 @@ export function WorkbenchShell({
         <div class="oide-top-banner">{topBanner}</div>
       )}
 
-      {/* Compact (< 840px) persistent conflict/error status banner (#99) */}
-      {isCompact && !hideCompactTabs && (compactStatus.hasConflict || compactStatus.hasError) && (
+      {/* Persistent conflict/error status banner while the status bar is hidden (#99) */}
+      {isStatusBarHidden && (compactStatus.hasConflict || compactStatus.hasError) && (
         <div class="oide-mobile-status-banner" role="alert">
-          <span class="oide-mobile-status-banner-text">
-            {compactStatus.details.join(" · ") || compactStatus.label}
-          </span>
+          <div class="oide-mobile-status-banner-text">{bottomRight}</div>
           {config.showBugButton && onBugReportClick !== undefined && (
             <button
               type="button"
               class="oide-btn oide-btn--compact"
+              aria-label="Problem melden"
               onClick={onBugReportClick}
             >
               <BugIcon size={14} />
-              <span>Problem melden</span>
+              <span class="oide-bug-label">Problem melden</span>
             </button>
           )}
         </div>
@@ -1709,7 +1684,7 @@ export function WorkbenchShell({
                     ))}
                   </div>
                 )}
-                {fullscreen === "none" && (
+                {fullscreen === "none" && !isCompact && (
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon oide-collapse-btn"
@@ -1761,7 +1736,11 @@ export function WorkbenchShell({
               pinnedTaskBar !== null &&
               effectiveCollapsedPane !== "primary" &&
               pinnedTaskBar}
-            <div class="oide-pane-content">{module.PrimaryView(primaryViewProps)}</div>
+            <div class="oide-pane-content">
+              <EditorDocumentContext.Provider value={editorDocument}>
+                {module.PrimaryView(primaryViewProps)}
+              </EditorDocumentContext.Provider>
+            </div>
           </section>
 
           <SplitHandle
@@ -1782,7 +1761,7 @@ export function WorkbenchShell({
                 compactMode={config.id === "explorer" ? "overflow-only" : "icon-active-label"}
               />
               <div class="oide-pane-header-actions">
-                {fullscreen === "none" && (
+                {fullscreen === "none" && !isCompact && (
                   <button
                     type="button"
                     class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon oide-collapse-btn"

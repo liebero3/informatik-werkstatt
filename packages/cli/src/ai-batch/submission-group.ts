@@ -137,7 +137,10 @@ export function describeCheck(
   const { tests, diagnostics } = check.details.untrusted;
   const failed = tests.filter((test) => !test.passed);
   return [
-    `Automatische Prüfung: ${check.passedTests} von ${check.totalTests} Tests bestanden.`,
+    // `passed` is false then, too, but no test has failed.
+    check.totalTests === 0
+      ? "Automatische Prüfung: Es lief kein Test."
+      : `Automatische Prüfung: ${check.passedTests} von ${check.totalTests} Tests bestanden.`,
     ...(check.errorCode !== null
       ? [`Sie wurde nicht zu Ende geführt (${check.errorCode}).`]
       : []),

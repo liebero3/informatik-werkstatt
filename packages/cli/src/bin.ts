@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { formatDiagnostics } from "./verify/report.js";
 import { verifyPath } from "./verify/task-verifier.js";
 import { McpStdioServer } from "./mcp/stdio-server.js";
-import { importLegacyDatabase } from "./importer/legacy-importer.js";
+import { describeImportWarnings, importLegacyDatabase } from "./importer/legacy-importer.js";
 import { executeCourseSync, redactToken } from "./sync/course-sync.js";
 import { formatSyncReport } from "./sync/report.js";
 import { AI_BATCH_USAGE, runAiBatchCommand } from "./ai-batch/command.js";
@@ -24,7 +25,10 @@ function printUsage(): void {
       "                       --archive-missing  Archive synced assignments that are no longer in the directory",
       ...AI_BATCH_USAGE,
       "  oide mcp             Start the thin stdio JSON-RPC 2.0 MCP adapter (requires OIDE_API_URL and OIDE_AGENT_TOKEN)",
-      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--dry-run] [--json]",
+      "  oide import-legacy-db --source <legacy.db> --target <target.db> [--data-dir <legacy-data>] [--target-data-dir <new-data>] [--same-source] [--fallback-school <school>] [--dry-run] [--json]",
+      "                       --same-source      Repeat an import although no commit-pseudonym proves that the target came from this legacy database",
+      "                       --fallback-school  Name or slug of the school for rows that name none, if there are several schools",
+      "                       --dry-run          Only report what would change",
       "",
     ].join("\n"),
   );
@@ -45,12 +49,15 @@ function parseSyncArgs(args: readonly string[]) {
   }).values;
 }
 
+/** Unknown options are an error: `--dryrun` must never start a real import. */
 function parseImportArgs(args: readonly string[]) {
   return parseOptions(args, {
     source: { type: "string" },
     target: { type: "string" },
     "data-dir": { type: "string" },
     "target-data-dir": { type: "string" },
+    "same-source": { type: "boolean", default: false },
+    "fallback-school": { type: "string" },
     "dry-run": { type: "boolean", default: false },
     json: { type: "boolean", default: false },
   }).values;
@@ -100,20 +107,12 @@ async function runCommand(
   if (command === "verify") {
     const target = parseOptions(rest, {}, 1).positionals[0] ?? ".";
     const result = verifyPath(target);
-    if (result.ok) {
-      process.stdout.write(
-        `[oide verify] PASSED (${result.kind}): ${result.dirPath}\n`,
-      );
-      return 0;
-    }
-    process.stderr.write(
-      `[oide verify] FAILED (${result.kind}): ${result.dirPath}\n`,
+    const out = result.ok ? process.stdout : process.stderr;
+    out.write(
+      `[oide verify] ${result.ok ? "PASSED" : "FAILED"} (${result.kind}): ${result.dirPath}\n`,
     );
-    for (const d of result.diagnostics) {
-      const loc = d.filePath !== undefined ? ` (${d.filePath})` : "";
-      process.stderr.write(`  - [${d.code}]${loc}: ${d.message}\n`);
-    }
-    return 1;
+    out.write(formatDiagnostics(result.diagnostics).map((line) => `${line}\n`).join(""));
+    return result.ok ? 0 : 1;
   }
 
   if (command === "sync") {
@@ -163,6 +162,9 @@ async function runCommand(
 
   if (command === "import-legacy-db") {
     const parsed = parseImportArgs(rest);
+    const dataDir = parsed["data-dir"];
+    const targetDataDir = parsed["target-data-dir"];
+    const fallbackSchool = parsed["fallback-school"];
     if (!parsed.source || !parsed.target) {
       process.stderr.write(
         "[oide import-legacy-db] Missing required --source <legacy.db> and --target <target.db> arguments.\n",
@@ -172,10 +174,10 @@ async function runCommand(
     const report = importLegacyDatabase({
       sourcePath: parsed.source,
       targetPath: parsed.target,
-      ...(parsed["data-dir"] !== undefined ? { dataDir: parsed["data-dir"] } : {}),
-      ...(parsed["target-data-dir"] !== undefined
-        ? { targetDataDir: parsed["target-data-dir"] }
-        : {}),
+      ...(dataDir !== undefined ? { dataDir } : {}),
+      ...(targetDataDir !== undefined ? { targetDataDir } : {}),
+      ...(fallbackSchool !== undefined ? { fallbackSchool } : {}),
+      sameSource: parsed["same-source"],
       dryRun: parsed["dry-run"],
     });
 
@@ -185,6 +187,9 @@ async function runCommand(
       process.stdout.write(
         `[oide import-legacy-db] ${report.dryRun ? "DRY-RUN OK" : "IMPORT OK"}: ${report.detectedLegacyTables.length} legacy table(s) inspected.\n`,
       );
+      for (const warning of describeImportWarnings(report)) {
+        process.stderr.write(`  - ${warning}\n`);
+      }
     } else {
       process.stderr.write(
         `[oide import-legacy-db] FAILED (${report.errorCode ?? "error"}): ${report.errorMessage ?? "Unknown error"}\n`,

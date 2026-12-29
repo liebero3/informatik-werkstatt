@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   COLLAB_SESSION_NOTE_MAX_LENGTH,
+  isHiddenTestConventionPath,
   type CollabChangeSetJson,
   type CollabFileStateResponse,
   type CollabHandoverRequestState,
@@ -14,7 +15,6 @@ import {
   type CollabSerializedUpdate,
   type CollabSessionNoteResponse,
 } from "@oide/contracts";
-import { isHiddenTestConventionPath } from "../courses/assignment-files.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import type { CasBlobStore } from "../storage/cas-blob-store.js";
 import type { RealtimeBroker } from "./broker.js";
@@ -1490,17 +1490,30 @@ export class CollabAuthority {
 
   /**
    * Graceful shutdown drain: flushes all dirty collaborative files across all
-   * active workspaces and clears pending timers.
+   * active workspaces and clears pending timers. Throws at the end if some could not be saved.
    */
   async drainAll(): Promise<void> {
     const workspaceIds = [...this.sessions.keys()];
+    const unsavedIds: number[] = [];
+    const errors: unknown[] = [];
     for (const wsId of workspaceIds) {
       const session = this.sessions.get(wsId);
       if (session !== undefined && session.flushTimer !== null) {
         clearTimeout(session.flushTimer);
         session.flushTimer = null;
       }
-      await this.flushWorkspace(wsId);
+      try {
+        await this.flushWorkspace(wsId);
+      } catch (err: unknown) {
+        unsavedIds.push(wsId);
+        errors.push(err);
+      }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(
+        errors,
+        `Shared editing changes were not saved for workspaces ${unsavedIds.join(", ")}.`,
+      );
     }
   }
 }

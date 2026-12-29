@@ -3,6 +3,7 @@ import type {
   NativeCommandEvent,
   NativeDirtyFileSnapshot,
   NativeEditorContext,
+  NativeEnvironment,
   NativeSaveAckEvent,
   OideNativeBridgeV1,
 } from "@oide/contracts";
@@ -447,7 +448,7 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     expect(retryableSnapshots.map((s) => s.fileId)).toEqual(["f3"]);
     expect(saveEngine.hasRetryableDirtyChanges("ws1")).toBe(true);
 
-    // Foreground reconciliation with skipConflictAndFrozen MUST NOT re-upload f1 (conflict) or f2 (frozen)
+    // Foreground reconciliation MUST NOT re-upload f1 (conflict) or f2 (frozen)
     const retryFetch = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -459,10 +460,11 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
         { status: 200, headers: { "Content-Type": "application/json" } },
       ),
     );
+    const reconcileJournal = new MemoryOnlyDirtyJournal();
     const engineReconcile = new SaveEngine({
       sharedDevice: true,
       authClient,
-      dirtyJournal: new MemoryOnlyDirtyJournal(),
+      dirtyJournal: reconcileJournal,
       keepaliveScheduler: scheduler,
       fetch: retryFetch,
       clientSessionId: "sess-reconcile",
@@ -496,7 +498,9 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
 
     expect(harness.collectDirty()).toEqual([]);
     expect(engineReconcile.hasRetryableDirtyChanges("ws1")).toBe(false);
-    await engineReconcile.flushAll("ws1", { skipConflictAndFrozen: true });
+    // The server has the late exam text; the conflict still needs a decision.
+    expect((await reconcileJournal.listAll()).map((entry) => entry.fileId)).toEqual(["f1"]);
+    await engineReconcile.flushAll("ws1");
     expect(retryFetch).not.toHaveBeenCalled();
 
     // After resolving conflict (clientSeq advances to 2), late 409 ack for seq=1 MUST be ignored!
@@ -537,6 +541,27 @@ describe("NativeHostAdapter & SaveEngine background save integration (#110)", ()
     engineReconcile.dispose();
     unbind();
     saveEngine.dispose();
+  });
+
+  it("counts the app as shared unless it says otherwise, and a plain browser never", async () => {
+    const { bridge } = createMockNativeBridge();
+    const isShared = (getEnvironment: OideNativeBridgeV1["getEnvironment"]) =>
+      new NativeHostAdapter({ oideNative: { ...bridge, getEnvironment } }).isSharedDevice();
+    const environment = await bridge.getEnvironment();
+    expect(await isShared(async () => environment)).toBe(true);
+    expect(await isShared(async () => ({ ...environment, sharedDevice: false }))).toBe(false);
+    expect(await isShared(() => Promise.reject(new Error("no answer")))).toBe(true);
+    expect(await isShared(async () => ({}) as NativeEnvironment)).toBe(true);
+    expect(await new NativeHostAdapter({}).isSharedDevice()).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      const silent = isShared(() => new Promise(() => {}));
+      await vi.runAllTimersAsync();
+      expect(await silent).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("forwards editor context transitions (java -> python -> web -> blocks) and cleans up command/insert listeners (#111)", () => {

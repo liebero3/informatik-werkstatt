@@ -297,6 +297,23 @@ describe("Agent-API: assignments, context and resuming a run", () => {
       expect((await ask(`/assignments/${reference}/context`, undefined, single)).statusCode).toBe(200);
     });
 
+    it("accepts every course slug it lists", async () => {
+      // LTI launches and imports create slugs that the course form would reject.
+      for (const [index, courseSlug] of ["lti/inf_q1.2", "informatik"].entries()) {
+        const other = await createCourse(`2026-27/q1-gk${index + 2}`);
+        run("UPDATE courses SET slug = ? WHERE id = ?", courseSlug, other);
+        const otherId = await createAssignment(other, SLUG);
+        const query = `?courseSlug=${encodeURIComponent(courseSlug)}`;
+        const reference = encodeURIComponent(SLUG);
+        expect((await list(query)).assignments).toMatchObject([{ assignmentId: otherId, courseSlug }]);
+        for (const route of ["context", "submissions"]) {
+          const res = await ask(`/assignments/${reference}/${route}${query}`);
+          expect(res.statusCode, res.body).toBe(200);
+          expect(res.json()).toMatchObject({ assignmentId: otherId });
+        }
+      }
+    });
+
     it("gives the reason for its own school, whatever slugs other schools have", async () => {
       const other = await createCourse("2026-27/fremd");
       const foreignId = Number(await createAssignment(other, "q1-lds/gesperrt"));
@@ -906,6 +923,33 @@ describe("Agent-API: assignments, context and resuming a run", () => {
         record(wsId, stateOf(wsId), FAILED);
         expect(await check()).toMatchObject({ isCurrent: true, passed: false, errorCode: null });
       });
+    });
+
+    it("leave out problems of the grader, which say nothing about the program", async () => {
+      const wsId = (await open(anna)).id;
+      const summary = "Die Prüfung konnte nicht starten.";
+      const problem = {
+        ok: false,
+        engine: "java",
+        passed: false,
+        summary,
+        totalTests: 0,
+        passedTests: 0,
+        failedTests: 0,
+        tests: [],
+        durationMs: 1,
+        errorMessage: summary,
+      } as const;
+      const checking = vi.spyOn(backend.graderService, "grade");
+      checking.mockResolvedValue({ ...problem, errorCode: "crashed" });
+      await grade(anna, wsId);
+      expect(runs()).toHaveLength(0);
+      expect(await check()).toBeNull();
+      // An endless loop does say something.
+      checking.mockResolvedValue({ ...problem, errorCode: "timeout" });
+      await grade(anna, wsId);
+      expect(runs()).toHaveLength(1);
+      expect(await check()).toMatchObject({ errorCode: "timeout" });
     });
 
     it("reach the learner even if they cannot be stored", async () => {
