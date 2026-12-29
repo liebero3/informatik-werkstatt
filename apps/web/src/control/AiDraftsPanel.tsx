@@ -212,9 +212,12 @@ function AiDraftsReview({
     }
   };
 
-  // The buttons just used are often gone; keyboard and screen reader users go on from here.
+  // The buttons just used are often gone; keyboard and screen reader users go on from here. Whoever
+  // goes on typing meanwhile only hears the message.
   useEffect(() => {
-    if (message !== null) {
+    const isTyping =
+      document.activeElement?.matches(".oide-ctrl-ai-editor :is(input, textarea)") === true;
+    if (message !== null && !isTyping) {
       messageRef.current?.focus({ preventScroll: true });
     }
   }, [message]);

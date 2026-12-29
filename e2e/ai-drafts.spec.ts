@@ -350,6 +350,18 @@ test("Plenumsvorschlag bringt eine Lösung auf den Beamer", async ({ page, conte
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
   await expect(draft).toHaveCount(0);
   await expect(page.getByText("Ausgeblendete Plenumsvorschläge (1)")).toBeVisible();
+
+  // For all assignments of the course, there is no suggestion. Choosing one under „KI-Entwürfe“ counts here, too.
+  const filter = page.getByLabel("Aufgabe filtern (optional)");
+  await filter.selectOption("");
+  await expect(page.getByText("Ausgeblendete Plenumsvorschläge (1)")).toHaveCount(0);
+  await openDrafts(page);
+  const picker = page.getByLabel("Aufgabe für KI-Entwürfe");
+  await picker.selectOption({ index: (await picker.locator("option").first().getAttribute("value")) === prepared.id ? 1 : 0 });
+  await picker.selectOption(prepared.id);
+  await page.getByRole("tab", { name: "Beamer" }).click();
+  await expect(filter).toHaveValue(prepared.id);
+  await expect(page.getByText("Ausgeblendete Plenumsvorschläge (1)")).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -441,6 +453,7 @@ test("Ein angefangener Text überlebt jeden Wechsel und eine neue Anmeldung, abe
   await text.fill("Nur halb fertig, und noch ein Satz");
   await save.deliver();
   await expect(page.getByText("Text von 1 Hinweis geändert.")).toBeVisible();
+  await expect(text).toBeFocused();
   await expect(text).toHaveValue("Nur halb fertig, und noch ein Satz");
 
   // Signing out asks first; afterwards nothing is left for the next person.
@@ -502,6 +515,22 @@ test("Lernende behalten ihren Hinweis bei abgelaufener Anmeldung, nach „iPad l
     page.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))),
   ]);
   await expect(page.getByText("Deine Anmeldung ist abgelaufen").first()).toBeVisible();
+  await expect(panel).toBeVisible();
+
+  // Opened again, the task does not begin with a hint that may have been withdrawn meanwhile.
+  await page.getByRole("button", { name: "Dev-Login" }).first().click();
+  await expect(page.getByText("Deine Anmeldung ist abgelaufen")).toHaveCount(0);
+  await page.getByRole("button", { name: "Startseite" }).first().click();
+  await expect(page.locator(".cm-content")).toHaveCount(0);
+  const unreachable = page.waitForResponse("**/ai-hints");
+  await page.route("**/ai-hints", (route) => route.fulfill({ status: 503, json: {} }));
+  await page.goBack();
+  await (await unreachable).finished();
+  await expect(page.locator(".cm-content").first()).toContainText("erstes");
+  await page.getByRole("tab", { name: /^Aufgabe/ }).first().click();
+  await expect(panel).toHaveCount(0);
+  await page.unroute("**/ai-hints");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(panel).toBeVisible();
 
   await page.getByRole("button", { name: "Weitere Aktionen" }).click();

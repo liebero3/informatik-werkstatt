@@ -27,8 +27,12 @@ export function useReleasedAiHints(
   } | null>(null);
 
   useEffect(() => {
-    if (workspaceId === null || sessionExpired) {
-      return; // The page of an expired session keeps what it shows.
+    if (workspaceId === null) {
+      setLoaded(null); // Until the task is opened again, a hint may have been withdrawn.
+      return;
+    }
+    if (sessionExpired) {
+      return; // The page keeps what it shows.
     }
     let cancelled = false;
     let lastRequest = 0;

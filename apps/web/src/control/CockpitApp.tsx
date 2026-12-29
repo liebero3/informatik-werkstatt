@@ -2047,7 +2047,7 @@ function AccountCockpit({
                   onSelectCourse={handleSelectCourse}
                   assignments={assignments}
                   selectedAssignmentId={activeAssignmentId}
-                  onSelectAssignment={setSelectedAssignmentId}
+                  onSelectAssignment={selectAssignment}
                   desk={grading.aiHints}
                   sessionExpired={sessionExpired}
                   apiFetch={apiFetch}
@@ -2171,10 +2171,10 @@ function AccountCockpit({
                     </div>
                   </div>
 
-                  {activeAssignmentId.length > 0 ? (
+                  {filterAssignmentId.length > 0 ? (
                     <PlenumDraftsPanel
-                      key={activeAssignmentId}
-                      assignmentId={activeAssignmentId}
+                      key={filterAssignmentId}
+                      assignmentId={filterAssignmentId}
                       sessionExpired={sessionExpired}
                       apiFetch={apiFetch}
                       candidates={beamerCandidates}
