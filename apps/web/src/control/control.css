@@ -1270,6 +1270,51 @@
     flex: 1 1 auto;
   }
 
+  /* AI drafts */
+  .oide-ctrl-ai-message {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    outline: none;
+  }
+
+  .oide-ctrl-ai-hint {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    padding: 12px 14px;
+    border: 1px solid var(--oide-border);
+    border-radius: 10px;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-ctrl-ai-hint .oide-ctrl-subtitle,
+  .oide-ctrl-ai-question {
+    margin: 0;
+  }
+
+  .oide-ctrl-ai-tick {
+    min-height: 44px;
+    color: var(--oide-fg);
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .oide-ctrl-ai-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border: 1px solid var(--oide-accent);
+    border-radius: 10px;
+  }
+
+  .oide-ctrl-code-line--meant {
+    background: var(--oide-accent-soft);
+    box-shadow: inset 3px 0 0 var(--oide-accent);
+  }
+
   .oide-ctrl-excerpt-grid {
     display: grid;
     grid-template-columns: minmax(0, 140px) minmax(0, 140px) minmax(0, 1fr);

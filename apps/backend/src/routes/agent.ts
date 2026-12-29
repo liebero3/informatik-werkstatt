@@ -245,6 +245,21 @@ export function assignmentAccessParams(ctx: AgentKeyContext): readonly [number, 
   return [ctx.ownerUserId, ctx.ownerSchoolRole === "system_admin" ? 1 : 0, ctx.schoolId];
 }
 
+export function belongsToUnfinishedExam(
+  row: Pick<AssignmentAccessRow, "has_active_exam" | "preset" | "visibility" | "due_at">,
+): boolean {
+  if (row.has_active_exam === 1) {
+    return true;
+  }
+  // An assignment in exam mode has no row in `exams`. Whether somebody has opened it does not
+  // matter here: without a due date only archiving ends it.
+  return (
+    row.preset === "exam" &&
+    row.visibility !== "archived" &&
+    !(row.due_at !== null && Date.parse(row.due_at) <= Date.now())
+  );
+}
+
 /**
  * Decides whether a key may see an assignment:
  * 1. Hard Exam Firewall: active/unarchived exams (`exams.state != 'archived'`) return 404, and so
@@ -256,18 +271,9 @@ export function checkAssignmentAccess(
   agentCtx: AgentKeyContext,
   row: AssignmentAccessRow,
 ): AssignmentResolution {
-  // Hard Exam Firewall: active/unarchived exams NEVER exist for agent scopes.
-  if (row.has_active_exam === 1) {
+  // Hard Exam Firewall: exams that are not over NEVER exist for agent scopes.
+  if (belongsToUnfinishedExam(row)) {
     return NOT_FOUND;
-  }
-
-  // An assignment in exam mode has no row in `exams`. Whether somebody has opened it does not
-  // matter here: without a due date only archiving ends it.
-  if (row.preset === "exam" && row.visibility !== "archived") {
-    const isOver = row.due_at !== null && Date.parse(row.due_at) <= Date.now();
-    if (!isOver) {
-      return NOT_FOUND;
-    }
   }
 
   // School isolation.
@@ -580,7 +586,7 @@ function createHintWriter(
   );
   // Every edit has to move `updated_at`: that is how a draft counts as touched.
   const existingStmt = db.prepare(
-    `SELECT id, number, visibility, file_id, request_sha256, read_sha256, base_sha256,
+    `SELECT id, number, visibility, file_id, request_sha256, read_sha256, base_sha256, updated_at,
             (visibility != 'student_visible' AND status = 'open'
              AND updated_at = created_at) AS is_untouched
        FROM workspace_issues
@@ -644,6 +650,7 @@ function createHintWriter(
           request_sha256: string;
           read_sha256: string | null;
           base_sha256: string | null;
+          updated_at: string;
           is_untouched: number;
         }
       | undefined;
@@ -691,13 +698,13 @@ function createHintWriter(
           "This hint is already published, edited or resolved and stays as it is",
         );
       }
+      const version = nextHintVersion(existing.updated_at);
       db.prepare(
         `UPDATE workspace_issues
             SET file_id = ?, target_ref_json = ?, orig_target_ref_json = ?, anchor_lost = 0,
                 category = ?, visibility = ?, cluster_key = ?, title = ?, body = ?,
                 author_name = ?, request_sha256 = ?, read_sha256 = ?, base_sha256 = ?,
-                created_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                created_at = ?, updated_at = ?
           WHERE id = ?`,
       ).run(
         anchor.fileId,
@@ -712,6 +719,8 @@ function createHintWriter(
         requestSha256,
         hint.baseSha256 ?? null,
         anchor.storedSha256,
+        version,
+        version,
         existing.id,
       );
       written.add(existing.id);
@@ -766,6 +775,14 @@ function createHintWriter(
       hint: { status: "created", issueId: String(lastInsertRowid), number, visibility },
     };
   };
+}
+
+/**
+ * `updated_at` of a hint that is being changed. It names the version a teacher has read, so it moves
+ * on even within a millisecond or after the clock was set back.
+ */
+export function nextHintVersion(updatedAt: string): string {
+  return new Date(Math.max(Date.now(), Date.parse(updatedAt) + 1)).toISOString();
 }
 
 /** Hash of a request that does not depend on the order of its fields. */

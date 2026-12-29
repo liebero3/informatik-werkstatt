@@ -10,6 +10,7 @@ export type CockpitTab =
   | "beamer"
   | "speedgrader"
   | "exams"
+  | "ai-drafts"
   | "oral"
   | "bugs";
 
@@ -50,6 +51,12 @@ export const COCKPIT_NAV_ITEMS: readonly CockpitNavItem[] = [
     label: "Prüfungen & Klausuren",
     shortLabel: "Prüfungen",
     description: "Klausuren starten, einsammeln und archivieren",
+  },
+  {
+    id: "ai-drafts",
+    label: "KI-Entwürfe",
+    shortLabel: "KI-Entwürfe",
+    description: "Hinweise der KI prüfen, ändern und freigeben",
   },
   {
     id: "oral",

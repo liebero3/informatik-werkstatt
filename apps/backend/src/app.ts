@@ -40,6 +40,7 @@ import { registerHelpQueueRoutes } from "./routes/help-queue.js";
 import { AgentAuthService } from "./agent/agent-auth.js";
 import { registerAgentAssignmentRoutes } from "./routes/agent-assignments.js";
 import { registerAgentRoutes } from "./routes/agent.js";
+import { registerAiDraftRoutes } from "./routes/ai-drafts.js";
 import {
   registerLti13Dock,
   type Lti13JwksResolver,
@@ -272,6 +273,7 @@ export function createApp(
     });
     registerAgentAssignmentRoutes(app, { config, dbManager });
   }
+  registerAiDraftRoutes(app, { config, dbManager });
 
   // Hexagonal LMS Docks (controlled by config.enabledDocks).
   if (config.enabledDocks.includes("lti13")) {

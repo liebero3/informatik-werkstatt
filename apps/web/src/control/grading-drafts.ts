@@ -1,4 +1,5 @@
-import { useCallback, useLayoutEffect, useState } from "preact/hooks";
+import { useCallback, useLayoutEffect, useState, type StateUpdater, type Dispatch } from "preact/hooks";
+import type { AiDraftsResponse, AiHintDraft } from "@oide/contracts";
 import { ORAL_EXAM_DEFAULT_SECONDS, type OralRubricLevel } from "./oral-exam-helpers.js";
 import type { SubmissionItem } from "./SpeedGraderPanel.js";
 import type { Loaded } from "./use-loaded.js";
@@ -29,21 +30,44 @@ export const BLANK_ORAL_EXAM_DRAFT: OralExamDraft = {
   remainingSeconds: ORAL_EXAM_DEFAULT_SECONDS,
 };
 
-/** What was typed but not saved yet, by workspace id. A blank draft is never kept. */
+/** A new text for one or several AI hints. */
+export interface HintTextDraft {
+  /** As they were when the editor was opened. */
+  readonly hints: readonly AiHintDraft[];
+  readonly title: string;
+  readonly body: string;
+}
+
+/** What a teacher has begun with the AI hints of one assignment. */
+export interface HintReview {
+  /** By hint id: only what differs from `isTickedAtFirst`. */
+  readonly ticks: Readonly<Record<string, boolean>>;
+  readonly editing: HintTextDraft | null;
+}
+
+export const BLANK_HINT_REVIEW: HintReview = { ticks: {}, editing: null };
+
+/** An editor that was only opened has nothing to lose, and ticks are no text. */
+export function hasUnsavedHintText({ editing }: HintReview): boolean {
+  return (
+    editing !== null &&
+    (editing.title !== (editing.hints[0]!.title ?? "") || editing.body !== editing.hints[0]!.body)
+  );
+}
+
+/** What was begun but not saved yet, by workspace or assignment id. A blank draft is never kept. */
 export type Drafts<D> = Readonly<Record<string, D>>;
 
 export function changeDraft<D extends object>(
   drafts: Drafts<D>,
   blank: D,
-  workspaceId: string,
+  id: string,
   change: (draft: D) => Partial<D>,
 ): Drafts<D> {
-  const draft = drafts[workspaceId] ?? blank;
+  const draft = drafts[id] ?? blank;
   const next = { ...draft, ...change(draft) };
-  const { [workspaceId]: _previous, ...others } = drafts;
-  return JSON.stringify(next) === JSON.stringify(blank)
-    ? others
-    : { ...others, [workspaceId]: next };
+  const { [id]: _previous, ...others } = drafts;
+  return JSON.stringify(next) === JSON.stringify(blank) ? others : { ...others, [id]: next };
 }
 
 /** Removes a draft after saving, unless one of the saved values was changed since then. */
@@ -63,39 +87,53 @@ export function discardSavedDraft<D extends object>(
   return others;
 }
 
+export interface DraftBox<D> {
+  readonly drafts: Drafts<D>;
+  readonly change: (id: string, change: (draft: D) => Partial<D>) => void;
+}
+
+function useDrafts<D extends object>(blank: D) {
+  const [drafts, setDrafts] = useState<Drafts<D>>({});
+  const change = useCallback<DraftBox<D>["change"]>(
+    (id, changeOne) => setDrafts((prev) => changeDraft(prev, blank, id, changeOne)),
+    [blank],
+  );
+  return { drafts, setDrafts, change };
+}
+
 export type LoadedSubmissions = Loaded<readonly SubmissionItem[]>;
 
 /** Selection, drafts and last loaded list of one grading panel. */
-export interface GradingDesk<D> {
+export interface GradingDesk<D> extends DraftBox<D> {
   readonly selectedWorkspaceId: string;
   readonly select: (workspaceId: string) => void;
   /** Kept here as well, so that the drafts can still be read when nothing can be loaded. */
   readonly loaded: LoadedSubmissions | null;
   readonly setLoaded: (loaded: LoadedSubmissions) => void;
-  readonly drafts: Drafts<D>;
-  readonly change: (workspaceId: string, change: (draft: D) => Partial<D>) => void;
   readonly discardSaved: (workspaceId: string, saved: Partial<D>) => void;
 }
 
 function useGradingDesk<D extends object>(blank: D): GradingDesk<D> {
   const [selectedWorkspaceId, select] = useState<string>("");
   const [loaded, setLoaded] = useState<LoadedSubmissions | null>(null);
-  const [drafts, setDrafts] = useState<Drafts<D>>({});
-  const change = useCallback<GradingDesk<D>["change"]>(
-    (workspaceId, changeOne) =>
-      setDrafts((prev) => changeDraft(prev, blank, workspaceId, changeOne)),
-    [blank],
-  );
+  const { drafts, setDrafts, change } = useDrafts(blank);
   const discardSaved = useCallback<GradingDesk<D>["discardSaved"]>(
     (workspaceId, saved) => setDrafts((prev) => discardSavedDraft(prev, workspaceId, saved)),
-    [],
+    [setDrafts],
   );
   return { selectedWorkspaceId, select, loaded, setLoaded, drafts, change, discardSaved };
+}
+
+/** Reviews of AI hints by assignment id, and the last loaded hints of one assignment. */
+export interface HintDesk extends DraftBox<HintReview> {
+  readonly loaded: Loaded<AiDraftsResponse> | null;
+  readonly setLoaded: Dispatch<StateUpdater<Loaded<AiDraftsResponse> | null>>;
 }
 
 export interface GradingState {
   readonly feedback: GradingDesk<FeedbackDraft>;
   readonly oralExam: GradingDesk<OralExamDraft>;
+  readonly aiHints: HintDesk;
   readonly blindMode: boolean;
   readonly setBlindMode: (blindMode: boolean) => void;
   readonly hasDrafts: boolean;
@@ -108,9 +146,13 @@ export interface GradingState {
 export function useGradingState(): GradingState {
   const feedback = useGradingDesk(BLANK_FEEDBACK_DRAFT);
   const oralExam = useGradingDesk(BLANK_ORAL_EXAM_DRAFT);
+  const { drafts: hintReviews, change: changeHintReview } = useDrafts(BLANK_HINT_REVIEW);
+  const [loadedHints, setLoadedHints] = useState<Loaded<AiDraftsResponse> | null>(null);
   const [blindMode, setBlindMode] = useState<boolean>(false);
   const hasDrafts =
-    Object.keys(feedback.drafts).length > 0 || Object.keys(oralExam.drafts).length > 0;
+    Object.keys(feedback.drafts).length > 0 ||
+    Object.keys(oralExam.drafts).length > 0 ||
+    Object.values(hintReviews).some(hasUnsavedHintText);
 
   useLayoutEffect(() => {
     if (!hasDrafts) {
@@ -121,5 +163,11 @@ export function useGradingState(): GradingState {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [hasDrafts]);
 
-  return { feedback, oralExam, blindMode, setBlindMode, hasDrafts };
+  const aiHints: HintDesk = {
+    drafts: hintReviews,
+    change: changeHintReview,
+    loaded: loadedHints,
+    setLoaded: setLoadedHints,
+  };
+  return { feedback, oralExam, aiHints, blindMode, setBlindMode, hasDrafts };
 }
