@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { BLANK_FEEDBACK_DRAFT, changeDraft, discardSavedDraft } from "./grading-drafts.js";
+import type { AiHintDraft } from "@oide/contracts";
+import {
+  BLANK_FEEDBACK_DRAFT,
+  BLANK_HINT_REVIEW,
+  changeDraft,
+  discardSavedDraft,
+  hasUnsavedHintText,
+} from "./grading-drafts.js";
 
 const blank = BLANK_FEEDBACK_DRAFT;
 
@@ -24,5 +31,25 @@ describe("grading drafts", () => {
     const typedOn = { ...drafts, "1": { ...saved, comment: "Gut gelöst" } };
     expect(discardSavedDraft(typedOn, "1", saved)).toBe(typedOn);
     expect(discardSavedDraft(drafts, "3", saved)).toBe(drafts);
+  });
+});
+
+describe("reviews of AI hints", () => {
+  const hints = [{ issueId: "7", title: null, body: "Leeres Feld?" } as AiHintDraft];
+  const opened = { hints, title: "", body: "Leeres Feld?" };
+
+  it("warns only about a text that was changed, not about ticks or an open editor", () => {
+    expect(hasUnsavedHintText({ ticks: { "7": false }, editing: null })).toBe(false);
+    expect(hasUnsavedHintText({ ticks: {}, editing: opened })).toBe(false);
+    expect(hasUnsavedHintText({ ticks: {}, editing: { ...opened, body: "Länge 0?" } })).toBe(true);
+    expect(hasUnsavedHintText({ ticks: {}, editing: { ...opened, title: "Tipp" } })).toBe(true);
+  });
+
+  it("keeps ticks and text per assignment and forgets a review that is over", () => {
+    let reviews = changeDraft({}, BLANK_HINT_REVIEW, "1", () => ({ editing: opened }));
+    reviews = changeDraft(reviews, BLANK_HINT_REVIEW, "2", () => ({ ticks: { "7": false } }));
+    expect(reviews["1"]).toEqual({ ticks: {}, editing: opened });
+    reviews = changeDraft(reviews, BLANK_HINT_REVIEW, "1", () => ({ editing: null }));
+    expect(Object.keys(reviews)).toEqual(["2"]);
   });
 });

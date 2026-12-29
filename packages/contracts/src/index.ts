@@ -16,5 +16,6 @@ export * from "./course-sync.js";
 export * from "./native-bridge.js";
 export * from "./embed-protocol.js";
 export * from "./agent.js";
+export * from "./ai-drafts.js";
 export * from "./hidden-tests.js";
 export * from "./python-data-files.js";

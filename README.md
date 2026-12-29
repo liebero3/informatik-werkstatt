@@ -146,7 +146,7 @@ Teachers who only hold the course role (LTI launch) also name their courses. Suc
 
 #### Draft hints on all submissions (`oide ai-batch`)
 
-One command asks a language model about every submission of an assignment. The answers are stored as drafts: hints for single submissions and one plenum draft with the common mistakes. Nothing is published, learners see a hint only after a teacher has released it. Until the cockpit shows the drafts, `GET /api/v2/agent/assignments/<slug>/hints` lists the hints of a key.
+One command asks a language model about every submission of an assignment. The answers are stored as drafts: hints for single submissions and one plenum draft with the common mistakes. Nothing is published: teachers review the hints in the cockpit under „KI-Entwürfe“, where they change, release or reject them, and find the plenum draft under „Beamer“. Learners see released hints next to the task, marked as written by an AI. A rejected hint is not suggested again for the same code. `GET /api/v2/agent/assignments/<slug>/hints` lists the hints of a key; a rejected one has `status: resolved` and keeps its `visibility` (`draft` or `teacher_only`).
 
 The model runs on any server with an OpenAI-compatible interface that supports `response_format: json_schema`, preferably one of your own.
 
