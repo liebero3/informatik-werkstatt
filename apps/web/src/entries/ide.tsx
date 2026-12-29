@@ -359,6 +359,14 @@ export function resolveNonCollidingJavaFileName(
   return `${stem}${suffix}.java`;
 }
 
+let lastFreeJavaFileId = 1;
+
+/** Never the id of a deleted file, because the editor tells files apart by it. The template file has id 1. */
+function newFreeJavaFileId(files: readonly JavaProjectFile[]): number {
+  lastFreeJavaFileId = Math.max(lastFreeJavaFileId, ...files.map((file) => file.id)) + 1;
+  return lastFreeJavaFileId;
+}
+
 export function prepareParsonsJavaDraft(
   existingDraft: FreeWorkshopDraft | undefined,
   parsonsCode: string,
@@ -375,11 +383,9 @@ export function prepareParsonsJavaDraft(
       : "QueueZaehler.java";
   const className = targetFilePath.replace(/\.java$/i, "");
   const wrappedCode = `public class ${className} {\n${parsonsCode}\n}\n`;
-  const nextId =
-    existingFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
   const nextFiles: readonly JavaProjectFile[] = [
     ...existingFiles,
-    { id: nextId, path: targetFilePath, content: wrappedCode },
+    { id: newFreeJavaFileId(existingFiles), path: targetFilePath, content: wrappedCode },
   ];
   return {
     source: wrappedCode,
@@ -781,6 +787,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // Pure in-memory RAM drafts for free workshops (#96, 0 bytes browser storage)
   const freeDraftsRef = useRef<Map<ModuleKind, FreeWorkshopDraft>>(new Map());
   const [freeDraftRevision, setFreeDraftRevision] = useState<number>(0);
+  /** Counts replaced projects: undo steps of the old one must not reach the new one. */
+  const [projectReplacements, setProjectReplacements] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
 
@@ -1974,6 +1982,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       freeDraftsRef.current.delete(moduleKind);
       setFreeDraftRevision((rev) => rev + 1);
+      setProjectReplacements((count) => count + 1);
       setResetDraftConfirmOpen(false);
       const spec = getDefaultWorkshopSpec(moduleKind);
       setActiveFilePath(spec.filePath);
@@ -3597,10 +3606,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (prevFiles.some((f) => f.path === newPath)) {
         return;
       }
-      const nextId = prevFiles.reduce((max, item) => Math.max(max, item.id), 0) + 1;
       const nextFiles: readonly JavaProjectFile[] = [
         ...prevFiles,
-        { id: nextId, path: newPath, content: initialContent },
+        { id: newFreeJavaFileId(prevFiles), path: newPath, content: initialContent },
       ];
       setGuestJavaFiles(nextFiles);
       setActiveFilePath(newPath);
@@ -5872,6 +5880,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             wordWrap={editorWordWrap}
             tabSize={editorTabSize}
             onChange={handleContentChange}
+            onProjectReplaced={() => setProjectReplacements((count) => count + 1)}
             onEditorReady={handleWebEditorReady}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -7112,6 +7121,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         theme={theme}
         module={activeModule}
         activeFilePath={effectiveEditorFilePath}
+        editorScope={`${principal?.userId ?? "guest"}:${workspaceSessionKey}:${projectReplacements}`}
+        editorFileKey={activeFile?.id ?? String(guestJavaFiles.find((f) => f.path === activeFilePath)?.id ?? activeFilePath)}
         topBarActions={toolbarActions}
         commands={paletteCommands}
         overflowMenuFooter={overflowMenuFooter}

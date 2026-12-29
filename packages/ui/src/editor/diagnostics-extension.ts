@@ -506,6 +506,8 @@ export function buildDiagnosticTooltipDom(
         if (fix.description !== undefined) {
           btn.title = fix.description;
         }
+        // The cursor stays in the editor; on tablets this also keeps the keyboard as it is.
+        btn.addEventListener("mousedown", (ev) => ev.preventDefault());
         btn.addEventListener("click", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
@@ -645,6 +647,15 @@ export const diagnosticsTheme: Extension = EditorView.theme({
   },
 });
 
+/** Taking the focus on a touch screen would open the keyboard. */
+function mayTakeFocus(): boolean {
+  return !(
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
+}
+
 export interface DiagnosticsExtensionOptions {
   readonly getOnApplyQuickFix?: () =>
     | ((diagnosticId: string, quickFixId: string) => void)
@@ -660,6 +671,29 @@ export interface DiagnosticsExtensionOptions {
 export function createDiagnosticsExtension(
   options: DiagnosticsExtensionOptions = {},
 ): Extension {
+  /** The popover with the clicked button closes, so the editor takes over the focus. */
+  const createTooltipDom = (
+    view: EditorView,
+    diagnostics: readonly EditorDiagnostic[],
+    onClose?: () => void,
+  ): HTMLElement => {
+    const onApply = options.getOnApplyQuickFix?.();
+    return buildDiagnosticTooltipDom(diagnostics, {
+      readOnly: view.state.readOnly,
+      ...(onApply !== undefined
+        ? {
+            onApplyQuickFix: (diagnosticId: string, quickFixId: string) => {
+              onApply(diagnosticId, quickFixId);
+              if (mayTakeFocus()) {
+                view.focus();
+              }
+            },
+          }
+        : {}),
+      ...(onClose !== undefined ? { onClose } : {}),
+    });
+  };
+
   const pinnedField = StateField.define<PinnedDiagnosticState | null>({
     create() {
       return null;
@@ -688,15 +722,11 @@ export function createDiagnosticsExtension(
           above: true,
           strictSide: false,
           create(view) {
-            const onApply = options.getOnApplyQuickFix?.();
-            const dom = buildDiagnosticTooltipDom(pinned.diagnostics, {
-              readOnly: view.state.readOnly,
-              ...(onApply !== undefined ? { onApplyQuickFix: onApply } : {}),
-              onClose: () => {
+            return {
+              dom: createTooltipDom(view, pinned.diagnostics, () => {
                 view.dispatch({ effects: setPinnedDiagnostic.of(null) });
-              },
-            });
-            return { dom };
+              }),
+            };
           },
         };
       }),
@@ -706,6 +736,10 @@ export function createDiagnosticsExtension(
     class: "oide-cm6-diag-gutter",
     markers: (view) => view.state.field(diagnosticGutterMarkersField),
     domEventHandlers: {
+      mousedown(_view, _line, event) {
+        event.preventDefault();
+        return true;
+      },
       click(view, line) {
         const lineNo = view.state.doc.lineAt(line.from).number;
         const grouped = groupDiagnosticsByLine(
@@ -753,14 +787,7 @@ export function createDiagnosticsExtension(
       pos: spanFrom,
       end: spanTo,
       above: true,
-      create() {
-        const onApply = options.getOnApplyQuickFix?.();
-        const dom = buildDiagnosticTooltipDom(matching, {
-          readOnly: view.state.readOnly,
-          ...(onApply !== undefined ? { onApplyQuickFix: onApply } : {}),
-        });
-        return { dom };
-      },
+      create: () => ({ dom: createTooltipDom(view, matching) }),
     };
   });
 
@@ -821,13 +848,7 @@ export function jumpToEditorPosition(
     ],
   });
 
-  const shouldFocus =
-    options.focus ??
-    !(typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(pointer: coarse)").matches);
-
-  if (shouldFocus) {
+  if (options.focus ?? mayTakeFocus()) {
     view.focus();
   }
 

@@ -82,6 +82,12 @@ describe("ide Parsons-to-editor safe handoff (#98)", () => {
     expect(draft.source).toContain(sampleCode);
   });
 
+  it("gives the file that replaces a draft a new id, so the editor starts it without old undo steps", () => {
+    const first = prepareParsonsJavaDraft(undefined, "", "replace");
+    const second = prepareParsonsJavaDraft(first, "", "replace");
+    expect(new Set([1, first.files[0]?.id, second.files[0]?.id]).size).toBe(3);
+  });
+
   it("preserves existing free Java files and avoids filename collision in add_file mode", () => {
     const existing: FreeWorkshopDraft = {
       source: "public class Main {}",
@@ -101,5 +107,6 @@ describe("ide Parsons-to-editor safe handoff (#98)", () => {
     expect(next.files[0]?.path).toBe("Main.java");
     expect(next.files[1]?.path).toBe("QueueZaehler.java");
     expect(next.files[2]?.path).toBe("QueueZaehler2.java");
+    expect(new Set(next.files.map((file) => file.id)).size).toBe(3);
   });
 });
