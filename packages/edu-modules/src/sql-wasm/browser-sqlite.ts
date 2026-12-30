@@ -160,11 +160,6 @@ async function loadSqlJs(options: SqlJsLoadOptions = {}): Promise<SqlJsStatic> {
   return promise;
 }
 
-/** Clears the in-memory `sql.js` module cache (intended strictly for unit tests). */
-export function resetSqlJsCacheForTests(): void {
-  sqlJsCache.clear();
-}
-
 function clampRows(value: unknown, fallback: number, maxCap: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return fallback;

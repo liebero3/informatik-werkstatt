@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   StaticModeUnavailableError,
+  buildSqlExecutePayload,
   createStaticModeApiFetch,
   isBuildStaticMode,
   normalizeStaticBasePath,
   resolveRuntimeCapabilities,
   resolveStaticBasePath,
+  resolveStaticHomeLocationUrl,
   resolveStaticSandboxUrl,
 } from "./static-mode.js";
 
@@ -123,5 +125,95 @@ describe("static-mode — RuntimeCapabilities & zero-API fail-closed guard", () 
     expect(resolveStaticSandboxUrl({ doc: fakeDoc, basePath: "./" })).toBe(
       "https://sandbox.school.example.org/sandbox.html",
     );
+
+    // 404.html SPA fallback on deep-link with <base href="/" /> must resolve at site root,
+    // NOT relative to window.location.href (/app/werkstatt/sandbox.html -> 404).
+    const deepLinkDoc = {
+      querySelector: () => null,
+      baseURI: "https://host/",
+    };
+    expect(
+      resolveStaticSandboxUrl({
+        doc: deepLinkDoc,
+        basePath: "./",
+        locationHref: "https://host/app/werkstatt/web",
+      }),
+    ).toBe("https://host/sandbox.html");
+  });
+
+  it("forwards custom seedSql consistently for both static and server SQL execution", () => {
+    expect(
+      buildSqlExecutePayload({
+        sql: "SELECT 1;",
+        profile: "abitur-nrw",
+      }),
+    ).toEqual({
+      sql: "SELECT 1;",
+      profile: "abitur-nrw",
+      dataset: "instahub",
+    });
+
+    expect(
+      buildSqlExecutePayload({
+        sql: "SELECT * FROM books;",
+        profile: "sqlite-standard",
+        seedSql: "   \n  ",
+      }),
+    ).toEqual({
+      sql: "SELECT * FROM books;",
+      profile: "sqlite-standard",
+      dataset: "instahub",
+    });
+
+    expect(
+      buildSqlExecutePayload({
+        sql: "SELECT * FROM books;",
+        profile: "abitur-nrw",
+        seedSql: "CREATE TABLE books (id INTEGER PRIMARY KEY);",
+      }),
+    ).toEqual({
+      sql: "SELECT * FROM books;",
+      profile: "abitur-nrw",
+      dataset: "instahub",
+      seedSql: "CREATE TABLE books (id INTEGER PRIMARY KEY);",
+    });
+  });
+
+  it("resolves shared-device wipe / home target URL without hardcoding /app in static mode", () => {
+    expect(
+      resolveStaticHomeLocationUrl({
+        staticMode: false,
+        useHashRouting: false,
+        basePath: "/",
+        currentPathname: "/app/werkstatt/java",
+      }),
+    ).toBe("/app");
+
+    expect(
+      resolveStaticHomeLocationUrl({
+        staticMode: true,
+        useHashRouting: true,
+        basePath: "./",
+        currentPathname: "/index.html",
+      }),
+    ).toBe("/index.html#/");
+
+    expect(
+      resolveStaticHomeLocationUrl({
+        staticMode: true,
+        useHashRouting: false,
+        basePath: "/informatik-werkstatt/",
+        currentPathname: "/informatik-werkstatt/app/werkstatt/sql",
+      }),
+    ).toBe("/informatik-werkstatt/app");
+
+    expect(
+      resolveStaticHomeLocationUrl({
+        staticMode: true,
+        useHashRouting: false,
+        basePath: "/",
+        currentPathname: "/app/werkstatt/web",
+      }),
+    ).toBe("/app");
   });
 });

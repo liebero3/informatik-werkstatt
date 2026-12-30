@@ -1,21 +1,9 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
+import { normalizeStaticBasePath } from "./src/entries/static-mode.ts";
 
 const isStaticMode = process.env.OIDE_STATIC_MODE === "1";
-
-function normalizeStaticBase(raw: string | undefined): string {
-  const trimmed = (raw ?? "").trim();
-  if (trimmed.length === 0 || trimmed === "." || trimmed === "./") {
-    return "./";
-  }
-  if (trimmed === "/") {
-    return "/";
-  }
-  const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return withLeading.endsWith("/") ? withLeading : `${withLeading}/`;
-}
-
-const resolvedBase = isStaticMode ? normalizeStaticBase(process.env.OIDE_STATIC_BASE) : "/";
+const resolvedBase = isStaticMode ? normalizeStaticBasePath(process.env.OIDE_STATIC_BASE) : "/";
 const resolvedOutDir = isStaticMode ? "dist-static" : "dist";
 
 /**
@@ -58,6 +46,7 @@ const entryInputs: Record<string, string> = isStaticMode
 export default defineConfig({
   base: resolvedBase,
   define: {
+    __OIDE_STATIC_MODE__: JSON.stringify(isStaticMode),
     "import.meta.env.VITE_OIDE_STATIC_MODE": JSON.stringify(isStaticMode ? "1" : "0"),
     "import.meta.env.VITE_OIDE_STATIC_BASE": JSON.stringify(resolvedBase),
   },

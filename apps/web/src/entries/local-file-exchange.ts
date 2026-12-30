@@ -37,6 +37,52 @@ export interface LocalProjectFile {
   readonly content: string;
 }
 
+export interface CollectShareableFilesInput {
+  readonly moduleKind: ModuleKind;
+  readonly source: string;
+  readonly activeFilePath: string;
+  readonly activeFileId: string | null;
+  readonly workspaceFiles: readonly {
+    readonly id: string;
+    readonly path: string;
+    readonly content: string;
+    readonly hiddenFromStudents?: boolean;
+  }[];
+  readonly guestJavaFiles: readonly {
+    readonly path: string;
+    readonly content: string;
+    readonly isHiddenTest?: boolean;
+  }[];
+}
+
+/**
+ * Collects the shareable/exportable project files of the active workshop or workspace,
+ * strictly excluding staff-only hidden grading tests (`hiddenFromStudents === true` /
+ * `isHiddenTest === true`) so teachers never accidentally leak hidden tests into
+ * `.oide-project.json` bundles or `#s=v1...` task links.
+ */
+export function collectShareableLocalProjectFiles(
+  input: CollectShareableFilesInput,
+): readonly LocalProjectFile[] {
+  if (input.workspaceFiles.length > 0) {
+    return input.workspaceFiles
+      .filter((f) => f.hiddenFromStudents !== true)
+      .map((f) => ({
+        path: f.path,
+        content: f.id === input.activeFileId ? input.source : f.content,
+      }));
+  }
+  if (input.moduleKind === "java") {
+    return input.guestJavaFiles
+      .filter((f) => f.isHiddenTest !== true)
+      .map((f) => ({
+        path: f.path,
+        content: f.path === input.activeFilePath ? input.source : f.content,
+      }));
+  }
+  return [{ path: input.activeFilePath, content: input.source }];
+}
+
 export interface OideProjectBundleV1 {
   readonly schema: typeof OIDE_PROJECT_BUNDLE_SCHEMA;
   readonly moduleKind: ModuleKind;
@@ -175,7 +221,9 @@ export function buildProjectBundleExport(options: {
     ...(options.title !== undefined && options.title.trim().length > 0
       ? { title: options.title.trim().slice(0, 160) }
       : {}),
-    ...(options.activeFilePath !== undefined && isValidLocalProjectPath(options.activeFilePath)
+    ...(options.activeFilePath !== undefined &&
+    isValidLocalProjectPath(options.activeFilePath) &&
+    safeFiles.some((f) => f.path === options.activeFilePath)
       ? { activeFilePath: options.activeFilePath }
       : safeFiles[0] !== undefined
         ? { activeFilePath: safeFiles[0].path }
@@ -290,7 +338,13 @@ function inferModuleKindFromFilename(
   if (lower.endsWith(".py")) return "python";
   if (lower.endsWith(".sql")) return "sql";
   if (lower.endsWith(".blocks.json")) return "blocks";
-  if (lower.endsWith(".web.json") || lower.endsWith(".html") || lower.endsWith(".css") || lower.endsWith(".js")) {
+  if (
+    lower.endsWith(".web.json") ||
+    lower.endsWith(".html") ||
+    lower.endsWith(".htm") ||
+    lower.endsWith(".css") ||
+    lower.endsWith(".js")
+  ) {
     return "web";
   }
   if (lower.endsWith(".json")) {
@@ -316,6 +370,34 @@ function webMimeTypeForPath(path: string): string {
   if (lower.endsWith(".svg")) return "image/svg+xml";
   if (lower.endsWith(".json")) return "application/json;charset=utf-8";
   return "text/plain;charset=utf-8";
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function buildWebWrapperHtml(filePaths: readonly string[]): string {
+  const cssLinks = filePaths
+    .filter((p) => p.toLowerCase().endsWith(".css"))
+    .map((p) => `  <link rel="stylesheet" href="${escapeHtmlAttr(p)}" />`);
+  const scriptTags = filePaths
+    .filter((p) => /\.m?js$/i.test(p))
+    .map((p) => `  <script type="module" src="${escapeHtmlAttr(p)}"></script>`);
+  return [
+    "<!doctype html>",
+    '<html lang="de">',
+    "<head>",
+    '  <meta charset="utf-8" />',
+    "  <title>Importiertes Web-Projekt</title>",
+    ...cssLinks,
+    "</head>",
+    "<body>",
+    "  <h1>Importiertes Web-Projekt</h1>",
+    ...scriptTags,
+    "</body>",
+    "</html>",
+    "",
+  ].join("\n");
 }
 
 /**
@@ -395,7 +477,7 @@ export function parseImportedFiles(
       inferredKind === "web" &&
       !cleanName.toLowerCase().endsWith(".json")
     ) {
-      const entryHtml = cleanName.toLowerCase().endsWith(".html") ? cleanName : "index.html";
+      const entryHtml = /\.html?$/i.test(cleanName) ? cleanName : "index.html";
       const webFiles =
         entryHtml === cleanName
           ? [{ path: cleanName, mimeType: webMimeTypeForPath(cleanName), content: first.content }]
@@ -403,27 +485,34 @@ export function parseImportedFiles(
               {
                 path: "index.html",
                 mimeType: "text/html;charset=utf-8",
-                content:
-                  cleanName.toLowerCase().endsWith(".css")
-                    ? `<!doctype html>\n<html lang="de">\n<head>\n  <meta charset="utf-8" />\n  <link rel="stylesheet" href="${cleanName}" />\n</head>\n<body>\n  <h1>Importiertes Web-Projekt</h1>\n</body>\n</html>\n`
-                    : `<!doctype html>\n<html lang="de">\n<head>\n  <meta charset="utf-8" />\n</head>\n<body>\n  <h1>Importiertes Web-Projekt</h1>\n  <script type="module" src="${cleanName}"></script>\n</body>\n</html>\n`,
+                content: buildWebWrapperHtml([cleanName]),
               },
               { path: cleanName, mimeType: webMimeTypeForPath(cleanName), content: first.content },
             ];
-      const doc = parseWebProjectDocument(
-        JSON.stringify({
-          schema: "oide.web.v1",
-          entryHtml,
-          files: webFiles,
-        }),
-      );
-      return {
-        ok: true,
-        kind: "files",
-        moduleKind: "web",
-        activeFilePath: "project.web.json",
-        files: [{ path: "project.web.json", content: serializeWebProjectDocument(doc) }],
-      };
+      try {
+        const doc = parseWebProjectDocument(
+          JSON.stringify({
+            schema: "oide.web.v1",
+            entryHtml,
+            files: webFiles,
+          }),
+        );
+        return {
+          ok: true,
+          kind: "files",
+          moduleKind: "web",
+          activeFilePath: "project.web.json",
+          files: [{ path: "project.web.json", content: serializeWebProjectDocument(doc) }],
+        };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          errorDe:
+            err instanceof Error && err.message.trim().length > 0
+              ? `Web-Projekt konnte nicht importiert werden: ${err.message}`
+              : "Web-Projekt konnte nicht importiert werden.",
+        };
+      }
     }
 
     return {
@@ -463,28 +552,64 @@ export function parseImportedFiles(
 
   const allWeb = sanitized.every((f) => /\.(?:html?|css|m?js|svg|json)$/i.test(f.path));
   if (allWeb) {
-    const entry =
-      sanitized.find((f) => f.path.toLowerCase() === "index.html") ??
-      sanitized.find((f) => f.path.toLowerCase().endsWith(".html")) ??
-      sanitized[0]!;
-    const doc = parseWebProjectDocument(
-      JSON.stringify({
-        schema: "oide.web.v1",
-        entryHtml: entry.path,
-        files: sanitized.map((f) => ({
-          path: f.path,
-          mimeType: webMimeTypeForPath(f.path),
-          content: f.content,
-        })),
-      }),
-    );
-    return {
-      ok: true,
-      kind: "files",
-      moduleKind: "web",
-      activeFilePath: "project.web.json",
-      files: [{ path: "project.web.json", content: serializeWebProjectDocument(doc) }],
-    };
+    const deduped: LocalProjectFile[] = [];
+    const seen = new Set<string>();
+    for (const f of sanitized) {
+      const key = f.path.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        deduped.push(f);
+      }
+    }
+
+    const existingHtml =
+      deduped.find((f) => f.path.toLowerCase() === "index.html") ??
+      deduped.find((f) => /\.html?$/i.test(f.path));
+    const entryHtml = existingHtml !== undefined ? existingHtml.path : "index.html";
+    const finalWebFiles =
+      existingHtml !== undefined
+        ? deduped.map((f) => ({
+            path: f.path,
+            mimeType: webMimeTypeForPath(f.path),
+            content: f.content,
+          }))
+        : [
+            {
+              path: "index.html",
+              mimeType: "text/html;charset=utf-8",
+              content: buildWebWrapperHtml(deduped.map((f) => f.path)),
+            },
+            ...deduped.map((f) => ({
+              path: f.path,
+              mimeType: webMimeTypeForPath(f.path),
+              content: f.content,
+            })),
+          ];
+
+    try {
+      const doc = parseWebProjectDocument(
+        JSON.stringify({
+          schema: "oide.web.v1",
+          entryHtml,
+          files: finalWebFiles,
+        }),
+      );
+      return {
+        ok: true,
+        kind: "files",
+        moduleKind: "web",
+        activeFilePath: "project.web.json",
+        files: [{ path: "project.web.json", content: serializeWebProjectDocument(doc) }],
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        errorDe:
+          err instanceof Error && err.message.trim().length > 0
+            ? `Web-Projekt konnte nicht importiert werden: ${err.message}`
+            : "Web-Projekt konnte nicht importiert werden.",
+      };
+    }
   }
 
   return {

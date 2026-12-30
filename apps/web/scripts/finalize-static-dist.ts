@@ -3,21 +3,14 @@ import {
   existsSync,
   readdirSync,
   readFileSync,
-  statSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  brotliCompressSync,
-  constants as zlibConstants,
-  gzipSync,
-} from "node:zlib";
+import { normalizeStaticBasePath } from "../src/entries/static-mode.ts";
+import { precompressDistDir } from "./precompress-dist.ts";
 
-const MIN_COMPRESS_BYTES = 1024;
-const TEXT_COMPRESSIBLE_EXTENSIONS = new Set([".js", ".mjs", ".css", ".svg", ".json"]);
-const BINARY_COMPRESSIBLE_EXTENSIONS = new Set([".wasm"]);
+export { normalizeStaticBasePath as normalizeStaticBase };
 
 /**
  * Strict Zone-4 sandbox CSP meta policy for static hosts that cannot inject custom HTTP headers.
@@ -39,46 +32,6 @@ export const STATIC_SANDBOX_CSP_META = [
   "base-uri 'none'",
 ].join("; ");
 
-export function normalizeStaticBase(raw: string | undefined): string {
-  const trimmed = (raw ?? "").trim();
-  if (trimmed.length === 0 || trimmed === "." || trimmed === "./") {
-    return "./";
-  }
-  if (trimmed === "/") {
-    return "/";
-  }
-  const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-  return withLeading.endsWith("/") ? withLeading : `${withLeading}/`;
-}
-
-function isCompressibleFile(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  if (
-    lower.endsWith(".map") ||
-    lower.includes(".map.") ||
-    lower.endsWith(".br") ||
-    lower.endsWith(".gz")
-  ) {
-    return false;
-  }
-  const ext = path.extname(lower);
-  return TEXT_COMPRESSIBLE_EXTENSIONS.has(ext) || BINARY_COMPRESSIBLE_EXTENSIONS.has(ext);
-}
-
-function collectFilesRecursive(dir: string, out: string[]): void {
-  if (!existsSync(dir)) {
-    return;
-  }
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectFilesRecursive(fullPath, out);
-    } else if (entry.isFile() && isCompressibleFile(entry.name)) {
-      out.push(fullPath);
-    }
-  }
-}
-
 function injectAfterCharsetMeta(html: string, snippet: string): string {
   const charsetRe = /<meta\s+charset=["']UTF-8["']\s*\/?>/i;
   if (charsetRe.test(html)) {
@@ -92,7 +45,7 @@ export function finalizeStaticDist(distDir: string, baseRaw?: string): {
   readonly wasmAssets: readonly string[];
   readonly precompressedCount: number;
 } {
-  const base = normalizeStaticBase(baseRaw ?? process.env.OIDE_STATIC_BASE);
+  const base = normalizeStaticBasePath(baseRaw ?? process.env.OIDE_STATIC_BASE);
   const idePath = path.join(distDir, "ide.html");
   const embedPath = path.join(distDir, "embed.html");
   const sandboxPath = path.join(distDir, "sandbox.html");
@@ -125,51 +78,10 @@ export function finalizeStaticDist(distDir: string, baseRaw?: string): {
   // 4. GitHub Pages `.nojekyll` marker so asset folders work reliably
   writeFileSync(path.join(distDir, ".nojekyll"), "", "utf8");
 
-  // 5. Precompress static assets >= 1024 B (never compress .map files)
+  // 5. Precompress static assets >= 1024 B via shared helper (never compresses .map files)
+  const precompressed = precompressDistDir(distDir);
+
   const assetsDir = path.join(distDir, "assets");
-  const targets: string[] = [];
-  collectFilesRecursive(assetsDir, targets);
-  if (existsSync(loaderPath) && statSync(loaderPath).isFile()) {
-    targets.push(loaderPath);
-  }
-
-  let precompressedCount = 0;
-  for (const filePath of targets) {
-    const raw = readFileSync(filePath);
-    const brPath = `${filePath}.br`;
-    const gzPath = `${filePath}.gz`;
-    if (raw.byteLength < MIN_COMPRESS_BYTES) {
-      if (existsSync(brPath)) unlinkSync(brPath);
-      if (existsSync(gzPath)) unlinkSync(gzPath);
-      continue;
-    }
-    precompressedCount += 1;
-    const ext = path.extname(filePath).toLowerCase();
-    const brotliMode = TEXT_COMPRESSIBLE_EXTENSIONS.has(ext)
-      ? zlibConstants.BROTLI_MODE_TEXT
-      : zlibConstants.BROTLI_MODE_GENERIC;
-
-    const brBuf = brotliCompressSync(raw, {
-      params: {
-        [zlibConstants.BROTLI_PARAM_QUALITY]: 11,
-        [zlibConstants.BROTLI_PARAM_MODE]: brotliMode,
-        [zlibConstants.BROTLI_PARAM_SIZE_HINT]: raw.byteLength,
-      },
-    });
-    if (brBuf.byteLength < raw.byteLength) {
-      writeFileSync(brPath, brBuf);
-    } else if (existsSync(brPath)) {
-      unlinkSync(brPath);
-    }
-
-    const gzBuf = gzipSync(raw, { level: 9 });
-    if (gzBuf.byteLength < raw.byteLength) {
-      writeFileSync(gzPath, gzBuf);
-    } else if (existsSync(gzPath)) {
-      unlinkSync(gzPath);
-    }
-  }
-
   const assetEntries = existsSync(assetsDir) ? readdirSync(assetsDir) : [];
   const wasmAssets = assetEntries
     .filter((f) => f.endsWith(".wasm"))
@@ -192,7 +104,7 @@ export function finalizeStaticDist(distDir: string, baseRaw?: string): {
     "utf8",
   );
 
-  return { base, wasmAssets, precompressedCount };
+  return { base, wasmAssets, precompressedCount: precompressed.processed };
 }
 
 if (

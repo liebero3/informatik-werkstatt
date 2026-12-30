@@ -100,6 +100,9 @@ export interface JavaExecRuntimeOptions {
   readonly databasePort?: JavaDatabasePort;
 }
 
+/** Compile-time flag defined by Vite (`true` for static build, `false` for server build). */
+declare const __OIDE_STATIC_MODE__: boolean | undefined;
+
 const DATABASE_CONNECTOR_RE = /\bDatabaseConnector\b/;
 
 export function requestUsesDatabaseConnector(req: JavaExecRequest): boolean {
@@ -127,7 +130,12 @@ export function executeJavaRequest(
     const sourceInputs = buildJavaSourceInputs(req.source, req.uri, req.extraFiles);
 
     if (req.kind === "java:junit") {
-      const report = runJUnitTests(sourceInputs, { compilationMode });
+      const report = runJUnitTests(sourceInputs, {
+        compilationMode,
+        ...(runtimeOptions.databasePort !== undefined
+          ? { databasePort: runtimeOptions.databasePort }
+          : {}),
+      });
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java:junit:result",
@@ -341,13 +349,20 @@ export function executeJavaRequest(
 
 /**
  * Async wrapper around `executeJavaRequest` that lazily attaches an isolated in-memory
- * `sql.js` WebAssembly `JavaDatabasePort` ONLY when the Java program actually references
- * `DatabaseConnector`. Ordinary Java runs incur zero WASM overhead.
+ * `sql.js` WebAssembly `JavaDatabasePort` ONLY when client SQLite-WASM is explicitly enabled
+ * (`OIDE_STATIC_MODE=1` / `enableClientSqlWasm: true`) and the Java program references
+ * `DatabaseConnector` (for both `java:run` and `java:junit`).
+ *
+ * In default server builds (`__OIDE_STATIC_MODE__ === false`), Vite/Rolldown dead-code
+ * eliminates the dynamic `sql.js` import completely so zero WASM assets enter `apps/web/dist/`.
  */
 export async function executeJavaRequestAsync(
   req: JavaExecRequest,
 ): Promise<JavaExecResponse> {
-  if (req.kind !== "java:run" || !requestUsesDatabaseConnector(req)) {
+  if (typeof __OIDE_STATIC_MODE__ !== "undefined" && __OIDE_STATIC_MODE__ === false) {
+    return executeJavaRequest(req);
+  }
+  if (req.enableClientSqlWasm !== true || !requestUsesDatabaseConnector(req)) {
     return executeJavaRequest(req);
   }
   let dbPort: JavaDatabasePort | null = null;

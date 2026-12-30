@@ -3,7 +3,6 @@ export {
   INSTAHUB_SEED_SQL,
   createBrowserJavaDatabasePort,
   executeBrowserSql,
-  resetSqlJsCacheForTests,
   resolveBuiltInDatasetSeedSql,
   type BrowserJavaDatabasePortOptions,
   type BrowserSqlExecuteRequest,

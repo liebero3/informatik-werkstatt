@@ -161,30 +161,86 @@ public class Main {
     }
   });
 
-  it("executes Java DatabaseConnector seamlessly through executeJavaRequestAsync without a backend", async () => {
+  it("executes Java DatabaseConnector through executeJavaRequestAsync only when enableClientSqlWasm is true", async () => {
     const javaSource = `
 public class Main {
   public static void main(String[] args) {
     DatabaseConnector conn = new DatabaseConnector("localhost", 0, "instahub", "", "");
     conn.executeStatement("SELECT COUNT(*) AS n FROM users");
     QueryResult res = conn.getCurrentQueryResult();
-    System.out.println("users=" + res.getData()[0][0]);
+    if (res != null) {
+      System.out.println("users=" + res.getData()[0][0]);
+    } else {
+      System.out.println("err=" + conn.getErrorMessage());
+    }
+    conn.close();
+  }
+}
+`;
+    // Default server mode (enableClientSqlWasm omitted): does NOT invoke WASM
+    const serverModeResponse = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 1,
+      source: javaSource,
+    });
+    expect(serverModeResponse.kind).toBe("java:run:result");
+    if (serverModeResponse.kind === "java:run:result") {
+      expect(serverModeResponse.result.compiled).toBe(true);
+      expect(serverModeResponse.result.stdout.trim()).toMatch(/^err=/);
+    }
+
+    // Static mode (enableClientSqlWasm: true): executes against client SQLite-WASM
+    const staticModeResponse = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 2,
+      source: javaSource,
+      enableClientSqlWasm: true,
+    });
+
+    expect(staticModeResponse.kind).toBe("java:run:result");
+    if (staticModeResponse.kind === "java:run:result") {
+      expect(staticModeResponse.result.compiled).toBe(true);
+      expect(staticModeResponse.result.exitStatus).toBe("ok");
+      expect(staticModeResponse.result.stdout.trim()).toBe("users=7");
+    }
+  });
+
+  it("supports java:junit tests using DatabaseConnector in Static Mode via executeJavaRequestAsync", async () => {
+    const junitSource = `
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+
+public class DbTests {
+  @Test
+  public void countsUsersFromCustomSeed() {
+    DatabaseConnector conn = new DatabaseConnector("local", 0, "demo", "", "");
+    conn.executeStatement("SELECT COUNT(*) AS cnt FROM items");
+    QueryResult res = conn.getCurrentQueryResult();
+    assertNotNull(res);
+    assertEquals("2", res.getData()[0][0]);
     conn.close();
   }
 }
 `;
     const response = await executeJavaRequestAsync({
       version: WORKER_PROTOCOL_VERSION,
-      kind: "java:run",
-      requestId: 1,
-      source: javaSource,
+      kind: "java:junit",
+      requestId: 3,
+      source: junitSource,
+      enableClientSqlWasm: true,
+      databaseSeedSql:
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'A'), (2, 'B');",
     });
 
-    expect(response.kind).toBe("java:run:result");
-    if (response.kind === "java:run:result") {
-      expect(response.result.compiled).toBe(true);
-      expect(response.result.exitStatus).toBe("ok");
-      expect(response.result.stdout.trim()).toBe("users=7");
+    expect(response.kind).toBe("java:junit:result");
+    if (response.kind === "java:junit:result") {
+      expect(response.report.compiled).toBe(true);
+      expect(response.report.total).toBe(1);
+      expect(response.report.passed).toBe(1);
+      expect(response.report.failed).toBe(0);
     }
   });
 });

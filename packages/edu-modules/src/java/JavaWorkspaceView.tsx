@@ -165,6 +165,8 @@ export interface JavaWorkspaceViewProps {
   readonly onCreateFile?: (path: string) => Promise<void> | void;
   readonly onRenameFile?: (oldPath: string, newPath: string) => Promise<void> | void;
   readonly onDeleteFile?: (path: string) => Promise<void> | void;
+  /** Explicitly opt into client-side SQLite-WASM (`OIDE_STATIC_MODE=1`) for `DatabaseConnector`. */
+  readonly enableClientSqlWasm?: boolean;
   /** Optional SQL seed script for browser SQLite-WASM `DatabaseConnector` execution. */
   readonly databaseSeedSql?: string;
   /** Optional lazy resolver returning the URL of the `sql.js` `.wasm` asset. */
@@ -502,6 +504,7 @@ export function JavaWorkspaceView({
   onCreateFile,
   onRenameFile,
   onDeleteFile,
+  enableClientSqlWasm = false,
   databaseSeedSql,
   resolveSqlWasmUrl,
 }: JavaWorkspaceViewProps) {
@@ -1083,8 +1086,9 @@ export function JavaWorkspaceView({
       setIsRunning(true);
 
       const usesDb =
-        /\bDatabaseConnector\b/.test(sourceToRun) ||
-        currentExtras.some((f) => /\bDatabaseConnector\b/.test(f.source));
+        enableClientSqlWasm &&
+        (/\bDatabaseConnector\b/.test(sourceToRun) ||
+          currentExtras.some((f) => /\bDatabaseConnector\b/.test(f.source)));
 
       void (async () => {
         let resolvedSqlWasmUrl: string | undefined;
@@ -1103,7 +1107,8 @@ export function JavaWorkspaceView({
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
           ...(runLimitsRef.current !== undefined ? { limits: runLimitsRef.current } : {}),
-          ...(databaseSeedSql !== undefined ? { databaseSeedSql } : {}),
+          ...(enableClientSqlWasm ? { enableClientSqlWasm: true } : {}),
+          ...(enableClientSqlWasm && databaseSeedSql !== undefined ? { databaseSeedSql } : {}),
           ...(resolvedSqlWasmUrl !== undefined ? { sqlWasmUrl: resolvedSqlWasmUrl } : {}),
         });
       })().then((outcome) => {
@@ -1160,7 +1165,15 @@ export function JavaWorkspaceView({
           }
         });
     },
-    [clearDebugSession, databaseSeedSql, requestPanelTab, resolveSqlWasmUrl, showDebugFile, stdinPrefillText],
+    [
+      clearDebugSession,
+      databaseSeedSql,
+      enableClientSqlWasm,
+      requestPanelTab,
+      resolveSqlWasmUrl,
+      showDebugFile,
+      stdinPrefillText,
+    ],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -1203,14 +1216,30 @@ export function JavaWorkspaceView({
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
 
-    void client
-      .runJUnit({
+    const usesDb =
+      enableClientSqlWasm &&
+      (/\bDatabaseConnector\b/.test(sourceToRun) ||
+        currentExtras.some((f) => /\bDatabaseConnector\b/.test(f.source)));
+
+    void (async () => {
+      let resolvedSqlWasmUrl: string | undefined;
+      if (usesDb && resolveSqlWasmUrl !== undefined) {
+        try {
+          resolvedSqlWasmUrl = await resolveSqlWasmUrl();
+        } catch {
+          // Fall back to default sql.js asset resolution if custom resolver fails.
+        }
+      }
+      return client.runJUnit({
         source: sourceToRun,
         uri: currentUri,
         ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
         compilationMode,
-      })
-      .then((outcome) => {
+        ...(enableClientSqlWasm ? { enableClientSqlWasm: true } : {}),
+        ...(enableClientSqlWasm && databaseSeedSql !== undefined ? { databaseSeedSql } : {}),
+        ...(resolvedSqlWasmUrl !== undefined ? { sqlWasmUrl: resolvedSqlWasmUrl } : {}),
+      });
+    })().then((outcome) => {
         if (activeRunTokenRef.current !== runToken) {
           return;
         }
@@ -1233,7 +1262,7 @@ export function JavaWorkspaceView({
         setDiagnosticsSource(sourceToRun);
         requestPanelTab("tests");
       });
-  }, [requestPanelTab]);
+  }, [databaseSeedSql, enableClientSqlWasm, requestPanelTab, resolveSqlWasmUrl]);
 
   const syncAfterDebugStep = useCallback((session: JavaDebugSession, rec: DebugStepRecord) => {
     setDebugStep(rec);

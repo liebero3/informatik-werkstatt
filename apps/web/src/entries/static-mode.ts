@@ -145,16 +145,76 @@ export function createStaticModeApiFetch(): (
   return (path: string) => Promise.reject(new StaticModeUnavailableError(path));
 }
 
+export interface SqlExecuteBodyInput {
+  readonly sql: string;
+  readonly profile: "abitur-nrw" | "sqlite-standard";
+  readonly seedSql?: string;
+}
+
+/**
+ * Builds the request payload for SQL execution (both Static SQLite-WASM and Server
+ * `POST /api/v2/sql/execute`), consistently forwarding custom `seedSql` when present.
+ */
+export function buildSqlExecutePayload(input: SqlExecuteBodyInput): {
+  readonly sql: string;
+  readonly profile: "abitur-nrw" | "sqlite-standard";
+  readonly dataset: "instahub";
+  readonly seedSql?: string;
+} {
+  return {
+    sql: input.sql,
+    profile: input.profile,
+    dataset: "instahub",
+    ...(input.seedSql !== undefined && input.seedSql.trim().length > 0
+      ? { seedSql: input.seedSql }
+      : {}),
+  };
+}
+
+/**
+ * Resolves the target URL after a shared-device wipe or logout (respecting static hash
+ * routing and `OIDE_STATIC_BASE` instead of hardcoding `"/app"`).
+ */
+export function resolveStaticHomeLocationUrl(options: {
+  readonly staticMode: boolean;
+  readonly useHashRouting: boolean;
+  readonly basePath: string;
+  readonly currentPathname: string;
+}): string {
+  if (!options.staticMode) {
+    return "/app";
+  }
+  if (options.useHashRouting) {
+    return `${options.currentPathname}#/`;
+  }
+  const normalized = normalizeStaticBasePath(options.basePath);
+  if (normalized === "/") {
+    return "/app";
+  }
+  return `${normalized.replace(/\/+$/, "")}/app`;
+}
+
+export interface StaticSandboxDocumentLike {
+  readonly querySelector: Document["querySelector"];
+  readonly baseURI?: string;
+}
+
 /**
  * Resolves the Zone-4 `sandbox.html` URL cleanly for static deployments (root, GitHub Pages
- * subpaths, relative `./` builds, or an explicit `<meta name="oide-sandbox-origin">`).
+ * subpaths, relative `./` builds, `404.html` deep-links with `<base href="/" />`, or an
+ * explicit `<meta name="oide-sandbox-origin">`).
  */
 export function resolveStaticSandboxUrl(options?: {
-  readonly doc?: Pick<Document, "querySelector"> | null;
+  readonly doc?: StaticSandboxDocumentLike | null;
   readonly locationHref?: string;
   readonly basePath?: string;
 }): string {
-  const doc = options?.doc !== undefined ? options.doc : typeof document !== "undefined" ? document : null;
+  const doc =
+    options?.doc !== undefined
+      ? options.doc
+      : typeof document !== "undefined"
+        ? document
+        : null;
   const meta = doc?.querySelector<HTMLMetaElement>('meta[name="oide-sandbox-origin"]');
   const metaOrigin = meta?.content?.trim() ?? "";
   if (metaOrigin.length > 0) {
@@ -166,9 +226,14 @@ export function resolveStaticSandboxUrl(options?: {
     return `${basePath}sandbox.html`;
   }
 
+  // Prefer `document.baseURI` so `404.html` deep-links with `<base href="/" />` resolve
+  // `/sandbox.html` at the site root instead of under `/app/werkstatt/sandbox.html`.
+  const docBaseUri = typeof doc?.baseURI === "string" ? doc.baseURI.trim() : "";
   const href =
-    options?.locationHref ??
-    (typeof window !== "undefined" ? window.location.href : "http://localhost/");
+    docBaseUri.length > 0
+      ? docBaseUri
+      : (options?.locationHref ??
+        (typeof window !== "undefined" ? window.location.href : "http://localhost/"));
   try {
     return new URL("sandbox.html", href).toString();
   } catch {

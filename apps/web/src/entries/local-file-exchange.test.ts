@@ -4,6 +4,7 @@ import {
   OIDE_PROJECT_BUNDLE_SCHEMA,
   buildProjectBundleExport,
   buildSingleFileExport,
+  collectShareableLocalProjectFiles,
   isValidLocalProjectPath,
   parseImportedFiles,
   sanitizeDownloadFilename,
@@ -118,6 +119,100 @@ describe("local-file-exchange — single & multi-file export/import (0 browser s
       expect(doc.entryHtml).toBe("index.html");
       expect(doc.files.map((f) => f.path)).toEqual(["index.html", "style.css", "app.js"]);
     }
+
+    // Duplicate web basenames are deduplicated cleanly instead of crashing parseWebProjectDocument
+    const dupWeb = parseImportedFiles(
+      [
+        { filename: "a/style.css", content: "body { color: blue; }" },
+        { filename: "b/style.css", content: "body { color: green; }" },
+        { filename: "index.html", content: "<!doctype html><html><body>Hi</body></html>" },
+      ],
+      "java",
+    );
+    expect(dupWeb.ok).toBe(true);
+    if (dupWeb.ok) {
+      const doc = JSON.parse(dupWeb.files[0]!.content) as {
+        entryHtml: string;
+        files: { path: string; content: string }[];
+      };
+      expect(doc.entryHtml).toBe("index.html");
+      expect(doc.files.map((f) => f.path)).toEqual(["style.css", "index.html"]);
+      expect(doc.files[0]!.content).toBe("body { color: blue; }");
+    }
+
+    // Multi-file web import without any .html file synthesizes a wrapper index.html as entryHtml
+    const cssJsOnly = parseImportedFiles(
+      [
+        { filename: "style.css", content: "h1 { color: teal; }" },
+        { filename: "app.js", content: "console.log('ready');" },
+      ],
+      "java",
+    );
+    expect(cssJsOnly.ok).toBe(true);
+    if (cssJsOnly.ok) {
+      expect(cssJsOnly.moduleKind).toBe("web");
+      const doc = JSON.parse(cssJsOnly.files[0]!.content) as {
+        entryHtml: string;
+        files: { path: string; content: string }[];
+      };
+      expect(doc.entryHtml).toBe("index.html");
+      expect(doc.files.map((f) => f.path)).toEqual(["index.html", "style.css", "app.js"]);
+      expect(doc.files[0]!.content).toContain('href="style.css"');
+      expect(doc.files[0]!.content).toContain('src="app.js"');
+    }
+  });
+
+  it("excludes hidden grading tests (hiddenFromStudents / isHiddenTest) from shareable & exported files (#164)", () => {
+    const workspaceShareable = collectShareableLocalProjectFiles({
+      moduleKind: "java",
+      source: "public class HiddenGradingTest { /* secret */ }",
+      activeFilePath: "HiddenGradingTest.java",
+      activeFileId: "f-hidden",
+      workspaceFiles: [
+        {
+          id: "f-main",
+          path: "Main.java",
+          content: "public class Main {}",
+          hiddenFromStudents: false,
+        },
+        {
+          id: "f-hidden",
+          path: "HiddenGradingTest.java",
+          content: "public class HiddenGradingTest {}",
+          hiddenFromStudents: true,
+        },
+      ],
+      guestJavaFiles: [],
+    });
+    expect(workspaceShareable).toEqual([{ path: "Main.java", content: "public class Main {}" }]);
+
+    // Even if caller passes the hidden file's path as activeFilePath, bundle export falls back to a visible file
+    const exported = buildProjectBundleExport({
+      moduleKind: "java",
+      activeFilePath: "HiddenGradingTest.java",
+      files: workspaceShareable,
+    });
+    const parsedBundle = JSON.parse(exported.content) as {
+      activeFilePath: string;
+      files: { path: string }[];
+    };
+    expect(parsedBundle.activeFilePath).toBe("Main.java");
+    expect(parsedBundle.files.map((f) => f.path)).toEqual(["Main.java"]);
+
+    const guestShareable = collectShareableLocalProjectFiles({
+      moduleKind: "java",
+      source: "public class Main { /* edited */ }",
+      activeFilePath: "Main.java",
+      activeFileId: null,
+      workspaceFiles: [],
+      guestJavaFiles: [
+        { path: "Main.java", content: "public class Main {}" },
+        { path: "SecretTest.java", content: "class SecretTest {}", isHiddenTest: true },
+      ],
+    });
+    expect(guestShareable).toEqual([
+      { path: "Main.java", content: "public class Main { /* edited */ }" },
+    ]);
   });
 
   it("rejects malformed bundles, path traversal inside bundles, and excessive file counts", () => {

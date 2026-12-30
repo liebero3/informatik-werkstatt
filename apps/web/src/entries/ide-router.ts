@@ -231,6 +231,37 @@ export function parseFocusMode(search: string, hash = ""): boolean {
   return false;
 }
 
+/**
+ * Removes the `focus` query parameter from both `search` AND any query part inside `hash`
+ * (e.g. `?focus=1#s=v1...` or `#/werkstatt/sql?focus=1&s=v1...`), preserving all other
+ * query parameters, hash routes, and `#s=v1...` payloads intact.
+ */
+export function stripFocusFromLocation(
+  pathname: string,
+  search: string,
+  hash: string,
+): string {
+  const searchParams = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  searchParams.delete("focus");
+  const nextSearch = searchParams.toString();
+  const searchPart = nextSearch.length > 0 ? `?${nextSearch}` : "";
+
+  let hashPart = hash;
+  if (hash.startsWith("#")) {
+    const cleanHash = hash.slice(1);
+    const qIdx = cleanHash.indexOf("?");
+    if (qIdx >= 0) {
+      const hashBase = cleanHash.slice(0, qIdx);
+      const hashParams = new URLSearchParams(cleanHash.slice(qIdx + 1));
+      hashParams.delete("focus");
+      const nextHashQuery = hashParams.toString();
+      hashPart = nextHashQuery.length > 0 ? `#${hashBase}?${nextHashQuery}` : `#${hashBase}`;
+    }
+  }
+
+  return `${pathname}${searchPart}${hashPart}`;
+}
+
 export interface ParseIdeRouteOptions {
   /** Optional static deployment base prefix (e.g. `"/informatik-werkstatt/"`). */
   readonly basePath?: string;

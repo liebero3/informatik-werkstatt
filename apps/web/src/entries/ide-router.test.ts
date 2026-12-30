@@ -9,6 +9,7 @@ import {
   parseIdeRoute,
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
+  stripFocusFromLocation,
   type IdeRoute,
 } from "./ide-router.js";
 
@@ -189,5 +190,18 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
     expect(parseFocusMode("?focus=0")).toBe(false);
     expect(parseFocusMode("", "#/werkstatt/sql?focus=1")).toBe(true);
     expect(parseFocusMode("", "#s=v1.abc")).toBe(false);
+
+    expect(stripFocusFromLocation("/app/werkstatt/sql", "?focus=1", "")).toBe(
+      "/app/werkstatt/sql",
+    );
+    expect(
+      stripFocusFromLocation("/app/werkstatt/sql", "?focus=1&other=2", "#s=v1.abc"),
+    ).toBe("/app/werkstatt/sql?other=2#s=v1.abc");
+    expect(
+      stripFocusFromLocation("/index.html", "", "#/werkstatt/sql?focus=1"),
+    ).toBe("/index.html#/werkstatt/sql");
+    expect(
+      stripFocusFromLocation("/index.html", "?focus=1", "#/werkstatt/sql?focus=1&s=v1.abc"),
+    ).toBe("/index.html#/werkstatt/sql?s=v1.abc");
   });
 });

@@ -339,6 +339,7 @@ export class JavaExecWorkerClient {
     readonly limits?: JavaRunLimits;
     readonly stdinLines?: readonly string[];
     readonly interactiveInput?: boolean;
+    readonly enableClientSqlWasm?: boolean;
     readonly databaseSeedSql?: string;
     readonly sqlWasmUrl?: string;
   }): Promise<WorkerCallResult<JavaExecRunPayload>> {
@@ -366,6 +367,7 @@ export class JavaExecWorkerClient {
       ...(options.interactiveInput !== undefined
         ? { interactiveInput: options.interactiveInput }
         : {}),
+      ...(options.enableClientSqlWasm === true ? { enableClientSqlWasm: true } : {}),
       ...(options.databaseSeedSql !== undefined
         ? { databaseSeedSql: options.databaseSeedSql }
         : {}),
@@ -385,6 +387,9 @@ export class JavaExecWorkerClient {
     readonly uri?: string;
     readonly extraFiles?: readonly WorkerSourceFile[];
     readonly compilationMode?: CompilationUnitMode;
+    readonly enableClientSqlWasm?: boolean;
+    readonly databaseSeedSql?: string;
+    readonly sqlWasmUrl?: string;
   }): Promise<WorkerCallResult<JUnitRunReport>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
@@ -398,6 +403,11 @@ export class JavaExecWorkerClient {
       ...(options.compilationMode !== undefined
         ? { compilationMode: options.compilationMode }
         : {}),
+      ...(options.enableClientSqlWasm === true ? { enableClientSqlWasm: true } : {}),
+      ...(options.databaseSeedSql !== undefined
+        ? { databaseSeedSql: options.databaseSeedSql }
+        : {}),
+      ...(options.sqlWasmUrl !== undefined ? { sqlWasmUrl: options.sqlWasmUrl } : {}),
     }));
     if (res.status !== "ok") {
       return res;
