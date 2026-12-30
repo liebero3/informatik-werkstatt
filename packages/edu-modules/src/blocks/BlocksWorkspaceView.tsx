@@ -196,7 +196,7 @@ function BlocksEditor({
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
   const editor = useBlockEditor({
     source,
-    readOnly,
+    readOnly: readOnly || boardMode,
     onChange,
     onInteract: leaveTimeTravel,
     onOpenPalette: openPalette,
@@ -366,6 +366,8 @@ function BlocksEditor({
               if (!next) {
                 setStageCovered(false);
               } else {
+                editor.cancelWrap();
+                editor.cancelTemplate();
                 setInspectorTab("stage");
                 setFocusTabRequest((req) => ({
                   tabId: "stage",
@@ -438,7 +440,7 @@ function BlocksEditor({
         </span>
       </div>
 
-      {canEdit && !boardMode ? (
+      {canEdit ? (
         <div class="oide-blk-toolrow">
           <button
             type="button"
@@ -485,7 +487,7 @@ function BlocksEditor({
         <UnreadableProgramNotice detail={opened.detail} />
       ) : (
         <div class="oide-blk-body">
-          {canEdit && paletteOpen && !boardMode ? (
+          {canEdit && paletteOpen ? (
             <BlockPalette
               id={PALETTE_ID}
               items={paletteItems}
@@ -500,21 +502,21 @@ function BlocksEditor({
               readOnly={!canEdit}
               selectedBlockId={selectedBlock?.id ?? null}
               activeBlockId={activeBlockId}
-              insertionPoint={editor.insertionPoint}
-              markedBlockIds={editor.wrapIds}
+              insertionPoint={canEdit ? editor.insertionPoint : null}
+              markedBlockIds={canEdit ? editor.wrapIds : []}
               onSelectBlock={editor.selectBlock}
-              onSelectInsertionPoint={editor.selectInsertionPoint}
-              onMarkVisibilityChange={setMarkVisibility}
-              onUpdateBlock={editor.replaceBlock}
-              onValueLeft={editor.endTyping}
-              revision={editor.revision}
               {...(canEdit
                 ? {
+                    onSelectInsertionPoint: editor.selectInsertionPoint,
+                    onMarkVisibilityChange: setMarkVisibility,
+                    onUpdateBlock: editor.replaceBlock,
+                    onValueLeft: editor.endTyping,
                     onBlockKeyDown: editor.handleBlockKeyDown,
                     onInsertionKeyDown: editor.handleInsertionKeyDown,
                     onGripPointerDown: startDrag,
                   }
                 : {})}
+              revision={editor.revision}
               {...(drag !== null
                 ? {
                     draggedBlockId: drag.blockId,
@@ -522,13 +524,13 @@ function BlocksEditor({
                   }
                 : {})}
             />
-            {editor.wrapIds.length > 0 ? (
+            {canEdit && editor.wrapIds.length > 0 ? (
               <WrapCard
                 count={editor.wrapIds.length}
                 onWrap={editor.wrapBlocks}
                 onCancel={editor.cancelWrap}
               />
-            ) : editor.deletedTextDe !== null && editor.canUndo ? (
+            ) : canEdit && editor.deletedTextDe !== null && editor.canUndo ? (
               <div class="oide-blk-card">
                 <span>{editor.deletedTextDe}</span>
                 <button

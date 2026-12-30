@@ -1386,7 +1386,16 @@
 
   .oide-blk-stage-viewport-host {
     display: flex;
+    flex-direction: column;
     flex: 1 1 auto;
+    width: 100%;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .oide-blk-stage-viewport-host > * {
+    flex: 1 1 auto;
+    width: 100%;
     min-height: 0;
     min-width: 0;
   }
@@ -1400,9 +1409,9 @@
     inset: 0;
     z-index: 4;
     display: flex;
-    align-items: center;
     justify-content: center;
     padding: 20px;
+    overflow: auto;
     background: var(--oide-surface-raised);
   }
 
@@ -1411,6 +1420,7 @@
     flex-direction: column;
     align-items: center;
     gap: 14px;
+    margin: auto;
     max-width: 560px;
     width: 100%;
     padding: 28px 24px;

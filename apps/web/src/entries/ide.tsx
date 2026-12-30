@@ -187,6 +187,7 @@ import {
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
+  resolveBlocksBoardPredictQuestionDe,
 } from "./ide-integration-helpers.js";
 import { useUnloadQuestion } from "./leave-guard.js";
 import {
@@ -5668,8 +5669,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
     if (readyExports.kind === "blocks") {
       const BlocksView = readyExports.BlocksWorkspaceView;
-      const blocksPredictQuestionDe =
-        practiceCatalog?.getWorkshopPracticeEntry("blocks", profile).predictQuestionDe;
+      const blocksPredictQuestionDe = resolveBlocksBoardPredictQuestionDe({
+        source,
+        hasActiveWorkspace: activeWorkspace !== null,
+        isExamMode,
+        catalogPredictQuestionDe:
+          practiceCatalog?.getWorkshopPracticeEntry("blocks", profile).predictQuestionDe,
+      });
       return {
         id: "workbench-blocks",
         kind: "blocks",

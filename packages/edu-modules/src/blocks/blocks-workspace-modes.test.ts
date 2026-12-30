@@ -104,8 +104,21 @@ class FakeNode {
       : this.childNodes.map((child) => child.textContent).join("");
   }
   click(): void {
-    for (const listener of this.listeners.get("click") ?? []) {
-      listener({ type: "click", target: this, currentTarget: this, stopPropagation: () => {}, preventDefault: () => {} });
+    let stopped = false;
+    let cursor: FakeNode | null = this;
+    while (cursor !== null && !stopped) {
+      for (const listener of cursor.listeners.get("click") ?? []) {
+        listener({
+          type: "click",
+          target: this,
+          currentTarget: cursor,
+          stopPropagation: () => {
+            stopped = true;
+          },
+          preventDefault: () => {},
+        });
+      }
+      cursor = cursor.parentNode;
     }
   }
 }
@@ -145,6 +158,10 @@ describe("BlocksWorkspaceView Tafelmodus (#158) & Lazy Struktogramm Tab (#170)",
       addEventListener: () => {},
       removeEventListener: () => {},
     });
+    vi.stubGlobal("CSS", {
+      escape: (value: string) => value,
+    });
+    vi.stubGlobal("requestAnimationFrame", () => 0);
     vi.stubGlobal("ResizeObserver", class {
       observe(): void {}
       disconnect(): void {}
@@ -204,9 +221,11 @@ describe("BlocksWorkspaceView Tafelmodus (#158) & Lazy Struktogramm Tab (#170)",
       onChange: () => {},
     });
 
-    // Normal mode: palette is shown, board mode is off, stage is uncovered
+    // Normal mode: palette, insertion marks, and grips are shown; board mode is off
     expect(root.descendants.some((n) => n.attributes.get("id") === "oide-blocks-palette-drawer")).toBe(true);
     expect(root.descendants.some((n) => n.attributes.get("data-board-mode") === "true")).toBe(false);
+    expect(root.descendants.some((n) => n.attributes.get("class") === "oide-blk-insert")).toBe(true);
+    expect(root.descendants.some((n) => n.attributes.get("class") === "oide-blk-grip")).toBe(true);
     expect(root.textContent).not.toContain("Bühne verdecken");
 
     // 1-click Tafelmodus ON
@@ -218,6 +237,28 @@ describe("BlocksWorkspaceView Tafelmodus (#158) & Lazy Struktogramm Tab (#170)",
     expect(root.descendants.some((n) => n.attributes.get("id") === "oide-blocks-palette-drawer")).toBe(false);
     expect(root.textContent).toContain("Tafelmodus beenden");
     expect(root.textContent).toContain("Bühne verdecken");
+    // Editing/insertion chrome is completely disabled in Tafelmodus (#158 review)
+    const treeNode = root.descendants.find((n) =>
+      (n.attributes.get("class") ?? "").includes("oide-blk-tree"),
+    )!;
+    expect(treeNode.attributes.get("data-editable")).toBe("false");
+    expect(root.descendants.filter((n) => n.attributes.get("class") === "oide-blk-insert")).toEqual([]);
+    expect(root.descendants.filter((n) => n.attributes.get("class") === "oide-blk-grip")).toEqual([]);
+    expect(
+      root.descendants.filter((n) => (n.attributes.get("class") ?? "").includes("oide-blk-mark-hint")),
+    ).toEqual([]);
+    expect(root.textContent).not.toContain("Hier einfügen");
+    // Block selection for classroom discussion still works in Tafelmodus
+    const firstBlockBtn = treeNode.descendants.find(
+      (n) => n.localName === "button" && n.attributes.get("class") === "oide-blk-name",
+    )!;
+    expect(firstBlockBtn).toBeDefined();
+    await act(() => {
+      firstBlockBtn.click();
+    });
+    expect(
+      treeNode.descendants.some((n) => n.attributes.get("data-selected") === "true"),
+    ).toBe(true);
     // Live variables strip shown in Tafelmodus while uncovered
     expect(root.textContent).toContain("laenge");
     expect(root.textContent).toContain("164");
@@ -291,7 +332,8 @@ describe("BlocksWorkspaceView Tafelmodus (#158) & Lazy Struktogramm Tab (#170)",
       onChange: () => {},
     });
 
-    // Default tab is Stage: StruktogrammRenderer must NOT have been rendered yet!
+    // Default tab is Stage: StruktogrammRenderer must NOT have been imported or rendered yet!
+    expect(mockState.struktogrammImportCount).toBe(0);
     expect(mockState.struktogrammCalls).toHaveLength(0);
     expect(root.textContent).not.toContain("MockStruktogramm");
 
@@ -301,6 +343,7 @@ describe("BlocksWorkspaceView Tafelmodus (#158) & Lazy Struktogramm Tab (#170)",
     });
     await waitForCondition(() => mockState.struktogrammCalls.length > 0);
 
+    expect(mockState.struktogrammImportCount).toBe(1);
     expect(mockState.struktogrammCalls.length).toBeGreaterThanOrEqual(1);
     const lastCall = mockState.struktogrammCalls.at(-1)!;
     expect(lastCall.theme).toBe("hc-dark");

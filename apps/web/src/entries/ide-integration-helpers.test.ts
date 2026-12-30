@@ -4,6 +4,8 @@ import type {
   WorkspaceFile,
   WorkspaceSnapshotSummary,
 } from "@oide/contracts";
+import { DEFAULT_BLOCKS_SOURCE, setModuleOptOut } from "@oide/edu-modules/meta";
+import { getBlocksPreset, serializeBlockProgram } from "@oide/edu-modules/blocks/core";
 import {
   applyUpdatedWebProjectFiles,
   beamerOptOutAfterEdit,
@@ -16,7 +18,84 @@ import {
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
+  resolveBlocksBoardPredictQuestionDe,
 } from "./ide-integration-helpers.js";
+
+describe("resolveBlocksBoardPredictQuestionDe (#158)", () => {
+  const hexQuestion = "Wie viele Drehungen um 60° führt die Schildkröte im Sechseck aus?";
+
+  it("returns the hexagon catalog question only for the unmodified free-workshop hexagon starter", () => {
+    expect(
+      resolveBlocksBoardPredictQuestionDe({
+        source: DEFAULT_BLOCKS_SOURCE,
+        hasActiveWorkspace: false,
+        isExamMode: false,
+        catalogPredictQuestionDe: hexQuestion,
+      }),
+    ).toBe(hexQuestion);
+
+    // Toggling meta.showcaseOptOut preserves the hexagon starter match
+    expect(
+      resolveBlocksBoardPredictQuestionDe({
+        source: setModuleOptOut("blocks", DEFAULT_BLOCKS_SOURCE, true),
+        hasActiveWorkspace: false,
+        isExamMode: false,
+        catalogPredictQuestionDe: hexQuestion,
+      }),
+    ).toBe(hexQuestion);
+  });
+
+  it("falls back to undefined for course assignments, exams, other templates, and edited programs", () => {
+    expect(
+      resolveBlocksBoardPredictQuestionDe({
+        source: DEFAULT_BLOCKS_SOURCE,
+        hasActiveWorkspace: true,
+        isExamMode: false,
+        catalogPredictQuestionDe: hexQuestion,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveBlocksBoardPredictQuestionDe({
+        source: DEFAULT_BLOCKS_SOURCE,
+        hasActiveWorkspace: false,
+        isExamMode: true,
+        catalogPredictQuestionDe: hexQuestion,
+      }),
+    ).toBeUndefined();
+
+    for (const presetId of ["spiral", "maze"] as const) {
+      expect(
+        resolveBlocksBoardPredictQuestionDe({
+          source: serializeBlockProgram(getBlocksPreset(presetId).document),
+          hasActiveWorkspace: false,
+          isExamMode: false,
+          catalogPredictQuestionDe: hexQuestion,
+        }),
+      ).toBeUndefined();
+    }
+
+    // Edited hexagon (e.g. changed 60° to 90°) must not ask the 60° hexagon question
+    const edited = DEFAULT_BLOCKS_SOURCE.replace('"value": 60', '"value": 90');
+    expect(
+      resolveBlocksBoardPredictQuestionDe({
+        source: edited,
+        hasActiveWorkspace: false,
+        isExamMode: false,
+        catalogPredictQuestionDe: hexQuestion,
+      }),
+    ).toBeUndefined();
+
+    expect(
+      resolveBlocksBoardPredictQuestionDe({
+        source: "{broken json",
+        hasActiveWorkspace: false,
+        isExamMode: false,
+        catalogPredictQuestionDe: hexQuestion,
+      }),
+    ).toBeUndefined();
+  });
+});
 
 describe("beamerOptOutAfterEdit", () => {
   it("keeps the setting for separate web files and reads it from a stored project", () => {

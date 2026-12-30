@@ -77,4 +77,22 @@ describe("blocks.css touch targets", () => {
     expect(rule).toContain("width: var(--blk-target);");
     expect(rule).toContain("min-height: var(--blk-target);");
   });
+
+  it("keeps the stage viewport full-width and the PRIMM prediction curtain scrollable on short screens (#158)", () => {
+    const readRule = (selector: string): string => {
+      const start = css.indexOf(`  ${selector} {`);
+      expect(start, `${selector} rule must exist`).toBeGreaterThan(-1);
+      return css.slice(start, css.indexOf("}", start));
+    };
+
+    const hostRule = readRule(".oide-blk-stage-viewport-host");
+    expect(hostRule).toContain("flex-direction: column;");
+    expect(hostRule).toContain("width: 100%;");
+
+    const curtainRule = readRule(".oide-blk-predict-curtain");
+    expect(curtainRule).toContain("overflow: auto;");
+
+    const cardRule = readRule(".oide-blk-predict-card");
+    expect(cardRule).toContain("margin: auto;");
+  });
 });

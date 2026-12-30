@@ -46,10 +46,48 @@ const KNOWN_EXPR_KINDS = new Set([
   "sensor",
 ]);
 
+function isStructurallyValidExpr(value: unknown, depth = 0): value is ExprNode {
+  if (depth > MAX_SAFE_DEPTH || !isPlainRecord(value)) {
+    return false;
+  }
+  const kind = value["kind"];
+  if (typeof kind !== "string" || !KNOWN_EXPR_KINDS.has(kind)) {
+    return false;
+  }
+  switch (kind) {
+    case "number":
+      return typeof value["value"] === "number" && Number.isFinite(value["value"]);
+    case "string":
+      return typeof value["value"] === "string";
+    case "boolean":
+      return typeof value["value"] === "boolean";
+    case "var":
+      return typeof value["name"] === "string" && value["name"].trim().length > 0;
+    case "unary":
+      return (
+        (value["op"] === "-" || value["op"] === "not") &&
+        isStructurallyValidExpr(value["arg"], depth + 1)
+      );
+    case "binary":
+      return (
+        typeof value["op"] === "string" &&
+        isStructurallyValidExpr(value["left"], depth + 1) &&
+        isStructurallyValidExpr(value["right"], depth + 1)
+      );
+    case "sensor":
+      return typeof value["sensor"] === "string";
+    default:
+      return false;
+  }
+}
+
 function safeFormatExprDe(value: unknown): string {
-  if (isPlainRecord(value) && typeof value["kind"] === "string" && KNOWN_EXPR_KINDS.has(value["kind"])) {
+  if (isStructurallyValidExpr(value)) {
     try {
-      return sanitizeLabel(formatExprDe(value as unknown as ExprNode));
+      const formatted = formatExprDe(value);
+      if (typeof formatted === "string" && formatted.length > 0) {
+        return sanitizeLabel(formatted);
+      }
     } catch {
       // Fall through to generic representation below.
     }
@@ -57,13 +95,19 @@ function safeFormatExprDe(value: unknown): string {
   if (typeof value === "string") {
     return sanitizeLabel(value);
   }
-  if (typeof value === "number" || typeof value === "boolean") {
+  if (typeof value === "number" && Number.isFinite(value)) {
     return String(value);
+  }
+  if (typeof value === "boolean") {
+    return value ? "wahr" : "falsch";
   }
   return "?";
 }
 
-function formatColorLabelDe(color: string): string {
+function formatColorLabelDe(color: unknown): string {
+  if (typeof color !== "string" || color.trim().length === 0) {
+    return "?";
+  }
   const known = COLOR_SWATCHES.find((swatch) => swatch.value.toLowerCase() === color.toLowerCase());
   return known?.labelDe ?? sanitizeLabel(color);
 }
@@ -95,20 +139,67 @@ function formatProcedureCallLabel(raw: Record<string, unknown>): string {
 }
 
 function formatUnknownBlockLabel(raw: Record<string, unknown>): string {
-  const kind = typeof raw["kind"] === "string" && raw["kind"].trim().length > 0 ? raw["kind"] : "unbekannt";
+  const kind =
+    typeof raw["kind"] === "string" && raw["kind"].trim().length > 0 ? raw["kind"] : "unbekannt";
   return sanitizeLabel(`Baustein (${kind})`);
 }
 
-function getKnownOrFallbackLabel(block: BlockNode): string {
-  const raw = block as unknown as Record<string, unknown>;
+function hasValidKnownBlockShape(raw: Record<string, unknown>): boolean {
+  switch (raw["kind"]) {
+    case "repeat":
+      return isStructurallyValidExpr(raw["times"]);
+    case "while_do":
+    case "if_else":
+      return isStructurallyValidExpr(raw["cond"]);
+    case "set_var":
+      return typeof raw["name"] === "string" && isStructurallyValidExpr(raw["value"]);
+    case "change_var":
+      return typeof raw["name"] === "string" && isStructurallyValidExpr(raw["delta"]);
+    case "say":
+      return isStructurallyValidExpr(raw["text"]);
+    case "broadcast":
+      return typeof raw["eventName"] === "string";
+    case "turtle_forward":
+    case "turtle_backward":
+      return isStructurallyValidExpr(raw["steps"]);
+    case "turtle_turn_right":
+    case "turtle_turn_left":
+      return isStructurallyValidExpr(raw["deg"]);
+    case "turtle_pen":
+      return typeof raw["down"] === "boolean";
+    case "turtle_color":
+    case "turtle_fill":
+      return typeof raw["color"] === "string" && raw["color"].trim().length > 0;
+    case "turtle_width":
+      return isStructurallyValidExpr(raw["width"]);
+    case "grid_move":
+    case "grid_turn_left":
+    case "grid_turn_right":
+    case "grid_pick_up":
+    case "grid_put_down":
+    case "grid_mark":
+    case "grid_unmark":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function getKnownOrFallbackLabel(raw: Record<string, unknown>): string {
   if (raw["kind"] === "call_procedure") {
     return formatProcedureCallLabel(raw);
   }
-  try {
-    return sanitizeLabel(getBlockTextDe(block));
-  } catch {
-    return formatUnknownBlockLabel(raw);
+  if (hasValidKnownBlockShape(raw)) {
+    try {
+      const formatted = getBlockTextDe(raw as unknown as BlockNode);
+      if (typeof formatted === "string" && formatted.trim().length > 0) {
+        return sanitizeLabel(formatted);
+      }
+    } catch {
+      // Fall through to safe fallback label below.
+    }
   }
+  return formatUnknownBlockLabel(raw);
 }
 
 interface MutableStruktolabNode {
@@ -148,7 +239,7 @@ function chainNodes(nodes: readonly MutableStruktolabNode[]): MutableStruktolabN
   return nodes[0]!;
 }
 
-/** Counts linear `followElement` hops for a non-empty chain returned by `mapBlock`. */
+/** Counts linear `followElement` hops for a non-empty chain returned by `mapSingleBlock`. */
 function tailOf(head: MutableStruktolabNode): {
   readonly tail: MutableStruktolabNode;
   readonly length: number;
@@ -163,49 +254,47 @@ function tailOf(head: MutableStruktolabNode): {
 }
 
 function mapSingleBlock(
-  block: BlockNode,
+  raw: Record<string, unknown>,
   depth: number,
   pathLength: number,
 ): MutableStruktolabNode {
-  if (block.disabled === true) {
-    return makeTaskNode(`(pausiert) ${getKnownOrFallbackLabel(block)}`);
+  if (raw["disabled"] === true) {
+    return makeTaskNode(`(pausiert) ${getKnownOrFallbackLabel(raw)}`);
   }
 
-  const raw = block as unknown as Record<string, unknown>;
   const kind = raw["kind"];
-
   if (kind === "call_procedure") {
     return makeTaskNode(formatProcedureCallLabel(raw));
   }
 
-  switch (block.kind) {
+  switch (kind) {
     case "repeat":
       return {
         type: "CountLoopNode",
-        text: sanitizeLabel(`Wiederhole ${formatExprDe(block.times)} mal`),
-        child: mapBlockList(block.body, depth + 1, pathLength + 1),
+        text: sanitizeLabel(`Wiederhole ${safeFormatExprDe(raw["times"])} mal`),
+        child: mapBlockList(raw["body"], depth + 1, pathLength + 1),
         followElement: null,
       };
     case "while_do":
       return {
         type: "HeadLoopNode",
-        text: sanitizeLabel(`Solange ${formatExprDe(block.cond)}`),
-        child: mapBlockList(block.body, depth + 1, pathLength + 1),
+        text: sanitizeLabel(`Solange ${safeFormatExprDe(raw["cond"])}`),
+        child: mapBlockList(raw["body"], depth + 1, pathLength + 1),
         followElement: null,
       };
     case "if_else":
       return {
         type: "BranchNode",
-        text: sanitizeLabel(formatExprDe(block.cond)),
-        trueChild: mapBlockList(block.thenBody, depth + 1, pathLength + 1),
-        falseChild: mapBlockList(block.elseBody, depth + 1, pathLength + 1),
+        text: sanitizeLabel(safeFormatExprDe(raw["cond"])),
+        trueChild: mapBlockList(raw["thenBody"], depth + 1, pathLength + 1),
+        falseChild: mapBlockList(raw["elseBody"], depth + 1, pathLength + 1),
         followElement: null,
       };
     case "say":
-      return makeOutputNode(formatExprDe(block.text));
+      return makeOutputNode(safeFormatExprDe(raw["text"]));
     case "turtle_fill": {
-      const startNode = makeTaskNode(`Füllung starten (${formatColorLabelDe(block.color)})`);
-      const innerHead = mapBlockList(block.body, depth, pathLength + 1);
+      const startNode = makeTaskNode(`Füllung starten (${formatColorLabelDe(raw["color"])})`);
+      const innerHead = mapBlockList(raw["body"], depth, pathLength + 1);
       if (innerHead === null) {
         const endNode = makeTaskNode("Füllung beenden");
         startNode.followElement = endNode;
@@ -235,18 +324,18 @@ function mapSingleBlock(
     case "grid_put_down":
     case "grid_mark":
     case "grid_unmark":
-      return makeTaskNode(getBlockTextDe(block));
+      return makeTaskNode(getKnownOrFallbackLabel(raw));
     default:
       return makeTaskNode(formatUnknownBlockLabel(raw));
   }
 }
 
 function mapBlockList(
-  blocks: readonly BlockNode[],
+  rawBlocks: unknown,
   depth: number,
   startingPathLength: number,
 ): MutableStruktolabNode | null {
-  if (blocks.length === 0) {
+  if (!Array.isArray(rawBlocks) || rawBlocks.length === 0) {
     return null;
   }
   if (depth > MAX_SAFE_DEPTH) {
@@ -257,7 +346,15 @@ function mapBlockList(
   let tail: MutableStruktolabNode | null = null;
   let currentPathLength = startingPathLength;
 
-  for (const block of blocks) {
+  for (const rawBlock of rawBlocks) {
+    if (
+      !isPlainRecord(rawBlock) ||
+      typeof rawBlock["kind"] !== "string" ||
+      rawBlock["kind"].trim().length === 0
+    ) {
+      continue;
+    }
+
     if (currentPathLength + 1 >= MAX_SAFE_PATH_LENGTH) {
       const truncated = makeTaskNode("… (weitere Bausteine gekürzt)");
       if (tail === null) {
@@ -268,7 +365,7 @@ function mapBlockList(
       break;
     }
 
-    const mapped = mapSingleBlock(block, depth, currentPathLength);
+    const mapped = mapSingleBlock(rawBlock, depth, currentPathLength);
     const { tail: segmentTail, length: segmentLength } = tailOf(mapped);
 
     if (head === null || tail === null) {
@@ -289,9 +386,9 @@ function getFiberFunctionNameDe(fiber: BlockFiber): string {
     case "on_start":
       return "Start";
     case "on_broadcast":
-      return sanitizeLabel(`Signal: ${fiber.eventName ?? ""}`);
+      return sanitizeLabel(`Signal: ${typeof fiber.eventName === "string" ? fiber.eventName : ""}`);
     case "on_key_pressed":
-      return sanitizeLabel(`Taste: ${fiber.key ?? ""}`);
+      return sanitizeLabel(`Taste: ${typeof fiber.key === "string" ? fiber.key : ""}`);
     default:
       return "Skript";
   }
@@ -300,10 +397,13 @@ function getFiberFunctionNameDe(fiber: BlockFiber): string {
 interface RawProcedureLike {
   readonly name: string;
   readonly params: readonly string[];
-  readonly body: readonly BlockNode[];
+  readonly body: readonly Record<string, unknown>[];
 }
 
 function extractFutureProcedures(doc: BlockProgramDocument): readonly RawProcedureLike[] {
+  if (!isPlainRecord(doc)) {
+    return [];
+  }
   const rawProcedures = (doc as unknown as Record<string, unknown>)["procedures"];
   if (!Array.isArray(rawProcedures)) {
     return [];
@@ -313,9 +413,10 @@ function extractFutureProcedures(doc: BlockProgramDocument): readonly RawProcedu
     if (!isPlainRecord(entry)) {
       continue;
     }
-    const rawName = typeof entry["name"] === "string" && entry["name"].trim().length > 0
-      ? entry["name"]
-      : "Unterprogramm";
+    const rawName =
+      typeof entry["name"] === "string" && entry["name"].trim().length > 0
+        ? entry["name"]
+        : "Unterprogramm";
     const rawParams = entry["params"] ?? entry["parameters"];
     const params: string[] = [];
     if (Array.isArray(rawParams)) {
@@ -328,7 +429,14 @@ function extractFutureProcedures(doc: BlockProgramDocument): readonly RawProcedu
       }
     }
     const rawBody = entry["body"] ?? entry["blocks"];
-    const body = Array.isArray(rawBody) ? (rawBody as readonly BlockNode[]) : [];
+    const body = Array.isArray(rawBody)
+      ? rawBody.filter(
+          (candidate): candidate is Record<string, unknown> =>
+            isPlainRecord(candidate) &&
+            typeof candidate["kind"] === "string" &&
+            candidate["kind"].trim().length > 0,
+        )
+      : [];
     result.push({ name: sanitizeLabel(rawName), params, body });
   }
   return result;
@@ -339,22 +447,25 @@ function extractFutureProcedures(doc: BlockProgramDocument): readonly RawProcedu
  * (Nassi-Shneiderman diagram) with German plain-text labels.
  */
 export function blocksToStruktogramm(doc: BlockProgramDocument): StruktogrammDocument {
+  const fibers = Array.isArray(doc?.fibers)
+    ? doc.fibers.filter((fiber): fiber is BlockFiber => isPlainRecord(fiber))
+    : [];
   const procedures = extractFutureProcedures(doc);
   let model: MutableStruktolabNode | null;
 
   if (
     procedures.length === 0 &&
-    doc.fibers.length === 1 &&
-    doc.fibers[0]!.trigger === "on_start"
+    fibers.length === 1 &&
+    fibers[0]!.trigger === "on_start"
   ) {
     model =
-      mapBlockList(doc.fibers[0]!.blocks, 0, 0) ??
+      mapBlockList(fibers[0]!.blocks, 0, 0) ??
       makeTaskNode("Noch keine Bausteine vorhanden");
   } else {
     const topLevelNodes: MutableStruktolabNode[] = [];
     let currentPathLength = 0;
 
-    for (const fiber of doc.fibers) {
+    for (const fiber of fibers) {
       if (currentPathLength + 1 >= MAX_SAFE_PATH_LENGTH) {
         topLevelNodes.push(makeTaskNode("… (weitere Skripte gekürzt)"));
         break;
@@ -398,6 +509,6 @@ export function blocksToStruktogramm(doc: BlockProgramDocument): StruktogrammDoc
       codeMode: "pseudocode",
       hideCode: true,
     },
-    ...(doc.meta?.showcaseOptOut === true ? { showcaseOptOut: true } : {}),
+    ...(doc?.meta?.showcaseOptOut === true ? { showcaseOptOut: true } : {}),
   };
 }

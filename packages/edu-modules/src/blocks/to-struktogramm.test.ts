@@ -6,6 +6,7 @@ import {
 } from "../struktogramm/struktogramm-doc.js";
 import {
   BLOCKS_SCHEMA_VERSION,
+  parseBlockProgram,
   type BlockNode,
   type BlockProgramDocument,
 } from "./ast.js";
@@ -338,5 +339,77 @@ describe("blocksToStruktogramm (#170)", () => {
     const hugeSeq = collectLinearSequence(hugeResult.model);
     expect(hugeSeq.length).toBeLessThanOrEqual(285);
     expect(hugeSeq.at(-1)?.text).toContain("gekürzt");
+  });
+
+  it("defensively handles unvalidated malformed procedures payloads carried through parseBlockProgram", () => {
+    // Exact reproducer: `withUnknownFields` in parseBlockProgram preserves unknown `procedures`
+    const parsedWithNullBody = parseBlockProgram(
+      JSON.stringify({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+        procedures: [{ name: "test", body: [null] }],
+      }),
+    );
+
+    const safeFromNull = blocksToStruktogramm(parsedWithNullBody);
+    expect(parseStruktogrammDocument(JSON.stringify(safeFromNull)).ok).toBe(true);
+    const topFromNull = collectLinearSequence(safeFromNull.model);
+    expect(topFromNull.map((n) => ({ type: n.type, text: n.text }))).toEqual([
+      { type: "FunctionNode", text: "Start" },
+      { type: "FunctionNode", text: "test" },
+    ]);
+    expect(topFromNull[1]!.child).toBeNull();
+
+    // Complex malformed procedure entries: non-objects, missing/wrong expr fields, non-array bodies, bogus sensors
+    const parsedMalformed = parseBlockProgram(
+      JSON.stringify({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+        procedures: [
+          null,
+          42,
+          { name: "non_array_body", body: "not-an-array" },
+          {
+            name: "broken_blocks",
+            params: [null, "", "x", { name: "y" }],
+            body: [
+              null,
+              "string-block",
+              {},
+              { kind: "repeat", times: null, body: [null, { kind: "grid_move" }] },
+              {
+                kind: "if_else",
+                cond: { kind: "binary", op: "+", left: null, right: { kind: "number", value: 1 } },
+                thenBody: "oops",
+                elseBody: [null],
+              },
+              { kind: "set_var", name: "a" },
+              { kind: "turtle_color", color: 123 },
+              { kind: "turtle_fill", color: null, body: [null] },
+              { kind: "say", text: { kind: "sensor", sensor: "nonexistent_sensor" } },
+              {
+                kind: "call_procedure",
+                name: "sub",
+                args: [null, { kind: "binary", op: "+", left: null, right: null }],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const safeComplex = blocksToStruktogramm(parsedMalformed);
+    expect(parseStruktogrammDocument(JSON.stringify(safeComplex)).ok).toBe(true);
+    const topComplex = collectLinearSequence(safeComplex.model);
+    const brokenFn = topComplex.find((n) => n.text === "broken_blocks")!;
+    expect(brokenFn).toBeDefined();
+    const brokenBody = collectLinearSequence(brokenFn.child ?? null);
+    expect(brokenBody.length).toBeGreaterThanOrEqual(7);
+    expect(brokenBody[0]!.type).toBe("CountLoopNode");
+    expect(brokenBody[0]!.text).toBe("Wiederhole ? mal");
+    expect(brokenBody[0]!.child?.text).toBe("Schritt vor");
+    expect(brokenBody.some((n) => n.text === "Unterprogramm sub(?, ?)")).toBe(true);
   });
 });
