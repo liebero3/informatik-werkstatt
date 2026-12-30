@@ -37,7 +37,7 @@ import {
 } from "./home-start-helpers.js";
 import {
   UNFOCUSED_TOPIC_FOCUS,
-  filterHomeWorkshopCards,
+  filterWorkshopsByModules,
   formatAllowedModulesSummaryDe,
   type ResolvedTopicFocus,
 } from "./topic-focus.js";
@@ -365,7 +365,7 @@ export function HomeStartView({
   const effectiveFocus = topicFocus ?? UNFOCUSED_TOPIC_FOCUS;
   const isTopicFocused = effectiveFocus.active;
   const visibleWorkshopCards = useMemo(
-    () => filterHomeWorkshopCards(WORKSHOP_CARDS, effectiveFocus),
+    () => filterWorkshopsByModules(WORKSHOP_CARDS, effectiveFocus.homeWorkshopModules),
     [effectiveFocus],
   );
   const fallbackWorkshopKind: ModuleKind | null = isTopicFocused

@@ -146,6 +146,7 @@ import type {
 } from "./home-start-helpers.js";
 import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
+  decideRouteHistoryAction,
   formatIdeRoute,
   hasAuthHandoffQuery,
   ideRoutesEqual,
@@ -153,15 +154,16 @@ import {
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
   type IdeRoute,
+  type RouteHistoryMode,
 } from "./ide-router.js";
 import {
   evaluateFocusedRouteNavigation,
   extractDirectLinkFocus,
-  filterCommandPaletteWorkshops,
-  filterSidebarWorkshops,
+  filterWorkshopsByModules,
   formatAllowedModulesSummaryDe,
   formatTopicFocusBlockedNoticeDe,
   isModuleAllowedInFocus,
+  resolveDirectFocusOnRouteCommit,
   resolveInitialWorkshopKind,
   resolvePracticeModuleKind,
   resolveSessionFocusForLoadedWorkspace,
@@ -2155,18 +2157,21 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
   const showRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace") => {
+    (nextRoute: IdeRoute, mode: RouteHistoryMode) => {
       const targetPath = formatIdeRoute(nextRoute);
       const nextUrl = hasAuthHandoffQuery(window.location.search)
         ? preserveAuthHandoffQuery(targetPath, window.location.search)
         : targetPath;
-      const currentPathWithSearch = `${window.location.pathname}${window.location.search}`;
-      if (mode === "push") {
-        // After Back and Forward the address is already the new one.
-        if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
-          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
-        }
-      } else if (currentPathWithSearch !== targetPath) {
+      const action = decideRouteHistoryAction({
+        mode,
+        currentLocationRoute: readLocationRoute(),
+        currentPathWithSearch: `${window.location.pathname}${window.location.search}`,
+        nextRoute,
+        targetPath,
+      });
+      if (action === "push") {
+        window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+      } else if (action === "replace") {
         window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
       }
       routeRef.current = nextRoute;
@@ -2245,7 +2250,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const navigateToRoute = useCallback(
     (
       nextRoute: IdeRoute,
-      mode: "push" | "replace" = "push",
+      mode: RouteHistoryMode = "push",
       afterLeave?: () => void,
     ) => {
       if (isNavigationLocked) {
@@ -2279,20 +2284,25 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
       const resolvedRoute = decision.route;
       setFocusNotice(null);
-      if (topicFocusRef.current.source === "none") {
-        const directFocus = extractDirectLinkFocus(resolvedRoute);
+      const applyDirectFocusOnCommit = () => {
+        const directFocus = resolveDirectFocusOnRouteCommit(
+          topicFocusRef.current,
+          resolvedRoute,
+        );
         if (directFocus !== null) {
           setSessionFocus(directFocus);
         }
-      }
+      };
 
       if (ideRoutesEqual(routeRef.current, resolvedRoute)) {
         // Staying also calls off a leave that is still waiting for its save.
         leaveSeqRef.current += 1;
         setBlockedLeave(null);
+        applyDirectFocusOnCommit();
         showRoute(resolvedRoute, mode);
       } else {
         leaveWorkspace(() => {
+          applyDirectFocusOnCommit();
           afterLeave?.();
           showRoute(resolvedRoute, mode);
         });
@@ -2336,7 +2346,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
   // sees the exam can no longer leave it, and no step back gets lost while the page starts.
   useLayoutEffect(() => {
-    const handlePopState = () => navigateToRoute(readLocationRoute());
+    const handlePopState = () => navigateToRoute(readLocationRoute(), "popstate");
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
@@ -6389,7 +6399,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               gap: "6px",
             }}
           >
-            {filterSidebarWorkshops(SIDEBAR_WORKSHOP_ITEMS, topicFocus).map((item) => (
+            {filterWorkshopsByModules(
+              SIDEBAR_WORKSHOP_ITEMS,
+              topicFocus.sidebarQuickstartModules,
+            ).map((item) => (
               <button
                 key={item.kind}
                 type="button"
@@ -6641,9 +6654,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }))
         : [];
 
-    const workshopItems: CommandPaletteItem[] = filterCommandPaletteWorkshops(
+    const workshopItems: CommandPaletteItem[] = filterWorkshopsByModules(
       PALETTE_WORKSHOP_ITEMS,
-      topicFocus,
+      topicFocus.commandPaletteWorkshopModules,
     ).map((w) => ({
       id: `switch-workshop-${w.kind}`,
       labelDe: w.label,

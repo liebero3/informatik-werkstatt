@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ALL_MODULE_KINDS, isModuleKind } from "@oide/contracts";
 import {
   WORKSHOP_MODULE_KINDS,
+  decideRouteHistoryAction,
   formatIdeRoute,
   hasAuthHandoffQuery,
   ideRoutesEqual,
@@ -234,5 +235,79 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
     expect(
       preserveAuthHandoffQuery("/app?focus=1&allow=sql", "?code=abc&state=xyz"),
     ).toBe("/app?focus=1&allow=sql&code=abc&state=xyz");
+  });
+
+  it("decides history actions cleanly for push, replace, and popstate (#162)", () => {
+    // popstate keeps alias URLs like /app/frei/python untouched when routes match
+    expect(
+      decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: parseIdeRoute("/app/frei/python", ""),
+        currentPathWithSearch: "/app/frei/python",
+        nextRoute: { kind: "workshop", moduleKind: "python" },
+        targetPath: "/app/werkstatt/python",
+      }),
+    ).toBe("none");
+
+    // popstate uses replaceState (never pushState) when topic focus rewrites an unfocused history entry
+    expect(
+      decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: parseIdeRoute("/app/werkstatt/sql", ""),
+        currentPathWithSearch: "/app/werkstatt/sql",
+        nextRoute: { kind: "workshop", moduleKind: "sql", focus: true },
+        targetPath: "/app/werkstatt/sql?focus=1",
+      }),
+    ).toBe("replace");
+
+    expect(
+      decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: parseIdeRoute("/app", ""),
+        currentPathWithSearch: "/app",
+        nextRoute: { kind: "home", focus: true, focusModules: ["sql"] },
+        targetPath: "/app?focus=1&allow=sql",
+      }),
+    ).toBe("replace");
+
+    // Normal push still pushes when navigating to a different route, and no-ops when already there
+    expect(
+      decideRouteHistoryAction({
+        mode: "push",
+        currentLocationRoute: { kind: "home" },
+        currentPathWithSearch: "/app",
+        nextRoute: { kind: "workshop", moduleKind: "sql" },
+        targetPath: "/app/werkstatt/sql",
+      }),
+    ).toBe("push");
+    expect(
+      decideRouteHistoryAction({
+        mode: "push",
+        currentLocationRoute: { kind: "workshop", moduleKind: "python" },
+        currentPathWithSearch: "/app/frei/python",
+        nextRoute: { kind: "workshop", moduleKind: "python" },
+        targetPath: "/app/werkstatt/python",
+      }),
+    ).toBe("none");
+
+    // Explicit replace only replaces when path+search differs
+    expect(
+      decideRouteHistoryAction({
+        mode: "replace",
+        currentLocationRoute: { kind: "workshop", moduleKind: "python" },
+        currentPathWithSearch: "/app/frei/python",
+        nextRoute: { kind: "workshop", moduleKind: "python" },
+        targetPath: "/app/werkstatt/python",
+      }),
+    ).toBe("replace");
+    expect(
+      decideRouteHistoryAction({
+        mode: "replace",
+        currentLocationRoute: { kind: "home" },
+        currentPathWithSearch: "/app",
+        nextRoute: { kind: "home" },
+        targetPath: "/app",
+      }),
+    ).toBe("none");
   });
 });

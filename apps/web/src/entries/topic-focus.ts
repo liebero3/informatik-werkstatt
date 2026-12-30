@@ -68,7 +68,6 @@ function buildFocusedState(
   source: "assignment" | "direct_link",
   primaryModule: ModuleKind,
   rawAllowed: readonly ModuleKind[] | undefined,
-  isHomeRoute: boolean,
 ): ResolvedTopicFocus {
   const allowed = normalizeAllowedModules(primaryModule, rawAllowed);
   const hasMultiple = allowed.length > 1;
@@ -79,7 +78,7 @@ function buildFocusedState(
     allowedModules: allowed,
     showSidebarQuickstart: hasMultiple,
     sidebarQuickstartModules: hasMultiple ? allowed : [],
-    commandPaletteWorkshopModules: isHomeRoute ? allowed : hasMultiple ? allowed : [],
+    commandPaletteWorkshopModules: hasMultiple ? allowed : [],
     homeWorkshopModules: allowed,
   };
 }
@@ -188,7 +187,6 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
         "assignment",
         input.activeWorkspace.moduleKind,
         input.activeWorkspace.allowedModules,
-        false,
       );
     }
     // Free saved workspaces without a course assignment never inherit a stale session focus.
@@ -203,7 +201,7 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
     const source = matchesAssignmentSessionFocus(routeAllowed, input.sessionFocus)
       ? "assignment"
       : "direct_link";
-    return buildFocusedState(source, input.route.moduleKind, routeAllowed, false);
+    return buildFocusedState(source, input.route.moduleKind, routeAllowed);
   }
 
   if (
@@ -217,7 +215,7 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
     const source = matchesAssignmentSessionFocus(routeAllowed, input.sessionFocus)
       ? "assignment"
       : "direct_link";
-    return buildFocusedState(source, primary, routeAllowed, true);
+    return buildFocusedState(source, primary, routeAllowed);
   }
 
   if (
@@ -229,7 +227,6 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
       input.sessionFocus.source,
       input.sessionFocus.primaryModule,
       input.sessionFocus.allowedModules,
-      input.route.kind === "home",
     );
   }
 
@@ -280,42 +277,32 @@ export function resolvePracticeModuleKind(
 }
 
 /**
- * Filters sidebar workshop entries according to the active topic focus.
+ * Returns the direct-link `SessionTopicFocus` to commit once a route transition has actually
+ * completed (never before `leaveWorkspace` confirms leaving), or `null` if no direct-link
+ * focus should be established.
  */
-export function filterSidebarWorkshops<T extends { readonly kind: ModuleKind }>(
+export function resolveDirectFocusOnRouteCommit(
+  currentFocus: ResolvedTopicFocus,
+  resolvedRoute: IdeRoute,
+): SessionTopicFocus | null {
+  if (currentFocus.source !== "none") {
+    return null;
+  }
+  return extractDirectLinkFocus(resolvedRoute);
+}
+
+/**
+ * Filters workshop items to those included in `allowedModules`.
+ */
+export function filterWorkshopsByModules<T extends { readonly kind: ModuleKind }>(
   items: readonly T[],
-  focus: ResolvedTopicFocus,
+  allowedModules: readonly ModuleKind[],
 ): readonly T[] {
-  if (!focus.showSidebarQuickstart) {
+  if (allowedModules.length === 0) {
     return [];
   }
-  const allowed = new Set(focus.sidebarQuickstartModules);
+  const allowed = new Set(allowedModules);
   return items.filter((item) => allowed.has(item.kind));
-}
-
-/**
- * Filters Command Palette workshop-switching items according to the active topic focus.
- */
-export function filterCommandPaletteWorkshops<T extends { readonly kind: ModuleKind }>(
-  items: readonly T[],
-  focus: ResolvedTopicFocus,
-): readonly T[] {
-  const allowed = new Set(focus.commandPaletteWorkshopModules);
-  return items.filter((item) => allowed.has(item.kind));
-}
-
-/**
- * Filters `HomeStartView` free workshop cards / quick pills according to the active topic focus.
- */
-export function filterHomeWorkshopCards<T extends { readonly kind: ModuleKind }>(
-  cards: readonly T[],
-  focus: ResolvedTopicFocus,
-): readonly T[] {
-  if (!focus.active) {
-    return cards;
-  }
-  const allowed = new Set(focus.homeWorkshopModules);
-  return cards.filter((card) => allowed.has(card.kind));
 }
 
 /**
@@ -380,15 +367,18 @@ export function buildRouteWithTopicFocus(
       ...(allowed.length > 1 ? { allowedModules: allowed } : {}),
     };
   }
-  if (target.kind === "home" && focus.source === "direct_link" && focus.allowedModules.length > 0) {
-    const canonicalModules = WORKSHOP_MODULE_KINDS.filter((kind) =>
-      focus.allowedModules.includes(kind),
-    );
-    return {
-      kind: "home",
-      focus: true,
-      focusModules: canonicalModules,
-    };
+  if (target.kind === "home") {
+    if (focus.source === "direct_link" && focus.allowedModules.length > 0) {
+      const canonicalModules = WORKSHOP_MODULE_KINDS.filter((kind) =>
+        focus.allowedModules.includes(kind),
+      );
+      return {
+        kind: "home",
+        focus: true,
+        focusModules: canonicalModules,
+      };
+    }
+    return { kind: "home" };
   }
   return target;
 }

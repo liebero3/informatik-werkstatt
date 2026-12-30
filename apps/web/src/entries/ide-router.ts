@@ -479,3 +479,36 @@ export function ideRoutesEqual(a: IdeRoute, b: IdeRoute): boolean {
       );
   }
 }
+
+export type RouteHistoryMode = "push" | "replace" | "popstate";
+export type RouteHistoryAction = "none" | "push" | "replace";
+
+export interface RouteHistoryDecisionInput {
+  readonly mode: RouteHistoryMode;
+  readonly currentLocationRoute: IdeRoute;
+  readonly currentPathWithSearch: string;
+  readonly nextRoute: IdeRoute;
+  readonly targetPath: string;
+}
+
+/**
+ * Decides whether applying `nextRoute` should call `history.pushState`, `history.replaceState`,
+ * or leave browser history untouched:
+ * - `"push"`: pushes only when the address bar does not already represent `nextRoute`.
+ * - `"replace"`: replaces only when the raw path+query differs from `targetPath`.
+ * - `"popstate"`: never pushes (avoiding Back-button loops and Forward-history loss); leaves
+ *   history untouched when `currentLocationRoute` already equals `nextRoute` (preserving aliases
+ *   such as `/app/frei/python`), and uses `replace` only when topic focus rewrote the popped route.
+ */
+export function decideRouteHistoryAction(
+  input: RouteHistoryDecisionInput,
+): RouteHistoryAction {
+  const { mode, currentLocationRoute, currentPathWithSearch, nextRoute, targetPath } = input;
+  if (mode === "popstate") {
+    return ideRoutesEqual(currentLocationRoute, nextRoute) ? "none" : "replace";
+  }
+  if (mode === "push") {
+    return ideRoutesEqual(currentLocationRoute, nextRoute) ? "none" : "push";
+  }
+  return currentPathWithSearch !== targetPath ? "replace" : "none";
+}

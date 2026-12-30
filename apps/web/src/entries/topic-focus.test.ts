@@ -3,6 +3,7 @@ import type { ModuleKind } from "@oide/contracts";
 import { resolveEffectiveUiConfig } from "@oide/ui";
 import {
   WORKSHOP_MODULE_KINDS,
+  decideRouteHistoryAction,
   formatIdeRoute,
   ideRoutesEqual,
   parseIdeRoute,
@@ -12,12 +13,11 @@ import {
   buildRouteWithTopicFocus,
   evaluateFocusedRouteNavigation,
   extractDirectLinkFocus,
-  filterCommandPaletteWorkshops,
-  filterHomeWorkshopCards,
-  filterSidebarWorkshops,
+  filterWorkshopsByModules,
   formatAllowedModulesSummaryDe,
   formatTopicFocusBlockedNoticeDe,
   isModuleAllowedInFocus,
+  resolveDirectFocusOnRouteCommit,
   resolveInitialWorkshopKind,
   resolvePracticeModuleKind,
   resolveSessionFocusForLoadedWorkspace,
@@ -38,9 +38,15 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(focusHome.active).toBe(false);
     expect(focusHome.source).toBe("none");
     expect(focusHome.showSidebarQuickstart).toBe(true);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, focusHome)).toHaveLength(7);
-    expect(filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, focusHome)).toHaveLength(7);
-    expect(filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, focusHome)).toHaveLength(7);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focusHome.sidebarQuickstartModules),
+    ).toHaveLength(7);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focusHome.commandPaletteWorkshopModules),
+    ).toHaveLength(7);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focusHome.homeWorkshopModules),
+    ).toHaveLength(7);
 
     // Free saved workspace (without course assignmentId) stays unfocused even if a stale sessionFocus exists
     const staleAssignmentFocus: SessionTopicFocus = {
@@ -58,7 +64,9 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(focusFreeWs.active).toBe(false);
     expect(focusFreeWs.source).toBe("none");
     expect(focusFreeWs.showSidebarQuickstart).toBe(true);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, focusFreeWs)).toHaveLength(7);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focusFreeWs.sidebarQuickstartModules),
+    ).toHaveLength(7);
 
     const staleDirectLinkFocus: SessionTopicFocus = {
       source: "direct_link",
@@ -98,7 +106,9 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(afterSwitchingToWeb.active).toBe(false);
     expect(afterSwitchingToWeb.source).toBe("none");
     expect(afterSwitchingToWeb.showSidebarQuickstart).toBe(true);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, afterSwitchingToWeb)).toHaveLength(7);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, afterSwitchingToWeb.sidebarQuickstartModules),
+    ).toHaveLength(7);
   });
 
   it("defaults every course assignment to its own workshop only WITHOUT triggering exam lockdown", () => {
@@ -124,11 +134,17 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
 
     // Sidebar Schnellstart box and Command Palette foreign workshops are hidden
     expect(focus.showSidebarQuickstart).toBe(false);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, focus)).toEqual([]);
-    expect(filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, focus)).toEqual([]);
+    expect(filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focus.sidebarQuickstartModules)).toEqual(
+      [],
+    );
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focus.commandPaletteWorkshopModules),
+    ).toEqual([]);
 
     // HomeStartView only allows the assignment's own workshop
-    expect(filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, focus).map((x) => x.kind)).toEqual(["java"]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focus.homeWorkshopModules).map((x) => x.kind),
+    ).toEqual(["java"]);
     expect(isModuleAllowedInFocus("java", focus)).toBe(true);
     expect(isModuleAllowedInFocus("python", focus)).toBe(false);
     expect(isModuleAllowedInFocus("blocks", focus)).toBe(false);
@@ -165,18 +181,19 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(focus.source).toBe("assignment");
     expect(focus.allowedModules).toEqual(["java", "sql"]);
     expect(focus.showSidebarQuickstart).toBe(true);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, focus).map((x) => x.kind)).toEqual([
-      "java",
-      "sql",
-    ]);
-    expect(filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, focus).map((x) => x.kind)).toEqual([
-      "java",
-      "sql",
-    ]);
-    expect(filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, focus).map((x) => x.kind)).toEqual([
-      "java",
-      "sql",
-    ]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focus.sidebarQuickstartModules).map(
+        (x) => x.kind,
+      ),
+    ).toEqual(["java", "sql"]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focus.commandPaletteWorkshopModules).map(
+        (x) => x.kind,
+      ),
+    ).toEqual(["java", "sql"]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, focus.homeWorkshopModules).map((x) => x.kind),
+    ).toEqual(["java", "sql"]);
     expect(formatAllowedModulesSummaryDe(focus.allowedModules)).toBe("Java 21 + SQL");
   });
 
@@ -193,11 +210,15 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(sqlFocus.source).toBe("direct_link");
     expect(sqlFocus.allowedModules).toEqual(["sql"]);
     expect(sqlFocus.showSidebarQuickstart).toBe(false);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, sqlFocus)).toEqual([]);
-    expect(filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, sqlFocus)).toEqual([]);
-    expect(filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, sqlFocus).map((x) => x.kind)).toEqual([
-      "sql",
-    ]);
+    expect(filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, sqlFocus.sidebarQuickstartModules)).toEqual(
+      [],
+    );
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, sqlFocus.commandPaletteWorkshopModules),
+    ).toEqual([]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, sqlFocus.homeWorkshopModules).map((x) => x.kind),
+    ).toEqual(["sql"]);
 
     expect(extractDirectLinkFocus(sqlRoute)).toEqual({
       source: "direct_link",
@@ -219,7 +240,9 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     });
     expect(javaSqlFocus.showSidebarQuickstart).toBe(true);
     expect(
-      filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, javaSqlFocus).map((x) => x.kind),
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, javaSqlFocus.commandPaletteWorkshopModules).map(
+        (x) => x.kind,
+      ),
     ).toEqual(["java", "sql"]);
   });
 
@@ -244,9 +267,18 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(examOverAssignment.source).toBe("exam");
     expect(examOverAssignment.allowedModules).toEqual(["java"]);
     expect(examOverAssignment.showSidebarQuickstart).toBe(false);
-    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, examOverAssignment)).toEqual([]);
-    expect(filterCommandPaletteWorkshops(ALL_WORKSHOP_ITEMS, examOverAssignment)).toEqual([]);
-    expect(filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, examOverAssignment)).toEqual([]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, examOverAssignment.sidebarQuickstartModules),
+    ).toEqual([]);
+    expect(
+      filterWorkshopsByModules(
+        ALL_WORKSHOP_ITEMS,
+        examOverAssignment.commandPaletteWorkshopModules,
+      ),
+    ).toEqual([]);
+    expect(
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, examOverAssignment.homeWorkshopModules),
+    ).toEqual([]);
 
     // Even a direct-link ?focus=1&allow=sql cannot weaken an active exam lock
     const examOverDirectLink = resolveTopicFocus({
@@ -449,8 +481,34 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(homeWithSessionFocus.active).toBe(true);
     expect(homeWithSessionFocus.source).toBe("assignment");
     expect(
-      filterHomeWorkshopCards(ALL_WORKSHOP_ITEMS, homeWithSessionFocus).map((x) => x.kind),
+      filterWorkshopsByModules(ALL_WORKSHOP_ITEMS, homeWithSessionFocus.homeWorkshopModules).map(
+        (x) => x.kind,
+      ),
     ).toEqual(["java"]);
+    expect(homeWithSessionFocus.commandPaletteWorkshopModules).toEqual([]);
+
+    // Browser Back to an earlier `/app?focus=1&allow=sql` MUST strip stale direct-link params
+    // so an earlier direct-link history entry can never hijack assignment or exam focus.
+    const backToStaleDirectHome = evaluateFocusedRouteNavigation(
+      { kind: "home", focus: true, focusModules: ["sql"] },
+      assignFocus,
+      assignRoute,
+    );
+    expect(backToStaleDirectHome).toEqual({ allowed: true, route: { kind: "home" } });
+
+    const examFocus = resolveTopicFocus({
+      examMode: true,
+      navigationLocked: true,
+      activeWorkspace: {
+        moduleKind: "python",
+        assignmentId: "99",
+        preset: "exam",
+      },
+      route: assignRoute,
+    });
+    expect(
+      buildRouteWithTopicFocus({ kind: "home", focus: true, focusModules: ["sql"] }, examFocus),
+    ).toEqual({ kind: "home" });
 
     // Opening another course assignment via canonical slugs is always permitted
     const otherAssignment: IdeRoute = {
@@ -535,5 +593,129 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(formatTopicFocusBlockedNoticeDe(unrelatedDirectLink, "python")).toContain(
       "dieser fokussierten Sitzung",
     );
+  });
+
+  it("handles popstate Back->Back without pushState loops and defers direct-link sessionFocus until leave commits (#162)", () => {
+    // Helper simulating a browser history stack across popstate events using production helpers.
+    const simulatePopstate = (
+      stack: string[],
+      index: number,
+      focus: ReturnType<typeof resolveTopicFocus>,
+      currentRoute: IdeRoute,
+    ) => {
+      const nextIndex = index - 1;
+      const rawUrl = stack[nextIndex]!;
+      const [pathname = "/app", rawQuery] = rawUrl.split("?");
+      const search = rawQuery !== undefined ? `?${rawQuery}` : "";
+      const locationRoute = parseIdeRoute(pathname, search);
+      const decision = evaluateFocusedRouteNavigation(locationRoute, focus, currentRoute);
+      expect(decision.allowed).toBe(true);
+      if (!decision.allowed) {
+        throw new Error("expected allowed");
+      }
+      const targetPath = formatIdeRoute(decision.route);
+      const action = decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: locationRoute,
+        currentPathWithSearch: rawUrl,
+        nextRoute: decision.route,
+        targetPath,
+      });
+      if (action === "replace") {
+        stack[nextIndex] = targetPath;
+      } else if (action === "push") {
+        stack.splice(nextIndex + 1, stack.length, targetPath);
+      }
+      return { index: nextIndex, route: decision.route, action };
+    };
+
+    // Flow A: [/app -> /app/werkstatt/sql -> SQL course assignment -> Back -> Back]
+    const assignStack = ["/app", "/app/werkstatt/sql", "/app/kurs/2026-27%2Fq1/sql-1"];
+    const sqlAssignRoute: IdeRoute = {
+      kind: "assignment",
+      courseSlug: "2026-27/q1",
+      assignmentSlug: "sql-1",
+    };
+    const sqlAssignSession = resolveSessionFocusForLoadedWorkspace({
+      moduleKind: "sql",
+      assignmentId: "11",
+    });
+    const sqlAssignFocus = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: { moduleKind: "sql", assignmentId: "11", preset: "practice" },
+      route: sqlAssignRoute,
+      sessionFocus: sqlAssignSession,
+    });
+
+    // Back #1: /app/werkstatt/sql is rewritten via replaceState (never pushState!), preserving Forward.
+    const step1 = simulatePopstate(assignStack, 2, sqlAssignFocus, sqlAssignRoute);
+    expect(step1.action).toBe("replace");
+    expect(step1.index).toBe(1);
+    expect(assignStack).toEqual([
+      "/app",
+      "/app/werkstatt/sql?focus=1",
+      "/app/kurs/2026-27%2Fq1/sql-1",
+    ]);
+
+    // Back #2: lands cleanly on /app without pushing a loop entry.
+    const focusAfterStep1 = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: step1.route,
+      sessionFocus: sqlAssignSession,
+    });
+    const step2 = simulatePopstate(assignStack, step1.index, focusAfterStep1, step1.route);
+    expect(step2.action).toBe("none");
+    expect(step2.index).toBe(0);
+    expect(step2.route).toEqual({ kind: "home" });
+    expect(assignStack[0]).toBe("/app");
+
+    // Flow B: [/app -> /app/werkstatt/sql?focus=1 -> Back]
+    const directStack = ["/app", "/app/werkstatt/sql?focus=1"];
+    const directSqlRoute: IdeRoute = { kind: "workshop", moduleKind: "sql", focus: true };
+    const directSqlFocus = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: directSqlRoute,
+    });
+    const directBack = simulatePopstate(directStack, 1, directSqlFocus, directSqlRoute);
+    expect(directBack.action).toBe("replace");
+    expect(directBack.index).toBe(0);
+    expect(directStack).toEqual(["/app?focus=1&allow=sql", "/app/werkstatt/sql?focus=1"]);
+
+    // Flow C: Blocked leave ("Hier bleiben") from a free saved workspace never leaks directFocus.
+    const freeWorkspaceFocus = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: { moduleKind: "python" },
+      route: { kind: "workspace", workspaceId: "ws_free_1" },
+      sessionFocus: null,
+    });
+    let sessionFocus: SessionTopicFocus | null = null;
+    const leaveConfirmed = false;
+    if (leaveConfirmed) {
+      sessionFocus = resolveDirectFocusOnRouteCommit(freeWorkspaceFocus, directSqlRoute);
+    }
+    expect(sessionFocus).toBeNull();
+    const homeAfterStay = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: { kind: "home" },
+      sessionFocus,
+    });
+    expect(homeAfterStay.active).toBe(false);
+    expect(homeAfterStay.source).toBe("none");
+
+    // Once leave actually commits, directFocus is set (and never overwrites an assignment focus).
+    expect(resolveDirectFocusOnRouteCommit(freeWorkspaceFocus, directSqlRoute)).toEqual({
+      source: "direct_link",
+      primaryModule: "sql",
+      allowedModules: ["sql"],
+    });
+    expect(resolveDirectFocusOnRouteCommit(sqlAssignFocus, directSqlRoute)).toBeNull();
   });
 });
