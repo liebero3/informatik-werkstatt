@@ -20,7 +20,11 @@ import {
   formatExprForSyntaxMode,
   formatFiberHeader,
 } from "./syntax-labels.js";
-import { AUTO_PARSONS_MAX_LINES, blocksToParsons } from "./to-parsons.js";
+import {
+  AUTO_PARSONS_MAX_INDENT,
+  AUTO_PARSONS_MAX_LINES,
+  blocksToParsons,
+} from "./to-parsons.js";
 import { buildBlocksToPythonHandoff } from "./to-python-handoff.js";
 import { runBlocksProgram } from "./vm.js";
 import {
@@ -76,6 +80,9 @@ class FakeNode {
   matches(): boolean {
     return false;
   }
+  closest(): FakeNode | null {
+    return null;
+  }
   contains(): boolean {
     return false;
   }
@@ -83,6 +90,17 @@ class FakeNode {
     const lineMatch = /^\[data-line="(\d+)"\]$/.exec(selector);
     if (lineMatch !== null) {
       return this.descendants.find((n) => n.attributes.get("data-line") === lineMatch[1]) ?? null;
+    }
+    const blockRowMatch = /^\[data-block-id="([^"]+)"\] > \.oide-blk-row$/.exec(selector);
+    if (blockRowMatch !== null) {
+      const blk = this.descendants.find(
+        (n) => n.attributes.get("data-block-id") === blockRowMatch[1],
+      );
+      return (
+        blk?.childNodes.find((child) =>
+          (child.attributes.get("class") ?? "").split(/\s+/).includes("oide-blk-row"),
+        ) ?? null
+      );
     }
     return this.descendants.find((node) => node.attributes.get("data-active") === "true") ?? null;
   }
@@ -330,7 +348,10 @@ describe("#161 Auto-Parsons from blocks (`blocksToParsons`)", () => {
       expect(distractors.length).toBeLessThanOrEqual(2);
       expect(first.initialOrder).toHaveLength(first.blocks.length);
 
-      // Puzzle does not start already solved
+      // Puzzle does not start already solved AND solution blocks themselves are scrambled (#161 R1-5)
+      const solutionIds = solution.map((b) => b.id);
+      const solutionOrderInInitial = first.initialOrder.filter((id) => solutionIds.includes(id));
+      expect(solutionOrderInInitial).not.toEqual(solutionIds);
       const initialEval = evaluateParsonsSubmission(
         first.blocks,
         first.initialOrder.map((blockId) => ({ blockId, indent: 0 })),
@@ -347,6 +368,77 @@ describe("#161 Auto-Parsons from blocks (`blocksToParsons`)", () => {
       expect(solvedEval.solved).toBe(true);
     },
   );
+
+  it("keeps deep nesting (>= 7) solvable via dynamic maxIndent and rejects > 16 honestly (R1-2 & R1-5)", () => {
+    const buildNestedRepeats = (depth: number): BlockProgramDocument => {
+      let inner: BlockNode = {
+        id: "leaf-fwd",
+        kind: "turtle_forward",
+        steps: { kind: "number", value: 10 },
+      };
+      for (let level = depth; level >= 1; level -= 1) {
+        inner = {
+          id: `rep-${level}`,
+          kind: "repeat",
+          times: { kind: "number", value: level + 1 },
+          body: [inner],
+        };
+      }
+      return {
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [inner] }],
+      };
+    };
+
+    // Depth 7 -> indent 7, must be solvable with returned maxIndent
+    const deep7 = blocksToParsons(buildNestedRepeats(7));
+    expect(deep7.ok).toBe(true);
+    if (deep7.ok) {
+      const solution = deep7.blocks.filter((b) => b.isDistractor !== true);
+      const maxExpected = Math.max(...solution.map((b) => b.expectedIndent));
+      expect(maxExpected).toBe(7);
+      expect(deep7.maxIndent).toBeGreaterThanOrEqual(maxExpected);
+      const solutionIds = solution.map((b) => b.id);
+      expect(deep7.initialOrder.filter((id) => solutionIds.includes(id))).not.toEqual(solutionIds);
+      const solved = evaluateParsonsSubmission(
+        deep7.blocks,
+        solution.map((b) => ({ blockId: b.id, indent: b.expectedIndent })),
+        deep7.maxIndent,
+      );
+      expect(solved.solved).toBe(true);
+    }
+
+    // Depth 17 (> AUTO_PARSONS_MAX_INDENT=16) -> honest rejection instead of unsolvable puzzle
+    const tooDeep = blocksToParsons(buildNestedRepeats(AUTO_PARSONS_MAX_INDENT + 1));
+    expect(tooDeep.ok).toBe(false);
+    if (!tooDeep.ok) {
+      expect(tooDeep.reasonDe).toContain("verschachtelt");
+    }
+
+    // Minimal 3-line program: solution lines themselves must also be scrambled
+    const minimalDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "m1", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+            { id: "m2", kind: "turtle_turn_right", deg: { kind: "number", value: 90 } },
+            { id: "m3", kind: "say", text: { kind: "string", value: "ok" } },
+          ],
+        },
+      ],
+    };
+    const minRes = blocksToParsons(minimalDoc);
+    expect(minRes.ok).toBe(true);
+    if (minRes.ok) {
+      const solutionIds = minRes.blocks.filter((b) => b.isDistractor !== true).map((b) => b.id);
+      expect(minRes.initialOrder.filter((id) => solutionIds.includes(id))).not.toEqual(solutionIds);
+    }
+  });
 
   it("truncates long programs cleanly to <= 18 lines without dangling block headers", () => {
     const manyBlocks: BlockNode[] = Array.from({ length: 24 }, (_, idx) => ({
@@ -507,6 +599,103 @@ describe("#161 One-way Python handoff (`buildBlocksToPythonHandoff`)", () => {
     expect(kinds).toContain("broadcast_interleaving");
     expect(bundle.warnings.some((w) => w.messageDe.includes("sinngemäß"))).toBe(true);
   });
+
+  it("detects broadcast interleaving inside loops, before outer follow-ups, and with compound receivers (R1-6)", () => {
+    // Case 1: broadcast inside a repeat loop with a 2-step receiver
+    const loopBroadcast: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "rep",
+              kind: "repeat",
+              times: { kind: "number", value: 2 },
+              body: [{ id: "bc", kind: "broadcast", eventName: "ping" }],
+            },
+          ],
+        },
+        {
+          id: "recv",
+          trigger: "on_broadcast",
+          eventName: "ping",
+          blocks: [
+            { id: "r1", kind: "say", text: { kind: "string", value: "a" } },
+            { id: "r2", kind: "say", text: { kind: "string", value: "b" } },
+          ],
+        },
+      ],
+    };
+    const loopRes = buildBlocksToPythonHandoff(loopBroadcast);
+    expect(loopRes.isExact).toBe(false);
+    expect(loopRes.warnings.map((w) => w.kind)).toContain("broadcast_interleaving");
+
+    // Case 2: broadcast inside if_else before an outer follow-up block, with single compound receiver
+    const compoundReceiver: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "cond",
+              kind: "if_else",
+              cond: { kind: "boolean", value: true },
+              thenBody: [{ id: "bc", kind: "broadcast", eventName: "ping" }],
+              elseBody: [],
+            },
+            { id: "after", kind: "say", text: { kind: "string", value: "done" } },
+          ],
+        },
+        {
+          id: "recv",
+          trigger: "on_broadcast",
+          eventName: "ping",
+          blocks: [
+            {
+              id: "r-loop",
+              kind: "repeat",
+              times: { kind: "number", value: 2 },
+              body: [{ id: "r-say", kind: "say", text: { kind: "string", value: "a" } }],
+            },
+          ],
+        },
+      ],
+    };
+    const compoundRes = buildBlocksToPythonHandoff(compoundReceiver);
+    expect(compoundRes.isExact).toBe(false);
+    expect(compoundRes.warnings.map((w) => w.kind)).toContain("broadcast_interleaving");
+
+    // Positive control: trailing broadcast with a single receiver remains exact
+    const trailingBroadcast: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [{ id: "bc", kind: "broadcast", eventName: "ping" }],
+        },
+        {
+          id: "recv",
+          trigger: "on_broadcast",
+          eventName: "ping",
+          blocks: [
+            { id: "r1", kind: "say", text: { kind: "string", value: "a" } },
+            { id: "r2", kind: "say", text: { kind: "string", value: "b" } },
+          ],
+        },
+      ],
+    };
+    const trailingRes = buildBlocksToPythonHandoff(trailingBroadcast);
+    expect(trailingRes.isExact).toBe(true);
+    expect(trailingRes.warnings).toEqual([]);
+  });
 });
 
 describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceView)", () => {
@@ -529,6 +718,7 @@ describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceV
         disconnect(): void {}
       },
     );
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
     vi.stubGlobal("requestAnimationFrame", (cb: () => void) => {
       cb();
       return 1;
@@ -802,6 +992,201 @@ describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceV
     await act(() => {
       render(null, root as unknown as Element);
       render(null, xrayRoot as unknown as Element);
+    });
+  });
+
+  it("unfolds folded scripts and scrolls activeBlockId into view without blocking manual folding (R1-7)", async () => {
+    const twoScriptsDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "f-main",
+          trigger: "on_start",
+          blocks: [{ id: "b-main", kind: "turtle_forward", steps: { kind: "number", value: 30 } }],
+        },
+        {
+          id: "f-other",
+          trigger: "on_broadcast",
+          eventName: "go",
+          blocks: [{ id: "b-other", kind: "turtle_turn_right", deg: { kind: "number", value: 90 } }],
+        },
+      ],
+    };
+    const scrollSpy = vi.spyOn(FakeNode.prototype, "scrollIntoView");
+    const root = new FakeNode("root");
+
+    const drawTree = (activeBlockId: string | null) =>
+      act(() => {
+        render(
+          h(BlockTreeView, {
+            doc: twoScriptsDoc,
+            activeBlockId,
+            onSelectBlock: () => {},
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    await drawTree(null);
+    const foldButtons = () =>
+      root.descendants.filter(
+        (n) => n.localName === "button" && n.attributes.has("aria-expanded"),
+      );
+
+    // Manually fold the second script
+    await act(() => {
+      foldButtons()[1]!.listeners.get("click")?.({});
+    });
+    expect(foldButtons()[1]!.attributes.get("aria-expanded")).toBe("false");
+    expect(root.descendants.some((n) => n.attributes.get("data-block-id") === "b-other")).toBe(
+      false,
+    );
+
+    // Stepping into b-other unfolds its script and scrolls its row into view
+    scrollSpy.mockClear();
+    await drawTree("b-other");
+    expect(foldButtons()[1]!.attributes.get("aria-expanded")).toBe("true");
+    expect(root.descendants.some((n) => n.attributes.get("data-block-id") === "b-other")).toBe(
+      true,
+    );
+    expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+
+    // Manually folding the script again while activeBlockId stays unchanged must remain folded
+    scrollSpy.mockClear();
+    await act(() => {
+      foldButtons()[1]!.listeners.get("click")?.({});
+    });
+    expect(foldButtons()[1]!.attributes.get("aria-expanded")).toBe("false");
+    expect(scrollSpy).not.toHaveBeenCalled();
+
+    scrollSpy.mockRestore();
+    await act(() => {
+      render(null, root as unknown as Element);
+    });
+  });
+
+  it("blocks Ctrl+Z undo while Auto-Parsons or Python-handoff dialog is open and freezes Parsons snapshot (R1-8)", async () => {
+    const keydownListeners = new Set<(event: unknown) => void>();
+    const fakeBody = new FakeNode("body");
+    vi.stubGlobal("document", {
+      body: fakeBody,
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", data),
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (type === "keydown") {
+          keydownListeners.add(fn);
+        }
+      },
+      removeEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (type === "keydown") {
+          keydownListeners.delete(fn);
+        }
+      },
+    });
+
+    const source = serializeBlockProgram(getBlocksPreset("hexagon").document);
+    const changes: string[] = [];
+    const root = new FakeNode("root");
+    const renderView = (currentSource: string) =>
+      act(() => {
+        render(
+          h(BlocksWorkspaceView, {
+            source: currentSource,
+            profile: "workshop",
+            canHandoffToPython: true,
+            onHandoffToPython: () => {},
+            onChange: (next) => {
+              changes.push(next);
+            },
+            onSecondarySlotChange: () => {},
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    await renderView(source);
+
+    // Create a real undo history entry by clicking a palette block
+    const paletteBtn = root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        (n.attributes.get("class") ?? "").includes("oide-blocks-palette-btn"),
+    )!;
+    await act(() => {
+      paletteBtn.listeners.get("click")?.({});
+    });
+    expect(changes).toHaveLength(1);
+    const editedSource = changes[0]!;
+    await renderView(editedSource);
+
+    // Open Auto-Parsons dialog
+    const parsonsBtn = root.descendants.find(
+      (n) => n.localName === "button" && n.textContent === "Als Code-Puzzle üben",
+    )!;
+    await act(() => {
+      parsonsBtn.listeners.get("click")?.({});
+    });
+    expect(root.descendants.some((n) => n.localName === "dialog")).toBe(true);
+
+    // Dispatch Ctrl+Z while dialog is open -> must be ignored (no undo!)
+    const undoEvent = {
+      key: "z",
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      defaultPrevented: false,
+      target: fakeBody,
+      preventDefault: vi.fn(),
+    };
+    await act(() => {
+      for (const listener of keydownListeners) {
+        listener(undoEvent);
+      }
+    });
+    expect(undoEvent.preventDefault).not.toHaveBeenCalled();
+    expect(changes).toHaveLength(1);
+
+    // Close Auto-Parsons dialog, open Python handoff dialog, verify Ctrl+Z stays blocked there too
+    const closeParsonsBtn = root.descendants.find(
+      (n) => n.localName === "button" && n.textContent === "Schließen",
+    )!;
+    await act(() => {
+      closeParsonsBtn.listeners.get("click")?.({});
+    });
+    const handoffBtn = root.descendants.find(
+      (n) => n.localName === "button" && n.textContent === "In Python weiterbearbeiten",
+    )!;
+    await act(() => {
+      handoffBtn.listeners.get("click")?.({});
+    });
+    await act(() => {
+      for (const listener of keydownListeners) {
+        listener(undoEvent);
+      }
+    });
+    expect(undoEvent.preventDefault).not.toHaveBeenCalled();
+    expect(changes).toHaveLength(1);
+
+    // Close handoff dialog -> now Ctrl+Z works again
+    const cancelBtn = root.descendants.find(
+      (n) => n.localName === "button" && n.textContent === "Abbrechen",
+    )!;
+    await act(() => {
+      cancelBtn.listeners.get("click")?.({});
+    });
+    await act(() => {
+      for (const listener of keydownListeners) {
+        listener(undoEvent);
+      }
+    });
+    expect(undoEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(changes).toHaveLength(2);
+    expect(changes[1]).toBe(source);
+
+    await act(() => {
+      render(null, root as unknown as Element);
     });
   });
 });

@@ -25,7 +25,7 @@ import { BLOCKS_PRESETS } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
 import type { BlockSyntaxMode } from "./syntax-labels.js";
-import { blocksToParsons } from "./to-parsons.js";
+import { blocksToParsons, type AutoParsonsResult } from "./to-parsons.js";
 import {
   buildBlocksToPythonHandoff,
   type BlocksPythonHandoffBundle,
@@ -226,7 +226,7 @@ function BlocksEditor({
   const [explorerCodeBridgeOpen, setExplorerCodeBridgeOpen] = useState<boolean>(false);
   const [hoveredBlockId, setHoveredBlockId] = useState<string | null>(null);
   const [flashedLines, setFlashedLines] = useState<ReadonlySet<number>>(() => new Set());
-  const [parsonsOpen, setParsonsOpen] = useState<boolean>(false);
+  const [parsonsResult, setParsonsResult] = useState<AutoParsonsResult | null>(null);
   const [pendingHandoff, setPendingHandoff] = useState<BlocksPythonHandoffBundle | null>(null);
   const [scrubStep, setScrubStep] = useState<number | null>(null);
   const [markVisibility, setMarkVisibility] = useState<MarkVisibility>("visible");
@@ -251,6 +251,7 @@ function BlocksEditor({
     onChange,
     onInteract: leaveTimeTravel,
     onOpenPalette: openPalette,
+    isExternalDialogOpen: parsonsResult !== null || pendingHandoff !== null,
   });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
   const showPythonHandoff =
@@ -344,10 +345,9 @@ function BlocksEditor({
     [],
   );
 
-  const parsonsResult = useMemo(
-    () => (parsonsOpen ? blocksToParsons(doc) : null),
-    [doc, parsonsOpen],
-  );
+  const openParsonsDialog = useCallback(() => {
+    setParsonsResult(blocksToParsons(doc));
+  }, [doc]);
 
   const openPythonHandoffPreview = useCallback(() => {
     if (!showPythonHandoff) {
@@ -531,7 +531,7 @@ function BlocksEditor({
             type="button"
             class="oide-btn oide-btn--compact"
             disabled={opened.status === "unreadable"}
-            onClick={() => setParsonsOpen(true)}
+            onClick={openParsonsDialog}
           >
             Als Code-Puzzle üben
           </button>
@@ -695,7 +695,7 @@ function BlocksEditor({
         <BlocksParsonsDialog
           result={parsonsResult}
           {...(showPythonHandoff ? { onOpenInPython: openPythonHandoffPreview } : {})}
-          onClose={() => setParsonsOpen(false)}
+          onClose={() => setParsonsResult(null)}
         />
       ) : null}
       {pendingHandoff !== null && showPythonHandoff ? (

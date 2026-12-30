@@ -51,13 +51,44 @@ function activeBlocks(blocks: readonly BlockNode[]): readonly BlockNode[] {
   return blocks.filter((block) => block.disabled !== true);
 }
 
+function runnableBlocks(
+  blocks: readonly BlockNode[],
+  mode: BlockProgramDocument["mode"],
+): readonly BlockNode[] {
+  return blocks.filter((block) => block.disabled !== true && !isForeignBlock(block, mode));
+}
+
+function isCompoundOrBroadcastBlock(block: BlockNode): boolean {
+  return (
+    block.kind === "repeat" ||
+    block.kind === "while_do" ||
+    block.kind === "if_else" ||
+    block.kind === "turtle_fill" ||
+    block.kind === "broadcast"
+  );
+}
+
+/** True when a receiver fiber takes more than a single cooperative VM step. */
+function isMultiStepReceiver(
+  blocks: readonly BlockNode[],
+  mode: BlockProgramDocument["mode"],
+): boolean {
+  const runnable = runnableBlocks(blocks, mode);
+  if (runnable.length > 1) {
+    return true;
+  }
+  return runnable.length === 1 && isCompoundOrBroadcastBlock(runnable[0]!);
+}
+
 function scanBlocks(
   blocks: readonly BlockNode[],
   mode: BlockProgramDocument["mode"],
   receiversByEvent: ReadonlyMap<string, readonly BlockFiber[]>,
   scan: HandoffScan,
+  hasFollowingExecution = false,
 ): void {
-  const runnable = activeBlocks(blocks);
+  const runnable = runnableBlocks(blocks, mode);
+  let runnableIndex = 0;
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i]!;
     if (block.disabled === true) {
@@ -68,22 +99,29 @@ function scanBlocks(
       scan.hasForeignBlock = true;
       continue;
     }
+    const hasAfterThisBlock = hasFollowingExecution || runnableIndex < runnable.length - 1;
+    runnableIndex += 1;
     if (block.kind === "broadcast") {
       const receivers = receiversByEvent.get(block.eventName) ?? [];
-      const hasFollowingBlock = runnable.indexOf(block) < runnable.length - 1;
-      const multiStepReceiver = receivers.some((r) => activeBlocks(r.blocks).length > 1);
-      if (receivers.length > 1 || (receivers.length > 0 && hasFollowingBlock && multiStepReceiver)) {
+      const multiStepReceiver = receivers.some((r) => isMultiStepReceiver(r.blocks, mode));
+      if (
+        receivers.length > 1 ||
+        (receivers.length > 0 && hasAfterThisBlock && multiStepReceiver)
+      ) {
         scan.hasBroadcastInterleaving = true;
       }
-    } else if (
-      block.kind === "repeat" ||
-      block.kind === "while_do" ||
-      block.kind === "turtle_fill"
-    ) {
-      scanBlocks(block.body, mode, receiversByEvent, scan);
+    } else if (block.kind === "repeat" || block.kind === "while_do") {
+      // Loop bodies can execute subsequent iterations after a broadcast, so follow-up work may exist.
+      const mayRepeat =
+        block.kind === "while_do" ||
+        block.times.kind !== "number" ||
+        block.times.value > 1;
+      scanBlocks(block.body, mode, receiversByEvent, scan, hasAfterThisBlock || mayRepeat);
+    } else if (block.kind === "turtle_fill") {
+      scanBlocks(block.body, mode, receiversByEvent, scan, hasAfterThisBlock);
     } else if (block.kind === "if_else") {
-      scanBlocks(block.thenBody, mode, receiversByEvent, scan);
-      scanBlocks(block.elseBody, mode, receiversByEvent, scan);
+      scanBlocks(block.thenBody, mode, receiversByEvent, scan, hasAfterThisBlock);
+      scanBlocks(block.elseBody, mode, receiversByEvent, scan, hasAfterThisBlock);
     }
   }
 }

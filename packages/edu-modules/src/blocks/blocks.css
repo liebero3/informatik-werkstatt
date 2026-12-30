@@ -1263,12 +1263,22 @@
 
   .oide-blk-syntax-toggle {
     flex: none;
+    width: auto;
   }
 
   .oide-blk-syntax-toggle > .oide-tab {
-    min-height: 32px;
-    padding: 4px 10px;
+    flex: 0 0 auto;
+    min-height: max(32px, var(--oide-touch-min));
+    min-width: max(32px, var(--oide-touch-min));
+    padding: 0 10px;
     font-size: 13px;
+  }
+
+  .oide-blk-syntax-toggle > .oide-tab[aria-pressed="true"] {
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
   }
 
   .oide-blk-xray-bar {
@@ -1289,12 +1299,6 @@
     color: var(--oide-fg);
     font-size: 12.5px;
     font-weight: 600;
-  }
-
-  .oide-blk-xray-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
   }
 
   .oide-blk-xray-code {

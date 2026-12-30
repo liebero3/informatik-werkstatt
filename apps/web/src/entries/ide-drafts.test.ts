@@ -1,7 +1,13 @@
-import { describe, expect, it } from "vitest";
-import type { AssignmentSummary } from "@oide/contracts";
+import { describe, expect, it, vi } from "vitest";
+import type {
+  AssignmentSummary,
+  CourseSummary,
+  WorkspaceDetail,
+  WorkspaceFile,
+} from "@oide/contracts";
 import { getDefaultWorkshopSpec } from "@oide/edu-modules/meta";
 import {
+  executeBlocksFollowUpHandoff,
   findPythonContinueFromAssignment,
   isFreeWorkshopDraftDirty,
   prepareBlocksPythonDraft,
@@ -143,7 +149,7 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
     ).toBe(true);
   });
 
-  it("resolves a matching Python follow-up assignment strictly by canonical continueFromSlug", () => {
+  it("resolves a matching Python follow-up assignment strictly by canonical continueFromSlug and guards exam/visibility/course (R1-4)", () => {
     const blocksTask: AssignmentSummary = {
       id: "a-1",
       courseId: "c-1",
@@ -162,6 +168,46 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
       preset: "practice",
       continueFromSlug: blocksTask.slug,
       visibility: "archived",
+    };
+    const examFollowUp: AssignmentSummary = {
+      id: "a-exam",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-python-klausur",
+      title: "Labyrinth (Klausur)",
+      moduleKind: "python",
+      preset: "exam",
+      continueFromSlug: blocksTask.slug,
+      visibility: "visible",
+    };
+    const draftFollowUp: AssignmentSummary = {
+      id: "a-draft",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-python-entwurf",
+      title: "Labyrinth (Entwurf)",
+      moduleKind: "python",
+      preset: "practice",
+      continueFromSlug: blocksTask.slug,
+      visibility: "draft",
+    };
+    const lockedFollowUp: AssignmentSummary = {
+      id: "a-locked",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-python-gesperrt",
+      title: "Labyrinth (Gesperrt)",
+      moduleKind: "python",
+      preset: "practice",
+      continueFromSlug: blocksTask.slug,
+      visibility: "locked",
+    };
+    const foreignCourseFollowUp: AssignmentSummary = {
+      id: "a-foreign",
+      courseId: "c-other",
+      slug: "kl7-bridge/labyrinth-python-fremd",
+      title: "Labyrinth (Anderer Kurs)",
+      moduleKind: "python",
+      preset: "practice",
+      continueFromSlug: blocksTask.slug,
+      visibility: "visible",
     };
     const activeFollowUp: AssignmentSummary = {
       id: "a-3",
@@ -185,9 +231,155 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
       visibility: "visible",
     };
 
-    const list = [blocksTask, archivedFollowUp, javaFollowUp, activeFollowUp];
+    const blockedOnly = [
+      blocksTask,
+      archivedFollowUp,
+      examFollowUp,
+      draftFollowUp,
+      lockedFollowUp,
+      foreignCourseFollowUp,
+      javaFollowUp,
+    ];
+    expect(findPythonContinueFromAssignment(blockedOnly, "a-1")).toBeUndefined();
+
+    const list = [...blockedOnly, activeFollowUp];
     expect(findPythonContinueFromAssignment(list, "a-1")?.id).toBe("a-3");
     expect(findPythonContinueFromAssignment(list, "a-3")).toBeUndefined();
     expect(findPythonContinueFromAssignment(list, undefined)).toBeUndefined();
+  });
+
+  it("hands off to a continueFromSlug Python follow-up via showRoute without losing code on flush failure and guards stale workspaces (R1-1)", async () => {
+    const course: CourseSummary = {
+      id: "c-1",
+      slug: "kl7-inf",
+      title: "Informatik 7",
+      schoolYear: "2026/27",
+      role: "student",
+      archived: false,
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    const followUp: AssignmentSummary = {
+      id: "a-py",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-python",
+      title: "Labyrinth (Python)",
+      moduleKind: "python",
+      preset: "practice",
+      continueFromSlug: "kl7-bridge/labyrinth-bloecke",
+      visibility: "visible",
+    };
+    const starterPy: WorkspaceFile = {
+      id: "f-py",
+      path: "main.py",
+      content: "# starter\n",
+      version: 1,
+      contentSha256: "a".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    const openedWorkspace: WorkspaceDetail = {
+      id: "ws-py",
+      courseId: "c-1",
+      assignmentId: "a-py",
+      title: followUp.title,
+      moduleKind: "python",
+      preset: "practice",
+      frozen: false,
+      showcaseOptOut: false,
+      updatedAt: "2026-12-30T07:00:00.000Z",
+      files: [starterPy],
+    };
+    const levelJson = '{"schema":"oide.gridworld.v1"}\n';
+    const bundle = {
+      entryFilePath: "main.py" as const,
+      mainPy: 'from werkstatt import GridWorld\nworld = GridWorld.load("level.grid.json")\n',
+      dataFiles: { "level.grid.json": levelJson },
+      files: [
+        { path: "main.py", content: 'from werkstatt import GridWorld\nworld = GridWorld.load("level.grid.json")\n' },
+        { path: "level.grid.json", content: levelJson },
+      ],
+      titleDe: "Labyrinth",
+      mode: "grid" as const,
+      isExact: true,
+      warnings: [],
+    };
+
+    const createdLevel: WorkspaceFile = {
+      id: "f-level",
+      path: "level.grid.json",
+      content: levelJson,
+      version: 1,
+      contentSha256: "b".repeat(64),
+      updatedAt: "2026-12-30T07:00:01.000Z",
+    };
+    const onAppliedRouteKey = vi.fn();
+    const onLoadedWorkspace = vi.fn();
+    const onSetReturnContext = vi.fn();
+    const onWriteTransferredFiles = vi.fn();
+    const onShowRoute = vi.fn();
+
+    // Even when flushing the newly loaded follow-up workspace rejects (transient network error),
+    // the handoff switches directly via onShowRoute and preserves the transferred Python code.
+    const ok = await executeBlocksFollowUpHandoff({
+      bundle,
+      followUp,
+      course,
+      openedWorkspace,
+      returnRoute: { kind: "assignment", courseSlug: "kl7-inf", assignmentSlug: "kl7-bridge/labyrinth-bloecke" },
+      returnTitle: "Labyrinth (Blöcke)",
+      isStillCurrent: () => true,
+      createLevelFile: vi.fn(async () => createdLevel),
+      onAppliedRouteKey,
+      onLoadedWorkspace,
+      onSetReturnContext,
+      onWriteTransferredFiles,
+      onFlushWorkspace: vi.fn(async () => {
+        throw new Error("network down");
+      }),
+      onShowRoute,
+    });
+
+    expect(ok).toBe(true);
+    expect(onAppliedRouteKey).toHaveBeenCalledWith("assignment:kl7-inf:kl7-bridge/labyrinth-python");
+    expect(onLoadedWorkspace).toHaveBeenCalledTimes(1);
+    const loadedArg = onLoadedWorkspace.mock.calls[0]![0] as WorkspaceDetail;
+    expect(loadedArg.files.map((f) => f.path)).toEqual(["main.py", "level.grid.json"]);
+    expect(onWriteTransferredFiles).toHaveBeenCalledWith(
+      "ws-py",
+      starterPy,
+      undefined,
+      bundle.mainPy,
+      levelJson,
+    );
+    expect(onShowRoute).toHaveBeenCalledWith(
+      { kind: "assignment", courseSlug: "kl7-inf", assignmentSlug: "kl7-bridge/labyrinth-python" },
+      "push",
+    );
+
+    // Stale workspace check: if learner navigated away while creating level.grid.json, abort cleanly
+    const staleLoaded = vi.fn();
+    const staleShowRoute = vi.fn();
+    let stillCurrent = true;
+    const staleOk = await executeBlocksFollowUpHandoff({
+      bundle,
+      followUp,
+      course,
+      openedWorkspace,
+      returnRoute: { kind: "assignment", courseSlug: "kl7-inf", assignmentSlug: "kl7-bridge/labyrinth-bloecke" },
+      returnTitle: "Labyrinth (Blöcke)",
+      isStillCurrent: () => stillCurrent,
+      createLevelFile: async () => {
+        stillCurrent = false;
+        return createdLevel;
+      },
+      onAppliedRouteKey: vi.fn(),
+      onLoadedWorkspace: staleLoaded,
+      onSetReturnContext: vi.fn(),
+      onWriteTransferredFiles: vi.fn(),
+      onFlushWorkspace: vi.fn(async () => ({ ok: true })),
+      onShowRoute: staleShowRoute,
+    });
+    expect(staleOk).toBe(false);
+    expect(staleLoaded).not.toHaveBeenCalled();
+    expect(staleShowRoute).not.toHaveBeenCalled();
   });
 });

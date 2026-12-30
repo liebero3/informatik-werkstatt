@@ -10,6 +10,7 @@ import { emitBlocksToPython } from "./xray.js";
 
 export const AUTO_PARSONS_MIN_LINES = 3;
 export const AUTO_PARSONS_MAX_LINES = 18;
+export const AUTO_PARSONS_MAX_INDENT = 16;
 
 /** Structurally identical to `ParsonsBlock` in `@oide/ui` while keeping `blocks/core` UI-free. */
 export interface AutoParsonsBlock {
@@ -321,16 +322,25 @@ function buildShuffledOrder(
     ids[j] = tmp;
   }
 
-  // Guarantee the puzzle never starts already solved in exact solution order.
-  const solutionIds = blocks.filter((b) => b.isDistractor !== true).map((b) => b.id);
-  const orderedSolutionInShuffle = ids.filter((id) => solutionIds.includes(id));
+  // Guarantee the solution lines themselves never start already in solved order.
+  const solutionBlocks = blocks.filter((b) => b.isDistractor !== true);
+  const solutionIds = solutionBlocks.map((b) => b.id);
+  const solutionIdSet = new Set(solutionIds);
+  const codeById = new Map(blocks.map((b) => [b.id, b.code] as const));
+  const orderedSolutionInShuffle = ids.filter((id) => solutionIdSet.has(id));
   const alreadyInSolutionOrder = orderedSolutionInShuffle.every(
-    (id, index) => id === solutionIds[index],
+    (id, index) => id === solutionIds[index] || codeById.get(id) === solutionBlocks[index]!.code,
   );
-  if (alreadyInSolutionOrder && ids.length >= 2) {
-    const first = ids[0]!;
-    ids[0] = ids[1]!;
-    ids[1] = first;
+  if (alreadyInSolutionOrder && solutionIds.length >= 2) {
+    const firstId = solutionIds[0]!;
+    const secondId =
+      solutionIds.find((id) => codeById.get(id) !== codeById.get(firstId)) ?? solutionIds[1]!;
+    const firstPos = ids.indexOf(firstId);
+    const secondPos = ids.indexOf(secondId);
+    if (firstPos !== -1 && secondPos !== -1) {
+      ids[firstPos] = secondId;
+      ids[secondPos] = firstId;
+    }
   }
   return ids;
 }
@@ -370,6 +380,13 @@ export function blocksToParsons(doc: BlockProgramDocument): AutoParsonsResult {
   }
 
   const keptLines = truncateCleanly(allCodeLines);
+  const maxExpectedIndent = keptLines.reduce((max, line) => Math.max(max, line.indent), 0);
+  if (maxExpectedIndent > AUTO_PARSONS_MAX_INDENT) {
+    return {
+      ok: false,
+      reasonDe: `Dieses Blockprogramm ist für ein Code-Puzzle zu tief verschachtelt (mehr als ${AUTO_PARSONS_MAX_INDENT} Einrückungsstufen). Vereinfache die Verschachtelung zuerst.`,
+    };
+  }
   const truncated = keptLines.length < allCodeLines.length;
   const seed = fnv1a32(keptLines.map((l) => `${l.indent}:${l.code}`).join("\n"));
 
@@ -392,8 +409,7 @@ export function blocksToParsons(doc: BlockProgramDocument): AutoParsonsResult {
 
   const blocks: readonly AutoParsonsBlock[] = [...solutionBlocks, ...distractors];
   const initialOrder = buildShuffledOrder(blocks, seed ^ 0x9e3779b9);
-  const maxExpectedIndent = keptLines.reduce((max, line) => Math.max(max, line.indent), 0);
-  const maxIndent = Math.max(2, Math.min(6, maxExpectedIndent + 1));
+  const maxIndent = Math.max(2, Math.min(AUTO_PARSONS_MAX_INDENT, maxExpectedIndent + 1));
 
   const notes: string[] = [];
   if (truncated) {

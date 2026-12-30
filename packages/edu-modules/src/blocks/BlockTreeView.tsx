@@ -486,6 +486,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
   const [openElseIds, setOpenElseIds] = useState<readonly string[]>([]);
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const pendingActiveScrollIdRef = useRef<string | null>(null);
   const isDragging = props.dropPoint !== undefined;
   const isEditable = props.readOnly !== true && onSelectInsertionPoint !== undefined;
   // A picture of a program (no callbacks) always shows everything.
@@ -503,6 +504,41 @@ export function BlockTreeView(props: BlockTreeViewProps) {
       setOpenElseIds((ids) => (ids.includes(containerBlockId) ? ids : [...ids, containerBlockId]));
     }
   }, [insertionPoint]);
+
+  // Time-travel active block: unfold its script once (never re-open on manual fold) and queue scroll.
+  useLayoutEffect(() => {
+    const activeId = props.activeBlockId;
+    if (activeId == null) {
+      pendingActiveScrollIdRef.current = null;
+      return;
+    }
+    pendingActiveScrollIdRef.current = activeId;
+    const path = findBlockPath(doc, activeId);
+    if (path === null) {
+      return;
+    }
+    setFoldedIds((ids) =>
+      ids.includes(path.fiberId) ? ids.filter((id) => id !== path.fiberId) : ids,
+    );
+  }, [doc, props.activeBlockId]);
+
+  useEffect(() => {
+    const activeId = pendingActiveScrollIdRef.current;
+    if (activeId === null) {
+      return;
+    }
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(activeId)
+        : activeId.replace(/["\\]/g, "\\$&");
+    const row = treeRef.current?.querySelector<HTMLElement>(
+      `[data-block-id="${escaped}"] > .oide-blk-row`,
+    );
+    if (row != null) {
+      pendingActiveScrollIdRef.current = null;
+      row.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [doc, foldedIds, props.activeBlockId]);
 
   useEffect(() => {
     if (isDragging) {

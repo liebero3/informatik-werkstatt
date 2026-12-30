@@ -97,8 +97,6 @@ export interface XRayPanelProps {
   readonly onSelectLanguage: (language: XRayEmissionResult["language"]) => void;
   readonly onSelectBlock: (blockId: string) => void;
   readonly onHoverBlock?: (blockId: string | null) => void;
-  /** Optional bridge actions (e.g. Auto-Parsons, one-way Python handoff). */
-  readonly actions?: ComponentChildren;
   readonly footer: ComponentChildren;
 }
 
@@ -111,7 +109,6 @@ export function XRayPanel({
   onSelectLanguage,
   onSelectBlock,
   onHoverBlock,
-  actions,
   footer,
 }: XRayPanelProps) {
   const codeContainerRef = useRef<HTMLDivElement | null>(null);
@@ -159,7 +156,6 @@ export function XRayPanel({
           ) : (
             <span class="oide-blk-xray-lang-badge">Python</span>
           )}
-          {actions !== undefined ? <div class="oide-blk-xray-actions">{actions}</div> : null}
         </div>
         <div
           ref={codeContainerRef}

@@ -91,4 +91,23 @@ describe("blocks.css touch targets", () => {
     expect(rule).toContain("width: var(--blk-target);");
     expect(rule).toContain("min-height: var(--blk-target);");
   });
+
+  it("keeps the Deutsch|Python syntax toggle auto-sized, touch-friendly, and visibly active", () => {
+    const toggleStart = css.indexOf("  .oide-blk-syntax-toggle {");
+    expect(toggleStart).toBeGreaterThan(-1);
+    const toggleRule = css.slice(toggleStart, css.indexOf("}", toggleStart));
+    expect(toggleRule).toContain("width: auto;");
+
+    const tabStart = css.indexOf("  .oide-blk-syntax-toggle > .oide-tab {");
+    expect(tabStart).toBeGreaterThan(-1);
+    const tabRule = css.slice(tabStart, css.indexOf("}", tabStart));
+    expect(tabRule).toContain("min-height: max(32px, var(--oide-touch-min));");
+    expect(tabRule).not.toMatch(/min-height:\s*32px;/);
+
+    const activeStart = css.indexOf('  .oide-blk-syntax-toggle > .oide-tab[aria-pressed="true"] {');
+    expect(activeStart).toBeGreaterThan(-1);
+    const activeRule = css.slice(activeStart, css.indexOf("}", activeStart));
+    expect(activeRule).toContain("background: var(--oide-surface);");
+    expect(activeRule).toContain("color: var(--oide-fg);");
+  });
 });
