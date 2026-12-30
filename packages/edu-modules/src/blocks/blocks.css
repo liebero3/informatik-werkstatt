@@ -851,6 +851,11 @@
 
   /* ---------- States ---------- */
 
+  .oide-blk[data-hovered="true"]:not([data-selected="true"]):not([data-active="true"]) {
+    outline: 2px dashed var(--oide-fg-muted);
+    outline-offset: 1px;
+  }
+
   .oide-blk[data-selected="true"] {
     outline: 3px solid var(--oide-fg);
     outline-offset: 1px;
@@ -1246,6 +1251,141 @@
 
   .oide-blk-dialog .oide-btn {
     min-height: var(--blk-target);
+  }
+
+  /* ---------- Python bridge: hybrid syntax lens, X-Ray spans, line flash & dialogs ---------- */
+
+  .oide-blk-tree[data-syntax-mode="python"] .oide-blk-row,
+  .oide-blk-tree[data-syntax-mode="python"] .oide-blk-hat {
+    font-family: var(--oide-font-mono);
+    font-size: 0.94em;
+  }
+
+  .oide-blk-syntax-toggle {
+    flex: none;
+  }
+
+  .oide-blk-syntax-toggle > .oide-tab {
+    min-height: 32px;
+    padding: 4px 10px;
+    font-size: 13px;
+  }
+
+  .oide-blk-xray-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .oide-blk-xray-lang-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border: 1px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .oide-blk-xray-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .oide-blk-xray-code {
+    padding: 8px;
+  }
+
+  .oide-blk-xray-line {
+    display: flex;
+    gap: 10px;
+    padding: 2px 6px;
+    border-left: 3px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--oide-fg);
+    white-space: pre;
+    transition: background-color var(--oide-motion-fast) var(--oide-ease-standard),
+      border-color var(--oide-motion-fast) var(--oide-ease-standard);
+  }
+
+  .oide-blk-xray-line[data-interactive="true"] {
+    cursor: pointer;
+  }
+
+  .oide-blk-xray-line[data-hovered="true"] {
+    background: var(--oide-surface-subtle);
+    border-left-color: var(--oide-border-strong);
+  }
+
+  .oide-blk-xray-line[data-active="true"] {
+    background: var(--oide-accent-soft);
+    border-left-color: var(--oide-accent);
+  }
+
+  .oide-blk-xray-line[data-flashed="true"] {
+    background: var(--oide-warning-soft);
+    border-left-color: var(--oide-warning);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-xray-line:focus-visible {
+    outline: 2px solid var(--oide-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .oide-blk-xray-lineno {
+    min-width: 24px;
+    text-align: right;
+    color: var(--oide-fg-muted);
+    user-select: none;
+  }
+
+  .oide-blk-bridge-dialog {
+    width: min(680px, calc(100vw - 24px));
+    max-height: calc(100dvh - 24px);
+    overflow: auto;
+  }
+
+  .oide-blk-dialog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .oide-blk-dialog-head > h2 {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+
+  .oide-blk-dialog-intro,
+  .oide-blk-handoff-files {
+    margin: 0;
+    color: var(--oide-fg-muted);
+    font-size: 0.9rem;
+  }
+
+  .oide-blk-dialog-note {
+    margin: 0;
+    font-size: 0.88rem;
+  }
+
+  .oide-blk-handoff-warnings {
+    margin: 6px 0 0;
+    padding-left: 1.2em;
+  }
+
+  .oide-blk-handoff-preview {
+    max-height: 220px;
+    margin: 0;
+    padding: 10px;
+    overflow: auto;
   }
 
   /* ---------- Narrow panes ---------- */

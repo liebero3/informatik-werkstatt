@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { isProgramFile, type ThemeId } from "@oide/contracts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { isProgramFile, type ThemeId, type UiProfileId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
   AdaptiveTabBar,
@@ -13,6 +13,7 @@ import {
 import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
+import { BlocksParsonsDialog, BlocksPythonHandoffDialog } from "./BlocksBridgeDialogs.js";
 import {
   StagePanel,
   TimeTravelBar,
@@ -23,25 +24,67 @@ import { BlockPicture, BlockTreeView, type MarkVisibility } from "./BlockTreeVie
 import { BLOCKS_PRESETS } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
+import type { BlockSyntaxMode } from "./syntax-labels.js";
+import { blocksToParsons } from "./to-parsons.js";
+import {
+  buildBlocksToPythonHandoff,
+  type BlocksPythonHandoffBundle,
+} from "./to-python-handoff.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
 import { runBlocksProgram } from "./vm.js";
-import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
+import { computeChangedLineNumbers, emitBlocksToJava, emitBlocksToPython } from "./xray.js";
 
 export interface BlocksWorkspaceViewProps {
   readonly source: string;
   /** Name of the shown file; notes and other texts are not opened as blocks. */
   readonly filePath?: string;
   readonly theme?: ThemeId;
+  /** Age profile (`explorer` hides the code bridge by default; only `sek2` shows Java X-Ray). */
+  readonly profile?: UiProfileId;
   readonly readOnly?: boolean;
+  /** Controls visibility of the one-way "In Python weiterbearbeiten" handoff (false in exams or topic focus). */
+  readonly canHandoffToPython?: boolean;
+  /** Optional title of a matching `continueFromSlug` Python follow-up assignment. */
+  readonly pythonFollowUpTitleDe?: string;
+  /** Called once the learner confirms handing off the current block program into Python. */
+  readonly onHandoffToPython?: (bundle: BlocksPythonHandoffBundle) => void;
   readonly onChange?: (nextSource: string) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
+export interface BlocksBridgePolicy {
+  readonly showXrayTab: boolean;
+  readonly showSyntaxToggle: boolean;
+  readonly allowJavaXray: boolean;
+  readonly showExplorerToggle: boolean;
+}
+
+/**
+ * Pure profile policy for the Kl.-6 protection (#160):
+ * - `explorer` (Kl. 6): code tab & syntax lens hidden by default, opt-in via a discreet toggle.
+ * - `workshop` (Kl. 7-10): Python X-Ray & Deutsch|Python lens active; Java X-Ray stays hidden.
+ * - `sek2` (EF-Q2): Python X-Ray & Deutsch|Python lens active plus optional Java X-Ray.
+ */
+export function resolveBlocksBridgePolicy(
+  profile: UiProfileId,
+  explorerCodeBridgeEnabled: boolean,
+): BlocksBridgePolicy {
+  const isExplorer = profile === "explorer";
+  const bridgeVisible = !isExplorer || explorerCodeBridgeEnabled;
+  return {
+    showXrayTab: bridgeVisible,
+    showSyntaxToggle: bridgeVisible,
+    allowJavaXray: profile === "sek2",
+    showExplorerToggle: isExplorer,
+  };
+}
+
 type InspectorTab = "stage" | "xray" | "vars";
 
 const PALETTE_ID = "oide-blocks-palette-drawer";
+const XRAY_FLASH_DURATION_MS = 1500;
 
 /** Returns true when viewport height is tight (e.g. phone/tablet landscape <= 520px, Issue #104). */
 export function isShortViewportHeight(heightPx: number): boolean {
@@ -169,18 +212,37 @@ export function BlocksWorkspaceView(props: BlocksWorkspaceViewProps) {
  */
 function BlocksEditor({
   source,
+  profile = "workshop",
   readOnly = false,
+  canHandoffToPython = false,
+  pythonFollowUpTitleDe,
+  onHandoffToPython,
   onChange,
   onSecondarySlotChange,
 }: BlocksWorkspaceViewProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("stage");
   const [xrayLang, setXrayLang] = useState<"python" | "java">("python");
+  const [syntaxMode, setSyntaxMode] = useState<BlockSyntaxMode>("de");
+  const [explorerCodeBridgeOpen, setExplorerCodeBridgeOpen] = useState<boolean>(false);
+  const [hoveredBlockId, setHoveredBlockId] = useState<string | null>(null);
+  const [flashedLines, setFlashedLines] = useState<ReadonlySet<number>>(() => new Set());
+  const [parsonsOpen, setParsonsOpen] = useState<boolean>(false);
+  const [pendingHandoff, setPendingHandoff] = useState<BlocksPythonHandoffBundle | null>(null);
   const [scrubStep, setScrubStep] = useState<number | null>(null);
   const [markVisibility, setMarkVisibility] = useState<MarkVisibility>("visible");
   const [paletteOpen, setPaletteOpen] = usePaletteOpen();
   const [focusTabRequest, setFocusTabRequest] = useState<WorkbenchSecondaryTabFocusRequest | null>(
     null,
   );
+  const prevEmissionRef = useRef<{ readonly language: "python" | "java"; readonly code: string } | null>(
+    null,
+  );
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const bridgePolicy = resolveBlocksBridgePolicy(profile, explorerCodeBridgeOpen);
+  const effectiveSyntaxMode: BlockSyntaxMode = bridgePolicy.showSyntaxToggle ? syntaxMode : "de";
+  const effectiveXrayLang: "python" | "java" = bridgePolicy.allowJavaXray ? xrayLang : "python";
+
   const leaveTimeTravel = useCallback(() => setScrubStep(null), []);
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
   const editor = useBlockEditor({
@@ -191,6 +253,23 @@ function BlocksEditor({
     onOpenPalette: openPalette,
   });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
+  const showPythonHandoff =
+    canHandoffToPython === true &&
+    onHandoffToPython !== undefined &&
+    opened.status !== "unreadable";
+
+  useEffect(() => {
+    if (!bridgePolicy.showXrayTab && inspectorTab === "xray") {
+      setInspectorTab("stage");
+    }
+  }, [bridgePolicy.showXrayTab, inspectorTab]);
+
+  useEffect(() => {
+    if (!showPythonHandoff && pendingHandoff !== null) {
+      setPendingHandoff(null);
+    }
+  }, [pendingHandoff, showPythonHandoff]);
+
   const { drag, pictureRef, startDrag } = useBlockDrag({
     paneRef: editor.paneRef,
     source,
@@ -215,9 +294,68 @@ function BlocksEditor({
   const activeBlockId = scrubStep === null ? null : (activeFrame?.blockId ?? null);
   const highlightedBlockId = activeBlockId ?? selectedBlock?.id ?? null;
   const xrayEmission = useMemo(
-    () => (xrayLang === "python" ? emitBlocksToPython(doc) : emitBlocksToJava(doc)),
-    [doc, xrayLang],
+    () => (effectiveXrayLang === "python" ? emitBlocksToPython(doc) : emitBlocksToJava(doc)),
+    [doc, effectiveXrayLang],
   );
+
+  // Brief ~1.5 s line flash on edited lines (pure line comparison, zero diff library).
+  useEffect(() => {
+    const prev = prevEmissionRef.current;
+    if (prev === null) {
+      prevEmissionRef.current = { language: xrayEmission.language, code: xrayEmission.code };
+      return;
+    }
+    if (prev.language !== xrayEmission.language) {
+      prevEmissionRef.current = { language: xrayEmission.language, code: xrayEmission.code };
+      if (flashTimerRef.current !== null) {
+        clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+      setFlashedLines(new Set());
+      return;
+    }
+    if (prev.code === xrayEmission.code) {
+      return;
+    }
+    const changed = computeChangedLineNumbers(prev.code, xrayEmission.code);
+    prevEmissionRef.current = { language: xrayEmission.language, code: xrayEmission.code };
+    if (flashTimerRef.current !== null) {
+      clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    if (changed.length === 0) {
+      setFlashedLines(new Set());
+      return;
+    }
+    setFlashedLines(new Set(changed));
+    flashTimerRef.current = setTimeout(() => {
+      flashTimerRef.current = null;
+      setFlashedLines(new Set());
+    }, XRAY_FLASH_DURATION_MS);
+  }, [xrayEmission.code, xrayEmission.language]);
+
+  useEffect(
+    () => () => {
+      if (flashTimerRef.current !== null) {
+        clearTimeout(flashTimerRef.current);
+        flashTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  const parsonsResult = useMemo(
+    () => (parsonsOpen ? blocksToParsons(doc) : null),
+    [doc, parsonsOpen],
+  );
+
+  const openPythonHandoffPreview = useCallback(() => {
+    if (!showPythonHandoff) {
+      return;
+    }
+    setPendingHandoff(buildBlocksToPythonHandoff(doc));
+  }, [doc, showPythonHandoff]);
+
   const handleStageAnchor = useCallback(
     (anchor: SourceAnchor) => {
       if (anchor.blockId !== undefined) {
@@ -231,7 +369,7 @@ function BlocksEditor({
     const footer = (
       <TimeTravelBar stepIndex={stepIndex} stepCount={stepCount} onSeek={setScrubStep} />
     );
-    return [
+    const tabs: WorkbenchInspectorTab[] = [
       {
         id: "stage",
         labelDe: "Bühne",
@@ -244,33 +382,44 @@ function BlocksEditor({
           />
         ),
       },
-      {
+    ];
+    if (bridgePolicy.showXrayTab) {
+      tabs.push({
         id: "xray",
-        labelDe: "Code (X-Ray)",
-        shortLabelDe: "Code",
+        labelDe: bridgePolicy.allowJavaXray ? "Code (X-Ray)" : "Python (X-Ray)",
+        shortLabelDe: bridgePolicy.allowJavaXray ? "Code" : "Python",
         render: () => (
           <XRayPanel
             emission={xrayEmission}
             highlightedBlockId={highlightedBlockId}
+            hoveredBlockId={hoveredBlockId}
+            flashedLines={flashedLines}
+            allowJava={bridgePolicy.allowJavaXray}
             onSelectLanguage={setXrayLang}
             onSelectBlock={revealBlock}
+            onHoverBlock={setHoveredBlockId}
             footer={footer}
           />
         ),
-      },
-      {
-        id: "vars",
-        labelDe: "Variablen",
-        render: () => (
-          <VariablesPanel run={fullRun} frame={activeFrame} stepIndex={stepIndex} footer={footer} />
-        ),
-      },
-    ];
+      });
+    }
+    tabs.push({
+      id: "vars",
+      labelDe: "Variablen",
+      render: () => (
+        <VariablesPanel run={fullRun} frame={activeFrame} stepIndex={stepIndex} footer={footer} />
+      ),
+    });
+    return tabs;
   }, [
     activeFrame,
+    bridgePolicy.allowJavaXray,
+    bridgePolicy.showXrayTab,
+    flashedLines,
     fullRun,
     handleStageAnchor,
     highlightedBlockId,
+    hoveredBlockId,
     revealBlock,
     stagePackets,
     stepCount,
@@ -343,6 +492,59 @@ function BlocksEditor({
             onTravel={(direction) => editor.travelHistory(direction, false)}
           />
         ) : null}
+        {bridgePolicy.showExplorerToggle ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            aria-pressed={explorerCodeBridgeOpen}
+            onClick={() => setExplorerCodeBridgeOpen((prev) => !prev)}
+          >
+            {explorerCodeBridgeOpen ? "Python-Einblick ausblenden" : "Python-Einblick"}
+          </button>
+        ) : null}
+        {bridgePolicy.showSyntaxToggle ? (
+          <div
+            class="oide-segmented oide-blk-syntax-toggle"
+            role="group"
+            aria-label="Block-Beschriftung"
+          >
+            <button
+              type="button"
+              class="oide-tab"
+              aria-pressed={effectiveSyntaxMode === "de"}
+              onClick={() => setSyntaxMode("de")}
+            >
+              Deutsch
+            </button>
+            <button
+              type="button"
+              class="oide-tab"
+              aria-pressed={effectiveSyntaxMode === "python"}
+              onClick={() => setSyntaxMode("python")}
+            >
+              Python
+            </button>
+          </div>
+        ) : null}
+        {bridgePolicy.showXrayTab ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            disabled={opened.status === "unreadable"}
+            onClick={() => setParsonsOpen(true)}
+          >
+            Als Code-Puzzle üben
+          </button>
+        ) : null}
+        {bridgePolicy.showXrayTab && showPythonHandoff ? (
+          <button
+            type="button"
+            class="oide-btn oide-btn--compact"
+            onClick={openPythonHandoffPreview}
+          >
+            In Python weiterbearbeiten
+          </button>
+        ) : null}
         <span class="oide-toolbar-meta">
           {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {fullRun.stepsExecuted} Schritte
         </span>
@@ -410,9 +612,12 @@ function BlocksEditor({
               readOnly={!canEdit}
               selectedBlockId={selectedBlock?.id ?? null}
               activeBlockId={activeBlockId}
+              hoveredBlockId={hoveredBlockId}
+              syntaxMode={effectiveSyntaxMode}
               insertionPoint={editor.insertionPoint}
               markedBlockIds={editor.wrapIds}
               onSelectBlock={editor.selectBlock}
+              onHoverBlock={setHoveredBlockId}
               onSelectInsertionPoint={editor.selectInsertionPoint}
               onMarkVisibilityChange={setMarkVisibility}
               onUpdateBlock={editor.replaceBlock}
@@ -471,7 +676,7 @@ function BlocksEditor({
       {drag !== null ? (
         <div class="oide-blk-drag-layer" aria-hidden="true">
           <div ref={pictureRef}>
-            <BlockPicture doc={doc} blockId={drag.blockId} />
+            <BlockPicture doc={doc} blockId={drag.blockId} syntaxMode={effectiveSyntaxMode} />
           </div>
         </div>
       ) : null}
@@ -486,6 +691,26 @@ function BlocksEditor({
           }}
         />
       ) : null}
+      {parsonsResult !== null ? (
+        <BlocksParsonsDialog
+          result={parsonsResult}
+          {...(showPythonHandoff ? { onOpenInPython: openPythonHandoffPreview } : {})}
+          onClose={() => setParsonsOpen(false)}
+        />
+      ) : null}
+      {pendingHandoff !== null && showPythonHandoff ? (
+        <BlocksPythonHandoffDialog
+          bundle={pendingHandoff}
+          {...(pythonFollowUpTitleDe !== undefined
+            ? { followUpTitleDe: pythonFollowUpTitleDe }
+            : {})}
+          onCancel={() => setPendingHandoff(null)}
+          onConfirm={(bundle) => {
+            setPendingHandoff(null);
+            onHandoffToPython?.(bundle);
+          }}
+        />
+      ) : null}
     </div>
   );
 
@@ -493,6 +718,9 @@ function BlocksEditor({
     return editorPane;
   }
 
+  const standaloneActiveTab = secondaryTabs.some((tab) => tab.id === inspectorTab)
+    ? inspectorTab
+    : "stage";
   const standaloneTabItems: readonly AdaptiveTabItem[] = secondaryTabs.map((tab) => ({
     id: tab.id,
     label: tab.labelDe,
@@ -506,14 +734,14 @@ function BlocksEditor({
         <div class="oide-tabbar-strip">
           <AdaptiveTabBar
             items={standaloneTabItems}
-            activeId={inspectorTab}
+            activeId={standaloneActiveTab}
             onSelect={(id) => setInspectorTab(id as InspectorTab)}
             ariaLabel="Bühne und Röntgenblick"
             variant="segmented"
           />
         </div>
         <div style={{ flex: "1 1 auto", overflow: "auto", minHeight: 0, minWidth: 0 }}>
-          {secondaryTabs.find((tab) => tab.id === inspectorTab)?.render()}
+          {secondaryTabs.find((tab) => tab.id === standaloneActiveTab)?.render()}
         </div>
       </div>
     </div>

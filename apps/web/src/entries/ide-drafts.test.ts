@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
+import type { AssignmentSummary } from "@oide/contracts";
 import { getDefaultWorkshopSpec } from "@oide/edu-modules/meta";
 import {
+  findPythonContinueFromAssignment,
   isFreeWorkshopDraftDirty,
+  prepareBlocksPythonDraft,
   prepareParsonsJavaDraft,
   resolveNonCollidingJavaFileName,
   type FreeWorkshopDraft,
@@ -108,5 +111,83 @@ describe("ide Parsons-to-editor safe handoff (#98)", () => {
     expect(next.files[1]?.path).toBe("QueueZaehler.java");
     expect(next.files[2]?.path).toBe("QueueZaehler2.java");
     expect(new Set(next.files.map((file) => file.id)).size).toBe(3);
+  });
+});
+
+describe("ide Blocks-to-Python one-way handoff (#161)", () => {
+  it("prepares a standalone Python draft including level.grid.json in RAM for GridWorld", () => {
+    const turtleDraft = prepareBlocksPythonDraft({
+      entryFilePath: "main.py",
+      mainPy: "from werkstatt import Turtle\nt = Turtle()\nt.forward(80)\n",
+      dataFiles: {},
+    });
+    expect(turtleDraft.dirty).toBe(true);
+    expect(turtleDraft.activeFilePath).toBe("main.py");
+    expect(turtleDraft.dataFiles).toBeUndefined();
+
+    const levelJson = '{"schema":"oide.gridworld.v1","cols":3,"rows":3,"cells":["S.G","...","..."]}';
+    const gridDraft = prepareBlocksPythonDraft({
+      entryFilePath: "main.py",
+      mainPy: 'from werkstatt import GridWorld\nworld = GridWorld.load("level.grid.json")\n',
+      dataFiles: { "level.grid.json": levelJson },
+    });
+    expect(gridDraft.dirty).toBe(true);
+    expect(gridDraft.activeFilePath).toBe("main.py");
+    expect(gridDraft.dataFiles).toEqual({ "level.grid.json": levelJson });
+
+    const pySpec = getDefaultWorkshopSpec("python");
+    expect(
+      isFreeWorkshopDraftDirty("python", pySpec.source, [], pySpec.filePath, {
+        "level.grid.json": levelJson,
+      }),
+    ).toBe(true);
+  });
+
+  it("resolves a matching Python follow-up assignment strictly by canonical continueFromSlug", () => {
+    const blocksTask: AssignmentSummary = {
+      id: "a-1",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-bloecke",
+      title: "Labyrinth (Blöcke)",
+      moduleKind: "blocks",
+      preset: "practice",
+      visibility: "visible",
+    };
+    const archivedFollowUp: AssignmentSummary = {
+      id: "a-2",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-python-alt",
+      title: "Labyrinth alt",
+      moduleKind: "python",
+      preset: "practice",
+      continueFromSlug: blocksTask.slug,
+      visibility: "archived",
+    };
+    const activeFollowUp: AssignmentSummary = {
+      id: "a-3",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-python",
+      title: "Labyrinth (Python)",
+      moduleKind: "python",
+      preset: "practice",
+      continueFromSlug: blocksTask.slug,
+      visibility: "visible",
+      startable: true,
+    };
+    const javaFollowUp: AssignmentSummary = {
+      id: "a-4",
+      courseId: "c-1",
+      slug: "kl7-bridge/labyrinth-java",
+      title: "Labyrinth (Java)",
+      moduleKind: "java",
+      preset: "practice",
+      continueFromSlug: blocksTask.slug,
+      visibility: "visible",
+    };
+
+    const list = [blocksTask, archivedFollowUp, javaFollowUp, activeFollowUp];
+    expect(findPythonContinueFromAssignment(list, "a-1")?.id).toBe("a-3");
+    expect(findPythonContinueFromAssignment(list, "a-3")).toBeUndefined();
+    expect(findPythonContinueFromAssignment(list, undefined)).toBeUndefined();
   });
 });

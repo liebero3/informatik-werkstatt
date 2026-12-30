@@ -11,6 +11,7 @@ import {
 } from "./block-registry.js";
 import { getTypeHintDe, inferExprType } from "./expr-types.js";
 import { SlotPopover } from "./SlotPopover.js";
+import { formatExprForSyntaxMode, type BlockSyntaxMode } from "./syntax-labels.js";
 import { useSlotVisit } from "./use-slot-visit.js";
 
 type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
@@ -20,6 +21,7 @@ interface EditableSlotProps {
   /** Set if the value does not fit: id of the text that explains it. */
   readonly hintId: string | undefined;
   readonly revision: number;
+  readonly syntaxMode: BlockSyntaxMode;
   readonly onChange: (expr: ExprNode) => void;
   readonly onLeft: (() => void) | undefined;
 }
@@ -28,16 +30,18 @@ interface EditableSlotProps {
 function ExprText({
   expr,
   shape,
+  syntaxMode = "de",
   isTrigger = false,
 }: {
   readonly expr: ExprNode;
   readonly shape: "hexagon" | "pill";
+  readonly syntaxMode?: BlockSyntaxMode;
   readonly isTrigger?: boolean;
 }) {
   return (
     <span class="oide-blk-value" data-shape={shape}>
       <span>
-        {formatExprDe(expr)}
+        {formatExprForSyntaxMode(expr, syntaxMode)}
         {isTrigger ? <ChevronDownIcon size={16} /> : null}
       </span>
     </span>
@@ -115,7 +119,7 @@ const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
  * Shows exactly what is typed until the slot is left. Saving waits while the text is no number or
  * too small ("0" on the way to "0,5"); the block itself decides how to round the value.
  */
-function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotProps) {
+function NumberSlot({ slot, hintId, revision, syntaxMode, onChange, onLeft }: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
   const canBeNegative = min === undefined || min < 0;
@@ -221,13 +225,13 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
           type="button"
           data-slot-trigger
           class="oide-blk-slot-btn"
-          aria-label={`${labelDe}: ${formatExprDe(expr)}`}
+          aria-label={`${labelDe}: ${formatExprForSyntaxMode(expr, syntaxMode)}`}
           aria-haspopup="dialog"
           aria-expanded={visit.isOpen}
           aria-describedby={hintId}
           onClick={() => (visit.isOpen ? visit.close() : visit.open())}
         >
-          <ExprText expr={expr} shape="pill" isTrigger />
+          <ExprText expr={expr} shape="pill" syntaxMode={syntaxMode} isTrigger />
         </button>
       )}
       {isField ? (
@@ -327,6 +331,7 @@ function ConditionSlot({
   hintId,
   mode,
   revision,
+  syntaxMode,
   onChange,
   onLeft,
 }: EditableSlotProps & { readonly mode: BlockProgramMode }) {
@@ -350,18 +355,18 @@ function ConditionSlot({
         type="button"
         data-slot-trigger
         class="oide-blk-slot-btn"
-        aria-label={`${labelDe}: ${formatExprDe(expr)}`}
+        aria-label={`${labelDe}: ${formatExprForSyntaxMode(expr, syntaxMode)}`}
         aria-haspopup="dialog"
         aria-expanded={visit.isOpen}
         aria-describedby={hintId}
         onClick={() => (visit.isOpen ? visit.close() : visit.open())}
       >
-        <ExprText expr={expr} shape="hexagon" isTrigger />
+        <ExprText expr={expr} shape="hexagon" syntaxMode={syntaxMode} isTrigger />
       </button>
       {visit.isOpen ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           <p class="oide-blk-popover-title">
-            {labelDe}: <strong>{formatExprDe(expr)}</strong>
+            {labelDe}: <strong>{formatExprForSyntaxMode(expr, syntaxMode)}</strong>
           </p>
           <button
             type="button"
@@ -370,7 +375,7 @@ function ConditionSlot({
             disabled={hintId !== undefined}
             onClick={() => visit.change(isNegated ? question : negate(expr))}
           >
-            nicht
+            {syntaxMode === "python" ? "not" : "nicht"}
           </button>
           <div class="oide-blk-conditions" role="group" aria-label="Ja/Nein-Fragen">
             {conditions.map((condition, index) => (
@@ -386,7 +391,7 @@ function ConditionSlot({
                   )
                 }
               >
-                <ExprText expr={condition} shape="hexagon" />
+                <ExprText expr={condition} shape="hexagon" syntaxMode={syntaxMode} />
               </button>
             ))}
           </div>
@@ -406,6 +411,7 @@ export interface ExprSlotProps {
   readonly readOnly: boolean;
   /** Typed text and an open box only last as long as this stays the same. */
   readonly revision: number;
+  readonly syntaxMode?: BlockSyntaxMode;
   readonly onChange: (expr: ExprNode) => void;
   /** This value is done: whatever comes next is a step of its own. */
   readonly onLeft?: (() => void) | undefined;
@@ -415,14 +421,22 @@ export interface ExprSlotProps {
  * A value inside a block. Its shape tells what belongs there, and the box that opens on a tap only
  * offers what fits. Values that do not fit can only come from a file; they get an explanation.
  */
-export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: ExprSlotProps) {
+export function ExprSlot({
+  slot,
+  mode,
+  readOnly,
+  revision,
+  syntaxMode = "de",
+  onChange,
+  onLeft,
+}: ExprSlotProps) {
   const { expr, expected, labelDe } = slot;
   const id = useId();
   const hint = getTypeHintDe(expr, expected);
   const hintId = hint === null ? undefined : id;
   const isCondition =
     expected === "boolean" || (expected !== "number" && inferExprType(expr) === "boolean");
-  const editable = { slot, hintId, revision, onChange, onLeft };
+  const editable = { slot, hintId, revision, syntaxMode, onChange, onLeft };
   return (
     <>
       {!readOnly && isCondition ? (
@@ -440,7 +454,7 @@ export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: E
       ) : !readOnly && (expr.kind === "number" || expected !== "string") ? (
         <NumberSlot {...editable} />
       ) : (
-        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} />
+        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} syntaxMode={syntaxMode} />
       )}
       {hint !== null ? (
         <span id={hintId} class="oide-blk-hint">

@@ -4,11 +4,9 @@ import { ChevronDownIcon, PlayIcon } from "@oide/ui";
 import type { BlockFiber, BlockNode, BlockProgramDocument } from "./ast.js";
 import { BlockIcon, LoopBackIcon } from "./block-icons.js";
 import {
-  describeBlock,
   describeBranchDe,
   describePlaceDe,
   getBlockTextDe,
-  getFiberTextDe,
   type BlockPart,
 } from "./block-registry.js";
 import { ExprSlot } from "./ExprSlot.js";
@@ -20,6 +18,13 @@ import {
   type InsertionBranch,
   type InsertionPoint,
 } from "./selection.js";
+import {
+  describeBlockForSyntaxMode,
+  formatBlockHeader,
+  formatElseLabel,
+  formatFiberHeader,
+  type BlockSyntaxMode,
+} from "./syntax-labels.js";
 import { findNextStop } from "./tree-navigation.js";
 import { preventTextSelection } from "./use-block-drag.js";
 
@@ -37,9 +42,14 @@ export interface BlockTreeViewProps {
   readonly selectedBlockId?: string | null;
   /** Block that belongs to the shown program step. */
   readonly activeBlockId?: string | null;
+  /** Block currently hovered in the tree or synchronized from the X-Ray view. */
+  readonly hoveredBlockId?: string | null;
+  /** Hybrid block label mode ("Deutsch | Python" syntax lens). */
+  readonly syntaxMode?: BlockSyntaxMode;
   readonly insertionPoint?: InsertionPoint | null;
   /** `below` is the position under the tapped row, when that is not the head of the block. */
   readonly onSelectBlock?: (blockId: string, below?: InsertionPoint) => void;
+  readonly onHoverBlock?: (blockId: string | null) => void;
   readonly onSelectInsertionPoint?: (point: InsertionPoint) => void;
   /** Reports where the open mark is, so the editor can point to it when it is out of sight. */
   readonly onMarkVisibilityChange?: (visibility: MarkVisibility) => void;
@@ -90,6 +100,7 @@ function PartView({
           mode={tree.doc.mode}
           readOnly={readOnly}
           revision={tree.revision ?? 0}
+          syntaxMode={tree.syntaxMode ?? "de"}
           onChange={(expr) => onUpdateBlock?.(part.apply(expr), true)}
           onLeft={tree.onValueLeft}
         />
@@ -133,18 +144,20 @@ function BlockRow({
   readonly block: BlockNode;
   readonly tree: TreeProps;
 }) {
-  const { onSelectBlock, onBlockKeyDown, onGripPointerDown } = tree;
-  const [first, ...rest] = describeBlock(block).parts;
+  const { onSelectBlock, onHoverBlock, onBlockKeyDown, onGripPointerDown } = tree;
+  const syntaxMode = tree.syntaxMode ?? "de";
+  const [first, ...rest] = describeBlockForSyntaxMode(block, syntaxMode).parts;
   const isPaused = block.disabled === true;
   const name = (
     <>
       {onGripPointerDown === undefined ? <BlockIcon kind={block.kind} /> : null}
-      <span>{first?.type === "text" ? first.text : ""}</span>
+      <span>{first?.type === "text" || first?.type === "name" ? first.text : ""}</span>
     </>
   );
   return (
     <div
       class="oide-blk-row"
+      onMouseEnter={onHoverBlock !== undefined ? () => onHoverBlock(block.id) : undefined}
       onClick={(e) => {
         if (!(e.target as Element).matches("input, select")) {
           onSelectBlock?.(block.id);
@@ -168,7 +181,7 @@ function BlockRow({
         <button
           type="button"
           class="oide-blk-name"
-          aria-label={`${getBlockTextDe(block)}${isPaused ? ", pausiert" : ""}`}
+          aria-label={`${formatBlockHeader(block, syntaxMode)}${isPaused ? ", pausiert" : ""}`}
           aria-pressed={tree.selectedBlockId === block.id}
           onKeyDown={(e) => onBlockKeyDown?.(block.id, e)}
         >
@@ -288,7 +301,9 @@ function BlockView({
   readonly tree: TreeProps;
 }) {
   const branches = getBlockBranches(block);
-  const { insertionPoint, onSelectBlock, onSelectInsertionPoint } = tree;
+  const syntaxMode = tree.syntaxMode ?? "de";
+  const elseLabel = formatElseLabel(syntaxMode);
+  const { insertionPoint, onSelectBlock, onHoverBlock, onSelectInsertionPoint } = tree;
   const canInsert = tree.readOnly !== true && onSelectInsertionPoint !== undefined;
   const elseStart: InsertionPoint = {
     fiberId: fiber.id,
@@ -309,14 +324,24 @@ function BlockView({
     <div
       class="oide-blk"
       data-block-id={block.id}
-      data-category={describeBlock(block).category}
+      data-category={describeBlockForSyntaxMode(block, syntaxMode).category}
       data-bracket={branches.length > 0}
       data-level={depth % 2 === 0 ? "even" : "odd"}
       data-selected={tree.selectedBlockId === block.id}
       data-active={tree.activeBlockId === block.id}
+      data-hovered={tree.hoveredBlockId === block.id}
       data-paused={block.disabled === true}
       data-marked={tree.markedBlockIds?.includes(block.id) === true}
       data-dragged={tree.draggedBlockId === block.id}
+      onMouseOver={
+        onHoverBlock !== undefined
+          ? (e) => {
+              if (e.target === e.currentTarget) {
+                onHoverBlock(block.id);
+              }
+            }
+          : undefined
+      }
       onClick={(e) => {
         // The coloured spine belongs to this block, everything else has its own handler.
         if (e.target === e.currentTarget) {
@@ -332,9 +357,10 @@ function BlockView({
             {branch === "elseBody" ? (
               <div
                 class="oide-blk-row oide-blk-else"
+                onMouseEnter={onHoverBlock !== undefined ? () => onHoverBlock(block.id) : undefined}
                 onClick={() => onSelectBlock?.(block.id, elseStart)}
               >
-                Sonst
+                {elseLabel}
               </div>
             ) : null}
             <div class="oide-blk-mouth" role="group" aria-label={describeBranchDe(block, branch)}>
@@ -352,6 +378,7 @@ function BlockView({
       {branches.length > 0 ? (
         <div
           class="oide-blk-foot"
+          onMouseEnter={onHoverBlock !== undefined ? () => onHoverBlock(block.id) : undefined}
           onClick={() => onSelectBlock?.(block.id, getPointAfter(tree.doc, block.id) ?? undefined)}
         >
           {block.kind === "repeat" || block.kind === "while_do" ? <LoopBackIcon /> : null}
@@ -367,7 +394,7 @@ function BlockView({
                 onSelectInsertionPoint(elseStart);
               }}
             >
-              <span>+ Sonst</span>
+              <span>+ {elseLabel}</span>
             </button>
           ) : null}
         </div>
@@ -388,7 +415,7 @@ function FiberView({
   readonly onToggle: (() => void) | undefined;
   readonly tree: TreeProps;
 }) {
-  const label = getFiberTextDe(fiber);
+  const label = formatFiberHeader(fiber, tree.syntaxMode ?? "de");
   const start: InsertionPoint = { fiberId: fiber.id, branch: "blocks", index: 0 };
   return (
     <section class="oide-blk-script" aria-label={label}>
@@ -423,19 +450,21 @@ function FiberView({
 export function BlockPicture({
   doc,
   blockId,
+  syntaxMode = "de",
 }: {
   readonly doc: BlockProgramDocument;
   readonly blockId: string;
+  readonly syntaxMode?: BlockSyntaxMode;
 }) {
   const path = findBlockPath(doc, blockId);
   const fiber = doc.fibers.find(({ id }) => id === path?.fiberId);
   return path === null || fiber === undefined ? null : (
-    <div class="oide-blk-tree oide-blk-picture">
+    <div class="oide-blk-tree oide-blk-picture" data-syntax-mode={syntaxMode}>
       <BlockView
         block={path.block}
         fiber={fiber}
         depth={path.ancestors.length}
-        tree={{ doc, openElseIds: [] }}
+        tree={{ doc, syntaxMode, openElseIds: [] }}
       />
     </div>
   );
@@ -500,6 +529,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   }, [doc, foldedIds, insertionPoint, isDragging, isEditable, onMarkVisibilityChange]);
 
   const tree: TreeProps = { ...props, openElseIds };
+  const syntaxMode = props.syntaxMode ?? "de";
   return (
     <div
       ref={treeRef}
@@ -507,6 +537,8 @@ export function BlockTreeView(props: BlockTreeViewProps) {
       role="group"
       aria-label="Blockprogramm"
       data-editable={isEditable}
+      data-syntax-mode={syntaxMode}
+      onMouseLeave={props.onHoverBlock !== undefined ? () => props.onHoverBlock?.(null) : undefined}
       onKeyDown={(e) => {
         const next = findNextStop(e);
         if (next !== null) {

@@ -146,6 +146,32 @@ describe("Didactic Widgets (Parsons 2D & Tiered Hints / PRIMM)", () => {
       expect(formatted).toContain("while (!q.isEmpty()) {");
       expect(formatted).toContain("    }");
     });
+
+    it("accepts interchangeable non-distractor lines with identical code (e.g. nested else:)", () => {
+      const nestedElseBlocks: readonly ParsonsBlock[] = [
+        { id: "l1", code: "if bot.is_front_clear():", expectedIndent: 0 },
+        { id: "l2", code: "bot.move()", expectedIndent: 1 },
+        { id: "l3", code: "else:", expectedIndent: 0 },
+        { id: "l4", code: "if bot.is_right_clear():", expectedIndent: 1 },
+        { id: "l5", code: "bot.turn_right()", expectedIndent: 2 },
+        { id: "l6", code: "else:", expectedIndent: 1 },
+        { id: "l7", code: "bot.turn_left()", expectedIndent: 2 },
+      ];
+      // Swapping l3 and l6 (both "else:") with the right indentation at each slot must pass
+      const result = evaluateParsonsSubmission(nestedElseBlocks, [
+        { blockId: "l1", indent: 0 },
+        { blockId: "l2", indent: 1 },
+        { blockId: "l6", indent: 0 },
+        { blockId: "l4", indent: 1 },
+        { blockId: "l5", indent: 2 },
+        { blockId: "l3", indent: 1 },
+        { blockId: "l7", indent: 2 },
+      ]);
+
+      expect(result.solved).toBe(true);
+      expect(result.correctCount).toBe(7);
+      expect(result.lineFeedback.every((f) => f.status === "correct")).toBe(true);
+    });
   });
 
   describe("Tiered Hints & PRIMM state transitions", () => {

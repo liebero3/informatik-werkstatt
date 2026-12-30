@@ -56,6 +56,20 @@ describe("blocks.css colours", () => {
       ).toBeGreaterThanOrEqual(3);
     }
   });
+
+  it.each(THEMES)(
+    "$id: X-Ray active span, hover, and line-flash tokens meet WCAG contrast",
+    ({ id, minText }) => {
+      const themeTokens = readThemeColors(tokens, id);
+      const fg = themeTokens.get("--oide-fg")!;
+      for (const bgVar of ["--oide-accent-soft", "--oide-warning-soft", "--oide-surface-subtle"]) {
+        const bg = themeTokens.get(bgVar)!;
+        expect(contrast(fg, bg), `${id}: --oide-fg on ${bgVar}`).toBeGreaterThanOrEqual(minText);
+      }
+      expect(css).toContain('.oide-blk-xray-line[data-flashed="true"]');
+      expect(css).toContain('.oide-blk-xray-line[data-active="true"]');
+    },
+  );
 });
 
 describe("blocks.css touch targets", () => {
