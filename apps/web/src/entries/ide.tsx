@@ -480,6 +480,33 @@ export function formatBlocksFollowUpFallbackWarningDe(
   }
 }
 
+export interface ScopedCourseAssignments {
+  readonly courseId: string;
+  readonly assignments: readonly AssignmentSummary[];
+}
+
+/**
+ * Resolves the assignment list belonging to `targetCourseId`, preferring the workspace-scoped
+ * cache and falling back to the drawer list only when it matches `targetCourseId`.
+ */
+export function resolveActiveCourseAssignments(
+  targetCourseId: string | undefined,
+  workspaceScoped: ScopedCourseAssignments | null,
+  drawerCourseId: string,
+  drawerAssignments: readonly AssignmentSummary[],
+): readonly AssignmentSummary[] {
+  if (targetCourseId === undefined || targetCourseId.length === 0) {
+    return [];
+  }
+  if (workspaceScoped !== null && workspaceScoped.courseId === targetCourseId) {
+    return workspaceScoped.assignments;
+  }
+  if (drawerCourseId === targetCourseId) {
+    return drawerAssignments;
+  }
+  return [];
+}
+
 /**
  * Returns true if the follow-up Python entry file already has learner edits on the server
  * (`version > 1`) or locally in the offline `dirtyJournal`, preventing silent overwrite (#161).
@@ -494,6 +521,36 @@ export function isFollowUpEntryFileAlreadyEdited(
     return true;
   }
   return entryPyFile.version > 1 && entryPyFile.content !== nextMainPy;
+}
+
+/**
+ * Returns true if ANY file the Blocks-to-Python follow-up handoff would overwrite (`entryPyFile`
+ * or an existing editable `level.grid.json`) already has learner edits on the server (`version > 1`)
+ * or locally in `dirtyJournal`, preventing silent overwrite (#161).
+ */
+export function isFollowUpWorkspaceAlreadyEdited(
+  files: readonly WorkspaceFile[],
+  entryPyFile: Pick<WorkspaceFile, "id" | "version" | "content">,
+  bundle: Pick<BlocksPythonHandoffBundle, "mainPy" | "dataFiles">,
+  unsaved: readonly UnsavedText[],
+): boolean {
+  if (isFollowUpEntryFileAlreadyEdited(entryPyFile, bundle.mainPy, unsaved)) {
+    return true;
+  }
+  const nextLevelJson = bundle.dataFiles["level.grid.json"];
+  if (nextLevelJson === undefined) {
+    return false;
+  }
+  const existingLevel = files.find(
+    (file) =>
+      file.path === "level.grid.json" &&
+      file.readOnly !== true &&
+      file.hiddenFromStudents !== true,
+  );
+  if (existingLevel === undefined) {
+    return false;
+  }
+  return isFollowUpEntryFileAlreadyEdited(existingLevel, nextLevelJson, unsaved);
 }
 
 /**
@@ -967,6 +1024,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [coursesError, setCoursesError] = useState<string | null>(null);
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [assignments, setAssignments] = useState<readonly AssignmentSummary[]>([]);
+  const [workspaceCourseAssignments, setWorkspaceCourseAssignments] =
+    useState<ScopedCourseAssignments | null>(null);
+  const workspaceCourseAssignSeqRef = useRef<number>(0);
   const activeAssignments = useMemo(
     () => assignments.filter((a) => a.visibility !== "archived"),
     [assignments],
@@ -5289,12 +5349,80 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     ],
   );
 
+  // Keep a course-scoped assignment cache for the open Blocks workspace so switching the drawer's
+  // `selectedCourseId` or deep-linking `/app/workspace/:id` never hides its `continueFromSlug` target.
+  useEffect(() => {
+    const targetCourseId =
+      activeWorkspace?.moduleKind === "blocks" ? activeWorkspace.courseId : undefined;
+    if (
+      principal === null ||
+      loggingOutRef.current ||
+      !canBlocksHandoffToPython ||
+      targetCourseId === undefined ||
+      targetCourseId.length === 0
+    ) {
+      if (principal === null) {
+        setWorkspaceCourseAssignments(null);
+      }
+      return;
+    }
+    if (selectedCourseId === targetCourseId && assignments.length > 0) {
+      setWorkspaceCourseAssignments({ courseId: targetCourseId, assignments });
+      return;
+    }
+    if (workspaceCourseAssignments?.courseId === targetCourseId) {
+      return;
+    }
+    const controller = new AbortController();
+    const seq = ++workspaceCourseAssignSeqRef.current;
+    void (async () => {
+      try {
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/courses/${encodeURIComponent(targetCourseId)}/assignments`,
+          { signal: controller.signal },
+        );
+        if (seq !== workspaceCourseAssignSeqRef.current || loggingOutRef.current || !res.ok) {
+          return;
+        }
+        const list = (await res.json()) as AssignmentSummary[];
+        if (seq === workspaceCourseAssignSeqRef.current && !loggingOutRef.current) {
+          setWorkspaceCourseAssignments({ courseId: targetCourseId, assignments: list });
+        }
+      } catch {
+        // Offline or aborted: keep current cache; free-draft fallback remains available.
+      }
+    })();
+    return () => {
+      controller.abort();
+    };
+  }, [
+    activeWorkspace?.courseId,
+    activeWorkspace?.moduleKind,
+    apiFetch,
+    assignments,
+    canBlocksHandoffToPython,
+    principal,
+    selectedCourseId,
+    workspaceCourseAssignments?.courseId,
+  ]);
+
+  const activeBlocksCourseAssignments = useMemo(
+    () =>
+      resolveActiveCourseAssignments(
+        activeWorkspace?.courseId,
+        workspaceCourseAssignments,
+        selectedCourseId,
+        assignments,
+      ),
+    [activeWorkspace?.courseId, assignments, selectedCourseId, workspaceCourseAssignments],
+  );
+
   const pythonFollowUpAssignment = useMemo(
     () =>
       canBlocksHandoffToPython
-        ? findPythonContinueFromAssignment(assignments, activeWorkspace?.assignmentId)
+        ? findPythonContinueFromAssignment(activeBlocksCourseAssignments, activeWorkspace?.assignmentId)
         : undefined,
-    [activeWorkspace?.assignmentId, assignments, canBlocksHandoffToPython],
+    [activeBlocksCourseAssignments, activeWorkspace?.assignmentId, canBlocksHandoffToPython],
   );
 
   const applyBlocksPythonFreeDraft = useCallback(
@@ -5653,9 +5781,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                       "no_editable_python_file",
                     );
                   } else {
-                    const alreadyEdited = isFollowUpEntryFileAlreadyEdited(
+                    const alreadyEdited = isFollowUpWorkspaceAlreadyEdited(
+                      followUpWs.files,
                       entryPyFile,
-                      bundle.mainPy,
+                      bundle,
                       unsaved,
                     );
                     if (alreadyEdited) {
@@ -7613,6 +7742,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     [activeFilePath, handleSelectJavaFile, workspaceFiles],
   );
 
+  const cancelPendingBlocksPythonHandoff = () => {
+    const warning = pendingBlocksPythonHandoff?.fallbackWarningDe;
+    setPendingBlocksPythonHandoff(null);
+    if (warning !== undefined) {
+      setRouteStatusNotice(warning);
+    }
+  };
+
   const blocksPythonHandoffModal =
     pendingBlocksPythonHandoff !== null && canBlocksHandoffToPython ? (
       <div
@@ -7622,13 +7759,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         style={{ zIndex: 95 }}
         onClick={(event) => {
           if (event.target === event.currentTarget) {
-            setPendingBlocksPythonHandoff(null);
+            cancelPendingBlocksPythonHandoff();
           }
         }}
       >
         <DialogBox
           initialFocusRef={blocksPythonCancelRef}
-          onEscape={() => setPendingBlocksPythonHandoff(null)}
+          onEscape={cancelPendingBlocksPythonHandoff}
           class="oide-modal"
           role="alertdialog"
           aria-labelledby="oide-blocks-py-handoff-title"
@@ -7636,15 +7773,24 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         >
           <h2 id="oide-blocks-py-handoff-title" style={{ margin: 0, fontSize: "1.05rem" }}>
             {pendingBlocksPythonHandoff.reason === "followup_modified"
-              ? `Bestehenden Python-Code in „${pendingBlocksPythonHandoff.followUpAssignment?.title ?? "Folgeaufgabe"}“ ersetzen?`
+              ? `Bestehenden Stand in „${pendingBlocksPythonHandoff.followUpAssignment?.title ?? "Folgeaufgabe"}“ ersetzen?`
               : "Bestehenden freien Python-Entwurf ersetzen?"}
           </h2>
+          {pendingBlocksPythonHandoff.fallbackWarningDe !== undefined ? (
+            <p
+              role="note"
+              class="oide-card oide-card--warning"
+              style={{ margin: 0, fontSize: "0.88rem" }}
+            >
+              <strong>Hinweis:</strong> {pendingBlocksPythonHandoff.fallbackWarningDe}
+            </p>
+          ) : null}
           <p
             id="oide-blocks-py-handoff-desc"
             style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
           >
             {pendingBlocksPythonHandoff.reason === "followup_modified"
-              ? "In der Python-Folgeaufgabe liegt bereits eigener Code. Du kannst ihn mit deinem Blockprogramm ersetzen oder stattdessen einen freien Python-Entwurf öffnen. Dein Blockoriginal bleibt in jedem Fall unverändert."
+              ? "In der Python-Folgeaufgabe liegen bereits eigene Änderungen. Du kannst sie mit deinem Blockprogramm ersetzen oder stattdessen einen freien Python-Entwurf öffnen. Dein Blockoriginal bleibt in jedem Fall unverändert."
               : "In deiner freien Python-Werkstatt liegt bereits ein eigener Entwurf. Soll er durch den Python-Code aus deinem Blockprogramm ersetzt werden? Dein Blockoriginal bleibt in jedem Fall unverändert."}
           </p>
           <div class="oide-modal-actions">
@@ -7652,7 +7798,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               ref={blocksPythonCancelRef}
               type="button"
               class="oide-btn"
-              onClick={() => setPendingBlocksPythonHandoff(null)}
+              onClick={cancelPendingBlocksPythonHandoff}
             >
               Abbrechen
             </button>

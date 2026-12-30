@@ -144,8 +144,9 @@ function truncateCleanly(lines: readonly CodeLine[]): readonly CodeLine[] {
     return lines;
   }
   const sliced = lines.slice(0, AUTO_PARSONS_MAX_LINES);
-  // Avoid ending the puzzle on an opened block header (`if ...:`, `for ...:`, `else:`) with no body.
-  while (sliced.length > AUTO_PARSONS_MIN_LINES && sliced[sliced.length - 1]!.code.endsWith(":")) {
+  // Drop every dangling block header (`if ...:`, `for ...:`, `else:`) so truncation never
+  // produces syntactically invalid Python without a loop/branch body.
+  while (sliced.length > 0 && sliced[sliced.length - 1]!.code.endsWith(":")) {
     sliced.pop();
   }
   return sliced;
@@ -379,14 +380,22 @@ export function blocksToParsons(doc: BlockProgramDocument): AutoParsonsResult {
     };
   }
 
-  const keptLines = truncateCleanly(allCodeLines);
-  const maxExpectedIndent = keptLines.reduce((max, line) => Math.max(max, line.indent), 0);
-  if (maxExpectedIndent > AUTO_PARSONS_MAX_INDENT) {
+  const maxRawIndent = allCodeLines.reduce((max, line) => Math.max(max, line.indent), 0);
+  if (maxRawIndent > AUTO_PARSONS_MAX_INDENT) {
     return {
       ok: false,
       reasonDe: `Dieses Blockprogramm ist für ein Code-Puzzle zu tief verschachtelt (mehr als ${AUTO_PARSONS_MAX_INDENT} Einrückungsstufen). Vereinfache die Verschachtelung zuerst.`,
     };
   }
+
+  const keptLines = truncateCleanly(allCodeLines);
+  if (keptLines.length < AUTO_PARSONS_MIN_LINES) {
+    return {
+      ok: false,
+      reasonDe: `Dein Blockprogramm lässt sich nicht sauber auf ein ${AUTO_PARSONS_MIN_LINES}–${AUTO_PARSONS_MAX_LINES}-Zeilen-Code-Puzzle kürzen, ohne eine geöffnete Schleife oder Verzweigung abzuschneiden.`,
+    };
+  }
+  const maxExpectedIndent = keptLines.reduce((max, line) => Math.max(max, line.indent), 0);
   const truncated = keptLines.length < allCodeLines.length;
   const seed = fnv1a32(keptLines.map((l) => `${l.indent}:${l.code}`).join("\n"));
 

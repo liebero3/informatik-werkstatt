@@ -13,9 +13,11 @@ import {
   findPythonContinueFromAssignment,
   formatBlocksFollowUpFallbackWarningDe,
   isFollowUpEntryFileAlreadyEdited,
+  isFollowUpWorkspaceAlreadyEdited,
   isFreeWorkshopDraftDirty,
   prepareBlocksPythonDraft,
   prepareParsonsJavaDraft,
+  resolveActiveCourseAssignments,
   resolveNonCollidingJavaFileName,
   resolvePendingBlocksPythonHandoffAction,
   shouldShowBlocksReturnBanner,
@@ -734,5 +736,111 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
     expect(shouldShowBlocksReturnBanner(freeDraftCtx, "ws-py-followup", "python", true)).toBe(false);
     expect(shouldShowBlocksReturnBanner(freeDraftCtx, null, "python", false)).toBe(false);
     expect(shouldShowBlocksReturnBanner(null, null, "python", true)).toBe(false);
+  });
+
+  it("resolves course assignments strictly for the open workspace's courseId even when drawer drifts (R4-2)", () => {
+    const courseA: readonly AssignmentSummary[] = [
+      {
+        id: "a-1",
+        courseId: "c-a",
+        slug: "kl7/bloecke",
+        title: "Blöcke",
+        moduleKind: "blocks",
+        preset: "practice",
+        visibility: "visible",
+      },
+      {
+        id: "a-2",
+        courseId: "c-a",
+        slug: "kl7/python",
+        title: "Python",
+        moduleKind: "python",
+        preset: "practice",
+        continueFromSlug: "kl7/bloecke",
+        visibility: "visible",
+      },
+    ];
+    const courseB: readonly AssignmentSummary[] = [
+      {
+        id: "b-1",
+        courseId: "c-b",
+        slug: "kl8/anderer-kurs",
+        title: "Anderer Kurs",
+        moduleKind: "python",
+        preset: "practice",
+        visibility: "visible",
+      },
+    ];
+
+    // Drawer switched to c-b, but workspace cache holds c-a -> still resolves c-a follow-up
+    const resolvedFromCache = resolveActiveCourseAssignments(
+      "c-a",
+      { courseId: "c-a", assignments: courseA },
+      "c-b",
+      courseB,
+    );
+    expect(findPythonContinueFromAssignment(resolvedFromCache, "a-1")?.id).toBe("a-2");
+
+    // Drawer matches target courseId when cache is empty
+    const resolvedFromDrawer = resolveActiveCourseAssignments("c-a", null, "c-a", courseA);
+    expect(findPythonContinueFromAssignment(resolvedFromDrawer, "a-1")?.id).toBe("a-2");
+
+    // Neither cache nor drawer matches target courseId -> returns empty (never leaks foreign course)
+    expect(resolveActiveCourseAssignments("c-a", null, "c-b", courseB)).toEqual([]);
+    expect(resolveActiveCourseAssignments(undefined, { courseId: "c-a", assignments: courseA }, "c-a", courseA)).toEqual([]);
+  });
+
+  it("detects learner edits on editable level.grid.json (server version > 1 or offline dirtyJournal) before follow-up overwrite (R4-4)", () => {
+    const entryPy: WorkspaceFile = {
+      id: "f-py",
+      path: "main.py",
+      content: "# starter\n",
+      version: 1,
+      contentSha256: "a".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    const nextLevelJson = '{"schema":"oide.gridworld.v1","cols":5,"rows":5}\n';
+    const bundle = {
+      mainPy: 'from werkstatt import GridWorld\nworld = GridWorld.load("level.grid.json")\n',
+      dataFiles: { "level.grid.json": nextLevelJson },
+    };
+
+    // Case 1: main.py is version 1, editable level.grid.json has server version 2 with learner edits
+    const editedServerLevel: WorkspaceFile = {
+      id: "f-level",
+      path: "level.grid.json",
+      content: '{"schema":"oide.gridworld.v1","cols":7,"rows":7}\n',
+      version: 2,
+      contentSha256: "b".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    expect(
+      isFollowUpWorkspaceAlreadyEdited([entryPy, editedServerLevel], entryPy, bundle, []),
+    ).toBe(true);
+
+    // Case 2: main.py and level.grid.json are version 1, but dirtyJournal has unsaved level edits
+    const starterLevel: WorkspaceFile = { ...editedServerLevel, version: 1 };
+    const unsavedLevel: UnsavedText = {
+      fileId: "f-level",
+      path: "level.grid.json",
+      content: '{"schema":"oide.gridworld.v1","cols":9,"rows":9}\n',
+      expectedVersion: 1,
+      savedContent: starterLevel.content,
+      formerOrigins: [],
+      typedAt: 1_700_000_000_000,
+      isAnnounced: true,
+    };
+    expect(
+      isFollowUpWorkspaceAlreadyEdited([entryPy, starterLevel], entryPy, bundle, []),
+    ).toBe(false);
+    expect(
+      isFollowUpWorkspaceAlreadyEdited([entryPy, starterLevel], entryPy, bundle, [unsavedLevel]),
+    ).toBe(true);
+
+    // Case 3: read-only level.grid.json is never overwritten, so version 2 does not trigger conflict
+    const readOnlyLevel: WorkspaceFile = { ...editedServerLevel, readOnly: true };
+    expect(
+      isFollowUpWorkspaceAlreadyEdited([entryPy, readOnlyLevel], entryPy, bundle, []),
+    ).toBe(false);
   });
 });

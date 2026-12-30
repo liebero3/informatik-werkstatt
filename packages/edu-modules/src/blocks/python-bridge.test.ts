@@ -409,11 +409,36 @@ describe("#161 Auto-Parsons from blocks (`blocksToParsons`)", () => {
       expect(solved.solved).toBe(true);
     }
 
-    // Depth 17 (> AUTO_PARSONS_MAX_INDENT=16) -> honest rejection instead of unsolvable puzzle
-    const tooDeep = blocksToParsons(buildNestedRepeats(AUTO_PARSONS_MAX_INDENT + 1));
-    expect(tooDeep.ok).toBe(false);
-    if (!tooDeep.ok) {
-      expect(tooDeep.reasonDe).toContain("verschachtelt");
+    // Depth 17 AND depth 18 (> AUTO_PARSONS_MAX_INDENT=16) -> honest rejection before truncation (R1-2 & R4-1)
+    for (const badDepth of [AUTO_PARSONS_MAX_INDENT + 1, AUTO_PARSONS_MAX_INDENT + 2]) {
+      const tooDeep = blocksToParsons(buildNestedRepeats(badDepth));
+      expect(tooDeep.ok).toBe(false);
+      if (!tooDeep.ok) {
+        expect(tooDeep.reasonDe).toContain("verschachtelt");
+      }
+    }
+
+    // 2 prefix statements + 16 nested repeats (19 lines total): truncating to 18 leaves only
+    // dangling headers after line 2 -> must reject honestly instead of emitting dangling `for ...:` (R4-1)
+    const prefixPlusNested: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "p1", kind: "set_var", name: "a", value: { kind: "number", value: 1 } },
+            { id: "p2", kind: "set_var", name: "b", value: { kind: "number", value: 2 } },
+            ...buildNestedRepeats(AUTO_PARSONS_MAX_INDENT).fibers[0]!.blocks,
+          ],
+        },
+      ],
+    };
+    const truncatedTooShort = blocksToParsons(prefixPlusNested);
+    expect(truncatedTooShort.ok).toBe(false);
+    if (!truncatedTooShort.ok) {
+      expect(truncatedTooShort.reasonDe).toContain("kürzen");
     }
 
     // Minimal 3-line program: solution lines themselves must also be scrambled
