@@ -46,6 +46,7 @@ Nur LTI 1.3 (Werte zeigt Moodle nach dem Anlegen des Tools an):
   --deployment-id <ID>     Deployment-ID
   --auth-url <Adresse>     nur nötig, wenn sie von der Moodle-Vorgabe abweicht
   --jwks-url <Adresse>     nur nötig, wenn sie von der Moodle-Vorgabe abweicht
+  --token-url <Adresse>    nur nötig, wenn sie von der Moodle-Vorgabe abweicht (Bewertungsbuch)
 
 Nur LTI 1.1:
   --consumer-key <Key>     Anwenderschlüssel, frei wählbar
@@ -62,6 +63,7 @@ const OPTIONS = {
   "deployment-id": { type: "string" },
   "auth-url": { type: "string" },
   "jwks-url": { type: "string" },
+  "token-url": { type: "string" },
   "consumer-key": { type: "string" },
   "generate-secret": { type: "boolean" },
   "secret-file": { type: "string" },
@@ -71,7 +73,7 @@ const OPTIONS = {
 
 type OptionName = keyof typeof OPTIONS;
 
-const ONLY_LTI13: readonly OptionName[] = ["client-id", "deployment-id", "auth-url", "jwks-url"];
+const ONLY_LTI13: readonly OptionName[] = ["client-id", "deployment-id", "auth-url", "jwks-url", "token-url"];
 const ONLY_LTI11: readonly OptionName[] = ["consumer-key", "generate-secret", "secret-file"];
 const COMMANDS = ["moodle-values", "list", "add", "update", "disable", "enable", "unlink"];
 
@@ -359,6 +361,9 @@ function printPlatform(platform: PlatformSummary, io: LtiAdminIo): void {
     line("Deployment-ID", platform.deploymentId);
     line("Anmeldeadresse", platform.authEndpoint ?? "fehlt");
     line("Schlüsseladresse", platform.jwksUri ?? "fehlt");
+    if (platform.tokenEndpoint !== undefined) {
+      line("Token-Adresse", platform.tokenEndpoint);
+    }
   } else {
     line("Anwenderschlüssel", platform.clientId);
     line("Geheimnis", SECRET_STATE_LABEL[platform.secretState]);
@@ -484,6 +489,7 @@ async function execute(args: readonly string[], io: LtiAdminIo): Promise<void> {
       deploymentId: options.get("deployment-id"),
       authEndpoint: options.get("auth-url"),
       jwksUri: options.get("jwks-url"),
+      tokenEndpoint: options.get("token-url"),
       secret,
       confirmNewAccounts: options.has("confirm-new-accounts"),
       linkAccounts: parseLinkAccounts(options.get("link-accounts")),

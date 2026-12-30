@@ -91,9 +91,26 @@ import type {
   SnapshotSummaryItem,
 } from "@oide/ui/snapshot-history";
 
+import type {
+  ExamEntryPanelProps,
+  MissingExamPanelProps,
+} from "./ExamEntryPanel.js";
+import {
+  canShowExamSubmitButton,
+  findCourseForMissingExam,
+  flushAndSubmitExam,
+  loadExamPanelModule,
+  parseMissingExamLink,
+  resolveActiveExamIdForWorkspace,
+  type EnteredExamWorkspace,
+  type MissingExamLink,
+} from "./exam-entry-helpers.js";
+
 let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null = null;
 let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
 let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
+let cachedExamEntryPanel: ComponentType<ExamEntryPanelProps> | null = null;
+let cachedMissingExamPanel: ComponentType<MissingExamPanelProps> | null = null;
 import {
   createDefaultJavaClassContent,
   DEFAULT_JAVA_SOURCE,
@@ -604,6 +621,20 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   } | null>(null);
   /** Set after an LTI launch whose link names no valid assignment; the start page explains it. */
   const [unusableLink, setUnusableLink] = useState<UnusableLink | null>(null);
+  /** Set after an LTI launch whose `exam_slug` does not match an exam yet (#187). */
+  const [missingExamLink, setMissingExamLink] = useState<MissingExamLink | null>(null);
+  /** Exam session entered from `/app/pruefung/:examId`, bound strictly to its workspace id. */
+  const [enteredExam, setEnteredExam] = useState<EnteredExamWorkspace | null>(null);
+  const [examSubmitBusy, setExamSubmitBusy] = useState<boolean>(false);
+  const [examSubmitError, setExamSubmitError] = useState<string | null>(null);
+  const [ExamEntryPanelComp, setExamEntryPanelComp] = useState<
+    ComponentType<ExamEntryPanelProps> | null
+  >(() => cachedExamEntryPanel);
+  const [MissingExamPanelComp, setMissingExamPanelComp] = useState<
+    ComponentType<MissingExamPanelProps> | null
+  >(() => cachedMissingExamPanel);
+  const [examPanelChunkError, setExamPanelChunkError] = useState<string | null>(null);
+  const [examPanelChunkRetryTick, setExamPanelChunkRetryTick] = useState<number>(0);
   const [wipeHandoverNotice, setWipeHandoverNotice] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeId>("light");
   const [profile, setProfile] = useState<UiProfileId>("sek2");
@@ -789,6 +820,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [projectReplacements, setProjectReplacements] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
+  const [examSubmitConfirmOpen, setExamSubmitConfirmOpen] = useState<boolean>(false);
+  const examSubmitCancelRef = useRef<HTMLButtonElement | null>(null);
 
   // Safe Parsons-to-editor handoff state (#98, strictly ephemeral in RAM)
   const [parsonsReturnContext, setParsonsReturnContext] = useState<{
@@ -1202,7 +1235,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // An assignment in exam mode (#212) restricts the tools, but it is no exam session: nobody hands
   // it in, so it must stay possible to leave it.
   const isExamAttempt =
-    activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined;
+    activeWorkspace?.examId !== undefined ||
+    (activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined);
+  const effectiveActiveExamId = resolveActiveExamIdForWorkspace({
+    workspaceId: activeWorkspace?.id ?? null,
+    workspaceExamId: activeWorkspace?.examId,
+    enteredExam,
+  });
   const hasActiveExamSession =
     activeWorkspace?.frozen === true ||
     isExamAttempt ||
@@ -1213,6 +1252,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     (isExamAttempt &&
       !activeWorkspace.frozen &&
       principal?.examLockAttemptId !== undefined);
+  const canSubmitActiveExam = canShowExamSubmitButton({
+    effectiveActiveExamId,
+    workspaceId: activeWorkspace?.id ?? null,
+    enteredExam,
+    isExamAttempt,
+    workspaceFrozen: activeWorkspace?.frozen === true,
+    principal,
+  });
 
   const config = useMemo(
     () =>
@@ -1311,6 +1358,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         resetMissingAssignment();
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        setMissingExamLink(null);
+        setEnteredExam(null);
+        setExamSubmitConfirmOpen(false);
+        setExamSubmitError(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1343,6 +1394,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (state.principal === null) {
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        setMissingExamLink(null);
+        setEnteredExam(null);
+        setExamSubmitConfirmOpen(false);
+        setExamSubmitError(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
         changeWorkspaceFiles(() => []);
@@ -1374,6 +1429,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         suggestions: parseAssignmentSuggestions(params),
       };
       setUnusableLink(parseUnusableLink(params));
+      setMissingExamLink(parseMissingExamLink(params));
       const redeemCode = () => {
         setAuthPending(true);
         void authClient
@@ -1387,6 +1443,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             // Without a valid code nothing vouches for the rest of the fragment.
             launchSuggestionsRef.current = null;
             setUnusableLink(null);
+            setMissingExamLink(null);
             setAuthError(
               `Einmal-Anmeldecode ungültig oder abgelaufen. ${
                 cameFromLms()
@@ -2197,6 +2254,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
+    setEnteredExam(null);
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
     resetGradeState();
     resetHistoryState();
     setProjectSearchOpen(false);
@@ -2248,6 +2308,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               ? "Bitte melde dich an, um den gewählten Arbeitsbereich zu öffnen."
               : "Bitte melde dich an, um die gewählte Aufgabe zu öffnen.",
       );
+      return;
+    }
+
+    if (route.kind === "exam") {
+      const key = `exam:${route.examId}:${route.mode}`;
+      if (appliedRouteKeyRef.current !== key) {
+        appliedRouteKeyRef.current = key;
+        setRouteStatusNotice(null);
+        closeActiveWorkspace();
+      }
       return;
     }
 
@@ -2431,11 +2501,93 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setSelectedCourseId(unusableLinkCourseId);
     }
   }, [unusableLinkCourseId]);
+  const missingExamCourse =
+    principal !== null && route.kind === "home"
+      ? findCourseForMissingExam(courses, missingExamLink)
+      : undefined;
+  const missingExamCourseId = missingExamCourse?.id;
+  useEffect(() => {
+    if (missingExamCourseId !== undefined) {
+      setSelectedCourseId(missingExamCourseId);
+    }
+  }, [missingExamCourseId]);
   useEffect(() => {
     if (route.kind !== "home") {
       setUnusableLink(null);
+      setMissingExamLink(null);
     }
   }, [route.kind]);
+  useEffect(() => {
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
+  }, [activeWorkspace?.id]);
+
+  // Lazy-load exam entry & missing-exam panels so Zone-1 eager bundle stays unaffected.
+  useEffect(() => {
+    if (
+      (route.kind !== "exam" && missingExamLink === null) ||
+      (ExamEntryPanelComp !== null && MissingExamPanelComp !== null)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setExamPanelChunkError(null);
+    void loadExamPanelModule(() => import("./ExamEntryPanel.js")).then((res) => {
+      if (cancelled) {
+        return;
+      }
+      if (res.ok) {
+        cachedExamEntryPanel = res.module.ExamEntryPanel;
+        cachedMissingExamPanel = res.module.MissingExamPanel;
+        setExamEntryPanelComp(() => res.module.ExamEntryPanel);
+        setMissingExamPanelComp(() => res.module.MissingExamPanel);
+      } else {
+        setExamPanelChunkError(res.errorDe);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    ExamEntryPanelComp,
+    MissingExamPanelComp,
+    examPanelChunkRetryTick,
+    missingExamLink,
+    route.kind,
+  ]);
+
+  const handleSubmitActiveExam = useCallback(async () => {
+    const ws = activeWorkspace;
+    if (!canSubmitActiveExam || effectiveActiveExamId === null || ws === null || examSubmitBusy) {
+      return;
+    }
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitBusy(true);
+    setExamSubmitError(null);
+    try {
+      const submitted = await flushAndSubmitExam({
+        examId: effectiveActiveExamId,
+        workspaceId: ws.id,
+        flushAll: (workspaceId) => saveEngine.flushAll(workspaceId),
+        apiFetch,
+        apiPrefix: OIDE_API_PREFIX,
+      });
+      if (!submitted.ok) {
+        setExamSubmitError(submitted.errorDe);
+        return;
+      }
+      setActiveWorkspace((prev) =>
+        prev !== null && prev.id === ws.id ? { ...prev, frozen: true } : prev,
+      );
+      setSaveState("exam_frozen");
+      const submittedExamId = effectiveActiveExamId;
+      setEnteredExam(null);
+      await authClient.refreshMe().catch(() => {});
+      showRoute({ kind: "exam", examId: submittedExamId, mode: "entry" }, "replace");
+    } finally {
+      setExamSubmitBusy(false);
+    }
+  }, [activeWorkspace, apiFetch, authClient, canSubmitActiveExam, effectiveActiveExamId, examSubmitBusy, saveEngine, setSaveState, showRoute]);
 
   const handleRetryAssignmentRoute = useCallback(() => {
     setRouteRetryPending(true);
@@ -4090,6 +4242,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       // The app throws this page away, and with it a logout that is still on its way.
       .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
+    setEnteredExam(null);
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
@@ -4162,6 +4317,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
+    setEnteredExam(null);
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
@@ -4259,20 +4417,80 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }}
       />
     ) : null;
+  const missingExamPanel =
+    principal !== null &&
+    missingExamLink !== null &&
+    missingExamCourse !== undefined ? (
+      MissingExamPanelComp !== null ? (
+        <MissingExamPanelComp
+          courseTitle={missingExamCourse.title}
+          courseId={missingExamCourse.id}
+          canManage={canManageCourse(missingExamCourse.role, principal.schoolRole)}
+          slug={missingExamLink.slug}
+          onShowCourse={() => {
+            setSelectedCourseId(missingExamCourse.id);
+            setMissingExamLink(null);
+            scrollToCourses();
+          }}
+        />
+      ) : examPanelChunkError !== null ? (
+        <section
+          role="alert"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "10px",
+            padding: "16px",
+            borderRadius: "var(--oide-radius-lg)",
+            border: "1px solid var(--oide-danger)",
+            background: "var(--oide-danger-soft)",
+            color: "var(--oide-fg)",
+          }}
+        >
+          <p style={{ margin: 0 }}>{examPanelChunkError}</p>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--primary"
+              onClick={() => setExamPanelChunkRetryTick((t) => t + 1)}
+            >
+              Erneut versuchen
+            </button>
+            <button
+              type="button"
+              class="oide-btn"
+              onClick={() => {
+                setSelectedCourseId(missingExamCourse.id);
+                setMissingExamLink(null);
+                scrollToCourses();
+              }}
+            >
+              Zum Kurs
+            </button>
+          </div>
+        </section>
+      ) : null
+    ) : null;
 
   /** Keeps the free workshop, which offers more than an exam does, out of sight until then. */
+  const isExamRoutePendingAuth =
+    route.kind === "exam" && principal === null && authPending;
+  const isExamRouteView = route.kind === "exam" && principal !== null;
   const isTaskLoading =
-    (route.kind === "assignment" || route.kind === "workspace") &&
-    activeWorkspace === null &&
-    routeStatusNotice === null;
+    isExamRoutePendingAuth ||
+    ((route.kind === "assignment" || route.kind === "workspace") &&
+      activeWorkspace === null &&
+      routeStatusNotice === null);
   const showHomeStartView =
     !isTaskLoading &&
+    !isExamRouteView &&
     !isNavigationLocked &&
     (route.kind === "home" ||
+      (route.kind === "exam" && principal === null) ||
       ((route.kind === "assignment" || route.kind === "workspace") &&
         (principal === null ||
           (routeStatusNotice !== null && activeWorkspace === null))));
-  const isWorkbenchVisible = !showHomeStartView && !isTaskLoading;
+  const isWorkbenchVisible = !showHomeStartView && !isTaskLoading && !isExamRouteView;
 
   const isActiveEditorReadOnly =
     activeWorkspace?.frozen === true ||
@@ -4293,6 +4511,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     projectSearchOpen ||
     practiceOpen ||
     resetDraftConfirmOpen ||
+    examSubmitConfirmOpen ||
     pendingParsonsHandoff !== null;
   // Waits behind another dialog, so that Escape and Tab only ever belong to one.
   const shownConflict =
@@ -6861,6 +7080,152 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     );
   }
 
+  if (isExamRouteView && route.kind === "exam") {
+    const isExamRouteHomeBlocked =
+      principal?.sessionScope.kind === "exam_only" ||
+      principal?.examLockAttemptId !== undefined;
+    return (
+      <div
+        class="oide-shell"
+        data-theme={theme}
+        data-profile={config.id}
+        style={{
+          minHeight: "100dvh",
+          overflow: "auto",
+          padding: "16px",
+          background: "var(--oide-bg)",
+          color: "var(--oide-fg)",
+        }}
+      >
+        <header
+          style={{
+            maxWidth: "960px",
+            margin: "0 auto 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "8px",
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            {!isExamRouteHomeBlocked ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => navigateToRoute({ kind: "home" }, "push")}
+              >
+                ← Zur Startseite
+              </button>
+            ) : null}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            {principal !== null ? (
+              <span style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                {principal.displayName}
+              </span>
+            ) : null}
+            {sharedDevice ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => handleSharedWipe(false)}
+              >
+                iPad leeren
+              </button>
+            ) : principal !== null ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => handleLogout(false)}
+              >
+                Abmelden
+              </button>
+            ) : null}
+          </div>
+        </header>
+        {accountBanner !== null ? (
+          <div style={{ maxWidth: "960px", margin: "0 auto 12px" }}>
+            {accountBanner}
+          </div>
+        ) : null}
+        {ExamEntryPanelComp !== null ? (
+          <ExamEntryPanelComp
+            examId={route.examId}
+            mode={route.mode}
+            currentUserId={principal?.userId ?? null}
+            apiFetch={apiFetch}
+            onEnteredExam={async (enteredExamId, workspaceId) => {
+              setEnteredExam({ examId: enteredExamId, workspaceId });
+              setExamSubmitConfirmOpen(false);
+              setExamSubmitError(null);
+              await authClient.refreshMe().catch(() => {});
+              showRoute({ kind: "workspace", workspaceId }, "push");
+            }}
+            onOpenWorkspace={(workspaceId) =>
+              navigateToRoute({ kind: "workspace", workspaceId }, "push")
+            }
+            onOpenControl={() =>
+              navigateToRoute(
+                { kind: "exam", examId: route.examId, mode: "control" },
+                "push",
+              )
+            }
+            onGoHome={() => navigateToRoute({ kind: "home" }, "push")}
+          />
+        ) : examPanelChunkError !== null ? (
+          <section
+            role="alert"
+            aria-label="Prüfungsansicht konnte nicht geladen werden"
+            style={{
+              maxWidth: "560px",
+              margin: "28px auto",
+              padding: "20px",
+              borderRadius: "var(--oide-radius-lg)",
+              border: "1px solid var(--oide-danger)",
+              background: "var(--oide-surface-raised)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "12px",
+            }}
+          >
+            <h2 style={{ margin: 0, fontSize: "18px" }}>
+              Prüfungsansicht konnte nicht geladen werden
+            </h2>
+            <p style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
+              {examPanelChunkError}
+            </p>
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary"
+                onClick={() => setExamPanelChunkRetryTick((t) => t + 1)}
+              >
+                Erneut versuchen
+              </button>
+              <button
+                type="button"
+                class="oide-btn"
+                onClick={() => window.location.reload()}
+              >
+                Seite neu laden
+              </button>
+              <button
+                type="button"
+                class="oide-btn"
+                onClick={() => navigateToRoute({ kind: "home" }, "push")}
+              >
+                Zur Startseite
+              </button>
+            </div>
+          </section>
+        ) : (
+          <WorkshopSkeleton labelDe="Prüfung wird geladen…" />
+        )}
+      </div>
+    );
+  }
+
   if (showHomeStartView) {
     return (
       <>
@@ -6873,7 +7238,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           schoolLogin={schoolLogin}
           signInStatus={signInStatus}
           pendingRouteNotice={routeStatusNotice ?? wipeHandoverNotice}
-          pendingRoutePanel={accountBanner ?? missingAssignmentPanel ?? unusableLinkPanel}
+          pendingRoutePanel={
+            accountBanner ??
+            missingAssignmentPanel ??
+            missingExamPanel ??
+            unusableLinkPanel
+          }
           hasPendingDrafts={hasAnyPendingFreeDraft}
           courses={courses}
           coursesLoading={coursesLoading}
@@ -7017,6 +7387,23 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                   <span style={{ color: "var(--oide-fg-muted)" }}>
                     Zugelassen: Editor, Aufgabe, Glossar (DaZ), ruhige Live-Hilfe · Gesperrt: Üben/Parsons, Partnerarbeit{isNavigationLocked ? ", Startseite" : ""}
                   </span>
+                  {canSubmitActiveExam ? (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                      {examSubmitError !== null ? (
+                        <span role="alert" style={{ color: "var(--oide-danger)" }}>
+                          {examSubmitError}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary oide-btn--compact"
+                        disabled={examSubmitBusy}
+                        onClick={() => setExamSubmitConfirmOpen(true)}
+                      >
+                        {examSubmitBusy ? "Wird abgegeben…" : "Prüfung abgeben"}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
               {accountBanner}
@@ -8071,6 +8458,57 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 onClick={() => handleResetFreeWorkshopDraft(true)}
               >
                 Auf Vorlage zurücksetzen
+              </button>
+            </div>
+          </DialogBox>
+        </div>
+      ) : null}
+
+      {examSubmitConfirmOpen ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={config.id}
+          style={{ zIndex: 95 }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setExamSubmitConfirmOpen(false);
+            }
+          }}
+        >
+          <DialogBox
+            initialFocusRef={examSubmitCancelRef}
+            onEscape={() => setExamSubmitConfirmOpen(false)}
+            class="oide-modal"
+            role="alertdialog"
+            aria-labelledby="oide-exam-submit-title"
+            aria-describedby="oide-exam-submit-desc"
+          >
+            <h2 id="oide-exam-submit-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+              Prüfung jetzt verbindlich abgeben?
+            </h2>
+            <p
+              id="oide-exam-submit-desc"
+              style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+            >
+              Deine aktuellen Änderungen werden gespeichert und dein Arbeitsstand danach verbindlich versiegelt. Du kannst nach der Abgabe nichts mehr ändern.
+            </p>
+            <div class="oide-modal-actions">
+              <button
+                ref={examSubmitCancelRef}
+                type="button"
+                class="oide-btn"
+                onClick={() => setExamSubmitConfirmOpen(false)}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary"
+                disabled={examSubmitBusy}
+                onClick={() => void handleSubmitActiveExam()}
+              >
+                {examSubmitBusy ? "Wird abgegeben…" : "Jetzt verbindlich abgeben"}
               </button>
             </div>
           </DialogBox>

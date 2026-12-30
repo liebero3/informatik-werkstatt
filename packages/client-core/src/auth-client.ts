@@ -485,6 +485,47 @@ export class AuthClient {
     return this.current.principal?.userId === me.principal.userId ? me : null;
   }
 
+  /**
+   * Refreshes the active principal via `GET /api/v2/auth/me` (e.g. to reflect updated
+   * `examLockAttemptId` after entering or submitting an exam). Updates state ONLY if the
+   * same account is still signed in and no logout occurred while the request was in flight.
+   */
+  async refreshMe(): Promise<AuthMeResponse | null> {
+    const { revision } = this;
+    const expectedUserId = this.current.principal?.userId ?? null;
+    if (expectedUserId === null) {
+      return this.fetchMe();
+    }
+    const response = await this.send(
+      () => retryOutage(() => this.requestMe(this.current)),
+      expectedUserId,
+    );
+    if (response.status === 401 || response.status === 403) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new AuthClientError(
+        `Failed to refresh current session (HTTP ${response.status})`,
+        response.status,
+        "fetch_me_failed",
+      );
+    }
+    const me = (await response.json()) as AuthMeResponse;
+    if (
+      !this.hasSignedOutSince(revision) &&
+      this.current.principal !== null &&
+      this.current.principal.userId === expectedUserId &&
+      me.principal.userId === expectedUserId
+    ) {
+      this.change({
+        principal: me.principal,
+        ...(me.csrfToken !== undefined ? { csrfToken: me.csrfToken } : {}),
+      });
+      return me;
+    }
+    return null;
+  }
+
   private requestMe(
     { accessToken }: SignIn,
     signal = AbortSignal.timeout(ANSWER_TIMEOUT_MS),

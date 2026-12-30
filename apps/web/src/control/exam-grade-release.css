@@ -1,0 +1,124 @@
+/* Shared Exam & Grade Release styles (used in both Zone 1 lazy ExamEntryPanel and Zone 2 Cockpit) */
+
+@layer components {
+  .oide-ctrl-subtitle {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--oide-fg-muted);
+    line-height: 1.4;
+  }
+
+  .oide-ctrl-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .oide-ctrl-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .oide-ctrl-input {
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 13.5px;
+    transition:
+      border-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      background-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease);
+  }
+
+  .oide-ctrl-input:hover:not(:disabled) {
+    border-color: var(--oide-border-strong);
+  }
+
+  .oide-ctrl-input:focus {
+    outline: none;
+    border-color: var(--oide-accent);
+    box-shadow: 0 0 0 3px var(--oide-accent-soft);
+  }
+
+  .oide-ctrl-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .oide-ctrl-list-item {
+    padding: 12px 14px;
+    border: 1px solid var(--oide-border);
+    border-radius: 10px;
+    background: var(--oide-surface);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    min-width: 0;
+    transition:
+      border-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease),
+      background-color var(--oide-motion-fast, 140ms) var(--oide-ease-standard, ease);
+  }
+
+  .oide-ctrl-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+    border: 1px solid var(--oide-border);
+    background: var(--oide-surface-subtle);
+    color: var(--oide-fg-muted);
+    white-space: nowrap;
+  }
+
+  .oide-ctrl-badge--accent {
+    background: var(--oide-accent-soft);
+    border-color: transparent;
+    color: var(--oide-accent);
+  }
+
+  .oide-ctrl-badge--success {
+    background: var(--oide-success-soft);
+    border-color: transparent;
+    color: var(--oide-success);
+  }
+
+  .oide-ctrl-badge--warning {
+    background: var(--oide-warning-soft);
+    border-color: var(--oide-warning);
+    color: var(--oide-warning);
+  }
+
+  .oide-exam-confirm-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--oide-warning);
+    background: var(--oide-warning-soft);
+    color: var(--oide-fg);
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+}

@@ -4,6 +4,7 @@ import type { BackendConfig } from "../../config.js";
 import type { DatabaseManager } from "../../db/database-manager.js";
 import { sha256Hex, type SessionService } from "../../auth/session-service.js";
 import { decryptDockSecret } from "../dock-secret.js";
+import { extractLti11LaunchGrading } from "../lti-outcomes.js";
 import {
   isTrueParameter,
   resolveLtiLaunchIdentityAndBindings,
@@ -471,6 +472,10 @@ export function registerLti11Dock(
 
       // Normalize legacy custom_* params to canonical slugs (0 numeric LMS IDs!).
       const assignmentSlug = getParam("custom_assignment_slug");
+      const examSlug =
+        getParam("custom_exam_slug") ||
+        getParam("custom_exam") ||
+        getParam("custom_pruefung");
       const templateSlug =
         getParam("custom_template_slug") || getParam("custom_template");
       const continueFromSlug =
@@ -480,6 +485,10 @@ export function registerLti11Dock(
       const moduleKind =
         getParam("custom_module_kind") || getParam("custom_typ");
       const sharedDevice = isTrueParameter(getParam("custom_shared_device"));
+      const launchGrading = extractLti11LaunchGrading(
+        getParam("lis_outcome_service_url"),
+        getParam("lis_result_sourcedid"),
+      );
 
       const externalUsername = getParam("ext_user_username");
       const displayName = getParam("lis_person_name_full");
@@ -526,6 +535,9 @@ export function registerLti11Dock(
             ...(assignmentSlug !== undefined && assignmentSlug.length > 0
               ? { assignmentSlug }
               : {}),
+            ...(examSlug !== undefined && examSlug.length > 0
+              ? { examSlug }
+              : {}),
             ...(templateSlug !== undefined && templateSlug.length > 0
               ? { templateSlug }
               : {}),
@@ -536,6 +548,7 @@ export function registerLti11Dock(
               ? { moduleKind }
               : {}),
             sharedDevice,
+            launchGrading,
             claimsJson: {
               roles: rawRoles,
               matchedBaseUrl: sigResult.matchedBaseUrl ?? null,

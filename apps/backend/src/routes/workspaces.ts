@@ -72,6 +72,7 @@ const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
   "checking",
   "checked",
   "sent",
+  "error",
   "archived",
 ]);
 
@@ -421,6 +422,7 @@ interface WorkspaceRow {
   showcase_opt_out: number;
   updated_at: string;
   template_slug: string | null;
+  exam_id: number | null;
   exam_attempt_state: string | null;
   assignment_preset: PedagogicalPreset | null;
   instructions_md?: string | null;
@@ -430,6 +432,7 @@ interface WorkspaceRow {
 const WORKSPACE_COLUMNS = `w.id, w.owner_id, w.course_id, w.assignment_id, w.exam_attempt_id,
                 w.kind, w.name, w.is_readonly, w.showcase_opt_out, w.updated_at,
                 t.slug AS template_slug,
+                ea.exam_id AS exam_id,
                 ea.state AS exam_attempt_state,
                 a.preset AS assignment_preset`;
 const WORKSPACE_TABLES = `workspaces w
@@ -599,6 +602,7 @@ function mapWorkspaceSummary(row: WorkspaceRow): WorkspaceSummary {
     ...(row.assignment_id !== null
       ? { assignmentId: String(row.assignment_id) }
       : {}),
+    ...(row.exam_id !== null ? { examId: String(row.exam_id) } : {}),
     ...(row.template_slug !== null ? { templateSlug: row.template_slug } : {}),
     showcaseOptOut: row.showcase_opt_out === 1,
     frozen,
@@ -630,8 +634,10 @@ export function loadWorkspaceDetail(
     const ws = db
       .prepare(
         `SELECT ${WORKSPACE_COLUMNS},
-                a.instructions_md
+                COALESCE(NULLIF(a.instructions_md, ''), exa.instructions_md) AS instructions_md
            FROM ${WORKSPACE_TABLES}
+           LEFT JOIN exams ex ON ex.id = ea.exam_id
+           LEFT JOIN assignments exa ON exa.id = ex.assignment_id
           WHERE w.id = ?`,
       )
       .get(wsId) as unknown as WorkspaceRow | undefined;

@@ -25,6 +25,7 @@ export interface PlatformInput {
   /** Overrides for an LMS that does not use the Moodle addresses. */
   readonly authEndpoint?: string | undefined;
   readonly jwksUri?: string | undefined;
+  readonly tokenEndpoint?: string | undefined;
   /** LTI 1.1 shared secret in plain text. */
   readonly secret?: string | undefined;
   readonly linkAccounts?: boolean | undefined;
@@ -47,6 +48,7 @@ export interface PlatformSummary {
   readonly deploymentId: string;
   readonly authEndpoint: string | undefined;
   readonly jwksUri: string | undefined;
+  readonly tokenEndpoint: string | undefined;
   /**
    * `plaintext`: stored before encryption existed, the next update encrypts it.
    * `unreadable`: stored under a different master key, so launches fail until it is set again.
@@ -124,11 +126,16 @@ function checkBaseUrl(raw: string, config: BackendConfig): string {
 }
 
 /** Addresses that Moodle uses below its base address. */
-function moodleEndpoints(issuer: string): { authEndpoint: string; jwksUri: string } {
+function moodleEndpoints(issuer: string): {
+  authEndpoint: string;
+  jwksUri: string;
+  tokenEndpoint: string;
+} {
   const base = normalizeIssuer(issuer);
   return {
     authEndpoint: `${base}/mod/lti/auth.php`,
     jwksUri: `${base}/mod/lti/certs.php`,
+    tokenEndpoint: `${base}/mod/lti/token.php`,
   };
 }
 
@@ -190,6 +197,7 @@ function toSummary(row: PlatformRow, config: BackendConfig): PlatformSummary {
     deploymentId: row.deployment_id,
     authEndpoint: endpoint("authEndpoint"),
     jwksUri: endpoint("jwksUri"),
+    tokenEndpoint: endpoint("tokenEndpoint"),
     secretState,
     linkAccounts: row.trusted_federation === 1,
     enabled: row.enabled === 1,
@@ -412,7 +420,7 @@ export class LtiPlatformStore {
         // An address the operator has set stays; only the ones derived from the old address move.
         const derived = moodleEndpoints(issuer);
         const previous = moodleEndpoints(current?.issuer ?? issuer);
-        for (const key of ["authEndpoint", "jwksUri"] as const) {
+        for (const key of ["authEndpoint", "jwksUri", "tokenEndpoint"] as const) {
           const stored = platformConfig[key];
           if (typeof stored !== "string" || normalizeIssuer(stored) === previous[key]) {
             platformConfig[key] = derived[key];
@@ -430,6 +438,13 @@ export class LtiPlatformStore {
         platformConfig["jwksUri"] = checkUrl(
           "Die Schlüsseladresse (--jwks-url)",
           input.jwksUri,
+          this.config,
+        ).href;
+      }
+      if (input.tokenEndpoint !== undefined) {
+        platformConfig["tokenEndpoint"] = checkUrl(
+          "Die Token-Adresse (--token-url)",
+          input.tokenEndpoint,
           this.config,
         ).href;
       }

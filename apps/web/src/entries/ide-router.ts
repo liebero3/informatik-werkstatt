@@ -2,6 +2,8 @@ import type { ModuleKind } from "@oide/contracts";
 
 export type CollabQueryHint = "help" | "join";
 
+export type ExamRouteMode = "entry" | "control";
+
 export type IdeRoute =
   | { readonly kind: "home" }
   | { readonly kind: "workshop"; readonly moduleKind: ModuleKind }
@@ -14,6 +16,11 @@ export type IdeRoute =
       readonly kind: "assignment";
       readonly courseSlug: string;
       readonly assignmentSlug: string;
+    }
+  | {
+      readonly kind: "exam";
+      readonly examId: string;
+      readonly mode: ExamRouteMode;
     };
 
 export const WORKSHOP_MODULE_KINDS: readonly ModuleKind[] = [
@@ -296,6 +303,20 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
     return { kind: "home" };
   }
 
+  if (head === "pruefung" && (decodedSegments.length === 2 || decodedSegments.length === 3)) {
+    const examId = decodedSegments[1]!;
+    if (/^[1-9]\d{0,15}$/.test(examId)) {
+      if (decodedSegments.length === 2) {
+        return { kind: "exam", examId, mode: "entry" };
+      }
+      const sub = decodedSegments[2]!.toLowerCase();
+      if (sub === "steuerung") {
+        return { kind: "exam", examId, mode: "control" };
+      }
+    }
+    return { kind: "home" };
+  }
+
   if (head === "kurs") {
     const rest = decodedSegments.slice(1);
     const sepIdx = rest.indexOf("aufgabe");
@@ -336,6 +357,10 @@ export function formatIdeRoute(route: IdeRoute): string {
     }
     case "assignment":
       return `/app/kurs/${encodeURIComponent(route.courseSlug)}/${encodeURIComponent(route.assignmentSlug)}`;
+    case "exam":
+      return route.mode === "control"
+        ? `/app/pruefung/${encodeURIComponent(route.examId)}/steuerung`
+        : `/app/pruefung/${encodeURIComponent(route.examId)}`;
   }
 }
 
@@ -362,6 +387,12 @@ export function ideRoutesEqual(a: IdeRoute, b: IdeRoute): boolean {
         b.kind === "assignment" &&
         a.courseSlug === b.courseSlug &&
         a.assignmentSlug === b.assignmentSlug
+      );
+    case "exam":
+      return (
+        b.kind === "exam" &&
+        a.examId === b.examId &&
+        a.mode === b.mode
       );
   }
 }

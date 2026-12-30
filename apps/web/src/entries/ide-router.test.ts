@@ -154,5 +154,41 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
         { kind: "assignment", courseSlug: "a/b", assignmentSlug: "c/d" },
       ),
     ).toBe(true);
+    expect(
+      ideRoutesEqual(
+        { kind: "exam", examId: "7", mode: "entry" },
+        { kind: "exam", examId: "7", mode: "entry" },
+      ),
+    ).toBe(true);
+    expect(
+      ideRoutesEqual(
+        { kind: "exam", examId: "7", mode: "entry" },
+        { kind: "exam", examId: "7", mode: "control" },
+      ),
+    ).toBe(false);
+  });
+
+  it("parses and formats exam entry and teacher control routes", () => {
+    const entryRoute: IdeRoute = { kind: "exam", examId: "42", mode: "entry" };
+    expect(formatIdeRoute(entryRoute)).toBe("/app/pruefung/42");
+    expect(parseIdeRoute("/app/pruefung/42")).toEqual(entryRoute);
+
+    const controlRoute: IdeRoute = {
+      kind: "exam",
+      examId: "42",
+      mode: "control",
+    };
+    expect(formatIdeRoute(controlRoute)).toBe("/app/pruefung/42/steuerung");
+    expect(parseIdeRoute("/app/pruefung/42/steuerung")).toEqual(controlRoute);
+
+    // Invalid exam ids or unknown subpaths fall back safely to home
+    expect(parseIdeRoute("/app/pruefung/0")).toEqual({ kind: "home" });
+    expect(parseIdeRoute("/app/pruefung/abc")).toEqual({ kind: "home" });
+    expect(parseIdeRoute("/app/pruefung/42/control")).toEqual({ kind: "home" });
+    expect(parseIdeRoute("/app/pruefung/42/unknown")).toEqual({ kind: "home" });
+    expect(sanitizeAppReturnPath("/app/pruefung/42")).toBe("/app/pruefung/42");
+    expect(sanitizeAppReturnPath("/app/pruefung/42/steuerung")).toBe(
+      "/app/pruefung/42/steuerung",
+    );
   });
 });

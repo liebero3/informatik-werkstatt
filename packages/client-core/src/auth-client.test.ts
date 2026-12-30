@@ -680,4 +680,106 @@ describe("AuthClient", () => {
       client.signIn(client.redeemOneTimeCode("bad_code_1234567890")),
     ).rejects.toBeInstanceOf(AuthClientError);
   });
+
+  describe("refreshMe()", () => {
+    it("updates examLockAttemptId on exam entry and clears it after submission, notifying subscribers", async () => {
+      let currentPrincipal: Principal = { ...SAMPLE_PRINCIPAL };
+      const fetchMock = vi.fn<FetchLike>(async () =>
+        Response.json({
+          principal: currentPrincipal,
+          protocolVersion: 1,
+          serverTime: "2026-12-29T10:00:00.000Z",
+          csrfToken: "csrf_1",
+        } satisfies AuthMeResponse),
+      );
+
+      const client = new AuthClient({
+        fetch: fetchMock,
+        initialAccessToken: "oides_exam_bearer_token_1234",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+
+      const observedLocks: Array<string | undefined> = [];
+      client.onAuthChange((state) => {
+        observedLocks.push(state.principal?.examLockAttemptId);
+      });
+
+      // Server locks session on exam entry.
+      currentPrincipal = { ...SAMPLE_PRINCIPAL, examLockAttemptId: "99" };
+
+      // Regular fetchMe() keeps existing principal untouched, while refreshMe() applies the update.
+      await client.fetchMe();
+      expect(client.getPrincipal()?.examLockAttemptId).toBeUndefined();
+
+      const afterEnter = await client.refreshMe();
+      expect(afterEnter?.principal.examLockAttemptId).toBe("99");
+      expect(client.getPrincipal()?.examLockAttemptId).toBe("99");
+
+      // Server clears examLockAttemptId on exam submission.
+      currentPrincipal = { ...SAMPLE_PRINCIPAL };
+      const afterSubmit = await client.refreshMe();
+      expect(afterSubmit?.principal.examLockAttemptId).toBeUndefined();
+      expect(client.getPrincipal()?.examLockAttemptId).toBeUndefined();
+
+      expect(observedLocks).toEqual(["99", undefined]);
+    });
+
+    it("ignores an in-flight refreshMe response if logout occurs meanwhile or another userId answers", async () => {
+      let releaseRefresh = () => {};
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      let serverUserId = SAMPLE_PRINCIPAL.userId;
+
+      const fetchMock = vi.fn<FetchLike>(async (url) => {
+        if (String(url).endsWith("/auth/logout")) {
+          return new Response(null, { status: 204 });
+        }
+        await refreshGate;
+        return Response.json({
+          principal: {
+            ...SAMPLE_PRINCIPAL,
+            userId: serverUserId,
+            examLockAttemptId: "77",
+          },
+          protocolVersion: 1,
+          serverTime: "2026-12-29T10:00:00.000Z",
+        } satisfies AuthMeResponse);
+      });
+
+      const client = new AuthClient({
+        fetch: fetchMock,
+        initialAccessToken: "oides_exam_bearer_token_5678",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+
+      const inFlight = client.refreshMe();
+      await client.logout();
+      releaseRefresh();
+
+      expect(await inFlight).toBeNull();
+      expect(client.getState().status).toBe("anonymous");
+      expect(client.getPrincipal()).toBeNull();
+
+      // Different userId in /auth/me must never overwrite the signed-in principal.
+      const otherClient = new AuthClient({
+        fetch: async () =>
+          Response.json({
+            principal: {
+              ...SAMPLE_PRINCIPAL,
+              userId: "usr_999",
+              examLockAttemptId: "88",
+            },
+            protocolVersion: 1,
+            serverTime: "2026-12-29T10:00:00.000Z",
+          } satisfies AuthMeResponse),
+        initialAccessToken: "oides_exam_bearer_token_9012",
+        initialPrincipal: SAMPLE_PRINCIPAL,
+      });
+      serverUserId = "usr_999";
+      expect(await otherClient.refreshMe()).toBeNull();
+      expect(otherClient.getPrincipal()?.userId).toBe(SAMPLE_PRINCIPAL.userId);
+      expect(otherClient.getPrincipal()?.examLockAttemptId).toBeUndefined();
+    });
+  });
 });
