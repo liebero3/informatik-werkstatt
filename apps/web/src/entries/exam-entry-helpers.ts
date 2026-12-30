@@ -73,6 +73,25 @@ export function canSubmitStartCode(
   return !busy && examState === "running" && rawCode.trim().length > 0;
 }
 
+/**
+ * Selects strictly the signed-in user's own attempt from `exam.attempts`.
+ * Never falls back to `attempts[0]`, because staff/proctors receive the whole class's
+ * attempts from `GET /api/v2/exams/:examId`.
+ */
+export function findOwnExamAttempt<T extends { readonly userId: string }>(
+  attempts: readonly T[],
+  currentUserId: string | null | undefined,
+): T | undefined {
+  if (
+    currentUserId === null ||
+    currentUserId === undefined ||
+    currentUserId.length === 0
+  ) {
+    return undefined;
+  }
+  return attempts.find((attempt) => attempt.userId === currentUserId);
+}
+
 export const SUBMITTED_EXAM_ATTEMPT_STATES: ReadonlySet<string> = new Set([
   "submitted",
   "frozen",

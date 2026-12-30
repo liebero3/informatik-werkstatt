@@ -9,6 +9,7 @@ import {
   isAttemptGradable,
   parseExamScoreInputs,
   reconcileScoreDrafts,
+  scheduleBoundedPendingSync,
   type ExamAttemptDetail,
   type ExamDetailResponse,
   type GradeStatusTone,
@@ -77,6 +78,8 @@ export function ExamGradeReleaseSection({
   const defaultMaxPointsRef = useRef<string>("20");
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
   const onRefreshDetailRef = useRef(onRefreshDetail);
   onRefreshDetailRef.current = onRefreshDetail;
   const pendingRefreshIdsRef = useRef<ReadonlySet<string> | undefined>(undefined);
@@ -85,7 +88,7 @@ export function ExamGradeReleaseSection({
   const detail = externalDetail ?? loadedDetail;
 
   const loadDetail = useCallback(
-    async (refreshAttemptIds?: ReadonlySet<string>) => {
+    async (refreshAttemptIds?: ReadonlySet<string>): Promise<ExamDetailResponse | null> => {
       const seq = ++loadSeqRef.current;
       setLoading(true);
       try {
@@ -102,7 +105,7 @@ export function ExamGradeReleaseSection({
         }
         const next = (await res.json()) as ExamDetailResponse;
         if (seq !== loadSeqRef.current) {
-          return;
+          return null;
         }
         setLoadedDetail(next);
         setDrafts((prev) =>
@@ -113,6 +116,7 @@ export function ExamGradeReleaseSection({
             refreshAttemptIds,
           ),
         );
+        return next;
       } catch (err: unknown) {
         if (seq === loadSeqRef.current) {
           onErrorRef.current(
@@ -121,6 +125,7 @@ export function ExamGradeReleaseSection({
               : "Prüfungsdetails konnten nicht geladen werden.",
           );
         }
+        return null;
       } finally {
         if (seq === loadSeqRef.current) {
           setLoading(false);
@@ -131,16 +136,21 @@ export function ExamGradeReleaseSection({
   );
 
   const refreshDetail = useCallback(
-    async (refreshAttemptIds?: ReadonlySet<string>) => {
+    async (refreshAttemptIds?: ReadonlySet<string>): Promise<ExamDetailResponse | null> => {
       if (onRefreshDetailRef.current !== undefined) {
         pendingRefreshIdsRef.current = refreshAttemptIds;
         await onRefreshDetailRef.current();
-        return;
+        return null;
       }
-      await loadDetail(refreshAttemptIds);
+      return loadDetail(refreshAttemptIds);
     },
     [loadDetail],
   );
+
+  const handleManualRefresh = useCallback(async () => {
+    await refreshDetail();
+    onChangedRef.current?.();
+  }, [refreshDetail]);
 
   useEffect(() => {
     defaultMaxPointsRef.current = "20";
@@ -171,6 +181,23 @@ export function ExamGradeReleaseSection({
     }
     void loadDetail();
   }, [examState, isExternallyControlled, loadDetail]);
+
+  const hasPendingDeliveries = (detail?.ltiSummary?.pendingCount ?? 0) > 0;
+  useEffect(() => {
+    if (!hasPendingDeliveries) {
+      return;
+    }
+    return scheduleBoundedPendingSync({
+      onTick: async () => {
+        const nextDetail = await refreshDetail();
+        onChangedRef.current?.();
+        if (nextDetail !== null) {
+          return (nextDetail.ltiSummary?.pendingCount ?? 0) > 0;
+        }
+        return true;
+      },
+    });
+  }, [examId, hasPendingDeliveries, refreshDetail]);
 
   const updateDraft = (
     attempt: ExamAttemptDetail,
@@ -420,7 +447,7 @@ export function ExamGradeReleaseSection({
             type="button"
             class="oide-btn"
             disabled={loading || busyKey !== null}
-            onClick={() => void refreshDetail()}
+            onClick={() => void handleManualRefresh()}
           >
             Status aktualisieren
           </button>

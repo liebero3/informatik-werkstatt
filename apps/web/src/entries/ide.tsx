@@ -7069,6 +7069,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           <ExamEntryPanelComp
             examId={route.examId}
             mode={route.mode}
+            currentUserId={principal?.userId ?? null}
             apiFetch={apiFetch}
             onEnteredExam={async (enteredExamId, workspaceId) => {
               setActiveExamId(enteredExamId);
@@ -7078,6 +7079,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             }}
             onOpenWorkspace={(workspaceId) =>
               navigateToRoute({ kind: "workspace", workspaceId }, "push")
+            }
+            onOpenControl={() =>
+              navigateToRoute(
+                { kind: "exam", examId: route.examId, mode: "control" },
+                "push",
+              )
             }
             onGoHome={() => navigateToRoute({ kind: "home" }, "push")}
           />

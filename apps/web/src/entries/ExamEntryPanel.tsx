@@ -8,6 +8,7 @@ import {
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
+  findOwnExamAttempt,
   resolveLearnerExamEntryView,
 } from "./exam-entry-helpers.js";
 import {
@@ -20,9 +21,11 @@ import { ExamGradeReleaseSection } from "../control/ExamGradeReleaseSection.js";
 export interface ExamEntryPanelProps {
   readonly examId: string;
   readonly mode: "entry" | "control";
+  readonly currentUserId: string | null;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onEnteredExam: (examId: string, workspaceId: string) => Promise<void> | void;
   readonly onOpenWorkspace: (workspaceId: string) => void;
+  readonly onOpenControl?: () => void;
   readonly onGoHome: () => void;
 }
 
@@ -55,9 +58,11 @@ const NEXT_STATE_ACTIONS: Readonly<
 export function ExamEntryPanel({
   examId,
   mode,
+  currentUserId,
   apiFetch,
   onEnteredExam,
   onOpenWorkspace,
+  onOpenControl,
   onGoHome,
 }: ExamEntryPanelProps) {
   const [exam, setExam] = useState<ExamDetailResponse | null>(null);
@@ -241,9 +246,8 @@ export function ExamEntryPanel({
   }
 
   const stateMeta = describeExamStateDe(exam.state);
-  const isStaffView =
-    mode === "control" &&
-    (exam.canManage === true || exam.startCode !== undefined);
+  const isStaff = exam.canManage === true || exam.startCode !== undefined;
+  const isStaffView = mode === "control" && isStaff;
 
   if (isStaffView) {
     const actions = NEXT_STATE_ACTIONS[exam.state] ?? [];
@@ -403,7 +407,8 @@ export function ExamEntryPanel({
   }
 
   // Learner exam entry / start-code screen.
-  const ownAttempt = exam.attempts[0];
+  // Always match strictly by currentUserId so staff/proctors never see a student's attempt as theirs.
+  const ownAttempt = findOwnExamAttempt(exam.attempts, currentUserId);
   const learnerView = resolveLearnerExamEntryView(exam.state, ownAttempt);
 
   return (
@@ -422,6 +427,31 @@ export function ExamEntryPanel({
         gap: "16px",
       }}
     >
+      {isStaff && onOpenControl !== undefined ? (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "10px",
+            flexWrap: "wrap",
+            padding: "10px 12px",
+            borderRadius: "var(--oide-radius-md)",
+            border: "1px solid var(--oide-border-strong)",
+            background: "var(--oide-surface)",
+            fontSize: "13.5px",
+          }}
+        >
+          <span>Du siehst die Prüflingsansicht dieser Prüfung.</span>
+          <button
+            type="button"
+            class="oide-btn oide-btn--primary"
+            onClick={onOpenControl}
+          >
+            Zur Prüfungssteuerung
+          </button>
+        </div>
+      ) : null}
       <div>
         <div
           style={{

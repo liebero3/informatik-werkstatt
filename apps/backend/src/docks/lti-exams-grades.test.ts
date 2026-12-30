@@ -190,7 +190,6 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         next: fragment.get("next"),
         courseId: fragment.get("course")!,
         examId: fragment.get("exam"),
-        examView: fragment.get("examView"),
         userId: session.principal.userId,
         schoolRole: session.principal.schoolRole,
         accessToken: session.accessToken,
@@ -461,7 +460,7 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         custom: { exam_slug: "q1/klausur-1" },
       });
       expect(teacherExamLaunch.examId).toBe(exam.id);
-      expect(teacherExamLaunch.examView).toBe("control");
+      expect(teacherExamLaunch.fragment.get("examView")).toBeNull();
       expect(teacherExamLaunch.next).toBe(`/app/pruefung/${exam.id}/steuerung`);
 
       // Teacher starts the exam.
@@ -492,7 +491,7 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         sourcedId: s1SourcedId,
       });
       expect(s1.examId).toBe(exam.id);
-      expect(s1.examView).toBe("entry");
+      expect(s1.fragment.get("examView")).toBeNull();
       expect(s1.next).toBe(`/app/pruefung/${exam.id}`);
 
       const s2 = await launchLti11({
@@ -2970,6 +2969,67 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
       await vi.waitFor(() => {
         expect(deliveredSourcedIds).toEqual(["src-wakeup-1", "src-wakeup-2"]);
       });
+    });
+
+    it("routes assigned exam proctors in proctor_user_ids_json to /steuerung while ordinary learners land on /app/pruefung/:examId", async () => {
+      const { backend, launchLti11 } = await createHarness();
+
+      const teacher = await launchLti11({
+        user: "teacher-proctor-route",
+        role: "Instructor",
+      });
+      const proctorInit = await launchLti11({
+        user: "proctor-user-1",
+        role: "Learner",
+      });
+      const plainStudentInit = await launchLti11({
+        user: "plain-student-1",
+        role: "Learner",
+      });
+
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Aufsichts-Routing Test",
+          examSlug: "q1/proctor-route",
+          moduleKind: "python",
+          examMode: "klausur",
+          durationMinutes: 45,
+          startCode: "9876",
+        },
+      });
+      expect(created.statusCode).toBe(201);
+      const examId = created.json<{ id: string }>().id;
+
+      // Register proctorInit user as an assigned proctor (without course-manager role).
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          "UPDATE exams SET proctor_user_ids_json = ? WHERE id = ?",
+        ).run(JSON.stringify([Number(proctorInit.userId)]), Number(examId));
+      }, "test:assign-proctor");
+
+      const proctorLaunch = await launchLti11({
+        user: "proctor-user-1",
+        role: "Learner",
+        resourceLinkId: "rl-proctor-route",
+        custom: { exam_slug: "q1/proctor-route" },
+      });
+      expect(proctorLaunch.examId).toBe(examId);
+      expect(proctorLaunch.next).toBe(`/app/pruefung/${examId}/steuerung`);
+      expect(proctorLaunch.fragment.get("examView")).toBeNull();
+
+      const studentLaunch = await launchLti11({
+        user: "plain-student-1",
+        role: "Learner",
+        resourceLinkId: "rl-proctor-route",
+        custom: { exam_slug: "q1/proctor-route" },
+      });
+      expect(studentLaunch.examId).toBe(examId);
+      expect(studentLaunch.next).toBe(`/app/pruefung/${examId}`);
+      expect(studentLaunch.fragment.get("examView")).toBeNull();
+      expect(plainStudentInit.userId).toBe(studentLaunch.userId);
     });
   });
 });

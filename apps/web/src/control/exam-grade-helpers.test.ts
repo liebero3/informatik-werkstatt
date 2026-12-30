@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   EMPTY_EXAM_LTI_SUMMARY,
+  PENDING_OUTBOX_POLL_DELAYS_MS,
   describeAttemptGradeStatusDe,
   describeExamAttemptStateDe,
   formatExamScoreDe,
@@ -9,6 +10,7 @@ import {
   isAttemptGradable,
   parseExamScoreInputs,
   reconcileScoreDrafts,
+  scheduleBoundedPendingSync,
   type ExamAttemptDetail,
   type ScoreDraft,
 } from "./exam-grade-helpers.js";
@@ -46,9 +48,14 @@ describe("exam-grade-helpers", () => {
     expect(parseExamScoreInputs("abc", "20").ok).toBe(false);
   });
 
-  it("formats scores and canonical Moodle parameters", () => {
+  it("formats scores and canonical Moodle parameters without trailing commas", () => {
     expect(formatExamScoreDe(17.5, 20)).toBe("17,5 / 20");
+    expect(formatExamScoreDe(17.25, 20)).toBe("17,25 / 20");
+    expect(formatExamScoreDe(10.1, 20)).toBe("10,1 / 20");
     expect(formatExamScoreDe(20, 20)).toBe("20 / 20");
+    expect(formatExamScoreDe(10.001, 20)).toBe("10 / 20");
+    expect(formatExamScoreDe(17.999, 20)).toBe("18 / 20");
+    expect(formatExamScoreDe(0.001, 20)).toBe("0 / 20");
     expect(formatExamScoreDe(undefined, 20)).toBe("—");
 
     expect(formatMoodleExamParam({ examSlug: "q1/klausur-1" })).toBe(
@@ -221,5 +228,51 @@ describe("exam-grade-helpers", () => {
     expect(isAttemptGradable("writing", "collecting")).toBe(true);
     expect(isAttemptGradable("writing", "closed")).toBe(true);
     expect(describeExamAttemptStateDe("sent")).toBe("Gesendet");
+  });
+
+  describe("scheduleBoundedPendingSync", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("stops early once pending deliveries settle and never polls past the bounded schedule", async () => {
+      vi.useFakeTimers();
+
+      // Case 1: settles on tick 1 -> tick 2 & 3 never run.
+      let ticksSettled = 0;
+      const stopSettled = scheduleBoundedPendingSync({
+        onTick: async () => {
+          ticksSettled += 1;
+          return false;
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ticksSettled).toBe(1);
+      stopSettled();
+
+      // Case 2: stays pending -> runs strictly PENDING_OUTBOX_POLL_DELAYS_MS.length times, never forever.
+      let ticksBounded = 0;
+      const stopBounded = scheduleBoundedPendingSync({
+        onTick: async () => {
+          ticksBounded += 1;
+          return true;
+        },
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ticksBounded).toBe(PENDING_OUTBOX_POLL_DELAYS_MS.length);
+      stopBounded();
+
+      // Case 3: cleanup before first timer fires cancels all work.
+      let ticksCancelled = 0;
+      const stopCancelled = scheduleBoundedPendingSync({
+        onTick: async () => {
+          ticksCancelled += 1;
+          return true;
+        },
+      });
+      stopCancelled();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ticksCancelled).toBe(0);
+    });
   });
 });

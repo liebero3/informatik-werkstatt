@@ -225,7 +225,9 @@ export function formatExamScoreDe(
     return "—";
   }
   const fmt = (n: number) =>
-    Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, "").replace(".", ",");
+    Number.isInteger(n)
+      ? String(n)
+      : n.toFixed(2).replace(/\.?0+$/, "").replace(".", ",");
   return `${fmt(points)} / ${fmt(pointsMax)}`;
 }
 
@@ -393,4 +395,57 @@ export function describeExamAttemptStateDe(state: string): string {
     default:
       return state;
   }
+}
+
+export const PENDING_OUTBOX_POLL_DELAYS_MS: readonly number[] = [
+  800,
+  2_000,
+  4_000,
+];
+
+/**
+ * Runs a small, strictly bounded sequence of follow-up sync ticks while LMS grade
+ * deliveries are still `pending`/`sending`, stopping early as soon as `onTick` returns
+ * `false` or the returned cleanup function is called.
+ */
+export function scheduleBoundedPendingSync(params: {
+  readonly delaysMs?: readonly number[];
+  readonly onTick: () => Promise<boolean> | boolean;
+}): () => void {
+  const delays = params.delaysMs ?? PENDING_OUTBOX_POLL_DELAYS_MS;
+  let cancelled = false;
+  let timer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let index = 0;
+
+  const armNext = () => {
+    if (cancelled || index >= delays.length) {
+      return;
+    }
+    const delay = delays[index]!;
+    index += 1;
+    timer = globalThis.setTimeout(() => {
+      timer = null;
+      if (cancelled) {
+        return;
+      }
+      void Promise.resolve(params.onTick())
+        .then((stillPending) => {
+          if (!cancelled && stillPending) {
+            armNext();
+          }
+        })
+        .catch(() => {
+          // Stop bounded retries cleanly on transient errors; manual refresh stays available.
+        });
+    }, delay);
+  };
+
+  armNext();
+  return () => {
+    cancelled = true;
+    if (timer !== null) {
+      globalThis.clearTimeout(timer);
+      timer = null;
+    }
+  };
 }

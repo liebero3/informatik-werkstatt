@@ -101,16 +101,6 @@ export interface LmsGradeOutboxWorkerOptions {
   readonly pollIntervalMs?: number;
   /** Whether `scheduleImmediateDrain()` triggers an asynchronous drain. @default true */
   readonly autoDrain?: boolean;
-  /** Max delivery attempts before marking `failed_permanent`. @default 6 */
-  readonly maxAttempts?: number;
-  /** Initial retry backoff in ms after attempt 1 fails. @default 30000 */
-  readonly baseBackoffMs?: number;
-  /** Maximum retry backoff cap in ms. @default 1800000 */
-  readonly maxBackoffMs?: number;
-  /** Lease duration in ms for recovering rows stuck in `sending`. @default 300000 */
-  readonly staleSendingLeaseMs?: number;
-  /** Max rows processed per drain batch. @default 20 */
-  readonly batchSize?: number;
   readonly log?: OutboxLogger;
 }
 
@@ -882,11 +872,6 @@ export class LmsGradeOutboxWorker {
   private readonly fetchImpl: typeof fetch;
   private readonly pollIntervalMs: number;
   private readonly autoDrain: boolean;
-  private readonly maxAttempts: number;
-  private readonly baseBackoffMs: number;
-  private readonly maxBackoffMs: number;
-  private readonly staleSendingLeaseMs: number;
-  private readonly batchSize: number;
   private readonly log: OutboxLogger | undefined;
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -901,20 +886,6 @@ export class LmsGradeOutboxWorker {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.autoDrain = options.autoDrain ?? true;
-    this.maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
-    this.baseBackoffMs = Math.max(
-      1,
-      options.baseBackoffMs ?? DEFAULT_BASE_BACKOFF_MS,
-    );
-    this.maxBackoffMs = Math.max(
-      this.baseBackoffMs,
-      options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS,
-    );
-    this.staleSendingLeaseMs = Math.max(
-      1_000,
-      options.staleSendingLeaseMs ?? DEFAULT_STALE_SENDING_LEASE_MS,
-    );
-    this.batchSize = Math.max(1, options.batchSize ?? DEFAULT_BATCH_SIZE);
     this.log = options.log;
   }
 
@@ -985,7 +956,7 @@ export class LmsGradeOutboxWorker {
    */
   computeBackoffMs(attemptNumber: number): number {
     const exponent = Math.max(0, attemptNumber - 1);
-    return Math.min(this.maxBackoffMs, this.baseBackoffMs * 2 ** exponent);
+    return Math.min(DEFAULT_MAX_BACKOFF_MS, DEFAULT_BASE_BACKOFF_MS * 2 ** exponent);
   }
 
   /**
@@ -1025,7 +996,7 @@ export class LmsGradeOutboxWorker {
   private claimDueRows(nowMs: number): ClaimedOutboxRow[] {
     const nowIso = new Date(nowMs).toISOString();
     const leaseUntilIso = new Date(
-      nowMs + this.staleSendingLeaseMs,
+      nowMs + DEFAULT_STALE_SENDING_LEASE_MS,
     ).toISOString();
 
     return this.dbManager.writeTx((db) => {
@@ -1045,7 +1016,7 @@ export class LmsGradeOutboxWorker {
             ORDER BY o.next_retry_at ASC, o.id ASC
             LIMIT ?`,
         )
-        .all(nowIso, nowIso, this.batchSize) as Array<{
+        .all(nowIso, nowIso, DEFAULT_BATCH_SIZE) as Array<{
         id: number;
         binding_id: number;
         exam_attempt_id: number | null;
@@ -1221,7 +1192,7 @@ export class LmsGradeOutboxWorker {
     const startedWallMs = Date.now();
     const currentNowMs = () => baseNowMs + Math.max(0, Date.now() - startedWallMs);
     const claimedRows = this.claimDueRows(baseNowMs);
-    if (claimedRows.length >= this.batchSize && this.autoDrain && !this.stopped) {
+    if (claimedRows.length >= DEFAULT_BATCH_SIZE && this.autoDrain && !this.stopped) {
       this.pendingImmediateDrain = true;
     }
     let sent = 0;
@@ -1279,7 +1250,7 @@ export class LmsGradeOutboxWorker {
           }
         }, "outbox:mark-sent");
         sent += 1;
-      } else if (result.retryable && claimed.attempts < this.maxAttempts) {
+      } else if (result.retryable && claimed.attempts < DEFAULT_MAX_ATTEMPTS) {
         const backoffMs = this.computeBackoffMs(claimed.attempts);
         const nextRetryIso = new Date(doneNowMs + backoffMs).toISOString();
         this.dbManager.writeTx((db) => {

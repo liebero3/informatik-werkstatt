@@ -5,6 +5,7 @@ import {
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
+  findOwnExamAttempt,
   flushAndSubmitExam,
   loadExamPanelModule,
   parseMissingExamLink,
@@ -239,5 +240,26 @@ describe("exam-entry-helpers", () => {
         },
       }),
     ).toBe(false);
+  });
+
+  it("matches only the signed-in user's own attempt and never picks another student's attempt for staff/proctors", () => {
+    const classAttempts = [
+      { attemptId: "1", userId: "101", state: "writing", workspaceId: "501" },
+      { attemptId: "2", userId: "102", state: "submitted", workspaceId: "502" },
+    ];
+
+    // Teacher or proctor viewing entry mode has no attempt of their own -> must NOT see student 101's attempt!
+    expect(findOwnExamAttempt(classAttempts, "999")).toBeUndefined();
+    expect(findOwnExamAttempt(classAttempts, null)).toBeUndefined();
+    expect(findOwnExamAttempt(classAttempts, "")).toBeUndefined();
+
+    // Matching learner receives strictly their own attempt.
+    expect(findOwnExamAttempt(classAttempts, "102")).toEqual(classAttempts[1]);
+    expect(
+      resolveLearnerExamEntryView(
+        "running",
+        findOwnExamAttempt(classAttempts, "999"),
+      ),
+    ).toBe("enter_start_code");
   });
 });

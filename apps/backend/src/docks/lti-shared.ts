@@ -1098,6 +1098,29 @@ export function resolveLtiLaunchIdentityAndBindings(
     resolved.courseId,
     schoolId,
   );
+  const isExamProctor =
+    resolved.examId !== null &&
+    !managesCourse &&
+    dbManager.read((db) => {
+      const row = db
+        .prepare("SELECT school_id, proctor_user_ids_json FROM exams WHERE id = ?")
+        .get(resolved.examId) as
+        | { school_id: number; proctor_user_ids_json: string }
+        | undefined;
+      if (row === undefined || row.school_id !== user.school_id) {
+        return false;
+      }
+      try {
+        const proctors = JSON.parse(row.proctor_user_ids_json) as unknown[];
+        return (
+          proctors.includes(resolved.userId) ||
+          proctors.includes(String(resolved.userId))
+        );
+      } catch {
+        return false;
+      }
+    });
+  const opensExamControl = managesCourse || isExamProctor;
 
   // 5. Mint 30-second one-time handoff code (Safari-ITP safe: zero third-party cookies!).
   const { code } = sessionService.createExchangeCode({
@@ -1119,7 +1142,6 @@ export function resolveLtiLaunchIdentityAndBindings(
   }
   if (resolved.examId !== null) {
     fragmentParts.push(`exam=${encodeURIComponent(String(resolved.examId))}`);
-    fragmentParts.push(`examView=${managesCourse ? "control" : "entry"}`);
   }
   if (resolved.lookupSlug !== null && resolved.missingExamSlug === null) {
     fragmentParts.push(`slug=${encodeURIComponent(resolved.lookupSlug)}`);
@@ -1141,7 +1163,7 @@ export function resolveLtiLaunchIdentityAndBindings(
   }
 
   if (resolved.examId !== null) {
-    const next = managesCourse
+    const next = opensExamControl
       ? `/app/pruefung/${resolved.examId}/steuerung`
       : `/app/pruefung/${resolved.examId}`;
     fragmentParts.push(`next=${encodeURIComponent(next)}`);
