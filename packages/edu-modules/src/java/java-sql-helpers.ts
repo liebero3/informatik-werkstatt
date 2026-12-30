@@ -343,3 +343,18 @@ export function readForSession<T>(
 ): T {
   return scoped.sessionKey === currentSessionKey ? scoped.value : fallback;
 }
+
+export interface JavaDatabasePanelBusyState {
+  readonly dbBusy: boolean;
+  readonly debugDbLoading: boolean;
+  readonly isRunning: boolean;
+}
+
+/**
+ * Combines the independent worker DB busy flag, lazy debugger SQLite load flag,
+ * and active Java execution flag so an async debug DB load can never prematurely
+ * clear `dbBusy` of an in-flight worker DB request.
+ */
+export function isJavaDatabasePanelBusy(state: JavaDatabasePanelBusyState): boolean {
+  return state.dbBusy || state.debugDbLoading || state.isRunning;
+}

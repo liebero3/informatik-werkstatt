@@ -421,6 +421,129 @@ describe("Server Grader Java + SQL Live DatabaseConnector & Security Invariants 
     expect(plainGrade.statusCode).toBe(200);
     expect((plainGrade.json() as { passed: boolean }).passed).toBe(true);
 
+    // Verify GET /api/v2/workspaces/:wsId exposes assignment config_json DB fields 1:1
+    // (and leaves them undefined when an assignment has no database config)
+    const teacherLogin = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/auth/dev-login",
+      headers: hostHeader,
+      payload: { username: "q2-teacher-get", role: "teacher" },
+    });
+    expect(teacherLogin.statusCode).toBe(200);
+    const teacherHeaders = {
+      ...hostHeader,
+      authorization: `Bearer ${(teacherLogin.json() as { accessToken: string }).accessToken}`,
+    };
+    const studentUserId = Number(
+      (loginRes.json() as { principal: { userId: string } }).principal.userId,
+    );
+    const courseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: teacherHeaders,
+      payload: {
+        slug: "2026-27/q2-ws-get-test",
+        title: "Q2 Workspace Detail DB Test",
+        schoolYear: "2026/27",
+      },
+    });
+    expect(courseRes.statusCode, courseRes.body).toBe(201);
+    const courseId = Number((courseRes.json() as { id: string }).id);
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role) VALUES (?, ?, 'student')",
+      ).run(courseId, studentUserId);
+    });
+
+    const createDbAssignment = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${courseId}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q2-db/with-config",
+        title: "Mit DB-Config",
+        moduleKind: "java",
+        starterFiles: [{ path: "Main.java", content: "public class Main {}" }],
+      },
+    });
+    expect(createDbAssignment.statusCode, createDbAssignment.body).toBe(201);
+    const dbAssignmentId = (createDbAssignment.json() as { id: string }).id;
+    const expectedSchemaSql = "CREATE TABLE kurse (id INTEGER PRIMARY KEY, titel TEXT NOT NULL);";
+    const expectedSeedSql = "INSERT INTO kurse VALUES (1, 'Informatik Q2');";
+    backend.dbManager.writeTx((db) => {
+      const row = db
+        .prepare("SELECT config_json FROM assignments WHERE id = ?")
+        .get(Number(dbAssignmentId)) as { config_json: string };
+      const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
+      parsed["databaseSchemaSql"] = expectedSchemaSql;
+      parsed["databaseSeedSql"] = expectedSeedSql;
+      parsed["databaseReadOnly"] = true;
+      db.prepare("UPDATE assignments SET config_json = ? WHERE id = ?").run(
+        JSON.stringify(parsed),
+        Number(dbAssignmentId),
+      );
+    });
+
+    const openDbWs = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/assignments/${dbAssignmentId}/open`,
+      headers: authHeaders,
+    });
+    expect([200, 201]).toContain(openDbWs.statusCode);
+    const dbWsId = (openDbWs.json() as { id: string }).id;
+
+    const getDbWs = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${dbWsId}`,
+      headers: authHeaders,
+    });
+    expect(getDbWs.statusCode, getDbWs.body).toBe(200);
+    const dbWsDetail = getDbWs.json() as {
+      databaseSchemaSql?: string;
+      databaseSeedSql?: string;
+      databaseReadOnly?: boolean;
+    };
+    expect(dbWsDetail.databaseSchemaSql).toBe(expectedSchemaSql);
+    expect(dbWsDetail.databaseSeedSql).toBe(expectedSeedSql);
+    expect(dbWsDetail.databaseReadOnly).toBe(true);
+
+    // Assignment without DB config: GET /api/v2/workspaces/:wsId leaves all three DB fields undefined
+    const createNoDbAssignment = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/courses/${courseId}/assignments`,
+      headers: teacherHeaders,
+      payload: {
+        slug: "q2-db/without-config",
+        title: "Ohne DB-Config",
+        moduleKind: "java",
+        starterFiles: [{ path: "Main.java", content: "public class Main {}" }],
+      },
+    });
+    expect(createNoDbAssignment.statusCode, createNoDbAssignment.body).toBe(201);
+    const noDbAssignmentId = (createNoDbAssignment.json() as { id: string }).id;
+    const openNoDbWs = await backend.app.inject({
+      method: "POST",
+      url: `/api/v2/assignments/${noDbAssignmentId}/open`,
+      headers: authHeaders,
+    });
+    expect([200, 201]).toContain(openNoDbWs.statusCode);
+    const noDbWsId = (openNoDbWs.json() as { id: string }).id;
+
+    const getNoDbWs = await backend.app.inject({
+      method: "GET",
+      url: `/api/v2/workspaces/${noDbWsId}`,
+      headers: authHeaders,
+    });
+    expect(getNoDbWs.statusCode, getNoDbWs.body).toBe(200);
+    const noDbWsDetail = getNoDbWs.json() as {
+      databaseSchemaSql?: string;
+      databaseSeedSql?: string;
+      databaseReadOnly?: boolean;
+    };
+    expect(noDbWsDetail.databaseSchemaSql).toBeUndefined();
+    expect(noDbWsDetail.databaseSeedSql).toBeUndefined();
+    expect(noDbWsDetail.databaseReadOnly).toBeUndefined();
+
     // Verify assignment config_json parsing uses only the canonical top-level format
     expect(
       readAssignmentDatabaseConfig(

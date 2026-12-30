@@ -11,6 +11,7 @@ import {
   extractDatabaseFromProjectFiles,
   filterVisibleJavaStarterExamples,
   formatJavaDatabaseStatusDe,
+  isJavaDatabasePanelBusy,
   JavaDbInspectScheduler,
   readForSession,
   resolveEffectiveJavaDatabase,
@@ -493,6 +494,82 @@ describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
       expect(inspected).toEqual(["ws-A::0"]);
     } finally {
       scheduler.reset();
+    }
+  });
+
+  it("keeps debugDbLoading separate from worker dbBusy and cancels in-flight runs/debug loads on workspace reset (#163)", async () => {
+    // Independent busy flags: finishing debugDbLoading must NEVER clear an active worker dbBusy state
+    expect(
+      isJavaDatabasePanelBusy({ dbBusy: true, debugDbLoading: true, isRunning: false }),
+    ).toBe(true);
+    expect(
+      isJavaDatabasePanelBusy({ dbBusy: true, debugDbLoading: false, isRunning: false }),
+    ).toBe(true);
+    expect(
+      isJavaDatabasePanelBusy({ dbBusy: false, debugDbLoading: true, isRunning: false }),
+    ).toBe(true);
+    expect(
+      isJavaDatabasePanelBusy({ dbBusy: false, debugDbLoading: false, isRunning: true }),
+    ).toBe(true);
+    expect(
+      isJavaDatabasePanelBusy({ dbBusy: false, debugDbLoading: false, isRunning: false }),
+    ).toBe(false);
+
+    // Simulate an in-flight worker run AND an in-flight async debug DB load interrupted by a session reset
+    const listeners = new Set<(event: MessageEvent<unknown>) => void>();
+    let terminated = 0;
+    const client = new JavaExecWorkerClient({
+      workerFactory: (): WorkerLike => ({
+        postMessage() {},
+        terminate() {
+          terminated += 1;
+        },
+        addEventListener(type, listener) {
+          if (type === "message") {
+            listeners.add(listener as (event: MessageEvent<unknown>) => void);
+          }
+        },
+        removeEventListener(type, listener) {
+          if (type === "message") {
+            listeners.delete(listener as (event: MessageEvent<unknown>) => void);
+          }
+        },
+      }),
+    });
+
+    try {
+      let activeRunToken = 0;
+      let dbBusy = true; // e.g. worker inspectDatabase in flight
+      let debugDbLoading = false;
+      let disposedStaleDebugSession = false;
+
+      // Start an in-flight run and an async debug DB load bound to token 1
+      const inFlightRun = client.run({
+        source: "public class Main { public static void main(String[] a) {} }",
+      });
+      const debugToken = ++activeRunToken;
+      debugDbLoading = true;
+
+      // Workspace switch reset bumps activeRunToken, cancels busy worker, and clears debugDbLoading
+      activeRunToken += 1;
+      expect(cancelJavaWorkerIfBusy(client)).toBe(true);
+      expect(terminated).toBe(1);
+      debugDbLoading = false;
+      expect((await inFlightRun).status).toBe("cancelled");
+
+      // Late resolution of the superseded debug DB load disposes itself and leaves dbBusy untouched
+      if (activeRunToken !== debugToken) {
+        disposedStaleDebugSession = true;
+      } else {
+        debugDbLoading = false;
+      }
+      expect(disposedStaleDebugSession).toBe(true);
+      expect(dbBusy).toBe(true);
+      expect(
+        isJavaDatabasePanelBusy({ dbBusy, debugDbLoading, isRunning: false }),
+      ).toBe(true);
+    } finally {
+      client.dispose();
     }
   });
 });

@@ -76,6 +76,7 @@ import {
   cancelJavaWorkerIfBusy,
   extractDatabaseFromProjectFiles,
   filterVisibleJavaStarterExamples,
+  isJavaDatabasePanelBusy,
   JavaDbInspectScheduler,
   readForSession,
   resolveEffectiveJavaDatabase,
@@ -575,6 +576,7 @@ export function JavaWorkspaceView({
   const [dbTestSql, setDbTestSql] = useState<string>("");
   const [dbQueryResult, setDbQueryResult] = useState<JavaDbQueryResult | null>(null);
   const [dbBusy, setDbBusy] = useState<boolean>(false);
+  const [debugDbLoading, setDebugDbLoading] = useState<boolean>(false);
   const [dbError, setDbError] = useState<string | null>(null);
   const dbRequestSeqRef = useRef<number>(0);
 
@@ -981,6 +983,7 @@ export function JavaWorkspaceView({
       setInputPrompt("");
       setPendingInputLine("");
       setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+      setDebugDbLoading(false);
       setExitStatus("cancelled");
       if (terminated) {
         dbInspectSchedulerRef.current?.invalidate();
@@ -1077,6 +1080,16 @@ export function JavaWorkspaceView({
     if (!reset) {
       return;
     }
+    activeRunTokenRef.current += 1;
+    cancelJavaWorkerIfBusy(execClientRef.current);
+    setIsRunning(false);
+    setShowRunningUi(false);
+    setElapsedMs(0);
+    setAwaitingInput(false);
+    setInputPrompt("");
+    setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setDebugDbLoading(false);
     clearDebugSession();
     setBreakpoints((cur) => (cur.size === 0 ? cur : new Map()));
     setWatchedVar("");
@@ -1170,6 +1183,7 @@ export function JavaWorkspaceView({
     setInputPrompt("");
     setPendingInputLine("");
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setDebugDbLoading(false);
     setExitStatus("cancelled");
     if (terminated) {
       resyncWorkerDatabaseAfterTermination();
@@ -1293,13 +1307,14 @@ export function JavaWorkspaceView({
 
         const dbCfg = workerDatabaseConfigRef.current;
         if (dbCfg === undefined) {
+          setDebugDbLoading(false);
           applyStartedDebugSession();
           return;
         }
 
         // Lazily load an isolated BrowserSqliteSession copy ONLY when stepping through a
         // Java+SQL program so `ide.html` and the main Java chunk stay below bundle budgets.
-        setDbBusy(true);
+        setDebugDbLoading(true);
         void import("../workers/browser-sqlite.js")
           .then(({ BrowserSqliteSession }) =>
             BrowserSqliteSession.create({
@@ -1309,21 +1324,24 @@ export function JavaWorkspaceView({
             }),
           )
           .then((debugDbSession) => {
-            setDbBusy(false);
             if (activeRunTokenRef.current !== debugToken || latestValueRef.current !== sourceToRun) {
               debugDbSession.dispose();
+              if (activeRunTokenRef.current === debugToken) {
+                setDebugDbLoading(false);
+              }
               return;
             }
+            setDebugDbLoading(false);
             applyStartedDebugSession(
               debugDbSession.createJavaDatabasePort(),
               () => debugDbSession.dispose(),
             );
           })
           .catch((err: unknown) => {
-            setDbBusy(false);
             if (activeRunTokenRef.current !== debugToken) {
               return;
             }
+            setDebugDbLoading(false);
             setStderr(err instanceof Error ? err.message : String(err));
             setExitStatus("trap");
             clearDebugSession();
@@ -1334,6 +1352,8 @@ export function JavaWorkspaceView({
 
       const client = execClientRef.current;
       if (!client) return;
+
+      setDebugDbLoading(false);
 
       const effectiveStdinLines =
         stdinOptions !== undefined
@@ -1479,6 +1499,7 @@ export function JavaWorkspaceView({
       currentExtras.length > 0 ? "standard" : detectJavaCompilationMode(sourceToRun);
     const runToken = ++activeRunTokenRef.current;
     dbInspectSchedulerRef.current?.cancelPending();
+    setDebugDbLoading(false);
     setIsRunning(true);
     setAwaitingInput(false);
     setInputPrompt("");
@@ -1688,6 +1709,7 @@ export function JavaWorkspaceView({
       setInputPrompt("");
       setPendingInputLine("");
       setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+      setDebugDbLoading(false);
       setStdinPrefillCount(0);
       setStdinCheckpoints([]);
       setStdinEofSent(false);
@@ -3345,7 +3367,7 @@ export function JavaWorkspaceView({
         lastJavaStatements={dbStatements}
         testSql={dbTestSql}
         queryResult={dbQueryResult}
-        busy={dbBusy || isRunning}
+        busy={isJavaDatabasePanelBusy({ dbBusy, debugDbLoading, isRunning })}
         error={dbError}
         onTestSqlChange={setDbTestSql}
         onExecuteTestSql={handleExecuteTestSql}
@@ -3359,6 +3381,7 @@ export function JavaWorkspaceView({
       dbSnapshot,
       dbStatements,
       dbTestSql,
+      debugDbLoading,
       effectiveDatabase?.labelDe,
       effectiveDatabase?.readOnly,
       handleExecuteTestSql,
