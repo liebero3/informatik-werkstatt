@@ -1293,5 +1293,162 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
         expect(leftCount).toBe(2);
       }
     });
+
+    it("drops an unsaved min-clamped NumberSlot draft when switching to ExprBuilder so Fertig keeps 3 and picking a variable/sensor is not overwritten", async () => {
+      function StatefulWidthHost() {
+        const [expr, setExpr] = useState<ExprNode>({ kind: "number", value: 3 });
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Stiftdicke",
+            expected: "number",
+            expr,
+            number: { min: 1 },
+            apply: (width) => ({ id: "w1", kind: "turtle_width", width }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["laenge"],
+          allowVariables: true,
+          onChange: setExpr,
+        });
+      }
+
+      // (a) Type '0' (below min=1), switch to builder, click Fertig -> stays at 3 (not silently 1)
+      const viewA = mount(StatefulWidthHost, {});
+      await viewA.rerender();
+      const inputA = viewA.inputs()[0]!;
+      await act(() => inputA.listeners.get("click")!({ currentTarget: { select: () => {} } }));
+      await act(() => inputA.listeners.get("input")!({ currentTarget: { value: "0" } }));
+      await act(() =>
+        viewA
+          .buttons()
+          .find((b) => b.attributes.get("aria-label") === "Variable, Sensor oder Rechnung wählen")!
+          .listeners.get("click")!({}),
+      );
+      await act(() => viewA.buttons().find((b) => b.text === "Fertig")!.listeners.get("click")!({}));
+      expect(viewA.inputs()[0]!.value).toBe("3");
+
+      // (b) Type '0', switch to builder, pick variable 'laenge' -> stays 'laenge' (not overwritten by 1)
+      const viewB = mount(StatefulWidthHost, {});
+      await viewB.rerender();
+      const inputB = viewB.inputs()[0]!;
+      await act(() => inputB.listeners.get("click")!({ currentTarget: { select: () => {} } }));
+      await act(() => inputB.listeners.get("input")!({ currentTarget: { value: "0" } }));
+      await act(() =>
+        viewB
+          .buttons()
+          .find((b) => b.attributes.get("aria-label") === "Variable, Sensor oder Rechnung wählen")!
+          .listeners.get("click")!({}),
+      );
+      await act(() => viewB.buttons().find((b) => b.text === "laenge")!.listeners.get("click")!({}));
+      expect(viewB.buttons()[0]!.attributes.get("aria-label")).toBe("Stiftdicke: laenge");
+
+      // (c) Type '0', switch to builder, switch to Sensor, pick 'x-Position' -> stays 'x-Position'
+      const viewC = mount(StatefulWidthHost, {});
+      await viewC.rerender();
+      const inputC = viewC.inputs()[0]!;
+      await act(() => inputC.listeners.get("click")!({ currentTarget: { select: () => {} } }));
+      await act(() => inputC.listeners.get("input")!({ currentTarget: { value: "0" } }));
+      await act(() =>
+        viewC
+          .buttons()
+          .find((b) => b.attributes.get("aria-label") === "Variable, Sensor oder Rechnung wählen")!
+          .listeners.get("click")!({}),
+      );
+      await act(() => viewC.buttons().find((b) => b.text === "Sensor")!.listeners.get("click")!({}));
+      await act(() =>
+        viewC.buttons().find((b) => b.text === "x-Position")!.listeners.get("click")!({}),
+      );
+      expect(viewC.buttons()[0]!.attributes.get("aria-label")).toBe("Stiftdicke: x-Position");
+    });
+
+    it("keeps popover open when changing comparison op '==' -> '<' from a focused string operand or toggling 'nicht (umkehren)' when 'not' is disallowed", async () => {
+      // (a) Level-1 comparison `==` with focused string operand -> click '<' keeps dialog open & focused
+      function StatefulCmpHost() {
+        const [expr, setExpr] = useState<ExprNode>({
+          kind: "binary",
+          op: "==",
+          left: { kind: "string", value: "abc" },
+          right: { kind: "string", value: "abc" },
+        });
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Bedingung",
+            expected: "boolean",
+            expr,
+            apply: (cond) => ({ id: "if1", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["x"],
+          allowVariables: true,
+          onChange: setExpr,
+        });
+      }
+      const cmpView = mount(StatefulCmpHost, {});
+      await cmpView.rerender();
+      const cmpDialog = () => cmpView.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      await act(() => cmpView.buttons()[0]!.listeners.get("click")!({}));
+      await act(() =>
+        cmpView.buttons().find((b) => b.text === "Ausdruck bearbeiten")!.listeners.get("click")!({}),
+      );
+      // Focus the left string operand <input> (which unmounts when op changes from '==' to '<')
+      const strInput = cmpView.inputs()[0]!;
+      strInput.focus();
+      expect(fakeActiveElement).toBe(strInput);
+      await act(() =>
+        cmpView
+          .buttons()
+          .find((b) => b.attributes.get("aria-label") === "Kleiner als (<)")!
+          .listeners.get("click")!({}),
+      );
+      expect(cmpDialog()).toBeDefined();
+      expect(fakeActiveElement).toBe(cmpDialog());
+
+      // (b) Existing `not (x > 0)` under allowedOperators=['>'] -> activating focused `nicht (umkehren)` keeps dialog open
+      function StatefulNotDisallowedHost() {
+        const [expr, setExpr] = useState<ExprNode>({
+          kind: "unary",
+          op: "not",
+          arg: { kind: "binary", op: ">", left: { kind: "var", name: "x" }, right: { kind: "number", value: 0 } },
+        });
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Bedingung",
+            expected: "boolean",
+            expr,
+            apply: (cond) => ({ id: "if2", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["x"],
+          allowVariables: true,
+          allowedOperators: [">"],
+          onChange: setExpr,
+        });
+      }
+      const notView = mount(StatefulNotDisallowedHost, {});
+      await notView.rerender();
+      const notDialog = () => notView.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      await act(() => notView.buttons()[0]!.listeners.get("click")!({}));
+      await act(() =>
+        notView.buttons().find((b) => b.text === "Ausdruck bearbeiten")!.listeners.get("click")!({}),
+      );
+      const notBtn = notView.buttons().find((b) => b.text === "nicht (umkehren)")!;
+      notBtn.focus();
+      expect(fakeActiveElement).toBe(notBtn);
+      await act(() => notBtn.listeners.get("click")!({}));
+      expect(notDialog()).toBeDefined();
+      expect(fakeActiveElement).toBe(notDialog());
+      expect(notView.buttons().some((b) => b.text === "nicht (umkehren)")).toBe(false);
+    });
   });
 });

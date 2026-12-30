@@ -52,6 +52,9 @@ export function useSlotVisit({
   const { visit, replaced } = state.revision === revision ? state : fresh;
   const slotRef = useRef<HTMLSpanElement | null>(null);
   const wantsFocus = useRef(false);
+  /** Mirrors the latest draft synchronously so `setDraft(null); close()` never sees a stale draft. */
+  const draftRef = useRef<string | null>(null);
+  draftRef.current = visit?.draft ?? null;
 
   // The program changed under the visit: the focused part may go, but the focus stays here.
   if (state.revision !== revision && slotRef.current?.contains(document.activeElement) === true) {
@@ -96,7 +99,9 @@ export function useSlotVisit({
     if (visit === null) {
       return;
     }
-    const completed = last ?? (visit.draft === null ? null : (complete?.(visit.draft) ?? null));
+    const activeDraft = draftRef.current;
+    draftRef.current = null;
+    const completed = last ?? (activeDraft === null ? null : (complete?.(activeDraft) ?? null));
     update(() => ({ visit: null }));
     if (completed !== null) {
       change(completed);
@@ -165,6 +170,7 @@ export function useSlotVisit({
         close();
       } else if (getHistoryShortcut(event) === "undo" && hasOnlyDraft()) {
         event.preventDefault(); // nothing else is undone: the text was the last thing that happened
+        draftRef.current = null;
         focusSlot();
         update(() => ({ visit: null }));
       }
@@ -176,7 +182,10 @@ export function useSlotVisit({
     isOpen: visit?.isOpen === true,
     draft: visit?.draft ?? null,
     open: () => continueVisit({ isOpen: true }),
-    setDraft: (draft: string | null) => continueVisit({ draft }),
+    setDraft: (draft: string | null) => {
+      draftRef.current = draft;
+      continueVisit({ draft });
+    },
     change,
     editInline,
     close,

@@ -350,6 +350,7 @@ interface OperandSharedProps {
   readonly variableTypes?: Readonly<Record<string, ExprType>> | undefined;
   readonly allowVariables: boolean;
   readonly allowedOperators?: readonly string[] | undefined;
+  readonly onBeforeViewChange?: (() => void) | undefined;
 }
 
 interface BinaryOperandsProps extends OperandSharedProps {
@@ -371,6 +372,7 @@ function BinaryOperands({
   variableTypes,
   allowVariables,
   allowedOperators,
+  onBeforeViewChange,
   canNest,
   onChange,
 }: BinaryOperandsProps) {
@@ -381,7 +383,10 @@ function BinaryOperands({
           labelDe={operatorLabelDe}
           operators={operators}
           current={expr.op}
-          onSelect={(op) => onChange({ ...expr, op })}
+          onSelect={(op) => {
+            onBeforeViewChange?.();
+            onChange({ ...expr, op });
+          }}
         />
       ) : null}
       <OperandEditor
@@ -393,6 +398,7 @@ function BinaryOperands({
         variableTypes={variableTypes}
         allowVariables={allowVariables}
         allowedOperators={allowedOperators}
+        onBeforeViewChange={onBeforeViewChange}
         canNest={canNest}
         onChange={(left) => onChange({ ...expr, left })}
       />
@@ -405,6 +411,7 @@ function BinaryOperands({
         variableTypes={variableTypes}
         allowVariables={allowVariables}
         allowedOperators={allowedOperators}
+        onBeforeViewChange={onBeforeViewChange}
         canNest={canNest}
         onChange={(right) => onChange({ ...expr, right })}
       />
@@ -430,6 +437,7 @@ function OperandEditor({
   variableTypes,
   allowVariables,
   allowedOperators,
+  onBeforeViewChange,
   canNest,
   onChange,
 }: OperandEditorProps) {
@@ -446,6 +454,7 @@ function OperandEditor({
     variableTypes,
     allowVariables,
     allowedOperators,
+    onBeforeViewChange,
   };
 
   const kindOptions: { readonly value: OperandKind; readonly labelDe: string }[] = [];
@@ -815,6 +824,7 @@ export function ExprBuilder({
     variableTypes,
     allowVariables,
     allowedOperators,
+    onBeforeViewChange,
   };
 
   const canUnwrapNot = expected === "boolean" || expected === "any";
@@ -960,9 +970,10 @@ export function ExprBuilder({
           class="oide-btn oide-blk-popover-wide"
           aria-pressed={isNegated}
           disabled={!allowNot && !isNegated}
-          onClick={() =>
-            onChange(isNegated ? effective : { kind: "unary", op: "not", arg: expr })
-          }
+          onClick={() => {
+            onBeforeViewChange?.();
+            onChange(isNegated ? effective : { kind: "unary", op: "not", arg: expr });
+          }}
         >
           nicht (umkehren)
         </button>

@@ -464,6 +464,9 @@ function NumberSlot({
 
   const switchView = (nextBuilder: boolean) => {
     visit.focusPopover();
+    if (nextBuilder && draft !== null) {
+      visit.setDraft(null);
+    }
     setShowBuilder(nextBuilder);
   };
 
@@ -740,7 +743,12 @@ function ConditionSlot({
                   class="oide-btn"
                   aria-pressed={isNegated}
                   disabled={hintId !== undefined || (!allowNot && !isNegated)}
-                  onClick={() => visit.change(isNegated ? question : negate(expr))}
+                  onClick={() => {
+                    if (!allowNot && isNegated) {
+                      visit.focusPopover();
+                    }
+                    visit.change(isNegated ? question : negate(expr));
+                  }}
                 >
                   nicht
                 </button>
@@ -949,6 +957,9 @@ function AnySlot({
   });
   const switchView = (nextBuilder: boolean) => {
     visit.focusPopover();
+    if (nextBuilder && draft !== null) {
+      visit.setDraft(null);
+    }
     setShowBuilder(nextBuilder);
   };
   const shown = draft ?? (value === null ? "" : formatNumberDe(value));
