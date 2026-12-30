@@ -96,6 +96,8 @@ export interface UseBlockEditorOptions {
   readonly onInteract: () => void;
   /** The keyboard asks for the palette, which may be closed. */
   readonly onOpenPalette: () => void;
+  /** True while an external modal dialog (e.g. Auto-Parsons or Python handoff) is open. */
+  readonly isExternalDialogOpen?: boolean;
 }
 
 /**
@@ -108,6 +110,7 @@ export function useBlockEditor({
   onChange,
   onInteract,
   onOpenPalette,
+  isExternalDialogOpen = false,
 }: UseBlockEditorOptions) {
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [mark, setMark] = useState<InsertionPoint | null>(null);
@@ -578,7 +581,7 @@ export function useBlockEditor({
 
   // On the document, because the focus is nowhere after some taps and clicks.
   // Attached before the next key can arrive: an undo must know what the last key has changed.
-  const isDialogOpen = pendingTemplate !== null;
+  const isDialogOpen = pendingTemplate !== null || isExternalDialogOpen;
   useLayoutEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const direction = getHistoryShortcut(event);

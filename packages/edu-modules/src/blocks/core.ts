@@ -11,3 +11,6 @@ export * from "./operations.js";
 export * from "./block-registry.js";
 export * from "./palette-items.js";
 export * from "./program-source.js";
+export * from "./syntax-labels.js";
+export * from "./to-parsons.js";
+export * from "./to-python-handoff.js";

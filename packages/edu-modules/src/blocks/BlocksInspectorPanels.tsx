@@ -1,6 +1,7 @@
 import type { CommandBatchPacket, SourceAnchor } from "@oide/contracts/stage-protocol";
 import { StepBackIcon, StepForwardIcon } from "@oide/ui";
 import type { ComponentChildren } from "preact";
+import { useEffect, useRef } from "preact/hooks";
 import { StageViewport } from "../stage/StageViewport.js";
 import type { BlocksRunResult, BlocksTraceFrame } from "./vm.js";
 import type { XRayEmissionResult } from "./xray.js";
@@ -88,74 +89,132 @@ const XRAY_LANGUAGES = [
 export interface XRayPanelProps {
   readonly emission: XRayEmissionResult;
   readonly highlightedBlockId: string | null;
+  readonly hoveredBlockId?: string | null;
+  /** 1-based line numbers briefly highlighted after an edit (~1.5 s line flash). */
+  readonly flashedLines?: ReadonlySet<number>;
+  /** Only enabled in profile `sek2`; outside Sek II Java X-Ray stays hidden. */
+  readonly allowJava?: boolean;
   readonly onSelectLanguage: (language: XRayEmissionResult["language"]) => void;
   readonly onSelectBlock: (blockId: string) => void;
+  readonly onHoverBlock?: (blockId: string | null) => void;
   readonly footer: ComponentChildren;
 }
 
 export function XRayPanel({
   emission,
   highlightedBlockId,
+  hoveredBlockId = null,
+  flashedLines,
+  allowJava = false,
   onSelectLanguage,
   onSelectBlock,
+  onHoverBlock,
   footer,
 }: XRayPanelProps) {
+  const codeContainerRef = useRef<HTMLDivElement | null>(null);
+  const activeSpan =
+    highlightedBlockId !== null ? emission.blockSpans[highlightedBlockId] : undefined;
+  const hoverSpan = hoveredBlockId !== null ? emission.blockSpans[hoveredBlockId] : undefined;
+
+  useEffect(() => {
+    if (activeSpan === undefined) {
+      return;
+    }
+    const target = codeContainerRef.current?.querySelector<HTMLElement>(
+      `[data-line="${activeSpan.startLine}"]`,
+    );
+    target?.scrollIntoView?.({ block: "nearest" });
+  }, [activeSpan?.startLine, activeSpan?.endLine, emission.language]);
+
+  const codeLines = emission.code.trimEnd().split("\n");
+
   return (
     <div class="oide-workspace-pane">
       <div class="oide-stack" style={{ flex: "1 1 auto", overflow: "auto" }}>
-        <div
-          class="oide-segmented"
-          role="group"
-          aria-label="Röntgenblick-Sprache"
-          style={{ maxWidth: "280px" }}
-        >
-          {XRAY_LANGUAGES.map((language) => (
-            <button
-              key={language.id}
-              type="button"
-              class="oide-tab"
-              aria-selected={emission.language === language.id}
-              aria-pressed={emission.language === language.id}
-              style={{ flex: "1 0 auto" }}
-              onClick={() => onSelectLanguage(language.id)}
+        <div class="oide-blk-xray-bar">
+          {allowJava ? (
+            <div
+              class="oide-segmented"
+              role="group"
+              aria-label="Röntgenblick-Sprache"
+              style={{ maxWidth: "280px" }}
             >
-              {language.labelDe}
-            </button>
-          ))}
-        </div>
-        <div class="oide-code oide-console-pre" style={{ padding: "8px" }}>
-          {emission.code
-            .trimEnd()
-            .split("\n")
-            .map((line, idx) => {
-              const lineNum = idx + 1;
-              const mappedBlockId = emission.lineToBlockId[lineNum];
-              const isActive = highlightedBlockId !== null && mappedBlockId === highlightedBlockId;
-              return (
-                <div
-                  key={lineNum}
-                  onClick={() => {
-                    if (mappedBlockId !== undefined) {
-                      onSelectBlock(mappedBlockId);
-                    }
-                  }}
-                  style={{
-                    display: "flex",
-                    gap: "10px",
-                    padding: "1px 6px",
-                    borderRadius: "4px",
-                    background: isActive ? "var(--oide-accent-soft)" : "transparent",
-                    cursor: mappedBlockId !== undefined ? "pointer" : "default",
-                    whiteSpace: "pre",
-                  }}
+              {XRAY_LANGUAGES.map((language) => (
+                <button
+                  key={language.id}
+                  type="button"
+                  class="oide-tab"
+                  aria-selected={emission.language === language.id}
+                  aria-pressed={emission.language === language.id}
+                  style={{ flex: "1 0 auto" }}
+                  onClick={() => onSelectLanguage(language.id)}
                 >
-                  <span style={{ opacity: 0.5, minWidth: "24px", textAlign: "right" }}>
-                    {lineNum}
-                  </span>
-                  <span>{line}</span>
-                </div>
-              );
-            })}
+                  {language.labelDe}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span class="oide-blk-xray-lang-badge">Python</span>
+          )}
+        </div>
+        <div
+          ref={codeContainerRef}
+          class="oide-code oide-console-pre oide-blk-xray-code"
+          role="region"
+          aria-label={emission.language === "java" ? "Java-Röntgenblick" : "Python-Röntgenblick"}
+          onMouseLeave={onHoverBlock !== undefined ? () => onHoverBlock(null) : undefined}
+        >
+          {codeLines.map((line, idx) => {
+            const lineNum = idx + 1;
+            const mappedBlockId = emission.lineToBlockId[lineNum];
+            const isActive =
+              activeSpan !== undefined
+                ? lineNum >= activeSpan.startLine && lineNum <= activeSpan.endLine
+                : highlightedBlockId !== null && mappedBlockId === highlightedBlockId;
+            const isHovered =
+              hoverSpan !== undefined &&
+              lineNum >= hoverSpan.startLine &&
+              lineNum <= hoverSpan.endLine;
+            const isFlashed = flashedLines?.has(lineNum) === true;
+            const isInteractive = mappedBlockId !== undefined;
+            return (
+              <div
+                key={lineNum}
+                class="oide-blk-xray-line"
+                data-line={lineNum}
+                data-block-id={mappedBlockId}
+                data-active={isActive}
+                data-hovered={isHovered}
+                data-flashed={isFlashed}
+                data-interactive={isInteractive}
+                tabIndex={isInteractive ? 0 : undefined}
+                role={isInteractive ? "button" : undefined}
+                onMouseEnter={
+                  onHoverBlock !== undefined ? () => onHoverBlock(mappedBlockId ?? null) : undefined
+                }
+                onClick={() => {
+                  if (mappedBlockId !== undefined) {
+                    onSelectBlock(mappedBlockId);
+                  }
+                }}
+                onKeyDown={
+                  isInteractive
+                    ? (e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSelectBlock(mappedBlockId);
+                        }
+                      }
+                    : undefined
+                }
+              >
+                <span class="oide-blk-xray-lineno" aria-hidden="true">
+                  {lineNum}
+                </span>
+                <span class="oide-blk-xray-text">{line}</span>
+              </div>
+            );
+          })}
         </div>
       </div>
       {footer}

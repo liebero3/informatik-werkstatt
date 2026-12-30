@@ -22,11 +22,81 @@ import { BLOCKS_TURTLE_START, DEFAULT_GRID_MAP } from "./vm.js";
  * 100% isomorphic: zero DOM, zero Preact, zero `node:*`.
  */
 
+export interface XRayBlockSpan {
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
 export interface XRayEmissionResult {
   readonly language: "python" | "java";
   readonly code: string;
   /** 1-based line number -> originating `BlockNode.id`. */
   readonly lineToBlockId: Readonly<Record<number, string>>;
+  /** 1-based inclusive line range (`startLine..endLine`) for each emitted `BlockNode.id`. */
+  readonly blockSpans: Readonly<Record<string, XRayBlockSpan>>;
+}
+
+function splitEmissionLines(code: string): readonly string[] {
+  if (code.length === 0) {
+    return [];
+  }
+  return code.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+}
+
+/**
+ * Lightweight line-level change detector (~25 lines, zero dependencies).
+ * Returns sorted 1-based line numbers in `nextCode` that were added, modified, or reordered.
+ */
+export function computeChangedLineNumbers(
+  prevCode: string,
+  nextCode: string,
+): readonly number[] {
+  if (prevCode === nextCode) {
+    return [];
+  }
+  const prev = splitEmissionLines(prevCode);
+  const next = splitEmissionLines(nextCode);
+  let prefix = 0;
+  while (prefix < prev.length && prefix < next.length && prev[prefix] === next[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    prev.length - 1 - suffix >= prefix &&
+    next.length - 1 - suffix >= prefix &&
+    prev[prev.length - 1 - suffix] === next[next.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const prevEnd = prev.length - suffix;
+  const nextEnd = next.length - suffix;
+  if (nextEnd <= prefix) {
+    return [];
+  }
+  const prevCounts = new Map<string, number>();
+  for (let i = prefix; i < prevEnd; i += 1) {
+    const line = prev[i]!;
+    prevCounts.set(line, (prevCounts.get(line) ?? 0) + 1);
+  }
+  const changed: number[] = [];
+  for (let i = prefix; i < nextEnd; i += 1) {
+    const line = next[i]!;
+    const remaining = prevCounts.get(line) ?? 0;
+    if (remaining > 0) {
+      prevCounts.set(line, remaining - 1);
+    } else {
+      changed.push(i + 1);
+    }
+  }
+  if (changed.length > 0) {
+    return changed;
+  }
+  for (let i = prefix; i < nextEnd; i += 1) {
+    if (next[i] !== prev[i]) {
+      changed.push(i + 1);
+    }
+  }
+  return changed;
 }
 
 /** File name under which generated programs load their grid level. */
@@ -178,22 +248,54 @@ function sanitizeSingleLineComment(raw: string): string {
   return raw.replace(/[\r\n\u2028\u2029\u0000-\u001f\u007f]+/g, " ").trim();
 }
 
-/** A paused block and everything inside it, one comment text per line. */
-function describeDisabledBlock(
+function createSpanRecorder(blockSpans: Record<string, XRayBlockSpan>) {
+  return (blockId: string, startLine: number, endLine: number): void => {
+    if (endLine < startLine) {
+      return;
+    }
+    const existing = blockSpans[blockId];
+    blockSpans[blockId] =
+      existing === undefined
+        ? { startLine, endLine }
+        : {
+            startLine: Math.min(existing.startLine, startLine),
+            endLine: Math.max(existing.endLine, endLine),
+          };
+  };
+}
+
+/** Emits a paused block and its children as single-line comments while preserving block spans. */
+function emitDisabledBlock(
   block: BlockNode,
+  pad: string,
+  commentPrefix: string,
+  pushLine: (text: string, blockId?: string) => void,
+  currentLineCount: () => number,
+  recordSpan: (blockId: string, startLine: number, endLine: number) => void,
   indent = "",
-): readonly { readonly comment: string; readonly blockId: string }[] {
+): void {
   // Doubled, because Java reads `\u000a` as a line break even in a comment.
   const text = sanitizeSingleLineComment(getBlockTextDe(block)).replaceAll("\\", "\\\\");
-  return [
-    { comment: indent === "" ? `(deaktiviert) ${text}` : `${indent}${text}`, blockId: block.id },
-    ...getBlockBranches(block).flatMap(({ branch, blocks }) => [
-      ...(branch === "elseBody" && blocks.length > 0
-        ? [{ comment: `${indent}Sonst`, blockId: block.id }]
-        : []),
-      ...blocks.flatMap((child) => describeDisabledBlock(child, `${indent}    `)),
-    ]),
-  ];
+  const startLine = currentLineCount() + 1;
+  const label = indent === "" ? `(deaktiviert) ${text}` : `${indent}${text}`;
+  pushLine(`${pad}${commentPrefix} ${label}`, block.id);
+  for (const { branch, blocks } of getBlockBranches(block)) {
+    if (branch === "elseBody" && blocks.length > 0) {
+      pushLine(`${pad}${commentPrefix} ${indent}Sonst`, block.id);
+    }
+    for (const child of blocks) {
+      emitDisabledBlock(
+        child,
+        pad,
+        commentPrefix,
+        pushLine,
+        currentLineCount,
+        recordSpan,
+        `${indent}    `,
+      );
+    }
+  }
+  recordSpan(block.id, startLine, currentLineCount());
 }
 
 function escapeQuotedString(raw: string): string {
@@ -322,6 +424,11 @@ function startsWithPenWidth(fibers: readonly BlockFiber[]): boolean {
 export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResult {
   const lines: string[] = [];
   const lineToBlockId: Record<number, string> = Object.create(null) as Record<number, string>;
+  const blockSpans: Record<string, XRayBlockSpan> = Object.create(null) as Record<
+    string,
+    XRayBlockSpan
+  >;
+  const recordSpan = createSpanRecorder(blockSpans);
   const scope: PythonScope = analyzePythonScope(
     doc,
     PYTHON_RESERVED_NAMES[doc.mode],
@@ -434,17 +541,17 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     const pad = "    ".repeat(indent);
     for (const block of blocks) {
       if (block.disabled === true) {
-        for (const { comment, blockId } of describeDisabledBlock(block)) {
-          pushLine(`${pad}# ${comment}`, blockId);
-        }
+        emitDisabledBlock(block, pad, "#", pushLine, () => lines.length, recordSpan);
         continue;
       }
+      const startLine = lines.length + 1;
       if (isForeignBlock(block, doc.mode)) {
         const note =
           doc.mode === "turtle"
             ? "Roboter-Baustein: wirkt auf der Turtle-Bühne nicht"
             : "Turtle-Baustein: wirkt in der Gitterwelt nicht";
         pushLine(`${pad}pass  # ${note}`, block.id);
+        recordSpan(block.id, startLine, lines.length);
         continue;
       }
       switch (block.kind) {
@@ -539,6 +646,7 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
           pushLine(`${pad}bot.unmark()`, block.id);
           break;
       }
+      recordSpan(block.id, startLine, lines.length);
     }
     if (blocks.every((block) => block.disabled === true)) {
       pushLine(`${pad}pass`);
@@ -570,6 +678,7 @@ export function emitBlocksToPython(doc: BlockProgramDocument): XRayEmissionResul
     language: "python",
     code: `${lines.join("\n")}\n`,
     lineToBlockId,
+    blockSpans,
   };
 }
 
@@ -635,6 +744,11 @@ function inferJavaType(expr: ExprNode): "double" | "String" | "boolean" {
 export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult {
   const lines: string[] = [];
   const lineToBlockId: Record<number, string> = Object.create(null) as Record<number, string>;
+  const blockSpans: Record<string, XRayBlockSpan> = Object.create(null) as Record<
+    string,
+    XRayBlockSpan
+  >;
+  const recordSpan = createSpanRecorder(blockSpans);
   let loopCounter = 0;
 
   const pushLine = (text: string, blockId?: string): void => {
@@ -661,11 +775,10 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
     const pad = "    ".repeat(indent);
     for (const block of blocks) {
       if (block.disabled === true) {
-        for (const { comment, blockId } of describeDisabledBlock(block)) {
-          pushLine(`${pad}// ${comment}`, blockId);
-        }
+        emitDisabledBlock(block, pad, "//", pushLine, () => lines.length, recordSpan);
         continue;
       }
+      const startLine = lines.length + 1;
       switch (block.kind) {
         case "repeat": {
           loopCounter += 1;
@@ -772,6 +885,7 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
           pushLine(`${pad}bot.unmark();`, block.id);
           break;
       }
+      recordSpan(block.id, startLine, lines.length);
     }
   };
 
@@ -810,5 +924,6 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
     language: "java",
     code: `${lines.join("\n")}\n`,
     lineToBlockId,
+    blockSpans,
   };
 }

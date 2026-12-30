@@ -140,8 +140,11 @@ export function evaluateParsonsSubmission(
       item.indent >= 0 &&
       item.indent <= safeMaxIndent;
 
-    if (expectedAtPos !== undefined && expectedAtPos.id === block.id) {
-      if (isValidIndent && item.indent === block.expectedIndent) {
+    if (
+      expectedAtPos !== undefined &&
+      (expectedAtPos.id === block.id || expectedAtPos.code === block.code)
+    ) {
+      if (isValidIndent && item.indent === expectedAtPos.expectedIndent) {
         correctCount++;
         lineFeedback.push({
           blockId: block.id,
