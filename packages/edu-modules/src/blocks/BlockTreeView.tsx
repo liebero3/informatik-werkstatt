@@ -12,6 +12,7 @@ import {
   type BlockPart,
 } from "./block-registry.js";
 import { ExprSlot } from "./ExprSlot.js";
+import type { ExprType } from "./expr-types.js";
 import {
   findBlockPath,
   getBlockBranches,
@@ -57,6 +58,15 @@ export interface BlockTreeViewProps {
   readonly dropPoint?: InsertionPoint | null;
   /** Blocks marked together, e.g. to put them into a new bracket. */
   readonly markedBlockIds?: readonly string[];
+  /** Known variables in the workspace (program + newly created in RAM). */
+  readonly variables?: readonly string[];
+  /** Static variable type map for German type hints. */
+  readonly variableTypes?: Readonly<Record<string, ExprType>>;
+  /** Policy toggle (#152): disables variable pickers when `false`. @default true */
+  readonly allowVariables?: boolean;
+  /** Policy operator allowlist (#152); `undefined` allows all operators. */
+  readonly allowedOperators?: readonly string[];
+  readonly onCreateVariable?: (name: string) => string | null;
 }
 
 /** What every part of the tree gets to see. */
@@ -74,15 +84,45 @@ function PartView({
 }) {
   const { onUpdateBlock } = tree;
   const readOnly = tree.readOnly === true || onUpdateBlock === undefined;
+  const allowVariables = tree.allowVariables !== false;
+  const variables = tree.variables ?? [];
   switch (part.type) {
     case "text":
       return <span class={part.text.startsWith("°") ? "oide-blk-unit" : ""}>{part.text}</span>;
-    case "name":
+    case "name": {
+      const varChoices =
+        part.nameKind === "variable" && !variables.includes(part.text)
+          ? [part.text, ...variables]
+          : variables;
+      if (
+        !readOnly &&
+        allowVariables &&
+        part.nameKind === "variable" &&
+        part.apply !== undefined &&
+        varChoices.length > 1
+      ) {
+        const applyVar = part.apply;
+        return (
+          <select
+            class="oide-blk-field"
+            aria-label="Variable wählen"
+            value={part.text}
+            onChange={(e) => onUpdateBlock(applyVar(e.currentTarget.value), false)}
+          >
+            {varChoices.map((varName) => (
+              <option key={varName} value={varName}>
+                {varName}
+              </option>
+            ))}
+          </select>
+        );
+      }
       return (
         <span class="oide-blk-value" data-shape="pill">
           <span>{part.text}</span>
         </span>
       );
+    }
     case "slot":
       return (
         <ExprSlot
@@ -90,6 +130,11 @@ function PartView({
           mode={tree.doc.mode}
           readOnly={readOnly}
           revision={tree.revision ?? 0}
+          variables={variables}
+          {...(tree.variableTypes !== undefined ? { variableTypes: tree.variableTypes } : {})}
+          allowVariables={allowVariables}
+          {...(tree.allowedOperators !== undefined ? { allowedOperators: tree.allowedOperators } : {})}
+          {...(tree.onCreateVariable !== undefined ? { onCreateVariable: tree.onCreateVariable } : {})}
           onChange={(expr) => onUpdateBlock?.(part.apply(expr), true)}
           onLeft={tree.onValueLeft}
         />

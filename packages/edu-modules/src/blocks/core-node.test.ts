@@ -62,14 +62,28 @@ describe("@oide/edu-modules/blocks/core", () => {
   it("loads and runs a program in plain Node without CSS, DOM, Preact or UI code", async () => {
     const { loaded, hasDom, result } = await importInNode(
       "@oide/edu-modules/blocks/core",
-      `mod.runBlocksProgram(mod.getBlocksPreset("maze").document).gridState.isOnGoal`,
+      `({
+        onGoal: mod.runBlocksProgram(mod.getBlocksPreset("maze").document).gridState.isOnGoal,
+        vars: mod.listProgramVariables(mod.getBlocksPreset("spiral").document),
+        renamedVars: mod.listProgramVariables(
+          mod.renameVariable(mod.getBlocksPreset("spiral").document, "laenge", "seite"),
+        ),
+        hint: mod.validateExprForSlot({ kind: "boolean", value: true }, "number").hintDe,
+      })`,
     );
     expect(hasDom).toBe(false);
-    expect(result).toBe(true);
+    expect(result).toEqual({
+      onGoal: true,
+      vars: ["laenge"],
+      renamedVars: ["seite"],
+      hint: "Hier brauchst du eine Zahl.",
+    });
     expect(loaded.some((url) => url.endsWith("/blocks/core.js"))).toBe(true);
     expect(
       loaded.filter((url) =>
-        /\.css$|\/preact|\/packages\/ui\/|\/blocks\/(?:Block|block-icons|use-)/.test(url),
+        /\.css$|\/preact|\/packages\/ui\/|\/blocks\/(?:Block|block-icons|use-|VariableManager|ExprSlot|ExprBuilder|SlotPopover)/.test(
+          url,
+        ),
       ),
     ).toEqual([]);
   });

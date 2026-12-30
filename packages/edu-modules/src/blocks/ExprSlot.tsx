@@ -1,5 +1,5 @@
 import { ChevronDownIcon } from "@oide/ui";
-import { useId, useRef } from "preact/hooks";
+import { useId, useRef, useState } from "preact/hooks";
 import { AngleDial } from "./AngleDial.js";
 import type { BlockProgramMode, ExprNode, SensorKind } from "./ast.js";
 import {
@@ -9,7 +9,8 @@ import {
   stepNumber,
   type BlockPart,
 } from "./block-registry.js";
-import { getTypeHintDe, inferExprType } from "./expr-types.js";
+import { ExprBuilder, hasExpressionOptions } from "./ExprBuilder.js";
+import { getTypeHintDe, inferExprType, isOperatorAllowed, type ExprType } from "./expr-types.js";
 import { SlotPopover } from "./SlotPopover.js";
 import { useSlotVisit } from "./use-slot-visit.js";
 
@@ -17,9 +18,15 @@ type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
 
 interface EditableSlotProps {
   readonly slot: SlotPart;
+  readonly mode: BlockProgramMode;
   /** Set if the value does not fit: id of the text that explains it. */
   readonly hintId: string | undefined;
   readonly revision: number;
+  readonly variables: readonly string[];
+  readonly variableTypes: Readonly<Record<string, ExprType>> | undefined;
+  readonly allowVariables: boolean;
+  readonly allowedOperators: readonly string[] | undefined;
+  readonly onCreateVariable: ((name: string) => string | null) | undefined;
   readonly onChange: (expr: ExprNode) => void;
   readonly onLeft: (() => void) | undefined;
 }
@@ -77,12 +84,10 @@ function NumberPad({
   canBeNegative,
   canHaveComma,
   onKey,
-  onDone,
 }: {
   readonly canBeNegative: boolean;
   readonly canHaveComma: boolean;
   readonly onKey: (key: string) => void;
-  readonly onDone: () => void;
 }) {
   const renderKey = (key: string, labelDe: string = key, face: string = key) => (
     <button
@@ -101,10 +106,6 @@ function NumberPad({
       {canBeNegative ? renderKey("sign", "Vorzeichen wechseln", "±") : <span />}
       {renderKey("0")}
       {canHaveComma ? renderKey(",", "Komma") : <span />}
-      {renderKey("delete", "Löschen", "⌫")}
-      <button type="button" class="oide-btn oide-btn--primary" onClick={onDone}>
-        Fertig
-      </button>
     </div>
   );
 }
@@ -115,13 +116,28 @@ const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
  * Shows exactly what is typed until the slot is left. Saving waits while the text is no number or
  * too small ("0" on the way to "0,5"); the block itself decides how to round the value.
  */
-function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotProps) {
-  const { expr, labelDe } = slot;
+function NumberSlot({
+  slot,
+  mode,
+  hintId,
+  revision,
+  variables,
+  variableTypes,
+  allowVariables,
+  allowedOperators,
+  onCreateVariable,
+  onChange,
+  onLeft,
+}: EditableSlotProps) {
+  const { expr, labelDe, expected } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
   const canBeNegative = min === undefined || min < 0;
   const helpId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const [showBuilder, setShowBuilder] = useState(false);
   const value = expr.kind === "number" ? expr.value : null;
+  const canBuildExpr = hasExpressionOptions(expected, mode, allowVariables, allowedOperators);
+
   /** "6,5" times is no number here. Saving 6 would show one number and use another. */
   const parse = (text: string): number | null => {
     const typed = parseNumberDe(text);
@@ -140,10 +156,14 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
         : null;
     },
     onChange,
-    onLeft,
+    onLeft: () => {
+      setShowBuilder(false);
+      onLeft?.();
+    },
   });
   /** An empty draft over an expression asks for a number; the expression stays until there is one. */
   const { draft } = visit;
+  const isBuilderOpen = visit.isOpen && showBuilder;
 
   const change = (next: number) => {
     if (next !== value) {
@@ -165,6 +185,12 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
     const current = (draft === null ? null : parse(draft)) ?? value ?? 0;
     const next = stepNumber(current, delta);
     setNumber(min === undefined ? next : Math.max(min, next));
+  };
+  const pressPadKey = (key: string) => {
+    if (inputRef.current !== null) {
+      pressKey(inputRef.current, key);
+      typeDraft(inputRef.current.value);
+    }
   };
 
   const isField = value !== null || draft !== null;
@@ -198,6 +224,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
           onInput={(e) => typeDraft(e.currentTarget.value)}
           onClick={(e) => {
             if (!visit.isOpen) {
+              setShowBuilder(false);
               visit.open();
               e.currentTarget.select();
             }
@@ -210,6 +237,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
               if (visit.isOpen) {
                 visit.close();
               } else {
+                setShowBuilder(false);
                 visit.open();
                 e.currentTarget.select();
               }
@@ -225,9 +253,25 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
           aria-haspopup="dialog"
           aria-expanded={visit.isOpen}
           aria-describedby={hintId}
-          onClick={() => (visit.isOpen ? visit.close() : visit.open())}
+          onClick={() => {
+            setShowBuilder(false);
+            if (visit.isOpen) {
+              visit.close();
+            } else {
+              visit.open();
+            }
+          }}
         >
-          <ExprText expr={expr} shape="pill" isTrigger />
+          <ExprText
+            expr={expr}
+            shape={
+              inferExprType(expr, variableTypes !== undefined ? { variableTypes } : undefined) ===
+              "boolean"
+                ? "hexagon"
+                : "pill"
+            }
+            isTrigger
+          />
         </button>
       )}
       {isField ? (
@@ -237,7 +281,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
       ) : null}
       {visit.isOpen ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
-          {isField ? (
+          {isField && !isBuilderOpen ? (
             <>
               {/* Repeats the field, in case a small screen leaves no room beside it. */}
               <p class="oide-blk-popover-title" aria-hidden="true">
@@ -250,19 +294,80 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
                 <NumberPad
                   canBeNegative={canBeNegative}
                   canHaveComma={!whole}
-                  onKey={(key) => {
-                    if (inputRef.current !== null) {
-                      pressKey(inputRef.current, key);
-                      typeDraft(inputRef.current.value);
-                    }
-                  }}
-                  onDone={() => visit.close()}
+                  onKey={pressPadKey}
                 />
               </div>
-              <RestoreButton
-                expr={visit.restorable}
-                onRestore={visit.close}
+              <div class="oide-blk-numpad-footer">
+                <button
+                  type="button"
+                  class="oide-btn oide-blk-numpad-del"
+                  aria-label="Löschen"
+                  onClick={() => pressPadKey("delete")}
+                >
+                  ⌫
+                </button>
+                {canBuildExpr ? (
+                  <button
+                    type="button"
+                    class="oide-btn oide-blk-expr-toggle"
+                    aria-label="Variable, Sensor oder Rechnung wählen"
+                    onClick={() => {
+                      visit.focusPopover();
+                      setShowBuilder(true);
+                    }}
+                  >
+                    Rechnen / x
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary"
+                  onClick={() => visit.close()}
+                >
+                  Fertig
+                </button>
+              </div>
+              <RestoreButton expr={visit.restorable} onRestore={visit.close} />
+            </>
+          ) : isField && isBuilderOpen ? (
+            <>
+              <p class="oide-blk-popover-title">
+                {labelDe}: <strong>{formatExprDe(expr)}</strong>
+              </p>
+              <button
+                type="button"
+                class="oide-btn oide-blk-popover-wide"
+                onClick={() => setShowBuilder(false)}
+              >
+                ← Zurück zur Zahl
+              </button>
+              <ExprBuilder
+                key="builder"
+                expr={expr}
+                expected={expected}
+                slotLabelDe={labelDe}
+                mode={mode}
+                variables={variables}
+                variableTypes={variableTypes}
+                allowVariables={allowVariables}
+                allowedOperators={allowedOperators}
+                onChange={(next) => {
+                  if (next.kind !== "number") {
+                    visit.focusPopover();
+                  }
+                  visit.setDraft(null);
+                  visit.change(next);
+                }}
+                onCreateVariable={onCreateVariable}
+                onDone={() => visit.close()}
               />
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary oide-blk-popover-wide"
+                onClick={() => visit.close()}
+              >
+                Fertig
+              </button>
             </>
           ) : (
             <>
@@ -274,11 +379,35 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
                 autofocus
                 class="oide-btn oide-blk-popover-wide"
                 onClick={() => {
+                  setShowBuilder(false);
                   visit.focusSlot();
                   visit.setDraft("");
                 }}
               >
                 Stattdessen eine Zahl eingeben
+              </button>
+              {canBuildExpr ? (
+                <ExprBuilder
+                  key="builder"
+                  expr={expr}
+                  expected={expected}
+                  slotLabelDe={labelDe}
+                  mode={mode}
+                  variables={variables}
+                  variableTypes={variableTypes}
+                  allowVariables={allowVariables}
+                  allowedOperators={allowedOperators}
+                  onChange={visit.change}
+                  onCreateVariable={onCreateVariable}
+                  onDone={() => visit.close()}
+                />
+              ) : null}
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary oide-blk-popover-wide"
+                onClick={() => visit.close()}
+              >
+                Fertig
               </button>
             </>
           )}
@@ -324,26 +453,40 @@ function isSameCondition(a: ExprNode, b: ExprNode): boolean {
 
 function ConditionSlot({
   slot,
-  hintId,
   mode,
+  hintId,
   revision,
+  variables,
+  variableTypes,
+  allowVariables,
+  allowedOperators,
+  onCreateVariable,
   onChange,
   onLeft,
-}: EditableSlotProps & { readonly mode: BlockProgramMode }) {
-  const { expr, labelDe } = slot;
+}: EditableSlotProps) {
+  const { expr, labelDe, expected } = slot;
   const { isNegated, question } = splitNegation(expr);
   const conditions = getConditions(mode);
   const findCondition = (wanted: ExprNode) =>
     conditions.findIndex((condition) => isSameCondition(condition, wanted));
   const current = findCondition(question);
+  const allowNot = isOperatorAllowed("not", allowedOperators);
+  const canBuildExpr = hasExpressionOptions(expected, mode, allowVariables, allowedOperators);
+  const [showBuilder, setShowBuilder] = useState(false);
+
   const visit = useSlotVisit({
     expr,
     revision,
     isRightKind: hintId === undefined,
     isSimple: (candidate) => findCondition(splitNegation(candidate).question) >= 0,
     onChange,
-    onLeft,
+    onLeft: () => {
+      setShowBuilder(false);
+      onLeft?.();
+    },
   });
+  const isBuilderOpen = visit.isOpen && showBuilder;
+
   return (
     <span {...visit.slotProps}>
       <button
@@ -354,7 +497,14 @@ function ConditionSlot({
         aria-haspopup="dialog"
         aria-expanded={visit.isOpen}
         aria-describedby={hintId}
-        onClick={() => (visit.isOpen ? visit.close() : visit.open())}
+        onClick={() => {
+          setShowBuilder(false);
+          if (visit.isOpen) {
+            visit.close();
+          } else {
+            visit.open();
+          }
+        }}
       >
         <ExprText expr={expr} shape="hexagon" isTrigger />
       </button>
@@ -363,37 +513,209 @@ function ConditionSlot({
           <p class="oide-blk-popover-title">
             {labelDe}: <strong>{formatExprDe(expr)}</strong>
           </p>
+          {isBuilderOpen ? (
+            <>
+              <button
+                type="button"
+                class="oide-btn oide-blk-popover-wide"
+                onClick={() => setShowBuilder(false)}
+              >
+                ← Ja/Nein-Fragen
+              </button>
+              <ExprBuilder
+                expr={expr}
+                expected={expected}
+                slotLabelDe={labelDe}
+                mode={mode}
+                variables={variables}
+                variableTypes={variableTypes}
+                allowVariables={allowVariables}
+                allowedOperators={allowedOperators}
+                onChange={visit.change}
+                onCreateVariable={onCreateVariable}
+                onDone={() => visit.close()}
+              />
+              <RestoreButton expr={visit.restorable} onRestore={visit.close} />
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary oide-blk-popover-wide"
+                onClick={() => visit.close()}
+              >
+                Fertig
+              </button>
+            </>
+          ) : (
+            <>
+              <div class="oide-blk-cond-actions">
+                <button
+                  type="button"
+                  class="oide-btn"
+                  aria-pressed={isNegated}
+                  disabled={hintId !== undefined || (!allowNot && !isNegated)}
+                  onClick={() => visit.change(isNegated ? question : negate(expr))}
+                >
+                  nicht
+                </button>
+                {canBuildExpr ? (
+                  <button
+                    type="button"
+                    class="oide-btn"
+                    onClick={() => setShowBuilder(true)}
+                  >
+                    {current < 0 && hintId === undefined
+                      ? "Ausdruck bearbeiten"
+                      : "Vergleich / und / oder"}
+                  </button>
+                ) : null}
+              </div>
+              <div class="oide-blk-conditions" role="group" aria-label="Ja/Nein-Fragen">
+                {conditions.map((condition, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    class="oide-blk-slot-btn"
+                    autofocus={index === Math.max(0, current)}
+                    aria-pressed={index === current}
+                    onClick={() =>
+                      visit.close(
+                        index === current ? null : isNegated ? negate(condition) : condition,
+                      )
+                    }
+                  >
+                    <ExprText expr={condition} shape="hexagon" />
+                  </button>
+                ))}
+              </div>
+              <RestoreButton expr={visit.restorable} onRestore={visit.close} />
+            </>
+          )}
+        </SlotPopover>
+      ) : null}
+    </span>
+  );
+}
+
+const isStringLiteral = (expr: ExprNode): boolean => expr.kind === "string";
+
+function TextSlot({
+  slot,
+  mode,
+  hintId,
+  revision,
+  variables,
+  variableTypes,
+  allowVariables,
+  allowedOperators,
+  onCreateVariable,
+  onChange,
+  onLeft,
+}: EditableSlotProps) {
+  const { expr, labelDe, expected } = slot;
+  const canBuildExpr = hasExpressionOptions(expected, mode, allowVariables, allowedOperators);
+  const visit = useSlotVisit({
+    expr,
+    revision,
+    isRightKind: hintId === undefined,
+    isSimple: isStringLiteral,
+    onChange,
+    onLeft,
+  });
+  const isField = expr.kind === "string";
+
+  return (
+    <span {...visit.slotProps}>
+      {isField ? (
+        <input
+          data-slot-trigger
+          type="text"
+          class="oide-blk-field oide-blk-field--text"
+          aria-label={labelDe}
+          aria-describedby={hintId}
+          maxLength={512}
+          value={expr.value}
+          onInput={(e) => visit.change({ kind: "string", value: e.currentTarget.value })}
+          onClick={() => {
+            if (!visit.isOpen && canBuildExpr) {
+              visit.open();
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && canBuildExpr) {
+              if (visit.isOpen) {
+                visit.close();
+              } else {
+                visit.open();
+              }
+            }
+          }}
+        />
+      ) : (
+        <button
+          type="button"
+          data-slot-trigger
+          class="oide-blk-slot-btn"
+          aria-label={`${labelDe}: ${formatExprDe(expr)}`}
+          aria-haspopup="dialog"
+          aria-expanded={visit.isOpen}
+          aria-describedby={hintId}
+          onClick={() => (visit.isOpen ? visit.close() : visit.open())}
+        >
+          <ExprText
+            expr={expr}
+            shape={
+              inferExprType(expr, variableTypes !== undefined ? { variableTypes } : undefined) ===
+              "boolean"
+                ? "hexagon"
+                : "pill"
+            }
+            isTrigger
+          />
+        </button>
+      )}
+      {visit.isOpen && canBuildExpr ? (
+        <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
+          <p class="oide-blk-popover-title">
+            {labelDe}: <strong>{formatExprDe(expr)}</strong>
+          </p>
+          {!isField ? (
+            <button
+              type="button"
+              autofocus
+              class="oide-btn oide-blk-popover-wide"
+              onClick={() => {
+                visit.focusSlot();
+                visit.change({ kind: "string", value: "" });
+              }}
+            >
+              Stattdessen Text eingeben
+            </button>
+          ) : null}
+          <ExprBuilder
+            expr={expr}
+            expected={expected}
+            slotLabelDe={labelDe}
+            mode={mode}
+            variables={variables}
+            variableTypes={variableTypes}
+            allowVariables={allowVariables}
+            allowedOperators={allowedOperators}
+            onChange={(next) => {
+              if (isField && next.kind !== "string") {
+                visit.focusPopover();
+              }
+              visit.change(next);
+            }}
+            onCreateVariable={onCreateVariable}
+            onDone={() => visit.close()}
+          />
+          <RestoreButton expr={visit.restorable} onRestore={visit.close} />
           <button
             type="button"
-            class="oide-btn oide-blk-popover-wide"
-            aria-pressed={isNegated}
-            disabled={hintId !== undefined}
-            onClick={() => visit.change(isNegated ? question : negate(expr))}
+            class="oide-btn oide-btn--primary oide-blk-popover-wide"
+            onClick={() => visit.close()}
           >
-            nicht
+            Fertig
           </button>
-          <div class="oide-blk-conditions" role="group" aria-label="Ja/Nein-Fragen">
-            {conditions.map((condition, index) => (
-              <button
-                key={index}
-                type="button"
-                class="oide-blk-slot-btn"
-                autofocus={index === Math.max(0, current)}
-                aria-pressed={index === current}
-                onClick={() =>
-                  visit.close(
-                    index === current ? null : isNegated ? negate(condition) : condition,
-                  )
-                }
-              >
-                <ExprText expr={condition} shape="hexagon" />
-              </button>
-            ))}
-          </div>
-          <RestoreButton
-            expr={visit.restorable}
-            onRestore={visit.close}
-          />
         </SlotPopover>
       ) : null}
     </span>
@@ -409,38 +731,76 @@ export interface ExprSlotProps {
   readonly onChange: (expr: ExprNode) => void;
   /** This value is done: whatever comes next is a step of its own. */
   readonly onLeft?: (() => void) | undefined;
+  /** Known variables in the workspace (program + newly created in RAM). */
+  readonly variables?: readonly string[];
+  /** Static variable type map for German type hints and mismatched-variable guards. */
+  readonly variableTypes?: Readonly<Record<string, ExprType>>;
+  /** Policy toggle (#152): hides variable selection when `false`. @default true */
+  readonly allowVariables?: boolean;
+  /** Policy operator allowlist (#152); `undefined` allows all operators. */
+  readonly allowedOperators?: readonly string[];
+  readonly onCreateVariable?: (name: string) => string | null;
 }
 
 /**
  * A value inside a block. Its shape tells what belongs there, and the box that opens on a tap only
  * offers what fits. Values that do not fit can only come from a file; they get an explanation.
  */
-export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: ExprSlotProps) {
-  const { expr, expected, labelDe } = slot;
+export function ExprSlot({
+  slot,
+  mode,
+  readOnly,
+  revision,
+  onChange,
+  onLeft,
+  variables = [],
+  variableTypes,
+  allowVariables = true,
+  allowedOperators,
+  onCreateVariable,
+}: ExprSlotProps) {
+  const { expr, expected } = slot;
   const id = useId();
-  const hint = getTypeHintDe(expr, expected);
+  const typeContext = variableTypes !== undefined ? { variableTypes } : undefined;
+  const hint = getTypeHintDe(expr, expected, typeContext);
   const hintId = hint === null ? undefined : id;
   const isCondition =
-    expected === "boolean" || (expected !== "number" && inferExprType(expr) === "boolean");
-  const editable = { slot, hintId, revision, onChange, onLeft };
+    expected === "boolean" ||
+    (expected === "any" &&
+      (expr.kind === "boolean" ||
+        (expr.kind === "sensor" && inferExprType(expr, typeContext) === "boolean")));
+  const isText = expected === "string" || (expected === "any" && expr.kind === "string");
+  const editable: EditableSlotProps = {
+    slot,
+    mode,
+    hintId,
+    revision,
+    variables,
+    variableTypes,
+    allowVariables,
+    allowedOperators,
+    onCreateVariable,
+    onChange,
+    onLeft,
+  };
   return (
     <>
       {!readOnly && isCondition ? (
-        <ConditionSlot {...editable} mode={mode} />
-      ) : !readOnly && expr.kind === "string" && expected !== "number" ? (
-        <input
-          type="text"
-          class="oide-blk-field oide-blk-field--text"
-          aria-label={labelDe}
-          maxLength={512}
-          value={expr.value}
-          onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
-          onBlur={onLeft}
-        />
-      ) : !readOnly && (expr.kind === "number" || expected !== "string") ? (
+        <ConditionSlot {...editable} />
+      ) : !readOnly && isText ? (
+        <TextSlot {...editable} />
+      ) : !readOnly ? (
         <NumberSlot {...editable} />
       ) : (
-        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} />
+        <ExprText
+          expr={expr}
+          shape={
+            expected === "boolean" ||
+            (expected !== "number" && inferExprType(expr, typeContext) === "boolean")
+              ? "hexagon"
+              : "pill"
+          }
+        />
       )}
       {hint !== null ? (
         <span id={hintId} class="oide-blk-hint">

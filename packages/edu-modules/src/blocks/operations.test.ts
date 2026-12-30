@@ -6,18 +6,25 @@ import {
   type BlockNode,
   type BlockProgramDocument,
 } from "./ast.js";
-import { BLOCKS_PRESETS } from "./examples.js";
+import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
 import {
+  countProgramVariableReferences,
+  countVariableReferences,
   duplicateBlock,
   ensureUniqueBlockIds,
   insertAt,
+  listProgramVariables,
+  mergeVariableNames,
   moveBlock,
   removeById,
+  renameVariable,
   toggleDisabled,
   updateBlock,
+  validateVariableNameDe,
   withoutDisabledBlocks,
   wrapRange,
 } from "./operations.js";
+import { runBlocksProgram } from "./vm.js";
 import { getPaletteItems } from "./palette-items.js";
 import {
   findBlockPath,
@@ -383,5 +390,187 @@ describe("paused blocks", () => {
   it("cost nothing if there are none", () => {
     const doc = program([say("a"), repeat("r", [say("b")])]);
     expect(withoutDisabledBlocks(doc)).toBe(doc);
+  });
+});
+
+describe("program variable operations (#168)", () => {
+  const richDoc: BlockProgramDocument = {
+    schema: BLOCKS_SCHEMA_VERSION,
+    mode: "turtle",
+    fibers: [
+      {
+        id: "main",
+        trigger: "on_start",
+        blocks: [
+          { id: "v1", kind: "set_var", name: "laenge", value: { kind: "number", value: 20 } },
+          {
+            id: "v2",
+            kind: "set_var",
+            name: "winkel",
+            value: {
+              kind: "binary",
+              op: "+",
+              left: { kind: "var", name: "laenge" },
+              right: { kind: "number", value: 40 },
+            },
+          },
+          {
+            id: "loop",
+            kind: "repeat",
+            times: { kind: "var", name: "runden" },
+            body: [
+              {
+                id: "if1",
+                kind: "if_else",
+                cond: {
+                  kind: "binary",
+                  op: "and",
+                  left: {
+                    kind: "binary",
+                    op: ">",
+                    left: { kind: "var", name: "laenge" },
+                    right: { kind: "number", value: 0 },
+                  },
+                  right: { kind: "unary", op: "not", arg: { kind: "boolean", value: false } },
+                },
+                thenBody: [
+                  { id: "fwd", kind: "turtle_forward", steps: { kind: "var", name: "laenge" } },
+                  { id: "turn", kind: "turtle_turn_right", deg: { kind: "var", name: "winkel" } },
+                  {
+                    id: "grow",
+                    kind: "change_var",
+                    name: "laenge",
+                    delta: { kind: "number", value: 5 },
+                  },
+                ],
+                elseBody: [
+                  {
+                    id: "paused-say",
+                    kind: "say",
+                    disabled: true,
+                    text: { kind: "var", name: "laenge" },
+                  },
+                ],
+              },
+            ],
+          },
+          { id: "untouched", kind: "turtle_pen", down: true },
+        ],
+      },
+      {
+        id: "sig",
+        trigger: "on_broadcast",
+        eventName: "reset",
+        blocks: [
+          {
+            id: "w1",
+            kind: "while_do",
+            cond: {
+              kind: "binary",
+              op: "<",
+              left: { kind: "var", name: "laenge" },
+              right: { kind: "number", value: 100 },
+            },
+            body: [
+              { id: "bw", kind: "turtle_backward", steps: { kind: "var", name: "laenge" } },
+              { id: "wd", kind: "turtle_width", width: { kind: "var", name: "laenge" } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  it("lists all variables across all fibers and nested expressions, deterministically sorted", () => {
+    expect(listProgramVariables(program([]))).toEqual([]);
+    expect(listProgramVariables(richDoc)).toEqual(["laenge", "runden", "winkel"]);
+    expect(listProgramVariables(getBlocksPreset("spiral").document)).toEqual(["laenge"]);
+    expect(mergeVariableNames(["z", "a"], ["m", "a", " __proto__ ", "  "])).toEqual(["a", "m", "z"]);
+  });
+
+  it("counts variable references prototype-safely", () => {
+    expect(countVariableReferences(getBlocksPreset("spiral").document, "laenge")).toBe(3);
+    expect(countVariableReferences(richDoc, "laenge")).toBe(9);
+    expect(countVariableReferences(richDoc, "winkel")).toBe(2);
+    expect(countVariableReferences(richDoc, "runden")).toBe(1);
+    expect(countVariableReferences(richDoc, "missing")).toBe(0);
+    expect(countVariableReferences(richDoc, "__proto__")).toBe(0);
+
+    const counts = countProgramVariableReferences(richDoc);
+    expect(Object.getPrototypeOf(counts)).toBeNull();
+    expect(counts["laenge"]).toBe(9);
+    expect(counts["toString"]).toBeUndefined();
+  });
+
+  it("validates candidate variable names with clear German hints", () => {
+    expect(validateVariableNameDe("")).toMatch(/Variablennamen/);
+    expect(validateVariableNameDe("   ")).toMatch(/Variablennamen/);
+    expect(validateVariableNameDe("a".repeat(65))).toMatch(/64/);
+    expect(validateVariableNameDe("a\nb")).toMatch(/nicht erlaubte/);
+    expect(validateVariableNameDe("__proto__")).toMatch(/reserviert/);
+    expect(validateVariableNameDe("constructor")).toMatch(/reserviert/);
+    expect(validateVariableNameDe("laenge", ["laenge", "x"])).toMatch(/gibt es bereits/);
+    expect(validateVariableNameDe("laenge", ["laenge", "x"], "laenge")).toBeNull();
+    expect(validateVariableNameDe("seite_1", ["laenge", "x"])).toBeNull();
+  });
+
+  it("renames a variable across all fibers, blocks, and nested expressions without mutation", () => {
+    const beforeJson = JSON.stringify(richDoc);
+    const renamed = renameVariable(richDoc, "laenge", "seite");
+
+    expect(renamed).not.toBe(richDoc);
+    expect(JSON.stringify(richDoc)).toBe(beforeJson);
+    expect(listProgramVariables(renamed)).toEqual(["runden", "seite", "winkel"]);
+    expect(countVariableReferences(renamed, "laenge")).toBe(0);
+    expect(countVariableReferences(renamed, "seite")).toBe(9);
+    // Untouched blocks keep their exact object identity
+    expect(renamed.fibers[0]!.blocks[3]).toBe(richDoc.fibers[0]!.blocks[3]);
+    expect(parseBlockProgram(serializeBlockProgram(renamed))).toEqual(renamed);
+
+    // VM execution agrees on spiral preset after renaming
+    const spiral = getBlocksPreset("spiral").document;
+    const renamedSpiral = renameVariable(spiral, "laenge", "seite");
+    const runOld = runBlocksProgram(spiral);
+    const runNew = runBlocksProgram(renamedSpiral);
+    expect(runNew.finalVars["seite"]).toBe(runOld.finalVars["laenge"]);
+    expect(runNew.turtleState).toEqual(runOld.turtleState);
+  });
+
+  it("rejects invalid renames, collisions, and locked blocks atomically", () => {
+    expect(renameVariable(richDoc, "laenge", "laenge")).toBe(richDoc);
+    expect(renameVariable(richDoc, "laenge", "  ")).toBe(richDoc);
+    expect(renameVariable(richDoc, "laenge", "__proto__")).toBe(richDoc);
+    expect(renameVariable(richDoc, "laenge", "constructor")).toBe(richDoc);
+    expect(renameVariable(richDoc, "laenge", "a\nb")).toBe(richDoc);
+    expect(renameVariable(richDoc, "missing", "neu")).toBe(richDoc);
+    // Collision blocked by default
+    expect(renameVariable(richDoc, "laenge", "winkel")).toBe(richDoc);
+    // Explicit merge allowed when opted in
+    const merged = renameVariable(richDoc, "laenge", "winkel", { allowMerge: true });
+    expect(listProgramVariables(merged)).toEqual(["runden", "winkel"]);
+    expect(countVariableReferences(merged, "winkel")).toBe(11);
+    // Locked block touching oldName aborts the whole rename
+    expect(renameVariable(richDoc, "laenge", "seite", { lockedBlockIds: new Set(["fwd"]) })).toBe(
+      richDoc,
+    );
+    // Locked unrelated block does not block rename
+    const withUnrelatedLock = renameVariable(richDoc, "laenge", "seite", {
+      lockedBlockIds: new Set(["untouched"]),
+    });
+    expect(countVariableReferences(withUnrelatedLock, "seite")).toBe(9);
+  });
+
+  it("handles prototype property names safely during listing, counting and renaming", () => {
+    const protoDoc = program([
+      { id: "p1", kind: "set_var", name: "toString", value: { kind: "number", value: 1 } },
+      { id: "p2", kind: "say", text: { kind: "var", name: "toString" } },
+    ]);
+    expect(listProgramVariables(protoDoc)).toEqual(["toString"]);
+    expect(countVariableReferences(protoDoc, "toString")).toBe(2);
+    const counts = countProgramVariableReferences(protoDoc);
+    expect(counts["toString"]).toBe(2);
+    const renamed = renameVariable(protoDoc, "toString", "wert");
+    expect(listProgramVariables(renamed)).toEqual(["wert"]);
+    expect(countVariableReferences(renamed, "wert")).toBe(2);
   });
 });

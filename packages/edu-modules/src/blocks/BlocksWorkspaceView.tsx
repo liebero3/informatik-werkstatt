@@ -25,6 +25,7 @@ import { getPaletteItems } from "./palette-items.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
+import { VariableManager } from "./VariableManager.js";
 import { runBlocksProgram } from "./vm.js";
 import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
 
@@ -34,6 +35,10 @@ export interface BlocksWorkspaceViewProps {
   readonly filePath?: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
+  /** Policy toggle (#152): hides VariableManager and variable pickers when `false`. @default true */
+  readonly allowVariables?: boolean;
+  /** Policy operator allowlist (#152); `undefined` allows all operators. */
+  readonly allowedOperators?: readonly string[];
   readonly onChange?: (nextSource: string) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
@@ -170,6 +175,8 @@ export function BlocksWorkspaceView(props: BlocksWorkspaceViewProps) {
 function BlocksEditor({
   source,
   readOnly = false,
+  allowVariables = true,
+  allowedOperators,
   onChange,
   onSecondarySlotChange,
 }: BlocksWorkspaceViewProps) {
@@ -186,6 +193,7 @@ function BlocksEditor({
   const editor = useBlockEditor({
     source,
     readOnly,
+    allowVariables,
     onChange,
     onInteract: leaveTimeTravel,
     onOpenPalette: openPalette,
@@ -199,7 +207,12 @@ function BlocksEditor({
   });
   const isOverBin = (bin: "button" | "palette"): boolean | null =>
     drag === null ? null : drag.target?.kind === "bin" && drag.target.bin === bin;
-  const paletteItems = useMemo(() => getPaletteItems(doc.mode), [doc.mode]);
+  const paletteItems = useMemo(() => {
+    const items = getPaletteItems(doc.mode);
+    return allowVariables
+      ? items
+      : items.filter((item) => item.block.kind !== "set_var" && item.block.kind !== "change_var");
+  }, [allowVariables, doc.mode]);
 
   const fullRun = useMemo(() => runBlocksProgram(doc), [doc]);
   const stepCount = fullRun.trace.length;
@@ -262,12 +275,38 @@ function BlocksEditor({
         id: "vars",
         labelDe: "Variablen",
         render: () => (
-          <VariablesPanel run={fullRun} frame={activeFrame} stepIndex={stepIndex} footer={footer} />
+          <VariablesPanel
+            run={fullRun}
+            frame={activeFrame}
+            stepIndex={stepIndex}
+            footer={footer}
+            manager={
+              <VariableManager
+                variables={editor.availableVariables}
+                referenceCounts={editor.variableReferenceCounts}
+                readOnly={!canEdit}
+                allowVariables={allowVariables}
+                onCreateVariable={editor.createVariable}
+                onRenameVariable={editor.renameProgramVariable}
+                onRemoveUnusedVariable={editor.removeUnusedVariable}
+                onInsertSetVar={(name) => editor.insertVariableBlock("set_var", name)}
+                onInsertChangeVar={(name) => editor.insertVariableBlock("change_var", name)}
+              />
+            }
+          />
         ),
       },
     ];
   }, [
     activeFrame,
+    allowVariables,
+    canEdit,
+    editor.availableVariables,
+    editor.createVariable,
+    editor.insertVariableBlock,
+    editor.removeUnusedVariable,
+    editor.renameProgramVariable,
+    editor.variableReferenceCounts,
     fullRun,
     handleStageAnchor,
     highlightedBlockId,
@@ -402,6 +441,21 @@ function BlocksEditor({
               onInsert={editor.insertItem}
               onLeave={editor.leavePalette}
               isOverBin={isOverBin("palette")}
+              variableManager={
+                allowVariables ? (
+                  <VariableManager
+                    compact
+                    variables={editor.availableVariables}
+                    referenceCounts={editor.variableReferenceCounts}
+                    allowVariables={allowVariables}
+                    onCreateVariable={editor.createVariable}
+                    onRenameVariable={editor.renameProgramVariable}
+                    onRemoveUnusedVariable={editor.removeUnusedVariable}
+                    onInsertSetVar={(name) => editor.insertVariableBlock("set_var", name)}
+                    onInsertChangeVar={(name) => editor.insertVariableBlock("change_var", name)}
+                  />
+                ) : undefined
+              }
             />
           ) : null}
           <div class="oide-blk-viewport">
@@ -412,6 +466,11 @@ function BlocksEditor({
               activeBlockId={activeBlockId}
               insertionPoint={editor.insertionPoint}
               markedBlockIds={editor.wrapIds}
+              variables={editor.availableVariables}
+              variableTypes={editor.variableTypes}
+              allowVariables={allowVariables}
+              {...(allowedOperators !== undefined ? { allowedOperators } : {})}
+              onCreateVariable={editor.createVariable}
               onSelectBlock={editor.selectBlock}
               onSelectInsertionPoint={editor.selectInsertionPoint}
               onMarkVisibilityChange={setMarkVisibility}

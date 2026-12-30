@@ -651,3 +651,75 @@ describe("an edit that leaves the program as it is", () => {
     expect(view.writes).toBe(0);
   });
 });
+
+describe("variable management and undo history (#168)", () => {
+  const setVar = (id: string, name: string, value: number): BlockNode => ({
+    id,
+    kind: "set_var",
+    name,
+    value: { kind: "number", value },
+  });
+  const useVar = (id: string, name: string): BlockNode => ({
+    id,
+    kind: "turtle_forward",
+    steps: { kind: "var", name },
+  });
+
+  it("creates RAM-only variables, inserts blocks, and renames with 1-click undo", async () => {
+    const view = await openWith(setVar("s", "laenge", 20), useVar("g", "laenge"));
+    expect(view.editor.availableVariables).toEqual(["laenge"]);
+    expect(view.editor.variableReferenceCounts["laenge"]).toBe(2);
+
+    // Create a new variable in RAM (zero file writes)
+    let err: string | null = "unset";
+    const writesBefore = view.writes;
+    await view.do((editor) => {
+      err = editor.createVariable("punkte");
+    });
+    expect(err).toBeNull();
+    expect(view.writes).toBe(writesBefore);
+    expect(view.editor.availableVariables).toEqual(["laenge", "punkte"]);
+    expect(view.editor.variableReferenceCounts["punkte"]).toBeUndefined();
+
+    // Duplicate and reserved names are refused with German messages
+    await view.do((editor) => {
+      err = editor.createVariable("punkte");
+    });
+    expect(err).toMatch(/gibt es bereits/);
+    await view.do((editor) => {
+      err = editor.createVariable("__proto__");
+    });
+    expect(err).toMatch(/reserviert/);
+
+    // Rename an unused RAM variable without polluting undo history
+    await view.do((editor) => {
+      err = editor.renameProgramVariable("punkte", "score");
+    });
+    expect(err).toBeNull();
+    expect(view.editor.availableVariables).toEqual(["laenge", "score"]);
+    expect(view.editor.canUndo).toBe(false);
+
+    // Remove unused RAM variable
+    await view.do((editor) => editor.removeUnusedVariable("score"));
+    expect(view.editor.availableVariables).toEqual(["laenge"]);
+
+    // Rename an in-program variable and undo in one click
+    const beforeRename = view.source;
+    await view.do((editor) => {
+      err = editor.renameProgramVariable("laenge", "seite");
+    });
+    expect(err).toBeNull();
+    expect(view.editor.availableVariables).toEqual(["seite"]);
+    expect(view.editor.variableReferenceCounts["seite"]).toBe(2);
+    expect(view.editor.canUndo).toBe(true);
+
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source).toBe(beforeRename);
+    expect(view.editor.availableVariables).toEqual(["laenge"]);
+    expect(view.editor.variableReferenceCounts["laenge"]).toBe(2);
+
+    // Insert set_var / change_var blocks for a named variable
+    await view.do((editor) => editor.insertVariableBlock("change_var", "laenge"));
+    expect(view.editor.variableReferenceCounts["laenge"]).toBe(3);
+  });
+});

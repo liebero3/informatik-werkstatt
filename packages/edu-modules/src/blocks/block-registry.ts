@@ -29,8 +29,13 @@ export interface NumberSlotOptions {
 
 export type BlockPart =
   | { readonly type: "text"; readonly text: string }
-  /** Fixed name inside a block, e.g. a variable or a signal. */
-  | { readonly type: "name"; readonly text: string }
+  /** Fixed name inside a block, e.g. a variable (optionally switchable) or a signal. */
+  | {
+      readonly type: "name";
+      readonly text: string;
+      readonly nameKind?: "variable" | "event";
+      readonly apply?: (nextName: string) => BlockNode;
+    }
   | {
       readonly type: "slot";
       readonly labelDe: string;
@@ -65,7 +70,16 @@ export const COLOR_SWATCHES: readonly { readonly value: string; readonly labelDe
 ];
 
 const text = (value: string): BlockPart => ({ type: "text", text: value });
-const name = (value: string): BlockPart => ({ type: "name", text: value });
+const name = (
+  value: string,
+  nameKind?: "variable" | "event",
+  apply?: (nextName: string) => BlockNode,
+): BlockPart => ({
+  type: "name",
+  text: value,
+  ...(nameKind !== undefined ? { nameKind } : {}),
+  ...(apply !== undefined ? { apply } : {}),
+});
 
 function slot(
   labelDe: string,
@@ -140,13 +154,13 @@ export function describeBlock(block: BlockNode): BlockDescription {
         ],
       };
     case "broadcast":
-      return { category: "control", parts: [text("Sende Signal"), name(block.eventName)] };
+      return { category: "control", parts: [text("Sende Signal"), name(block.eventName, "event")] };
     case "set_var":
       return {
         category: "vars",
         parts: [
           text("Setze"),
-          name(block.name),
+          name(block.name, "variable", (nextName) => ({ ...block, name: nextName })),
           text("auf"),
           slot(`Wert für ${block.name}`, "any", block.value, (value) => ({ ...block, value })),
         ],
@@ -156,7 +170,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
         category: "vars",
         parts: [
           text("Ändere"),
-          name(block.name),
+          name(block.name, "variable", (nextName) => ({ ...block, name: nextName })),
           text("um"),
           slot(`Änderung für ${block.name}`, "number", block.delta, (delta) => ({
             ...block,
@@ -274,7 +288,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
   }
 }
 
-const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
+export const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
   "+": "+",
   "-": "−",
   "*": "×",
@@ -288,6 +302,38 @@ const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
   ">=": "≥",
   and: "und",
   or: "oder",
+};
+
+export const BINARY_OP_BUTTON_DE: Readonly<Record<BinaryOp, string>> = {
+  "+": "+",
+  "-": "−",
+  "*": "×",
+  "/": "÷",
+  "%": "%",
+  "==": "=",
+  "!=": "≠",
+  "<": "<",
+  "<=": "≤",
+  ">": ">",
+  ">=": "≥",
+  and: "und",
+  or: "oder",
+};
+
+export const BINARY_OP_ARIA_DE: Readonly<Record<BinaryOp, string>> = {
+  "+": "Plus (+)",
+  "-": "Minus (−)",
+  "*": "Mal (×)",
+  "/": "Geteilt durch (÷)",
+  "%": "Rest bei Division (%)",
+  "==": "Gleich (=)",
+  "!=": "Ungleich (≠)",
+  "<": "Kleiner als (<)",
+  "<=": "Kleiner oder gleich (≤)",
+  ">": "Größer als (>)",
+  ">=": "Größer oder gleich (≥)",
+  and: "Und",
+  or: "Oder",
 };
 
 export function formatNumberDe(value: number): string {

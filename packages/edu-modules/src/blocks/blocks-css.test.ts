@@ -77,4 +77,11 @@ describe("blocks.css touch targets", () => {
     expect(rule).toContain("width: var(--blk-target);");
     expect(rule).toContain("min-height: var(--blk-target);");
   });
+
+  it("keeps >= 16px font-size on coarse-pointer inputs/selects to prevent iPadOS auto-zoom (#168)", () => {
+    expect(css).toContain("@media (pointer: coarse)");
+    expect(css).toContain(".oide-blk-popover input");
+    expect(css).toContain(".oide-blk-var-manager input");
+    expect(css).toContain("font-size: 16px;");
+  });
 });

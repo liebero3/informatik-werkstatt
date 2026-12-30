@@ -98,10 +98,15 @@ export function useSlotVisit({
     onLeft?.();
   };
 
+  /** Keeps focus safely inside the popover before swapping out a focused inline input. */
+  const focusPopover = () => {
+    slotRef.current?.querySelector<HTMLElement>("[popover]")?.focus({ preventScroll: true });
+  };
+
   /** Moves the focus to the slot with the next render. */
   const focusSlot = () => {
     // A focused button must not disappear: some browsers report that as leaving the slot.
-    slotRef.current?.querySelector<HTMLElement>("[popover]")?.focus({ preventScroll: true });
+    focusPopover();
     wantsFocus.current = true;
   };
   const close = (last: ExprNode | null = null) => {
@@ -138,7 +143,7 @@ export function useSlotVisit({
     // Tapping a button leaves the focus where it is, and with it the caret in the field. Safari
     // would take the focus away from the whole slot, which closes the box before the tap counts.
     onMouseDown: (event: MouseEvent) => {
-      if (!(event.target as Element).matches("input")) {
+      if (!(event.target as Element).matches("input, select, option")) {
         event.preventDefault();
       }
     },
@@ -168,6 +173,7 @@ export function useSlotVisit({
     setDraft: (draft: string | null) => continueVisit({ draft }),
     change,
     close,
+    focusPopover,
     focusSlot,
     /** Can be put back instead of the simple value that is there now. */
     restorable: isSimple(expr) ? replaced : null,
