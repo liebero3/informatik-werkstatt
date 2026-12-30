@@ -1,6 +1,7 @@
 import { h, render, type ComponentChild } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseGridWorldV1 } from "@oide/stage/core";
 import {
   parseBlockProgram,
   serializeBlockProgram,
@@ -9,6 +10,8 @@ import {
   type ExprNode,
 } from "./ast.js";
 import { describeBlock, parseNumberDe } from "./block-registry.js";
+import { getPaletteItems } from "./palette-items.js";
+import type { BlocksPolicyConfig } from "./policy.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor } from "./use-block-editor.js";
 
@@ -60,9 +63,19 @@ const pane = {
       : { focus: () => focused.push(selector), scrollIntoView: () => {} },
 };
 
-function open(source: string) {
+function open(
+  source: string,
+  extraOptions?: { readonly policy?: BlocksPolicyConfig; readonly extraBlocksUnlocked?: boolean },
+) {
   const root = { childNodes: [], firstChild: null };
-  let props = { source, readOnly: false };
+  let props = {
+    source,
+    readOnly: false,
+    ...(extraOptions?.policy !== undefined ? { policy: extraOptions.policy } : {}),
+    ...(extraOptions?.extraBlocksUnlocked !== undefined
+      ? { extraBlocksUnlocked: extraOptions.extraBlocksUnlocked }
+      : {}),
+  };
   let writes = 0;
   const now = {} as { editor: Editor; drag: Drag };
   const View = () => {
@@ -649,5 +662,105 @@ describe("an edit that leaves the program as it is", () => {
     await view.do((editor) => editor.replaceBlock(slot!.apply({ kind: "number", value: 2.5 }), true));
     expect(view.source).toBe(before);
     expect(view.writes).toBe(0);
+  });
+
+  it("enforces locked blocks and toolbox quotas/maxBlocks in editor actions (#152)", async () => {
+    const lockedLoop: BlockNode = { ...loop("r", [go("inside")]), locked: true };
+    // programOf adds a 2nd fiber with 1 block ("other"), so total initial blocks = 3
+    const view = open(programOf(lockedLoop), {
+      policy: {
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 3,
+        blockQuotas: { turtle_forward: 2 },
+      },
+    });
+    await view.outside({});
+
+    // Selecting the locked repeat disables destructive actions
+    await view.do((editor) => editor.selectBlock("r"));
+    expect(view.editor.canApplyAction("delete")).toBe(false);
+    expect(view.editor.canApplyAction("pause")).toBe(false);
+    expect(view.editor.canApplyAction("duplicate")).toBe(false);
+    expect(view.editor.canApplyAction("wrap")).toBe(false);
+
+    // Selecting the unlocked child allows delete/pause, while policy blocks inserting another block (maxBlocks: 2)
+    await view.do((editor) => editor.selectBlock("inside"));
+    expect(view.editor.canApplyAction("delete")).toBe(true);
+    expect(view.editor.canApplyAction("pause")).toBe(true);
+    const fwdItem = getPaletteItems("turtle").find((i) => i.block.kind === "turtle_forward")!;
+    await view.do((editor) => editor.insertItem(fwdItem));
+    expect(view.writes).toBe(0);
+    expect(view.editor.notice).toContain("Höchstzahl");
+
+    // Deleting the unlocked child inside the locked repeat succeeds and frees a slot
+    await view.do((editor) => editor.applyAction("delete", "inside"));
+    expect(view.writes).toBe(1);
+    expect(view.editor.doc.fibers[0]!.blocks[0]!.kind).toBe("repeat");
+    if (view.editor.doc.fibers[0]!.blocks[0]!.kind === "repeat") {
+      expect(view.editor.doc.fibers[0]!.blocks[0]!.body).toHaveLength(0);
+    }
+    // Inserting into the open body of the locked repeat succeeds
+    await view.do((editor) =>
+      editor.selectInsertionPoint({
+        fiberId: "main",
+        containerBlockId: "r",
+        branch: "body",
+        index: 0,
+      }),
+    );
+    await view.do((editor) => editor.insertItem(fwdItem));
+    expect(view.writes).toBe(2);
+    if (view.editor.doc.fibers[0]!.blocks[0]!.kind === "repeat") {
+      expect(view.editor.doc.fibers[0]!.blocks[0]!.body).toHaveLength(1);
+    }
+  });
+
+  it("commits GridWorld level edits via updateGridMap while preserving variants and undo history (#153)", async () => {
+    const initialMap = parseGridWorldV1({
+      schema: "oide.gridworld.v1",
+      title: "Start",
+      cols: 4,
+      rows: 2,
+      theme: "clean",
+      cells: ["S..G", "...."],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+      variants: [
+        {
+          id: "v1",
+          title: "Variante 1",
+          hidden: false,
+          cols: 4,
+          rows: 2,
+          cells: ["S.#G", "...."],
+          actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+        },
+      ],
+    });
+    const gridDoc: BlockProgramDocument = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      gridMap: initialMap,
+      fibers: [{ id: "main", trigger: "on_start", blocks: [{ id: "m1", kind: "grid_move" }] }],
+    };
+    const view = open(serializeBlockProgram(gridDoc));
+    await view.outside({});
+
+    const editedPrimary = parseGridWorldV1({
+      schema: "oide.gridworld.v1",
+      title: "Bearbeitet",
+      cols: 4,
+      rows: 2,
+      theme: "meadow",
+      cells: ["S#.G", "...."],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "south", skin: "robot" }],
+    });
+    await view.do((editor) => editor.updateGridMap(editedPrimary));
+    expect(view.writes).toBe(1);
+    expect(view.editor.doc.gridMap?.theme).toBe("meadow");
+    expect(view.editor.doc.gridMap?.variants).toHaveLength(1);
+    expect(view.editor.canUndo).toBe(true);
+
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.editor.doc.gridMap?.theme).toBe("clean");
   });
 });

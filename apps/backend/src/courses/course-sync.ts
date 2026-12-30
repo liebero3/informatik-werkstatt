@@ -19,7 +19,9 @@ import { sha256Hex } from "../auth/session-service.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import { canManageCourse, hasUnarchivedExam, isCourseStaffRole } from "./assignment-access.js";
 import {
+  normalizeBlocksPolicyConfig,
   parseAssignmentConfig,
+  readAssignmentBlocksPolicy,
   readStarterFiles,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
@@ -123,6 +125,12 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
       manifest.hints !== undefined || synced?.hints !== undefined
         ? mapTaskHintsToAssignment(manifest)
         : undefined,
+    blocksPolicy:
+      manifest.runtime?.blocks !== undefined
+        ? (normalizeBlocksPolicyConfig(manifest.runtime.blocks) ?? null)
+        : synced?.blocksPolicy !== undefined
+          ? null
+          : undefined,
   };
 }
 
@@ -136,6 +144,7 @@ function valuesOfAssignment(row: AssignmentRow): SyncedValues {
     instructionsMarkdown: row.instructions_md,
     starterFiles: [...normalizeStarterFiles(readStarterFiles(row))].sort(byPath),
     hints: [...readAssignmentHints(row)],
+    blocksPolicy: readAssignmentBlocksPolicy(row) ?? null,
   };
 }
 

@@ -326,10 +326,11 @@ function ConditionSlot({
   slot,
   hintId,
   mode,
+  allowNot = true,
   revision,
   onChange,
   onLeft,
-}: EditableSlotProps & { readonly mode: BlockProgramMode }) {
+}: EditableSlotProps & { readonly mode: BlockProgramMode; readonly allowNot?: boolean }) {
   const { expr, labelDe } = slot;
   const { isNegated, question } = splitNegation(expr);
   const conditions = getConditions(mode);
@@ -363,15 +364,17 @@ function ConditionSlot({
           <p class="oide-blk-popover-title">
             {labelDe}: <strong>{formatExprDe(expr)}</strong>
           </p>
-          <button
-            type="button"
-            class="oide-btn oide-blk-popover-wide"
-            aria-pressed={isNegated}
-            disabled={hintId !== undefined}
-            onClick={() => visit.change(isNegated ? question : negate(expr))}
-          >
-            nicht
-          </button>
+          {allowNot || isNegated ? (
+            <button
+              type="button"
+              class="oide-btn oide-blk-popover-wide"
+              aria-pressed={isNegated}
+              disabled={hintId !== undefined}
+              onClick={() => visit.change(isNegated ? question : negate(expr))}
+            >
+              {allowNot ? "nicht" : "„nicht“ entfernen"}
+            </button>
+          ) : null}
           <div class="oide-blk-conditions" role="group" aria-label="Ja/Nein-Fragen">
             {conditions.map((condition, index) => (
               <button
@@ -382,7 +385,11 @@ function ConditionSlot({
                 aria-pressed={index === current}
                 onClick={() =>
                   visit.close(
-                    index === current ? null : isNegated ? negate(condition) : condition,
+                    index === current
+                      ? null
+                      : isNegated && allowNot
+                        ? negate(condition)
+                        : condition,
                   )
                 }
               >
@@ -404,6 +411,8 @@ export interface ExprSlotProps {
   readonly slot: SlotPart;
   readonly mode: BlockProgramMode;
   readonly readOnly: boolean;
+  /** Whether the `not` operator is allowed by the active task policy. @default true */
+  readonly allowNot?: boolean;
   /** Typed text and an open box only last as long as this stays the same. */
   readonly revision: number;
   readonly onChange: (expr: ExprNode) => void;
@@ -415,7 +424,15 @@ export interface ExprSlotProps {
  * A value inside a block. Its shape tells what belongs there, and the box that opens on a tap only
  * offers what fits. Values that do not fit can only come from a file; they get an explanation.
  */
-export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: ExprSlotProps) {
+export function ExprSlot({
+  slot,
+  mode,
+  readOnly,
+  allowNot = true,
+  revision,
+  onChange,
+  onLeft,
+}: ExprSlotProps) {
   const { expr, expected, labelDe } = slot;
   const id = useId();
   const hint = getTypeHintDe(expr, expected);
@@ -426,7 +443,7 @@ export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: E
   return (
     <>
       {!readOnly && isCondition ? (
-        <ConditionSlot {...editable} mode={mode} />
+        <ConditionSlot {...editable} mode={mode} allowNot={allowNot} />
       ) : !readOnly && expr.kind === "string" && expected !== "number" ? (
         <input
           type="text"

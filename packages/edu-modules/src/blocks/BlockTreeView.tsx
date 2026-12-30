@@ -57,6 +57,8 @@ export interface BlockTreeViewProps {
   readonly dropPoint?: InsertionPoint | null;
   /** Blocks marked together, e.g. to put them into a new bracket. */
   readonly markedBlockIds?: readonly string[];
+  /** Whether the `not` operator is offered in condition slot popovers (#152). @default true */
+  readonly allowNotOperator?: boolean;
 }
 
 /** What every part of the tree gets to see. */
@@ -68,12 +70,14 @@ interface TreeProps extends BlockTreeViewProps {
 function PartView({
   part,
   tree,
+  locked = false,
 }: {
   readonly part: BlockPart;
   readonly tree: TreeProps;
+  readonly locked?: boolean;
 }) {
   const { onUpdateBlock } = tree;
-  const readOnly = tree.readOnly === true || onUpdateBlock === undefined;
+  const readOnly = tree.readOnly === true || locked || onUpdateBlock === undefined;
   switch (part.type) {
     case "text":
       return <span class={part.text.startsWith("°") ? "oide-blk-unit" : ""}>{part.text}</span>;
@@ -89,6 +93,7 @@ function PartView({
           slot={part}
           mode={tree.doc.mode}
           readOnly={readOnly}
+          allowNot={tree.allowNotOperator !== false}
           revision={tree.revision ?? 0}
           onChange={(expr) => onUpdateBlock?.(part.apply(expr), true)}
           onLeft={tree.onValueLeft}
@@ -136,9 +141,11 @@ function BlockRow({
   const { onSelectBlock, onBlockKeyDown, onGripPointerDown } = tree;
   const [first, ...rest] = describeBlock(block).parts;
   const isPaused = block.disabled === true;
+  const isLocked = block.locked === true;
+  const canDrag = onGripPointerDown !== undefined && !isLocked;
   const name = (
     <>
-      {onGripPointerDown === undefined ? <BlockIcon kind={block.kind} /> : null}
+      {!canDrag ? <BlockIcon kind={block.kind} /> : null}
       <span>{first?.type === "text" ? first.text : ""}</span>
     </>
   );
@@ -151,7 +158,7 @@ function BlockRow({
         }
       }}
     >
-      {onGripPointerDown !== undefined ? (
+      {canDrag ? (
         // Pointers only: the keyboard moves blocks with Alt and the arrow keys.
         <span
           class="oide-blk-grip"
@@ -168,7 +175,7 @@ function BlockRow({
         <button
           type="button"
           class="oide-blk-name"
-          aria-label={`${getBlockTextDe(block)}${isPaused ? ", pausiert" : ""}`}
+          aria-label={`${getBlockTextDe(block)}${isLocked ? ", fest vorgegeben" : ""}${isPaused ? ", pausiert" : ""}`}
           aria-pressed={tree.selectedBlockId === block.id}
           onKeyDown={(e) => onBlockKeyDown?.(block.id, e)}
         >
@@ -178,8 +185,9 @@ function BlockRow({
         <span class="oide-blk-name">{name}</span>
       )}
       {rest.map((part, index) => (
-        <PartView key={index} part={part} tree={tree} />
+        <PartView key={index} part={part} tree={tree} locked={isLocked} />
       ))}
+      {isLocked ? <span class="oide-blk-badge oide-blk-badge--locked">Fest</span> : null}
       {isPaused ? <span class="oide-blk-badge">Pausiert</span> : null}
     </div>
   );
@@ -315,6 +323,7 @@ function BlockView({
       data-selected={tree.selectedBlockId === block.id}
       data-active={tree.activeBlockId === block.id}
       data-paused={block.disabled === true}
+      data-locked={block.locked === true}
       data-marked={tree.markedBlockIds?.includes(block.id) === true}
       data-dragged={tree.draggedBlockId === block.id}
       onClick={(e) => {

@@ -5,7 +5,12 @@ import {
   UpdateAssignmentRequestSchema,
 } from "./workspace.js";
 import { CanonicalSlugSchema } from "./common.js";
-import { GradeBandSchema, OideTaskYamlV1Schema, SingleSegmentSlugSchema } from "./oide-yaml.js";
+import { BlocksRuntimeConfigSchema } from "./blocks-runtime.js";
+import {
+  GradeBandSchema,
+  OideTaskYamlV1Schema,
+  SingleSegmentSlugSchema,
+} from "./oide-yaml.js";
 
 /**
  * `POST /api/v2/agent/courses/sync`: fills a course from a Course-as-Code directory (`oide sync`).
@@ -32,6 +37,11 @@ export const CourseSyncManifestSchema = Type.Object({
     layer: task.pedagogy.properties.layer,
     preset: task.pedagogy.properties.preset,
   }),
+  runtime: Type.Optional(
+    Type.Object({
+      blocks: Type.Optional(BlocksRuntimeConfigSchema),
+    }),
+  ),
   files: task.files,
   testing: task.testing,
   /** An empty list removes them; missing hints see `valuesOfTask` in the backend. */
@@ -98,6 +108,7 @@ export const COURSE_SYNC_FIELD_LABELS_DE = {
   instructionsMarkdown: "Auftrag",
   starterFiles: "Dateien",
   hints: "Hilfen",
+  blocksPolicy: "Baustein-Regeln",
 } as const;
 export type CourseSyncField = keyof typeof COURSE_SYNC_FIELD_LABELS_DE;
 

@@ -1,5 +1,5 @@
 import type { AutomatonDocument, WordTestCase } from "@oide/edu-modules/automata";
-import type { BlockProgramDocument } from "@oide/edu-modules/blocks/core";
+import type { BlockProgramDocument, BlocksPolicyConfig } from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import type { SqlProfile } from "@oide/sql-engine/profile";
 
@@ -92,6 +92,10 @@ export interface BlocksGradeRequest {
   readonly forbidCollisions?: boolean;
   /** Replaces the map in the program, which learners could have made easier. */
   readonly gridMap?: Record<string, unknown>;
+  /** Evaluates the primary `gridMap` and all `gridMap.variants` (redacting `hidden: true` maps). */
+  readonly evaluateGridVariants?: boolean;
+  /** Server-side toolbox/quota/maxBlocks policy enforced in the grader worker (#152). */
+  readonly blocksPolicy?: BlocksPolicyConfig;
   /** Expectations come from a hidden test: only report whether they are met. */
   readonly hiddenExpectations?: boolean;
 }
@@ -208,8 +212,23 @@ export function usesHiddenTests(request: UnifiedGradeRequest): boolean {
       return request.files.some((file) => file.hidden === true);
     case "python":
       return (request.hiddenAssertions?.length ?? 0) > 0;
-    case "blocks":
-      return request.hiddenExpectations === true;
+    case "blocks": {
+      if (request.hiddenExpectations === true) {
+        return true;
+      }
+      const variants = (request.gridMap as { readonly variants?: readonly unknown[] } | undefined)
+        ?.variants;
+      return (
+        request.evaluateGridVariants === true &&
+        Array.isArray(variants) &&
+        variants.some(
+          (variant) =>
+            typeof variant === "object" &&
+            variant !== null &&
+            (variant as { readonly hidden?: unknown }).hidden === true,
+        )
+      );
+    }
     case "automata":
       return (
         request.hiddenReference === true ||

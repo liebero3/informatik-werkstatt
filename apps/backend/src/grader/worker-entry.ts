@@ -21,7 +21,12 @@ import {
   parseAutomatonDocument,
   type AutomatonDocument,
 } from "@oide/edu-modules/automata";
-import { openBlockProgram, runBlocksProgram } from "@oide/edu-modules/blocks/core";
+import {
+  evaluateBlocksPolicy,
+  evaluateGridVariants,
+  openBlockProgram,
+  runBlocksProgram,
+} from "@oide/edu-modules/blocks/core";
 import { runPython, type PythonRunResult } from "@oide/edu-modules/python";
 import {
   extractDeclaredTypeNames,
@@ -678,6 +683,10 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     }
     document = opened.doc;
   }
+  // M4 SECURITY INVARIANT: canonical server-side `gridMap` unconditionally overwrites the
+  // learner's `document.gridMap` before any execution or variant test!
+  // We intentionally preserve `document.mode` so switching mode to `"turtle"` cannot pass
+  // GridWorld assertions (missing robot fails `forbidCollisions`, `gridGoalRequired`, and variants).
   if (request.gridMap !== undefined) {
     document = { ...document, gridMap: parseGridWorldV1(request.gridMap) };
   }
@@ -708,6 +717,24 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
   ];
 
   const hidden = request.hiddenExpectations === true;
+  const hasOtherExpectations =
+    request.turtleAssertions !== undefined ||
+    request.gridGoalRequired === true ||
+    request.forbidCollisions === true ||
+    request.evaluateGridVariants === true ||
+    request.expectedStdout !== undefined;
+
+  if (request.blocksPolicy !== undefined) {
+    const policyEval = evaluateBlocksPolicy(document, request.blocksPolicy);
+    rawTests.push({
+      name: "Aufgaben-Werkzeugkasten (Baustein-Regeln)",
+      hidden: hidden && !hasOtherExpectations,
+      passed: policyEval.passed,
+      status: policyEval.passed ? "passed" : "failed",
+      ...(policyEval.passed ? {} : { message: policyEval.messagesDe.join(" ") }),
+    });
+  }
+
   if (request.turtleAssertions !== undefined) {
     if (execPassed) {
       rawTests.push(...evaluateTurtleAssertions(stage, request.turtleAssertions, hidden));
@@ -722,29 +749,51 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     }
   }
 
-  if (request.gridGoalRequired === true) {
-    const onGoal = execPassed && run.gridState?.isOnGoal === true;
-    rawTests.push({
-      name: "Labyrinth: Ziel erreicht",
-      hidden,
-      passed: onGoal,
-      status: onGoal ? "passed" : "failed",
-      ...(onGoal ? {} : { message: "Der Roboter hat das Zielfeld noch nicht erreicht." }),
+  if (request.evaluateGridVariants === true) {
+    const variantReport = evaluateGridVariants(document, {
+      includeHidden: true,
+      requireGoal: request.gridGoalRequired !== false,
+      forbidCollisions: request.forbidCollisions === true,
+      ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
+      ...(request.pressedKeys !== undefined ? { pressedKeys: request.pressedKeys } : {}),
     });
-  }
+    for (const mapResult of variantReport.maps) {
+      const isHiddenMap = hidden || mapResult.hidden;
+      rawTests.push({
+        name: `Karte „${mapResult.title}“`,
+        hidden: isHiddenMap,
+        passed: mapResult.passed,
+        status: mapResult.passed ? "passed" : "failed",
+        ...(mapResult.passed
+          ? {}
+          : { message: mapResult.reasonDe ?? "Prüfung auf dieser Karte fehlgeschlagen." }),
+      });
+    }
+  } else {
+    if (request.gridGoalRequired === true) {
+      const onGoal = execPassed && run.gridState?.isOnGoal === true;
+      rawTests.push({
+        name: "Labyrinth: Ziel erreicht",
+        hidden,
+        passed: onGoal,
+        status: onGoal ? "passed" : "failed",
+        ...(onGoal ? {} : { message: "Der Roboter hat das Zielfeld noch nicht erreicht." }),
+      });
+    }
 
-  if (request.forbidCollisions === true) {
-    const collisions = run.gridState?.collisions ?? stage.collisions;
-    // Without a robot nothing can collide, which does not solve a hidden maze.
-    const hasRobot = !hidden || run.gridState !== undefined;
-    const passed = execPassed && hasRobot && collisions === 0;
-    rawTests.push({
-      name: "Labyrinth: Keine Wandkollisionen",
-      hidden,
-      passed,
-      status: passed ? "passed" : "failed",
-      ...(passed ? {} : { message: `${collisions} Kollision(en) erkannt.` }),
-    });
+    if (request.forbidCollisions === true) {
+      const collisions = run.gridState?.collisions ?? stage.collisions;
+      // Without a robot nothing can collide, which does not solve a hidden maze.
+      const hasRobot = !hidden || run.gridState !== undefined;
+      const passed = execPassed && hasRobot && collisions === 0;
+      rawTests.push({
+        name: "Labyrinth: Keine Wandkollisionen",
+        hidden,
+        passed,
+        status: passed ? "passed" : "failed",
+        ...(passed ? {} : { message: `${collisions} Kollision(en) erkannt.` }),
+      });
+    }
   }
 
   if (request.expectedStdout !== undefined) {

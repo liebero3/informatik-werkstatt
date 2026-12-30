@@ -1,4 +1,5 @@
 import { parseGridWorldV1, type GridWorldDocument } from "@oide/stage/core";
+import type { BlocksPolicyConfig } from "./policy.js";
 
 /**
  * Canonical schema version for Kl. 6 Blocks programs (`program.blocks.json`).
@@ -58,8 +59,15 @@ export type ExprNode =
   | { readonly kind: "unary"; readonly op: UnaryOp; readonly arg: ExprNode }
   | { readonly kind: "sensor"; readonly sensor: SensorKind };
 
-/** `disabled`: the pupil paused the block. It stays in the program, but never runs. */
-export type BlockNode = BlockNodeVariant & { readonly disabled?: boolean };
+/**
+ * `disabled`: the pupil paused the block. It stays in the program, but never runs.
+ * `locked`: part of a faded worked example. Cannot be deleted, moved, paused or edited in its
+ * slots; inserting or editing unlocked blocks inside its open bodies remains allowed.
+ */
+export type BlockNode = BlockNodeVariant & {
+  readonly disabled?: boolean;
+  readonly locked?: boolean;
+};
 
 type BlockNodeVariant =
   // Control & Variables
@@ -166,6 +174,8 @@ export interface BlockFiber {
 export interface BlockProgramMeta {
   readonly title?: string;
   readonly showcaseOptOut?: boolean;
+  /** Optional serverless toolbox/quota policy embedded in the document (#152, #164). */
+  readonly blocksPolicy?: BlocksPolicyConfig;
 }
 
 export interface BlockProgramDocument {
@@ -420,6 +430,9 @@ function parseBlockList(
     const block = parseBlockNode(rawBlock, `${path}[${i}]`, depth, state);
     if (isPlainRecord(rawBlock) && !["undefined", "boolean"].includes(typeof rawBlock["disabled"])) {
       state.issues.push({ path: `${path}[${i}].disabled`, message: "'disabled' must be a boolean." });
+    }
+    if (isPlainRecord(rawBlock) && !["undefined", "boolean"].includes(typeof rawBlock["locked"])) {
+      state.issues.push({ path: `${path}[${i}].locked`, message: "'locked' must be a boolean." });
     }
     result.push(isPlainRecord(rawBlock) ? withUnknownFields(rawBlock, block) : block);
   }

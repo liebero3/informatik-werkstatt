@@ -6,6 +6,7 @@ import {
   isHiddenTestConventionPath,
   type AssignmentStarterFile,
   type AssignmentVisibility,
+  type BlocksRuntimeConfig,
   type ModuleKind,
   type PedagogicalPreset,
   type TaskHint,
@@ -19,7 +20,9 @@ import {
 import { hasRunningExam } from "./assignment-access.js";
 import {
   fileModeOf,
+  normalizeBlocksPolicyConfig,
   parseAssignmentConfig,
+  readAssignmentBlocksPolicy,
   readFileOwner,
   readStarterFiles,
   storedPathOf,
@@ -74,6 +77,7 @@ export interface AssignmentPatch {
   readonly instructionsMarkdown?: string | undefined;
   readonly starterFiles?: readonly AssignmentStarterFile[] | undefined;
   readonly hints?: readonly TaskHint[] | undefined;
+  readonly blocksPolicy?: BlocksRuntimeConfig | null | undefined;
   readonly visibility?: AssignmentVisibility | undefined;
 }
 
@@ -194,6 +198,23 @@ function withHints(configJson: string, hints: readonly TaskHint[]): string {
     normalizeTaskHints(hints),
     readAssignmentHints({ config_json: configJson }),
   );
+}
+
+/** Replaces or removes `blocksPolicy` in `config_json` while keeping every other setting intact. */
+function withBlocksPolicy(
+  configJson: string,
+  policy: BlocksRuntimeConfig | null | undefined,
+): string {
+  if (policy === undefined) {
+    return configJson;
+  }
+  const next = policy === null ? undefined : normalizeBlocksPolicyConfig(policy);
+  const previous = readAssignmentBlocksPolicy({ config_json: configJson });
+  if (JSON.stringify(next ?? null) === JSON.stringify(previous ?? null)) {
+    return configJson;
+  }
+  const { blocksPolicy: _previous, ...rest } = parseAssignmentConfig(configJson);
+  return JSON.stringify(next !== undefined ? { ...rest, blocksPolicy: next } : rest);
 }
 
 function withConfigList(
@@ -382,7 +403,10 @@ export function createAssignment(
       input.continueFromSlug ?? null,
       input.dueAt ?? null,
       input.instructionsMarkdown ?? "",
-      withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
+      withBlocksPolicy(
+        withHints(withStarterFiles("{}", starterFiles), input.hints ?? []),
+        input.blocksPolicy,
+      ),
       ctx.actorUserId,
     );
   return getAssignment(db, Number(res.lastInsertRowid))!;
@@ -445,6 +469,9 @@ export function updateAssignment(
   };
   if (patch.hints !== undefined) {
     next.config_json = withHints(next.config_json, patch.hints);
+  }
+  if (patch.blocksPolicy !== undefined) {
+    next.config_json = withBlocksPolicy(next.config_json, patch.blocksPolicy);
   }
   if (current.preset === "exam" && next.preset !== "exam") {
     next.config_json = JSON.stringify({

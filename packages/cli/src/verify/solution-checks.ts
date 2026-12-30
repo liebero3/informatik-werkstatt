@@ -6,11 +6,12 @@ import {
   validateAutomatonDocument,
 } from "@oide/edu-modules/automata";
 import {
+  evaluateBlocksPolicy,
+  evaluateGridVariants,
   parseBlockProgram,
   runBlocksProgram,
   validateBlockProgram,
-  type BlockNode,
-} from "@oide/edu-modules/blocks";
+} from "@oide/edu-modules/blocks/core";
 import { parsePython, PythonSyntaxError, runPython } from "@oide/edu-modules/python";
 import { parseStruktogrammDocument } from "@oide/edu-modules/struktogramm/doc";
 import { validateWebProjectDocument } from "@oide/edu-modules/web";
@@ -438,39 +439,38 @@ function checkPython(
   return diagnostics;
 }
 
-function countBlocks(blocks: readonly BlockNode[]): number {
-  let count = 0;
-  for (const block of blocks) {
-    count += 1;
-    if ("body" in block) {
-      count += countBlocks(block.body);
-    } else if (block.kind === "if_else") {
-      count += countBlocks(block.thenBody) + countBlocks(block.elseBody);
-    }
-  }
-  return count;
-}
-
 function checkBlocksSolution(
   contents: TaskContents,
   solution: readonly TaskSourceFile[],
 ): VerifyDiagnostic[] {
-  const maxBlocks = contents.manifest.runtime?.blocks?.maxBlocks;
+  const blocksPolicy = contents.manifest.runtime?.blocks;
   return solution.flatMap((file) => {
     if (!validateBlockProgram(file.content).valid) {
       return []; // Already reported by the document check.
     }
     const diagnostics: VerifyDiagnostic[] = [];
     const doc = parseBlockProgram(file.content);
-    const blockCount = doc.fibers.reduce((sum, fiber) => sum + countBlocks(fiber.blocks), 0);
-    if (maxBlocks !== undefined && blockCount > maxBlocks) {
-      diagnostics.push(
-        error(
-          "MAX_BLOCKS_EXCEEDED",
-          `Die Musterlösung braucht ${blockCount} Blöcke, maxBlocks erlaubt nur ${maxBlocks}.`,
-          file.path,
+    if (blocksPolicy !== undefined) {
+      const policyResult = evaluateBlocksPolicy(doc, blocksPolicy);
+      if (blocksPolicy.maxBlocks !== undefined && policyResult.blockCount > blocksPolicy.maxBlocks) {
+        diagnostics.push(
+          error(
+            "MAX_BLOCKS_EXCEEDED",
+            `Die Musterlösung braucht ${policyResult.blockCount} Blöcke, maxBlocks erlaubt nur ${blocksPolicy.maxBlocks}.`,
+            file.path,
+          ),
+        );
+      }
+      const otherViolations = [
+        ...new Set(
+          policyResult.violations
+            .filter((v) => v.code !== "max_blocks_exceeded")
+            .map((v) => v.messageDe),
         ),
-      );
+      ];
+      for (const message of otherViolations) {
+        diagnostics.push(error("BLOCKS_POLICY_VIOLATION", message, file.path));
+      }
     }
     const run = runBlocksProgram(doc, { sourceFile: file.name });
     if (run.terminatedReason !== "completed" || run.error !== undefined) {
@@ -481,6 +481,21 @@ function checkBlocksSolution(
           file.path,
         ),
       );
+    } else if (
+      doc.mode === "grid" &&
+      doc.gridMap?.variants !== undefined &&
+      doc.gridMap.variants.length > 0
+    ) {
+      const variants = evaluateGridVariants(doc, { includeHidden: true, sourceFile: file.name });
+      for (const failed of variants.maps.filter((m) => !m.passed)) {
+        diagnostics.push(
+          error(
+            "SOLUTION_RUN_FAILED",
+            `Musterlösung scheitert auf Karte „${failed.title}“: ${failed.reasonDe ?? "Ziel nicht erreicht"}`,
+            file.path,
+          ),
+        );
+      }
     }
     return diagnostics;
   });

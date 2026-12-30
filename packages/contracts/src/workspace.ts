@@ -9,6 +9,7 @@ import {
   Sha256HexSchema,
   UiProfileIdSchema,
 } from "./common.js";
+import { BlocksRuntimeConfigSchema } from "./blocks-runtime.js";
 import { TaskHintsSchema, WorkspaceHintsSchema } from "./task-hints.js";
 
 /**
@@ -64,6 +65,13 @@ export const WorkspaceDetailSchema = Type.Object({
   hints: Type.Optional(WorkspaceHintsSchema),
   /** `true` in exams: neither hints nor practice material may be offered. */
   helpDisabled: Type.Optional(Type.Boolean()),
+  /** Active blocks toolbox/quota/maxBlocks policy from `runtime.blocks` (when configured). */
+  blocksPolicy: Type.Optional(BlocksRuntimeConfigSchema),
+  /**
+   * `true` when this blocks workspace belongs to an assignment with server-side GridWorld
+   * grading maps, so editing `gridMap` in the browser must not affect submission grading.
+   */
+  hasServerGridSpec: Type.Optional(Type.Boolean()),
   files: Type.Array(WorkspaceFileSchema),
 });
 export type WorkspaceDetail = Static<typeof WorkspaceDetailSchema>;

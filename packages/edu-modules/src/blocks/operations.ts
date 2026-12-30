@@ -164,17 +164,42 @@ export function insertAt(
   return editListAt(doc, point, (blocks) => blocks.toSpliced(point.index, 0, inserted));
 }
 
-/** Removes a block together with everything inside it. */
+/** Returns true when this single block is locked as part of a faded worked example (#152). */
+export function isBlockLocked(block: BlockNode): boolean {
+  return block.locked === true;
+}
+
+/**
+ * Returns true when `block` itself is locked or contains any locked descendant block.
+ * Deleting, moving, pausing, or wrapping such a subtree would alter a locked template block.
+ */
+export function containsLockedBlock(block: BlockNode): boolean {
+  if (block.locked === true) {
+    return true;
+  }
+  return getBlockBranches(block).some(({ blocks }) => blocks.some(containsLockedBlock));
+}
+
+/** Removes `locked` flags from a duplicated block subtree so copies never become un-deletable. */
+function stripLocked(block: BlockNode): BlockNode {
+  const { locked: _locked, ...rest } = block;
+  const unlocked = block.locked !== undefined ? (rest as BlockNode) : block;
+  return mapBranches(unlocked, (blocks) => mapStable(blocks, stripLocked));
+}
+
+/** Removes a block together with everything inside it. Locked blocks cannot be removed. */
 export function removeById(doc: BlockProgramDocument, blockId: string): BlockProgramDocument {
+  const path = findBlockPath(doc, blockId);
   const point = getPointBefore(doc, blockId);
-  return point === null
-    ? doc
-    : editListAt(doc, point, (blocks) => blocks.toSpliced(point.index, 1));
+  if (path === null || point === null || containsLockedBlock(path.block)) {
+    return doc;
+  }
+  return editListAt(doc, point, (blocks) => blocks.toSpliced(point.index, 1));
 }
 
 /**
  * Moves a block with its content. `point` refers to the document before the move.
- * A block cannot be moved into itself.
+ * A block cannot be moved into itself, and locked blocks (or containers holding them) cannot move.
  */
 export function moveBlock(
   doc: BlockProgramDocument,
@@ -183,7 +208,12 @@ export function moveBlock(
 ): BlockProgramDocument {
   const path = findBlockPath(doc, blockId);
   const source = getPointBefore(doc, blockId);
-  if (path === null || source === null || !isValidInsertionPoint(doc, point)) {
+  if (
+    path === null ||
+    source === null ||
+    containsLockedBlock(path.block) ||
+    !isValidInsertionPoint(doc, point)
+  ) {
     return doc;
   }
   const targetId = point.containerBlockId;
@@ -211,16 +241,20 @@ export function moveBlock(
   );
 }
 
-/** Inserts a copy with fresh ids directly behind the original. */
+/** Inserts a copy with fresh ids directly behind the original. Locked blocks cannot be copied. */
 export function duplicateBlock(doc: BlockProgramDocument, blockId: string): BlockProgramDocument {
   const path = findBlockPath(doc, blockId);
   const point = getPointAfter(doc, blockId);
-  return path === null || point === null ? doc : insertAt(doc, point, path.block);
+  if (path === null || point === null || isBlockLocked(path.block)) {
+    return doc;
+  }
+  return insertAt(doc, point, stripLocked(path.block));
 }
 
 /**
  * Puts the neighbours `blockIds` (as returned by `getBlockRange`) into the first body of the empty
  * bracket `wrapper`. The wrapped blocks keep their ids, the bracket gets a free one.
+ * Locked blocks (or subtrees containing them) cannot be wrapped.
  */
 export function wrapRange(
   doc: BlockProgramDocument,
@@ -236,20 +270,28 @@ export function wrapRange(
   const bracket = claimIds(wrapper, new Set(flattenBlockIds(doc)));
   return editListAt(doc, point, (blocks) => {
     const inside = blocks.slice(point.index, point.index + blockIds.length);
-    return blockIds.every((id, index) => inside[index]?.id === id)
-      ? blocks.toSpliced(point.index, blockIds.length, withBranch(bracket, body.branch, inside))
-      : blocks;
+    if (
+      !blockIds.every((id, index) => inside[index]?.id === id) ||
+      inside.some(containsLockedBlock)
+    ) {
+      return blocks;
+    }
+    return blocks.toSpliced(point.index, blockIds.length, withBranch(bracket, body.branch, inside));
   });
 }
 
-/** Pauses a block, or switches it on again. A block that runs has no `disabled` field. */
+/** Pauses a block, or switches it on again. Locked blocks (or subtrees containing them) cannot pause. */
 export function toggleDisabled(doc: BlockProgramDocument, blockId: string): BlockProgramDocument {
+  const path = findBlockPath(doc, blockId);
+  if (path === null || containsLockedBlock(path.block)) {
+    return doc;
+  }
   return updateBlock(doc, blockId, ({ disabled, ...block }) =>
     disabled === true ? block : { ...block, disabled: true },
   );
 }
 
-/** Replaces a single block. The id always stays the same. */
+/** Replaces a single block. The id always stays the same; locked blocks cannot be edited. */
 export function updateBlock(
   doc: BlockProgramDocument,
   blockId: string,
@@ -261,7 +303,7 @@ export function updateBlock(
   }
   return editListAt(doc, point, (blocks) =>
     mapStable(blocks, (block) => {
-      if (block.id !== blockId) {
+      if (block.id !== blockId || isBlockLocked(block)) {
         return block;
       }
       const next = update(block);

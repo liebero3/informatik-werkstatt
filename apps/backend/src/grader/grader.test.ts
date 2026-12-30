@@ -588,6 +588,159 @@ while name != "Uhu0":
     expect(res.passed).toBe(true);
   });
 
+  it("Blocks AST-VM: enforces blocksPolicy (maxBlocks, allowedBlocks, quotas) server-side (#152)", async () => {
+    const spiral = getBlocksPreset("spiral").document;
+    const failed = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(spiral),
+      blocksPolicy: {
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 5,
+      },
+    });
+    expect(failed.ok).toBe(true);
+    expect(failed.passed).toBe(false);
+    expect(failed.tests.some((t) => t.name.includes("Werkzeugkasten") && !t.passed)).toBe(true);
+    expect(failed.tests.find((t) => t.name.includes("Werkzeugkasten"))?.message).toContain(
+      "7 von maximal 5",
+    );
+
+    const hexagon = getBlocksPreset("hexagon").document;
+    const passed = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(hexagon),
+      blocksPolicy: {
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 12,
+      },
+      turtleAssertions: { exactSegments: 6, closedPolygon: true },
+    });
+    expect(passed.ok).toBe(true);
+    expect(passed.passed).toBe(true);
+  });
+
+  it("Blocks AST-VM: evaluates multi-map grid variants, overwrites tampered gridMap, and redacts hidden variants (#153 M4)", async () => {
+    const canonicalGridMap = {
+      schema: "oide.gridworld.v1",
+      title: "Gerader Gang",
+      cols: 5,
+      rows: 3,
+      theme: "clean",
+      cells: ["#####", "#S.G#", "#####"],
+      actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+      variants: [
+        {
+          id: "geheim-labyrinth",
+          title: "GEHEIM_ZEBRAFINK_KARTE",
+          hidden: true,
+          cols: 5,
+          rows: 4,
+          cells: ["#####", "#S.##", "##G##", "#####"],
+          actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+        },
+      ],
+    };
+
+    // Student cheats by moving G next to S in their own JSON and only doing 2 steps forward
+    const tamperedDoc = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      gridMap: {
+        schema: "oide.gridworld.v1",
+        title: "Geschummelt",
+        cols: 3,
+        rows: 1,
+        theme: "clean",
+        cells: ["SG."],
+        actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+      },
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "m1", kind: "grid_move" },
+            { id: "m2", kind: "grid_move" },
+          ],
+        },
+      ],
+    };
+
+    const cheatedRes = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(tamperedDoc),
+      gridMap: canonicalGridMap,
+      gridGoalRequired: true,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(cheatedRes.ok).toBe(true);
+    expect(cheatedRes.passed).toBe(false);
+    // Visible primary map passed (2 moves east reaches G), hidden corner map FAILED & is redacted!
+    const hiddenTest = cheatedRes.tests.find((t) => t.hidden);
+    expect(hiddenTest).toEqual({
+      name: "Versteckter Test #1",
+      hidden: true,
+      passed: false,
+    });
+    expect(JSON.stringify(cheatedRes)).not.toContain("GEHEIM_ZEBRAFINK_KARTE");
+
+    // Switching mode to "turtle" also fails multi-map grading!
+    const wrongModeRes = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify({ ...tamperedDoc, mode: "turtle" }),
+      gridMap: canonicalGridMap,
+      gridGoalRequired: true,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(wrongModeRes.ok).toBe(true);
+    expect(wrongModeRes.passed).toBe(false);
+
+    // General sensor program passes both primary and hidden variant!
+    const generalDoc = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "loop",
+              kind: "while_do",
+              cond: { kind: "unary", op: "not", arg: { kind: "sensor", sensor: "grid_on_goal" } },
+              body: [
+                {
+                  id: "if-front",
+                  kind: "if_else",
+                  cond: { kind: "sensor", sensor: "grid_front_clear" },
+                  thenBody: [{ id: "move", kind: "grid_move" }],
+                  elseBody: [{ id: "right", kind: "grid_turn_right" }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const generalRes = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(generalDoc),
+      gridMap: canonicalGridMap,
+      gridGoalRequired: true,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(generalRes.ok).toBe(true);
+    expect(generalRes.passed).toBe(true);
+    expect(generalRes.tests.find((t) => t.hidden)).toEqual({
+      name: "Versteckter Test #1",
+      hidden: true,
+      passed: true,
+    });
+  });
+
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
     const preset = getAutomataPreset("even-ones-dfa");
 

@@ -1357,4 +1357,139 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
       expect((await listAssignments(teacher)).map((x) => x.slug)).toEqual(["q1/a", "q1/b", "q1/c"]);
     });
   });
+
+  describe("blocks policy sync (#152 M3)", () => {
+    it("syncs runtime.blocks into config_json, projects blocksPolicy on WorkspaceDetail, and enforces it server-side in grader", async () => {
+      const teacher = addUser("lehrkraft-blocks", "teacher");
+      const learner = addUser("anna-blocks", "student");
+      const token = await createKey(teacher);
+      const blocksStarter = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "turtle",
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "b1", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+              { id: "b2", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+            ],
+          },
+        ],
+      });
+
+      const taskV1 = syncTask("q1/sechseck", {
+        manifest: {
+          title: "Sechseck-Policy",
+          module: "blocks",
+          runtime: {
+            blocks: {
+              toolboxProfile: "turtle-basic",
+              maxBlocks: 4,
+              blockQuotas: { turtle_forward: 1 },
+              allowExtraBlocksToggle: false,
+            },
+          },
+          files: { starterDir: "starter" },
+        },
+        files: [{ path: "starter/program.blocks.json", content: blocksStarter }],
+      });
+
+      const firstSync = await synced(token, request([taskV1]));
+      expect(firstSync.tasks[0]).toMatchObject({ slug: "q1/sechseck", action: "created" });
+
+      // Idempotent re-sync reports unchanged
+      const secondSync = await synced(token, request([taskV1]));
+      expect(secondSync.tasks[0]).toMatchObject({ slug: "q1/sechseck", action: "unchanged" });
+
+      // Enroll student & open workspace -> WorkspaceDetail exposes blocksPolicy
+      const cId = courseId();
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          "INSERT OR IGNORE INTO course_memberships (course_id, user_id, role) VALUES (?, ?, 'student')",
+        ).run(Number(cId), learner.userId);
+      });
+      const assignments = await listAssignments(teacher);
+      const assignmentId = assignments.find((a) => a.slug === "q1/sechseck")!.id;
+
+      const ws = await open(learner, assignmentId);
+      expect(ws.blocksPolicy).toEqual({
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 4,
+        blockQuotas: { turtle_forward: 1 },
+        allowExtraBlocksToggle: false,
+      });
+
+      // Server grader enforces blocksPolicy even if student sends forged client blocksPolicy override
+      const forgedGrade = await call(learner, "POST", `/workspaces/${ws.id}/grade`, {
+        blocksPolicy: { toolboxProfile: "full", maxBlocks: 99 },
+      });
+      expect(forgedGrade.statusCode, forgedGrade.body).toBe(200);
+      const gradeFail = forgedGrade.json() as { passed: boolean; tests: Array<{ message?: string }> };
+      expect(gradeFail.passed).toBe(false);
+      expect(JSON.stringify(gradeFail)).toContain("Kontingent");
+
+      // Fix program to obey policy (1 turtle_forward inside repeat) -> passes policy check
+      const validProgram = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "turtle",
+        meta: { blocksPolicy: { toolboxProfile: "full", maxBlocks: 999 } }, // client meta cannot bypass server policy
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              {
+                id: "r1",
+                kind: "repeat",
+                times: { kind: "number", value: 2 },
+                body: [{ id: "b1", kind: "turtle_forward", steps: { kind: "number", value: 40 } }],
+              },
+            ],
+          },
+        ],
+      });
+      const file = ws.files.find((f) => f.path === "program.blocks.json")!;
+      const saveRes = await call(learner, "PUT", `/workspaces/${ws.id}/files/${file.id}`, {
+        content: validProgram,
+        expectedVersion: file.version,
+        clientSessionId: "s-policy",
+        clientSeq: 1,
+      });
+      expect(saveRes.statusCode, saveRes.body).toBe(200);
+
+      const passRes = await call(learner, "POST", `/workspaces/${ws.id}/grade`, {});
+      expect(passRes.statusCode, passRes.body).toBe(200);
+      expect((passRes.json() as { passed: boolean }).passed).toBe(true);
+
+      // Updating runtime.blocks in sync reports changes: ["blocksPolicy"]
+      const taskV2 = syncTask("q1/sechseck", {
+        manifest: {
+          title: "Sechseck-Policy",
+          module: "blocks",
+          runtime: {
+            blocks: {
+              toolboxProfile: "turtle-basic",
+              maxBlocks: 8,
+            },
+          },
+          files: { starterDir: "starter" },
+        },
+        files: [{ path: "starter/program.blocks.json", content: blocksStarter }],
+      });
+      const updatedSync = await synced(token, request([taskV2]));
+      expect(updatedSync.tasks[0]).toMatchObject({
+        slug: "q1/sechseck",
+        action: "updated",
+        changes: ["blocksPolicy"],
+      });
+      const reloadedWs = (
+        await call(learner, "GET", `/workspaces/${ws.id}`)
+      ).json() as WorkspaceDetail;
+      expect(reloadedWs.blocksPolicy).toEqual({
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 8,
+      });
+    }, 30_000);
+  });
 });

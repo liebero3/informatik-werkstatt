@@ -342,6 +342,48 @@ describe("@oide/contracts oide-yaml", () => {
         runtime: { sql: { databaseSlug: "Invalid DB" } },
       }),
     ).toBe(false);
+
+    // Extended runtime.blocks policy schema (#152 M3)
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "blocks",
+        runtime: {
+          blocks: {
+            toolboxProfile: "grid-sensors",
+            maxBlocks: 10,
+            allowedBlocks: ["grid_move", "grid_turn_left", "repeat"],
+            allowedOperators: ["not", "and"],
+            allowVariables: false,
+            allowProcedures: "simple",
+            blockQuotas: { grid_move: 2, repeat: 1 },
+            allowExtraBlocksToggle: true,
+          },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "blocks",
+        runtime: {
+          blocks: {
+            allowProcedures: "recursive",
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "blocks",
+        runtime: {
+          blocks: {
+            blockQuotas: { grid_move: -1 },
+          },
+        },
+      }),
+    ).toBe(false);
   });
 
   it("enforces validateOideTaskInvariants safety and OER license rules", () => {

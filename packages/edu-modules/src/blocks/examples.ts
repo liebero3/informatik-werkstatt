@@ -5,7 +5,7 @@ import {
   type BlockProgramDocument,
 } from "./ast.js";
 
-export type BlocksPresetId = "hexagon" | "spiral" | "maze";
+export type BlocksPresetId = "hexagon" | "spiral" | "maze" | "corridor";
 
 export interface BlocksPreset {
   readonly id: BlocksPresetId;
@@ -146,6 +146,80 @@ const MAZE_DOC: BlockProgramDocument = {
   ],
 };
 
+const CORRIDOR_GRID_MAP = parseGridWorldV1({
+  schema: "oide.gridworld.v1",
+  title: "Gerader Gang",
+  cols: 7,
+  rows: 3,
+  theme: "clean",
+  cells: [
+    "#######",
+    "#S...G#",
+    "#######",
+  ],
+  actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+  variants: [
+    {
+      id: "ecke",
+      title: "Gang mit Ecke",
+      hidden: false,
+      cols: 6,
+      rows: 5,
+      cells: [
+        "######",
+        "#S..##",
+        "###.##",
+        "###.G#",
+        "######",
+      ],
+      actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+    },
+    {
+      id: "linkskurve",
+      title: "Gang mit Linkskurve",
+      hidden: false,
+      cols: 6,
+      rows: 5,
+      cells: [
+        "######",
+        "###G##",
+        "###.##",
+        "#S..##",
+        "######",
+      ],
+      actors: [{ id: "bot", x: 1, y: 3, dir: "east", skin: "robot" }],
+    },
+  ],
+});
+
+const CORRIDOR_DOC: BlockProgramDocument = {
+  schema: BLOCKS_SCHEMA_VERSION,
+  mode: "grid",
+  gridMap: CORRIDOR_GRID_MAP,
+  meta: {
+    title: "Roboter-Parcours (Mehrere Karten)",
+    blocksPolicy: {
+      toolboxProfile: "grid-sensors",
+      maxBlocks: 10,
+      allowExtraBlocksToggle: true,
+    },
+  },
+  fibers: [
+    {
+      id: "main",
+      trigger: "on_start",
+      blocks: [
+        {
+          id: "cor-repeat",
+          kind: "repeat",
+          times: { kind: "number", value: 4 },
+          body: [{ id: "cor-move", kind: "grid_move" }],
+        },
+      ],
+    },
+  ],
+};
+
 export const BLOCKS_PRESETS: readonly BlocksPreset[] = [
   {
     id: "hexagon",
@@ -164,6 +238,13 @@ export const BLOCKS_PRESETS: readonly BlocksPreset[] = [
     labelDe: "Labyrinth-Roboter (GridWorld)",
     descriptionDe: "Steuert den Roboter mit Sensoren (vor frei?, Gegenstand?, Ziel?) durch das Labyrinth.",
     document: MAZE_DOC,
+  },
+  {
+    id: "corridor",
+    labelDe: "Roboter-Parcours (Mehrere Karten)",
+    descriptionDe:
+      "Startet mit einer einfachen Schrittfolge auf dem geraden Gang und prüft den Algorithmus auf mehreren Testkarten.",
+    document: CORRIDOR_DOC,
   },
 ];
 

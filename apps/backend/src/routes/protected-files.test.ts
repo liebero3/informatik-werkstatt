@@ -1189,6 +1189,143 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(await grade(student, ws.id)).toMatchObject({ passed: false, failedTests: 1 });
     });
 
+    it("M4 security: blocks tampering with studentFile.gridMap cannot bypass server hiddenSpec or leak hidden variants (#153)", async () => {
+      const serverGridMap = {
+        schema: "oide.gridworld.v1",
+        title: "Gerader Gang",
+        cols: 5,
+        rows: 3,
+        theme: "clean",
+        cells: ["#####", "#S.G#", "#####"],
+        actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+        variants: [
+          {
+            id: "secret-corner",
+            title: "SeeadlerGeheimkarte",
+            hidden: true,
+            cols: 5,
+            rows: 4,
+            cells: ["#####", "#S.##", "##G##", "#####"],
+            actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+          },
+        ],
+      };
+
+      // Starter has a tampered/easy map where goal is 1 step away
+      const easyStarter = mazeProgram(1, 1);
+      const id = await create(
+        [
+          { path: "program.blocks.json", content: easyStarter },
+          {
+            path: "grid-hidden.json",
+            content: JSON.stringify({
+              gridGoalRequired: true,
+              forbidCollisions: true,
+              evaluateGridVariants: true,
+              gridMap: serverGridMap,
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks" },
+      );
+
+      const ws = await open(student, id);
+      // WorkspaceDetail signals hasServerGridSpec without leaking hidden map contents
+      expect(ws.hasServerGridSpec).toBe(true);
+      expect(JSON.stringify(ws)).not.toContain("SeeadlerGeheimkarte");
+
+      const saveProgram = async (content: string) => {
+        const latest = (
+          await call(student, "GET", `/workspaces/${ws.id}`)
+        ).json() as WorkspaceDetail;
+        expect((await save(student, latest, "program.blocks.json", content)).statusCode).toBe(200);
+      };
+
+      // Student moves goal right next to start in program.blocks.json and sends forged overrides
+      const tampered = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1),
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [{ id: "b1", kind: "grid_move" }],
+          },
+        ],
+      });
+      await saveProgram(tampered);
+
+      const cheated = await grade(student, ws.id, {
+        gridGoalRequired: false,
+        forbidCollisions: false,
+        evaluateGridVariants: false,
+      });
+      expect(cheated.passed).toBe(false);
+      expect(cheated.tests.filter((t) => t.hidden)).toHaveLength(2);
+      expect(JSON.stringify(cheated)).not.toContain("SeeadlerGeheimkarte");
+
+      // Even 2 straight moves only solves the primary map, NOT the hidden corner map
+      const straightOnly = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1),
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "m1", kind: "grid_move" },
+              { id: "m2", kind: "grid_move" },
+            ],
+          },
+        ],
+      });
+      await saveProgram(straightOnly);
+      const halfSolved = await grade(student, ws.id);
+      expect(halfSolved.passed).toBe(false);
+      expect(halfSolved.tests.filter((t) => t.hidden).map((t) => t.passed)).toEqual([true, false]);
+      expect(JSON.stringify(halfSolved)).not.toContain("SeeadlerGeheimkarte");
+
+      // General sensor solution passes ALL server maps (primary + hidden variant)
+      const sensorSolution = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1), // student's own map is still ignored; server map decides!
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              {
+                id: "loop",
+                kind: "while_do",
+                cond: {
+                  kind: "unary",
+                  op: "not",
+                  arg: { kind: "sensor", sensor: "grid_on_goal" },
+                },
+                body: [
+                  {
+                    id: "front",
+                    kind: "if_else",
+                    cond: { kind: "sensor", sensor: "grid_front_clear" },
+                    thenBody: [{ id: "m", kind: "grid_move" }],
+                    elseBody: [{ id: "r", kind: "grid_turn_right" }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      await saveProgram(sensorSolution);
+      const solved = await grade(student, ws.id);
+      expect(solved.passed).toBe(true);
+      expect(solved.tests.filter((t) => t.hidden).map((t) => t.passed)).toEqual([true, true]);
+    }, 30_000);
+
     it.each([
       ["java", "Main.java", "class Main { public static void main(String[] a) {} }", "class Main {"],
       ["python", "main.py", "# Python starter", "print(1 / 0)"],

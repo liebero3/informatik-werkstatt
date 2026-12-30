@@ -1,0 +1,56 @@
+{
+  "gridGoalRequired": true,
+  "forbidCollisions": true,
+  "evaluateGridVariants": true,
+  "gridMap": {
+    "schema": "oide.gridworld.v1",
+    "title": "Gerader Gang",
+    "cols": 7,
+    "rows": 3,
+    "theme": "clean",
+    "cells": [
+      "#######",
+      "#S...G#",
+      "#######"
+    ],
+    "actors": [
+      { "id": "bot", "x": 1, "y": 1, "dir": "east", "skin": "robot" }
+    ],
+    "variants": [
+      {
+        "id": "ecke",
+        "title": "Gang mit Ecke",
+        "hidden": false,
+        "cols": 6,
+        "rows": 5,
+        "cells": [
+          "######",
+          "#S..##",
+          "###.##",
+          "###.G#",
+          "######"
+        ],
+        "actors": [
+          { "id": "bot", "x": 1, "y": 1, "dir": "east", "skin": "robot" }
+        ]
+      },
+      {
+        "id": "geheim-s-kurve",
+        "title": "Geheime S-Kurve",
+        "hidden": true,
+        "cols": 7,
+        "rows": 5,
+        "cells": [
+          "#######",
+          "#S..###",
+          "###.###",
+          "###..G#",
+          "#######"
+        ],
+        "actors": [
+          { "id": "bot", "x": 1, "y": 1, "dir": "east", "skin": "robot" }
+        ]
+      }
+    ]
+  }
+}

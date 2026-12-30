@@ -6,6 +6,7 @@ import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
 import { BlockPalette } from "./BlockPalette.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
+import { filterPaletteItemsByPolicy } from "./policy.js";
 
 /** The few DOM parts Preact needs to draw and update a tree; there is no DOM library in this repo. */
 class FakeNode {
@@ -121,6 +122,58 @@ describe("BlockTreeView", () => {
       ).length;
     expect(grips({})).toBe(0);
     expect(grips({ onGripPointerDown: () => {} })).toBe(9);
+  });
+
+  it("renders locked blocks without drag grip or editable fields while keeping open bodies editable (#152)", () => {
+    const doc: BlockProgramDocument = {
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "locked-loop",
+              kind: "repeat",
+              locked: true,
+              times: { kind: "number", value: 6 },
+              body: [
+                {
+                  id: "free-fwd",
+                  kind: "turtle_forward",
+                  steps: { kind: "number", value: 80 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const nodes = draw({
+      doc,
+      onSelectBlock: () => {},
+      onSelectInsertionPoint: () => {},
+      onUpdateBlock: () => {},
+      onGripPointerDown: () => {},
+    });
+
+    // Only the unlocked child block has a drag grip (not the locked repeat)
+    expect(nodes.filter((n) => n.attributes.get("class") === "oide-blk-grip")).toHaveLength(1);
+    // Locked block carries data-locked="true", badge "Fest", and screen-reader label
+    expect(nodes.some((n) => n.attributes.get("data-locked") === "true")).toBe(true);
+    expect(nodes.some((n) => n.data === "Fest")).toBe(true);
+    expect(
+      nodes.some((n) => (n.attributes.get("aria-label") ?? "").includes(", fest vorgegeben")),
+    ).toBe(true);
+    // Only the unlocked child's number slot is an editable input; locked repeat's times slot is read-only text!
+    const inputs = nodes.filter((n) => n.localName === "input");
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.attributes.get("aria-label")).toBe("Schritte vorwärts");
+    // Open body insertion points inside the locked repeat remain present
+    expect(
+      nodes.some((n) => (n.attributes.get("aria-label") ?? "").includes("in „Wiederhole 6 mal“")),
+    ).toBe(true);
   });
 
   it("watches the insertion mark as soon as a frozen program is unlocked, and no longer after", async () => {
@@ -273,5 +326,69 @@ describe("BlockPalette", () => {
     const motion = all.filter((item) => item.category === "motion");
     await show(motion);
     expect(buttons()).toHaveLength(motion.length);
+  });
+
+  it("shows remaining quota badges, disables exhausted items, and renders optional extra-blocks toggle (#152)", async () => {
+    const root = new FakeNode("root");
+    const doc: BlockProgramDocument = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [{ id: "r1", kind: "repeat", times: { kind: "number", value: 2 }, body: [] }],
+        },
+      ],
+    };
+    const policy = {
+      allowedBlocks: ["grid_move", "grid_turn_left", "repeat"],
+      blockQuotas: { grid_move: 2, grid_turn_left: 1, repeat: 1 },
+      allowExtraBlocksToggle: true,
+    };
+    const entries = filterPaletteItemsByPolicy(getPaletteItems("grid"), doc, policy);
+    let toggled = 0;
+    let inserted = 0;
+    await act(() => {
+      render(
+        h(BlockPalette, {
+          id: "p",
+          items: entries.map((e) => e.item),
+          policyEntries: entries,
+          onInsert: () => {
+            inserted += 1;
+          },
+          onLeave: () => {},
+          isOverBin: null,
+          canToggleExtraBlocks: true,
+          extraBlocksUnlocked: false,
+          onToggleExtraBlocks: () => {
+            toggled += 1;
+          },
+        }) as ComponentChild,
+        root as unknown as Element,
+      );
+    });
+
+    const quotas = root.descendants
+      .filter((n) => n.attributes.get("class") === "oide-blk-quota")
+      .map((n) => n.childNodes.map((c) => c.data).join(""));
+    expect(quotas).toEqual(["2×", "1×", "0×"]);
+
+    const buttons = root.descendants.filter((n) => n.localName === "button");
+    const repeatBtn = buttons.find((b) =>
+      (b.attributes.get("aria-label") ?? "").includes("0× Wiederhole 4×"),
+    );
+    expect(repeatBtn).toBeDefined();
+    expect(repeatBtn!.attributes.get("disabled")).toBe("true");
+    await act(() => repeatBtn!.listeners.get("click")!({ type: "click" }));
+    expect(inserted).toBe(0);
+
+    const toggleBtn = buttons.find((b) =>
+      b.childNodes.some((c) => c.data === "Zusatz-Bausteine freischalten"),
+    );
+    expect(toggleBtn).toBeDefined();
+    await act(() => toggleBtn!.listeners.get("click")!({ type: "click" }));
+    expect(toggled).toBe(1);
   });
 });

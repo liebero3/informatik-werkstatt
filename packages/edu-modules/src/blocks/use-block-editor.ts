@@ -1,4 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { GridWorldDocument } from "@oide/stage/core";
 import type { BlockNode, BlockProgramDocument, BlockProgramMode } from "./ast.js";
 import type { BlockAction } from "./BlockActionBar.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
@@ -12,8 +13,10 @@ import {
   type HistoryDirection,
 } from "./history.js";
 import {
+  containsLockedBlock,
   duplicateBlock,
   insertAt,
+  isBlockLocked,
   moveBlock,
   removeById,
   toggleDisabled,
@@ -21,6 +24,7 @@ import {
   wrapRange,
 } from "./operations.js";
 import { getPaletteItems, type PaletteItem } from "./palette-items.js";
+import { canInsertBlockUnderPolicy, type BlocksPolicyConfig } from "./policy.js";
 import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
@@ -88,9 +92,18 @@ interface RecentItems {
   readonly items: readonly PaletteItem[];
 }
 
+const LOCKED_BLOCK_NOTICE_DE =
+  "Dieser Baustein ist fest vorgegeben und kann nicht verändert werden.";
+
 export interface UseBlockEditorOptions {
   readonly source: string;
   readonly readOnly: boolean;
+  /** Optional active toolbox/quota/maxBlocks policy (#152). */
+  readonly policy?: BlocksPolicyConfig | undefined;
+  /** Optional differentiation toggle for free practice (#152). */
+  readonly extraBlocksUnlocked?: boolean | undefined;
+  /** True while an external modal (e.g. GridLevelEditor) is open so Ctrl+Z stays inside it. */
+  readonly isModalOpen?: boolean | undefined;
   readonly onChange: ((nextSource: string) => void) | undefined;
   /** Called whenever the user turns to the program itself (edit or selection). */
   readonly onInteract: () => void;
@@ -105,6 +118,9 @@ export interface UseBlockEditorOptions {
 export function useBlockEditor({
   source,
   readOnly,
+  policy,
+  extraBlocksUnlocked = false,
+  isModalOpen = false,
   onChange,
   onInteract,
   onOpenPalette,
@@ -147,7 +163,16 @@ export function useBlockEditor({
 
   const opened = useMemo(() => openBlockProgram(source), [source]);
   const { doc } = opened;
-  const recentItems = recent.mode === doc.mode ? recent.items : [];
+  const recentItems = useMemo(
+    () =>
+      recent.mode === doc.mode
+        ? recent.items.filter(
+            (item) =>
+              canInsertBlockUnderPolicy(doc, item.block, policy, { extraBlocksUnlocked }).allowed,
+          )
+        : [],
+    [doc, extraBlocksUnlocked, policy, recent],
+  );
   const selectedBlock =
     selectedBlockId === null ? null : (findBlockPath(doc, selectedBlockId)?.block ?? null);
   const insertionPoint = useMemo(
@@ -285,9 +310,20 @@ export function useBlockEditor({
   /** Extends the blocks for a new bracket up to `toId`. */
   const extendWrap = useCallback(
     (fromId: string, toId: string) => {
-      const count = getBlockRange(doc, fromId, toId).length;
+      const ids = getBlockRange(doc, fromId, toId);
+      const count = ids.length;
       if (count === 0) {
         setAnnouncement("Nur Blöcke aus demselben Skript lassen sich zusammen umschließen.");
+        return;
+      }
+      if (
+        ids.some((id) => {
+          const found = findBlockPath(doc, id)?.block;
+          return found !== undefined && containsLockedBlock(found);
+        })
+      ) {
+        setNotice(LOCKED_BLOCK_NOTICE_DE);
+        setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
         return;
       }
       setDeletedTextDe(null);
@@ -348,6 +384,14 @@ export function useBlockEditor({
 
   const insertItem = useCallback(
     (item: PaletteItem) => {
+      const policyCheck = canInsertBlockUnderPolicy(doc, item.block, policy, {
+        extraBlocksUnlocked,
+      });
+      if (!policyCheck.allowed) {
+        setNotice(policyCheck.reasonDe);
+        setAnnouncement(policyCheck.reasonDe);
+        return;
+      }
       const nextDoc = insertAt(doc, insertionPoint, item.block);
       const inserted = getBlocksAt(nextDoc, insertionPoint)?.[insertionPoint.index];
       const returnsToProgram = returnsToProgramRef.current;
@@ -365,7 +409,17 @@ export function useBlockEditor({
         requestFocus(nameSelector(inserted.id));
       }
     },
-    [commit, doc, insertionPoint, recentItems, requestFocus, scrollIntoView, selectIn],
+    [
+      commit,
+      doc,
+      extraBlocksUnlocked,
+      insertionPoint,
+      policy,
+      recentItems,
+      requestFocus,
+      scrollIntoView,
+      selectIn,
+    ],
   );
 
   const openPalette = useCallback(() => {
@@ -381,7 +435,30 @@ export function useBlockEditor({
 
   const replaceBlock = useCallback(
     (block: BlockNode, isValue: boolean) => {
+      const existing = findBlockPath(doc, block.id)?.block;
+      if (existing !== undefined && isBlockLocked(existing)) {
+        setNotice(LOCKED_BLOCK_NOTICE_DE);
+        setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
+        return;
+      }
       commit(updateBlock(doc, block.id, () => block), isValue ? block.id : null);
+    },
+    [commit, doc],
+  );
+
+  /** Updates the embedded GridWorld map (e.g. from `GridLevelEditor`, #153) while preserving variants. */
+  const updateGridMap = useCallback(
+    (nextMap: GridWorldDocument): boolean => {
+      const existingVariants = doc.gridMap?.variants;
+      const mergedMap: GridWorldDocument =
+        nextMap.variants === undefined && existingVariants !== undefined
+          ? { ...nextMap, variants: existingVariants }
+          : nextMap;
+      if (commit({ ...doc, gridMap: mergedMap })) {
+        setAnnouncement("Gitterwelt-Karte aktualisiert.");
+        return true;
+      }
+      return false;
     },
     [commit, doc],
   );
@@ -417,6 +494,11 @@ export function useBlockEditor({
 
   const deleteBlock = useCallback(
     (block: BlockNode) => {
+      if (containsLockedBlock(block)) {
+        setNotice(LOCKED_BLOCK_NOTICE_DE);
+        setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
+        return;
+      }
       const nextDoc = removeById(doc, block.id);
       if (commit(nextDoc)) {
         // Nothing stays selected, so a second tap on the bin cannot delete the next block too.
@@ -436,6 +518,17 @@ export function useBlockEditor({
 
   const copyBlock = useCallback(
     (block: BlockNode) => {
+      if (isBlockLocked(block)) {
+        setNotice(LOCKED_BLOCK_NOTICE_DE);
+        setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
+        return;
+      }
+      const policyCheck = canInsertBlockUnderPolicy(doc, block, policy, { extraBlocksUnlocked });
+      if (!policyCheck.allowed) {
+        setNotice(policyCheck.reasonDe);
+        setAnnouncement(policyCheck.reasonDe);
+        return;
+      }
       const nextDoc = duplicateBlock(doc, block.id);
       const point = getPointAfter(doc, block.id);
       const copy = point === null ? undefined : getBlocksAt(nextDoc, point)?.[point.index];
@@ -445,11 +538,16 @@ export function useBlockEditor({
         scrollIntoView(rowSelector(copy.id));
       }
     },
-    [commit, doc, scrollIntoView, selectIn],
+    [commit, doc, extraBlocksUnlocked, policy, scrollIntoView, selectIn],
   );
 
   const moveTo = useCallback(
     (block: BlockNode, target: InsertionPoint, keepFocusOnBlock: boolean) => {
+      if (containsLockedBlock(block)) {
+        setNotice(LOCKED_BLOCK_NOTICE_DE);
+        setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
+        return;
+      }
       const nextDoc = moveBlock(doc, block.id, target);
       if (commit(nextDoc)) {
         selectIn(nextDoc, block.id);
@@ -482,6 +580,11 @@ export function useBlockEditor({
 
   const pauseBlock = useCallback(
     (block: BlockNode) => {
+      if (containsLockedBlock(block)) {
+        setNotice(LOCKED_BLOCK_NOTICE_DE);
+        setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
+        return;
+      }
       if (commit(toggleDisabled(doc, block.id))) {
         setAnnouncement(
           block.disabled === true
@@ -508,6 +611,12 @@ export function useBlockEditor({
       if (wrapper === undefined || point === null) {
         return;
       }
+      const policyCheck = canInsertBlockUnderPolicy(doc, wrapper, policy, { extraBlocksUnlocked });
+      if (!policyCheck.allowed) {
+        setNotice(policyCheck.reasonDe);
+        setAnnouncement(policyCheck.reasonDe);
+        return;
+      }
       const nextDoc = wrapRange(doc, wrapIds, wrapper);
       const bracket = getBlocksAt(nextDoc, point)?.[point.index];
       if (bracket !== undefined && commit(nextDoc)) {
@@ -517,7 +626,7 @@ export function useBlockEditor({
         scrollIntoView(rowSelector(bracket.id));
       }
     },
-    [commit, doc, requestFocus, scrollIntoView, selectIn, wrapIds],
+    [commit, doc, extraBlocksUnlocked, policy, requestFocus, scrollIntoView, selectIn, wrapIds],
   );
 
   /**
@@ -578,7 +687,7 @@ export function useBlockEditor({
 
   // On the document, because the focus is nowhere after some taps and clicks.
   // Attached before the next key can arrive: an undo must know what the last key has changed.
-  const isDialogOpen = pendingTemplate !== null;
+  const isDialogOpen = pendingTemplate !== null || isModalOpen;
   useLayoutEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const direction = getHistoryShortcut(event);
@@ -626,10 +735,24 @@ export function useBlockEditor({
     [cancelWrap, copyBlock, deleteBlock, doc, extendWrap, isWrapping, moveTo, pauseBlock],
   );
 
-  const canApplyAction = (action: BlockAction): boolean =>
-    selectedBlock !== null &&
-    ((action !== "up" && action !== "down") ||
-      getMoveTarget(doc, selectedBlock.id, action) !== null);
+  const canApplyAction = (action: BlockAction): boolean => {
+    if (selectedBlock === null) {
+      return false;
+    }
+    if (action === "duplicate") {
+      return (
+        !isBlockLocked(selectedBlock) &&
+        canInsertBlockUnderPolicy(doc, selectedBlock, policy, { extraBlocksUnlocked }).allowed
+      );
+    }
+    if (containsLockedBlock(selectedBlock)) {
+      return false;
+    }
+    if (action === "up" || action === "down") {
+      return getMoveTarget(doc, selectedBlock.id, action) !== null;
+    }
+    return true;
+  };
 
   /** Editing keys on a block. Moving the focus with arrow keys works in `BlockTreeView`. */
   const handleBlockKeyDown = useCallback(
@@ -709,6 +832,7 @@ export function useBlockEditor({
     revealInsertionPoint,
     insertItem,
     replaceBlock,
+    updateGridMap,
     pendingTemplate,
     requestTemplate,
     replaceProgram,

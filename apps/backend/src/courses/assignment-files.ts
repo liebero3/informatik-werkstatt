@@ -6,9 +6,11 @@ import {
   pathsCollide,
   type AssignmentFileMode,
   type AssignmentStarterFile,
+  type BlocksRuntimeConfig,
   type ModuleKind,
   type PedagogicalPreset,
 } from "@oide/contracts";
+import { normalizeBlocksPolicy } from "@oide/edu-modules/blocks/core";
 import { completeBlankDocument } from "@oide/edu-modules/meta";
 import { sha256Hex } from "../auth/session-service.js";
 import type { CollabAuthority } from "../realtime/collab-authority.js";
@@ -65,6 +67,18 @@ export function readStarterFiles(
 ): readonly AssignmentStarterFile[] {
   const files = parseAssignmentConfig(row.config_json)["starterFiles"];
   return Array.isArray(files) ? (files as AssignmentStarterFile[]) : [];
+}
+
+/** Canonicalizes a `runtime.blocks` policy so identical policies always hash identically. */
+export function normalizeBlocksPolicyConfig(raw: unknown): BlocksRuntimeConfig | undefined {
+  return normalizeBlocksPolicy(raw) as BlocksRuntimeConfig | undefined;
+}
+
+/** Blocks toolbox/quota/maxBlocks policy synced from `oide.yaml` (`runtime.blocks`), if any. */
+export function readAssignmentBlocksPolicy(
+  row: Pick<AssignmentFilesRow, "config_json">,
+): BlocksRuntimeConfig | undefined {
+  return normalizeBlocksPolicyConfig(parseAssignmentConfig(row.config_json)["blocksPolicy"]);
 }
 
 const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {
