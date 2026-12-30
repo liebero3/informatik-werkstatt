@@ -412,4 +412,71 @@ describe("blocksToStruktogramm (#170)", () => {
     expect(brokenBody[0]!.child?.text).toBe("Schritt vor");
     expect(brokenBody.some((n) => n.text === "Unterprogramm sub(?, ?)")).toBe(true);
   });
+
+  it("enforces strict operator/sensor allowlists (blocking prototype keys like toString) and preserves empty say strings", () => {
+    const validEmptySay: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [{ id: "empty-say", kind: "say", text: { kind: "string", value: "" } }],
+        },
+      ],
+    };
+    const emptySayResult = blocksToStruktogramm(validEmptySay);
+    expect(parseStruktogrammDocument(JSON.stringify(emptySayResult)).ok).toBe(true);
+    expect(emptySayResult.model?.type).toBe("OutputNode");
+    expect(emptySayResult.model?.text).toBe("");
+
+    // Prototype key `op: "toString"` and unknown sensor inside a binary expression in unvalidated procedures
+    const adversarialDoc = parseBlockProgram(
+      JSON.stringify({
+        schema: BLOCKS_SCHEMA_VERSION,
+        mode: "turtle",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+        procedures: [
+          {
+            name: "allowlist_check",
+            body: [
+              {
+                kind: "if_else",
+                cond: {
+                  kind: "binary",
+                  op: "toString",
+                  left: { kind: "number", value: 1 },
+                  right: { kind: "number", value: 2 },
+                },
+                thenBody: [],
+                elseBody: [],
+              },
+              {
+                kind: "if_else",
+                cond: {
+                  kind: "binary",
+                  op: "==",
+                  left: { kind: "sensor", sensor: "nonexistent_sensor" },
+                  right: { kind: "number", value: 1 },
+                },
+                thenBody: [],
+                elseBody: [],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const safe = blocksToStruktogramm(adversarialDoc);
+    expect(parseStruktogrammDocument(JSON.stringify(safe)).ok).toBe(true);
+    const procFn = collectLinearSequence(safe.model).find((n) => n.text === "allowlist_check")!;
+    const branches = collectLinearSequence(procFn.child ?? null);
+    expect(branches.map((n) => ({ type: n.type, text: n.text }))).toEqual([
+      { type: "BranchNode", text: "?" },
+      { type: "BranchNode", text: "?" },
+    ]);
+    expect(JSON.stringify(safe)).not.toContain("function toString");
+    expect(JSON.stringify(safe)).not.toContain("undefined");
+  });
 });

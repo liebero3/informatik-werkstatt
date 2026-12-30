@@ -1,4 +1,11 @@
-import type { BinaryOp, BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast-core.js";
+import type {
+  BinaryOp,
+  BlockFiber,
+  BlockNode,
+  BlockProgramDocument,
+  ExprNode,
+  SensorKind,
+} from "./ast-core.js";
 import {
   assertNever,
   findBlockPath,
@@ -278,7 +285,7 @@ export function describeBlock(block: BlockNode): BlockDescription {
   }
 }
 
-const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
+export const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
   "+": "+",
   "-": "−",
   "*": "×",
@@ -292,6 +299,18 @@ const BINARY_OP_DE: Readonly<Record<BinaryOp, string>> = {
   ">=": "≥",
   and: "und",
   or: "oder",
+};
+
+export const SENSOR_DE: Readonly<Record<SensorKind, string>> = {
+  grid_front_clear: "vor mir frei?",
+  grid_left_clear: "links frei?",
+  grid_right_clear: "rechts frei?",
+  grid_on_item: "Gegenstand hier?",
+  grid_on_goal: "am Ziel?",
+  grid_is_marked: "markiert?",
+  turtle_x: "x-Position",
+  turtle_y: "y-Position",
+  turtle_heading: "Blickrichtung",
 };
 
 export function formatNumberDe(value: number): string {
@@ -326,29 +345,12 @@ export function formatExprDe(expr: ExprNode): string {
       return expr.name;
     case "unary":
       return expr.op === "not" ? `nicht ${nested(expr.arg)}` : `−${nested(expr.arg)}`;
-    case "binary":
-      return `${nested(expr.left)} ${BINARY_OP_DE[expr.op]} ${nested(expr.right)}`;
+    case "binary": {
+      const opLabel = Object.hasOwn(BINARY_OP_DE, expr.op) ? BINARY_OP_DE[expr.op] : "?";
+      return `${nested(expr.left)} ${opLabel} ${nested(expr.right)}`;
+    }
     case "sensor":
-      switch (expr.sensor) {
-        case "grid_front_clear":
-          return "vor mir frei?";
-        case "grid_left_clear":
-          return "links frei?";
-        case "grid_right_clear":
-          return "rechts frei?";
-        case "grid_on_item":
-          return "Gegenstand hier?";
-        case "grid_on_goal":
-          return "am Ziel?";
-        case "grid_is_marked":
-          return "markiert?";
-        case "turtle_x":
-          return "x-Position";
-        case "turtle_y":
-          return "y-Position";
-        case "turtle_heading":
-          return "Blickrichtung";
-      }
+      return Object.hasOwn(SENSOR_DE, expr.sensor) ? SENSOR_DE[expr.sensor] : "?";
   }
 }
 

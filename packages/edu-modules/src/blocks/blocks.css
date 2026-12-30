@@ -75,7 +75,8 @@
 
   /* Finger-sized targets in every profile, not only "explorer". */
   .oide-blk-tree,
-  .oide-blk-editor {
+  .oide-blk-editor,
+  .oide-blk-predict-curtain {
     --blk-target: 48px;
     --oide-touch-min: 48px;
   }
@@ -1462,8 +1463,8 @@
   }
 
   .oide-blk-predict-reveal {
-    min-height: var(--blk-target);
-    padding: 0 20px;
+    min-height: var(--blk-target, 48px);
+    padding: 8px 20px;
     font-size: 1.05rem;
     font-weight: 700;
   }

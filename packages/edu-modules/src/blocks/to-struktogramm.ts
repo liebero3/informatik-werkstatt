@@ -1,6 +1,12 @@
 import type { StruktolabNode, StruktogrammDocument } from "../struktogramm/struktogramm-doc.js";
 import type { BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast-core.js";
-import { COLOR_SWATCHES, formatExprDe, getBlockTextDe } from "./block-registry.js";
+import {
+  BINARY_OP_DE,
+  COLOR_SWATCHES,
+  SENSOR_DE,
+  formatExprDe,
+  getBlockTextDe,
+} from "./block-registry.js";
 
 /**
  * Pure isomorphic converter from `BlockProgramDocument` (`oide.blocks.v1`) to a valid
@@ -71,11 +77,12 @@ function isStructurallyValidExpr(value: unknown, depth = 0): value is ExprNode {
     case "binary":
       return (
         typeof value["op"] === "string" &&
+        Object.hasOwn(BINARY_OP_DE, value["op"]) &&
         isStructurallyValidExpr(value["left"], depth + 1) &&
         isStructurallyValidExpr(value["right"], depth + 1)
       );
     case "sensor":
-      return typeof value["sensor"] === "string";
+      return typeof value["sensor"] === "string" && Object.hasOwn(SENSOR_DE, value["sensor"]);
     default:
       return false;
   }
@@ -85,7 +92,7 @@ function safeFormatExprDe(value: unknown): string {
   if (isStructurallyValidExpr(value)) {
     try {
       const formatted = formatExprDe(value);
-      if (typeof formatted === "string" && formatted.length > 0) {
+      if (typeof formatted === "string") {
         return sanitizeLabel(formatted);
       }
     } catch {
