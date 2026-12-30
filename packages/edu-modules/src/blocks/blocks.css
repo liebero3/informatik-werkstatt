@@ -856,9 +856,15 @@
     outline-offset: 1px;
   }
 
-  /* Block of the shown step: stronger frame plus a pointer on the left. */
+  /* Block of the shown step: stronger frame, spotlight glow plus a pointer on the left (#151). */
   .oide-blk[data-active="true"] {
     outline: 4px solid var(--oide-focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px var(--oide-accent-soft);
+  }
+
+  .oide-blk[data-diagnostic="true"]:not([data-active="true"]) {
+    outline: 3px dashed var(--oide-warning);
     outline-offset: 1px;
   }
 
@@ -1246,6 +1252,357 @@
 
   .oide-blk-dialog .oide-btn {
     min-height: var(--blk-target);
+  }
+
+  /* ---------- Spotlight live badges, O(1) timeline, stage HUD & Error Detective (#151) ---------- */
+
+  .oide-blk-live-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3em;
+    margin-left: auto;
+  }
+
+  .oide-blk-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25em;
+    padding: 0.14em 0.6em;
+    border: 2px solid var(--oide-fg);
+    border-radius: 999px;
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 0.82em;
+    font-weight: 700;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .oide-blk-live--loop {
+    border-color: var(--oide-accent);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-live--yes {
+    border-style: solid;
+    border-color: var(--oide-success);
+    background: var(--oide-surface);
+    color: var(--oide-success);
+  }
+
+  .oide-blk-live--no {
+    border-style: dashed;
+    border-color: var(--oide-danger);
+    background: var(--oide-surface);
+    color: var(--oide-danger);
+  }
+
+  .oide-blk-live--var {
+    border-color: var(--oide-border-strong);
+    font-family: var(--oide-font-mono);
+  }
+
+  .oide-blk-live--changed {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-live--diag {
+    border-color: var(--oide-warning);
+    background: var(--oide-warning-soft);
+    color: var(--oide-warning);
+  }
+
+  .oide-blk-timeline {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    border-top: 1px solid var(--oide-border);
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-blk-timeline-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--oide-border);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .oide-blk-timeline-banner--stale {
+    background: var(--oide-warning-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-timeline-banner--jump {
+    background: var(--oide-accent-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-varstrip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--oide-border);
+    background: var(--oide-surface);
+  }
+
+  .oide-blk-varstrip-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .oide-blk-varchip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border: 1.5px solid var(--oide-border-strong);
+    border-radius: 999px;
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+    font-family: var(--oide-font-mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .oide-blk-varchip[data-changed="true"] {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent-soft);
+    font-weight: 700;
+  }
+
+  .oide-blk-timeline-modes {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px 4px;
+  }
+
+  .oide-blk-timeline-modes .oide-segmented {
+    flex: 1 1 220px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .oide-blk-timeline-modes .oide-tab {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 8px;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.2;
+  }
+
+  .oide-blk-timeline-modes .oide-tab[aria-pressed="true"] {
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-weight: 700;
+    box-shadow:
+      var(--oide-shadow-sm),
+      inset 0 -2px 0 0 var(--oide-module-accent, var(--oide-accent));
+  }
+
+  .oide-blk-speeds {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .oide-blk-timeline-scrub {
+    border-top: 0;
+    font-size: 12px;
+  }
+
+  .oide-blk-hud {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border: 2px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+    background: color-mix(in srgb, var(--oide-surface) 92%, transparent);
+    color: var(--oide-fg);
+    box-shadow: var(--oide-shadow-sm);
+    font-size: 12px;
+  }
+
+  .oide-blk-hud-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+  }
+
+  .oide-blk-hud-pill {
+    padding: 1px 6px;
+    border: 1.5px solid var(--oide-fg);
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .oide-blk-hud-pill--loop {
+    border-color: var(--oide-accent);
+  }
+
+  .oide-blk-hud-pill--yes {
+    border-style: solid;
+    border-color: var(--oide-success);
+    color: var(--oide-success);
+  }
+
+  .oide-blk-hud-pill--no {
+    border-style: dashed;
+    border-color: var(--oide-danger);
+    color: var(--oide-danger);
+  }
+
+  .oide-blk-hud-vars {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .oide-blk-hud-empty {
+    color: var(--oide-fg-muted);
+    font-size: 11px;
+  }
+
+  .oide-blk-detective {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 190px;
+    padding: 8px;
+    overflow: auto;
+    border-top: 2px solid var(--oide-warning);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+    font-size: 13px;
+  }
+
+  .oide-blk-detective-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .oide-blk-detective-count {
+    padding: 1px 8px;
+    border: 1px solid var(--oide-border-strong);
+    border-radius: 999px;
+    background: var(--oide-surface);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .oide-blk-detective-error {
+    margin: 0;
+    padding: 6px 8px;
+    border-left: 3px solid var(--oide-danger);
+    background: var(--oide-danger-soft);
+    font-size: 12px;
+  }
+
+  .oide-blk-detective-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .oide-blk-detective-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 8px;
+    border: 1.5px solid var(--oide-border-strong);
+    border-left: 4px solid var(--oide-warning);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface);
+  }
+
+  .oide-blk-detective-item[data-severity="error"] {
+    border-left-color: var(--oide-danger);
+  }
+
+  .oide-blk-detective-copy {
+    display: flex;
+    flex: 1 1 200px;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .oide-blk-detective-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .oide-blk-detective-tag {
+    padding: 1px 6px;
+    border: 1.5px solid var(--oide-warning);
+    border-radius: 999px;
+    background: var(--oide-warning-soft);
+    color: var(--oide-fg);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .oide-blk-detective-tag[data-severity="error"] {
+    border-color: var(--oide-danger);
+    background: var(--oide-danger-soft);
+  }
+
+  .oide-blk-detective-occ {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--oide-surface-subtle);
+    color: var(--oide-fg-muted);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  .oide-blk-detective-msg,
+  .oide-blk-detective-hint {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  .oide-blk-detective-hint {
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-blk-detective-jump {
+    flex: none;
+    align-self: center;
+    font-weight: 700;
   }
 
   /* ---------- Narrow panes ---------- */

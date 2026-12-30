@@ -77,4 +77,23 @@ describe("blocks.css touch targets", () => {
     expect(rule).toContain("width: var(--blk-target);");
     expect(rule).toContain("min-height: var(--blk-target);");
   });
+
+  it("styles the active execution mode button in TimeTravelBar via aria-pressed (#151)", () => {
+    const start = css.indexOf('  .oide-blk-timeline-modes .oide-tab[aria-pressed="true"] {');
+    expect(start).toBeGreaterThan(-1);
+    const rule = css.slice(start, css.indexOf("}", start));
+    expect(rule).toContain("background:");
+    expect(rule).toContain("color:");
+
+    const segStart = css.indexOf("  .oide-blk-timeline-modes .oide-segmented {");
+    expect(segStart).toBeGreaterThan(-1);
+    const segRule = css.slice(segStart, css.indexOf("}", segStart));
+    expect(segRule).toContain("flex-wrap: wrap;");
+
+    const tabStart = css.indexOf("  .oide-blk-timeline-modes .oide-tab {");
+    expect(tabStart).toBeGreaterThan(-1);
+    const tabRule = css.slice(tabStart, css.indexOf("}", tabStart));
+    expect(tabRule).toContain("flex: 1 1 auto;");
+    expect(tabRule).toContain("min-width: 0;");
+  });
 });

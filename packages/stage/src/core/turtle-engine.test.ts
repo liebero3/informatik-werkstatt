@@ -232,4 +232,25 @@ describe("TurtleEngine & SVG export", () => {
     expect(svg).not.toContain("<circle ");
     expect(svg).not.toContain("<text ");
   });
+
+  it("exposes exact currentSeq matching CommandBatchEncoder.lastSeq across drawing commands", () => {
+    const t = new TurtleEngine();
+    // InitStage (1) + TurtleSpawn (2)
+    expect(t.currentSeq).toBe(2);
+
+    t.setColor("#0072B2").setWidth(4).penUp(); // local pen state only -> no stage command
+    expect(t.currentSeq).toBe(2);
+
+    t.penDown().forward(50); // TurtleMove (3)
+    expect(t.currentSeq).toBe(3);
+
+    t.left(90); // TurtleTurn (4)
+    expect(t.currentSeq).toBe(4);
+
+    t.beginFill().forward(50).left(90).forward(50).endFill(); // FillBegin(5), Move(6), Turn(7), Move(8), FillEnd(9)
+    expect(t.currentSeq).toBe(9);
+
+    const decoded = t.getPackets().flatMap((p) => [...decodeCommandBatch(p)]);
+    expect(decoded[decoded.length - 1]!.seq).toBe(t.currentSeq);
+  });
 });

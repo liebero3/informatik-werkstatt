@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { StageMode } from "@oide/contracts/stage-protocol";
 import { CommandBatchEncoder, GridItemActionCode, GridTileCode, StageOriginKind } from "../core/command-encoder.js";
+import { GridWorldEngine } from "../core/grid-engine.js";
 import { PixelCanvasEngine } from "../core/pixel-engine.js";
 import { PlotEngine } from "../core/plot-engine.js";
 import { SpriteWorldEngine } from "../core/sprite-engine.js";
@@ -344,5 +345,131 @@ describe("Renderer math, DPR capping, TimelineHistory & StageCanvas2DRenderer", 
     expect(STAGE_API_SPEC_V1.layers.plot.canonicalName).toBe("Plot");
     expect(STAGE_API_SPEC_V1.layers.plot.aliases).toContain("Plotter");
     expect(STAGE_API_SPEC_V1.layers.pixelCanvas.maxDimension).toBe(1024);
+  });
+
+  it("supports GridWorld hitTest & hitTestDetail on visited cells, collisions, and timeline scrubbing", () => {
+    const mock = createMockCanvas();
+    const renderer = new StageCanvas2DRenderer(mock.canvas, {
+      cssWidth: 400,
+      cssHeight: 200,
+    });
+
+    const world = new GridWorldEngine({
+      schema: "oide.gridworld.v1",
+      cols: 4,
+      rows: 2,
+      theme: "clean",
+      cells: ["S..#", "...."],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+    });
+    const initSeq = world.currentSeq;
+    const bot = world.robot();
+
+    world.setSourceAnchor({ file: "program.blocks.json", line: 0, blockId: "blk-move-1" });
+    expect(bot.move()).toBe(true); // lands on (1, 0)
+    const afterMove1Seq = world.currentSeq;
+
+    world.setSourceAnchor({ file: "program.blocks.json", line: 0, blockId: "blk-mark" });
+    bot.mark(); // marks (1, 0)
+    const afterMarkSeq = world.currentSeq;
+
+    world.setSourceAnchor({ file: "program.blocks.json", line: 0, blockId: "blk-move-2" });
+    expect(bot.move()).toBe(true); // lands on (2, 0)
+    const afterMove2Seq = world.currentSeq;
+
+    world.setSourceAnchor({ file: "program.blocks.json", line: 0, blockId: "blk-bump" });
+    expect(bot.move()).toBe(false); // collides with wall at (3, 0)
+    const afterBumpSeq = world.currentSeq;
+
+    renderer.applyBatches(world.getPackets());
+
+    const vp = renderer.currentViewport;
+    const cellW = (vp.worldWidth / 4) * vp.scale;
+    const cellH = (vp.worldHeight / 2) * vp.scale;
+    const cellCenter = (gx: number, gy: number) => ({
+      x: vp.offsetX + (gx + 0.5) * cellW,
+      y: vp.offsetY + (gy + 0.5) * cellH,
+    });
+
+    // Cell (1, 0) was marked last -> hits blk-mark with exact seq
+    const p1 = cellCenter(1, 0);
+    expect(renderer.hitTestDetail(p1.x, p1.y)).toEqual({
+      anchor: expect.objectContaining({ blockId: "blk-mark" }),
+      seq: afterMarkSeq,
+      gridCell: { x: 1, y: 0 },
+    });
+    expect(renderer.hitTest(p1.x, p1.y)).toMatchObject({ blockId: "blk-mark" });
+
+    // Cell (2, 0) visited by blk-move-2
+    const p2 = cellCenter(2, 0);
+    expect(renderer.hitTestDetail(p2.x, p2.y)).toEqual({
+      anchor: expect.objectContaining({ blockId: "blk-move-2" }),
+      seq: afterMove2Seq,
+      gridCell: { x: 2, y: 0 },
+    });
+
+    // Wall cell (3, 0) hit by collision -> jumps to blk-bump
+    const pWall = cellCenter(3, 0);
+    expect(renderer.hitTestDetail(pWall.x, pWall.y)).toEqual({
+      anchor: expect.objectContaining({ blockId: "blk-bump" }),
+      seq: afterBumpSeq,
+      gridCell: { x: 3, y: 0 },
+    });
+
+    // Untouched cell (2, 1) returns null
+    const pUntouched = cellCenter(2, 1);
+    expect(renderer.hitTestDetail(pUntouched.x, pUntouched.y)).toBeNull();
+
+    // Scrubbing back to afterMove1Seq restores blk-move-1 on (1, 0) and hides future visits
+    renderer.seekToSeq(afterMove1Seq);
+    expect(renderer.hitTestDetail(p1.x, p1.y)).toEqual({
+      anchor: expect.objectContaining({ blockId: "blk-move-1" }),
+      seq: afterMove1Seq,
+      gridCell: { x: 1, y: 0 },
+    });
+    expect(renderer.hitTestDetail(p2.x, p2.y)).toBeNull();
+
+    // Scrubbing back to initSeq leaves zero anchored cells (PRIMM start state)
+    renderer.seekToSeq(initSeq);
+    expect(renderer.hitTestDetail(p1.x, p1.y)).toBeNull();
+  });
+
+  it("distinguishes Turtle loop iterations by exact seq in hitTestDetail and prevents PRIMM ghost leaks", () => {
+    const mock = createMockCanvas();
+    const renderer = new StageCanvas2DRenderer(mock.canvas, {
+      cssWidth: 600,
+      cssHeight: 460,
+      showGhostPath: false,
+    });
+
+    const turtle = new TurtleEngine({ width: 600, height: 460 });
+    const initSeq = turtle.currentSeq;
+    turtle.setSourceAnchor({ file: "program.blocks.json", line: 0, blockId: "loop-fwd" });
+    turtle.forward(100); // horizontal segment from (0,0) to (100,0)
+    const seg1Seq = turtle.currentSeq;
+    turtle.left(90);
+    turtle.forward(100); // vertical segment from (100,0) to (100,100)
+    const seg2Seq = turtle.currentSeq;
+
+    // Load straight at initSeq with showGhostPath=false (PRIMM start state)
+    renderer.applyBatches(turtle.getPackets(), initSeq);
+    expect(renderer.currentState.segments).toHaveLength(0);
+
+    const pSeg1 = worldToScreen(50, 0, renderer.currentViewport);
+    const pSeg2 = worldToScreen(100, 50, renderer.currentViewport);
+    // Ghost path is off -> clicking where future segments will be MUST NOT leak them
+    expect(renderer.hitTestDetail(pSeg1.x, pSeg1.y, 10)).toBeNull();
+
+    // Turning on ghost path allows jumping forward onto ghost segments
+    renderer.showGhostPath = true;
+    expect(renderer.hitTestDetail(pSeg2.x, pSeg2.y, 10)).toEqual({
+      anchor: expect.objectContaining({ blockId: "loop-fwd" }),
+      seq: seg2Seq,
+    });
+
+    // At full seq, both segments share the same blockId but return their distinct seq numbers
+    renderer.seekToSeq(seg2Seq);
+    expect(renderer.hitTestDetail(pSeg1.x, pSeg1.y, 10)?.seq).toBe(seg1Seq);
+    expect(renderer.hitTestDetail(pSeg2.x, pSeg2.y, 10)?.seq).toBe(seg2Seq);
   });
 });

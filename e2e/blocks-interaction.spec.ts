@@ -550,17 +550,23 @@ test.describe("Blocks: tapping, dragging, keyboard (#149)", () => {
       await expect(paused).toBeVisible();
       await expect(program(page).getByText("Pausiert")).toHaveCount(1);
       await expect(pause).toHaveAttribute("aria-pressed", "true");
-      await expect(page.getByText("Turtle · 3 Schritte")).toBeVisible();
 
-      await clickMobileNavTab(page, /^Bühne$/i);
+      // Explicit start (PRIMM: editing does not auto-run the VM)
+      const runBtn = page
+        .getByRole("toolbar", { name: "Blöcke-Steuerung" })
+        .getByRole("button", { name: "Ausführen" });
+      await runBtn.tap();
       const inspector = page.locator('section[aria-label="Bühne und Inspektor"]');
       await inspector.getByRole("tab", { name: "Code (X-Ray)" }).tap();
       await expect(inspector.getByText("# (deaktiviert) Wiederhole 6 mal")).toBeVisible();
 
       // The steps are still there after a look at the stage
       await clickMobileNavTab(page, /^Editor$/i);
+      await expect(page.getByText("Turtle · 3 Schritte")).toBeVisible();
       await toolbarButton(page, "Rückgängig").tap();
       await expect(blockButton(page, "Wiederhole 6 mal")).toBeVisible();
+      await runBtn.tap();
+      await clickMobileNavTab(page, /^Editor$/i);
       await expect(page.getByText("Turtle · 16 Schritte")).toBeVisible();
       await toolbarButton(page, "Wiederholen").tap();
       await expect(paused).toBeVisible();

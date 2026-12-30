@@ -14,8 +14,16 @@ import {
   type BlockProgramDocument,
   type ExprNode,
 } from "./ast.js";
+import { TimelineHistory } from "@oide/stage/renderer";
 import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
-import { BlocksVm, MAX_STEPS, MAX_STRING_LENGTH, runBlocksProgram } from "./vm.js";
+import { findTraceStepForStageHit } from "./timeline.js";
+import {
+  BlocksVm,
+  MAX_STEPS,
+  MAX_STRING_LENGTH,
+  diffFrameVars,
+  runBlocksProgram,
+} from "./vm.js";
 import {
   emitBlocksToJava,
   emitBlocksToPython,
@@ -499,5 +507,139 @@ describe("paused blocks (`disabled`)", () => {
       "        t.forward(10);",
     ]);
     expect([1, 2, 3].map((n) => lineToBlockId[first + n])).toEqual(["loop", "s", "d"]);
+  });
+});
+
+describe("O(1) time-travel trace metadata, exact stageSeq, and stage back-jump (#151)", () => {
+  it("records exact encoder stageSeq on every trace frame (including turtle_fill end and GridWorld overlays)", () => {
+    // 1. Turtle with turtle_fill as the very last block
+    const fillDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "fill-sq",
+              kind: "turtle_fill",
+              color: "#56B4E9",
+              body: [
+                { id: "f1", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+                { id: "t1", kind: "turtle_turn_left", deg: { kind: "number", value: 90 } },
+                { id: "f2", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+                { id: "t2", kind: "turtle_turn_left", deg: { kind: "number", value: 90 } },
+                { id: "f3", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const fillRun = runBlocksProgram(fillDoc);
+    const fillHistory = new TimelineHistory();
+    for (const pkt of fillRun.packets) fillHistory.appendBatch(pkt);
+
+    expect(fillRun.initSeq).toBe(2);
+    expect(fillRun.trace.at(-1)!.stageSeq).toBe(fillHistory.maxSeq);
+    // Start state at initSeq has 0 segments and 0 polygons
+    const startState = fillHistory.seekToSeq(fillRun.initSeq);
+    expect(startState.segments).toHaveLength(0);
+    expect(startState.polygons).toHaveLength(0);
+    // Final trace frame seq renders the completed filled polygon
+    const endState = fillHistory.seekToSeq(fillRun.trace.at(-1)!.stageSeq);
+    expect(endState.polygons).toHaveLength(1);
+    expect(endState.segments).toHaveLength(3);
+
+    // 2. GridWorld with initial overlays (marker + multi-item stack) + no-op pickUp + wall collision
+    const gridDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "grid",
+      gridMap: {
+        schema: "oide.gridworld.v1",
+        cols: 3,
+        rows: 1,
+        theme: "clean",
+        cells: [
+          { tile: "start", marked: true },
+          { tile: "floor", items: 2 },
+          { tile: "wall" },
+        ],
+        actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+      },
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "noop-pick", kind: "grid_pick_up" },
+            { id: "step-1", kind: "grid_move" },
+            { id: "real-pick", kind: "grid_pick_up" },
+            { id: "bump-wall", kind: "grid_move" },
+          ],
+        },
+      ],
+    };
+    const gridRun = runBlocksProgram(gridDoc);
+    const gridHistory = new TimelineHistory();
+    for (const pkt of gridRun.packets) gridHistory.appendBatch(pkt);
+
+    // InitStage(1) + GridInit(2) + marker(3) + extra item(4) + actor spawn(5)
+    expect(gridRun.initSeq).toBe(5);
+    expect(gridRun.trace[0]!.stageSeq).toBe(5); // no-op pickUp did not emit a command
+    expect(gridRun.trace[1]!.stageSeq).toBe(6); // move
+    expect(gridRun.trace[2]!.stageSeq).toBe(7); // pickUp
+    expect(gridRun.trace[3]!.stageSeq).toBe(8); // wall collision
+    expect(gridRun.trace[3]!.stageSeq).toBe(gridHistory.maxSeq);
+    expect(gridRun.trace[3]!.diagnosticCode).toBe("wall_collision");
+    expect(gridHistory.seekToSeq(gridRun.trace[3]!.stageSeq).lastCollision).not.toBeNull();
+  });
+
+  it("tracks loopProgress, activeLoops, branchTaken, and live variable diffs (44 → 52)", () => {
+    const spiral = runBlocksProgram(getBlocksPreset("spiral").document);
+    // Find pass 4 of 18 on sp-grow (initial laenge=20 -> pass1: 28, pass2: 36, pass3: 44, pass4: 44 -> 52)
+    const growFrames = spiral.trace.filter((f) => f.blockId === "sp-grow");
+    expect(growFrames).toHaveLength(18);
+    const pass4Grow = growFrames[3]!;
+    expect(pass4Grow.loopProgress).toEqual({ current: 4, total: 18 });
+    expect(pass4Grow.activeLoops?.["sp-repeat"]).toEqual({ current: 4, total: 18 });
+    expect(pass4Grow.changedVars).toEqual(["laenge"]);
+    expect(pass4Grow.prevVars?.["laenge"]).toBe(44);
+    expect(pass4Grow.vars["laenge"]).toBe(52);
+
+    const frameDiffs = diffFrameVars(pass4Grow);
+    expect(frameDiffs).toEqual([
+      {
+        name: "laenge",
+        previous: 44,
+        current: 52,
+        changed: true,
+        formattedDe: "44 → 52",
+      },
+    ]);
+
+    // Maze preset records JA / NEIN branchTaken on while_do and if_else blocks
+    const maze = runBlocksProgram(getBlocksPreset("maze").document);
+    const whileFrames = maze.trace.filter((f) => f.blockId === "maze-loop");
+    expect(whileFrames.some((f) => f.branchTaken === true)).toBe(true);
+    expect(whileFrames.at(-1)?.branchTaken).toBe(false);
+    expect(whileFrames[0]?.loopProgress).toEqual({ current: 1 });
+
+    const ifFrames = maze.trace.filter((f) => f.blockId === "maze-check-item");
+    expect(ifFrames.some((f) => f.branchTaken === true)).toBe(true);
+    expect(ifFrames.some((f) => f.branchTaken === false)).toBe(true);
+  });
+
+  it("maps a clicked Turtle segment seq back to the exact generating block and loop iteration", () => {
+    const hex = runBlocksProgram(getBlocksPreset("hexagon").document);
+    const seg4 = hex.turtleSnapshot!.segments[3]!;
+    expect(seg4.anchor?.blockId).toBe("hex-fwd");
+
+    const match = findTraceStepForStageHit(hex, seg4.anchor!, seg4.seq);
+    expect(match).not.toBeNull();
+    expect(match!.blockId).toBe("hex-fwd");
+    expect(match!.loopProgress).toEqual({ current: 4, total: 6 });
+    expect(hex.trace[match!.stepIndex]!.stageSeq).toBe(seg4.seq);
   });
 });

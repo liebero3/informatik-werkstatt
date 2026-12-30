@@ -4,6 +4,8 @@
  */
 export * from "./ast.js";
 export * from "./vm.js";
+export * from "./error-detective.js";
+export * from "./timeline.js";
 export * from "./xray.js";
 export * from "./examples.js";
 export * from "./selection.js";

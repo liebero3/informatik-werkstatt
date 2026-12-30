@@ -258,6 +258,11 @@ export class TurtleEngine {
     return this._texts;
   }
 
+  /** Sequence number of the most recently encoded stage command. */
+  get currentSeq(): number {
+    return this.encoder.lastSeq;
+  }
+
   // --- Source-Map tracking ---
 
   setSourceAnchor(
@@ -620,16 +625,21 @@ export function pointToSegmentDistance(
   return Math.hypot(px - projX, py - projY);
 }
 
+export interface TurtleSegmentHit {
+  readonly anchor: SourceAnchor;
+  readonly seq: number;
+}
+
 /**
- * Reverse Source-Mapping hit-test: given a world coordinate `(worldX, worldY)` and tolerance,
- * returns the `SourceAnchor` (file + line + optional `blockId`) of the closest matching segment.
+ * Reverse Source-Mapping hit-test returning both the `SourceAnchor` and exact command `seq`
+ * of the closest matching segment at `(worldX, worldY)`.
  */
-export function findSegmentAtPoint(
+export function findSegmentHitAtPoint(
   segments: readonly TurtleSegment[],
   worldX: number,
   worldY: number,
   tolerance = 6,
-): SourceAnchor | null {
+): TurtleSegmentHit | null {
   if (
     !Number.isFinite(worldX) ||
     !Number.isFinite(worldY) ||
@@ -639,7 +649,7 @@ export function findSegmentAtPoint(
     return null;
   }
 
-  let bestAnchor: SourceAnchor | null = null;
+  let bestHit: TurtleSegmentHit | null = null;
   let bestDist = Number.POSITIVE_INFINITY;
 
   for (let i = 0; i < segments.length; i++) {
@@ -658,11 +668,24 @@ export function findSegmentAtPoint(
     const dist = pointToSegmentDistance(worldX, worldY, seg.x1, seg.y1, seg.x2, seg.y2);
     if (dist <= effectiveTol && dist <= bestDist + 1e-6) {
       bestDist = dist;
-      bestAnchor = seg.anchor;
+      bestHit = { anchor: seg.anchor, seq: seg.seq };
     }
   }
 
-  return bestAnchor;
+  return bestHit;
+}
+
+/**
+ * Reverse Source-Mapping hit-test: given a world coordinate `(worldX, worldY)` and tolerance,
+ * returns the `SourceAnchor` (file + line + optional `blockId`) of the closest matching segment.
+ */
+export function findSegmentAtPoint(
+  segments: readonly TurtleSegment[],
+  worldX: number,
+  worldY: number,
+  tolerance = 6,
+): SourceAnchor | null {
+  return findSegmentHitAtPoint(segments, worldX, worldY, tolerance)?.anchor ?? null;
 }
 
 /**

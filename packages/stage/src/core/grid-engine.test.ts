@@ -203,4 +203,47 @@ describe("GridWorldEngine & parseGridWorldV1", () => {
     expect(generalReport.allPassed).toBe(true);
     expect(generalReport.passedCount).toBe(2);
   });
+
+  it("exposes exact currentSeq matching CommandBatchEncoder.lastSeq including overlays, sensors, no-ops, and collisions", () => {
+    const world = new GridWorldEngine({
+      schema: "oide.gridworld.v1",
+      cols: 3,
+      rows: 2,
+      theme: "clean",
+      cells: [
+        { tile: "start", marked: true },
+        { tile: "floor", items: 2 },
+        { tile: "wall" },
+        { tile: "floor" },
+        { tile: "floor" },
+        { tile: "goal" },
+      ],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east" }],
+    });
+
+    // InitStage(1) + GridInit(2) + marker(3) + extra item(4) + actor spawn(5)
+    expect(world.currentSeq).toBe(5);
+    const bot = world.robot();
+
+    // No-op pickUp on empty cell emits nothing -> seq unchanged
+    expect(bot.pickUp()).toBe(false);
+    expect(world.currentSeq).toBe(5);
+
+    // Sensor ping emits GridSensorPing
+    expect(bot.isFrontClear()).toBe(true);
+    expect(world.currentSeq).toBe(6);
+
+    // Move + pickUp emit one command each
+    expect(bot.move()).toBe(true);
+    expect(world.currentSeq).toBe(7);
+    expect(bot.pickUp()).toBe(true);
+    expect(world.currentSeq).toBe(8);
+
+    // Wall collision emits GridCollision
+    expect(bot.move()).toBe(false);
+    expect(world.currentSeq).toBe(9);
+
+    const decoded = world.getPackets().flatMap((p) => [...decodeCommandBatch(p)]);
+    expect(decoded[decoded.length - 1]!.seq).toBe(world.currentSeq);
+  });
 });
