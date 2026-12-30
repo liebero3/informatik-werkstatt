@@ -294,3 +294,52 @@ export function cancelJavaWorkerIfBusy(
   client.cancel();
   return true;
 }
+
+export interface StarterExamplePolicyInput {
+  readonly examMode: boolean;
+  readonly hasTaskDatabase: boolean;
+}
+
+/**
+ * Filters starter examples offered in the Java toolbar dropdown:
+ * - In `examMode`, starter examples are strictly hidden/blocked.
+ * - When an assignment/workspace already brings a `taskDatabase`, database starter
+ *   examples (e.g. Schulbibliothek) are excluded so they cannot clash with the task DB
+ *   or overwrite the Test-SQL console.
+ */
+export function filterVisibleJavaStarterExamples<
+  T extends { readonly databaseSeedSql?: string },
+>(examples: readonly T[], policy: StarterExamplePolicyInput): readonly T[] {
+  if (policy.examMode) {
+    return [];
+  }
+  if (policy.hasTaskDatabase) {
+    return examples.filter((ex) => ex.databaseSeedSql === undefined);
+  }
+  return examples;
+}
+
+/** Whether applying a starter example may update `activeExampleDatabase` / `dbTestSql`. */
+export function canApplyStarterExampleDatabase(
+  policy: StarterExamplePolicyInput,
+): boolean {
+  return !policy.examMode && !policy.hasTaskDatabase;
+}
+
+export interface SessionScopedValue<T> {
+  readonly sessionKey: string | undefined;
+  readonly value: T;
+}
+
+/**
+ * Reads a session-scoped UI state value synchronously for the active `sessionKey`.
+ * Immediately returns `fallback` on the first render after `sessionKey` changes
+ * (before any reset `useEffect` runs), preventing stale cross-workspace DB inspections.
+ */
+export function readForSession<T>(
+  scoped: SessionScopedValue<T>,
+  currentSessionKey: string | undefined,
+  fallback: T,
+): T {
+  return scoped.sessionKey === currentSessionKey ? scoped.value : fallback;
+}

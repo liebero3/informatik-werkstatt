@@ -160,24 +160,33 @@ function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): 
   return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
 }
 
-function unquoteSqlIdentifier(token: SqlToken): string | null {
+function unquoteSqliteName(token: SqlToken): string | null {
   if (token.kind === "word") {
     return token.value;
   }
-  if (token.kind !== "identifier") {
-    return null;
+  if (token.kind === "identifier") {
+    const raw = token.value;
+    if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+      return raw.slice(1, -1).replaceAll('""', '"');
+    }
+    if (raw.length >= 2 && raw.startsWith("`") && raw.endsWith("`")) {
+      return raw.slice(1, -1).replaceAll("``", "`");
+    }
+    if (raw.length >= 2 && raw.startsWith("[") && raw.endsWith("]")) {
+      return raw.slice(1, -1);
+    }
+    return raw;
   }
-  const raw = token.value;
-  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-    return raw.slice(1, -1).replaceAll('""', '"');
+  // SQLite accepts single-quoted strings as identifiers/table/CTE names in many positions
+  // (e.g. `WITH 'c' AS (...)`, `FROM 'pragma_compile_options'`).
+  if (token.kind === "string") {
+    const raw = token.value;
+    if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) {
+      return raw.slice(1, -1).replaceAll("''", "'");
+    }
+    return raw;
   }
-  if (raw.length >= 2 && raw.startsWith("`") && raw.endsWith("`")) {
-    return raw.slice(1, -1).replaceAll("``", "`");
-  }
-  if (raw.length >= 2 && raw.startsWith("[") && raw.endsWith("]")) {
-    return raw.slice(1, -1);
-  }
-  return raw;
+  return null;
 }
 
 /**
@@ -227,9 +236,9 @@ function resolveTopLevelSqlVerb(tokens: readonly SqlToken[]): string | null {
 
   let parsedAnyCte = false;
   while (i < tokens.length) {
-    // CTE name
+    // CTE name (SQLite permits unquoted words, quoted identifiers, and single-quoted names)
     const nameTok = tokens[i];
-    if (nameTok === undefined || (nameTok.kind !== "word" && nameTok.kind !== "identifier")) {
+    if (nameTok === undefined || unquoteSqliteName(nameTok) === null) {
       return null;
     }
     i += 1;
@@ -376,12 +385,12 @@ function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<s
       }
       continue;
     }
-    if (tok.kind === "identifier" && expectTable) {
+    if ((tok.kind === "identifier" || tok.kind === "string") && expectTable) {
       if (tokens[i + 1]?.kind === "dot") {
         expectTable = false;
         continue;
       }
-      const unquoted = unquoteSqlIdentifier(tok);
+      const unquoted = unquoteSqliteName(tok);
       if (unquoted !== null) {
         refs.add(unquoted.toLowerCase());
       }
@@ -395,7 +404,7 @@ function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<s
 /**
  * Checks whether any `WITH` CTE clause anywhere in `tokens` (top-level or inside
  * subqueries, with or without SQLite's optional `RECURSIVE` keyword) defines a
- * self-recursive or mutually recursive CTE.
+ * self-recursive or mutually recursive CTE (or has a malformed `WITH` header, fail-closed).
  */
 function hasRecursiveCte(tokens: readonly SqlToken[]): boolean {
   for (let start = 0; start < tokens.length; start += 1) {
@@ -415,7 +424,7 @@ function hasRecursiveCte(tokens: readonly SqlToken[]): boolean {
 
     while (i < tokens.length) {
       const nameTok = tokens[i];
-      const cteName = nameTok !== undefined ? unquoteSqlIdentifier(nameTok) : null;
+      const cteName = nameTok !== undefined ? unquoteSqliteName(nameTok) : null;
       if (cteName === null) {
         malformed = true;
         break;
@@ -467,8 +476,10 @@ function hasRecursiveCte(tokens: readonly SqlToken[]): boolean {
       break;
     }
 
+    // Fail closed if a WITH block could not be parsed cleanly so malformed/exotic
+    // CTE headers can never bypass cycle detection for subsequent CTEs in the list.
     if (malformed || !parsedAny) {
-      continue;
+      return true;
     }
 
     // Build dependency graph among CTEs in this WITH block and detect any cycle (self or mutual).
@@ -556,11 +567,11 @@ export function validateBrowserSqlStatement(
   }
 
   // Block dangerous SQLite built-in functions and `pragma_*` eponymous table-valued
-  // functions anywhere in the statement (both unquoted word tokens and quoted/backtick/
-  // bracket identifier tokens).
+  // functions anywhere in the statement (unquoted words, quoted/backtick/bracket identifiers,
+  // and SQLite single-quoted names).
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
-    const ident = unquoteSqlIdentifier(tok);
+    const ident = unquoteSqliteName(tok);
     if (ident === null) {
       continue;
     }

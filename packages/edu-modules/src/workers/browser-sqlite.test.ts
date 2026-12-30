@@ -209,13 +209,20 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (c JOIN users ON c.x = users.id) WHERE x < 5) SELECT x FROM c",
         "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (users, c) WHERE x < 5) SELECT x FROM c",
         "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (b) WHERE x < 3), b(x) AS (SELECT x FROM (a)) SELECT x FROM a",
-        // Regression (#163): SQLite pragma_* eponymous table-valued functions (unquoted & quoted)
+        // Regression (#163): single-quoted SQLite CTE names and malformed WITH headers fail closed!
+        "WITH 'c'(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM 'c' WHERE x < 5) SELECT x FROM 'c'",
+        "WITH 'a' AS (SELECT 1), b(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b WHERE x < 5) SELECT x FROM b",
+        "WITH 'c'(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM ('c') WHERE x < 5) SELECT x FROM 'c'",
+        // Regression (#163): SQLite pragma_* eponymous table-valued functions (unquoted, quoted & single-quoted)
         "SELECT * FROM pragma_compile_options LIMIT 3",
         "SELECT * FROM pragma_table_info('users')",
         "SELECT * FROM pragma_database_list",
         'SELECT * FROM "pragma_compile_options" LIMIT 3',
         "SELECT * FROM `pragma_table_info`('users')",
         "SELECT * FROM [pragma_database_list]",
+        "SELECT * FROM 'pragma_compile_options' LIMIT 3",
+        "SELECT * FROM 'pragma_table_info'('users')",
+        "SELECT * FROM 'pragma_database_list'",
         "SELECT load_extension('evil.so')",
         "SELECT sqlite_compileoption_get(0)",
         "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
@@ -345,6 +352,12 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM ((c)) WHERE x < 5) SELECT x FROM c",
       "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (nums, c) WHERE x < 5) SELECT x FROM c",
       "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (b) WHERE x < 3), b(x) AS (SELECT x FROM (a)) SELECT x FROM a",
+      "WITH 'c'(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM 'c' WHERE x < 5) SELECT x FROM 'c'",
+      "WITH 'a' AS (SELECT 1), b(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b WHERE x < 5) SELECT x FROM b",
+      "SELECT * FROM 'pragma_compile_options' LIMIT 3",
+      "SELECT * FROM 'pragma_table_info'('nums')",
+      "SELECT * FROM 'pragma_database_list'",
+      "WITH 'cte' AS (SELECT 99 AS n) INSERT INTO nums SELECT n FROM 'cte'",
     ]) {
       const portRes = port.executeStatement(blockedReadOnlySql);
       expect(portRes.ok, `readOnly must block: ${blockedReadOnlySql}`).toBe(false);
@@ -434,6 +447,20 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       expect(ddlRes.snapshot.mutated).toBe(true);
       expect(session.isMutated).toBe(true);
       expect(ddlRes.snapshot.schema.tables.some((t) => t.name === "comments")).toBe(true);
+
+      // 3. Single-quoted CTE name before DML (`WITH 'cte' AS (...) INSERT ...`) must set mutated=true and increment mutationCount!
+      session.reset();
+      expect(session.isMutated).toBe(false);
+      const countBefore = session.mutationCount;
+      const singleQuotedCteDml = session.executeInteractiveSql(
+        "WITH 'cte' AS (SELECT 42 AS id) INSERT INTO users (id, username, nickname, grade) SELECT id, 'bob', NULL, 12 FROM 'cte';",
+      );
+      expect(singleQuotedCteDml.ok).toBe(true);
+      expect(singleQuotedCteDml.dml).toBe(true);
+      expect(singleQuotedCteDml.changes).toBe(1);
+      expect(singleQuotedCteDml.snapshot.mutated).toBe(true);
+      expect(session.isMutated).toBe(true);
+      expect(session.mutationCount).toBeGreaterThan(countBefore);
     } finally {
       session.dispose();
     }

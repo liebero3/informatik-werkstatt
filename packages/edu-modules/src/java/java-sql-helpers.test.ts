@@ -6,10 +6,13 @@ import {
 } from "./examples.js";
 import {
   buildDefaultTestSqlForSchema,
+  canApplyStarterExampleDatabase,
   cancelJavaWorkerIfBusy,
   extractDatabaseFromProjectFiles,
+  filterVisibleJavaStarterExamples,
   formatJavaDatabaseStatusDe,
   JavaDbInspectScheduler,
+  readForSession,
   resolveEffectiveJavaDatabase,
   shouldShowJavaDatabaseTab,
   SQL_SEED_EDIT_DEBOUNCE_MS,
@@ -423,6 +426,73 @@ describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
       expect(client.workerSpawnCount).toBe(2);
     } finally {
       client.dispose();
+    }
+  });
+
+  it("enforces starter-example DB policy in examMode and when a taskDatabase is active (#163)", () => {
+    // Normal free workspace without task DB: all starter examples including Schulbibliothek DB are offered
+    const freeList = filterVisibleJavaStarterExamples(JAVA_STARTER_EXAMPLES, {
+      examMode: false,
+      hasTaskDatabase: false,
+    });
+    expect(freeList.some((e) => e.id === "nrw-schulbibliothek-db")).toBe(true);
+    expect(canApplyStarterExampleDatabase({ examMode: false, hasTaskDatabase: false })).toBe(true);
+
+    // Assignment with taskDatabase: DB starter examples are filtered out and example DB updates blocked
+    const taskDbList = filterVisibleJavaStarterExamples(JAVA_STARTER_EXAMPLES, {
+      examMode: false,
+      hasTaskDatabase: true,
+    });
+    expect(taskDbList.length).toBeGreaterThan(0);
+    expect(taskDbList.some((e) => e.databaseSeedSql !== undefined)).toBe(false);
+    expect(canApplyStarterExampleDatabase({ examMode: false, hasTaskDatabase: true })).toBe(false);
+
+    // Exam mode: starter examples completely hidden and example DB updates strictly blocked
+    expect(
+      filterVisibleJavaStarterExamples(JAVA_STARTER_EXAMPLES, {
+        examMode: true,
+        hasTaskDatabase: false,
+      }),
+    ).toEqual([]);
+    expect(canApplyStarterExampleDatabase({ examMode: true, hasTaskDatabase: false })).toBe(false);
+    expect(canApplyStarterExampleDatabase({ examMode: true, hasTaskDatabase: true })).toBe(false);
+  });
+
+  it("drops session-scoped sqlMode/exampleDB synchronously on sessionKey switch so ws-B triggers zero stale inspects (#163)", () => {
+    const inspected: string[] = [];
+    const scheduler = new JavaDbInspectScheduler({
+      onInspect: (seedKey) => {
+        inspected.push(seedKey);
+      },
+    });
+
+    try {
+      // Session A has sqlModeEnabled = true and activeExampleDatabase set
+      const scopedSqlMode = { sessionKey: "ws-A", value: true };
+      const scopedExampleDb = {
+        sessionKey: "ws-A",
+        value: { seedSql: NRW_SCHULBIBLIOTHEK_SEED_SQL, labelDe: "Schulbibliothek" },
+      };
+
+      const dbA = resolveEffectiveJavaDatabase({
+        activeExampleDatabase: readForSession(scopedExampleDb, "ws-A", null),
+        sqlModeEnabled: readForSession(scopedSqlMode, "ws-A", false),
+      });
+      expect(dbA).not.toBeNull();
+      scheduler.sync("ws-A::0", toWorkerJavaDatabaseConfig(dbA!, "ws-A::0"), false);
+      expect(inspected).toEqual(["ws-A::0"]);
+
+      // On the VERY FIRST render after switching to ws-B (no taskDatabase), before any reset
+      // effect commits, readForSession immediately evaluates to false / null -> ZERO inspect for ws-B!
+      const dbB = resolveEffectiveJavaDatabase({
+        activeExampleDatabase: readForSession(scopedExampleDb, "ws-B", null),
+        sqlModeEnabled: readForSession(scopedSqlMode, "ws-B", false),
+      });
+      expect(dbB).toBeNull();
+      scheduler.sync(null, undefined, false);
+      expect(inspected).toEqual(["ws-A::0"]);
+    } finally {
+      scheduler.reset();
     }
   });
 });

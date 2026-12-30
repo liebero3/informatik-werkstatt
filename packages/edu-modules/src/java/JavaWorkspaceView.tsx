@@ -72,13 +72,17 @@ import { HeapCameraView } from "./HeapCameraView.js";
 import { JavaDatabasePanel } from "./JavaDatabasePanel.js";
 import {
   buildDefaultTestSqlForSchema,
+  canApplyStarterExampleDatabase,
   cancelJavaWorkerIfBusy,
   extractDatabaseFromProjectFiles,
+  filterVisibleJavaStarterExamples,
   JavaDbInspectScheduler,
+  readForSession,
   resolveEffectiveJavaDatabase,
   shouldShowJavaDatabaseTab,
   toWorkerJavaDatabaseConfig,
   type JavaWorkspaceDatabaseConfig,
+  type SessionScopedValue,
 } from "./java-sql-helpers.js";
 import {
   buildJavaWatchTimeline,
@@ -549,10 +553,23 @@ export function JavaWorkspaceView({
   const [junitReport, setJunitReport] = useState<JUnitRunReport | null>(null);
 
   // NRW Q1/Q2 Java + SQL live database state (#163) — strictly RAM-only (0 browser storage).
-  const [sqlModeEnabled, setSqlModeEnabled] = useState<boolean>(false);
+  // Scoped to `sessionKey` so workspace switches synchronously drop stale DB mode/examples
+  // on the very first render (preventing stale cross-workspace `inspectDatabase` calls).
+  const [scopedSqlMode, setScopedSqlMode] = useState<SessionScopedValue<boolean>>({
+    sessionKey,
+    value: false,
+  });
   const [dbActivationNonce, setDbActivationNonce] = useState<number>(0);
-  const [activeExampleDatabase, setActiveExampleDatabase] =
-    useState<JavaWorkspaceDatabaseConfig | null>(null);
+  const [scopedExampleDatabase, setScopedExampleDatabase] = useState<
+    SessionScopedValue<JavaWorkspaceDatabaseConfig | null>
+  >({
+    sessionKey,
+    value: null,
+  });
+  const sqlModeEnabled = !examMode && readForSession(scopedSqlMode, sessionKey, false);
+  const activeExampleDatabase = examMode
+    ? null
+    : readForSession(scopedExampleDatabase, sessionKey, null);
   const [dbSnapshot, setDbSnapshot] = useState<JavaDatabaseSnapshot | null>(null);
   const [dbStatements, setDbStatements] = useState<readonly JavaDbStatementLogEntry[]>([]);
   const [dbTestSql, setDbTestSql] = useState<string>("");
@@ -633,6 +650,14 @@ export function JavaWorkspaceView({
     }
     return projectFileDatabase;
   }, [database, projectFileDatabase]);
+  const visibleStarterExamples = useMemo(
+    () =>
+      filterVisibleJavaStarterExamples(JAVA_STARTER_EXAMPLES, {
+        examMode,
+        hasTaskDatabase: taskDatabase !== null,
+      }),
+    [examMode, taskDatabase],
+  );
   const effectiveDatabase = useMemo(
     () =>
       resolveEffectiveJavaDatabase({
@@ -1065,8 +1090,8 @@ export function JavaWorkspaceView({
     if (prev.sessionKey === sessionKey) {
       setDbActivationNonce((n) => n + 1);
     }
-    setSqlModeEnabled(false);
-    setActiveExampleDatabase(null);
+    setScopedSqlMode({ sessionKey, value: false });
+    setScopedExampleDatabase({ sessionKey, value: null });
     setDbSnapshot(null);
     setDbStatements([]);
     setDbQueryResult(null);
@@ -1647,6 +1672,9 @@ export function JavaWorkspaceView({
 
   const applySelectedExample = useCallback(
     (exampleId: string, nextSource: string) => {
+      if (examMode) {
+        return;
+      }
       setSelectedExample(exampleId);
       setPendingExampleConfirm(null);
       // Only cancel the execution worker if a run is actually in flight so switching to a
@@ -1671,18 +1699,27 @@ export function JavaWorkspaceView({
       setShowCompareSourceDiff(false);
       setStageCompareMode("current");
       const matchedStarter = JAVA_STARTER_EXAMPLES.find((e) => e.id === exampleId);
-      if (matchedStarter?.databaseSeedSql !== undefined) {
+      const allowExampleDb = canApplyStarterExampleDatabase({
+        examMode,
+        hasTaskDatabase: taskDatabase !== null,
+      });
+      if (allowExampleDb && matchedStarter?.databaseSeedSql !== undefined) {
         setDbActivationNonce((n) => n + 1);
-        setActiveExampleDatabase({
-          seedSql: matchedStarter.databaseSeedSql,
-          labelDe: matchedStarter.labelDe,
-          ...(matchedStarter.defaultTestSql !== undefined
-            ? { defaultTestSql: matchedStarter.defaultTestSql }
-            : {}),
+        setScopedExampleDatabase({
+          sessionKey,
+          value: {
+            seedSql: matchedStarter.databaseSeedSql,
+            labelDe: matchedStarter.labelDe,
+            ...(matchedStarter.defaultTestSql !== undefined
+              ? { defaultTestSql: matchedStarter.defaultTestSql }
+              : {}),
+          },
         });
         setDbTestSql(matchedStarter.defaultTestSql ?? "");
       } else {
-        setActiveExampleDatabase(null);
+        if (allowExampleDb) {
+          setScopedExampleDatabase({ sessionKey, value: null });
+        }
         if (terminatedWorker) {
           resyncWorkerDatabaseAfterTermination();
         }
@@ -1691,7 +1728,14 @@ export function JavaWorkspaceView({
       immediateNextLspRef.current = true;
       onChange?.(nextSource);
     },
-    [clearDebugSession, onChange, resyncWorkerDatabaseAfterTermination],
+    [
+      clearDebugSession,
+      examMode,
+      onChange,
+      resyncWorkerDatabaseAfterTermination,
+      sessionKey,
+      taskDatabase,
+    ],
   );
 
   const handleExecuteTestSql = useCallback((sqlText: string) => {
@@ -1765,32 +1809,34 @@ export function JavaWorkspaceView({
   }, [isRunning]);
 
   const handleToggleSqlMode = useCallback(() => {
-    if (taskDatabase !== null) {
+    if (examMode || taskDatabase !== null) {
       return;
     }
     if (activeExampleDatabase !== null) {
-      setActiveExampleDatabase(null);
-      setSqlModeEnabled(false);
+      setScopedExampleDatabase({ sessionKey, value: null });
+      setScopedSqlMode({ sessionKey, value: false });
       return;
     }
     const next = !sqlModeEnabled;
-    setSqlModeEnabled(next);
+    setScopedSqlMode({ sessionKey, value: next });
     if (next) {
       setDbActivationNonce((n) => n + 1);
       requestPanelTab("database");
     }
-  }, [activeExampleDatabase, requestPanelTab, sqlModeEnabled, taskDatabase]);
+  }, [activeExampleDatabase, examMode, requestPanelTab, sessionKey, sqlModeEnabled, taskDatabase]);
 
   const handleSelectExample = useCallback(
     (exampleId: string) => {
-      if (effectiveReadOnly || exampleId.length === 0) {
+      if (effectiveReadOnly || examMode || exampleId.length === 0) {
         return;
       }
       const nextExample =
         exampleId === JAVA_SCANNER_DEMO_ID
           ? { id: JAVA_SCANNER_DEMO_ID, label: JAVA_SCANNER_DEMO_LABEL_DE, source: JAVA_SCANNER_DEMO_SOURCE }
           : (() => {
-              const found = JAVA_STARTER_EXAMPLES.find((e) => e.id === (exampleId as JavaStarterExampleId));
+              const found = visibleStarterExamples.find(
+                (e) => e.id === (exampleId as JavaStarterExampleId),
+              );
               return found ? { id: found.id, label: found.labelDe, source: found.source } : null;
             })();
       if (nextExample === null) return;
@@ -1811,7 +1857,13 @@ export function JavaWorkspaceView({
       }
       applySelectedExample(nextExample.id, nextExample.source);
     },
-    [applySelectedExample, effectiveActivePath, effectiveReadOnly],
+    [
+      applySelectedExample,
+      effectiveActivePath,
+      effectiveReadOnly,
+      examMode,
+      visibleStarterExamples,
+    ],
   );
 
   const handleCommitCreateFile = useCallback(() => {
@@ -3506,22 +3558,24 @@ export function JavaWorkspaceView({
           </span>
         ) : null}
 
-        <select
-          aria-label="Starter-Beispiel auswählen"
-          class="oide-select oide-toolbar-select"
-          value={selectedExample}
-          disabled={effectiveReadOnly}
-          onChange={(e) => handleSelectExample(e.currentTarget.value)}
-          style={{ marginLeft: "auto", minHeight: "var(--oide-touch-min, 44px)" }}
-        >
-          <option value="">Beispiel laden…</option>
-          <option value={JAVA_SCANNER_DEMO_ID}>{JAVA_SCANNER_DEMO_LABEL_DE}</option>
-          {JAVA_STARTER_EXAMPLES.map((ex) => (
-            <option key={ex.id} value={ex.id}>
-              {ex.labelDe}
-            </option>
-          ))}
-        </select>
+        {!examMode ? (
+          <select
+            aria-label="Starter-Beispiel auswählen"
+            class="oide-select oide-toolbar-select"
+            value={selectedExample}
+            disabled={effectiveReadOnly}
+            onChange={(e) => handleSelectExample(e.currentTarget.value)}
+            style={{ marginLeft: "auto", minHeight: "var(--oide-touch-min, 44px)" }}
+          >
+            <option value="">Beispiel laden…</option>
+            <option value={JAVA_SCANNER_DEMO_ID}>{JAVA_SCANNER_DEMO_LABEL_DE}</option>
+            {visibleStarterExamples.map((ex) => (
+              <option key={ex.id} value={ex.id}>
+                {ex.labelDe}
+              </option>
+            ))}
+          </select>
+        ) : null}
       </div>
 
       {/* Inline confirmation bar before overwriting local edits with a starter example (#100) */}
