@@ -13,3 +13,10 @@ export {
   type CheckSqlProfileOptions,
   type SqlProfile,
 } from "./abitur-nrw.js";
+export {
+  DML_KEYWORDS,
+  applyTransaction,
+  getStatementLine,
+  shareRowLimit,
+  type ChangeMark,
+} from "./exec-helpers.js";

@@ -434,4 +434,29 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       `loader.js gzip size (${loaderMeasured.gzipBytes} B) exceeded ceiling (${LOADER_BUDGET.maxGzipBytes} B)`,
     ).toBeLessThanOrEqual(LOADER_BUDGET.maxGzipBytes);
   });
+
+  it("keeps normal server build dist/assets completely free of static SQLite-WASM chunks and .wasm assets (#164)", () => {
+    const assetFiles = readdirSync(ASSETS_DIR);
+    const forbiddenStaticSqlAssets = assetFiles.filter(
+      (f) =>
+        /^(?:static-sql|browser-sqlite|sql-wasm-browser)-/i.test(f) ||
+        /\.wasm(?:\.(?:br|gz))?$/i.test(f),
+    );
+    expect(
+      forbiddenStaticSqlAssets,
+      `normal server build must not emit static SQLite-WASM assets: ${forbiddenStaticSqlAssets.join(", ")}`,
+    ).toEqual([]);
+
+    const javaWorkerChunks = assetFiles.filter(
+      (f) => f.startsWith("java-exec.worker-") && f.endsWith(".js"),
+    );
+    expect(javaWorkerChunks.length).toBeGreaterThanOrEqual(1);
+    for (const chunk of javaWorkerChunks) {
+      const content = readFileSync(join(ASSETS_DIR, chunk), "utf8");
+      expect(content).not.toContain("sql-wasm-browser");
+      expect(content).not.toContain("browser-sqlite");
+      expect(content).not.toContain("createBrowserJavaDatabasePort");
+      expect(content).not.toContain("createBrowserJavaDatabasePortFactory");
+    }
+  });
 });

@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && vite build --config vite.loader.config.ts && node scripts/precompress-dist.ts",
+    "build:static": "OIDE_STATIC_MODE=1 vite build && OIDE_STATIC_MODE=1 vite build --config vite.loader.config.ts && node scripts/finalize-static-dist.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -15,7 +16,8 @@
     "@oide/edu-modules": "workspace:*",
     "@oide/ui": "workspace:*",
     "@preact/signals": "catalog:",
-    "preact": "catalog:"
+    "preact": "catalog:",
+    "sql.js": "catalog:"
   },
   "devDependencies": {
     "vite": "catalog:"

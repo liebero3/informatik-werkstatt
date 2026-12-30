@@ -17,6 +17,7 @@ catalog:
   "@preact/signals": 2.12.0
   vite: 8.4.2
   struktolab: 0.10.2
+  sql.js: 1.17.0
   "@codemirror/state": 6.7.6
   "@codemirror/view": 6.44.3
   "@codemirror/merge": 6.13.0

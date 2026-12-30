@@ -165,6 +165,12 @@ export interface JavaWorkspaceViewProps {
   readonly onCreateFile?: (path: string) => Promise<void> | void;
   readonly onRenameFile?: (oldPath: string, newPath: string) => Promise<void> | void;
   readonly onDeleteFile?: (path: string) => Promise<void> | void;
+  /** Explicitly opt into client-side SQLite-WASM (`OIDE_STATIC_MODE=1`) for `DatabaseConnector`. */
+  readonly enableClientSqlWasm?: boolean;
+  /** Optional SQL seed script for browser SQLite-WASM `DatabaseConnector` execution. */
+  readonly databaseSeedSql?: string;
+  /** Optional lazy resolver returning the URL of the `sql.js` `.wasm` asset. */
+  readonly resolveSqlWasmUrl?: () => Promise<string>;
 }
 
 export type JavaFileNameValidation =
@@ -498,6 +504,9 @@ export function JavaWorkspaceView({
   onCreateFile,
   onRenameFile,
   onDeleteFile,
+  enableClientSqlWasm = false,
+  databaseSeedSql,
+  resolveSqlWasmUrl,
 }: JavaWorkspaceViewProps) {
   const [activeTab, setActiveTab] = useState<JavaPanelTab>("console");
   const focusSeqRef = useRef<number>(0);
@@ -1076,8 +1085,24 @@ export function JavaWorkspaceView({
       const runToken = ++activeRunTokenRef.current;
       setIsRunning(true);
 
-      void client
-        .run({
+      const usesDb =
+        enableClientSqlWasm &&
+        (/\bDatabaseConnector\b/.test(sourceToRun) ||
+          currentExtras.some((f) => /\bDatabaseConnector\b/.test(f.source)));
+
+      void (async () => {
+        let resolvedSqlWasmUrl: string | undefined;
+        if (usesDb && resolveSqlWasmUrl !== undefined) {
+          try {
+            resolvedSqlWasmUrl = await resolveSqlWasmUrl();
+          } catch {
+            // Fall back to default sql.js asset resolution if custom resolver fails.
+          }
+          if (activeRunTokenRef.current !== runToken) {
+            return { status: "cancelled" as const };
+          }
+        }
+        return client.run({
           source: sourceToRun,
           uri: currentUri,
           ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
@@ -1085,8 +1110,11 @@ export function JavaWorkspaceView({
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
           ...(runLimitsRef.current !== undefined ? { limits: runLimitsRef.current } : {}),
-        })
-        .then((outcome) => {
+          ...(enableClientSqlWasm ? { enableClientSqlWasm: true } : {}),
+          ...(enableClientSqlWasm && databaseSeedSql !== undefined ? { databaseSeedSql } : {}),
+          ...(resolvedSqlWasmUrl !== undefined ? { sqlWasmUrl: resolvedSqlWasmUrl } : {}),
+        });
+      })().then((outcome) => {
           if (activeRunTokenRef.current !== runToken) {
             return;
           }
@@ -1140,7 +1168,15 @@ export function JavaWorkspaceView({
           }
         });
     },
-    [clearDebugSession, requestPanelTab, showDebugFile, stdinPrefillText],
+    [
+      clearDebugSession,
+      databaseSeedSql,
+      enableClientSqlWasm,
+      requestPanelTab,
+      resolveSqlWasmUrl,
+      showDebugFile,
+      stdinPrefillText,
+    ],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -1183,14 +1219,33 @@ export function JavaWorkspaceView({
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus((status) => (status === "awaiting_input" ? "idle" : status));
 
-    void client
-      .runJUnit({
+    const usesDb =
+      enableClientSqlWasm &&
+      (/\bDatabaseConnector\b/.test(sourceToRun) ||
+        currentExtras.some((f) => /\bDatabaseConnector\b/.test(f.source)));
+
+    void (async () => {
+      let resolvedSqlWasmUrl: string | undefined;
+      if (usesDb && resolveSqlWasmUrl !== undefined) {
+        try {
+          resolvedSqlWasmUrl = await resolveSqlWasmUrl();
+        } catch {
+          // Fall back to default sql.js asset resolution if custom resolver fails.
+        }
+        if (activeRunTokenRef.current !== runToken) {
+          return { status: "cancelled" as const };
+        }
+      }
+      return client.runJUnit({
         source: sourceToRun,
         uri: currentUri,
         ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
         compilationMode,
-      })
-      .then((outcome) => {
+        ...(enableClientSqlWasm ? { enableClientSqlWasm: true } : {}),
+        ...(enableClientSqlWasm && databaseSeedSql !== undefined ? { databaseSeedSql } : {}),
+        ...(resolvedSqlWasmUrl !== undefined ? { sqlWasmUrl: resolvedSqlWasmUrl } : {}),
+      });
+    })().then((outcome) => {
         if (activeRunTokenRef.current !== runToken) {
           return;
         }
@@ -1213,7 +1268,7 @@ export function JavaWorkspaceView({
         setDiagnosticsSource(sourceToRun);
         requestPanelTab("tests");
       });
-  }, [requestPanelTab]);
+  }, [databaseSeedSql, enableClientSqlWasm, requestPanelTab, resolveSqlWasmUrl]);
 
   const syncAfterDebugStep = useCallback((session: JavaDebugSession, rec: DebugStepRecord) => {
     setDebugStep(rec);

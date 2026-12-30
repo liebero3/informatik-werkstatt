@@ -39,6 +39,7 @@ import { AiFeedbackSettingPanel, type ApiFetch } from "./AiFeedbackSettingPanel.
 
 export interface HomeStartViewProps {
   readonly apiFetch: ApiFetch;
+  readonly staticMode?: boolean;
   readonly principal: Principal | null;
   readonly sharedDevice: boolean;
   readonly devSharedDeviceChecked: boolean;
@@ -76,6 +77,7 @@ export interface HomeStartViewProps {
   readonly onOpenWorkshop: (moduleKind: ModuleKind) => void;
   readonly onPrefetchWorkshop?: (moduleKind: ModuleKind) => void;
   readonly onOpenPractice: () => void;
+  readonly onImportLocalFiles?: (files: FileList | readonly File[]) => void;
   readonly onDevSharedDeviceChange: (checked: boolean) => void;
   readonly onDevLogin: (role: SchoolRole) => void;
   readonly onLogout: () => void;
@@ -234,6 +236,7 @@ function getStatusPillStyle(tone: WorkStatusBadgeMeta["tone"]): Record<string, s
 
 export function HomeStartView({
   apiFetch,
+  staticMode = false,
   principal,
   sharedDevice,
   devSharedDeviceChecked,
@@ -266,6 +269,7 @@ export function HomeStartView({
   onOpenWorkshop,
   onPrefetchWorkshop,
   onOpenPractice,
+  onImportLocalFiles,
   onDevSharedDeviceChange,
   onDevLogin,
   onLogout,
@@ -285,6 +289,7 @@ export function HomeStartView({
 
   const wipeCancelRef = useRef<HTMLButtonElement | null>(null);
   const wipeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const localImportRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -437,7 +442,9 @@ export function HomeStartView({
                       lineHeight: 1.2,
                     }}
                   >
-                    Kurse, Aufgaben &amp; freie Werkstätten
+                    {staticMode
+                      ? "Alle 7 Werkstätten direkt im Browser — 100 % ohne Server"
+                      : "Kurse, Aufgaben & freie Werkstätten"}
                   </p>
                 ) : null}
               </div>
@@ -500,7 +507,7 @@ export function HomeStartView({
                   ))}
                 </select>
 
-                {principal !== null ? (
+                {!staticMode && principal !== null ? (
                   <>
                     <span
                       style={{
@@ -604,7 +611,7 @@ export function HomeStartView({
                 ))}
               </select>
 
-              {principal !== null ? (
+              {!staticMode && principal !== null ? (
                 <div
                   style={{
                     width: "100%",
@@ -754,7 +761,71 @@ export function HomeStartView({
           ))}
         </nav>
 
-        {signInStatus !== null ? (
+        {staticMode ? (
+          <section
+            aria-label="Static-Modus"
+            style={{
+              padding: "clamp(16px, 2.5vw, 24px)",
+              borderRadius: "var(--oide-radius-lg)",
+              border: "1px solid var(--oide-border)",
+              background: "var(--oide-surface-raised)",
+              display: "flex",
+              flexDirection: "column",
+              gap: "12px",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+              <h2
+                style={{
+                  margin: 0,
+                  fontSize: "18px",
+                  fontWeight: 600,
+                  letterSpacing: "-0.01em",
+                }}
+              >
+                Direkt im Browser arbeiten (Static-Modus)
+              </h2>
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: "14px",
+                  color: "var(--oide-fg-muted)",
+                  maxWidth: "72ch",
+                }}
+              >
+                Alle 7 Werkstätten — inklusive SQLite-WASM („Instahub“) und Java + SQL — laufen
+                vollständig im Browser ohne Server und ohne Anmeldung. Dateien bleiben ausschließlich
+                im Arbeitsspeicher (0 Bytes lokal gespeichert) und lassen sich jederzeit exportieren,
+                wieder laden oder als Aufgaben-Link (<code>#s=v1…</code>) teilen.
+              </p>
+            </div>
+            {onImportLocalFiles !== undefined ? (
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px" }}>
+                <input
+                  ref={localImportRef}
+                  type="file"
+                  multiple
+                  accept=".java,.py,.sql,.json,.html,.css,.js"
+                  style={{ display: "none" }}
+                  onChange={(event) => {
+                    const selected = event.currentTarget.files;
+                    if (selected !== null && selected.length > 0) {
+                      onImportLocalFiles(selected);
+                    }
+                    event.currentTarget.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  class="oide-btn oide-btn--primary"
+                  onClick={() => localImportRef.current?.click()}
+                >
+                  Datei oder Projekt laden (.java, .py, .sql, .oide-project.json)
+                </button>
+              </div>
+            ) : null}
+          </section>
+        ) : signInStatus !== null ? (
           <p role="status" style={{ margin: 0, color: "var(--oide-fg-muted)" }}>
             {signInStatus}
           </p>
@@ -1881,7 +1952,8 @@ export function HomeStartView({
           </button>
         </section>
 
-        {principal?.schoolRole === "student" &&
+        {!staticMode &&
+        principal?.schoolRole === "student" &&
         principal.sessionScope.kind !== "exam_only" &&
         principal.examLockAttemptId === undefined ? (
           <AiFeedbackSettingPanel key={principal.userId} apiFetch={apiFetch} />

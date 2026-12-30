@@ -62,7 +62,19 @@ export function resolveJavaRunLimits(limits: JavaRunLimits = {}): Required<JavaR
   };
 }
 
-export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
+export interface JavaExecDatabaseOptions {
+  /** Explicitly opt into client-side SQLite-WASM (`OIDE_STATIC_MODE=1`); off by default in server mode. */
+  readonly enableClientSqlWasm?: boolean;
+  /** Optional SQL seed script for client-side SQLite-WASM `DatabaseConnector` runs. */
+  readonly databaseSeedSql?: string;
+  /** Optional explicit URL for the lazy `sql.js` `.wasm` asset. */
+  readonly sqlWasmUrl?: string;
+}
+
+export interface JavaExecRunRequest
+  extends WorkerMessageBase,
+    JavaRunLimits,
+    JavaExecDatabaseOptions {
   readonly kind: "java:run";
   readonly source: string;
   readonly uri?: string;
@@ -72,7 +84,7 @@ export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly interactiveInput?: boolean;
 }
 
-export interface JavaExecJUnitRequest extends WorkerMessageBase {
+export interface JavaExecJUnitRequest extends WorkerMessageBase, JavaExecDatabaseOptions {
   readonly kind: "java:junit";
   readonly source: string;
   readonly uri?: string;

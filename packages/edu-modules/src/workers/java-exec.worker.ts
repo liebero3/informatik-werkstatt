@@ -9,6 +9,7 @@
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import { findTrapLocation } from "@oide/java-engine/bytecode";
 import type {
+  JavaDatabasePort,
   StageGridPort,
   StagePixelPort,
   StagePlotPort,
@@ -95,11 +96,34 @@ function createDefaultJavaGridDoc(cols = 8, rows = 6): GridWorldDocument {
   };
 }
 
+export interface JavaExecRuntimeOptions {
+  readonly databasePort?: JavaDatabasePort;
+  readonly createDatabasePort?: () => JavaDatabasePort;
+}
+
+/** Compile-time flag defined by Vite (`true` for static build, `false` for server build). */
+declare const __OIDE_STATIC_MODE__: boolean | undefined;
+
+const DATABASE_CONNECTOR_RE = /\bDatabaseConnector\b/;
+
+export function requestUsesDatabaseConnector(req: JavaExecRequest): boolean {
+  if (DATABASE_CONNECTOR_RE.test(req.source)) {
+    return true;
+  }
+  if (req.extraFiles !== undefined) {
+    return req.extraFiles.some((file) => DATABASE_CONNECTOR_RE.test(file.source));
+  }
+  return false;
+}
+
 /**
  * Pure synchronous handler for Java execution & JUnit requests.
  * Shared between the Web Worker event loop and Node/Vitest fallback mode.
  */
-export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
+export function executeJavaRequest(
+  req: JavaExecRequest,
+  runtimeOptions: JavaExecRuntimeOptions = {},
+): JavaExecResponse {
   try {
     const hasExtraFiles = req.extraFiles !== undefined && req.extraFiles.length > 0;
     const compilationMode =
@@ -107,7 +131,14 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
     const sourceInputs = buildJavaSourceInputs(req.source, req.uri, req.extraFiles);
 
     if (req.kind === "java:junit") {
-      const report = runJUnitTests(sourceInputs, { compilationMode });
+      const report = runJUnitTests(sourceInputs, {
+        compilationMode,
+        ...(runtimeOptions.createDatabasePort !== undefined
+          ? { createDatabasePort: runtimeOptions.createDatabasePort }
+          : runtimeOptions.databasePort !== undefined
+            ? { databasePort: runtimeOptions.databasePort }
+            : {}),
+      });
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java:junit:result",
@@ -242,6 +273,9 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
       ...resolveJavaRunLimits(req),
       ...(req.stdinLines !== undefined ? { stdinLines: req.stdinLines } : {}),
       ...(req.interactiveInput !== undefined ? { interactiveInput: req.interactiveInput } : {}),
+      ...(runtimeOptions.databasePort !== undefined
+        ? { databasePort: runtimeOptions.databasePort }
+        : {}),
       turtlePort: turtleEngine,
       gridPort,
       pixelPort,
@@ -316,6 +350,53 @@ export function executeJavaRequest(req: JavaExecRequest): JavaExecResponse {
   }
 }
 
+/**
+ * Async wrapper around `executeJavaRequest` that lazily attaches an isolated in-memory
+ * `sql.js` WebAssembly `JavaDatabasePort` ONLY when client SQLite-WASM is explicitly enabled
+ * (`OIDE_STATIC_MODE=1` / `enableClientSqlWasm: true`) and the Java program references
+ * `DatabaseConnector` (for both `java:run` and `java:junit`).
+ *
+ * In default server builds (`__OIDE_STATIC_MODE__ === false`), Vite/Rolldown dead-code
+ * eliminates the dynamic `sql.js` import completely so zero WASM assets enter `apps/web/dist/`.
+ */
+export async function executeJavaRequestAsync(
+  req: JavaExecRequest,
+): Promise<JavaExecResponse> {
+  if (typeof __OIDE_STATIC_MODE__ !== "undefined" && __OIDE_STATIC_MODE__ === false) {
+    return executeJavaRequest(req);
+  }
+  if (req.enableClientSqlWasm !== true || !requestUsesDatabaseConnector(req)) {
+    return executeJavaRequest(req);
+  }
+  let dbPort: JavaDatabasePort | null = null;
+  try {
+    const {
+      createBrowserJavaDatabasePort,
+      createBrowserJavaDatabasePortFactory,
+      INSTAHUB_SEED_SQL,
+    } = await import("../sql-wasm/browser-sqlite.js");
+    const dbOptions = {
+      seedSql: req.databaseSeedSql ?? INSTAHUB_SEED_SQL,
+      ...(req.sqlWasmUrl !== undefined ? { wasmUrl: req.sqlWasmUrl } : {}),
+    };
+    if (req.kind === "java:junit") {
+      const createDatabasePort = await createBrowserJavaDatabasePortFactory(dbOptions);
+      return executeJavaRequest(req, { createDatabasePort });
+    }
+    dbPort = await createBrowserJavaDatabasePort(dbOptions);
+    return executeJavaRequest(req, { databasePort: dbPort });
+  } catch (err: unknown) {
+    return {
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "error",
+      requestId: req.requestId,
+      message: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    dbPort?.close?.();
+  }
+}
+
 if (isDedicatedWorkerGlobalScope()) {
   const scope = globalThis as unknown as DedicatedWorkerScopeLike;
   scope.addEventListener("message", (event: MessageEvent<unknown>) => {
@@ -327,12 +408,13 @@ if (isDedicatedWorkerGlobalScope()) {
     ) {
       return;
     }
-    const response = executeJavaRequest(req);
-    if (response.kind === "java:run:result" && response.result.stagePackets.length > 0) {
-      const transfer = collectStagePacketTransferables(response.result.stagePackets);
-      scope.postMessage(response, transfer);
-    } else {
-      scope.postMessage(response);
-    }
+    void executeJavaRequestAsync(req).then((response) => {
+      if (response.kind === "java:run:result" && response.result.stagePackets.length > 0) {
+        const transfer = collectStagePacketTransferables(response.result.stagePackets);
+        scope.postMessage(response, transfer);
+      } else {
+        scope.postMessage(response);
+      }
+    });
   });
 }

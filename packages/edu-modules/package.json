@@ -25,6 +25,10 @@
       "types": "./dist/sql/index.d.ts",
       "import": "./dist/sql/index.js"
     },
+    "./sql-wasm": {
+      "types": "./dist/sql-wasm/index.d.ts",
+      "import": "./dist/sql-wasm/index.js"
+    },
     "./stage": {
       "types": "./dist/stage/index.d.ts",
       "import": "./dist/stage/index.js"
@@ -74,6 +78,7 @@
     "@oide/stage": "workspace:*",
     "@oide/ui": "workspace:*",
     "preact": "catalog:",
+    "sql.js": "catalog:",
     "struktolab": "catalog:"
   }
 }

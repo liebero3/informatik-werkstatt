@@ -63,9 +63,17 @@ function removeIfExists(filePath: string): void {
   }
 }
 
-function main(): void {
-  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const distDir = path.resolve(scriptDir, "../dist");
+export interface PrecompressResult {
+  readonly processed: number;
+  readonly brWritten: number;
+  readonly gzWritten: number;
+}
+
+/**
+ * Precompresses all compressible assets >= 1024 B inside `<distDir>/assets/` and
+ * `<distDir>/loader.js` into `.br` and `.gz`, strictly skipping `.map` files.
+ */
+export function precompressDistDir(distDir: string): PrecompressResult {
   const assetsDir = path.join(distDir, "assets");
   const loaderPath = path.join(distDir, "loader.js");
 
@@ -119,9 +127,17 @@ function main(): void {
     }
   }
 
-  process.stdout.write(
-    `[precompress] processed=${processed} br=${brWritten} gz=${gzWritten}\n`,
-  );
+  return { processed, brWritten, gzWritten };
 }
 
-main();
+if (
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
+) {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const distDir = path.resolve(scriptDir, "../dist");
+  const res = precompressDistDir(distDir);
+  process.stdout.write(
+    `[precompress] processed=${res.processed} br=${res.brWritten} gz=${res.gzWritten}\n`,
+  );
+}

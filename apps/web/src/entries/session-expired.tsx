@@ -107,6 +107,8 @@ export function LoginWindow({ pageId, code, fragment }: LoginWindowResult) {
 
 export interface AccountTabsOptions {
   readonly authClient: AuthClient;
+  /** When `false` (e.g. Static Mode), disables all cross-tab auth listeners & announcements. */
+  readonly enabled?: boolean;
   /** The same account is signed in again: whatever failed meanwhile can be sent now. */
   readonly onResumed: () => void;
   /** Somebody signed out in another tab. Also called for guests. */
@@ -120,12 +122,15 @@ export interface AccountTabsOptions {
  * any more, or `null` while everything is fine.
  */
 export function useAccountTabs(options: AccountTabsOptions): SessionEnd | null {
-  const { authClient } = options;
+  const { authClient, enabled = true } = options;
   const latest = useRef(options);
   latest.current = options;
   const [sessionEnd, setSessionEnd] = useState<SessionEnd | null>(null);
 
   useEffect(() => {
+    if (!enabled) {
+      return;
+    }
     let previous = authClient.getState();
     const stopFollowing = authClient.onAuthChange((state) => {
       setSessionEnd(state.sessionEnd);
@@ -158,7 +163,7 @@ export function useAccountTabs(options: AccountTabsOptions): SessionEnd | null {
       stopAnnouncing();
       stopListening();
     };
-  }, [authClient]);
+  }, [authClient, enabled]);
 
   return sessionEnd;
 }

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { decodeEmbedHashState } from "./embed-helpers.js";
+import { normalizeEmbedBaseUrl } from "./loader-static-helpers.js";
 import {
   buildEmbedIframeUrl,
   defaultFilePathForModule,
@@ -95,6 +96,38 @@ describe("<oide-embed> zero-dependency Web Component (loader.ts)", () => {
     );
     expect(stageUrl.pathname).toBe("/e/stage");
     expect(stageUrl.searchParams.get("demo")).toBe("grid");
+  });
+
+  it("preserves subpaths and targets embed.html?module=<mod> in Static Mode (#164)", () => {
+    expect(
+      normalizeEmbedBaseUrl("https://org.github.io/informatik-werkstatt", "https://fallback.local/"),
+    ).toBe("https://org.github.io/informatik-werkstatt/");
+    expect(
+      normalizeEmbedBaseUrl(
+        "https://org.github.io/informatik-werkstatt/loader.js",
+        "https://fallback.local/",
+      ),
+    ).toBe("https://org.github.io/informatik-werkstatt/");
+    expect(
+      normalizeEmbedBaseUrl("javascript:alert(1)", "https://org.github.io/schule/index.html"),
+    ).toBe("https://org.github.io/schule/");
+
+    const staticSqlUrl = new URL(
+      buildEmbedIframeUrl({
+        origin: "https://org.github.io/informatik-werkstatt/",
+        moduleKind: "sql",
+        parentOrigin: "https://moodle.schule.de",
+        theme: "dark",
+        inlineCode: "SELECT 42;",
+        staticMode: true,
+      }),
+    );
+    expect(staticSqlUrl.origin).toBe("https://org.github.io");
+    expect(staticSqlUrl.pathname).toBe("/informatik-werkstatt/embed.html");
+    expect(staticSqlUrl.searchParams.get("module")).toBe("sql");
+    expect(staticSqlUrl.searchParams.get("parentOrigin")).toBe("https://moodle.schule.de");
+    expect(staticSqlUrl.searchParams.get("theme")).toBe("dark");
+    expect(staticSqlUrl.hash.startsWith("#s=v1.")).toBe(true);
   });
 
   it("emits tiny apps/web/dist/loader.js (<= 6 KB raw, <= 2.5 KB gzip) with zero innerHTML/eval", () => {

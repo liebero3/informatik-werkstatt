@@ -204,25 +204,227 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
 }
 
 /**
+ * Checks whether Themen-Fokus (`?focus=1` or `?focus=true`) is enabled via URL search
+ * or hash-route query parameters (e.g. `?focus=1#s=v1...` or `#/werkstatt/java?focus=1`).
+ */
+export function parseFocusMode(search: string, hash = ""): boolean {
+  const isTruthyFocus = (raw: string | null): boolean => {
+    const val = (raw ?? "").trim().toLowerCase();
+    return val === "1" || val === "true";
+  };
+
+  if (search.length > 0) {
+    const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+    if (isTruthyFocus(params.get("focus"))) {
+      return true;
+    }
+  }
+
+  const cleanHash = hash.startsWith("#") ? hash.slice(1) : hash;
+  const qIdx = cleanHash.indexOf("?");
+  if (qIdx >= 0) {
+    const hashParams = new URLSearchParams(cleanHash.slice(qIdx + 1));
+    if (isTruthyFocus(hashParams.get("focus"))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether a URL hash contains a serverless `#s=v1...` task payload (either plain
+ * `#s=v1...` or inside a hash-route query like `#/werkstatt/sql?s=v1...`).
+ */
+export function hasServerlessTaskHash(hash: string): boolean {
+  return /(?:^#|[?&])s=v1\./.test(hash);
+}
+
+/**
+ * Determines whether `showRoute(..., "push")` must write a new history entry.
+ * In addition to route changes, returning to Home (or navigating anywhere) after booting
+ * from a `#s=v1...` task link MUST push the cleaned URL so `#s=v1...` does not stick in
+ * the address bar and reopen the task on reload.
+ */
+export function shouldPushIdeHistory(
+  currentRoute: IdeRoute,
+  nextRoute: IdeRoute,
+  currentHash: string,
+): boolean {
+  return !ideRoutesEqual(currentRoute, nextRoute) || hasServerlessTaskHash(currentHash);
+}
+
+export type PopStateAction =
+  | { readonly kind: "task-hash"; readonly hash: string; readonly focus: boolean }
+  | { readonly kind: "route"; readonly route: IdeRoute; readonly focus: boolean };
+
+/**
+ * Classifies a browser `popstate` navigation so Back/Forward onto a `#s=v1...` task link
+ * NEVER triggers `pushState` (which would wipe `#s=v1...` and forward history), carries
+ * the bidirectional `focus` state (`?focus=1` on/off), and hands off cleanly to either
+ * the serverless task-hash decoder or regular route sync.
+ */
+export function resolvePopStateAction(
+  pathname: string,
+  search: string,
+  hash: string,
+  options?: { readonly basePath?: string; readonly staticMode?: boolean },
+): PopStateAction {
+  const focus = parseFocusMode(search, hash);
+  if (hasServerlessTaskHash(hash)) {
+    return { kind: "task-hash", hash, focus };
+  }
+  return {
+    kind: "route",
+    focus,
+    route: parseIdeRoute(pathname, search, {
+      ...(options?.basePath !== undefined ? { basePath: options.basePath } : {}),
+      ...(options?.staticMode ? { hash } : {}),
+    }),
+  };
+}
+
+export interface ServerlessTaskHashController {
+  /** Returns `true` strictly once for the initial boot `#s=v1...` hash. */
+  consumeInitial(hash: string): boolean;
+  /** Records a `#s=v1...` hash handled during `popstate` so the subsequent `hashchange` is deduplicated. */
+  handlePopStateTaskHash(hash: string, nowMs?: number): boolean;
+  /** Returns `true` when `hashchange` should decode `hash` (skipping immediate `popstate` duplicates). */
+  shouldHandleHashChangeTaskHash(hash: string, nowMs?: number): boolean;
+}
+
+const POPSTATE_HASHCHANGE_DEDUP_MS = 100;
+
+export function createServerlessTaskHashController(): ServerlessTaskHashController {
+  let initialConsumed = false;
+  let lastPopState: { readonly hash: string; readonly ts: number } | null = null;
+
+  return {
+    consumeInitial(hash: string): boolean {
+      if (initialConsumed || !hasServerlessTaskHash(hash)) {
+        return false;
+      }
+      initialConsumed = true;
+      return true;
+    },
+    handlePopStateTaskHash(hash: string, nowMs = Date.now()): boolean {
+      if (!hasServerlessTaskHash(hash)) {
+        return false;
+      }
+      lastPopState = { hash, ts: nowMs };
+      return true;
+    },
+    shouldHandleHashChangeTaskHash(hash: string, nowMs = Date.now()): boolean {
+      if (!hasServerlessTaskHash(hash)) {
+        return false;
+      }
+      if (
+        lastPopState !== null &&
+        lastPopState.hash === hash &&
+        nowMs - lastPopState.ts <= POPSTATE_HASHCHANGE_DEDUP_MS
+      ) {
+        lastPopState = null;
+        return false;
+      }
+      return true;
+    },
+  };
+}
+
+/**
+ * Removes the `focus` query parameter from both `search` AND any query part inside `hash`
+ * (e.g. `?focus=1#s=v1...` or `#/werkstatt/sql?focus=1&s=v1...`), preserving all other
+ * query parameters, hash routes, and `#s=v1...` payloads intact.
+ */
+export function stripFocusFromLocation(
+  pathname: string,
+  search: string,
+  hash: string,
+): string {
+  const searchParams = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  searchParams.delete("focus");
+  const nextSearch = searchParams.toString();
+  const searchPart = nextSearch.length > 0 ? `?${nextSearch}` : "";
+
+  let hashPart = hash;
+  if (hash.startsWith("#")) {
+    const cleanHash = hash.slice(1);
+    const qIdx = cleanHash.indexOf("?");
+    if (qIdx >= 0) {
+      const hashBase = cleanHash.slice(0, qIdx);
+      const hashParams = new URLSearchParams(cleanHash.slice(qIdx + 1));
+      hashParams.delete("focus");
+      const nextHashQuery = hashParams.toString();
+      hashPart = nextHashQuery.length > 0 ? `#${hashBase}?${nextHashQuery}` : `#${hashBase}`;
+    }
+  }
+
+  return `${pathname}${searchPart}${hashPart}`;
+}
+
+export interface ParseIdeRouteOptions {
+  /** Optional static deployment base prefix (e.g. `"/informatik-werkstatt/"`). */
+  readonly basePath?: string;
+  /** Optional URL hash fragment for static hash routing (`#/werkstatt/java`). */
+  readonly hash?: string;
+}
+
+function stripBasePathPrefix(pathname: string, basePath?: string): string {
+  if (basePath === undefined || basePath === "/" || basePath === "./" || basePath.length === 0) {
+    return pathname;
+  }
+  const normalizedBase = basePath.endsWith("/") ? basePath.slice(0, -1) : basePath;
+  if (normalizedBase.length === 0) {
+    return pathname;
+  }
+  if (pathname === normalizedBase) {
+    return "/";
+  }
+  if (pathname.startsWith(`${normalizedBase}/`)) {
+    return pathname.slice(normalizedBase.length);
+  }
+  return pathname;
+}
+
+/**
  * Pure zero-dependency URL parser for Zone-1 IDE routes.
  *
  * Supported formats:
- * - `/app` (or `/`) -> `{ kind: "home" }`
+ * - `/app` (or `/`, `/index.html`, `/ide.html`) -> `{ kind: "home" }`
  * - `/app/werkstatt/:moduleKind` (and `/app/frei/:moduleKind`) -> `{ kind: "workshop", moduleKind }`
  * - `/app/workspace/:workspaceId` or `?workspaceId=...` -> `{ kind: "workspace", workspaceId }`
  * - `/app/kurs/:courseSlug/:assignmentSlug`,
  *   `/app/kurs/<courseSlug>/aufgabe/<assignmentSlug>`,
  *   or `?course=<courseSlug>&task=<assignmentSlug>` -> `{ kind: "assignment", courseSlug, assignmentSlug }`
+ * - Static hash routes: `#/`, `#/werkstatt/:moduleKind`, `#/app/werkstatt/:moduleKind`
  */
-export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
+export function parseIdeRoute(
+  pathname: string,
+  search = "",
+  options?: ParseIdeRouteOptions,
+): IdeRoute {
+  // Static hash routing (`#/werkstatt/java`, `#/app/werkstatt/sql`, `#/`) takes precedence
+  // when present, without interfering with `#code=...` OIDC handoffs or `#s=v1...` task links.
+  if (options?.hash !== undefined && options.hash.startsWith("#/")) {
+    const hashBody = options.hash.slice(1);
+    const qIdx = hashBody.indexOf("?");
+    const hashPath = qIdx >= 0 ? hashBody.slice(0, qIdx) : hashBody;
+    const hashSearch = qIdx >= 0 ? hashBody.slice(qIdx) : search;
+    const normalizedHashPath =
+      hashPath === "/" || hashPath.startsWith("/app") ? hashPath : `/app${hashPath}`;
+    return parseIdeRoute(normalizedHashPath, hashSearch);
+  }
+
+  const strippedPathname = stripBasePathPrefix(pathname, options?.basePath);
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const collabHint = parseCollabQueryHint(search);
 
   const normalizedPath =
-    pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+    strippedPathname.length > 1 ? strippedPathname.replace(/\/+$/, "") : strippedPathname;
 
   const isBaseAppPath =
     normalizedPath === "/" ||
+    normalizedPath === "/index.html" ||
+    normalizedPath === "/ide.html" ||
     normalizedPath === "/app" ||
     normalizedPath === "/app/dock-handoff";
 
@@ -321,21 +523,61 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
   return { kind: "home" };
 }
 
+export interface FormatIdeRouteOptions {
+  /** Emit hash-based static SPA routes (`#/`, `#/werkstatt/java`). */
+  readonly useHashRouting?: boolean;
+  /** Optional subpath prefix for static deployments (e.g. `"/informatik-werkstatt/"`). */
+  readonly basePath?: string;
+}
+
+/**
+ * Canonical navigation state after a shared-device wipe or logout so a previous user's
+ * `?focus=1` lock never leaks into the next learner's session on a shared iPad/PC.
+ */
+export function createPostWipeNavigationState(): {
+  readonly route: IdeRoute;
+  readonly focusMode: false;
+} {
+  return {
+    route: { kind: "home" },
+    focusMode: false,
+  };
+}
+
 /**
  * Pure zero-dependency URL formatter for Zone-1 IDE routes.
  */
-export function formatIdeRoute(route: IdeRoute): string {
+export function formatIdeRoute(route: IdeRoute, options?: FormatIdeRouteOptions): string {
+  if (options?.useHashRouting === true) {
+    switch (route.kind) {
+      case "home":
+        return "#/";
+      case "workshop":
+        return `#/werkstatt/${route.moduleKind}`;
+      case "workspace":
+      case "assignment":
+        return "#/";
+    }
+  }
+
+  const prefix =
+    options?.basePath !== undefined &&
+    options.basePath.startsWith("/") &&
+    options.basePath !== "/"
+      ? options.basePath.replace(/\/+$/, "")
+      : "";
+
   switch (route.kind) {
     case "home":
-      return "/app";
+      return `${prefix}/app`;
     case "workshop":
-      return `/app/werkstatt/${route.moduleKind}`;
+      return `${prefix}/app/werkstatt/${route.moduleKind}`;
     case "workspace": {
-      const base = `/app/workspace/${encodeURIComponent(route.workspaceId)}`;
+      const base = `${prefix}/app/workspace/${encodeURIComponent(route.workspaceId)}`;
       return route.collab !== undefined ? `${base}?collab=${route.collab}` : base;
     }
     case "assignment":
-      return `/app/kurs/${encodeURIComponent(route.courseSlug)}/${encodeURIComponent(route.assignmentSlug)}`;
+      return `${prefix}/app/kurs/${encodeURIComponent(route.courseSlug)}/${encodeURIComponent(route.assignmentSlug)}`;
   }
 }
 

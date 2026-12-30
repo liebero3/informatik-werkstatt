@@ -1,5 +1,10 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
+import { normalizeStaticBasePath } from "./src/entries/static-mode.ts";
+
+const isStaticMode = process.env.OIDE_STATIC_MODE === "1";
+const resolvedBase = isStaticMode ? normalizeStaticBasePath(process.env.OIDE_STATIC_BASE) : "/";
+const resolvedOutDir = isStaticMode ? "dist-static" : "dist";
 
 /**
  * Pure ESM packages in this monorepo (plus CodeMirror/Lezer) whose JS modules
@@ -25,10 +30,31 @@ function hasModuleSideEffects(id: string): boolean {
   return true;
 }
 
+const entryInputs: Record<string, string> = isStaticMode
+  ? {
+      ide: resolve(import.meta.dirname, "ide.html"),
+      embed: resolve(import.meta.dirname, "embed.html"),
+      sandbox: resolve(import.meta.dirname, "sandbox.html"),
+    }
+  : {
+      ide: resolve(import.meta.dirname, "ide.html"),
+      control: resolve(import.meta.dirname, "control.html"),
+      embed: resolve(import.meta.dirname, "embed.html"),
+      sandbox: resolve(import.meta.dirname, "sandbox.html"),
+    };
+
 export default defineConfig({
-  base: "/",
+  base: resolvedBase,
+  define: {
+    __OIDE_STATIC_MODE__: JSON.stringify(isStaticMode),
+    "import.meta.env.VITE_OIDE_STATIC_MODE": JSON.stringify(isStaticMode ? "1" : "0"),
+    "import.meta.env.VITE_OIDE_STATIC_BASE": JSON.stringify(resolvedBase),
+  },
+  worker: {
+    format: "es",
+  },
   build: {
-    outDir: "dist",
+    outDir: resolvedOutDir,
     emptyOutDir: true,
     sourcemap: "hidden",
     target: "es2024",
@@ -36,12 +62,7 @@ export default defineConfig({
       treeshake: {
         moduleSideEffects: hasModuleSideEffects,
       },
-      input: {
-        ide: resolve(import.meta.dirname, "ide.html"),
-        control: resolve(import.meta.dirname, "control.html"),
-        embed: resolve(import.meta.dirname, "embed.html"),
-        sandbox: resolve(import.meta.dirname, "sandbox.html"),
-      },
+      input: entryInputs,
       output: {
         codeSplitting: {
           groups: [

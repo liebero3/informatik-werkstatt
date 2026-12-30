@@ -94,6 +94,8 @@ import type {
 let cachedSnapshotHistoryModal: ComponentType<SnapshotHistoryModalProps> | null = null;
 let cachedProjectSearchModal: ComponentType<ProjectSearchModalProps> | null = null;
 let cachedGlossaryDrawer: ComponentType<GlossaryDrawerProps> | null = null;
+let cachedRamCheckpointsModal: ComponentType<RamCheckpointsModalProps> | null = null;
+let cachedServerlessTaskLinkModal: ComponentType<ServerlessTaskLinkModalProps> | null = null;
 import {
   createDefaultJavaClassContent,
   DEFAULT_JAVA_SOURCE,
@@ -146,14 +148,37 @@ import type {
 } from "./home-start-helpers.js";
 import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
+  createPostWipeNavigationState,
+  createServerlessTaskHashController,
   formatIdeRoute,
   hasAuthHandoffQuery,
+  hasServerlessTaskHash,
   ideRoutesEqual,
+  parseFocusMode,
   parseIdeRoute,
   preserveAuthHandoffQuery,
+  resolvePopStateAction,
   sanitizeAppReturnPath,
+  shouldPushIdeHistory,
+  stripFocusFromLocation,
   type IdeRoute,
 } from "./ide-router.js";
+import {
+  collectShareableLocalProjectFiles,
+  type LocalProjectFile,
+} from "./shareable-files.js";
+import type { RamCheckpointStore } from "./ram-checkpoints.js";
+import type { RamCheckpointsModalProps } from "./RamCheckpointsModal.js";
+import type { ServerlessTaskLinkModalProps } from "./ServerlessTaskLinkModal.js";
+import {
+  buildSqlExecutePayload,
+  createStaticModeApiFetch,
+  resolveRuntimeCapabilities,
+  resolveStaticBasePath,
+  resolveStaticEntryPathname,
+  resolveStaticHomeLocationUrl,
+  resolveStaticSandboxUrl,
+} from "./static-mode.js";
 import {
   isChunkLoad404Error,
   prefetchModule,
@@ -220,6 +245,8 @@ import {
 import { pickWorkspaceHelp, WorkspaceHintsSection, type WorkspaceHelp } from "./workspace-hints.js";
 import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
+
+const IS_BUILD_STATIC_MODE = import.meta.env.VITE_OIDE_STATIC_MODE === "1";
 
 const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
   java: "Java-21-Werkstatt",
@@ -554,8 +581,24 @@ function saveIndicatorLabel(state: SaveIndicatorState): string {
   }
 }
 
-function readLocationRoute(): IdeRoute {
-  return parseIdeRoute(window.location.pathname, window.location.search);
+function readLocationRoute(options?: {
+  readonly basePath?: string;
+  readonly staticMode?: boolean;
+}): IdeRoute {
+  return parseIdeRoute(window.location.pathname, window.location.search, {
+    ...(options?.staticMode === true && options.basePath !== undefined
+      ? { basePath: options.basePath }
+      : {}),
+    hash: window.location.hash,
+  });
+}
+
+interface ActiveServerlessTask {
+  readonly moduleKind: ModuleKind;
+  readonly title?: string;
+  readonly instructionsMarkdown?: string;
+  readonly seedSql?: string;
+  readonly revision: number;
 }
 
 /** Reads the one-time code and the target that a login or an LMS start leaves in the fragment. */
@@ -578,18 +621,53 @@ function readAuthHandoff(): {
 }
 
 function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
-  const initialRoute = useMemo(() => {
-    const { pathname, search } = readAuthHandoff()?.target ?? window.location;
-    return parseIdeRoute(pathname, search);
-  }, []);
+  const capabilities = useMemo(
+    () => resolveRuntimeCapabilities({ staticMode: IS_BUILD_STATIC_MODE }),
+    [],
+  );
+  const staticBasePath = useMemo(
+    () => (IS_BUILD_STATIC_MODE ? resolveStaticBasePath() : "/"),
+    [],
+  );
+  const useHashRouting = IS_BUILD_STATIC_MODE && staticBasePath === "./";
+
+  const hasInitialServerlessTaskHash = useMemo<boolean>(() => {
+    if (capabilities.schoolAuth && readAuthHandoff() !== null) {
+      return false;
+    }
+    return hasServerlessTaskHash(window.location.hash);
+  }, [capabilities.schoolAuth]);
+
+  const initialRoute = useMemo<IdeRoute>(() => {
+    if (capabilities.schoolAuth) {
+      const handoff = readAuthHandoff();
+      if (handoff !== null) {
+        return parseIdeRoute(handoff.target.pathname, handoff.target.search);
+      }
+    }
+    return readLocationRoute({
+      basePath: staticBasePath,
+      staticMode: capabilities.staticMode,
+    });
+  }, [capabilities.schoolAuth, capabilities.staticMode, staticBasePath]);
+
   const initialWorkshopKind: ModuleKind =
     initialRoute.kind === "workshop" ? initialRoute.moduleKind : "java";
   const initialWorkshopSpec = getDefaultWorkshopSpec(initialWorkshopKind);
+  const initialActiveFilePath = initialWorkshopSpec.filePath;
+  const initialSource = initialWorkshopSpec.source;
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
+  const [initialTaskHashLoading, setInitialTaskHashLoading] = useState<boolean>(
+    hasInitialServerlessTaskHash,
+  );
+  const [focusMode, setFocusMode] = useState<boolean>(() =>
+    parseFocusMode(window.location.search, window.location.hash),
+  );
+  const [serverlessTask, setServerlessTask] = useState<ActiveServerlessTask | null>(null);
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
   /** Until the first answer about the session, a link to a task shows neither login nor editor. */
-  const [authPending, setAuthPending] = useState<boolean>(true);
+  const [authPending, setAuthPending] = useState<boolean>(() => capabilities.schoolAuth);
   /** Set when the server could not be asked who is signed in; asks again. */
   const [retrySignIn, setRetrySignIn] = useState<(() => void) | null>(null);
   /** Set while the course of an assignment route lacks that assignment (#182). */
@@ -617,10 +695,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     DEFAULT_EDITOR_TAB_SIZE,
   );
   const [moduleKind, setModuleKind] = useState<ModuleKind>(initialWorkshopKind);
-  const [activeFilePath, setActiveFilePath] = useState<string>(
-    initialWorkshopSpec.filePath,
-  );
-  const [source, setSource] = useState<string>(initialWorkshopSpec.source);
+  const [activeFilePath, setActiveFilePath] = useState<string>(initialActiveFilePath);
+  const [source, setSource] = useState<string>(initialSource);
   const [consoleOutput, setConsoleOutput] = useState<string>(
     "Bereit. Wähle eine Aufgabe aus oder starte eine lokale Prüfung.",
   );
@@ -713,6 +789,84 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [pinnedTaskStepId, setPinnedTaskStepId] = useState<string | null>(null);
   const [layoutPreset, setLayoutPreset] = useState<WorkbenchLayoutPreset>("compare");
   const [activeDrawerViewId, setActiveDrawerViewId] = useState<string>("courses");
+
+  // RAM-only session checkpoints & serverless task link / local file import state (0 bytes local storage)
+  const [ramCheckpointStore, setRamCheckpointStore] = useState<RamCheckpointStore>(() => ({
+    nextSeq: 1,
+    items: [],
+  }));
+  const ramCheckpointStoreRef = useRef<RamCheckpointStore>(ramCheckpointStore);
+  ramCheckpointStoreRef.current = ramCheckpointStore;
+  const [ramCheckpointsModalOpen, setRamCheckpointsModalOpen] = useState<boolean>(false);
+  const [RamCheckpointsModalComp, setRamCheckpointsModalComp] = useState<
+    ComponentType<RamCheckpointsModalProps> | null
+  >(() => cachedRamCheckpointsModal);
+  const [ramCheckpointsChunkError, setRamCheckpointsChunkError] = useState<string | null>(null);
+  const [ramCheckpointsChunkRetryTick, setRamCheckpointsChunkRetryTick] = useState<number>(0);
+  const [taskLinkModalOpen, setTaskLinkModalOpen] = useState<boolean>(false);
+  const [TaskLinkModalComp, setTaskLinkModalComp] = useState<
+    ComponentType<ServerlessTaskLinkModalProps> | null
+  >(() => cachedServerlessTaskLinkModal);
+  const [taskLinkChunkError, setTaskLinkChunkError] = useState<string | null>(null);
+  const [taskLinkChunkRetryTick, setTaskLinkChunkRetryTick] = useState<number>(0);
+  const fileImportInputRef = useRef<HTMLInputElement | null>(null);
+  const taskHashControllerRef = useRef(createServerlessTaskHashController());
+  const decodeAndApplyTaskHashRef = useRef<
+    (
+      hash: string,
+      opts?: { readonly isCancelled?: () => boolean; readonly syncFocus?: boolean },
+    ) => Promise<void>
+  >(async () => {});
+
+  useEffect(() => {
+    if (!ramCheckpointsModalOpen || RamCheckpointsModalComp !== null) {
+      return;
+    }
+    let cancelled = false;
+    setRamCheckpointsChunkError(null);
+    void import("./RamCheckpointsModal.js")
+      .then((mod) => {
+        cachedRamCheckpointsModal = mod.RamCheckpointsModal;
+        if (!cancelled) {
+          setRamCheckpointsModalComp(() => mod.RamCheckpointsModal);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRamCheckpointsChunkError(
+            "Stand-Dialog konnte nicht geladen werden. Bitte erneut versuchen.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [RamCheckpointsModalComp, ramCheckpointsChunkRetryTick, ramCheckpointsModalOpen]);
+
+  useEffect(() => {
+    if (!taskLinkModalOpen || TaskLinkModalComp !== null) {
+      return;
+    }
+    let cancelled = false;
+    setTaskLinkChunkError(null);
+    void import("./ServerlessTaskLinkModal.js")
+      .then((mod) => {
+        cachedServerlessTaskLinkModal = mod.ServerlessTaskLinkModal;
+        if (!cancelled) {
+          setTaskLinkModalComp(() => mod.ServerlessTaskLinkModal);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTaskLinkChunkError(
+            "Aufgaben-Link-Dialog konnte nicht geladen werden. Bitte erneut versuchen.",
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [TaskLinkModalComp, taskLinkChunkRetryTick, taskLinkModalOpen]);
 
   useEffect(() => {
     if (!historyModalOpen || HistoryModalComp !== null) {
@@ -1068,6 +1222,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setResetDraftConfirmOpen(false);
     setPendingParsonsHandoff(null);
     setParsonsReturnContext(null);
+    setServerlessTask(null);
+    setRamCheckpointStore((prev) => ({ nextSeq: prev.nextSeq, items: [] }));
+    setRamCheckpointsModalOpen(false);
+    setTaskLinkModalOpen(false);
   }, []);
 
   const authClient = useMemo(() => new AuthClient(), []);
@@ -1080,17 +1238,18 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   // Not the whole principal: a new engine would not know the versions of the open files.
   const principalUserId = principal?.userId;
+  const effectiveNoLocalStorage = sharedDevice || !capabilities.cloudAutosave;
   const dirtyJournal = useMemo(() => {
     const idbFactory =
-      !sharedDevice && typeof globalThis.indexedDB !== "undefined"
+      !effectiveNoLocalStorage && typeof globalThis.indexedDB !== "undefined"
         ? (globalThis.indexedDB as unknown as IndexedDbFactoryLike)
         : null;
     return createDirtyJournal({
-      sharedDevice,
+      sharedDevice: effectiveNoLocalStorage,
       ...(principalUserId !== undefined ? { userId: principalUserId } : {}),
       idbFactory,
     });
-  }, [principalUserId, sharedDevice]);
+  }, [effectiveNoLocalStorage, principalUserId]);
 
   const keepaliveScheduler = useMemo(
     () => new KeepaliveBudgetScheduler({ nativeAdapter: nativeHost }),
@@ -1154,6 +1313,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   // Bind SaveEngine to NativeHostAdapter, flush on background/pagehide, and reconcile on foreground (#110).
   useEffect(() => {
+    if (!capabilities.cloudAutosave) {
+      return () => {
+        saveEngine.dispose();
+      };
+    }
     const unbindNative = nativeHost.bindSaveEngine(saveEngine);
 
     const onPageHide = () => {
@@ -1191,7 +1355,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       unbindNative();
       saveEngine.dispose();
     };
-  }, [nativeHost, saveEngine]);
+  }, [capabilities.cloudAutosave, nativeHost, saveEngine]);
 
   const hostKind = nativeHost.isAvailable()
     ? "ipad-app"
@@ -1298,6 +1462,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   // Handle OIDC one-time handoff fragment (`#code=...`) if present, then scrub URL.
   useEffect(() => {
+    if (!capabilities.schoolAuth) {
+      setAuthPending(false);
+      return;
+    }
     const unsubscribe = authClient.onAuthChange((state) => {
       const nextUserId = state.principal?.userId ?? null;
       const prevUserId = lastPrincipalUserIdRef.current;
@@ -1437,6 +1605,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [
     applyHydratedPreferences,
     authClient,
+    capabilities.schoolAuth,
     clearAllFreeDrafts,
     nativeHost,
     resetGradeState,
@@ -1444,20 +1613,34 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     resetUiPreferences,
   ]);
 
-  useEffect(() => keepLinksSignedIn(authClient), [authClient]);
+  useEffect(() => {
+    if (!capabilities.schoolAuth) {
+      return;
+    }
+    return keepLinksSignedIn(authClient);
+  }, [authClient, capabilities.schoolAuth]);
 
+  const staticApiFetch = useMemo(
+    () => (IS_BUILD_STATIC_MODE ? createStaticModeApiFetch() : null),
+    [],
+  );
   const apiFetch = useCallback(
-    (path: string, init: RequestInit = {}) => authClient.send(() => {
-      const headers = authClient.buildAuthHeaders({
-        includeCsrf: init.method !== undefined && init.method !== "GET",
-        extra: {
-          Accept: "application/json",
-          ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
-        },
-      });
-      return fetch(path, { ...init, headers, credentials: authClient.getCredentialsMode() });
-    }, principalUserId ?? null),
-    [authClient, principalUserId],
+    (path: string, init: RequestInit = {}) => {
+      if (IS_BUILD_STATIC_MODE && staticApiFetch !== null) {
+        return staticApiFetch(path, init);
+      }
+      return authClient.send(() => {
+        const headers = authClient.buildAuthHeaders({
+          includeCsrf: init.method !== undefined && init.method !== "GET",
+          extra: {
+            Accept: "application/json",
+            ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
+          },
+        });
+        return fetch(path, { ...init, headers, credentials: authClient.getCredentialsMode() });
+      }, principalUserId ?? null);
+    },
+    [authClient, capabilities.hasBackend, principalUserId, staticApiFetch],
   );
 
   // Latest auth/preference refs for explicit user-action debounced saves (0 effect-driven PATCHes).
@@ -1495,6 +1678,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       cancelPendingPrefsSave();
       const auth = prefsAuthRef.current;
       if (
+        !capabilities.hasBackend ||
         auth.principal === null ||
         auth.sharedDevice ||
         auth.hasActiveExamSession ||
@@ -1538,7 +1722,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // Hydrate persisted preferences when a non-shared user signs in via exchange/dev-login.
   useEffect(() => {
     // Effects run a little later: for a guest, asking would sign in with the cookie.
-    if (principal === null || sharedDevice || authClient.getPrincipal() === null) {
+    if (
+      !capabilities.hasBackend ||
+      principal === null ||
+      sharedDevice ||
+      authClient.getPrincipal() === null
+    ) {
       return;
     }
     if (hydratedUserIdRef.current === principal.userId) {
@@ -1563,7 +1752,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [applyHydratedPreferences, authClient, principal, sharedDevice]);
 
   const loadCourses = useCallback(async () => {
-    if (loggingOutRef.current) {
+    if (!capabilities.coursesAndAssignments || loggingOutRef.current) {
       return;
     }
     coursesAbortRef.current?.abort();
@@ -1604,7 +1793,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [apiFetch]);
 
   const loadHomeSummary = useCallback(async () => {
-    if (loggingOutRef.current) {
+    if (!capabilities.coursesAndAssignments || loggingOutRef.current) {
       return;
     }
     homeSummaryAbortRef.current?.abort();
@@ -1648,7 +1837,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   const loadAssignmentsForCourse = useCallback(
     async (courseId: string) => {
-      if (loggingOutRef.current) {
+      if (!capabilities.coursesAndAssignments || loggingOutRef.current) {
         return;
       }
       assignmentsAbortRef.current?.abort();
@@ -2040,6 +2229,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setFreeDraftRevision((rev) => rev + 1);
       setProjectReplacements((count) => count + 1);
       setResetDraftConfirmOpen(false);
+      setServerlessTask((prev) => (prev?.moduleKind === moduleKind ? null : prev));
       const spec = getDefaultWorkshopSpec(moduleKind);
       setActiveFilePath(spec.filePath);
       setSource(spec.source);
@@ -2056,38 +2246,84 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
   const showRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace") => {
-      const targetPath = formatIdeRoute(nextRoute);
-      const nextUrl = hasAuthHandoffQuery(window.location.search)
-        ? preserveAuthHandoffQuery(targetPath, window.location.search)
-        : targetPath;
-      if (mode === "push") {
-        // After Back and Forward the address is already the new one.
-        if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
-          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync", syncFocus?: boolean) => {
+      if (mode !== "sync") {
+        const targetRouteUrl = capabilities.staticMode
+          ? formatIdeRoute(nextRoute, {
+              useHashRouting,
+              basePath: staticBasePath,
+            })
+          : formatIdeRoute(nextRoute);
+
+        const currentUrl = new URL(window.location.href);
+        const nextSearchParams = new URLSearchParams();
+        if (focusMode) {
+          nextSearchParams.set("focus", "1");
         }
-      } else if (
-        window.location.pathname !== targetPath ||
-        window.location.search !== ""
-      ) {
-        window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+
+        let nextUrl: string;
+        if (IS_BUILD_STATIC_MODE && useHashRouting) {
+          const searchStr = nextSearchParams.toString();
+          const searchPart = searchStr.length > 0 ? `?${searchStr}` : "";
+          const entryPathname = resolveStaticEntryPathname({
+            currentPathname: currentUrl.pathname,
+            currentOrigin: currentUrl.origin,
+            basePath: staticBasePath,
+          });
+          nextUrl = `${entryPathname}${searchPart}${targetRouteUrl}`;
+        } else {
+          const withAuth = hasAuthHandoffQuery(window.location.search)
+            ? preserveAuthHandoffQuery(targetRouteUrl, window.location.search)
+            : targetRouteUrl;
+          if (focusMode && !withAuth.includes("focus=")) {
+            nextUrl = withAuth.includes("?") ? `${withAuth}&focus=1` : `${withAuth}?focus=1`;
+          } else {
+            nextUrl = withAuth;
+          }
+        }
+
+        const currentRoute = readLocationRoute({
+          basePath: staticBasePath,
+          staticMode: capabilities.staticMode,
+        });
+        if (mode === "push") {
+          // After Back and Forward the address is already the new one, unless a `#s=v1...` task
+          // hash is still in the address bar and must be cleared on return to Home.
+          if (shouldPushIdeHistory(currentRoute, nextRoute, window.location.hash)) {
+            window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+          }
+        } else if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
+          window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+        }
+      } else if (syncFocus !== undefined) {
+        setFocusMode(syncFocus);
       }
       routeRef.current = nextRoute;
       setRoute(nextRoute);
     },
-    [],
+    [capabilities.staticMode, focusMode, staticBasePath, useHashRouting],
   );
 
   /** The browser's own buttons change the address before anyone can object. */
   const restoreAddress = useCallback(() => {
-    if (!ideRoutesEqual(readLocationRoute(), routeRef.current)) {
+    const currentRoute = readLocationRoute({
+      basePath: staticBasePath,
+      staticMode: capabilities.staticMode,
+    });
+    if (!ideRoutesEqual(currentRoute, routeRef.current)) {
+      const targetUrl = capabilities.staticMode
+        ? formatIdeRoute(routeRef.current, {
+            useHashRouting,
+            basePath: staticBasePath,
+          })
+        : formatIdeRoute(routeRef.current);
       window.history.pushState(
         { ...window.history.state, oideRoute: routeRef.current },
         "",
-        formatIdeRoute(routeRef.current),
+        targetUrl,
       );
     }
-  }, []);
+  }, [capabilities.staticMode, staticBasePath, useHashRouting]);
 
   /** Text after the end of an exam needs no decision, the server keeps it as handed in late. */
   const hasTextToDecide = useCallback(
@@ -2146,16 +2382,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Decides for every change of route, also by the browser's buttons, whether the task is left. */
   const navigateToRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
+    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync" = "push", syncFocus?: boolean) => {
       if (ideRoutesEqual(routeRef.current, nextRoute)) {
         // Staying also calls off a leave that is still waiting for its save.
         leaveSeqRef.current += 1;
         setBlockedLeave(null);
-        showRoute(nextRoute, mode);
+        showRoute(nextRoute, mode, syncFocus);
       } else if (isNavigationLocked) {
         restoreAddress();
       } else {
-        leaveWorkspace(() => showRoute(nextRoute, mode));
+        leaveWorkspace(() => showRoute(nextRoute, mode, syncFocus));
       }
     },
     [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
@@ -2164,12 +2400,40 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
   // sees the exam can no longer leave it, and no step back gets lost while the page starts.
   useLayoutEffect(() => {
-    const handlePopState = () => navigateToRoute(readLocationRoute());
+    const handlePopState = () => {
+      const action = resolvePopStateAction(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash,
+        {
+          basePath: staticBasePath,
+          staticMode: capabilities.staticMode,
+        },
+      );
+      if (action.kind === "task-hash") {
+        if (isNavigationLocked || isExamMode) {
+          restoreAddress();
+          return;
+        }
+        if (taskHashControllerRef.current.handlePopStateTaskHash(action.hash)) {
+          void decodeAndApplyTaskHashRef.current(action.hash, { syncFocus: action.focus });
+        }
+        return;
+      }
+      navigateToRoute(action.route, "sync", action.focus);
+    };
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [navigateToRoute]);
+  }, [
+    capabilities.staticMode,
+    isExamMode,
+    isNavigationLocked,
+    navigateToRoute,
+    restoreAddress,
+    staticBasePath,
+  ]);
 
   // Saving, restoring, deleting or refetching files can settle what the question was about. No
   // dependencies: the engine is no state, but each of these changes renders again.
@@ -2232,6 +2496,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         appliedRouteKeyRef.current = key;
         applyFreeWorkshop(route.moduleKind);
       }
+      return;
+    }
+
+    if (!capabilities.coursesAndAssignments) {
+      setRouteStatusNotice(
+        "Kurse und Server-Arbeitsbereiche sind im Static-Modus nicht verfügbar. Nutze eine der 7 freien Werkstätten, Datei-Import oder einen Aufgaben-Link (#s=v1…).",
+      );
       return;
     }
 
@@ -2404,6 +2675,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     applyFreeWorkshop,
     applyLoadedWorkspace,
     authPending,
+    capabilities.coursesAndAssignments,
     closeActiveWorkspace,
     courses,
     coursesError,
@@ -2578,6 +2850,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   // Realtime Pair Programming eligibility & lifecycle (#75)
   const isCollabAllowed =
+    capabilities.pairProgramming &&
     principal !== null &&
     activeWorkspace !== null &&
     activeFile !== null &&
@@ -3921,6 +4194,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const isGradeNeutral = gradeBusy || (gradeOutcome?.ok === true && gradeOutcome.unchecked);
 
   const canServerGrade =
+    capabilities.serverGrader &&
     principal !== null &&
     activeWorkspace !== null &&
     isGradableModuleKind(moduleKind);
@@ -4032,9 +4306,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const helpCourseId = activeWorkspace?.courseId ?? selectedCourseId;
   const helpHand = useHelpHand({
     apiFetch,
-    userId: principal?.userId ?? null,
-    courseId: helpCourseId.length > 0 ? helpCourseId : null,
-    workspaceId: activeWorkspace?.courseId !== undefined ? activeWorkspace.id : null,
+    userId: capabilities.liveHelpQueue ? (principal?.userId ?? null) : null,
+    courseId: capabilities.liveHelpQueue && helpCourseId.length > 0 ? helpCourseId : null,
+    workspaceId:
+      capabilities.liveHelpQueue && activeWorkspace?.courseId !== undefined
+        ? activeWorkspace.id
+        : null,
   });
 
   /** `isFollowing`: another tab has signed this browser out, only this page is left to clear. */
@@ -4070,25 +4347,32 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
-    const lastRequests = Promise.race([
-      teardownPromise,
-      new Promise<void>((resolve) => {
-        setTimeout(resolve, 800);
-      }),
-    ]);
-    void (isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests))
-      .then(
-        () =>
-          setWipeHandoverNotice(
-            // Only the other tab knows whether the whole device is ready.
-            isFollowing
-              ? "In einem anderen Tab wurde abgemeldet. Auch diese Seite ist jetzt leer."
-              : "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
-          ),
-        () => setAuthError(LOGOUT_FAILED_DE),
-      )
-      // The app throws this page away, and with it a logout that is still on its way.
-      .finally(() => void nativeHost.wipeSharedDevice());
+    if (capabilities.schoolAuth) {
+      const lastRequests = Promise.race([
+        teardownPromise,
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 800);
+        }),
+      ]);
+      void (isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests))
+        .then(
+          () =>
+            setWipeHandoverNotice(
+              // Only the other tab knows whether the whole device is ready.
+              isFollowing
+                ? "In einem anderen Tab wurde abgemeldet. Auch diese Seite ist jetzt leer."
+                : "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+            ),
+          () => setAuthError(LOGOUT_FAILED_DE),
+        )
+        // The app throws this page away, and with it a logout that is still on its way.
+        .finally(() => void nativeHost.wipeSharedDevice());
+    } else {
+      setWipeHandoverNotice(
+        "Gerätesitzung geleert — 0 Bytes lokal gespeichert. Das Gerät ist bereit für die nächste Person.",
+      );
+      void nativeHost.wipeSharedDevice();
+    }
     nativeHost.setAuthToken(null);
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
@@ -4111,18 +4395,33 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setAssignmentsError(null);
     setRouteStatusNotice(null);
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
-    window.history.replaceState(null, "", "/app");
-    routeRef.current = { kind: "home" };
-    setRoute({ kind: "home" });
+    const homeUrl = IS_BUILD_STATIC_MODE
+      ? resolveStaticHomeLocationUrl({
+          staticMode: true,
+          useHashRouting,
+          basePath: staticBasePath,
+          currentPathname: window.location.pathname,
+          currentOrigin: window.location.origin,
+        })
+      : "/app";
+    const resetNav = createPostWipeNavigationState();
+    window.history.replaceState(null, "", homeUrl);
+    routeRef.current = resetNav.route;
+    setRoute(resetNav.route);
+    setFocusMode(resetNav.focusMode);
   }, [
     authClient,
+    capabilities.schoolAuth,
+    capabilities.staticMode,
     clearAllFreeDrafts,
     nativeHost,
     resetGradeState,
     resetHistoryState,
     resetUiPreferences,
     saveEngine,
+    staticBasePath,
     teardownCollabSession,
+    useHashRouting,
   ]);
 
   const handleLogout = useCallback((isFollowing: boolean) => {
@@ -4176,21 +4475,36 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
-    const lastRequests = Promise.race([
-      teardownPromise,
-      new Promise<void>((resolve) => {
-        setTimeout(resolve, 800);
-      }),
-    ]);
-    void (
-      isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests)
-    ).catch(() => setAuthError(LOGOUT_FAILED_DE));
+    if (capabilities.schoolAuth) {
+      const lastRequests = Promise.race([
+        teardownPromise,
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 800);
+        }),
+      ]);
+      void (
+        isFollowing ? authClient.followLogout(lastRequests) : authClient.logout(lastRequests)
+      ).catch(() => setAuthError(LOGOUT_FAILED_DE));
+    }
     nativeHost.setAuthToken(null);
-    window.history.replaceState(null, "", "/app");
-    routeRef.current = { kind: "home" };
-    setRoute({ kind: "home" });
+    const homeUrl = IS_BUILD_STATIC_MODE
+      ? resolveStaticHomeLocationUrl({
+          staticMode: true,
+          useHashRouting,
+          basePath: staticBasePath,
+          currentPathname: window.location.pathname,
+          currentOrigin: window.location.origin,
+        })
+      : "/app";
+    const resetNav = createPostWipeNavigationState();
+    window.history.replaceState(null, "", homeUrl);
+    routeRef.current = resetNav.route;
+    setRoute(resetNav.route);
+    setFocusMode(resetNav.focusMode);
   }, [
     authClient,
+    capabilities.schoolAuth,
+    capabilities.staticMode,
     clearAllFreeDrafts,
     handleSharedWipe,
     isSharedApp,
@@ -4199,7 +4513,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     resetHistoryState,
     resetUiPreferences,
     saveEngine,
+    staticBasePath,
     teardownCollabSession,
+    useHashRouting,
   ]);
 
   const usesSelfContainedView =
@@ -4262,9 +4578,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Keeps the free workshop, which offers more than an exam does, out of sight until then. */
   const isTaskLoading =
-    (route.kind === "assignment" || route.kind === "workspace") &&
-    activeWorkspace === null &&
-    routeStatusNotice === null;
+    initialTaskHashLoading ||
+    ((route.kind === "assignment" || route.kind === "workspace") &&
+      activeWorkspace === null &&
+      routeStatusNotice === null);
   const showHomeStartView =
     !isTaskLoading &&
     !isNavigationLocked &&
@@ -4293,7 +4610,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     projectSearchOpen ||
     practiceOpen ||
     resetDraftConfirmOpen ||
-    pendingParsonsHandoff !== null;
+    pendingParsonsHandoff !== null ||
+    ramCheckpointsModalOpen ||
+    taskLinkModalOpen;
   // Waits behind another dialog, so that Escape and Tab only ever belong to one.
   const shownConflict =
     saveConflicts.isOpen && !hasOtherModal
@@ -4398,6 +4717,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   };
   const sessionEnd = useAccountTabs({
     authClient,
+    enabled: capabilities.schoolAuth,
     onResumed: () => {
       setAuthError(null);
       if (coursesError !== null) {
@@ -4609,7 +4929,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }
           break;
         case "reportBug":
-          if (isWorkbenchVisible) {
+          if (isWorkbenchVisible && capabilities.bugReportUpload) {
             setBugModalOpen(true);
           }
           break;
@@ -4674,9 +4994,411 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     usesSelfContainedView,
   ]);
 
+  const getCurrentLocalProjectFiles = useCallback(
+    (): readonly LocalProjectFile[] =>
+      collectShareableLocalProjectFiles({
+        moduleKind: moduleKindRef.current,
+        source: sourceRef.current,
+        activeFilePath: activeFilePathRef.current,
+        activeFileId: activeFileIdRef.current,
+        workspaceFiles: workspaceFilesRef.current,
+        guestJavaFiles: guestJavaFilesRef.current,
+      }),
+    [],
+  );
+
+  const applyLocalProjectState = useCallback(
+    (input: {
+      readonly moduleKind: ModuleKind;
+      readonly files: readonly LocalProjectFile[];
+      readonly activeFilePath: string;
+      readonly title?: string;
+      readonly instructionsMarkdown?: string;
+      readonly seedSql?: string;
+      readonly statusMessage: string;
+      readonly updateTaskMeta?: boolean;
+      readonly historyMode?: "push" | "none";
+      readonly syncFocus?: boolean;
+    }) => {
+      if (isExamMode || isNavigationLocked) {
+        return;
+      }
+      const commitLocalProject = () => {
+        if (activeWorkspaceIdRef.current !== null) {
+          closeActiveWorkspace();
+        }
+        const nextActivePath =
+          input.files.find((f) => f.path === input.activeFilePath)?.path ??
+          input.files[0]?.path ??
+          getDefaultWorkshopSpec(input.moduleKind).filePath;
+        const nextSource =
+          input.files.find((f) => f.path === nextActivePath)?.content ??
+          input.files[0]?.content ??
+          getDefaultWorkshopSpec(input.moduleKind).source;
+
+        const nextJavaFiles: readonly JavaProjectFile[] =
+          input.moduleKind === "java"
+            ? input.files.map((f, idx) => ({
+                id: idx + 1,
+                path: f.path,
+                content: f.content,
+              }))
+            : [];
+
+        if (input.moduleKind === "java") {
+          setGuestJavaFiles(nextJavaFiles);
+        }
+
+        freeDraftsRef.current.set(input.moduleKind, {
+          source: nextSource,
+          files: nextJavaFiles,
+          activeFilePath: nextActivePath,
+          dirty: isFreeWorkshopDraftDirty(
+            input.moduleKind,
+            nextSource,
+            nextJavaFiles,
+            nextActivePath,
+          ),
+        });
+        setFreeDraftRevision((rev) => rev + 1);
+        setProjectReplacements((count) => count + 1);
+
+        appliedRouteKeyRef.current = `workshop:${input.moduleKind}`;
+        setModuleKind(input.moduleKind);
+        setActiveFilePath(nextActivePath);
+        setSource(nextSource);
+        setBeamerOptOut(hasModuleOptOut(input.moduleKind, nextSource));
+        if (input.updateTaskMeta !== false) {
+          if (
+            input.title !== undefined ||
+            input.instructionsMarkdown !== undefined ||
+            input.seedSql !== undefined
+          ) {
+            setServerlessTask((prev) => ({
+              moduleKind: input.moduleKind,
+              ...(input.title !== undefined ? { title: input.title } : {}),
+              ...(input.instructionsMarkdown !== undefined
+                ? { instructionsMarkdown: input.instructionsMarkdown }
+                : {}),
+              ...(input.seedSql !== undefined ? { seedSql: input.seedSql } : {}),
+              revision: (prev?.revision ?? 0) + 1,
+            }));
+          } else {
+            setServerlessTask(null);
+          }
+        }
+        setRouteStatusNotice(null);
+        setConsoleOutput(input.statusMessage);
+        if (input.syncFocus !== undefined) {
+          setFocusMode(input.syncFocus);
+        }
+        if (input.historyMode === "none") {
+          setRoute({ kind: "workshop", moduleKind: input.moduleKind });
+        } else {
+          showRoute({ kind: "workshop", moduleKind: input.moduleKind }, "push");
+        }
+      };
+
+      if (activeWorkspaceIdRef.current !== null) {
+        leaveWorkspace(commitLocalProject);
+      } else {
+        commitLocalProject();
+      }
+    },
+    [closeActiveWorkspace, isExamMode, isNavigationLocked, leaveWorkspace, showRoute],
+  );
+
+  decodeAndApplyTaskHashRef.current = async (
+    hash: string,
+    opts?: { readonly isCancelled?: () => boolean; readonly syncFocus?: boolean },
+  ) => {
+    try {
+      const mod = await import("./task-hash-link.js");
+      if (opts?.isCancelled?.() === true) {
+        return;
+      }
+      const decodedTask = mod.decodeServerlessTaskHash(hash);
+      if (decodedTask !== null) {
+        applyLocalProjectState({
+          moduleKind: decodedTask.moduleKind,
+          files: decodedTask.files,
+          activeFilePath: decodedTask.activeFilePath ?? decodedTask.files[0]!.path,
+          ...(decodedTask.title !== undefined ? { title: decodedTask.title } : {}),
+          ...(decodedTask.instructionsMarkdown !== undefined
+            ? { instructionsMarkdown: decodedTask.instructionsMarkdown }
+            : {}),
+          ...(decodedTask.seedSql !== undefined ? { seedSql: decodedTask.seedSql } : {}),
+          statusMessage: `Aufgaben-Link „${decodedTask.title ?? WORKSHOP_TITLES_DE[decodedTask.moduleKind]}“ geladen.`,
+          historyMode: "none",
+          ...(opts?.syncFocus !== undefined ? { syncFocus: opts.syncFocus } : {}),
+        });
+      } else {
+        if (opts?.syncFocus !== undefined) {
+          setFocusMode(opts.syncFocus);
+        }
+        setRouteStatusNotice(
+          "Der Aufgaben-Link (#s=v1…) ist unvollständig oder ungültig und konnte nicht geladen werden.",
+        );
+      }
+    } catch {
+      if (opts?.isCancelled?.() === true) {
+        return;
+      }
+      setRouteStatusNotice(
+        "Der Aufgaben-Link konnte nicht geladen werden. Bitte Seite neu laden oder erneut versuchen.",
+      );
+    }
+  };
+
+  // Lazy-decode initial `#s=v1...` serverless task link strictly ONCE on mount
+  // (must NOT re-run when focusMode or auth state updates, otherwise student edits are overwritten).
+  useEffect(() => {
+    if (!hasInitialServerlessTaskHash) {
+      return;
+    }
+    const initialHash = window.location.hash;
+    if (!taskHashControllerRef.current.consumeInitial(initialHash)) {
+      return;
+    }
+    let cancelled = false;
+    void decodeAndApplyTaskHashRef
+      .current(initialHash, { isCancelled: () => cancelled })
+      .finally(() => {
+        if (!cancelled) {
+          setInitialTaskHashLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasInitialServerlessTaskHash]);
+
+  // Listen for hash changes in static mode (hash routing `#/werkstatt/...` or pasted `#s=v1...` task links).
+  useEffect(() => {
+    const handleHashChange = () => {
+      if (isNavigationLocked || isExamMode) {
+        return;
+      }
+      const currentHash = window.location.hash;
+      const nextFocus = parseFocusMode(window.location.search, currentHash);
+      if (hasServerlessTaskHash(currentHash)) {
+        if (taskHashControllerRef.current.shouldHandleHashChangeTaskHash(currentHash)) {
+          void decodeAndApplyTaskHashRef.current(currentHash, { syncFocus: nextFocus });
+        }
+        return;
+      }
+      if (capabilities.staticMode && currentHash.startsWith("#/")) {
+        const next = readLocationRoute({
+          basePath: staticBasePath,
+          staticMode: true,
+        });
+        navigateToRoute(next, "sync", nextFocus);
+      } else {
+        navigateToRoute(routeRef.current, "sync", nextFocus);
+      }
+    };
+    window.addEventListener("hashchange", handleHashChange);
+    return () => {
+      window.removeEventListener("hashchange", handleHashChange);
+    };
+  }, [
+    capabilities.staticMode,
+    isExamMode,
+    isNavigationLocked,
+    navigateToRoute,
+    staticBasePath,
+  ]);
+
+  const handleExportCurrentFile = useCallback(() => {
+    const activeWorkspaceFile =
+      activeFileIdRef.current !== null
+        ? workspaceFilesRef.current.find((f) => f.id === activeFileIdRef.current)
+        : undefined;
+    if (activeWorkspaceFile?.hiddenFromStudents === true) {
+      setRouteStatusNotice("Versteckte Testdateien können nicht exportiert werden.");
+      return;
+    }
+    void import("./local-file-exchange.js").then((mod) => {
+      const payload = mod.buildSingleFileExport(
+        { path: activeFilePathRef.current, content: sourceRef.current },
+        moduleKindRef.current,
+      );
+      mod.triggerBrowserFileDownload(payload);
+      setSnapshotStatus(`Exportiert: ${payload.filename}`);
+    });
+  }, []);
+
+  const handleExportProjectBundle = useCallback(
+    (metaOverride?: {
+      readonly title?: string;
+      readonly instructionsMarkdown?: string;
+      readonly seedSql?: string;
+    }) => {
+      void import("./local-file-exchange.js").then((mod) => {
+        const files = getCurrentLocalProjectFiles();
+        const taskForModule =
+          serverlessTask?.moduleKind === moduleKindRef.current ? serverlessTask : null;
+        const title =
+          metaOverride?.title !== undefined
+            ? metaOverride.title
+            : activeWorkspace?.title ?? taskForModule?.title;
+        const instructionsMarkdown =
+          metaOverride?.instructionsMarkdown !== undefined
+            ? metaOverride.instructionsMarkdown
+            : activeWorkspace?.instructionsMarkdown ?? taskForModule?.instructionsMarkdown;
+        const seedSql =
+          metaOverride?.seedSql !== undefined ? metaOverride.seedSql : taskForModule?.seedSql;
+        const safeActiveFilePath = files.some((f) => f.path === activeFilePathRef.current)
+          ? activeFilePathRef.current
+          : (files[0]?.path ?? activeFilePathRef.current);
+        const payload = mod.buildProjectBundleExport({
+          moduleKind: moduleKindRef.current,
+          activeFilePath: safeActiveFilePath,
+          files,
+          ...(title !== undefined && title.trim().length > 0 ? { title } : {}),
+          ...(instructionsMarkdown !== undefined && instructionsMarkdown.trim().length > 0
+            ? { instructionsMarkdown }
+            : {}),
+          ...(seedSql !== undefined && seedSql.trim().length > 0 ? { seedSql } : {}),
+        });
+        mod.triggerBrowserFileDownload(payload);
+        setSnapshotStatus(`Projekt exportiert: ${payload.filename}`);
+      });
+    },
+    [activeWorkspace, getCurrentLocalProjectFiles, serverlessTask],
+  );
+
+  const handleImportLocalFiles = useCallback(
+    async (fileList: FileList | readonly File[]) => {
+      if (isExamMode || isNavigationLocked) {
+        return;
+      }
+      const list = Array.from(fileList);
+      if (list.length === 0) {
+        return;
+      }
+      try {
+        const [mod, inputs] = await Promise.all([
+          import("./local-file-exchange.js"),
+          Promise.all(
+            list.map(async (file) => ({
+              filename: file.name,
+              content: await file.text(),
+            })),
+          ),
+        ]);
+        const parsed = mod.parseImportedFiles(inputs, moduleKindRef.current);
+        if (!parsed.ok) {
+          setRouteStatusNotice(parsed.errorDe);
+          return;
+        }
+        applyLocalProjectState({
+          moduleKind: parsed.moduleKind,
+          files: parsed.files,
+          activeFilePath: parsed.activeFilePath,
+          ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+          ...(parsed.instructionsMarkdown !== undefined
+            ? { instructionsMarkdown: parsed.instructionsMarkdown }
+            : {}),
+          ...(parsed.seedSql !== undefined ? { seedSql: parsed.seedSql } : {}),
+          statusMessage: `Importiert: ${parsed.files.length} ${
+            parsed.files.length === 1 ? "Datei" : "Dateien"
+          } (${WORKSHOP_TITLES_DE[parsed.moduleKind]}).`,
+        });
+        setSnapshotStatus(`Importiert (${parsed.files.length})`);
+      } catch {
+        setRouteStatusNotice("Ausgewählte Datei konnte nicht gelesen werden.");
+      }
+    },
+    [applyLocalProjectState, isExamMode, isNavigationLocked],
+  );
+
+  const currentModuleRamCheckpoints = useMemo(
+    () => ramCheckpointStore.items.filter((cp) => cp.moduleKind === moduleKind),
+    [moduleKind, ramCheckpointStore.items],
+  );
+
+  const handleSaveRamCheckpoint = useCallback(
+    (label?: string) => {
+      const files = getCurrentLocalProjectFiles();
+      const targetModule = moduleKindRef.current;
+      const targetActivePath = activeFilePathRef.current;
+      void import("./ram-checkpoints.js").then((mod) => {
+        const result = mod.saveRamCheckpoint(ramCheckpointStoreRef.current, {
+          moduleKind: targetModule,
+          activeFilePath: targetActivePath,
+          files,
+          ...(label !== undefined ? { label } : {}),
+        });
+        ramCheckpointStoreRef.current = result.store;
+        setRamCheckpointStore(result.store);
+        setSnapshotStatus(`RAM-Stand gemerkt: ${result.checkpoint.label}`);
+      });
+    },
+    [getCurrentLocalProjectFiles],
+  );
+
+  const handleRestoreRamCheckpoint = useCallback(
+    (checkpointId: string) => {
+      void import("./ram-checkpoints.js").then((mod) => {
+        const restored = mod.restoreRamCheckpoint(ramCheckpointStoreRef.current, checkpointId);
+        if (restored === null) {
+          return;
+        }
+        applyLocalProjectState({
+          moduleKind: restored.moduleKind,
+          files: restored.files,
+          activeFilePath: restored.activeFilePath,
+          updateTaskMeta: false,
+          statusMessage: `RAM-Stand „${restored.label}“ wiederhergestellt.`,
+        });
+        setRamCheckpointsModalOpen(false);
+        setSnapshotStatus(`Wiederhergestellt: ${restored.label}`);
+      });
+    },
+    [applyLocalProjectState],
+  );
+
+  const handleDeleteRamCheckpoint = useCallback((checkpointId: string) => {
+    setRamCheckpointStore((prev) => ({
+      nextSeq: prev.nextSeq,
+      items: prev.items.filter((cp) => cp.id !== checkpointId),
+    }));
+  }, []);
+
+  const handleClearRamCheckpoints = useCallback(() => {
+    const currentKind = moduleKindRef.current;
+    setRamCheckpointStore((prev) => ({
+      nextSeq: prev.nextSeq,
+      items: prev.items.filter((cp) => cp.moduleKind !== currentKind),
+    }));
+  }, []);
+
+  const handleExitFocusMode = useCallback(() => {
+    setFocusMode(false);
+    try {
+      const cleaned = stripFocusFromLocation(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash,
+      );
+      window.history.replaceState(window.history.state, "", cleaned);
+    } catch {
+      // Ignore history update errors in non-standard test locations.
+    }
+  }, []);
+
+  const resolveStaticSqlWasmUrlLazy = useCallback(async () => {
+    if (!IS_BUILD_STATIC_MODE) {
+      return "";
+    }
+    const mod = await import("./static-sql.js");
+    return mod.getStaticSqlWasmUrl();
+  }, []);
+
   const toolbarActions: readonly WorkbenchToolbarAction[] = useMemo(
     () => [
-      ...(!isNavigationLocked
+      ...(!isNavigationLocked && !focusMode
         ? [
             {
               id: "home",
@@ -4715,23 +5437,31 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             },
           ]
         : []),
-      {
-        id: "beamer-opt-out",
-        labelDe: beamerOptOut ? "Beamer-Schutz aktiv" : "Beamer-Schutz",
-        icon: beamerOptOut ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />,
-        priority: "secondary",
-        pressed: beamerOptOut,
-        disabled: isWatching,
-        onClick: handleToggleBeamerOptOut,
-      },
-      {
-        id: "help-hand",
-        labelDe: HELP_HAND_LABELS_DE[helpHand.status],
-        icon: <HandIcon size={15} />,
-        priority: "secondary",
-        pressed: helpHand.status === "open" || helpHand.status === "claimed",
-        onClick: () => setHelpPanelOpen((prev) => !prev),
-      },
+      ...(capabilities.cockpitAndBeamerLinks
+        ? [
+            {
+              id: "beamer-opt-out",
+              labelDe: beamerOptOut ? "Beamer-Schutz aktiv" : "Beamer-Schutz",
+              icon: beamerOptOut ? <EyeOffIcon size={15} /> : <EyeIcon size={15} />,
+              priority: "secondary" as const,
+              pressed: beamerOptOut,
+              disabled: isWatching,
+              onClick: handleToggleBeamerOptOut,
+            },
+          ]
+        : []),
+      ...(capabilities.liveHelpQueue
+        ? [
+            {
+              id: "help-hand",
+              labelDe: HELP_HAND_LABELS_DE[helpHand.status],
+              icon: <HandIcon size={15} />,
+              priority: "secondary" as const,
+              pressed: helpHand.status === "open" || helpHand.status === "claimed",
+              onClick: () => setHelpPanelOpen((prev) => !prev),
+            },
+          ]
+        : []),
       {
         id: "glossary",
         labelDe: "Glossar (DaZ)",
@@ -4740,7 +5470,64 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         pressed: glossaryOpen,
         onClick: () => setGlossaryOpen((prev) => !prev),
       },
-      ...(!isExamMode
+      ...(capabilities.ramCheckpoints && activeWorkspace === null && !isExamMode
+        ? [
+            {
+              id: "ram-checkpoint-save",
+              labelDe:
+                currentModuleRamCheckpoints.length > 0
+                  ? `Stand merken (${currentModuleRamCheckpoints.length})`
+                  : "Stand merken",
+              icon: <HistoryIcon size={15} />,
+              priority: (capabilities.staticMode ? "secondary" : "overflow") as
+                | "secondary"
+                | "overflow",
+              onClick: () => handleSaveRamCheckpoint(),
+            },
+            {
+              id: "ram-checkpoints-open",
+              labelDe: `RAM-Stände (${currentModuleRamCheckpoints.length})`,
+              icon: <HistoryIcon size={15} />,
+              priority: "overflow" as const,
+              onClick: () => setRamCheckpointsModalOpen(true),
+            },
+          ]
+        : []),
+      ...(capabilities.serverlessTaskLinks && !isExamMode
+        ? [
+            {
+              id: "copy-task-link",
+              labelDe: "Aufgaben-Link kopieren",
+              priority: (capabilities.staticMode ? "secondary" : "overflow") as
+                | "secondary"
+                | "overflow",
+              onClick: () => setTaskLinkModalOpen(true),
+            },
+          ]
+        : []),
+      ...(capabilities.localFileExchange && !isExamMode
+        ? [
+            {
+              id: "export-file",
+              labelDe: "Datei herunterladen",
+              priority: "overflow" as const,
+              onClick: handleExportCurrentFile,
+            },
+            {
+              id: "export-bundle",
+              labelDe: "Projekt exportieren (.json)",
+              priority: "overflow" as const,
+              onClick: () => handleExportProjectBundle(),
+            },
+            {
+              id: "import-files",
+              labelDe: "Datei / Projekt laden",
+              priority: "overflow" as const,
+              onClick: () => fileImportInputRef.current?.click(),
+            },
+          ]
+        : []),
+      ...(capabilities.pairProgramming && !isExamMode
         ? [
             {
               id: "pair-programming",
@@ -4772,38 +5559,55 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             },
           ]
         : []),
-      {
-        id: "history",
-        labelDe: "Verlauf / Snapshots",
-        icon: <HistoryIcon size={15} />,
-        priority: "overflow",
-        disabled: activeWorkspace === null,
-        onClick: () => void handleOpenHistory(),
-      },
-      {
-        id: "snapshot",
-        labelDe: "Snapshot speichern",
-        icon: <HistoryIcon size={15} />,
-        priority: "overflow",
-        disabled: activeWorkspace === null || isWatching,
-        onClick: () => void handleCreateSnapshot(),
-      },
+      ...(capabilities.serverGitHistory
+        ? [
+            {
+              id: "history",
+              labelDe: "Verlauf / Snapshots",
+              icon: <HistoryIcon size={15} />,
+              priority: "overflow" as const,
+              disabled: activeWorkspace === null,
+              onClick: () => void handleOpenHistory(),
+            },
+            {
+              id: "snapshot",
+              labelDe: "Snapshot speichern",
+              icon: <HistoryIcon size={15} />,
+              priority: "overflow" as const,
+              disabled: activeWorkspace === null || isWatching,
+              onClick: () => void handleCreateSnapshot(),
+            },
+          ]
+        : []),
     ],
     [
       activeWorkspace,
       beamerOptOut,
       canServerGrade,
       canUseCollab,
+      capabilities.cockpitAndBeamerLinks,
+      capabilities.liveHelpQueue,
+      capabilities.localFileExchange,
+      capabilities.pairProgramming,
+      capabilities.ramCheckpoints,
+      capabilities.serverGitHistory,
+      capabilities.serverlessTaskLinks,
+      capabilities.staticMode,
       collabBusy,
       collabSession,
+      currentModuleRamCheckpoints.length,
+      focusMode,
       glossaryOpen,
       gradeBusy,
       handleCreateSnapshot,
+      handleExportCurrentFile,
+      handleExportProjectBundle,
       handleJoinCollab,
       handleLeaveCollab,
       handleOpenHistory,
       handleResetFreeWorkshopDraft,
       handleRun,
+      handleSaveRamCheckpoint,
       handleServerGrade,
       handleToggleBeamerOptOut,
       helpHand.status,
@@ -5277,6 +6081,20 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   );
 
   const taskMarkdown = useMemo(() => {
+    if (
+      activeWorkspace === null &&
+      serverlessTask !== null &&
+      serverlessTask.moduleKind === moduleKind
+    ) {
+      const heading = serverlessTask.title ?? WORKSHOP_TITLES_DE[moduleKind];
+      const body = serverlessTask.instructionsMarkdown?.trim() ?? "";
+      if (body.length > 0) {
+        return /^#\s/.test(body) ? body : `# ${heading}\n\n${body}`;
+      }
+      if (serverlessTask.title !== undefined) {
+        return `# ${serverlessTask.title}\n\nServerlose Aufgabenvorlage (${WORKSHOP_TITLES_DE[moduleKind]}).`;
+      }
+    }
     if (practiceCatalog !== null) {
       return practiceCatalog.resolveWorkshopTaskMarkdown(
         activeWorkspace,
@@ -5294,7 +6112,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         : `# ${activeWorkspace.title}\n\n${trimmed}`;
     }
     return PRACTICE_LOADING_FALLBACK_MARKDOWN;
-  }, [activeWorkspace, moduleKind, practiceCatalog, profile]);
+  }, [activeWorkspace, moduleKind, practiceCatalog, profile, serverlessTask]);
 
   const taskSteps = useMemo(() => extractTaskSteps(taskMarkdown), [taskMarkdown]);
 
@@ -5316,7 +6134,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, []);
 
   const aiHints = useReleasedAiHints(
-    activeWorkspace?.assignmentId !== undefined && principal !== null ? activeWorkspace.id : null,
+    capabilities.hasBackend && activeWorkspace?.assignmentId !== undefined && principal !== null
+      ? activeWorkspace.id
+      : null,
     apiFetch,
     sessionEnd !== null,
   );
@@ -5409,13 +6229,22 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   const handleExecuteSql = useCallback(
     async ({ sql, profile: sqlProfile }: { readonly sql: string; readonly profile: "abitur-nrw" | "sqlite-standard" }): Promise<SqlExecuteResponse> => {
+      const taskSeedSql =
+        activeWorkspace === null && serverlessTask?.moduleKind === "sql"
+          ? serverlessTask.seedSql
+          : undefined;
+      const payload = buildSqlExecutePayload({
+        sql,
+        profile: sqlProfile,
+        ...(taskSeedSql !== undefined ? { seedSql: taskSeedSql } : {}),
+      });
+      if (IS_BUILD_STATIC_MODE && capabilities.clientSqlWasm) {
+        const { executeStaticSql } = await import("./static-sql.js");
+        return executeStaticSql(payload);
+      }
       const res = await apiFetch(`${OIDE_API_PREFIX}/sql/execute`, {
         method: "POST",
-        body: JSON.stringify({
-          sql,
-          profile: sqlProfile,
-          dataset: "instahub",
-        }),
+        body: JSON.stringify(payload),
       });
       if (res.status === 401) {
         throw new Error("Bitte melde dich links im Konto-Bereich an, um SQL-Abfragen auszuführen.");
@@ -5425,7 +6254,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       return (await res.json()) as SqlExecuteResponse;
     },
-    [apiFetch],
+    [activeWorkspace, apiFetch, capabilities.clientSqlWasm, serverlessTask],
   );
 
   // Load active workshop chunk lazily with shared monotonic sequence guard (#57).
@@ -5486,7 +6315,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       });
   }, [moduleKind]);
 
-  const workspaceSessionKey = activeWorkspace?.id ?? `free:${moduleKind}`;
+  const workspaceSessionKey =
+    activeWorkspace?.id ??
+    `free:${moduleKind}:${serverlessTask?.moduleKind === moduleKind ? serverlessTask.revision : 0}`;
 
   const handleEditorReady = useCallback((api: CodeEditorApi) => {
     editorApiRef.current = api;
@@ -5516,7 +6347,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const programKey = `${activeWorkspace?.id ?? "free"}:${activeFile?.id ?? activeFilePath}`;
 
   const activeModule: WorkbenchModule = useMemo(() => {
-    const title = activeWorkspace?.title ?? WORKSHOP_TITLES_DE[moduleKind];
+    const title =
+      activeWorkspace?.title ??
+      (serverlessTask?.moduleKind === moduleKind && serverlessTask.title !== undefined
+        ? serverlessTask.title
+        : WORKSHOP_TITLES_DE[moduleKind]);
     const readyExports =
       loadedWorkshop !== null && loadedWorkshop.kind === moduleKind
         ? loadedWorkshop
@@ -5620,12 +6455,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         title,
         PrimaryView: (ctx) => (
           <SqlView
+            key={workspaceSessionKey}
             value={source}
             theme={theme}
             sessionKey={workspaceSessionKey}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             examMode={isExamMode}
-            isGuest={isGuestUser}
+            isGuest={capabilities.clientSqlWasm ? false : isGuestUser}
+            autoLoadSchema={capabilities.clientSqlWasm}
             onRequestLogin={handleRequestLogin}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
@@ -5706,6 +6543,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               : {})}
             theme={theme}
             key={workspaceSessionKey}
+            {...(IS_BUILD_STATIC_MODE
+              ? { sandboxUrl: resolveStaticSandboxUrl({ basePath: staticBasePath }) }
+              : {})}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             fontSizePx={editorFontSizePx}
             wordWrap={editorWordWrap}
@@ -5784,6 +6624,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 onDeleteFile: handleDeleteJavaFile,
               }
             : {})}
+          {...(IS_BUILD_STATIC_MODE && capabilities.clientSqlWasm
+            ? {
+                enableClientSqlWasm: true,
+                ...(serverlessTask?.moduleKind === "java" && serverlessTask.seedSql !== undefined
+                  ? { databaseSeedSql: serverlessTask.seedSql }
+                  : {}),
+                resolveSqlWasmUrl: resolveStaticSqlWasmUrlLazy,
+              }
+            : {})}
           {...(ctx.registerSecondarySlot !== undefined
             ? { onSecondarySlotChange: ctx.registerSecondarySlot }
             : {})}
@@ -5798,6 +6647,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeWorkspace?.frozen,
     canChangeFiles,
     activeWorkspace?.title,
+    capabilities.clientSqlWasm,
+    capabilities.staticMode,
     config.showVmMetrics,
     consoleOutput,
     editorCollabConfig,
@@ -5824,8 +6675,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     profile,
     pythonDataFiles,
     programKey,
+    resolveStaticSqlWasmUrlLazy,
     saveEngine,
+    serverlessTask,
     source,
+    staticBasePath,
     taskInspectorTab,
     theme,
     workshopLoadError,
@@ -6027,7 +6881,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   const drawerContent = (
     <div class="oide-stack" style={{ gap: "14px" }}>
-      {!isNavigationLocked ? (
+      {!isNavigationLocked && !focusMode ? (
         <section aria-label="Navigation">
           <button
             type="button"
@@ -6040,6 +6894,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         </section>
       ) : null}
 
+      {capabilities.schoolAuth ? (
       <section aria-label="Anmeldung">
         <h3 class="oide-section-heading">Konto</h3>
         {principal !== null ? (
@@ -6112,8 +6967,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           </div>
         )}
       </section>
+      ) : null}
 
-      {!isNavigationLocked && principal !== null ? (
+      {capabilities.coursesAndAssignments && !isNavigationLocked && principal !== null ? (
         <section
           aria-label="Kurse und Aufgaben"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -6182,7 +7038,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         </section>
       ) : null}
 
-      {!isNavigationLocked ? (
+      {!isNavigationLocked && !focusMode ? (
         <section
           aria-label="Schnellstart-Module"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
@@ -6224,6 +7080,59 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         </section>
       ) : null}
 
+      {!isExamMode && (capabilities.localFileExchange || capabilities.serverlessTaskLinks || capabilities.ramCheckpoints) ? (
+        <section
+          aria-label="Dateien und Teilen"
+          style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
+        >
+          <h3 class="oide-section-heading">Dateien &amp; Teilen</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={{ width: "100%", justifyContent: "flex-start" }}
+              onClick={handleExportCurrentFile}
+            >
+              Datei herunterladen
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={{ width: "100%", justifyContent: "flex-start" }}
+              onClick={() => handleExportProjectBundle()}
+            >
+              Projekt exportieren (.json)
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={{ width: "100%", justifyContent: "flex-start" }}
+              onClick={() => fileImportInputRef.current?.click()}
+            >
+              Datei / Projekt laden
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--compact"
+              style={{ width: "100%", justifyContent: "flex-start" }}
+              onClick={() => setTaskLinkModalOpen(true)}
+            >
+              Aufgaben-Link kopieren
+            </button>
+            {activeWorkspace === null ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                style={{ width: "100%", justifyContent: "flex-start" }}
+                onClick={() => setRamCheckpointsModalOpen(true)}
+              >
+                Stand merken / RAM-Stände ({currentModuleRamCheckpoints.length})
+              </button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
       {!isPracticeHidden ? (
         <section
           aria-label="Übungseinheiten"
@@ -6249,7 +7158,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     () => [
       {
         id: "courses",
-        labelDe: "Kurse",
+        labelDe: capabilities.coursesAndAssignments ? "Kurse" : "Werkstätten",
         render: () => drawerContent,
       },
       {
@@ -6335,6 +7244,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       },
     ],
     [
+      capabilities.coursesAndAssignments,
       drawerContent,
       effectiveEditorFilePath,
       handleOpenProjectSearch,
@@ -6444,7 +7354,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     }));
 
     const taskItems: CommandPaletteItem[] =
-      !isNavigationLocked && principal !== null
+      !isNavigationLocked && !focusMode && principal !== null
         ? activeAssignments.map((a) => ({
             id: `open-assignment-${a.id}`,
             labelDe: a.title,
@@ -6455,24 +7365,26 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }))
         : [];
 
-    const workshopItems: CommandPaletteItem[] = (
-      [
-        { kind: "java", label: "Werkstatt: Java 21", keywords: ["java", "oop", "abi", "sek2"] },
-        { kind: "python", label: "Werkstatt: Python", keywords: ["python", "turtle", "diffkurs"] },
-        { kind: "sql", label: "Werkstatt: SQL (Instahub)", keywords: ["sql", "datenbank", "select"] },
-        { kind: "blocks", label: "Werkstatt: Blöcke (Kl. 6)", keywords: ["bloecke", "scratch", "kl6"] },
-        { kind: "web", label: "Werkstatt: Web (HTML/CSS/JS)", keywords: ["web", "html", "css", "js"] },
-        { kind: "automata", label: "Werkstatt: Automaten & Grammatiken", keywords: ["dea", "nea", "kellerautomat"] },
-        { kind: "struktogramm", label: "Werkstatt: Struktogramm", keywords: ["nassi", "shneiderman", "diagramm"] },
-      ] as const
-    ).map((w) => ({
-      id: `switch-workshop-${w.kind}`,
-      labelDe: w.label,
-      group: "module" as const,
-      keywords: w.keywords,
-      hideInExam: isNavigationLocked,
-      onSelect: () => navigateToRoute({ kind: "workshop", moduleKind: w.kind }, "push"),
-    }));
+    const workshopItems: CommandPaletteItem[] = focusMode
+      ? []
+      : (
+          [
+            { kind: "java", label: "Werkstatt: Java 21", keywords: ["java", "oop", "abi", "sek2"] },
+            { kind: "python", label: "Werkstatt: Python", keywords: ["python", "turtle", "diffkurs"] },
+            { kind: "sql", label: "Werkstatt: SQL (Instahub)", keywords: ["sql", "datenbank", "select"] },
+            { kind: "blocks", label: "Werkstatt: Blöcke (Kl. 6)", keywords: ["bloecke", "scratch", "kl6"] },
+            { kind: "web", label: "Werkstatt: Web (HTML/CSS/JS)", keywords: ["web", "html", "css", "js"] },
+            { kind: "automata", label: "Werkstatt: Automaten & Grammatiken", keywords: ["dea", "nea", "kellerautomat"] },
+            { kind: "struktogramm", label: "Werkstatt: Struktogramm", keywords: ["nassi", "shneiderman", "diagramm"] },
+          ] as const
+        ).map((w) => ({
+          id: `switch-workshop-${w.kind}`,
+          labelDe: w.label,
+          group: "module" as const,
+          keywords: w.keywords,
+          hideInExam: isNavigationLocked,
+          onSelect: () => navigateToRoute({ kind: "workshop", moduleKind: w.kind }, "push"),
+        }));
 
     const themeItems: CommandPaletteItem[] = THEMES.map((t) => ({
       id: `set-theme-${t.id}`,
@@ -6509,32 +7421,109 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         keywords: ["suchen", "ersetzen", "search", "replace", "projekt", "find", "code"],
         onSelect: handleOpenProjectSearch,
       },
-      {
-        id: "go-home",
-        labelDe: "Zur Startseite wechseln",
-        group: "action",
-        keywords: ["startseite", "home", "kurse", "uebersicht"],
-        hideInExam: isNavigationLocked,
-        onSelect: () => navigateToRoute({ kind: "home" }, "push"),
-      },
-      {
-        id: "toggle-pair-programming",
-        labelDe:
-          collabSession !== null
-            ? "Partnerarbeit verlassen"
-            : "Partnerarbeit starten / beitreten",
-        group: "action",
-        keywords: ["partnerarbeit", "collab", "pair", "live", "zusammen", "editor"],
-        hideInExam: true,
-        disabled: collabBusy || (collabSession === null && !canUseCollab),
-        onSelect: () => {
-          if (collabSession !== null) {
-            handleLeaveCollab();
-          } else {
-            void handleJoinCollab();
-          }
-        },
-      },
+      ...(focusMode
+        ? [
+            {
+              id: "exit-focus-mode",
+              labelDe: "Themen-Fokus beenden",
+              group: "action" as const,
+              keywords: ["fokus", "focus", "beenden", "startseite", "werkstaetten"],
+              hideInExam: true,
+              onSelect: handleExitFocusMode,
+            },
+          ]
+        : [
+            {
+              id: "go-home",
+              labelDe: "Zur Startseite wechseln",
+              group: "action" as const,
+              keywords: ["startseite", "home", "kurse", "uebersicht"],
+              hideInExam: isNavigationLocked,
+              onSelect: () => navigateToRoute({ kind: "home" }, "push"),
+            },
+          ]),
+      ...(capabilities.pairProgramming
+        ? [
+            {
+              id: "toggle-pair-programming",
+              labelDe:
+                collabSession !== null
+                  ? "Partnerarbeit verlassen"
+                  : "Partnerarbeit starten / beitreten",
+              group: "action" as const,
+              keywords: ["partnerarbeit", "collab", "pair", "live", "zusammen", "editor"],
+              hideInExam: true,
+              disabled: collabBusy || (collabSession === null && !canUseCollab),
+              onSelect: () => {
+                if (collabSession !== null) {
+                  handleLeaveCollab();
+                } else {
+                  void handleJoinCollab();
+                }
+              },
+            },
+          ]
+        : []),
+      ...(capabilities.localFileExchange
+        ? [
+            {
+              id: "export-current-file",
+              labelDe: "Aktuelle Datei herunterladen",
+              group: "action" as const,
+              keywords: ["export", "download", "datei", "speichern", "herunterladen"],
+              hideInExam: true,
+              onSelect: handleExportCurrentFile,
+            },
+            {
+              id: "export-project-bundle",
+              labelDe: "Projekt als .oide-project.json exportieren",
+              group: "action" as const,
+              keywords: ["export", "projekt", "json", "bundle", "sichern"],
+              hideInExam: true,
+              onSelect: () => handleExportProjectBundle(),
+            },
+            {
+              id: "import-local-files",
+              labelDe: "Datei oder Projekt importieren",
+              group: "action" as const,
+              keywords: ["import", "laden", "oeffnen", "datei", "projekt"],
+              hideInExam: true,
+              onSelect: () => fileImportInputRef.current?.click(),
+            },
+          ]
+        : []),
+      ...(capabilities.serverlessTaskLinks
+        ? [
+            {
+              id: "copy-serverless-task-link",
+              labelDe: "Aufgaben-Link kopieren (#s=v1…)",
+              group: "action" as const,
+              keywords: ["link", "aufgabe", "teilen", "hash", "focus", "vorlage"],
+              hideInExam: true,
+              onSelect: () => setTaskLinkModalOpen(true),
+            },
+          ]
+        : []),
+      ...(capabilities.ramCheckpoints && activeWorkspace === null
+        ? [
+            {
+              id: "save-ram-checkpoint",
+              labelDe: "Stand merken (RAM-Checkpoint)",
+              group: "action" as const,
+              keywords: ["stand", "merken", "checkpoint", "ram", "snapshot"],
+              hideInExam: true,
+              onSelect: () => handleSaveRamCheckpoint(),
+            },
+            {
+              id: "open-ram-checkpoints",
+              labelDe: "RAM-Stände anzeigen & wiederherstellen",
+              group: "action" as const,
+              keywords: ["stand", "ram", "checkpoint", "verlauf", "wiederherstellen"],
+              hideInExam: true,
+              onSelect: () => setRamCheckpointsModalOpen(true),
+            },
+          ]
+        : []),
       {
         id: "reset-free-draft",
         labelDe: "Freie Werkstatt auf Vorlage zurücksetzen",
@@ -6544,30 +7533,38 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         disabled: activeWorkspace !== null,
         onSelect: () => handleResetFreeWorkshopDraft(false),
       },
-      {
-        id: "open-history",
-        labelDe: "Verlauf / Snapshots öffnen",
-        group: "action",
-        keywords: ["verlauf", "history", "snapshot", "diff", "wiederherstellen", "zeitreise"],
-        disabled: activeWorkspace === null,
-        onSelect: () => void handleOpenHistory(),
-      },
-      {
-        id: "create-snapshot",
-        labelDe: "Manuellen Snapshot speichern",
-        group: "action",
-        keywords: ["snapshot", "sichern", "speichern", "commit"],
-        disabled: activeWorkspace === null || isWatching,
-        onSelect: () => void handleCreateSnapshot(),
-      },
-      {
-        id: "toggle-beamer-opt-out",
-        labelDe: beamerOptOut ? "Beamer-Schutz deaktivieren" : "Beamer-Schutz aktivieren",
-        group: "action",
-        keywords: ["beamer", "schutz", "nicht zeigen", "opt-out"],
-        disabled: isWatching,
-        onSelect: handleToggleBeamerOptOut,
-      },
+      ...(capabilities.serverGitHistory
+        ? [
+            {
+              id: "open-history",
+              labelDe: "Verlauf / Snapshots öffnen",
+              group: "action" as const,
+              keywords: ["verlauf", "history", "snapshot", "diff", "wiederherstellen", "zeitreise"],
+              disabled: activeWorkspace === null,
+              onSelect: () => void handleOpenHistory(),
+            },
+            {
+              id: "create-snapshot",
+              labelDe: "Manuellen Snapshot speichern",
+              group: "action" as const,
+              keywords: ["snapshot", "sichern", "speichern", "commit"],
+              disabled: activeWorkspace === null || isWatching,
+              onSelect: () => void handleCreateSnapshot(),
+            },
+          ]
+        : []),
+      ...(capabilities.cockpitAndBeamerLinks
+        ? [
+            {
+              id: "toggle-beamer-opt-out",
+              labelDe: beamerOptOut ? "Beamer-Schutz deaktivieren" : "Beamer-Schutz aktivieren",
+              group: "action" as const,
+              keywords: ["beamer", "schutz", "nicht zeigen", "opt-out"],
+              disabled: isWatching,
+              onSelect: handleToggleBeamerOptOut,
+            },
+          ]
+        : []),
       {
         id: "toggle-glossary",
         labelDe: glossaryOpen ? "Glossar (DaZ) schließen" : "Glossar (DaZ) öffnen",
@@ -6606,18 +7603,29 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeWorkspace,
     beamerOptOut,
     canUseCollab,
+    capabilities.cockpitAndBeamerLinks,
+    capabilities.localFileExchange,
+    capabilities.pairProgramming,
+    capabilities.ramCheckpoints,
+    capabilities.serverGitHistory,
+    capabilities.serverlessTaskLinks,
     collabBusy,
     collabSession,
     editorWordWrap,
     effectiveEditorFilePath,
+    focusMode,
     glossaryOpen,
     handleCreateSnapshot,
+    handleExitFocusMode,
+    handleExportCurrentFile,
+    handleExportProjectBundle,
     handleJoinCollab,
     handleLeaveCollab,
     handleOpenAssignment,
     handleOpenHistory,
     handleOpenProjectSearch,
     handleResetFreeWorkshopDraft,
+    handleSaveRamCheckpoint,
     handleSelectProjectFile,
     handleToggleBeamerOptOut,
     isExamMode,
@@ -6726,6 +7734,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeFile?.readOnly === true;
   const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
+    focusMode ||
     isExamMode ||
     accountBanner !== null ||
     isLeaveBlocked ||
@@ -6866,6 +7875,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       <>
         <HomeStartView
           apiFetch={apiFetch}
+          staticMode={capabilities.staticMode}
           principal={principal}
           sharedDevice={sharedDevice}
           devSharedDeviceChecked={devSharedDeviceChecked}
@@ -6927,6 +7937,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               setPracticeOpen(true);
             }
           }}
+          onImportLocalFiles={(selected) => void handleImportLocalFiles(selected)}
           onDevSharedDeviceChange={setDevSharedDeviceChecked}
           onDevLogin={(role) => void handleDevLogin(role)}
           onLogout={() => handleLogout(false)}
@@ -6989,6 +8000,39 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 flexDirection: "column",
               }}
             >
+              {focusMode && !isExamMode ? (
+                <div
+                  role="status"
+                  aria-label="Themen-Fokus"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-accent)",
+                    background: "var(--oide-accent-soft)",
+                    color: "var(--oide-fg)",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  <span>
+                    <strong>Themen-Fokus aktiv</strong>
+                    {serverlessTask?.moduleKind === moduleKind && serverlessTask.title !== undefined
+                      ? ` · ${serverlessTask.title}`
+                      : ` · ${WORKSHOP_TITLES_DE[moduleKind]}`}
+                  </span>
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--compact"
+                    onClick={handleExitFocusMode}
+                  >
+                    Fokus beenden
+                  </button>
+                </div>
+              ) : null}
               {isExamMode ? (
                 <div
                   role="status"
@@ -7974,9 +9018,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               fontSize: "11.5px",
             }}
           >
-            {principal !== null
-              ? `${principal.displayName} (${principal.schoolRole})`
-              : "Gastmodus"}
+            {capabilities.staticMode
+              ? "Static-Modus (Browser)"
+              : principal !== null
+                ? `${principal.displayName} (${principal.schoolRole})`
+                : "Gastmodus"}
           </span>
         }
         bottomRight={
@@ -7996,7 +9042,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                   fontWeight: 500,
                 }}
               >
-                Nur in dieser Sitzung
+                {capabilities.staticMode ? "Nur im RAM · 0 Bytes lokal" : "Nur in dieser Sitzung"}
               </span>
             ) : (
               <>
@@ -8016,14 +9062,137 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
             ) : null}
-            {beamerOptOut ? (
+            {capabilities.cockpitAndBeamerLinks && beamerOptOut ? (
               <span class="oide-statusbar-secondary">· Beamer-Schutz</span>
             ) : null}
           </>
         }
-        onBugReportClick={() => setBugModalOpen(true)}
+        {...(capabilities.bugReportUpload
+          ? { onBugReportClick: () => setBugModalOpen(true) }
+          : {})}
         onSharedWipeClick={() => leaveWorkspace(() => handleSharedWipe(false))}
       />
+
+      <input
+        ref={fileImportInputRef}
+        type="file"
+        multiple
+        accept=".java,.py,.sql,.json,.html,.css,.js"
+        style={{ display: "none" }}
+        onChange={(event) => {
+          const selected = event.currentTarget.files;
+          if (selected !== null && selected.length > 0) {
+            void handleImportLocalFiles(selected);
+          }
+          event.currentTarget.value = "";
+        }}
+      />
+
+      {taskLinkModalOpen && TaskLinkModalComp !== null ? (() => {
+        const shareableFiles = getCurrentLocalProjectFiles();
+        const safeActiveFilePath =
+          activeFile?.hiddenFromStudents === true
+            ? (shareableFiles[0]?.path ?? activeFilePath)
+            : activeFilePath;
+        return (
+          <TaskLinkModalComp
+            open={taskLinkModalOpen}
+            theme={theme}
+            profileId={profile}
+            moduleKind={moduleKind}
+            staticMode={capabilities.staticMode}
+            staticBasePath={staticBasePath}
+            activeFilePath={safeActiveFilePath}
+            files={shareableFiles}
+          initialTitle={
+            serverlessTask?.moduleKind === moduleKind && serverlessTask.title !== undefined
+              ? serverlessTask.title
+              : activeWorkspace?.title ?? ""
+          }
+          initialInstructions={
+            serverlessTask?.moduleKind === moduleKind &&
+            serverlessTask.instructionsMarkdown !== undefined
+              ? serverlessTask.instructionsMarkdown
+              : activeWorkspace?.instructionsMarkdown ?? ""
+          }
+          initialSeedSql={
+            serverlessTask?.moduleKind === moduleKind && serverlessTask.seedSql !== undefined
+              ? serverlessTask.seedSql
+              : ""
+          }
+          initialFocus={focusMode}
+          onExportJsonBundle={(meta) => handleExportProjectBundle(meta)}
+          onClose={() => setTaskLinkModalOpen(false)}
+        />
+        );
+      })() : null}
+
+      {(() => {
+        const fallback =
+          taskLinkModalOpen && TaskLinkModalComp === null
+            ? {
+                label: "Aufgaben-Link teilen",
+                loading: "Aufgaben-Link-Dialog wird geladen…",
+                error: taskLinkChunkError,
+                onRetry: () => setTaskLinkChunkRetryTick((t) => t + 1),
+                onClose: () => setTaskLinkModalOpen(false),
+              }
+            : ramCheckpointsModalOpen && RamCheckpointsModalComp === null
+              ? {
+                  label: "Stände merken",
+                  loading: "Stand-Dialog wird geladen…",
+                  error: ramCheckpointsChunkError,
+                  onRetry: () => setRamCheckpointsChunkRetryTick((t) => t + 1),
+                  onClose: () => setRamCheckpointsModalOpen(false),
+                }
+              : null;
+        if (fallback === null) return null;
+        return (
+          <div
+            class="oide-modal-backdrop"
+            data-theme={theme}
+            data-profile={profile}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) fallback.onClose();
+            }}
+          >
+            <DialogBox onEscape={fallback.onClose} class="oide-modal" role="dialog" aria-label={fallback.label}>
+              <div class="oide-empty-state" role={fallback.error !== null ? "alert" : "status"}>
+                {fallback.error !== null ? (
+                  <>
+                    <p style={{ margin: "0 0 10px 0" }}>{fallback.error}</p>
+                    <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
+                      <button type="button" class="oide-btn oide-btn--primary" onClick={fallback.onRetry}>
+                        Erneut versuchen
+                      </button>
+                      <button type="button" class="oide-btn" onClick={fallback.onClose}>
+                        Schließen
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p style={{ margin: 0 }}>{fallback.loading}</p>
+                )}
+              </div>
+            </DialogBox>
+          </div>
+        );
+      })()}
+
+      {ramCheckpointsModalOpen && RamCheckpointsModalComp !== null ? (
+        <RamCheckpointsModalComp
+          open={ramCheckpointsModalOpen}
+          theme={theme}
+          profileId={profile}
+          workshopLabelDe={WORKSHOP_TITLES_DE[moduleKind]}
+          checkpoints={currentModuleRamCheckpoints}
+          onSaveCheckpoint={(label) => handleSaveRamCheckpoint(label)}
+          onRestoreCheckpoint={handleRestoreRamCheckpoint}
+          onDeleteCheckpoint={handleDeleteRamCheckpoint}
+          onClearAll={handleClearRamCheckpoints}
+          onClose={() => setRamCheckpointsModalOpen(false)}
+        />
+      ) : null}
 
       {practiceModal}
 
@@ -8102,17 +9271,19 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         />
       ) : null}
 
-      <BugReportModal
-        open={bugModalOpen}
-        onClose={() => setBugModalOpen(false)}
-        reproService={reproService}
-        env={envSummary}
-        moduleKind={activeModule.kind}
-        files={bugReportFiles}
-        diagnostics={[]}
-        examMode={hasActiveExamSession}
-        {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
-      />
+      {capabilities.bugReportUpload ? (
+        <BugReportModal
+          open={bugModalOpen}
+          onClose={() => setBugModalOpen(false)}
+          reproService={reproService}
+          env={envSummary}
+          moduleKind={activeModule.kind}
+          files={bugReportFiles}
+          diagnostics={[]}
+          examMode={hasActiveExamSession}
+          {...(knownIdentifiers !== undefined ? { knownIdentifiers } : {})}
+        />
+      ) : null}
 
       {shownConflict !== undefined ? (
         <SaveConflictPanel
