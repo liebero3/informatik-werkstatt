@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
   EXAM_PANEL_CHUNK_ERROR_DE,
@@ -287,5 +290,74 @@ describe("exam-entry-helpers", () => {
     expect(reloadFail.loading).toBe(false);
     expect(reloadFail.loadError).toBeNull();
     expect(reloadFail.reloadError).toBe("HTTP 503");
+  });
+
+  it("never relies on window.confirm() in Moodle cross-origin iframe exam flows and ships shared Zone-1 exam styles", async () => {
+    // 1. Even if window.confirm always returns false (Chromium 92+/Safari cross-origin iframe),
+    //    flushAndSubmitExam completes cleanly without invoking window.confirm.
+    const confirmSpy = vi.fn(() => false);
+    const prevWindow = (globalThis as Record<string, unknown>)["window"];
+    (globalThis as Record<string, unknown>)["window"] = { confirm: confirmSpy };
+    try {
+      const apiFetch = vi.fn(
+        async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      );
+      const res = await flushAndSubmitExam({
+        examId: "12",
+        workspaceId: "99",
+        flushAll: async () => ({
+          ok: true,
+          failedFileIds: [],
+          conflictFileIds: [],
+          frozenFileIds: [],
+        }),
+        apiFetch,
+        apiPrefix: "/api/v2",
+      });
+      expect(res).toEqual({ ok: true });
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>)["window"];
+      } else {
+        (globalThis as Record<string, unknown>)["window"] = prevWindow;
+      }
+    }
+
+    // 2. Static guard: zero window.confirm() calls across exam submission/control/release views.
+    const entriesDir = path.dirname(fileURLToPath(import.meta.url));
+    const examUiFiles = [
+      path.join(entriesDir, "ide.tsx"),
+      path.join(entriesDir, "ExamEntryPanel.tsx"),
+      path.join(entriesDir, "..", "control", "ExamGradeReleaseSection.tsx"),
+      path.join(entriesDir, "..", "control", "ExamControlPanel.tsx"),
+    ];
+    for (const filePath of examUiFiles) {
+      const src = readFileSync(filePath, "utf8");
+      expect(src, `window.confirm forbidden in ${path.basename(filePath)}`).not.toMatch(
+        /\bwindow\.confirm\s*\(/,
+      );
+    }
+
+    // 3. Shared Zone-1 exam stylesheet defines all classes used in ExamEntryPanel & ExamGradeReleaseSection.
+    const sharedCss = readFileSync(
+      path.join(entriesDir, "..", "control", "exam-grade-release.css"),
+      "utf8",
+    );
+    for (const cls of [
+      ".oide-ctrl-subtitle",
+      ".oide-ctrl-toolbar",
+      ".oide-ctrl-row",
+      ".oide-ctrl-input",
+      ".oide-ctrl-list",
+      ".oide-ctrl-list-item",
+      ".oide-ctrl-badge",
+      ".oide-ctrl-badge--accent",
+      ".oide-ctrl-badge--success",
+      ".oide-ctrl-badge--warning",
+      ".oide-exam-confirm-bar",
+    ]) {
+      expect(sharedCss).toContain(cls);
+    }
   });
 });

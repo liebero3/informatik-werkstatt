@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { OIDE_API_PREFIX, type ExamLifecycleState } from "@oide/contracts";
+import "./exam-grade-release.css";
 import {
   EMPTY_EXAM_LTI_SUMMARY,
   describeAttemptGradeStatusDe,
@@ -74,6 +75,7 @@ export function ExamGradeReleaseSection({
   const [loadedDetail, setLoadedDetail] = useState<ExamDetailResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(externalDetail === undefined);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [confirmBulkRelease, setConfirmBulkRelease] = useState<boolean>(false);
   const [drafts, setDrafts] = useState<Readonly<Record<string, ScoreDraft>>>({});
   const defaultMaxPointsRef = useRef<string>("20");
   const onErrorRef = useRef(onError);
@@ -156,6 +158,7 @@ export function ExamGradeReleaseSection({
     defaultMaxPointsRef.current = "20";
     setDrafts({});
     setLoadedDetail(null);
+    setConfirmBulkRelease(false);
   }, [examId]);
 
   useEffect(() => {
@@ -268,15 +271,7 @@ export function ExamGradeReleaseSection({
       return;
     }
     const isBulk = attemptIds === undefined;
-    if (
-      isBulk &&
-      typeof window !== "undefined" &&
-      !window.confirm(
-        `Alle bewerteten, noch nicht freigegebenen Ergebnisse für „${detail.title}“ jetzt freigeben? Bei benoteten Moodle-Aktivitäten werden die Punkte anschließend ins Bewertungsbuch übertragen.`,
-      )
-    ) {
-      return;
-    }
+    setConfirmBulkRelease(false);
 
     setBusyKey(isBulk ? "release-all" : `release:${attemptIds[0]}`);
     onError(null);
@@ -426,7 +421,7 @@ export function ExamGradeReleaseSection({
               type="button"
               class="oide-btn oide-btn--primary"
               disabled={busyKey !== null}
-              onClick={() => void handleReleaseGrades()}
+              onClick={() => setConfirmBulkRelease(true)}
             >
               {busyKey === "release-all"
                 ? "Wird freigegeben…"
@@ -453,6 +448,33 @@ export function ExamGradeReleaseSection({
           </button>
         </div>
       </div>
+
+      {confirmBulkRelease && canManage && summary.readyToReleaseCount > 0 ? (
+        <div role="alertdialog" aria-label="Sammelfreigabe bestätigen" class="oide-exam-confirm-bar">
+          <span>
+            Alle {summary.readyToReleaseCount} bewerteten, noch nicht freigegebenen Ergebnisse für „{detail.title}“ jetzt freigeben?
+            Bei benoteten Moodle-Aktivitäten werden die Punkte anschließend ins Bewertungsbuch übertragen.
+          </span>
+          <div class="oide-ctrl-toolbar">
+            <button
+              type="button"
+              class="oide-btn"
+              disabled={busyKey !== null}
+              onClick={() => setConfirmBulkRelease(false)}
+            >
+              Abbrechen
+            </button>
+            <button
+              type="button"
+              class="oide-btn oide-btn--primary"
+              disabled={busyKey !== null}
+              onClick={() => void handleReleaseGrades()}
+            >
+              Jetzt freigeben
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {detail.attempts.length === 0 ? (
         <div class="oide-ctrl-subtitle">

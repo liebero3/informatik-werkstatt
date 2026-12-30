@@ -3,6 +3,7 @@ import {
   OIDE_API_PREFIX,
   type ExamLifecycleState,
 } from "@oide/contracts";
+import "../control/exam-grade-release.css";
 import { MODULE_LABELS_DE } from "./home-start-helpers.js";
 import {
   applyExamLoadFailure,
@@ -83,6 +84,10 @@ export function ExamEntryPanel({
   const [staffBusy, setStaffBusy] = useState<boolean>(false);
   const [staffNotice, setStaffNotice] = useState<string | null>(null);
   const [staffError, setStaffError] = useState<string | null>(null);
+  const [pendingStateConfirm, setPendingStateConfirm] = useState<{
+    readonly target: ExamLifecycleState;
+    readonly label: string;
+  } | null>(null);
 
   const loadExam = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -133,6 +138,7 @@ export function ExamEntryPanel({
       loadError: null,
       reloadError: null,
     });
+    setPendingStateConfirm(null);
   }, [examId]);
 
   useEffect(() => {
@@ -177,22 +183,11 @@ export function ExamEntryPanel({
     }
   };
 
-  const handleStateTransition = async (
-    targetState: ExamLifecycleState,
-    needsConfirm: boolean,
-  ) => {
+  const executeStateTransition = async (targetState: ExamLifecycleState) => {
     if (exam === null) {
       return;
     }
-    if (
-      needsConfirm &&
-      typeof window !== "undefined" &&
-      !window.confirm(
-        `Prüfung „${exam.title}“ wirklich in den Status „${targetState}“ versetzen?`,
-      )
-    ) {
-      return;
-    }
+    setPendingStateConfirm(null);
     setStaffBusy(true);
     setStaffError(null);
     setStaffNotice(null);
@@ -373,9 +368,13 @@ export function ExamEntryPanel({
                   : "oide-btn"
               }
               disabled={staffBusy}
-              onClick={() =>
-                void handleStateTransition(act.target, act.confirm === true)
-              }
+              onClick={() => {
+                if (act.confirm === true) {
+                  setPendingStateConfirm({ target: act.target, label: act.label });
+                } else {
+                  void executeStateTransition(act.target);
+                }
+              }}
             >
               {act.label}
             </button>
@@ -393,6 +392,32 @@ export function ExamEntryPanel({
             Zur Startseite
           </button>
         </div>
+
+        {pendingStateConfirm !== null ? (
+          <div role="alertdialog" aria-label="Statuswechsel bestätigen" class="oide-exam-confirm-bar">
+            <span>
+              Prüfung „{exam.title}“ wirklich in den Status „{describeExamStateDe(pendingStateConfirm.target).labelDe}“ versetzen?
+            </span>
+            <div class="oide-ctrl-toolbar">
+              <button
+                type="button"
+                class="oide-btn"
+                disabled={staffBusy}
+                onClick={() => setPendingStateConfirm(null)}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary"
+                disabled={staffBusy}
+                onClick={() => void executeStateTransition(pendingStateConfirm.target)}
+              >
+                {pendingStateConfirm.label} bestätigen
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {staffNotice !== null ? (
           <div
@@ -494,12 +519,12 @@ export function ExamEntryPanel({
             fontSize: "12.5px",
           }}
         >
-          <span class="oide-badge">{MODULE_LABELS_DE[exam.moduleKind]}</span>
-          <span class="oide-badge">
+          <span class="oide-ctrl-badge">{MODULE_LABELS_DE[exam.moduleKind]}</span>
+          <span class="oide-ctrl-badge">
             {exam.examMode === "klausur" ? "Klausur" : "Prüfung"}
           </span>
-          <span class="oide-badge">{exam.durationMinutes} Min.</span>
-          <span class="oide-badge">{stateMeta.labelDe}</span>
+          <span class="oide-ctrl-badge">{exam.durationMinutes} Min.</span>
+          <span class="oide-ctrl-badge">{stateMeta.labelDe}</span>
         </div>
         <h2
           id="oide-exam-entry-heading"

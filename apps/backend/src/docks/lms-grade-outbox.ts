@@ -728,7 +728,7 @@ export function retryExamOutboxEntry(
     const row = db
       .prepare(
         `SELECT o.id, o.status, o.exam_attempt_id, o.idempotency_key,
-                ea.exam_id, ea.check_generation, ea.released_at
+                ea.exam_id, ea.state AS attempt_state, ea.check_generation, ea.released_at
            FROM lms_grade_outbox o
            JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
           WHERE o.id = ? AND ea.exam_id = ?`,
@@ -740,6 +740,7 @@ export function retryExamOutboxEntry(
           exam_attempt_id: number | null;
           idempotency_key: string;
           exam_id: number;
+          attempt_state: string;
           check_generation: number;
           released_at: string | null;
         }
@@ -756,7 +757,8 @@ export function retryExamOutboxEntry(
     }
     if (
       row.exam_attempt_id !== null &&
-      (row.released_at === null ||
+      (row.attempt_state === "archived" ||
+        row.released_at === null ||
         row.idempotency_key !==
           examGradeIdempotencyKey(
             row.exam_id,
@@ -803,6 +805,7 @@ export function retryFailedExamOutboxEntries(
            FROM lms_grade_outbox o
            JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
           WHERE ea.exam_id = ?
+            AND ea.state != 'archived'
             AND ea.released_at IS NOT NULL
             AND o.status IN ('failed_retryable', 'failed_permanent')
           ORDER BY o.id ASC`,
@@ -1007,6 +1010,7 @@ export class LmsGradeOutboxWorker {
                   o.attempts, o.payload_json,
                   dbind.platform_id,
                   ea.exam_id AS attempt_exam_id,
+                  ea.state AS attempt_state,
                   ea.check_generation AS attempt_check_generation,
                   ea.released_at AS attempt_released_at
              FROM lms_grade_outbox o
@@ -1026,6 +1030,7 @@ export class LmsGradeOutboxWorker {
         payload_json: string;
         platform_id: number;
         attempt_exam_id: number | null;
+        attempt_state: string | null;
         attempt_check_generation: number | null;
         attempt_released_at: string | null;
       }>;
@@ -1044,6 +1049,8 @@ export class LmsGradeOutboxWorker {
         if (row.exam_attempt_id !== null) {
           const isCurrentReleasedGeneration =
             row.attempt_exam_id !== null &&
+            row.attempt_state !== null &&
+            row.attempt_state !== "archived" &&
             row.attempt_check_generation !== null &&
             row.attempt_released_at !== null &&
             row.idempotency_key ===
@@ -1053,7 +1060,7 @@ export class LmsGradeOutboxWorker {
                 row.attempt_check_generation,
               );
           if (!isCurrentReleasedGeneration) {
-            // Obsolete or unreleased grading revision: purge instead of transmitting old points.
+            // Obsolete, archived, or unreleased grading revision: purge instead of transmitting.
             db.prepare("DELETE FROM lms_grade_outbox WHERE id = ?").run(row.id);
             continue;
           }
@@ -1261,13 +1268,14 @@ export class LmsGradeOutboxWorker {
           ) {
             const currentAttempt = db
               .prepare(
-                "SELECT check_generation, released_at FROM exam_attempts WHERE id = ?",
+                "SELECT state, check_generation, released_at FROM exam_attempts WHERE id = ?",
               )
               .get(claimed.examAttemptId) as
-              | { check_generation: number; released_at: string | null }
+              | { state: string; check_generation: number; released_at: string | null }
               | undefined;
             if (
               currentAttempt === undefined ||
+              currentAttempt.state === "archived" ||
               currentAttempt.released_at === null ||
               currentAttempt.check_generation !== claimed.expectedCheckGeneration
             ) {
@@ -1295,6 +1303,7 @@ export class LmsGradeOutboxWorker {
                   SET error_text = ?,
                       updated_at = ?
                 WHERE id = ?
+                  AND state != 'archived'
                   AND released_at IS NOT NULL
                   AND check_generation = ?`,
             ).run(
@@ -1314,13 +1323,14 @@ export class LmsGradeOutboxWorker {
           ) {
             const currentAttempt = db
               .prepare(
-                "SELECT check_generation, released_at FROM exam_attempts WHERE id = ?",
+                "SELECT state, check_generation, released_at FROM exam_attempts WHERE id = ?",
               )
               .get(claimed.examAttemptId) as
-              | { check_generation: number; released_at: string | null }
+              | { state: string; check_generation: number; released_at: string | null }
               | undefined;
             if (
               currentAttempt === undefined ||
+              currentAttempt.state === "archived" ||
               currentAttempt.released_at === null ||
               currentAttempt.check_generation !== claimed.expectedCheckGeneration
             ) {

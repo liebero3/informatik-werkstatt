@@ -103,6 +103,12 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
   );
   const [sourceAssignmentSlug, setSourceAssignmentSlug] = useState<string>("");
   const [busyExamId, setBusyExamId] = useState<string | null>(null);
+  const [pendingTransition, setPendingTransition] = useState<{
+    readonly examId: string;
+    readonly examTitle: string;
+    readonly target: ExamLifecycleState;
+    readonly label: string;
+  } | null>(null);
   const [expandedExamId, setExpandedExamId] = useState<string | null>(
     initialExamId && initialExamId.length > 0 ? initialExamId : null,
   );
@@ -178,20 +184,11 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     );
   };
 
-  const handleTransitionState = async (
+  const executeTransitionState = async (
     exam: ExamListItem,
     targetState: ExamLifecycleState,
-    needsConfirm: boolean,
   ) => {
-    if (
-      needsConfirm &&
-      typeof window !== "undefined" &&
-      !window.confirm(
-        `Prüfung „${exam.title}“ wirklich in den Status „${targetState}“ versetzen?`,
-      )
-    ) {
-      return;
-    }
+    setPendingTransition(null);
     setBusyExamId(exam.id);
     onError(null);
     onNotice(null);
@@ -523,13 +520,18 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
                         type="button"
                         class="oide-btn"
                         disabled={isBusy}
-                        onClick={() =>
-                          void handleTransitionState(
-                            exam,
-                            act.target,
-                            act.confirm === true,
-                          )
-                        }
+                        onClick={() => {
+                          if (act.confirm === true) {
+                            setPendingTransition({
+                              examId: exam.id,
+                              examTitle: exam.title,
+                              target: act.target,
+                              label: act.label,
+                            });
+                          } else {
+                            void executeTransitionState(exam, act.target);
+                          }
+                        }}
                       >
                         {act.label}
                       </button>
@@ -545,6 +547,39 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
                     </button>
                   </div>
                 </div>
+
+                {pendingTransition !== null && pendingTransition.examId === exam.id ? (
+                  <div
+                    role="alertdialog"
+                    aria-label="Statuswechsel bestätigen"
+                    class="oide-exam-confirm-bar"
+                    style={{ width: "100%" }}
+                  >
+                    <span>
+                      Prüfung „{pendingTransition.examTitle}“ wirklich in den Status „{pendingTransition.target}“ versetzen?
+                    </span>
+                    <div class="oide-ctrl-toolbar">
+                      <button
+                        type="button"
+                        class="oide-btn"
+                        disabled={isBusy}
+                        onClick={() => setPendingTransition(null)}
+                      >
+                        Abbrechen
+                      </button>
+                      <button
+                        type="button"
+                        class="oide-btn oide-btn--primary"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void executeTransitionState(exam, pendingTransition.target)
+                        }
+                      >
+                        {pendingTransition.label} bestätigen
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
 
                 {isExpanded ? (
                   <ExamGradeReleaseSection

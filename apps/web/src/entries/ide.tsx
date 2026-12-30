@@ -817,6 +817,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [projectReplacements, setProjectReplacements] = useState<number>(0);
   const [resetDraftConfirmOpen, setResetDraftConfirmOpen] = useState<boolean>(false);
   const resetDraftCancelRef = useRef<HTMLButtonElement | null>(null);
+  const [examSubmitConfirmOpen, setExamSubmitConfirmOpen] = useState<boolean>(false);
+  const examSubmitCancelRef = useRef<HTMLButtonElement | null>(null);
 
   // Safe Parsons-to-editor handoff state (#98, strictly ephemeral in RAM)
   const [parsonsReturnContext, setParsonsReturnContext] = useState<{
@@ -2530,14 +2532,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     if (!canSubmitActiveExam || effectiveActiveExamId === null || ws === null || examSubmitBusy) {
       return;
     }
-    if (
-      typeof window !== "undefined" &&
-      !window.confirm(
-        "Möchtest du deine Prüfung jetzt verbindlich abgeben? Danach kannst du nichts mehr ändern.",
-      )
-    ) {
-      return;
-    }
+    setExamSubmitConfirmOpen(false);
     setExamSubmitBusy(true);
     setExamSubmitError(null);
     try {
@@ -4483,6 +4478,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     projectSearchOpen ||
     practiceOpen ||
     resetDraftConfirmOpen ||
+    examSubmitConfirmOpen ||
     pendingParsonsHandoff !== null;
   // Waits behind another dialog, so that Escape and Tab only ever belong to one.
   const shownConflict =
@@ -7368,7 +7364,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                         type="button"
                         class="oide-btn oide-btn--primary oide-btn--compact"
                         disabled={examSubmitBusy}
-                        onClick={() => void handleSubmitActiveExam()}
+                        onClick={() => setExamSubmitConfirmOpen(true)}
                       >
                         {examSubmitBusy ? "Wird abgegeben…" : "Prüfung abgeben"}
                       </button>
@@ -8428,6 +8424,57 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 onClick={() => handleResetFreeWorkshopDraft(true)}
               >
                 Auf Vorlage zurücksetzen
+              </button>
+            </div>
+          </DialogBox>
+        </div>
+      ) : null}
+
+      {examSubmitConfirmOpen ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={config.id}
+          style={{ zIndex: 95 }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setExamSubmitConfirmOpen(false);
+            }
+          }}
+        >
+          <DialogBox
+            initialFocusRef={examSubmitCancelRef}
+            onEscape={() => setExamSubmitConfirmOpen(false)}
+            class="oide-modal"
+            role="alertdialog"
+            aria-labelledby="oide-exam-submit-title"
+            aria-describedby="oide-exam-submit-desc"
+          >
+            <h2 id="oide-exam-submit-title" style={{ margin: 0, fontSize: "1.05rem" }}>
+              Prüfung jetzt verbindlich abgeben?
+            </h2>
+            <p
+              id="oide-exam-submit-desc"
+              style={{ margin: 0, fontSize: "0.92rem", color: "var(--oide-fg-muted)" }}
+            >
+              Deine aktuellen Änderungen werden gespeichert und dein Arbeitsstand danach verbindlich versiegelt. Du kannst nach der Abgabe nichts mehr ändern.
+            </p>
+            <div class="oide-modal-actions">
+              <button
+                ref={examSubmitCancelRef}
+                type="button"
+                class="oide-btn"
+                onClick={() => setExamSubmitConfirmOpen(false)}
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-btn--primary"
+                disabled={examSubmitBusy}
+                onClick={() => void handleSubmitActiveExam()}
+              >
+                {examSubmitBusy ? "Wird abgegeben…" : "Jetzt verbindlich abgeben"}
               </button>
             </div>
           </DialogBox>

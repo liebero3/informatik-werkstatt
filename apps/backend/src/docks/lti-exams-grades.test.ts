@@ -3160,5 +3160,155 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
       expect(studentBody.attempts.map((a) => a.attemptId)).toEqual([attempt2Id]);
       expect(studentBody.attempts[0]?.state).toBe("writing");
     });
+
+    it("never drains or retries outbox entries (failed_retryable or failed_permanent) belonging to archived attempts", async () => {
+      let fetchCalls = 0;
+      let allowSuccess = false;
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        fetchCalls += 1;
+        if (allowSuccess) {
+          return new Response(poxResponseXml("success"), { status: 200 });
+        }
+        const body = typeof init?.body === "string" ? init.body : "";
+        if (body.includes("src-arch-retry")) {
+          return new Response("Temporary Unavailable", { status: 503 });
+        }
+        return new Response("Unauthorized", { status: 401 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-arch-outbox",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Archivierte Outbox-Sperre",
+          examSlug: "q1/arch-outbox",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 30,
+          startCode: "5151",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const attemptIds: string[] = [];
+      for (const [user, sourcedId] of [
+        ["stu-arch-retry", "src-arch-retry"],
+        ["stu-arch-perm", "src-arch-perm"],
+      ] as const) {
+        const stu = await launchLti11({
+          user,
+          role: "Learner",
+          resourceLinkId: "rl-arch-outbox",
+          custom: { exam_slug: "q1/arch-outbox" },
+          outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+          sourcedId,
+        });
+        const enter = await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/exams/${examId}/enter`,
+          headers: { host: HOST, authorization: `Bearer ${stu.accessToken}` },
+          payload: { startCode: "5151" },
+        });
+        const attemptId = enter.json<{ attemptId: string }>().attemptId;
+        attemptIds.push(attemptId);
+        await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/exams/${examId}/submit`,
+          headers: { host: HOST, authorization: `Bearer ${stu.accessToken}` },
+        });
+        await backend.app.inject({
+          method: "PUT",
+          url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+          headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+          payload: { points: 14, pointsMax: 20 },
+        });
+      }
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+
+      // Drain 1 -> attempt 1 gets 503 (failed_retryable), attempt 2 gets 401 (failed_permanent).
+      const t0 = new Date(Date.now() + 1_000);
+      expect(await backend.gradeOutboxWorker.drainDue(t0)).toEqual({
+        processed: 2,
+        sent: 0,
+        retryable: 1,
+        permanent: 1,
+      });
+      expect(fetchCalls).toBe(2);
+
+      const permOutbox = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT id FROM lms_grade_outbox WHERE exam_attempt_id = ? LIMIT 1",
+          )
+          .get(Number(attemptIds[1])) as { id: number },
+      );
+
+      // Archive BOTH attempts!
+      allowSuccess = true;
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          "UPDATE exam_attempts SET state = 'archived' WHERE id IN (?, ?)",
+        ).run(Number(attemptIds[0]), Number(attemptIds[1]));
+      }, "test:archive-failed-attempts");
+
+      // 1. Single retry on archived failed_permanent row -> 409 outbox_entry_stale!
+      const singleRetry = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/outbox/${permOutbox.id}/retry`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(singleRetry.statusCode).toBe(409);
+      expect(singleRetry.json<{ code: string }>().code).toBe("outbox_entry_stale");
+
+      // 2. Bulk retry-failed skips archived attempts completely (retriedCount === 0)!
+      const bulkRetry = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/outbox/retry-failed`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(bulkRetry.statusCode).toBe(200);
+      expect(bulkRetry.json<{ retriedCount: number }>().retriedCount).toBe(0);
+
+      // 3. Advancing past backoff and draining purges the archived failed_retryable row with ZERO fetch calls!
+      expect(
+        await backend.gradeOutboxWorker.drainDue(
+          new Date(t0.getTime() + 60_000),
+        ),
+      ).toEqual({ processed: 0, sent: 0, retryable: 0, permanent: 0 });
+      expect(fetchCalls).toBe(2);
+
+      const remainingRetryable = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM lms_grade_outbox WHERE exam_attempt_id = ?",
+          )
+          .get(Number(attemptIds[0])) as { cnt: number },
+      );
+      expect(remainingRetryable.cnt).toBe(0);
+    });
   });
 });
