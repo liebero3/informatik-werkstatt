@@ -184,6 +184,7 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
     // Invalid exam ids or unknown subpaths fall back safely to home
     expect(parseIdeRoute("/app/pruefung/0")).toEqual({ kind: "home" });
     expect(parseIdeRoute("/app/pruefung/abc")).toEqual({ kind: "home" });
+    expect(parseIdeRoute("/app/pruefung/42/control")).toEqual({ kind: "home" });
     expect(parseIdeRoute("/app/pruefung/42/unknown")).toEqual({ kind: "home" });
     expect(sanitizeAppReturnPath("/app/pruefung/42")).toBe("/app/pruefung/42");
     expect(sanitizeAppReturnPath("/app/pruefung/42/steuerung")).toBe(

@@ -421,6 +421,7 @@ export function readLatestOutboxByAttempt(
          FROM lms_grade_outbox o
          JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
         WHERE ea.exam_id = ?
+          AND ea.state != 'archived'
           AND ea.released_at IS NOT NULL
         ORDER BY o.id DESC`,
     )

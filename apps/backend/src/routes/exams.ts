@@ -844,7 +844,7 @@ export function registerExamRoutes(
                           ea.released_at, ea.sent_at, ea.sent_score, ea.error_text
                      FROM exam_attempts ea
                      JOIN users u ON u.id = ea.user_id
-                    WHERE ea.exam_id = ?
+                    WHERE ea.exam_id = ? AND ea.state != 'archived'
                     ORDER BY ea.id ASC`,
                 )
                 .all(examId)
@@ -859,7 +859,7 @@ export function registerExamRoutes(
                           ea.released_at, ea.sent_at, ea.sent_score, ea.error_text
                      FROM exam_attempts ea
                      JOIN users u ON u.id = ea.user_id
-                    WHERE ea.exam_id = ? AND ea.user_id = ?
+                    WHERE ea.exam_id = ? AND ea.user_id = ? AND ea.state != 'archived'
                     ORDER BY ea.id ASC`,
                 )
                 .all(examId, userId)

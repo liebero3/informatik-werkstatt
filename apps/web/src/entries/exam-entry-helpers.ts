@@ -264,3 +264,36 @@ export function canShowExamSubmitButton(params: {
     params.principal?.sessionScope.kind === "exam_only"
   );
 }
+
+export interface ExamLoadState<T> {
+  readonly exam: T | null;
+  readonly loading: boolean;
+  readonly loadError: string | null;
+  readonly reloadError: string | null;
+}
+
+/**
+ * Applies a failed `GET /exams/:id` fetch non-destructively:
+ * - Before initial load (`exam === null`), sets `loadError` so the full error screen is shown.
+ * - After initial load (`exam !== null`), preserves `exam` and records `reloadError` inline
+ *   so child panels (such as `ExamGradeReleaseSection` score drafts) are never unmounted.
+ */
+export function applyExamLoadFailure<T>(
+  prev: ExamLoadState<T>,
+  errorMessage: string,
+): ExamLoadState<T> {
+  if (prev.exam !== null) {
+    return {
+      exam: prev.exam,
+      loading: false,
+      loadError: null,
+      reloadError: errorMessage,
+    };
+  }
+  return {
+    exam: null,
+    loading: false,
+    loadError: errorMessage,
+    reloadError: null,
+  };
+}

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   EXAM_PANEL_CHUNK_ERROR_DE,
+  applyExamLoadFailure,
   canShowExamSubmitButton,
   canSubmitStartCode,
   describeExamEnterErrorDe,
@@ -261,5 +262,30 @@ describe("exam-entry-helpers", () => {
         findOwnExamAttempt(classAttempts, "999"),
       ),
     ).toBe("enter_start_code");
+  });
+
+  it("preserves already-loaded exam details on reload error instead of unmounting child grading drafts", () => {
+    // Initial load failure -> full error screen (`exam` stays null, `loadError` set).
+    const initialFail = applyExamLoadFailure(
+      { exam: null, loading: true, loadError: null, reloadError: null },
+      "Netzwerkfehler",
+    );
+    expect(initialFail).toEqual({
+      exam: null,
+      loading: false,
+      loadError: "Netzwerkfehler",
+      reloadError: null,
+    });
+
+    // Reload failure while exam is already mounted -> preserves `exam` non-destructively!
+    const loadedExam = { id: "42", title: "Q1 Klausur" };
+    const reloadFail = applyExamLoadFailure(
+      { exam: loadedExam, loading: true, loadError: null, reloadError: null },
+      "HTTP 503",
+    );
+    expect(reloadFail.exam).toBe(loadedExam);
+    expect(reloadFail.loading).toBe(false);
+    expect(reloadFail.loadError).toBeNull();
+    expect(reloadFail.reloadError).toBe("HTTP 503");
   });
 });

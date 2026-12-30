@@ -393,8 +393,6 @@ export interface SendLti11OutcomeOptions {
   readonly allowInsecureLocalhost: boolean;
   readonly fetchImpl?: typeof fetch;
   readonly nowMs?: number;
-  readonly messageIdentifier?: string;
-  readonly nonce?: string;
 }
 
 /**
@@ -465,13 +463,13 @@ export async function sendLti11Outcome(
   }
 
   const xmlBody = buildLti11ReplaceResultXml({
-    messageIdentifier: options.messageIdentifier ?? randomUUID(),
+    messageIdentifier: randomUUID(),
     sourcedId: options.sourcedId,
     scoreText,
   });
   const bodyHash = computeOAuthBodyHash(xmlBody);
   const nowSec = String(Math.floor((options.nowMs ?? Date.now()) / 1000));
-  const nonce = options.nonce ?? randomBytes(16).toString("hex");
+  const nonce = randomBytes(16).toString("hex");
 
   const oauthParams: Array<[string, string]> = [
     ["oauth_consumer_key", options.platform.client_id],
@@ -581,7 +579,6 @@ export async function createLti13ClientAssertion(params: {
   readonly kid: string;
   readonly privateKeyPem: string;
   readonly nowSeconds?: number;
-  readonly jti?: string;
 }): Promise<string> {
   const privateKey = await importPKCS8(params.privateKeyPem, "RS256");
   const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
@@ -596,7 +593,7 @@ export async function createLti13ClientAssertion(params: {
     .setAudience(params.tokenEndpoint)
     .setIssuedAt(nowSec)
     .setExpirationTime(nowSec + 300)
-    .setJti(params.jti ?? randomUUID())
+    .setJti(randomUUID())
     .sign(privateKey);
 }
 

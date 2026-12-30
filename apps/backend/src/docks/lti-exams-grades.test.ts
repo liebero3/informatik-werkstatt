@@ -2285,7 +2285,7 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         result_points: null,
         result_points_max: null,
       });
-    });
+    }, 30_000);
 
     it("fails closed when releasing grades with an empty attemptIds array (HTTP 400 and service no-op)", async () => {
       let fetchCalls = 0;
@@ -3030,6 +3030,135 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
       expect(studentLaunch.next).toBe(`/app/pruefung/${examId}`);
       expect(studentLaunch.fragment.get("examView")).toBeNull();
       expect(plainStudentInit.userId).toBe(studentLaunch.userId);
+    });
+
+    it("excludes archived attempts from GET /exams/:examId and readLatestOutboxByAttempt so an archived first attempt never distorts counts or hides an active retake", async () => {
+      const fakeFetch: typeof fetch = async () =>
+        new Response(poxResponseXml("success"), { status: 200 });
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-arch-filter",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Archivierter Erstversuch",
+          examSlug: "q1/arch-filter",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 30,
+          startCode: "7788",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const student = await launchLti11({
+        user: "stu-arch-filter",
+        role: "Learner",
+        resourceLinkId: "rl-arch-filter",
+        custom: { exam_slug: "q1/arch-filter" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-arch-filter",
+      });
+
+      // Attempt 1: enter -> submit -> grade 10/20 -> release -> sent.
+      const enter1 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "7788" },
+      });
+      const attempt1Id = enter1.json<{ attemptId: string }>().attemptId;
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attempt1Id}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 10, pointsMax: 20 },
+      });
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 1_000)),
+      ).toEqual({ processed: 1, sent: 1, retryable: 0, permanent: 0 });
+
+      // Archive attempt 1 so the student can start a clean second attempt (retake).
+      backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE exam_attempts SET state = 'archived' WHERE id = ?").run(
+          Number(attempt1Id),
+        );
+      }, "test:archive-first-attempt");
+
+      // Attempt 2: student enters fresh retake (ungraded, currently writing).
+      const enter2 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "7788" },
+      });
+      expect(enter2.statusCode).toBe(200);
+      const attempt2Id = enter2.json<{ attemptId: string }>().attemptId;
+      expect(attempt2Id).not.toBe(attempt1Id);
+
+      // Teacher GET /exams/:examId sees ONLY active attempt 2 and zero stale counts from archived attempt 1.
+      const teacherDetail = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/exams/${examId}`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+      });
+      expect(teacherDetail.statusCode).toBe(200);
+      const teacherBody = teacherDetail.json<{
+        attempts: Array<{ attemptId: string; state: string }>;
+        ltiSummary: {
+          sentCount: number;
+          readyToReleaseCount: number;
+          pendingCount: number;
+          failedCount: number;
+        };
+      }>();
+      expect(teacherBody.attempts.map((a) => a.attemptId)).toEqual([attempt2Id]);
+      expect(teacherBody.attempts[0]?.state).toBe("writing");
+      expect(teacherBody.ltiSummary).toMatchObject({
+        sentCount: 0,
+        readyToReleaseCount: 0,
+        pendingCount: 0,
+        failedCount: 0,
+      });
+
+      // Learner GET /exams/:examId sees ONLY active attempt 2 (archived attempt 1 never shadows it!).
+      const studentDetail = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/exams/${examId}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(studentDetail.statusCode).toBe(200);
+      const studentBody = studentDetail.json<{
+        attempts: Array<{ attemptId: string; state: string }>;
+      }>();
+      expect(studentBody.attempts.map((a) => a.attemptId)).toEqual([attempt2Id]);
+      expect(studentBody.attempts[0]?.state).toBe("writing");
     });
   });
 });

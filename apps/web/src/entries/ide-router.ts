@@ -310,7 +310,7 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
         return { kind: "exam", examId, mode: "entry" };
       }
       const sub = decodedSegments[2]!.toLowerCase();
-      if (sub === "steuerung" || sub === "control") {
+      if (sub === "steuerung") {
         return { kind: "exam", examId, mode: "control" };
       }
     }

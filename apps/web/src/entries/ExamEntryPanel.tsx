@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
   type ExamLifecycleState,
 } from "@oide/contracts";
 import { MODULE_LABELS_DE } from "./home-start-helpers.js";
 import {
+  applyExamLoadFailure,
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
   findOwnExamAttempt,
   resolveLearnerExamEntryView,
+  type ExamLoadState,
 } from "./exam-entry-helpers.js";
 import {
   formatExamScoreDe,
@@ -65,9 +67,16 @@ export function ExamEntryPanel({
   onOpenControl,
   onGoHome,
 }: ExamEntryPanelProps) {
-  const [exam, setExam] = useState<ExamDetailResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [examLoadState, setExamLoadState] = useState<
+    ExamLoadState<ExamDetailResponse>
+  >({
+    exam: null,
+    loading: true,
+    loadError: null,
+    reloadError: null,
+  });
+  const { exam, loading, loadError, reloadError } = examLoadState;
+  const loadSeqRef = useRef<number>(0);
   const [startCode, setStartCode] = useState<string>("");
   const [enterBusy, setEnterBusy] = useState<boolean>(false);
   const [enterError, setEnterError] = useState<string | null>(null);
@@ -76,8 +85,13 @@ export function ExamEntryPanel({
   const [staffError, setStaffError] = useState<string | null>(null);
 
   const loadExam = useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
+    const seq = ++loadSeqRef.current;
+    setExamLoadState((prev) => ({
+      ...prev,
+      loading: true,
+      loadError: null,
+      reloadError: null,
+    }));
     try {
       const res = await apiFetch(
         `${OIDE_API_PREFIX}/exams/${encodeURIComponent(examId)}`,
@@ -91,17 +105,35 @@ export function ExamEntryPanel({
         );
       }
       const data = (await res.json()) as ExamDetailResponse;
-      setExam(data);
+      if (seq !== loadSeqRef.current) {
+        return;
+      }
+      setExamLoadState({
+        exam: data,
+        loading: false,
+        loadError: null,
+        reloadError: null,
+      });
     } catch (err: unknown) {
-      setLoadError(
+      if (seq !== loadSeqRef.current) {
+        return;
+      }
+      const message =
         err instanceof Error
           ? err.message
-          : "Prüfung konnte nicht geladen werden.",
-      );
-    } finally {
-      setLoading(false);
+          : "Prüfung konnte nicht geladen werden.";
+      setExamLoadState((prev) => applyExamLoadFailure(prev, message));
     }
   }, [apiFetch, examId]);
+
+  useEffect(() => {
+    setExamLoadState({
+      exam: null,
+      loading: true,
+      loadError: null,
+      reloadError: null,
+    });
+  }, [examId]);
 
   useEffect(() => {
     void loadExam();
@@ -209,7 +241,7 @@ export function ExamEntryPanel({
     );
   }
 
-  if (loadError !== null || exam === null) {
+  if (exam === null) {
     return (
       <section
         aria-label="Prüfung nicht verfügbar"
@@ -377,7 +409,7 @@ export function ExamEntryPanel({
           </div>
         ) : null}
 
-        {staffError !== null ? (
+        {(staffError ?? reloadError) !== null ? (
           <div
             role="alert"
             style={{
@@ -389,7 +421,7 @@ export function ExamEntryPanel({
               fontSize: "13.5px",
             }}
           >
-            {staffError}
+            {staffError ?? reloadError}
           </div>
         ) : null}
 
@@ -477,6 +509,22 @@ export function ExamEntryPanel({
         </h2>
       </div>
 
+      {reloadError !== null ? (
+        <div
+          role="alert"
+          style={{
+            padding: "10px 12px",
+            borderRadius: "var(--oide-radius-sm)",
+            border: "1px solid var(--oide-danger)",
+            background: "var(--oide-danger-soft)",
+            color: "var(--oide-danger)",
+            fontSize: "13.5px",
+          }}
+        >
+          {reloadError}
+        </div>
+      ) : null}
+
       {learnerView === "submitted" && ownAttempt !== undefined ? (
         <div
           style={{
@@ -521,8 +569,8 @@ export function ExamEntryPanel({
               ) : null}
             </div>
           ) : null}
-          {ownAttempt.workspaceId !== undefined ? (
-            <div>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            {ownAttempt.workspaceId !== undefined ? (
               <button
                 type="button"
                 class="oide-btn"
@@ -530,8 +578,11 @@ export function ExamEntryPanel({
               >
                 Abgabe ansehen (schreibgeschützt)
               </button>
-            </div>
-          ) : null}
+            ) : null}
+            <button type="button" class="oide-btn" onClick={onGoHome}>
+              Zur Startseite
+            </button>
+          </div>
         </div>
       ) : learnerView === "resume_writing" && ownAttempt !== undefined ? (
         <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
@@ -576,7 +627,7 @@ export function ExamEntryPanel({
               ? "Deine gespeicherte Arbeit wird gerade von deiner Lehrkraft eingesammelt. Eine weitere Bearbeitung ist nicht mehr möglich."
               : "Deine gespeicherte Arbeit liegt deiner Lehrkraft vor. Eine weitere Bearbeitung ist nicht mehr möglich."}
           </p>
-          <div>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
             <button
               type="button"
               class="oide-btn"
@@ -584,6 +635,9 @@ export function ExamEntryPanel({
               onClick={() => void loadExam()}
             >
               {loading ? "Wird geprüft…" : "Status aktualisieren"}
+            </button>
+            <button type="button" class="oide-btn" onClick={onGoHome}>
+              Zur Startseite
             </button>
           </div>
         </div>
@@ -593,7 +647,7 @@ export function ExamEntryPanel({
             Die Prüfung wurde noch nicht freigegeben. Sobald deine Lehrkraft sie
             startet, kannst du hier den Startcode eingeben.
           </p>
-          <div>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
             <button
               type="button"
               class="oide-btn oide-btn--primary"
@@ -601,6 +655,9 @@ export function ExamEntryPanel({
               onClick={() => void loadExam()}
             >
               {loading ? "Wird geprüft…" : "Status aktualisieren"}
+            </button>
+            <button type="button" class="oide-btn" onClick={onGoHome}>
+              Zur Startseite
             </button>
           </div>
         </div>
@@ -666,9 +723,16 @@ export function ExamEntryPanel({
           </div>
         </form>
       ) : (
-        <p style={{ margin: 0, fontSize: "14.5px", color: "var(--oide-fg-muted)" }}>
-          Diese Prüfung ist bereits beendet und kann nicht mehr gestartet werden.
-        </p>
+        <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          <p style={{ margin: 0, fontSize: "14.5px", color: "var(--oide-fg-muted)" }}>
+            Diese Prüfung ist bereits beendet und kann nicht mehr gestartet werden.
+          </p>
+          <div>
+            <button type="button" class="oide-btn" onClick={onGoHome}>
+              Zur Startseite
+            </button>
+          </div>
+        </div>
       )}
     </section>
   );

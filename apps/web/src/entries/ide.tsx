@@ -7052,6 +7052,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }
 
   if (isExamRouteView && route.kind === "exam") {
+    const isExamRouteHomeBlocked =
+      principal?.sessionScope.kind === "exam_only" ||
+      principal?.examLockAttemptId !== undefined;
     return (
       <div
         class="oide-shell"
@@ -7065,6 +7068,58 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           color: "var(--oide-fg)",
         }}
       >
+        <header
+          style={{
+            maxWidth: "960px",
+            margin: "0 auto 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "8px",
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            {!isExamRouteHomeBlocked ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => navigateToRoute({ kind: "home" }, "push")}
+              >
+                ← Zur Startseite
+              </button>
+            ) : null}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            {principal !== null ? (
+              <span style={{ fontSize: "13px", color: "var(--oide-fg-muted)" }}>
+                {principal.displayName}
+              </span>
+            ) : null}
+            {sharedDevice ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => handleSharedWipe(false)}
+              >
+                iPad leeren
+              </button>
+            ) : principal !== null ? (
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={() => handleLogout(false)}
+              >
+                Abmelden
+              </button>
+            ) : null}
+          </div>
+        </header>
+        {accountBanner !== null ? (
+          <div style={{ maxWidth: "960px", margin: "0 auto 12px" }}>
+            {accountBanner}
+          </div>
+        ) : null}
         {ExamEntryPanelComp !== null ? (
           <ExamEntryPanelComp
             examId={route.examId}
