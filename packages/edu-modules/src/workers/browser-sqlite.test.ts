@@ -31,7 +31,6 @@ async function openTestSession(options: BrowserSqliteOptions = {}) {
       ? { readOnlyAfterSeed: options.readOnlyAfterSeed }
       : {}),
     ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
-    closeUnderlyingOnPortClose: true,
   });
   return { session, port };
 }
@@ -70,7 +69,7 @@ afterEach(() => {
 
 describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", () => {
   it("executes SELECT with JOIN, GROUP BY, preserves NULL cells, and infers column types", async () => {
-    const { port } = await openTestSession({
+    const { session, port } = await openTestSession({
       schemaSql: SCHOOL_SCHEMA_SQL,
       seedSql: SCHOOL_SEED_SQL,
     });
@@ -94,7 +93,7 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         ["grace_h", "Grace", "0"],
       ]);
     } finally {
-      port.close?.();
+      session.dispose();
     }
   });
 
@@ -153,7 +152,7 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       expect(retInteractive.changes).toBeGreaterThanOrEqual(1);
       expect(retInteractive.snapshot.mutated).toBe(true);
     } finally {
-      port.close?.();
+      session.dispose();
     }
   });
 
@@ -198,12 +197,18 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "SELECT * FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
         "SELECT * FROM (WITH /* comment */ RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
         // Regression (#163): recursive CTEs WITHOUT SQLite's optional RECURSIVE keyword
-        // (self-recursive, subquery, quoted, comma-join, and mutually recursive) must ALL be blocked!
+        // (self-recursive, subquery, quoted, comma-join, parenthesized FROM/JOIN, and mutually recursive) must ALL be blocked!
         "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT x FROM c",
         "SELECT * FROM (WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT x FROM c)",
         'WITH "c"(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM "c" WHERE x < 5) SELECT x FROM "c"',
         "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM users, c WHERE x < 3) SELECT x FROM c",
         "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b WHERE x < 3), b(x) AS (SELECT x FROM a) SELECT x FROM a",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (c) WHERE x < 5) SELECT x FROM c",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM ((c)) WHERE x < 5) SELECT x FROM c",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (c AS alias) WHERE x < 5) SELECT x FROM c",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (c JOIN users ON c.x = users.id) WHERE x < 5) SELECT x FROM c",
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (users, c) WHERE x < 5) SELECT x FROM c",
+        "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (b) WHERE x < 3), b(x) AS (SELECT x FROM (a)) SELECT x FROM a",
         // Regression (#163): SQLite pragma_* eponymous table-valued functions (unquoted & quoted)
         "SELECT * FROM pragma_compile_options LIMIT 3",
         "SELECT * FROM pragma_table_info('users')",
@@ -272,7 +277,7 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       expect(sameColCte.ok).toBe(true);
       expect(sameColCte.rows).toEqual([["ada_l"]]);
     } finally {
-      port.close?.();
+      session.dispose();
     }
   });
 
@@ -331,18 +336,22 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       expect(interactiveRes.error).toMatch(/schreibgeschützt/i);
     }
 
-    // pragma_* table functions must also remain blocked under readOnlyAfterSeed: true
-    for (const pragmaSql of [
+    // pragma_* table functions and parenthesized recursive CTEs must also remain blocked under readOnlyAfterSeed: true
+    for (const blockedReadOnlySql of [
       "SELECT * FROM pragma_compile_options LIMIT 3",
       "SELECT * FROM pragma_table_info('nums')",
       'SELECT * FROM "pragma_database_list"',
+      "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (c) WHERE x < 5) SELECT x FROM c",
+      "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM ((c)) WHERE x < 5) SELECT x FROM c",
+      "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (nums, c) WHERE x < 5) SELECT x FROM c",
+      "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM (b) WHERE x < 3), b(x) AS (SELECT x FROM (a)) SELECT x FROM a",
     ]) {
-      const portRes = port.executeStatement(pragmaSql);
-      expect(portRes.ok, `readOnly must block pragma_*: ${pragmaSql}`).toBe(false);
+      const portRes = port.executeStatement(blockedReadOnlySql);
+      expect(portRes.ok, `readOnly must block: ${blockedReadOnlySql}`).toBe(false);
       expect(portRes.errorMessage).toMatch(/Sicherheitsgründen/i);
 
-      const interactiveRes = session.executeInteractiveSql(pragmaSql);
-      expect(interactiveRes.ok, `readOnly must block pragma_* in interactive SQL: ${pragmaSql}`).toBe(
+      const interactiveRes = session.executeInteractiveSql(blockedReadOnlySql);
+      expect(interactiveRes.ok, `readOnly must block in interactive SQL: ${blockedReadOnlySql}`).toBe(
         false,
       );
       expect(interactiveRes.error).toMatch(/Sicherheitsgründen/i);
@@ -353,10 +362,41 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
     expect(verifyCount.ok).toBe(true);
     expect(verifyCount.data).toEqual([["20"]]);
 
+    // port.close() is a no-op (per-connector closing lives in DatabaseConnector.java);
+    // session.dispose() deterministically closes the underlying DB!
     port.close?.();
-    const afterClose = port.executeStatement("SELECT COUNT(*) FROM nums");
-    expect(afterClose.ok).toBe(false);
-    expect(afterClose.errorMessage).toBe("Datenbankverbindung ist bereits geschlossen.");
+    expect(port.executeStatement("SELECT COUNT(*) FROM nums").ok).toBe(true);
+
+    session.dispose();
+    const afterDispose = port.executeStatement("SELECT COUNT(*) FROM nums");
+    expect(afterDispose.ok).toBe(false);
+    expect(afterDispose.errorMessage).toBe("Datenbankverbindung ist bereits geschlossen.");
+  });
+
+  it("stops stepping executeInteractiveSql immediately at maxRows + 1 on large cross-joins (#163)", async () => {
+    // 200 rows -> 4-way self cross-join would produce 1.6 billion rows if scanned to exhaustion!
+    const seedRows = Array.from({ length: 200 }, (_, i) => `(${i + 1})`).join(",");
+    const session = await BrowserSqliteSession.create({
+      schemaSql: "CREATE TABLE n (v INTEGER PRIMARY KEY);",
+      seedSql: `INSERT INTO n VALUES ${seedRows};`,
+    });
+    try {
+      const startedAt = performance.now();
+      const res = session.executeInteractiveSql(
+        "SELECT a.v, b.v, c.v, d.v FROM n a CROSS JOIN n b CROSS JOIN n c CROSS JOIN n d;",
+        { maxRows: 25 },
+      );
+      const elapsedMs = performance.now() - startedAt;
+
+      expect(res.ok).toBe(true);
+      expect(res.truncated).toBe(true);
+      expect(res.rows).toHaveLength(25);
+      expect(res.rowCount).toBe(25);
+      // Bounded stepping finishes in milliseconds instead of hanging on 1.6B rows
+      expect(elapsedMs).toBeLessThan(1_000);
+    } finally {
+      session.dispose();
+    }
   });
 
   it("classifies SELECT REPLACE(...) as read-only and CREATE TABLE ... ON DELETE CASCADE as DDL (#163)", async () => {
@@ -740,9 +780,7 @@ describe("Java Exec Worker Live SQLite Integration, JUnit Isolation & NRW-KLP St
     const started = startJavaDebugSession({
       source: example.source,
       uri: "ws:///Main.java",
-      databasePort: debugDbSession.createJavaDatabasePort({
-        closeUnderlyingOnPortClose: false,
-      }),
+      databasePort: debugDbSession.createJavaDatabasePort(),
       onDispose: disposeSpy,
     });
     expect(started.ok).toBe(true);

@@ -1290,7 +1290,7 @@ export function JavaWorkspaceView({
               return;
             }
             applyStartedDebugSession(
-              debugDbSession.createJavaDatabasePort({ closeUnderlyingOnPortClose: false }),
+              debugDbSession.createJavaDatabasePort(),
               () => debugDbSession.dispose(),
             );
           })

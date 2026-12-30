@@ -502,11 +502,9 @@ export function JavaDatabasePanel({
               ) : queryResult.columns.length > 0 ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                   <div style={{ fontSize: "12px", color: "var(--oide-fg-muted)" }}>
-                    {queryResult.rowCount}{" "}
-                    {queryResult.rowCount === 1 ? "Zeile" : "Zeilen"}
                     {queryResult.truncated
-                      ? ` (erste ${queryResult.rows.length} angezeigt)`
-                      : ""}
+                      ? `Mindestens ${queryResult.rows.length + 1} Zeilen (erste ${queryResult.rows.length} angezeigt)`
+                      : `${queryResult.rowCount} ${queryResult.rowCount === 1 ? "Zeile" : "Zeilen"}`}
                     {queryResult.changes !== undefined && queryResult.dml === true
                       ? ` · ${queryResult.changes} ${
                           queryResult.changes === 1 ? "Zeile" : "Zeilen"

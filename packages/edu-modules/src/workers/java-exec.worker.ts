@@ -468,9 +468,7 @@ export async function executeJavaRequestAsync(
         createJUnitDatabasePort: () => {
           const isolated = session.cloneInitial();
           return {
-            port: isolated.createJavaDatabasePort({
-              closeUnderlyingOnPortClose: false,
-            }),
+            port: isolated.createJavaDatabasePort(),
             dispose: () => isolated.dispose(),
           };
         },
@@ -498,7 +496,6 @@ export async function executeJavaRequestAsync(
 
     const statements: JavaDbStatementLogEntry[] = [];
     const databasePort = session.createJavaDatabasePort({
-      closeUnderlyingOnPortClose: false,
       onStatement: (entry) => {
         if (statements.length < MAX_LOGGED_DB_STATEMENTS) {
           statements.push(entry);

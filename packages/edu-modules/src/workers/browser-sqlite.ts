@@ -295,9 +295,17 @@ const FROM_CLAUSE_END_KEYWORDS: ReadonlySet<string> = new Set([
   "RETURNING",
 ]);
 
+const SUBQUERY_START_KEYWORDS: ReadonlySet<string> = new Set([
+  "SELECT",
+  "VALUES",
+  "WITH",
+]);
+
 /**
  * Collects all table/CTE names referenced in `FROM` / `JOIN` / comma-join table positions
- * inside a SQL token slice (ignoring column names in `SELECT`/`WHERE` expressions).
+ * inside a SQL token slice (including parenthesized table/join expressions like `FROM (c)`,
+ * `FROM ((c))`, `FROM (c JOIN t)`, and `FROM (t, c)`, while ignoring column names in
+ * `SELECT`/`WHERE` expressions).
  */
 function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<string> {
   const refs = new Set<string>();
@@ -307,8 +315,22 @@ function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<s
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
     if (tok.kind === "lparen") {
-      fromStack.push(false);
-      expectTable = false;
+      if (expectTable) {
+        const nextTok = tokens[i + 1];
+        const startsSubquery =
+          nextTok?.kind === "word" && SUBQUERY_START_KEYWORDS.has(nextTok.upper);
+        if (startsSubquery) {
+          fromStack.push(false);
+          expectTable = false;
+        } else {
+          // Parenthesized table or join expression (`FROM (c)`, `FROM ((c))`, `FROM (t, c)`, `FROM (c JOIN t)`).
+          fromStack.push(true);
+          expectTable = true;
+        }
+      } else {
+        fromStack.push(false);
+        expectTable = false;
+      }
       continue;
     }
     if (tok.kind === "rparen") {
@@ -637,13 +659,6 @@ export interface BrowserSqliteCheckpoint {
 export interface BrowserJavaPortOptions {
   readonly readOnlyAfterSeed?: boolean;
   readonly maxRows?: number;
-  /**
-   * When `false`, `DatabaseConnector.close()` does NOT close the underlying live session
-   * database (per-instance closed state is still enforced by `DatabaseConnector.java`),
-   * allowing subsequent UI inspection and ad-hoc Test-SQL queries on the mutated state.
-   * @default false
-   */
-  readonly closeUnderlyingOnPortClose?: boolean;
   readonly onStatement?: (entry: JavaDbStatementLogEntry) => void;
 }
 
@@ -810,8 +825,6 @@ export class BrowserSqliteSession {
       1,
       MAX_ALLOWED_JAVA_ROWS,
     );
-    const closeUnderlying = options.closeUnderlyingOnPortClose === true;
-    let portClosed = false;
 
     const record = (entry: JavaDbStatementLogEntry): void => {
       options.onStatement?.(entry);
@@ -819,7 +832,7 @@ export class BrowserSqliteSession {
 
     return {
       executeStatement: (sql: string): JavaQueryExecutionResult => {
-        if (portClosed || this.disposed) {
+        if (this.disposed) {
           const errorMessage = "Datenbankverbindung ist bereits geschlossen.";
           record({ sql: typeof sql === "string" ? sql : "", ok: false, errorMessage });
           return { ok: false, errorMessage };
@@ -920,16 +933,9 @@ export class BrowserSqliteSession {
       },
 
       close: (): void => {
-        if (closeUnderlying) {
-          if (portClosed) {
-            return;
-          }
-          portClosed = true;
-          this.dispose();
-        }
-        // When closeUnderlying is false (live workspace session), per-connector
-        // close state is enforced in `DatabaseConnector.java` while the session DB
-        // remains inspectable and queryable until Reset.
+        // Per-connector closed state is enforced in `DatabaseConnector.java`;
+        // the underlying session DB stays open for UI inspection/Test-SQL until
+        // explicitly released via `session.dispose()` (mirrors `java-sql-worker-entry.ts`).
       },
     };
   }
@@ -1039,31 +1045,33 @@ export class BrowserSqliteSession {
           }
         } else {
           const rows: (string | null)[][] = [];
-          let totalSeen = 0;
+          let truncated = false;
           while (stmt.step()) {
-            totalSeen += 1;
-            if (rows.length < maxRows) {
-              const rawRow = stmt.get();
-              const formatted: (string | null)[] = new Array<string | null>(columnNames.length);
-              for (let c = 0; c < columnNames.length; c += 1) {
-                formatted[c] = formatCellValue(rawRow[c] ?? null);
-              }
-              rows.push(formatted);
+            if (rows.length >= maxRows) {
+              // Stop immediately at maxRows + 1 so large cross-joins never spin the worker.
+              truncated = true;
+              break;
             }
+            const rawRow = stmt.get();
+            const formatted: (string | null)[] = new Array<string | null>(columnNames.length);
+            for (let c = 0; c < columnNames.length; c += 1) {
+              formatted[c] = formatCellValue(rawRow[c] ?? null);
+            }
+            rows.push(formatted);
           }
           if (validation.hasDml) {
             const changes = this.db.getRowsModified();
             hasNonQuery = true;
             hasDml = true;
-            totalChanges += changes > 0 ? changes : totalSeen;
-            if (changes > 0 || totalSeen > 0) {
+            totalChanges += changes > 0 ? changes : rows.length;
+            if (changes > 0 || rows.length > 0) {
               this.markMutated();
             }
           }
           lastColumns = columnNames;
           lastRows = rows;
-          lastRowCount = totalSeen;
-          lastTruncated = totalSeen > maxRows;
+          lastRowCount = rows.length;
+          lastTruncated = truncated;
         }
       } catch (err: unknown) {
         return {
