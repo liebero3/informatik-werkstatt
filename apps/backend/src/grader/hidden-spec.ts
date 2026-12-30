@@ -380,9 +380,12 @@ function readBlocks(all: ValuesOf): HiddenTestsByEngine["blocks"] | undefined {
   const forbidCollisions = all("forbidCollisions").includes(true);
   const hasGridVariants =
     gridMap !== undefined && Array.isArray(gridMap["variants"]) && gridMap["variants"].length > 0;
+  const evalVariants = all<boolean>("evaluateGridVariants");
   const evaluateGridVariants =
-    all("evaluateGridVariants").includes(true) ||
-    (hasGridVariants && (gridGoalRequired === true || forbidCollisions));
+    evalVariants.includes(true) ||
+    (!evalVariants.includes(false) &&
+      hasGridVariants &&
+      (gridGoalRequired === true || forbidCollisions));
   if (
     (gridGoalRequired === true || forbidCollisions || evaluateGridVariants) &&
     gridMap === undefined
@@ -391,7 +394,7 @@ function readBlocks(all: ValuesOf): HiddenTestsByEngine["blocks"] | undefined {
       "Zu „gridGoalRequired“, „forbidCollisions“ und „evaluateGridVariants“ gehört die Karte „gridMap“ im versteckten Test. Sonst zählt die Karte im Programm, und die können Lernende ändern.",
     );
   }
-  if (all("evaluateGridVariants").includes(true) && gridGoalRequired === false && !forbidCollisions) {
+  if (evalVariants.includes(true) && gridGoalRequired === false && !forbidCollisions) {
     throw new HiddenTestProblem(
       "„evaluateGridVariants“ mit „gridGoalRequired“ = false braucht zusätzlich „forbidCollisions“.",
     );

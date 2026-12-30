@@ -305,6 +305,16 @@ describe("Kl. 6 Blocks isomorphic policy engine (#152)", () => {
       ok: true,
       policy: normalizeBlocksPolicy(unsorted),
     });
+
+    // Lenient normalization drops unknown-only allowlists instead of locking out everything as [],
+    // while preserving explicit empty allowlists ([])
+    expect(normalizeBlocksPolicy({ allowedBlocks: ["future_block_v2"] })).toBeUndefined();
+    expect(normalizeBlocksPolicy({ allowedOperators: ["future_op_v2"] })).toBeUndefined();
+    expect(
+      normalizeBlocksPolicy({ maxBlocks: 6, allowedBlocks: ["future_block_v2"] }),
+    ).toEqual({ maxBlocks: 6 });
+    expect(normalizeBlocksPolicy({ allowedBlocks: [] })).toEqual({ allowedBlocks: [] });
+    expect(normalizeBlocksPolicy({ allowedOperators: [] })).toEqual({ allowedOperators: [] });
   });
 
   it("strictly validates blocksPolicy fail-closed (rejecting typos, bad types, unknown blocks/ops, no-op policies)", () => {

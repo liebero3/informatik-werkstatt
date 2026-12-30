@@ -448,19 +448,6 @@ function BlocksEditor({
             setPreviewMapId(null);
           }}
         />
-      ) : previewMapEntry !== null ? (
-        <div class="oide-blk-variants oide-blk-variants--compact" role="status">
-          <span>
-            Vorschau: <strong>{previewMapEntry.title}</strong>
-          </span>
-          <button
-            type="button"
-            class="oide-btn oide-btn--compact"
-            onClick={() => setPreviewMapId(null)}
-          >
-            Zur Hauptkarte
-          </button>
-        </div>
       ) : null;
     return [
       {
@@ -504,7 +491,6 @@ function BlocksEditor({
     handleSelectPreviewMap,
     handleStageAnchor,
     highlightedBlockId,
-    previewMapEntry,
     previewMapId,
     revealBlock,
     stagePackets,
@@ -632,9 +618,22 @@ function BlocksEditor({
           />
           {!paletteOpen && editor.recentItems.length > 0 ? (
             <div class="oide-blk-recent" role="group" aria-label="Zuletzt benutzte Bausteine">
-              {editor.recentItems.map((item) => (
-                <PaletteButton key={item.labelDe} item={item} onInsert={editor.insertItem} />
-              ))}
+              {editor.recentItems.map((item) => {
+                const entry = paletteEntries.find((e) => e.item.labelDe === item.labelDe);
+                return (
+                  <PaletteButton
+                    key={item.labelDe}
+                    item={entry?.item ?? item}
+                    remainingQuota={entry?.remainingQuota ?? null}
+                    disabled={entry?.disabled ?? false}
+                    {...(entry?.disabledReasonDe !== undefined
+                      ? { disabledReasonDe: entry.disabledReasonDe }
+                      : {})}
+                    isExtraBlock={entry?.isExtraBlock ?? false}
+                    onInsert={editor.insertItem}
+                  />
+                );
+              })}
             </div>
           ) : null}
         </div>

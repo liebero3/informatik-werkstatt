@@ -12,6 +12,7 @@ import {
   type BlockPart,
 } from "./block-registry.js";
 import { ExprSlot } from "./ExprSlot.js";
+import { containsLockedBlock } from "./operations.js";
 import {
   findBlockPath,
   getBlockBranches,
@@ -142,7 +143,7 @@ function BlockRow({
   const [first, ...rest] = describeBlock(block).parts;
   const isPaused = block.disabled === true;
   const isLocked = block.locked === true;
-  const canDrag = onGripPointerDown !== undefined && !isLocked;
+  const canDrag = onGripPointerDown !== undefined && !containsLockedBlock(block);
   const name = (
     <>
       {!canDrag ? <BlockIcon kind={block.kind} /> : null}

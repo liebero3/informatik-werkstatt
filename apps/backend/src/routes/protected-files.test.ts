@@ -1565,6 +1565,44 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       }
     });
 
+    it("respects explicit evaluateGridVariants: false even when gridMap defines variants", async () => {
+      const mapWithFailingVariant = {
+        ...maze(1),
+        variants: [
+          {
+            id: "v-long",
+            title: "LangerGeheimGang",
+            hidden: true,
+            cols: 4,
+            rows: 1,
+            cells: ["S..G"],
+            actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+          },
+        ],
+      };
+
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: mazeProgram(1, 1) },
+          {
+            path: "x.json",
+            content: JSON.stringify({
+              gridMap: mapWithFailingVariant,
+              gridGoalRequired: true,
+              evaluateGridVariants: false,
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks", slug: "kl6-blocks/grid-variants-disabled" },
+      );
+
+      const ws = await open(student, id);
+      const res = await grade(student, ws.id);
+      expect(res.passed).toBe(true);
+      expect(res.tests.filter((t) => t.hidden)).toHaveLength(1);
+    });
+
     it("redacts hidden blocksPolicy alongside other expectations and never weakens assignment blocksPolicy", async () => {
       const twoMovesAndSay = JSON.stringify({
         schema: "oide.blocks.v1",

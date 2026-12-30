@@ -107,7 +107,8 @@ export function useBlockDrag({ paneRef, source, isEnabled, onDrop }: UseBlockDra
         event.button !== 0 ||
         pane === null ||
         block === null ||
-        block.getAttribute?.("data-locked") === "true"
+        block.getAttribute?.("data-locked") === "true" ||
+        block.querySelector?.('[data-locked="true"]') != null
       ) {
         return;
       }

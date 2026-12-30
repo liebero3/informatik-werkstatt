@@ -176,6 +176,50 @@ describe("BlockTreeView", () => {
     ).toBe(true);
   });
 
+  it("omits drag grip on an unlocked container that contains a locked child block", () => {
+    const doc: BlockProgramDocument = {
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "outer-free",
+              kind: "repeat",
+              times: { kind: "number", value: 4 },
+              body: [
+                {
+                  id: "inner-locked",
+                  kind: "turtle_forward",
+                  steps: { kind: "number", value: 50 },
+                  locked: true,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const nodes = draw({
+      doc,
+      onSelectBlock: () => {},
+      onSelectInsertionPoint: () => {},
+      onUpdateBlock: () => {},
+      onGripPointerDown: () => {},
+    });
+
+    // Neither the unlocked outer container (contains a locked child) nor the locked child has a drag grip
+    expect(nodes.filter((n) => n.attributes.get("class") === "oide-blk-grip")).toHaveLength(0);
+    // Outer repeat itself is NOT marked directly locked, so its own times slot stays editable
+    const outerNode = nodes.find((n) => n.attributes.get("data-block-id") === "outer-free");
+    expect(outerNode?.attributes.get("data-locked")).toBe("false");
+    const inputs = nodes.filter((n) => n.localName === "input");
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.attributes.get("aria-label")).toBe("Wiederholungen");
+  });
+
   it("watches the insertion mark as soon as a frozen program is unlocked, and no longer after", async () => {
     const observed: unknown[] = [];
     let running = 0;

@@ -1235,12 +1235,6 @@
     font-size: 0.88rem;
   }
 
-  .oide-blk-variants--compact {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-  }
-
   .oide-blk-variants-head {
     display: flex;
     align-items: center;

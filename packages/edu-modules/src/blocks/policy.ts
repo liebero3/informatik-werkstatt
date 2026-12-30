@@ -268,20 +268,16 @@ export type ValidateBlocksPolicyResult =
   | { readonly ok: true; readonly policy: BlocksPolicyConfig }
   | { readonly ok: false; readonly reasonDe: string };
 
-/**
- * Strict, fail-closed validator for `BlocksPolicyConfig` (used by hidden tests & `oide verify`).
- * Rejects typos in `toolboxProfile`, unknown block kinds or operators, invalid number/boolean
- * field types, negative quotas, and unknown keys (unless `allowUnknownKeys: true`).
- */
-export function validateBlocksPolicyConfig(
+function parseBlocksPolicy(
   raw: unknown,
-  options: { readonly allowUnknownKeys?: boolean } = {},
+  options: { readonly strict: boolean; readonly allowUnknownKeys: boolean },
 ): ValidateBlocksPolicyResult {
+  const { strict, allowUnknownKeys } = options;
   if (!isPlainObject(raw)) {
     return { ok: false, reasonDe: "blocksPolicy muss ein JSON-Objekt sein." };
   }
 
-  if (options.allowUnknownKeys !== true) {
+  if (strict && !allowUnknownKeys) {
     for (const key of Object.keys(raw)) {
       if (!POLICY_KEYS.has(key)) {
         return {
@@ -304,132 +300,166 @@ export function validateBlocksPolicyConfig(
   } = {};
 
   if (Object.hasOwn(raw, "toolboxProfile") && raw["toolboxProfile"] !== undefined) {
-    const profile = raw["toolboxProfile"];
-    if (!isKnownToolboxProfile(profile)) {
+    const rawProfile = raw["toolboxProfile"];
+    const profile = !strict && typeof rawProfile === "string" ? rawProfile.trim() : rawProfile;
+    if (isKnownToolboxProfile(profile)) {
+      out.toolboxProfile = profile;
+    } else if (strict) {
       return {
         ok: false,
-        reasonDe: `Unbekanntes toolboxProfile „${String(raw["toolboxProfile"])}“. Erlaubt sind: ${Object.keys(BLOCKS_TOOLBOX_PRESETS).join(", ")}.`,
+        reasonDe: `Unbekanntes toolboxProfile „${String(rawProfile)}“. Erlaubt sind: ${Object.keys(BLOCKS_TOOLBOX_PRESETS).join(", ")}.`,
       };
     }
-    out.toolboxProfile = profile;
   }
 
   if (Object.hasOwn(raw, "maxBlocks") && raw["maxBlocks"] !== undefined) {
     const maxBlocks = raw["maxBlocks"];
     if (
-      typeof maxBlocks !== "number" ||
-      !Number.isInteger(maxBlocks) ||
-      maxBlocks < 1 ||
-      maxBlocks > MAX_POLICY_BLOCKS
+      typeof maxBlocks === "number" &&
+      Number.isInteger(maxBlocks) &&
+      maxBlocks >= 1 &&
+      maxBlocks <= MAX_POLICY_BLOCKS
     ) {
+      out.maxBlocks = maxBlocks;
+    } else if (strict) {
       return {
         ok: false,
         reasonDe: `maxBlocks muss eine ganze Zahl zwischen 1 und ${MAX_POLICY_BLOCKS} sein.`,
       };
     }
-    out.maxBlocks = maxBlocks;
   }
 
   if (Object.hasOwn(raw, "allowedBlocks") && raw["allowedBlocks"] !== undefined) {
     const allowedBlocks = raw["allowedBlocks"];
     if (!Array.isArray(allowedBlocks)) {
-      return { ok: false, reasonDe: "allowedBlocks muss eine Liste von Blockarten sein." };
-    }
-    const cleaned: string[] = [];
-    for (const entry of allowedBlocks) {
-      if (!isKnownBlockKind(entry)) {
-        return {
-          ok: false,
-          reasonDe: `Unbekannte Blockart „${String(entry)}“ in allowedBlocks.`,
-        };
+      if (strict) {
+        return { ok: false, reasonDe: "allowedBlocks muss eine Liste von Blockarten sein." };
       }
-      if (!cleaned.includes(entry)) {
-        cleaned.push(entry);
+    } else {
+      const cleaned: string[] = [];
+      for (const entry of allowedBlocks) {
+        const candidate = !strict && typeof entry === "string" ? entry.trim() : entry;
+        if (isKnownBlockKind(candidate)) {
+          if (!cleaned.includes(candidate)) {
+            cleaned.push(candidate);
+          }
+        } else if (strict) {
+          return {
+            ok: false,
+            reasonDe: `Unbekannte Blockart „${String(entry)}“ in allowedBlocks.`,
+          };
+        }
+      }
+      cleaned.sort();
+      // Lenient mode: never turn a non-empty list of only unknown future block kinds into [].
+      if (allowedBlocks.length === 0 || cleaned.length > 0) {
+        out.allowedBlocks = cleaned;
       }
     }
-    cleaned.sort();
-    out.allowedBlocks = cleaned;
   }
 
   if (Object.hasOwn(raw, "allowedOperators") && raw["allowedOperators"] !== undefined) {
     const allowedOperators = raw["allowedOperators"];
     if (!Array.isArray(allowedOperators)) {
-      return { ok: false, reasonDe: "allowedOperators muss eine Liste von Operatoren sein." };
-    }
-    const cleaned: string[] = [];
-    for (const entry of allowedOperators) {
-      if (!isKnownBlockOperator(entry)) {
-        return {
-          ok: false,
-          reasonDe: `Unbekannter Operator „${String(entry)}“ in allowedOperators.`,
-        };
+      if (strict) {
+        return { ok: false, reasonDe: "allowedOperators muss eine Liste von Operatoren sein." };
       }
-      if (!cleaned.includes(entry)) {
-        cleaned.push(entry);
+    } else {
+      const cleaned: string[] = [];
+      for (const entry of allowedOperators) {
+        const candidate = !strict && typeof entry === "string" ? entry.trim() : entry;
+        if (isKnownBlockOperator(candidate)) {
+          if (!cleaned.includes(candidate)) {
+            cleaned.push(candidate);
+          }
+        } else if (strict) {
+          return {
+            ok: false,
+            reasonDe: `Unbekannter Operator „${String(entry)}“ in allowedOperators.`,
+          };
+        }
+      }
+      cleaned.sort();
+      // Lenient mode: never turn a non-empty list of only unknown future operators into [].
+      if (allowedOperators.length === 0 || cleaned.length > 0) {
+        out.allowedOperators = cleaned;
       }
     }
-    cleaned.sort();
-    out.allowedOperators = cleaned;
   }
 
   if (Object.hasOwn(raw, "allowVariables") && raw["allowVariables"] !== undefined) {
-    if (typeof raw["allowVariables"] !== "boolean") {
+    if (typeof raw["allowVariables"] === "boolean") {
+      out.allowVariables = raw["allowVariables"];
+    } else if (strict) {
       return { ok: false, reasonDe: "allowVariables muss true oder false sein." };
     }
-    out.allowVariables = raw["allowVariables"];
   }
 
   if (Object.hasOwn(raw, "allowProcedures") && raw["allowProcedures"] !== undefined) {
     if (
-      typeof raw["allowProcedures"] !== "string" ||
-      !VALID_PROCEDURE_MODES.has(raw["allowProcedures"])
+      typeof raw["allowProcedures"] === "string" &&
+      VALID_PROCEDURE_MODES.has(raw["allowProcedures"])
     ) {
+      out.allowProcedures = raw["allowProcedures"] as BlocksProcedureMode;
+    } else if (strict) {
       return {
         ok: false,
         reasonDe: "allowProcedures muss „none“, „simple“ oder „params“ sein.",
       };
     }
-    out.allowProcedures = raw["allowProcedures"] as BlocksProcedureMode;
   }
 
   if (Object.hasOwn(raw, "blockQuotas") && raw["blockQuotas"] !== undefined) {
     const rawQuotas = raw["blockQuotas"];
     if (!isPlainObject(rawQuotas)) {
-      return { ok: false, reasonDe: "blockQuotas muss ein Objekt aus Blockart und Anzahl sein." };
-    }
-    const quotas: Record<string, number> = {};
-    for (const key of Object.keys(rawQuotas).sort()) {
-      const value = rawQuotas[key];
-      if (!isKnownBlockKind(key)) {
-        return {
-          ok: false,
-          reasonDe: `Unbekannte Blockart „${key}“ in blockQuotas.`,
-        };
+      if (strict) {
+        return { ok: false, reasonDe: "blockQuotas muss ein Objekt aus Blockart und Anzahl sein." };
       }
-      if (
-        typeof value !== "number" ||
-        !Number.isInteger(value) ||
-        value < 0 ||
-        value > MAX_POLICY_BLOCKS
-      ) {
-        return {
-          ok: false,
-          reasonDe: `Kontingent für „${key}“ muss eine ganze Zahl zwischen 0 und ${MAX_POLICY_BLOCKS} sein.`,
-        };
+    } else {
+      const validQuotas: Array<[string, number]> = [];
+      for (const key of Object.keys(rawQuotas).sort()) {
+        const kind = strict ? key : key.trim();
+        const value = rawQuotas[key];
+        if (!isKnownBlockKind(kind)) {
+          if (strict) {
+            return {
+              ok: false,
+              reasonDe: `Unbekannte Blockart „${key}“ in blockQuotas.`,
+            };
+          }
+          continue;
+        }
+        if (
+          typeof value !== "number" ||
+          !Number.isInteger(value) ||
+          value < 0 ||
+          value > MAX_POLICY_BLOCKS
+        ) {
+          if (strict) {
+            return {
+              ok: false,
+              reasonDe: `Kontingent für „${key}“ muss eine ganze Zahl zwischen 0 und ${MAX_POLICY_BLOCKS} sein.`,
+            };
+          }
+          continue;
+        }
+        validQuotas.push([kind, value]);
       }
-      quotas[key] = value;
+      if (validQuotas.length > 0) {
+        validQuotas.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        out.blockQuotas = Object.fromEntries(validQuotas);
+      } else if (strict) {
+        return { ok: false, reasonDe: "blockQuotas darf nicht leer sein." };
+      }
     }
-    if (Object.keys(quotas).length === 0) {
-      return { ok: false, reasonDe: "blockQuotas darf nicht leer sein." };
-    }
-    out.blockQuotas = quotas;
   }
 
   if (Object.hasOwn(raw, "allowExtraBlocksToggle") && raw["allowExtraBlocksToggle"] !== undefined) {
-    if (typeof raw["allowExtraBlocksToggle"] !== "boolean") {
+    if (typeof raw["allowExtraBlocksToggle"] === "boolean") {
+      out.allowExtraBlocksToggle = raw["allowExtraBlocksToggle"];
+    } else if (strict) {
       return { ok: false, reasonDe: "allowExtraBlocksToggle muss true oder false sein." };
     }
-    out.allowExtraBlocksToggle = raw["allowExtraBlocksToggle"];
   }
 
   if (Object.keys(out).length === 0) {
@@ -440,95 +470,28 @@ export function validateBlocksPolicyConfig(
 }
 
 /**
+ * Strict, fail-closed validator for `BlocksPolicyConfig` (used by hidden tests & `oide verify`).
+ * Rejects typos in `toolboxProfile`, unknown block kinds or operators, invalid number/boolean
+ * field types, negative quotas, and unknown keys (unless `allowUnknownKeys: true`).
+ */
+export function validateBlocksPolicyConfig(
+  raw: unknown,
+  options: { readonly allowUnknownKeys?: boolean } = {},
+): ValidateBlocksPolicyResult {
+  return parseBlocksPolicy(raw, {
+    strict: true,
+    allowUnknownKeys: options.allowUnknownKeys === true,
+  });
+}
+
+/**
  * Safely parses and normalizes a lenient policy object (e.g. from `config_json` or `doc.meta`).
  * Drops unrecognized or invalid values so older documents always stay readable; for strict
  * fail-closed validation (hidden tests / `oide verify`), use `validateBlocksPolicyConfig`.
  */
 export function normalizeBlocksPolicy(raw: unknown): BlocksPolicyConfig | undefined {
-  if (!isPlainObject(raw)) {
-    return undefined;
-  }
-
-  const out: {
-    toolboxProfile?: BlocksToolboxProfile;
-    maxBlocks?: number;
-    allowedBlocks?: string[];
-    allowedOperators?: string[];
-    allowVariables?: boolean;
-    allowProcedures?: BlocksProcedureMode;
-    blockQuotas?: Record<string, number>;
-    allowExtraBlocksToggle?: boolean;
-  } = {};
-
-  if (typeof raw["toolboxProfile"] === "string") {
-    const trimmed = raw["toolboxProfile"].trim();
-    if (isKnownToolboxProfile(trimmed)) {
-      out.toolboxProfile = trimmed;
-    }
-  }
-  if (
-    typeof raw["maxBlocks"] === "number" &&
-    Number.isInteger(raw["maxBlocks"]) &&
-    raw["maxBlocks"] >= 1 &&
-    raw["maxBlocks"] <= MAX_POLICY_BLOCKS
-  ) {
-    out.maxBlocks = raw["maxBlocks"];
-  }
-  if (Array.isArray(raw["allowedBlocks"])) {
-    const cleaned = [
-      ...new Set(
-        raw["allowedBlocks"]
-          .filter((entry): entry is string => typeof entry === "string")
-          .map((entry) => entry.trim())
-          .filter(isKnownBlockKind),
-      ),
-    ].sort();
-    out.allowedBlocks = cleaned;
-  }
-  if (Array.isArray(raw["allowedOperators"])) {
-    const cleaned = [
-      ...new Set(
-        raw["allowedOperators"]
-          .filter((entry): entry is string => typeof entry === "string")
-          .map((entry) => entry.trim())
-          .filter(isKnownBlockOperator),
-      ),
-    ].sort();
-    out.allowedOperators = cleaned;
-  }
-  if (typeof raw["allowVariables"] === "boolean") {
-    out.allowVariables = raw["allowVariables"];
-  }
-  if (
-    typeof raw["allowProcedures"] === "string" &&
-    VALID_PROCEDURE_MODES.has(raw["allowProcedures"])
-  ) {
-    out.allowProcedures = raw["allowProcedures"] as BlocksProcedureMode;
-  }
-  if (isPlainObject(raw["blockQuotas"])) {
-    const quotas: Record<string, number> = {};
-    for (const key of Object.keys(raw["blockQuotas"]).sort()) {
-      const trimmed = key.trim();
-      const value = raw["blockQuotas"][key];
-      if (
-        isKnownBlockKind(trimmed) &&
-        typeof value === "number" &&
-        Number.isInteger(value) &&
-        value >= 0 &&
-        value <= MAX_POLICY_BLOCKS
-      ) {
-        quotas[trimmed] = value;
-      }
-    }
-    if (Object.keys(quotas).length > 0) {
-      out.blockQuotas = quotas;
-    }
-  }
-  if (typeof raw["allowExtraBlocksToggle"] === "boolean") {
-    out.allowExtraBlocksToggle = raw["allowExtraBlocksToggle"];
-  }
-
-  return Object.keys(out).length > 0 ? out : undefined;
+  const result = parseBlocksPolicy(raw, { strict: false, allowUnknownKeys: true });
+  return result.ok ? result.policy : undefined;
 }
 
 export interface ResolvedBlocksPolicy {
