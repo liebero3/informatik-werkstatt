@@ -7,17 +7,20 @@ import type {
 } from "@oide/contracts";
 import { getDefaultWorkshopSpec } from "@oide/edu-modules/meta";
 import {
+  classifyFollowUpLevelFile,
   executeBlocksFollowUpHandoff,
   filterRemainingFollowUpUnsaved,
   findEditablePythonEntryFile,
   findPythonContinueFromAssignment,
-  formatBlocksFollowUpFallbackWarningDe,
+  formatBlocksFollowUpFallbackNoticeDe,
+  formatBlocksFollowUpFallbackReasonDe,
   isFollowUpEntryFileAlreadyEdited,
   isFollowUpWorkspaceAlreadyEdited,
   isFreeWorkshopDraftDirty,
   prepareBlocksPythonDraft,
   prepareParsonsJavaDraft,
   resolveActiveCourseAssignments,
+  resolveFollowUpCourse,
   resolveNonCollidingJavaFileName,
   resolvePendingBlocksPythonHandoffAction,
   shouldShowBlocksReturnBanner,
@@ -589,17 +592,52 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
     expect(writeRoSpy).toHaveBeenCalledWith("ws-ro-level", editablePy, undefined, bundle.mainPy, levelJson);
   });
 
-  it("formats honest fallback warnings for all follow-up failure reasons (R3-1)", () => {
+  it("formats stage-accurate fallback notices (prompt vs cancelled vs opened) and detects missing course (R5-1 & R5-3)", () => {
     for (const reason of [
       "open_failed",
       "frozen",
       "network_error",
       "no_editable_python_file",
+      "course_unavailable",
     ] as const) {
-      const msg = formatBlocksFollowUpFallbackWarningDe("Labyrinth (Python)", reason);
-      expect(msg).toContain("Labyrinth (Python)");
-      expect(msg).toContain("freier Python-Entwurf");
+      const baseReason = formatBlocksFollowUpFallbackReasonDe("Labyrinth (Python)", reason);
+      expect(baseReason).toContain("Labyrinth (Python)");
+      expect(baseReason).not.toContain("wurde stattdessen");
+
+      const promptMsg = formatBlocksFollowUpFallbackNoticeDe(baseReason, "prompt");
+      expect(promptMsg).toContain("kannst dein Programm stattdessen");
+      expect(promptMsg).not.toContain("wurde stattdessen");
+
+      const cancelledMsg = formatBlocksFollowUpFallbackNoticeDe(baseReason, "cancelled");
+      expect(cancelledMsg).toContain("Übergabe abgebrochen");
+      expect(cancelledMsg).not.toContain("wurde stattdessen");
+
+      const openedMsg = formatBlocksFollowUpFallbackNoticeDe(baseReason, "opened_free_draft");
+      expect(openedMsg).toContain("wurde stattdessen als freier Python-Entwurf geöffnet");
     }
+
+    // Missing course in `courses` must return an explicit fallback reason instead of silent fallback (R5-1)
+    const missingCourse = resolveFollowUpCourse([], {
+      courseId: "c-missing",
+      title: "Labyrinth (Python)",
+    });
+    expect(missingCourse.ok).toBe(false);
+    if (!missingCourse.ok) {
+      expect(missingCourse.fallbackReasonDe).toContain("Labyrinth (Python)");
+      expect(missingCourse.fallbackReasonDe).toContain("Kurs");
+    }
+    const existingCourse: CourseSummary = {
+      id: "c-1",
+      slug: "kl7-inf",
+      title: "Informatik 7",
+      schoolYear: "2026/27",
+      role: "student",
+      archived: false,
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    expect(
+      resolveFollowUpCourse([existingCourse], { courseId: "c-1", title: "Labyrinth (Python)" }),
+    ).toEqual({ ok: true, course: existingCourse });
   });
 
   it("detects offline dirtyJournal edits at version 1 and preserves unrelated unsaved files in follow-up handoff (R3-2)", async () => {
@@ -842,5 +880,110 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
     expect(
       isFollowUpWorkspaceAlreadyEdited([entryPy, readOnlyLevel], entryPy, bundle, []),
     ).toBe(false);
+
+    // Case 4: hiddenFromStudents level.grid.json is classified consistently and never overwritten (R5-2)
+    const hiddenLevel: WorkspaceFile = { ...editedServerLevel, hiddenFromStudents: true };
+    expect(classifyFollowUpLevelFile([entryPy, hiddenLevel])).toEqual({
+      kind: "hidden",
+      file: hiddenLevel,
+    });
+    expect(
+      isFollowUpWorkspaceAlreadyEdited([entryPy, hiddenLevel], entryPy, bundle, []),
+    ).toBe(false);
+  });
+
+  it("never overwrites or recreates a hiddenFromStudents level.grid.json in executeBlocksFollowUpHandoff (R5-2)", async () => {
+    const editablePy: WorkspaceFile = {
+      id: "f-py",
+      path: "main.py",
+      content: "# starter\n",
+      version: 1,
+      contentSha256: "a".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    const hiddenLevel: WorkspaceFile = {
+      id: "f-hidden-level",
+      path: "level.grid.json",
+      content: '{"schema":"oide.gridworld.v1","cols":3,"rows":3}\n',
+      version: 1,
+      contentSha256: "d".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+      hiddenFromStudents: true,
+    };
+    const levelJson = '{"schema":"oide.gridworld.v1","cols":5,"rows":5}\n';
+    const mainPy = 'from werkstatt import GridWorld\nworld = GridWorld.load("level.grid.json")\n';
+
+    const createSpy = vi.fn(async () => undefined);
+    const writeSpy = vi.fn();
+    const returnCtxSpy = vi.fn();
+    const res = await executeBlocksFollowUpHandoff({
+      bundle: {
+        entryFilePath: "main.py",
+        mainPy,
+        dataFiles: { "level.grid.json": levelJson },
+        files: [
+          { path: "main.py", content: mainPy },
+          { path: "level.grid.json", content: levelJson },
+        ],
+        titleDe: "Labyrinth",
+        mode: "grid",
+        isExact: true,
+        warnings: [],
+      },
+      followUp: {
+        id: "a-py",
+        courseId: "c-1",
+        slug: "kl7-bridge/labyrinth-python",
+        title: "Labyrinth (Python)",
+        moduleKind: "python",
+        preset: "practice",
+        continueFromSlug: "kl7-bridge/labyrinth-bloecke",
+        visibility: "visible",
+      },
+      course: {
+        id: "c-1",
+        slug: "kl7-inf",
+        title: "Informatik 7",
+        schoolYear: "2026/27",
+        role: "student",
+        archived: false,
+        updatedAt: "2026-12-30T07:00:00.000Z",
+      },
+      openedWorkspace: {
+        id: "ws-hidden-level",
+        courseId: "c-1",
+        assignmentId: "a-py",
+        title: "Labyrinth (Python)",
+        moduleKind: "python",
+        preset: "practice",
+        frozen: false,
+        showcaseOptOut: false,
+        updatedAt: "2026-12-30T07:00:00.000Z",
+        files: [editablePy, hiddenLevel],
+      },
+      returnRoute: { kind: "assignment", courseSlug: "kl7-inf", assignmentSlug: "kl7-bridge/labyrinth-bloecke" },
+      returnTitle: "Labyrinth (Blöcke)",
+      isStillCurrent: () => true,
+      createLevelFile: createSpy,
+      onAppliedRouteKey: vi.fn(),
+      onLoadedWorkspace: vi.fn(),
+      onSetReturnContext: returnCtxSpy,
+      onWriteTransferredFiles: writeSpy,
+      onFlushWorkspace: vi.fn(async () => ({ ok: true })),
+      onShowRoute: vi.fn(),
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.warningDe).toContain("versteckte");
+    }
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(writeSpy).toHaveBeenCalledWith("ws-hidden-level", editablePy, undefined, mainPy, levelJson);
+    expect(returnCtxSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetWorkspaceId: "ws-hidden-level",
+        warningDe: expect.stringContaining("versteckte"),
+      }),
+    );
   });
 });
