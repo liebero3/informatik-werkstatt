@@ -1516,15 +1516,20 @@ export function HomeStartView({
                       }}
                     >
                       <span style={{ color: "var(--oide-fg-muted)" }}>
-                        In „{selectedCourse?.title ?? "diesem Kurs"}“ sind aktuell noch keine Aufgaben veröffentlicht. Du kannst einen anderen Kurs wählen oder unten frei üben.
+                        In „{selectedCourse?.title ?? "diesem Kurs"}“ sind aktuell noch keine Aufgaben veröffentlicht.{" "}
+                        {hidePractice
+                          ? "Du kannst einen anderen Kurs wählen."
+                          : "Du kannst einen anderen Kurs wählen oder unten frei üben."}
                       </span>
-                      <button
-                        type="button"
-                        class="oide-btn oide-btn--compact"
-                        onClick={onOpenPractice}
-                      >
-                        Übung öffnen
-                      </button>
+                      {!hidePractice ? (
+                        <button
+                          type="button"
+                          class="oide-btn oide-btn--compact"
+                          onClick={onOpenPractice}
+                        >
+                          Übung öffnen
+                        </button>
+                      ) : null}
                     </div>
                   ) : filteredAssignments.length === 0 ? (
                     <div

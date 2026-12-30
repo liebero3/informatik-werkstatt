@@ -1,4 +1,9 @@
-import { normalizeAllowedModules, type ModuleKind } from "@oide/contracts";
+import {
+  ALL_MODULE_KINDS,
+  isModuleKind,
+  normalizeAllowedModules,
+  type ModuleKind,
+} from "@oide/contracts";
 
 export type CollabQueryHint = "help" | "join";
 
@@ -26,17 +31,7 @@ export type IdeRoute =
       readonly assignmentSlug: string;
     };
 
-export const WORKSHOP_MODULE_KINDS: readonly ModuleKind[] = [
-  "java",
-  "python",
-  "sql",
-  "blocks",
-  "web",
-  "automata",
-  "struktogramm",
-] as const;
-
-const WORKSHOP_MODULE_SET: ReadonlySet<string> = new Set(WORKSHOP_MODULE_KINDS);
+export const WORKSHOP_MODULE_KINDS: readonly ModuleKind[] = ALL_MODULE_KINDS;
 
 /**
  * Query parameters used by OIDC and LTI login/launch handoffs that must never
@@ -58,7 +53,7 @@ const WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
  * Type guard checking whether a string is one of the seven supported workshop module kinds.
  */
 export function isWorkshopModuleKind(value: string): value is ModuleKind {
-  return WORKSHOP_MODULE_SET.has(value);
+  return isModuleKind(value);
 }
 
 /**

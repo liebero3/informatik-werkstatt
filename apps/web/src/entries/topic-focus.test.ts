@@ -20,6 +20,7 @@ import {
   isModuleAllowedInFocus,
   resolveInitialWorkshopKind,
   resolvePracticeModuleKind,
+  resolveSessionFocusForLoadedWorkspace,
   resolveTopicFocus,
   type SessionTopicFocus,
 } from "./topic-focus.js";
@@ -74,6 +75,30 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(focusFreeWsAfterDirectLink.active).toBe(false);
     expect(focusFreeWsAfterDirectLink.source).toBe("none");
     expect(focusFreeWsAfterDirectLink.showSidebarQuickstart).toBe(true);
+
+    // Full transition: direct-link SQL -> free saved workspace clears sessionFocus ->
+    // switching to another free workshop (/app/werkstatt/web) must NOT inherit stale SQL focus.
+    const initialDirectLink = extractDirectLinkFocus({
+      kind: "workshop",
+      moduleKind: "sql",
+      focus: true,
+    });
+    expect(initialDirectLink?.source).toBe("direct_link");
+    const clearedSession = resolveSessionFocusForLoadedWorkspace({
+      moduleKind: "python",
+    });
+    expect(clearedSession).toBeNull();
+    const afterSwitchingToWeb = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: { kind: "workshop", moduleKind: "web" },
+      sessionFocus: clearedSession,
+    });
+    expect(afterSwitchingToWeb.active).toBe(false);
+    expect(afterSwitchingToWeb.source).toBe("none");
+    expect(afterSwitchingToWeb.showSidebarQuickstart).toBe(true);
+    expect(filterSidebarWorkshops(ALL_WORKSHOP_ITEMS, afterSwitchingToWeb)).toHaveLength(7);
   });
 
   it("defaults every course assignment to its own workshop only WITHOUT triggering exam lockdown", () => {
@@ -234,6 +259,16 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
     expect(examOverDirectLink.allowedModules).toEqual(["java"]);
     expect(examOverDirectLink.commandPaletteWorkshopModules).toEqual([]);
     expect(examOverDirectLink.homeWorkshopModules).toEqual([]);
+    expect(formatTopicFocusBlockedNoticeDe(examOverDirectLink, "sql")).toContain("dieser Klausur");
+    const examWithoutPrimary = resolveTopicFocus({
+      examMode: true,
+      navigationLocked: true,
+      activeWorkspace: null,
+      route: { kind: "home" },
+    });
+    expect(formatTopicFocusBlockedNoticeDe(examWithoutPrimary, "python")).toContain(
+      "dieser Klausur",
+    );
   });
 
   it("preserves ?focus=1 across internal navigation and blocks disallowed workshop URL attempts calmly", () => {
@@ -441,5 +476,64 @@ describe("topic-focus resolution & distraction-free UI (#162)", () => {
       expect(toBlocks.fallbackRoute).toEqual(assignRoute);
       expect(formatTopicFocusBlockedNoticeDe(assignFocus, "blocks")).toContain("dieser Aufgabe");
     }
+
+    // Switching from a Java+SQL course assignment into the allowed secondary SQL workshop
+    // preserves `source: "assignment"` so Startseite stays `/app` and notices say "dieser Aufgabe".
+    const javaSqlSession = resolveSessionFocusForLoadedWorkspace({
+      moduleKind: "java",
+      assignmentId: "43",
+      allowedModules: ["java", "sql"],
+    });
+    expect(javaSqlSession).toEqual({
+      source: "assignment",
+      primaryModule: "java",
+      allowedModules: ["java", "sql"],
+    });
+    const secondarySqlRoute: IdeRoute = {
+      kind: "workshop",
+      moduleKind: "sql",
+      focus: true,
+      allowedModules: ["sql", "java"],
+    };
+    const inSecondarySql = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: secondarySqlRoute,
+      sessionFocus: javaSqlSession,
+    });
+    expect(inSecondarySql.source).toBe("assignment");
+    const homeFromSecondarySql = evaluateFocusedRouteNavigation(
+      { kind: "home" },
+      inSecondarySql,
+      secondarySqlRoute,
+    );
+    expect(homeFromSecondarySql).toEqual({ allowed: true, route: { kind: "home" } });
+    if (homeFromSecondarySql.allowed) {
+      expect(formatIdeRoute(homeFromSecondarySql.route)).toBe("/app");
+    }
+    const pythonFromSecondarySql = evaluateFocusedRouteNavigation(
+      { kind: "workshop", moduleKind: "python" },
+      inSecondarySql,
+      secondarySqlRoute,
+    );
+    expect(pythonFromSecondarySql.allowed).toBe(false);
+    if (!pythonFromSecondarySql.allowed) {
+      expect(pythonFromSecondarySql.fallbackRoute).toEqual(secondarySqlRoute);
+      expect(pythonFromSecondarySql.noticeDe).toContain("dieser Aufgabe");
+    }
+
+    // A direct link with a DIFFERENT module set still resolves as `direct_link`, not `assignment`.
+    const unrelatedDirectLink = resolveTopicFocus({
+      examMode: false,
+      navigationLocked: false,
+      activeWorkspace: null,
+      route: { kind: "workshop", moduleKind: "sql", focus: true },
+      sessionFocus: javaSqlSession,
+    });
+    expect(unrelatedDirectLink.source).toBe("direct_link");
+    expect(formatTopicFocusBlockedNoticeDe(unrelatedDirectLink, "python")).toContain(
+      "dieser fokussierten Sitzung",
+    );
   });
 });

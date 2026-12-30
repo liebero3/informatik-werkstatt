@@ -61,7 +61,7 @@ import {
 import {
   DISCARD_CHANGES_QUESTION,
   getAssignmentOptionLabel,
-  normalizeExtraModules,
+  getVisibleExtraModules,
   sortArchivedLast,
 } from "./assignment-editor-helpers.js";
 import { AiDraftsPanel } from "./AiDraftsPanel.js";
@@ -995,7 +995,7 @@ function AccountCockpit({
 
   const renderAssignmentRow = (assign: AssignmentSummary) => {
     const isSelected = assign.id === activeAssignmentId;
-    const extraModules = normalizeExtraModules(assign.moduleKind, assign.allowedModules);
+    const extraModules = getVisibleExtraModules(assign);
     return (
       <li
         key={assign.id}
@@ -1660,10 +1660,7 @@ function AccountCockpit({
                                 )}
                               </span>
                               {(() => {
-                                const extras = normalizeExtraModules(
-                                  effectiveAssignment.moduleKind,
-                                  effectiveAssignment.allowedModules,
-                                );
+                                const extras = getVisibleExtraModules(effectiveAssignment);
                                 return extras.length > 0 ? (
                                   <span class="oide-ctrl-badge">
                                     + {extras.map(getModuleKindLabelDe).join(", ")}

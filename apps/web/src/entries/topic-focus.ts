@@ -84,6 +84,49 @@ function buildFocusedState(
   };
 }
 
+function sameModuleSet(
+  a: readonly ModuleKind[],
+  b: readonly ModuleKind[],
+): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  const setB = new Set(b);
+  return a.every((kind) => setB.has(kind));
+}
+
+function matchesAssignmentSessionFocus(
+  routeAllowed: readonly ModuleKind[],
+  sessionFocus: SessionTopicFocus | null | undefined,
+): boolean {
+  if (sessionFocus === undefined || sessionFocus === null || sessionFocus.source !== "assignment") {
+    return false;
+  }
+  const sessionAllowed = normalizeAllowedModules(
+    sessionFocus.primaryModule,
+    sessionFocus.allowedModules,
+  );
+  return sameModuleSet(routeAllowed, sessionAllowed);
+}
+
+/**
+ * Computes the RAM-only `SessionTopicFocus` to store when a saved workspace finishes loading:
+ * - Course assignments establish an `"assignment"` focus.
+ * - Free saved workspaces (`assignmentId === undefined`) clear any prior focus (including direct links).
+ */
+export function resolveSessionFocusForLoadedWorkspace(
+  workspace: Pick<WorkspaceDetail, "moduleKind" | "assignmentId" | "allowedModules">,
+): SessionTopicFocus | null {
+  if (workspace.assignmentId === undefined) {
+    return null;
+  }
+  return {
+    source: "assignment",
+    primaryModule: workspace.moduleKind,
+    allowedModules: normalizeAllowedModules(workspace.moduleKind, workspace.allowedModules),
+  };
+}
+
 /**
  * Extracts an initial RAM-only `SessionTopicFocus` from a direct-link route (`?focus=1`), or `null`.
  */
@@ -153,12 +196,14 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
   }
 
   if (input.route.kind === "workshop" && input.route.focus === true) {
-    return buildFocusedState(
-      "direct_link",
+    const routeAllowed = normalizeAllowedModules(
       input.route.moduleKind,
       input.route.allowedModules,
-      false,
     );
+    const source = matchesAssignmentSessionFocus(routeAllowed, input.sessionFocus)
+      ? "assignment"
+      : "direct_link";
+    return buildFocusedState(source, input.route.moduleKind, routeAllowed, false);
   }
 
   if (
@@ -167,12 +212,12 @@ export function resolveTopicFocus(input: TopicFocusInput): ResolvedTopicFocus {
     input.route.focusModules !== undefined &&
     input.route.focusModules.length > 0
   ) {
-    return buildFocusedState(
-      "direct_link",
-      input.route.focusModules[0]!,
-      input.route.focusModules,
-      true,
-    );
+    const primary = input.route.focusModules[0]!;
+    const routeAllowed = normalizeAllowedModules(primary, input.route.focusModules);
+    const source = matchesAssignmentSessionFocus(routeAllowed, input.sessionFocus)
+      ? "assignment"
+      : "direct_link";
+    return buildFocusedState(source, primary, routeAllowed, true);
   }
 
   if (
@@ -299,9 +344,16 @@ export function formatTopicFocusBlockedNoticeDe(
 ): string {
   const allowedLabels = focus.allowedModules.map((kind) => MODULE_LABELS_DE[kind]);
   const scopeLabel =
-    focus.source === "assignment" ? "dieser Aufgabe" : "dieser fokussierten Sitzung";
+    focus.source === "exam"
+      ? "dieser Klausur"
+      : focus.source === "assignment"
+        ? "dieser Aufgabe"
+        : "dieser fokussierten Sitzung";
   const attemptedPrefix =
     attemptedModule !== undefined ? `„${MODULE_LABELS_DE[attemptedModule]}“ ist ausgeblendet. ` : "";
+  if (allowedLabels.length === 0) {
+    return `Themen-Fokus aktiv: ${attemptedPrefix}In ${scopeLabel} ist ein Werkstattwechsel nicht freigeschaltet.`;
+  }
   if (allowedLabels.length === 1) {
     return `Themen-Fokus aktiv: ${attemptedPrefix}In ${scopeLabel} ist nur ${allowedLabels[0]} freigeschaltet.`;
   }

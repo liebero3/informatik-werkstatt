@@ -15,6 +15,7 @@ import {
   isRequestTooLarge,
   listUnlockOptions,
   getAssignmentOptionLabel,
+  getVisibleExtraModules,
   normalizeExtraModules,
   rebaseAssignmentForm,
   sortArchivedLast,
@@ -377,6 +378,29 @@ describe("Assignment editor helpers (#181)", () => {
     // Exam preset explains that exam rules override additional workshops
     expect(describeAllowedModules({ ...withSql, preset: "exam" })).toContain("In Klausuren");
 
+    // Cockpit badges show extra modules for practice/abitur_training, NEVER for exams (#162)
+    expect(
+      getVisibleExtraModules({
+        moduleKind: "java",
+        preset: "practice",
+        allowedModules: ["java", "sql"],
+      }),
+    ).toEqual(["sql"]);
+    expect(
+      getVisibleExtraModules({
+        moduleKind: "java",
+        preset: "abitur_training",
+        allowedModules: ["java", "sql"],
+      }),
+    ).toEqual(["sql"]);
+    expect(
+      getVisibleExtraModules({
+        moduleKind: "java",
+        preset: "exam",
+        allowedModules: ["java", "sql"],
+      }),
+    ).toEqual([]);
+
     // Conflict detection and rebasing preserve teacher's own extraModules edits
     const latestWithPython: AssignmentDetail = {
       ...DETAIL,
@@ -391,5 +415,58 @@ describe("Assignment editor helpers (#181)", () => {
     ]);
     const rebased = rebaseAssignmentForm(DETAIL, latestWithPython, withSql);
     expect(normalizeExtraModules("java", rebased.extraModules)).toEqual(["sql"]);
+
+    // Conflict case 1: teacher tried to switch module java -> sql (clearing sql from extraModules
+    // as a UI side effect), while server locked the module (workspaceCount > 0).
+    // Rebasing must keep the saved extraModules (["sql"]) instead of wiping them.
+    const latestWithWork: AssignmentDetail = {
+      ...javaSqlDetail,
+      title: "Vom Kollegen",
+      workspaceCount: 1,
+    };
+    const switchedToSqlForm = {
+      ...javaSqlForm,
+      moduleKind: "sql" as const,
+      extraModules: normalizeExtraModules("sql", javaSqlForm.extraModules),
+    };
+    expect(switchedToSqlForm.extraModules).toEqual([]);
+    const rebasedRejectedSwitch = rebaseAssignmentForm(
+      javaSqlDetail,
+      latestWithWork,
+      switchedToSqlForm,
+    );
+    expect(rebasedRejectedSwitch.moduleKind).toBe("java");
+    expect(rebasedRejectedSwitch.extraModules).toEqual(["sql"]);
+    expect(buildAssignmentChanges(latestWithWork, rebasedRejectedSwitch)).toEqual({});
+
+    // Conflict case 1b: rejected module switch java -> sql PLUS explicit addition of python
+    // restores sql and keeps python.
+    const rebasedRejectedSwitchWithExtra = rebaseAssignmentForm(javaSqlDetail, latestWithWork, {
+      ...switchedToSqlForm,
+      extraModules: ["python"],
+    });
+    expect(rebasedRejectedSwitchWithExtra.moduleKind).toBe("java");
+    expect(rebasedRejectedSwitchWithExtra.extraModules).toEqual(["python", "sql"]);
+
+    // Conflict case 2: server changed primary module java -> sql while teacher added sql (+ python)
+    // to extraModules. Rebasing adopts moduleKind "sql" and strips "sql" from extraModules.
+    const latestSwitchedToSql: AssignmentDetail = {
+      ...DETAIL,
+      moduleKind: "sql",
+      allowedModules: ["sql"],
+    };
+    const rebasedServerModuleChange = rebaseAssignmentForm(DETAIL, latestSwitchedToSql, {
+      ...defaultForm,
+      extraModules: ["sql", "python"],
+    });
+    expect(rebasedServerModuleChange.moduleKind).toBe("sql");
+    expect(rebasedServerModuleChange.extraModules).toEqual(["python"]);
+
+    const rebasedServerModuleChangeSingle = rebaseAssignmentForm(DETAIL, latestSwitchedToSql, {
+      ...defaultForm,
+      extraModules: ["sql"],
+    });
+    expect(rebasedServerModuleChangeSingle.moduleKind).toBe("sql");
+    expect(rebasedServerModuleChangeSingle.extraModules).toEqual([]);
   });
 });

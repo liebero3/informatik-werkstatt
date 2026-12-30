@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { ALL_MODULE_KINDS, isModuleKind } from "@oide/contracts";
 import {
   WORKSHOP_MODULE_KINDS,
   formatIdeRoute,
   hasAuthHandoffQuery,
   ideRoutesEqual,
   isValidRouteSlug,
+  isWorkshopModuleKind,
   parseAllowQueryModules,
   parseFocusQueryParam,
   parseIdeRoute,
@@ -23,13 +25,16 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
   });
 
   it("parses and formats all 7 workshop routes", () => {
+    expect(WORKSHOP_MODULE_KINDS).toBe(ALL_MODULE_KINDS);
     for (const moduleKind of WORKSHOP_MODULE_KINDS) {
+      expect(isWorkshopModuleKind(moduleKind)).toBe(isModuleKind(moduleKind));
       const route: IdeRoute = { kind: "workshop", moduleKind };
       const url = formatIdeRoute(route);
       expect(url).toBe(`/app/werkstatt/${moduleKind}`);
       expect(parseIdeRoute(url)).toEqual(route);
       expect(parseIdeRoute(`/app/frei/${moduleKind}`)).toEqual(route);
     }
+    expect(isWorkshopModuleKind("cobol")).toBe(false);
 
     // Invalid workshop kind falls back safely to home
     expect(parseIdeRoute("/app/werkstatt/cobol")).toEqual({ kind: "home" });

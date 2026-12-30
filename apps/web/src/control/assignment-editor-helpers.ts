@@ -56,6 +56,19 @@ export function normalizeExtraModules(
   );
 }
 
+/**
+ * Extra workshops shown in Cockpit badges: always empty for exams (`preset === "exam"`),
+ * because exams strictly disallow secondary workshops (#112/#162/#212).
+ */
+export function getVisibleExtraModules(
+  assignment: Pick<AssignmentSummary, "moduleKind" | "preset" | "allowedModules">,
+): ModuleKind[] {
+  if (assignment.preset === "exam") {
+    return [];
+  }
+  return normalizeExtraModules(assignment.moduleKind, assignment.allowedModules);
+}
+
 /** Toggles one optional secondary workshop in `extraModules` (never removes `primaryModule`). */
 export function toggleExtraModule(
   currentExtras: readonly ModuleKind[],
@@ -371,14 +384,39 @@ export function rebaseAssignmentForm(
   form: AssignmentForm,
 ): AssignmentForm {
   const own = buildAssignmentChanges(base, form);
+  const latestForm = createAssignmentForm(latest);
+  const moduleSwitchRejected = own.moduleKind !== undefined && latest.workspaceCount > 0;
+  const nextModuleKind =
+    own.moduleKind !== undefined && latest.workspaceCount === 0
+      ? form.moduleKind
+      : latestForm.moduleKind;
+
+  const baseExtras = normalizeExtraModules(base.moduleKind, base.allowedModules);
+  const baselineExtrasForForm = normalizeExtraModules(form.moduleKind, baseExtras);
+  const formExtras = normalizeExtraModules(form.moduleKind, form.extraModules);
+  const hasOwnExtraChange =
+    JSON.stringify(formExtras) !== JSON.stringify(baselineExtrasForForm);
+
+  let nextExtraModules: ModuleKind[];
+  if (!hasOwnExtraChange) {
+    nextExtraModules = normalizeExtraModules(nextModuleKind, latestForm.extraModules);
+  } else if (moduleSwitchRejected) {
+    // Preserve a previously allowed module that only disappeared as a side effect of
+    // switching primary module to it before the switch was rejected.
+    const restored = baseExtras.includes(form.moduleKind)
+      ? [...formExtras, form.moduleKind]
+      : formExtras;
+    nextExtraModules = normalizeExtraModules(nextModuleKind, restored);
+  } else {
+    nextExtraModules = normalizeExtraModules(nextModuleKind, formExtras);
+  }
+
   return {
-    ...createAssignmentForm(latest),
+    ...latestForm,
     ...(own.title !== undefined ? { title: form.title } : {}),
     ...(own.instructionsMarkdown !== undefined ? { instructions: form.instructions } : {}),
-    ...(own.moduleKind !== undefined && latest.workspaceCount === 0
-      ? { moduleKind: form.moduleKind }
-      : {}),
-    ...(own.allowedModules !== undefined ? { extraModules: form.extraModules } : {}),
+    moduleKind: nextModuleKind,
+    extraModules: nextExtraModules,
     ...(own.preset !== undefined ? { preset: form.preset } : {}),
     ...(own.dueAt !== undefined ? { dueLocal: form.dueLocal } : {}),
     ...(own.starterFiles !== undefined ? { files: form.files } : {}),
