@@ -404,7 +404,7 @@ export function StageViewport({
     lastLoadedRef.current = { packets: activePackets, appliedSeq: applied };
     setMaxSeq(total);
     setCurrentSeq(applied);
-    setStageMode(renderer.currentState.mode);
+    setStageMode(renderer.history.currentLatestState.mode);
   }, [activePackets]);
 
   // Sync external seekSeq when controlled by parent Time-Travel scrubber (O(1) seek, 0 packet reloads)

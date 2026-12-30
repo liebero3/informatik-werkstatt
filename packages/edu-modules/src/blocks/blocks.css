@@ -1394,6 +1394,15 @@
     padding: 6px 8px 4px;
   }
 
+  .oide-blk-timeline-modes .oide-tab[aria-pressed="true"] {
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-weight: 700;
+    box-shadow:
+      var(--oide-shadow-sm),
+      inset 0 -2px 0 0 var(--oide-module-accent, var(--oide-accent));
+  }
+
   .oide-blk-speeds {
     display: inline-flex;
     align-items: center;

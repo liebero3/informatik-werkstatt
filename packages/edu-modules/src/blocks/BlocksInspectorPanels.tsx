@@ -101,15 +101,20 @@ export function ErrorDetectivePanel({
     >
       <div class="oide-blk-detective-head">
         <strong>Fehlerdetektiv</strong>
-        <span class="oide-blk-detective-count">
-          {diagnostics.length === 1 ? "1 Hinweis" : `${diagnostics.length} Hinweise`}
-        </span>
+        {diagnostics.length > 0 ? (
+          <span class="oide-blk-detective-count">
+            {diagnostics.length === 1 ? "1 Hinweis" : `${diagnostics.length} Hinweise`}
+          </span>
+        ) : runtimeError !== undefined ? (
+          <span class="oide-blk-detective-count">1 Fehler</span>
+        ) : null}
       </div>
       {runtimeError !== undefined ? (
         <p role="alert" class="oide-blk-detective-error">
           {runtimeError}
         </p>
       ) : null}
+      {diagnostics.length > 0 ? (
       <ul class="oide-blk-detective-list">
         {diagnostics.map((item) => (
           <li
@@ -140,6 +145,7 @@ export function ErrorDetectivePanel({
           </li>
         ))}
       </ul>
+      ) : null}
     </section>
   );
 }
@@ -336,6 +342,7 @@ export function TimeTravelBar({
 
         <span
           class="oide-code"
+          data-timeline-counter
           style={{
             whiteSpace: "nowrap",
             color: "var(--oide-fg-muted)",
@@ -344,10 +351,12 @@ export function TimeTravelBar({
         >
           {!hasRun
             ? "Start"
-            : cursor === 0
-              ? `Start · 0 / ${stepCount}`
-              : `${cursor} / ${stepCount}`}
-          {loop !== undefined
+            : isStale
+              ? "Geändert"
+              : cursor === 0
+                ? `Start · 0 / ${stepCount}`
+                : `${cursor} / ${stepCount}`}
+          {!isStale && loop !== undefined
             ? loop.total !== undefined
               ? ` · ${loop.current}/${loop.total}`
               : ` · #${loop.current}`

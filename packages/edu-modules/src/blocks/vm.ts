@@ -259,40 +259,6 @@ export function diffFrameVars(frame: BlocksTraceFrame | null): readonly BlocksVa
   return out;
 }
 
-/** Computes variable diffs at `stepIndex` across a trace (comparing against `stepIndex - 1` when present). */
-export function diffTraceFrameVars(
-  trace: readonly BlocksTraceFrame[],
-  stepIndex: number,
-): readonly BlocksVarDiff[] {
-  const frame = trace[stepIndex] ?? null;
-  if (frame === null) {
-    return [];
-  }
-  const prevFrame = stepIndex > 0 ? (trace[stepIndex - 1] ?? null) : null;
-  const changedSet = new Set(frame.changedVars ?? []);
-  const out: BlocksVarDiff[] = [];
-  for (const [name, current] of Object.entries(frame.vars)) {
-    const prevFromFrame =
-      frame.prevVars !== undefined && Object.hasOwn(frame.prevVars, name)
-        ? frame.prevVars[name]
-        : undefined;
-    const prevFromPrior =
-      prevFrame !== null && Object.hasOwn(prevFrame.vars, name)
-        ? prevFrame.vars[name]
-        : undefined;
-    const previous = prevFromFrame !== undefined ? prevFromFrame : prevFromPrior;
-    const changed = changedSet.has(name) || (previous !== undefined && previous !== current);
-    out.push({
-      name,
-      previous,
-      current,
-      changed,
-      formattedDe: formatVarDiffDe(previous, current, changed),
-    });
-  }
-  return out;
-}
-
 function snapshotVars(vars: Map<string, BlockValue>): Readonly<Record<string, BlockValue>> {
   const out = Object.create(null) as Record<string, BlockValue>;
   for (const [k, v] of vars.entries()) {

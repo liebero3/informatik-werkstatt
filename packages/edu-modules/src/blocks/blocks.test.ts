@@ -22,7 +22,6 @@ import {
   MAX_STEPS,
   MAX_STRING_LENGTH,
   diffFrameVars,
-  diffTraceFrameVars,
   runBlocksProgram,
 } from "./vm.js";
 import {
@@ -619,7 +618,6 @@ describe("O(1) time-travel trace metadata, exact stageSeq, and stage back-jump (
         formattedDe: "44 → 52",
       },
     ]);
-    expect(diffTraceFrameVars(spiral.trace, pass4Grow.stepIndex)).toEqual(frameDiffs);
 
     // Maze preset records JA / NEIN branchTaken on while_do and if_else blocks
     const maze = runBlocksProgram(getBlocksPreset("maze").document);

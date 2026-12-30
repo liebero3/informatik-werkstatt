@@ -159,6 +159,10 @@ class FakeElement {
 
   focus(): void {}
 
+  showModal(): void {}
+
+  close(): void {}
+
   matches(): boolean {
     return false;
   }
@@ -512,5 +516,139 @@ describe("BlocksWorkspaceView unified O(1) timeline, PRIMM mode, live badges & E
     expect(banner?.textContent).toContain("Durchlauf 1");
     const moveEl = root.descendants.find((n) => n.attributes.get("data-block-id") === "maze-move");
     expect(moveEl?.attributes.get("data-active")).toBe("true");
+  });
+
+  it("shows 'Geändert' instead of '<cursor> / 0' when editing after a run, and resets cleanly on same-mode template switch (hexagon -> spiral)", async () => {
+    const runSpy = vi.spyOn(BlocksVm.prototype, "run");
+    let currentSource = serializeBlockProgram(getBlocksPreset("hexagon").document);
+    const mountControlled = async (nextSource: string) => {
+      currentSource = nextSource;
+      await act(async () => {
+        render(
+          h(BlocksWorkspaceView, {
+            source: currentSource,
+            onChange: (updated) => {
+              currentSource = updated;
+            },
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+    };
+
+    await mountControlled(currentSource);
+    await act(async () => {
+      findButton(root, "Sofort ansehen")!.dispatch("click");
+    });
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(findButton(root, "Sofort ansehen")?.attributes.get("aria-pressed")).toBe("true");
+    expect(findButton(root, "Geisterpfad")?.attributes.get("aria-pressed")).toBe("true");
+
+    // 1. Edit the program after running -> NO auto-rerun, counter must show "Geändert" (NOT "<cursor> / 0")
+    const hexDoc = getBlocksPreset("hexagon").document;
+    const editedHex: BlockProgramDocument = {
+      ...hexDoc,
+      fibers: [
+        {
+          ...hexDoc.fibers[0]!,
+          blocks: [
+            ...hexDoc.fibers[0]!.blocks,
+            {
+              id: "extra-say",
+              kind: "say",
+              text: { kind: "string", value: "Neu" },
+            },
+          ],
+        },
+      ],
+    };
+    await mountControlled(serializeBlockProgram(editedHex));
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    const counterAfterEdit = root.descendants.find((n) =>
+      n.attributes.has("data-timeline-counter"),
+    );
+    expect(counterAfterEdit?.textContent).toBe("Geändert");
+    expect(counterAfterEdit?.textContent).not.toContain("/ 0");
+
+    // Run again in Sofort ansehen before switching template
+    await act(async () => {
+      findButton(root, "Sofort ansehen")!.dispatch("click");
+    });
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    expect(findButton(root, "Sofort ansehen")?.attributes.get("aria-pressed")).toBe("true");
+    expect(findButton(root, "Geisterpfad")?.attributes.get("aria-pressed")).toBe("true");
+
+    // 2. Switch template hexagon -> spiral (same Turtle mode) via template select + ReplaceProgramDialog
+    const select = root.descendants.find(
+      (n) => n.attributes.get("aria-label") === "Block-Vorlage auswählen",
+    )!;
+    await act(async () => {
+      select.value = "spiral";
+      select.dispatch("change", { currentTarget: select });
+    });
+    const confirmBtn = findButton(root, "Programm ersetzen")!;
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn.dispatch("click");
+    });
+    // Re-render with the new source written to onChange (as the host shell does)
+    await mountControlled(currentSource);
+
+    // Must reset cleanly back to PRIMM Untersuchen start state without auto-running spiral
+    expect(runSpy).toHaveBeenCalledTimes(2);
+    expect(findButton(root, "Untersuchen")?.attributes.get("aria-pressed")).toBe("true");
+    expect(findButton(root, "Geisterpfad")?.attributes.get("aria-pressed")).toBe("false");
+    const counterAfterTemplate = root.descendants.find((n) =>
+      n.attributes.has("data-timeline-counter"),
+    );
+    expect(counterAfterTemplate?.textContent).toBe("Start");
+    expect(
+      root.descendants.some((n) => n.textContent.includes("noch nicht neu ausgeführt")),
+    ).toBe(false);
+  });
+
+  it("shows '1 Fehler' (never '0 Hinweise') when a runtime error occurs without diagnostic cards", async () => {
+    const overflowDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "s0", kind: "set_var", name: "s", value: { kind: "string", value: "abcdefgh" } },
+            {
+              id: "rep",
+              kind: "repeat",
+              times: { kind: "number", value: 20 },
+              body: [
+                {
+                  id: "dbl",
+                  kind: "set_var",
+                  name: "s",
+                  value: {
+                    kind: "binary",
+                    op: "+",
+                    left: { kind: "var", name: "s" },
+                    right: { kind: "var", name: "s" },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await mount(serializeBlockProgram(overflowDoc));
+    await act(async () => {
+      findButton(root, "Sofort ansehen")!.dispatch("click");
+    });
+
+    const detective = root.descendants.find((n) => n.attributes.get("aria-label") === "Fehlerdetektiv");
+    expect(detective).toBeDefined();
+    expect(detective?.textContent).toContain("1 Fehler");
+    expect(detective?.textContent).not.toContain("0 Hinweise");
+    expect(detective?.textContent).toContain("Zeichenkettenlänge");
   });
 });

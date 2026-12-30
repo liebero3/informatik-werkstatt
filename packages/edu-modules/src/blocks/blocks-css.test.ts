@@ -77,4 +77,12 @@ describe("blocks.css touch targets", () => {
     expect(rule).toContain("width: var(--blk-target);");
     expect(rule).toContain("min-height: var(--blk-target);");
   });
+
+  it("styles the active execution mode button in TimeTravelBar via aria-pressed (#151)", () => {
+    const start = css.indexOf('  .oide-blk-timeline-modes .oide-tab[aria-pressed="true"] {');
+    expect(start).toBeGreaterThan(-1);
+    const rule = css.slice(start, css.indexOf("}", start));
+    expect(rule).toContain("background:");
+    expect(rule).toContain("color:");
+  });
 });

@@ -5,7 +5,7 @@ import {
   type BlockProgramDocument,
 } from "./ast.js";
 import { analyzeBlocksDiagnostics } from "./error-detective.js";
-import { BLOCKS_PRESETS } from "./examples.js";
+import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
 import { MAX_STEPS, runBlocksProgram } from "./vm.js";
 
 function turtleDoc(blocks: readonly BlockNode[]): BlockProgramDocument {
@@ -202,5 +202,13 @@ describe("Didactic Error Detective (#151)", () => {
     ]);
     expect(items[0]!.titleDe).toContain("punkte");
     expect(items[1]!.titleDe).toContain("zaehler");
+  });
+
+  it("does not emit a false 2,000-step infinite-loop diagnostic when run with a smaller maxSteps limit", () => {
+    const spiral = getBlocksPreset("spiral").document;
+    const partial = runBlocksProgram(spiral, { maxSteps: 10 });
+    expect(partial.terminatedReason).toBe("max_steps");
+    expect(partial.stepsExecuted).toBe(10);
+    expect(analyzeBlocksDiagnostics(spiral, partial)).toEqual([]);
   });
 });

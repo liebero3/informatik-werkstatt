@@ -33,7 +33,7 @@ import { analyzeBlocksDiagnostics, type BlocksDiagnosticItem } from "./error-det
 import { BLOCKS_PRESETS } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
-import { findBlockPath } from "./selection.js";
+import { findBlockPath, flattenBlockIds } from "./selection.js";
 import {
   clampTimelineCursor,
   collectBlockVarNames,
@@ -49,7 +49,6 @@ import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
 import {
   createInitialStagePackets,
   diffFrameVars,
-  formatVarDiffDe,
   runBlocksProgram,
   type BlocksRunResult,
 } from "./vm.js";
@@ -258,6 +257,15 @@ function BlocksEditor({
     [doc.mode, gridMapKey],
   );
 
+  const resetRunState = useCallback(() => {
+    setExecutedRun(null);
+    setCursor(0);
+    setMode("inspect");
+    setIsPlaying(false);
+    setShowGhostPath(false);
+    setBackJumpLabelDe(null);
+  }, []);
+
   // Stop playback when the user edits without auto-rerunning the VM
   useEffect(() => {
     setIsPlaying(false);
@@ -266,11 +274,8 @@ function BlocksEditor({
 
   // Reset cached run when switching stage mode or grid level (e.g. loading another template)
   useEffect(() => {
-    setExecutedRun(null);
-    setCursor(0);
-    setMode("inspect");
-    setShowGhostPath(false);
-  }, [doc.mode, gridMapKey]);
+    resetRunState();
+  }, [doc.mode, gridMapKey, resetRunState]);
 
   const isStale = executedRun !== null && executedRun.source !== source;
   const freshRun = executedRun !== null && !isStale ? executedRun.run : null;
@@ -433,28 +438,23 @@ function BlocksEditor({
       diagnostics.length > 0 ? new Set(diagnostics.map((item) => item.blockId)) : undefined;
 
     let varChips: BlockLiveBadges["varChips"] = null;
-    if (activeFrame !== null) {
+    if (activeFrame !== null && varDiffs.length > 0) {
       const activeNode = findBlockPath(doc, activeFrame.blockId)?.block;
       const names = new Set<string>(activeNode !== undefined ? collectBlockVarNames(activeNode) : []);
       for (const changedName of activeFrame.changedVars ?? []) {
         names.add(changedName);
       }
-      const changedSet = new Set(activeFrame.changedVars ?? []);
+      const diffByName = new Map(varDiffs.map((v) => [v.name, v]));
       const chips: BlockLiveVarChip[] = [];
       for (const varName of names) {
-        if (!Object.hasOwn(activeFrame.vars, varName)) {
+        const diff = diffByName.get(varName);
+        if (diff === undefined) {
           continue;
         }
-        const current = activeFrame.vars[varName]!;
-        const changed = changedSet.has(varName);
-        const previous =
-          activeFrame.prevVars !== undefined && Object.hasOwn(activeFrame.prevVars, varName)
-            ? activeFrame.prevVars[varName]
-            : undefined;
         chips.push({
-          name: varName,
-          textDe: formatVarDiffDe(previous, current, changed),
-          changed,
+          name: diff.name,
+          textDe: diff.formattedDe,
+          changed: diff.changed,
         });
       }
       if (chips.length > 0) {
@@ -481,7 +481,7 @@ function BlocksEditor({
       ...(varChips !== null ? { varChips } : {}),
       ...(diagnosticBlockIds !== undefined ? { diagnosticBlockIds } : {}),
     };
-  }, [activeFrame, diagnostics, doc, freshRun]);
+  }, [activeFrame, diagnostics, doc, freshRun, varDiffs]);
 
   const xrayEmission = useMemo(
     () => (xrayLang === "python" ? emitBlocksToPython(doc) : emitBlocksToJava(doc)),
@@ -698,6 +698,9 @@ function BlocksEditor({
             const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
             e.currentTarget.value = presetId; // names the loaded template, not the wish
             if (preset !== undefined) {
+              if (flattenBlockIds(doc).length === 0) {
+                resetRunState();
+              }
               editor.requestTemplate(preset);
             }
           }}
@@ -855,6 +858,7 @@ function BlocksEditor({
           onCancel={editor.cancelTemplate}
           onConfirm={() => {
             if (editor.pendingTemplate !== null) {
+              resetRunState();
               editor.replaceProgram(editor.pendingTemplate);
             }
           }}

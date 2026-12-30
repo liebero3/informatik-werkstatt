@@ -1,6 +1,6 @@
 import type { BlockNode, BlockProgramDocument } from "./ast.js";
 import { withoutDisabledBlocks } from "./operations.js";
-import type { BlocksDiagnosticCode, BlocksRunResult } from "./vm.js";
+import { MAX_STEPS, type BlocksDiagnosticCode, type BlocksRunResult } from "./vm.js";
 
 /**
  * Didactic Error Detective for Kl. 6 Blocks (#151).
@@ -169,9 +169,10 @@ export function analyzeBlocksDiagnostics(
     addRuntimeEvent(event.code, event.blockId, event.stepIndex, event.detail);
   }
 
-  // Fallback for runs terminated by max_steps that may not have recorded a runtime diagnostic event
+  // Fallback for runs terminated at the real MAX_STEPS ceiling without an explicit diagnostic event
   if (
     run.terminatedReason === "max_steps" &&
+    run.stepsExecuted >= MAX_STEPS &&
     run.trace.length > 0 &&
     !Array.from(groups.values()).some((g) => g.code === "max_steps")
   ) {
