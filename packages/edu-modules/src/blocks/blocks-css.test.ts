@@ -84,5 +84,16 @@ describe("blocks.css touch targets", () => {
     const rule = css.slice(start, css.indexOf("}", start));
     expect(rule).toContain("background:");
     expect(rule).toContain("color:");
+
+    const segStart = css.indexOf("  .oide-blk-timeline-modes .oide-segmented {");
+    expect(segStart).toBeGreaterThan(-1);
+    const segRule = css.slice(segStart, css.indexOf("}", segStart));
+    expect(segRule).toContain("flex-wrap: wrap;");
+
+    const tabStart = css.indexOf("  .oide-blk-timeline-modes .oide-tab {");
+    expect(tabStart).toBeGreaterThan(-1);
+    const tabRule = css.slice(tabStart, css.indexOf("}", tabStart));
+    expect(tabRule).toContain("flex: 1 1 auto;");
+    expect(tabRule).toContain("min-width: 0;");
   });
 });

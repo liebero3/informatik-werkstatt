@@ -1394,6 +1394,21 @@
     padding: 6px 8px 4px;
   }
 
+  .oide-blk-timeline-modes .oide-segmented {
+    flex: 1 1 220px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .oide-blk-timeline-modes .oide-tab {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 8px;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.2;
+  }
+
   .oide-blk-timeline-modes .oide-tab[aria-pressed="true"] {
     background: var(--oide-surface);
     color: var(--oide-fg);

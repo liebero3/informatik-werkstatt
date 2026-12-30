@@ -434,6 +434,7 @@ export function StageViewport({
       return;
     }
     const clamped = Math.max(0, Math.min(renderer.history.maxSeq, Math.floor(seq)));
+    lastLoadedRef.current = { packets: lastLoadedRef.current.packets, appliedSeq: clamped };
     renderer.seekToSeq(clamped);
     setCurrentSeq(clamped);
   }, []);
@@ -452,6 +453,7 @@ export function StageViewport({
       }
       const next = Math.min(renderer.history.maxSeq, currentSeqRef.current + stepSize);
       currentSeqRef.current = next;
+      lastLoadedRef.current = { packets: lastLoadedRef.current.packets, appliedSeq: next };
       renderer.seekToSeq(next);
       setCurrentSeq(next);
       if (next >= renderer.history.maxSeq) {
