@@ -575,7 +575,7 @@ function NumberSlot({
                   variableTypes={variableTypes}
                   allowVariables={allowVariables}
                   allowedOperators={allowedOperators}
-                  onBeforeReplace={visit.focusPopover}
+                  onBeforeViewChange={visit.focusPopover}
                   onChange={(next) => {
                     if (isField && next.kind !== "number") {
                       visit.focusPopover();
@@ -718,7 +718,7 @@ function ConditionSlot({
                 variableTypes={variableTypes}
                 allowVariables={allowVariables}
                 allowedOperators={allowedOperators}
-                onBeforeReplace={visit.focusPopover}
+                onBeforeViewChange={visit.focusPopover}
                 onChange={visit.change}
                 onCreateVariable={onCreateVariable}
                 onDone={() => visit.close()}
@@ -865,7 +865,7 @@ function TextSlot({
             variableTypes={variableTypes}
             allowVariables={allowVariables}
             allowedOperators={allowedOperators}
-            onBeforeReplace={visit.focusPopover}
+            onBeforeViewChange={visit.focusPopover}
             onChange={(next) => {
               if (isField && next.kind !== "string") {
                 visit.focusPopover();
@@ -1060,9 +1060,9 @@ function AnySlot({
                 variableTypes={variableTypes}
                 allowVariables={allowVariables}
                 allowedOperators={allowedOperators}
-                onBeforeReplace={visit.focusPopover}
+                onBeforeViewChange={visit.focusPopover}
                 onChange={(next) => {
-                  if (next.kind !== expr.kind) {
+                  if (next.kind !== expr.kind || draft !== null) {
                     visit.focusPopover();
                   }
                   if (draft !== null) {

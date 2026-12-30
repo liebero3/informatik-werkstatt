@@ -79,9 +79,26 @@ describe("blocks.css touch targets", () => {
   });
 
   it("keeps >= 16px font-size on coarse-pointer inputs/selects to prevent iPadOS auto-zoom (#168)", () => {
-    expect(css).toContain("@media (pointer: coarse)");
-    expect(css).toContain(".oide-blk-popover input");
-    expect(css).toContain(".oide-blk-var-manager input");
-    expect(css).toContain("font-size: 16px;");
+    const start = css.indexOf("@media (pointer: coarse)");
+    expect(start).toBeGreaterThan(-1);
+    const openBrace = css.indexOf("{", start);
+    let depth = 0;
+    let end = openBrace;
+    for (let i = openBrace; i < css.length; i += 1) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    const coarseBlock = css.slice(start, end);
+    expect(coarseBlock).toContain(".oide-blk-popover input");
+    expect(coarseBlock).toContain(".oide-blk-popover select");
+    expect(coarseBlock).toContain(".oide-blk-var-manager input");
+    expect(coarseBlock).toContain(".oide-blk-var-manager select");
+    expect(coarseBlock).toContain("font-size: 16px;");
   });
 });

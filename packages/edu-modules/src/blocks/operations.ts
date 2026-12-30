@@ -540,23 +540,15 @@ function renameBlockOwnVars(block: BlockNode, oldName: string, newName: string):
   }
 }
 
-export interface RenameVariableOptions {
-  /** Allow renaming onto a variable name that already exists in `doc`. @default false */
-  readonly allowMerge?: boolean;
-  /** Block ids that may not be modified; if any of them uses `oldName`, the rename is aborted. */
-  readonly lockedBlockIds?: ReadonlySet<string>;
-}
-
 /**
  * Consistently renames a variable across all `set_var`, `change_var`, and nested `var` nodes in
  * every fiber. Returns the identical document (`===`) when the rename is invalid, collides with
- * an existing variable (unless `allowMerge`), touches a locked block, or `oldName` is absent.
+ * an existing variable, or `oldName` is absent.
  */
 export function renameVariable(
   doc: BlockProgramDocument,
   oldName: string,
   newName: string,
-  options: RenameVariableOptions = {},
 ): BlockProgramDocument {
   if (!isCleanVariableName(oldName) || !isCleanVariableName(newName)) {
     return doc;
@@ -569,21 +561,16 @@ export function renameVariable(
 
   let hasOld = false;
   let hasTarget = false;
-  let touchesLocked = false;
-  const locked = options.lockedBlockIds;
 
-  visitAllProgramVarNames(doc, (name, block) => {
+  visitAllProgramVarNames(doc, (name) => {
     if (name === from) {
       hasOld = true;
-      if (locked?.has(block.id) === true) {
-        touchesLocked = true;
-      }
     } else if (name === to) {
       hasTarget = true;
     }
   });
 
-  if (!hasOld || touchesLocked || (hasTarget && options.allowMerge !== true)) {
+  if (!hasOld || hasTarget) {
     return doc;
   }
 

@@ -766,7 +766,45 @@ describe("variable management and undo history (#168)", () => {
     await view.do((editor) => editor.replaceBlock(steps("a", 5), true));
     expect(view.editor.canUndo).toBe(true);
 
-    const dispatchCtrlZ = (matchesSelector: (sel: string) => boolean) => {
+    /** Evaluates simple tag / attribute / :not() CSS selectors against realistic element attributes. */
+    const matchesSimple = (
+      tagName: string,
+      attrs: Readonly<Record<string, string>>,
+      selector: string,
+    ): boolean => {
+      const trimmed = selector.trim();
+      const tagMatch = /^[a-z]+/i.exec(trimmed);
+      if (tagMatch !== null && tagMatch[0].toLowerCase() !== tagName.toLowerCase()) {
+        return false;
+      }
+      let rest = tagMatch === null ? trimmed : trimmed.slice(tagMatch[0].length);
+      for (const neg of [...rest.matchAll(/:not\(([^)]+)\)/g)]) {
+        if (matchesSimple(tagName, attrs, neg[1]!)) {
+          return false;
+        }
+        rest = rest.replace(neg[0], "");
+      }
+      for (const attr of rest.matchAll(/\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]/g)) {
+        const key = attr[1]!;
+        const expected = attr[2];
+        if (!Object.hasOwn(attrs, key)) {
+          return false;
+        }
+        if (expected !== undefined && attrs[key] !== expected) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const createFakeTarget = (tagName: string, attrs: Readonly<Record<string, string>>) => ({
+      tagName: tagName.toUpperCase(),
+      matches: (selectorList: string) =>
+        selectorList.split(",").some((part) => matchesSimple(tagName, attrs, part)),
+      closest: () => null,
+    });
+
+    const dispatchCtrlZ = (tagName: string, attrs: Readonly<Record<string, string>>) => {
       const event = Object.assign(new Event("keydown", { cancelable: true }), {
         key: "z",
         ctrlKey: true,
@@ -774,24 +812,26 @@ describe("variable management and undo history (#168)", () => {
         altKey: false,
         shiftKey: false,
       });
-      const fakeTarget = {
-        matches: matchesSelector,
-        closest: () => null,
-      };
-      Object.defineProperty(event, "target", { value: fakeTarget });
+      Object.defineProperty(event, "target", { value: createFakeTarget(tagName, attrs) });
       vi.spyOn(pane, "contains").mockReturnValue(true);
       document.dispatchEvent(event);
       vi.restoreAllMocks();
       return event.defaultPrevented;
     };
 
-    // Inline text input (even with data-slot-trigger, no role="spinbutton") -> NOT hijacked
-    expect(dispatchCtrlZ((sel) => sel === 'input:not([role="spinbutton"])')).toBe(false);
+    // Inline text input (carries data-slot-trigger, no role="spinbutton") -> NOT hijacked
+    expect(dispatchCtrlZ("input", { type: "text", "data-slot-trigger": "" })).toBe(false);
+    expect(view.source).toBe(programOf(steps("a", 5)));
+
+    // Plain input inside VariableManager / ExprBuilder -> NOT hijacked
+    expect(dispatchCtrlZ("input", { type: "text" })).toBe(false);
     expect(view.source).toBe(programOf(steps("a", 5)));
 
     // Number spinbutton -> handled by block history
     await act(() => {
-      expect(dispatchCtrlZ(() => false)).toBe(true);
+      expect(
+        dispatchCtrlZ("input", { type: "text", role: "spinbutton", "data-slot-trigger": "" }),
+      ).toBe(true);
     });
     expect(view.source).toBe(programOf(go("a")));
   });

@@ -539,7 +539,7 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
         left: { kind: "binary", op: "or", left: { kind: "var", name: "a" }, right: { kind: "var", name: "b" } },
       });
 
-      // Switching to 'und / oder' on a numeric variable must NOT wrap that numeric variable
+      // Switching to 'und / oder' on a numeric variable OR `y + 1` (untyped y) must NOT wrap it
       const logicGuardChanges: ExprNode[] = [];
       const numVarLogic = mount(ExprBuilder, {
         expr: { kind: "var", name: "laenge" },
@@ -554,6 +554,26 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       const logicModeBtn = numVarLogic.buttons().find((b) => b.text === "und / oder")!;
       await act(() => logicModeBtn.listeners.get("click")!({}));
       expect(logicGuardChanges.at(-1)).toEqual({
+        kind: "binary",
+        op: "and",
+        left: { kind: "boolean", value: true },
+        right: { kind: "boolean", value: true },
+      });
+
+      const plusLogicChanges: ExprNode[] = [];
+      const plusToLogic = mount(ExprBuilder, {
+        expr: { kind: "binary", op: "+", left: { kind: "var", name: "y" }, right: { kind: "number", value: 1 } },
+        expected: "boolean",
+        mode: "turtle",
+        variables: ["y"],
+        allowVariables: true,
+        onChange: (next) => plusLogicChanges.push(next),
+      });
+      await plusToLogic.rerender();
+      await act(() =>
+        plusToLogic.buttons().find((b) => b.text === "und / oder")!.listeners.get("click")!({}),
+      );
+      expect(plusLogicChanges.at(-1)).toEqual({
         kind: "binary",
         op: "and",
         left: { kind: "boolean", value: true },
@@ -670,6 +690,45 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       ).toBe("true");
       // String variable 'text' is editable and NOT locked as '(passt nicht)'
       expect(anyVarConcat.root.text).not.toContain("passt nicht");
+
+      // "Hi" + x in expected="any" when '+' is disallowed (allowedOperators=["*"]) must NOT fall into arith
+      const restrictedConcat = mount(ExprBuilder, {
+        expr: { kind: "binary", op: "+", left: { kind: "string", value: "Hi" }, right: { kind: "var", name: "x" } },
+        expected: "any",
+        mode: "turtle",
+        variables: ["x"],
+        allowVariables: true,
+        allowedOperators: ["*"],
+        onChange: () => {},
+      });
+      await restrictedConcat.rerender();
+      expect(
+        restrictedConcat.buttons().find((b) => b.text === "Rechnung")!.attributes.get("aria-pressed"),
+      ).toBe("false");
+      // Even switching to 'Rechnung' shows the fallback '*' picker instead of forcing "Hi" into numeric operands
+      await act(() =>
+        restrictedConcat.buttons().find((b) => b.text === "Rechnung")!.listeners.get("click")!({}),
+      );
+      expect(restrictedConcat.selects()).toHaveLength(0);
+
+      // Nested ("Hi" + x) == "Hi1" under allowedOperators=["==", "*"] classifies "Hi" + x as read-only 'custom'
+      const nestedRestrictedConcat = mount(ExprBuilder, {
+        expr: {
+          kind: "binary",
+          op: "==",
+          left: { kind: "binary", op: "+", left: { kind: "string", value: "Hi" }, right: { kind: "var", name: "x" } },
+          right: { kind: "string", value: "Hi1" },
+        },
+        expected: "any",
+        mode: "turtle",
+        variables: ["x"],
+        allowVariables: true,
+        allowedOperators: ["==", "*"],
+        onChange: () => {},
+      });
+      await nestedRestrictedConcat.rerender();
+      expect(nestedRestrictedConcat.selects()[0]!.value).toBe("custom");
+      expect(nestedRestrictedConcat.selects()[0]!.text).toContain("Aktuell: Hi + x");
     });
 
     it("synchronizes activeMode and preserves popover focus when replacing depth >= 3 expressions", async () => {
@@ -695,7 +754,7 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
           mode: "turtle",
           variables: ["a"],
           allowVariables: true,
-          onBeforeReplace: () => {
+          onBeforeViewChange: () => {
             beforeReplaceCalled += 1;
           },
           onChange: setExpr,
@@ -1060,6 +1119,124 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       numBack.focus();
       await act(() => numBack.listeners.get("click")!({}));
       expect(numDialog()).toBeDefined();
+    });
+
+    it("keeps popover open and focused when switching ExprBuilder modes or activating fallback operator buttons", async () => {
+      // (1) Focus an operand <input> inside Rechnung, then switch mode Rechnung -> Variable
+      function StatefulNumberHost() {
+        const [expr, setExpr] = useState<ExprNode>({
+          kind: "binary",
+          op: "+",
+          left: { kind: "var", name: "a" },
+          right: { kind: "number", value: 1 },
+        });
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Schritte vorwärts",
+            expected: "number",
+            expr,
+            apply: (steps) => ({ id: "f1", kind: "turtle_forward", steps }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["a", "b"],
+          allowVariables: true,
+          onChange: setExpr,
+        });
+      }
+      const numView = mount(StatefulNumberHost, {});
+      await numView.rerender();
+      const numDialog = () => numView.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      await act(() => numView.buttons()[0]!.listeners.get("click")!({}));
+      expect(numDialog()).toBeDefined();
+      // Focus the right operand's numeric <input> (which unmounts when switching to Variable mode)
+      const operandInput = numView.inputs()[0]!;
+      operandInput.focus();
+      expect(fakeActiveElement).toBe(operandInput);
+
+      await act(() =>
+        numView.buttons().find((b) => b.text === "Variable")!.listeners.get("click")!({}),
+      );
+      expect(numDialog()).toBeDefined();
+      expect(fakeActiveElement).toBe(numDialog());
+
+      // (2) Focus a fallback <OperatorButtons> button ('<') in ConditionSlot, then activate it
+      function StatefulCondHost() {
+        const [expr, setExpr] = useState<ExprNode>({ kind: "boolean", value: true });
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Bedingung",
+            expected: "boolean",
+            expr,
+            apply: (cond) => ({ id: "if1", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["x"],
+          allowVariables: true,
+          onChange: setExpr,
+        });
+      }
+      const condView = mount(StatefulCondHost, {});
+      await condView.rerender();
+      const condDialog = () => condView.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      await act(() => condView.buttons()[0]!.listeners.get("click")!({}));
+      await act(() =>
+        condView.buttons().find((b) => b.text === "Vergleich / und / oder")!.listeners.get("click")!({}),
+      );
+      const ltBtn = condView.buttons().find((b) => b.attributes.get("aria-label") === "Kleiner als (<)")!;
+      ltBtn.focus();
+      expect(fakeActiveElement).toBe(ltBtn);
+      await act(() => ltBtn.listeners.get("click")!({}));
+      expect(condDialog()).toBeDefined();
+      expect(fakeActiveElement).toBe(condDialog());
+      expect(condView.selects().length).toBeGreaterThanOrEqual(2);
+
+      // (3) AnySlot with draft !== null stays open when picking an expression of the same expr.kind
+      function StatefulAnyDraftHost() {
+        const [expr, setExpr] = useState<ExprNode>({ kind: "string", value: "Hi" });
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Wert für x",
+            expected: "any",
+            expr,
+            apply: (value) => ({ id: "v1", kind: "set_var", name: "x", value }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["x"],
+          allowVariables: true,
+          onChange: setExpr,
+        });
+      }
+      const anyView = mount(StatefulAnyDraftHost, {});
+      await anyView.rerender();
+      const anyDialog = () => anyView.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      await act(() => anyView.inputs()[0]!.listeners.get("click")!({}));
+      await act(() =>
+        anyView.buttons().find((b) => b.text === "Stattdessen eine Zahl eingeben")!.listeners.get("click")!({}),
+      );
+      // Now draft === "" and the spinbutton is focused while expr.kind is still "string"
+      const spin = anyView.inputs()[0]!;
+      spin.focus();
+      await act(() =>
+        anyView
+          .buttons()
+          .find((b) => b.attributes.get("aria-label") === "Variable, Text, Sensor oder Rechnung wählen")!
+          .listeners.get("click")!({}),
+      );
+      await act(() => anyView.buttons().find((b) => b.text === "Text")!.listeners.get("click")!({}));
+      expect(anyDialog()).toBeDefined();
+      expect(fakeActiveElement).toBe(anyDialog());
     });
 
     it("fires onLeft exactly once after inline typing without opening popover in TextSlot and AnySlot", async () => {

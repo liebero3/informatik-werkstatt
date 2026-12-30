@@ -536,28 +536,15 @@ describe("program variable operations (#168)", () => {
     expect(runNew.turtleState).toEqual(runOld.turtleState);
   });
 
-  it("rejects invalid renames, collisions, and locked blocks atomically", () => {
+  it("rejects invalid renames and name collisions cleanly", () => {
     expect(renameVariable(richDoc, "laenge", "laenge")).toBe(richDoc);
     expect(renameVariable(richDoc, "laenge", "  ")).toBe(richDoc);
     expect(renameVariable(richDoc, "laenge", "__proto__")).toBe(richDoc);
     expect(renameVariable(richDoc, "laenge", "constructor")).toBe(richDoc);
     expect(renameVariable(richDoc, "laenge", "a\nb")).toBe(richDoc);
     expect(renameVariable(richDoc, "missing", "neu")).toBe(richDoc);
-    // Collision blocked by default
+    // Collision with an existing variable is always refused
     expect(renameVariable(richDoc, "laenge", "winkel")).toBe(richDoc);
-    // Explicit merge allowed when opted in
-    const merged = renameVariable(richDoc, "laenge", "winkel", { allowMerge: true });
-    expect(listProgramVariables(merged)).toEqual(["runden", "winkel"]);
-    expect(countProgramVariableReferences(merged)["winkel"] ?? 0).toBe(11);
-    // Locked block touching oldName aborts the whole rename
-    expect(renameVariable(richDoc, "laenge", "seite", { lockedBlockIds: new Set(["fwd"]) })).toBe(
-      richDoc,
-    );
-    // Locked unrelated block does not block rename
-    const withUnrelatedLock = renameVariable(richDoc, "laenge", "seite", {
-      lockedBlockIds: new Set(["untouched"]),
-    });
-    expect(countProgramVariableReferences(withUnrelatedLock)["seite"] ?? 0).toBe(9);
   });
 
   it("handles prototype property names safely during listing, counting and renaming", () => {

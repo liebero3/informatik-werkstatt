@@ -93,6 +93,19 @@ export function isEditableExprDepth(expr: ExprNode, expected?: SlotType): boolea
   return getExprNestingDepth(effective) <= MAX_EDITABLE_EXPR_DEPTH;
 }
 
+/**
+ * Whether `expr` can evaluate to a boolean at runtime.
+ * Binary `+` always yields a number or a string (`vm.ts`), never a boolean, even when an operand
+ * is an untyped variable (`inferExprType === "unknown"`).
+ */
+export function canBeBoolean(expr: ExprNode, context?: ExprTypeContext): boolean {
+  if (expr.kind === "binary" && expr.op === "+") {
+    return false;
+  }
+  const type = inferExprType(expr, context);
+  return type === "boolean" || type === "unknown";
+}
+
 export function inferExprType(expr: ExprNode, context?: ExprTypeContext): ExprType {
   switch (expr.kind) {
     case "number":
@@ -194,7 +207,7 @@ function evalExprTypeBits(
             return TYPE_BIT_STR;
           }
           if (left === 0 || right === 0) {
-            return (left | right) & TYPE_BIT_STR;
+            return 0;
           }
           let out = (left | right) & TYPE_BIT_STR;
           if ((left & ~TYPE_BIT_STR) !== 0 && (right & ~TYPE_BIT_STR) !== 0) {
@@ -318,14 +331,7 @@ function getInnerTypeHintDe(expr: ExprNode, context?: ExprTypeContext): string |
       switch (op) {
         case "and":
         case "or": {
-          const leftType = inferExprType(expr.left, context);
-          const rightType = inferExprType(expr.right, context);
-          if (
-            leftType === "number" ||
-            leftType === "string" ||
-            rightType === "number" ||
-            rightType === "string"
-          ) {
+          if (!canBeBoolean(expr.left, context) || !canBeBoolean(expr.right, context)) {
             return `Für „${opLabel}“ brauchst du zwei Ja/Nein-Fragen.`;
           }
           return (
@@ -400,7 +406,7 @@ export function getTypeHintDe(
   context?: ExprTypeContext,
 ): string | null {
   const type = inferExprType(expr, context);
-  if (expected === "boolean" && (type === "number" || type === "string")) {
+  if (expected === "boolean" && !canBeBoolean(expr, context)) {
     return "Hier brauchst du eine Ja/Nein-Frage.";
   }
   if (expected === "number" && (type === "boolean" || type === "string")) {

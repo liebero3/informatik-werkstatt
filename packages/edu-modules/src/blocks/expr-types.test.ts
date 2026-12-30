@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { BLOCKS_SCHEMA_VERSION, type BinaryOp, type BlockProgramDocument, type ExprNode } from "./ast.js";
 import {
   ARITHMETIC_OPERATORS,
+  canBeBoolean,
   COMPARISON_OPERATORS,
   filterAllowedOperators,
   getExprNestingDepth,
@@ -81,6 +82,16 @@ describe("getTypeHintDe", () => {
     expect(getTypeHintDe(bin(variable, "+", yes), "any")).toMatch(/Ja\/Nein-Frage/);
     expect(getTypeHintDe(bin(word, "==", five), "boolean")).toMatch(/Werttyp/);
     expect(getTypeHintDe({ kind: "unary", op: "-", arg: yes }, "number")).toBe(number);
+  });
+
+  it("rejects binary '+' with untyped variables as a boolean condition (vm.ts only returns number|string)", () => {
+    const plusUntyped = bin(variable, "+", { kind: "number", value: 1 });
+    expect(canBeBoolean(plusUntyped)).toBe(false);
+    expect(getTypeHintDe(plusUntyped, "boolean")).toBe(question);
+    expect(validateExprForSlot(plusUntyped, "boolean").valid).toBe(false);
+    expect(getTypeHintDe(bin(plusUntyped, "and", yes), "boolean")).toMatch(/Ja\/Nein-Fragen/);
+    expect(canBeBoolean(variable)).toBe(true);
+    expect(canBeBoolean(yes)).toBe(true);
   });
 
   it("allows string + boolean concatenation (matching vm.ts) while rejecting it in number slots", () => {
@@ -193,6 +204,27 @@ describe("inferProgramVariableTypes & validateExprForSlot (#168)", () => {
     ]);
     expect(inferProgramVariableTypes(reverseChain)["a"]).toBe("number");
     expect(inferProgramVariableTypes(reverseChain)["b"]).toBe("number");
+
+    // Mixed variable added to self-referencing variable must stay "unknown", not collapse to "string"
+    const mixedSelfAdd = mkDoc([
+      { id: "a1", kind: "set_var", name: "a", value: { kind: "number", value: 1 } },
+      {
+        id: "if1",
+        kind: "if_else",
+        cond: { kind: "boolean", value: false },
+        thenBody: [{ id: "a2", kind: "set_var", name: "a", value: { kind: "string", value: "hi" } }],
+        elseBody: [],
+      },
+      {
+        id: "b1",
+        kind: "set_var",
+        name: "b",
+        value: bin({ kind: "var", name: "a" }, "+", { kind: "var", name: "b" }),
+      },
+    ]);
+    const mixedTypes = inferProgramVariableTypes(mixedSelfAdd);
+    expect(mixedTypes["a"]).toBe("unknown");
+    expect(mixedTypes["b"]).toBe("unknown");
   });
 
   it("validates expressions with inferred variable types and contextual German hints", () => {
