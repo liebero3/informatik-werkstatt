@@ -275,7 +275,7 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
       basePath: "./",
       staticMode: true,
     });
-    expect(popAction).toEqual({ kind: "task-hash", hash: taskHash });
+    expect(popAction).toEqual({ kind: "task-hash", hash: taskHash, focus: false });
     expect(controller.handlePopStateTaskHash(backUrl.hash, 1_000)).toBe(true);
     // Neither pushState nor forward history truncation happened during popstate
     expect(pushCalls).toBe(1);
@@ -292,9 +292,61 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
         basePath: "./",
         staticMode: true,
       }),
-    ).toEqual({ kind: "route", route: { kind: "home" } });
+    ).toEqual({ kind: "route", route: { kind: "home" }, focus: false });
 
     // 6. Later explicit hash paste triggers decode cleanly
     expect(controller.shouldHandleHashChangeTaskHash("#s=v1.another", 2_000)).toBe(true);
+  });
+
+  it("synchronizes focusMode bidirectionally across Back/Forward popstate navigation (#164)", () => {
+    const taskHash = "#s=v1.eyJtIjoic3FsIiwiZiI6W3sicCI6InF1ZXJ5LnNxbCIsImMiOiJTRUxFQ1QgMTsifV19";
+
+    // Forward onto focus task link -> focus: true
+    expect(
+      resolvePopStateAction("/index.html", "?focus=1", taskHash, {
+        basePath: "./",
+        staticMode: true,
+      }),
+    ).toEqual({ kind: "task-hash", hash: taskHash, focus: true });
+
+    // Back onto normal Home route -> focus: false (clears stuck focusMode)
+    expect(
+      resolvePopStateAction("/index.html", "", "#/", {
+        basePath: "./",
+        staticMode: true,
+      }),
+    ).toEqual({ kind: "route", route: { kind: "home" }, focus: false });
+
+    // Forward onto focus hash-route workshop -> focus: true
+    expect(
+      resolvePopStateAction("/index.html", "", "#/werkstatt/sql?focus=1", {
+        basePath: "./",
+        staticMode: true,
+      }),
+    ).toEqual({
+      kind: "route",
+      route: { kind: "workshop", moduleKind: "sql" },
+      focus: true,
+    });
+
+    // Back onto non-focus workshop -> focus: false
+    expect(
+      resolvePopStateAction("/index.html", "", "#/werkstatt/sql", {
+        basePath: "./",
+        staticMode: true,
+      }),
+    ).toEqual({
+      kind: "route",
+      route: { kind: "workshop", moduleKind: "sql" },
+      focus: false,
+    });
+
+    // Back onto task link without ?focus=1 -> focus: false
+    expect(
+      resolvePopStateAction("/index.html", "", taskHash, {
+        basePath: "./",
+        staticMode: true,
+      }),
+    ).toEqual({ kind: "task-hash", hash: taskHash, focus: false });
   });
 });

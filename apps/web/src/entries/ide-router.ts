@@ -254,13 +254,14 @@ export function shouldPushIdeHistory(
 }
 
 export type PopStateAction =
-  | { readonly kind: "task-hash"; readonly hash: string }
-  | { readonly kind: "route"; readonly route: IdeRoute };
+  | { readonly kind: "task-hash"; readonly hash: string; readonly focus: boolean }
+  | { readonly kind: "route"; readonly route: IdeRoute; readonly focus: boolean };
 
 /**
  * Classifies a browser `popstate` navigation so Back/Forward onto a `#s=v1...` task link
- * NEVER triggers `pushState` (which would wipe `#s=v1...` and forward history) and hands
- * off cleanly to the serverless task-hash decoder.
+ * NEVER triggers `pushState` (which would wipe `#s=v1...` and forward history), carries
+ * the bidirectional `focus` state (`?focus=1` on/off), and hands off cleanly to either
+ * the serverless task-hash decoder or regular route sync.
  */
 export function resolvePopStateAction(
   pathname: string,
@@ -268,11 +269,13 @@ export function resolvePopStateAction(
   hash: string,
   options?: { readonly basePath?: string; readonly staticMode?: boolean },
 ): PopStateAction {
+  const focus = parseFocusMode(search, hash);
   if (hasServerlessTaskHash(hash)) {
-    return { kind: "task-hash", hash };
+    return { kind: "task-hash", hash, focus };
   }
   return {
     kind: "route",
+    focus,
     route: parseIdeRoute(pathname, search, {
       ...(options?.basePath !== undefined ? { basePath: options.basePath } : {}),
       ...(options?.staticMode ? { hash } : {}),

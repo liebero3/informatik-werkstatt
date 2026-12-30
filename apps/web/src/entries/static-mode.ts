@@ -171,21 +171,89 @@ export function buildSqlExecutePayload(input: SqlExecuteBodyInput): {
   };
 }
 
+const VIRTUAL_APP_PATH_RE = /(?:^|\/)app(?:\/|$)/i;
+
+/**
+ * Resolves the real static entry pathname (HTTP 200) for static deployments so virtual
+ * `404.html` SPA paths (`/app/werkstatt/...`) never stick before `#/...` or `?focus=1#s=v1...`.
+ */
+export function resolveStaticEntryPathname(options: {
+  readonly currentPathname: string;
+  readonly currentOrigin?: string;
+  readonly basePath?: string;
+  readonly documentBaseUri?: string;
+}): string {
+  const normalizedBase =
+    options.basePath !== undefined && options.basePath.trim().length > 0
+      ? normalizeStaticBasePath(options.basePath)
+      : undefined;
+
+  if (normalizedBase !== undefined && normalizedBase.startsWith("/")) {
+    if (
+      options.currentPathname === `${normalizedBase}index.html` ||
+      options.currentPathname === `${normalizedBase}ide.html`
+    ) {
+      return options.currentPathname;
+    }
+    return normalizedBase;
+  }
+
+  const docBase =
+    options.documentBaseUri !== undefined
+      ? options.documentBaseUri.trim()
+      : typeof document !== "undefined" && typeof document.baseURI === "string"
+        ? document.baseURI.trim()
+        : "";
+  if (docBase.length > 0) {
+    try {
+      const docUrl = new URL(docBase);
+      const sameOrigin =
+        options.currentOrigin === undefined || docUrl.origin === options.currentOrigin;
+      if (
+        (docUrl.protocol === "http:" || docUrl.protocol === "https:") &&
+        sameOrigin &&
+        !VIRTUAL_APP_PATH_RE.test(docUrl.pathname)
+      ) {
+        return docUrl.pathname;
+      }
+    } catch {
+      // Fall through to pathname normalization below.
+    }
+  }
+
+  if (VIRTUAL_APP_PATH_RE.test(options.currentPathname)) {
+    const stripped = options.currentPathname.replace(/\/app(?:\/.*)?$/i, "");
+    return stripped.length > 0 ? `${stripped.replace(/\/+$/, "")}/` : "/";
+  }
+
+  return options.currentPathname;
+}
+
 /**
  * Resolves the target URL after a shared-device wipe or logout (respecting static hash
- * routing and `OIDE_STATIC_BASE` instead of hardcoding `"/app"`).
+ * routing, `404.html` deep-link `<base href="/" />`, and `OIDE_STATIC_BASE`).
  */
 export function resolveStaticHomeLocationUrl(options: {
   readonly staticMode: boolean;
   readonly useHashRouting: boolean;
   readonly basePath: string;
   readonly currentPathname: string;
+  readonly currentOrigin?: string;
+  readonly documentBaseUri?: string;
 }): string {
   if (!options.staticMode) {
     return "/app";
   }
   if (options.useHashRouting) {
-    return `${options.currentPathname}#/`;
+    const entryPathname = resolveStaticEntryPathname({
+      currentPathname: options.currentPathname,
+      basePath: options.basePath,
+      ...(options.currentOrigin !== undefined ? { currentOrigin: options.currentOrigin } : {}),
+      ...(options.documentBaseUri !== undefined
+        ? { documentBaseUri: options.documentBaseUri }
+        : {}),
+    });
+    return `${entryPathname}#/`;
   }
   const normalized = normalizeStaticBasePath(options.basePath);
   if (normalized === "/") {

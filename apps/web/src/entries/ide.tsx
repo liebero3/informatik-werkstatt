@@ -174,6 +174,7 @@ import {
   createStaticModeApiFetch,
   resolveRuntimeCapabilities,
   resolveStaticBasePath,
+  resolveStaticEntryPathname,
   resolveStaticHomeLocationUrl,
   resolveStaticSandboxUrl,
 } from "./static-mode.js";
@@ -619,9 +620,15 @@ function readAuthHandoff(): {
 }
 
 function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
-  const capabilities = useMemo(() => resolveRuntimeCapabilities(), []);
-  const staticBasePath = useMemo(() => resolveStaticBasePath(), []);
-  const useHashRouting = capabilities.staticMode && staticBasePath === "./";
+  const capabilities = useMemo(
+    () => resolveRuntimeCapabilities({ staticMode: IS_BUILD_STATIC_MODE }),
+    [],
+  );
+  const staticBasePath = useMemo(
+    () => (IS_BUILD_STATIC_MODE ? resolveStaticBasePath() : "/"),
+    [],
+  );
+  const useHashRouting = IS_BUILD_STATIC_MODE && staticBasePath === "./";
 
   const hasInitialServerlessTaskHash = useMemo<boolean>(() => {
     if (capabilities.schoolAuth && readAuthHandoff() !== null) {
@@ -804,7 +811,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const fileImportInputRef = useRef<HTMLInputElement | null>(null);
   const taskHashControllerRef = useRef(createServerlessTaskHashController());
   const decodeAndApplyTaskHashRef = useRef<
-    (hash: string, isCancelled?: () => boolean) => Promise<void>
+    (
+      hash: string,
+      opts?: { readonly isCancelled?: () => boolean; readonly syncFocus?: boolean },
+    ) => Promise<void>
   >(async () => {});
 
   useEffect(() => {
@@ -1609,10 +1619,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     return keepLinksSignedIn(authClient);
   }, [authClient, capabilities.schoolAuth]);
 
-  const staticApiFetch = useMemo(() => createStaticModeApiFetch(), []);
+  const staticApiFetch = useMemo(
+    () => (IS_BUILD_STATIC_MODE ? createStaticModeApiFetch() : null),
+    [],
+  );
   const apiFetch = useCallback(
     (path: string, init: RequestInit = {}) => {
-      if (!capabilities.hasBackend) {
+      if (IS_BUILD_STATIC_MODE && staticApiFetch !== null) {
         return staticApiFetch(path, init);
       }
       return authClient.send(() => {
@@ -2232,7 +2245,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
   const showRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync") => {
+    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync", syncFocus?: boolean) => {
       if (mode !== "sync") {
         const targetRouteUrl = capabilities.staticMode
           ? formatIdeRoute(nextRoute, {
@@ -2248,10 +2261,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }
 
         let nextUrl: string;
-        if (useHashRouting) {
+        if (IS_BUILD_STATIC_MODE && useHashRouting) {
           const searchStr = nextSearchParams.toString();
           const searchPart = searchStr.length > 0 ? `?${searchStr}` : "";
-          nextUrl = `${currentUrl.pathname}${searchPart}${targetRouteUrl}`;
+          const entryPathname = resolveStaticEntryPathname({
+            currentPathname: currentUrl.pathname,
+            currentOrigin: currentUrl.origin,
+            basePath: staticBasePath,
+          });
+          nextUrl = `${entryPathname}${searchPart}${targetRouteUrl}`;
         } else {
           const withAuth = hasAuthHandoffQuery(window.location.search)
             ? preserveAuthHandoffQuery(targetRouteUrl, window.location.search)
@@ -2276,6 +2294,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         } else if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
           window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
         }
+      } else if (syncFocus !== undefined) {
+        setFocusMode(syncFocus);
       }
       routeRef.current = nextRoute;
       setRoute(nextRoute);
@@ -2361,16 +2381,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Decides for every change of route, also by the browser's buttons, whether the task is left. */
   const navigateToRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync" = "push") => {
+    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync" = "push", syncFocus?: boolean) => {
       if (ideRoutesEqual(routeRef.current, nextRoute)) {
         // Staying also calls off a leave that is still waiting for its save.
         leaveSeqRef.current += 1;
         setBlockedLeave(null);
-        showRoute(nextRoute, mode);
+        showRoute(nextRoute, mode, syncFocus);
       } else if (isNavigationLocked) {
         restoreAddress();
       } else {
-        leaveWorkspace(() => showRoute(nextRoute, mode));
+        leaveWorkspace(() => showRoute(nextRoute, mode, syncFocus));
       }
     },
     [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
@@ -2394,15 +2414,12 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           restoreAddress();
           return;
         }
-        if (parseFocusMode(window.location.search, action.hash)) {
-          setFocusMode(true);
-        }
         if (taskHashControllerRef.current.handlePopStateTaskHash(action.hash)) {
-          void decodeAndApplyTaskHashRef.current(action.hash);
+          void decodeAndApplyTaskHashRef.current(action.hash, { syncFocus: action.focus });
         }
         return;
       }
-      navigateToRoute(action.route, "sync");
+      navigateToRoute(action.route, "sync", action.focus);
     };
     window.addEventListener("popstate", handlePopState);
     return () => {
@@ -4377,12 +4394,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setAssignmentsError(null);
     setRouteStatusNotice(null);
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
-    const homeUrl = resolveStaticHomeLocationUrl({
-      staticMode: capabilities.staticMode,
-      useHashRouting,
-      basePath: staticBasePath,
-      currentPathname: window.location.pathname,
-    });
+    const homeUrl = IS_BUILD_STATIC_MODE
+      ? resolveStaticHomeLocationUrl({
+          staticMode: true,
+          useHashRouting,
+          basePath: staticBasePath,
+          currentPathname: window.location.pathname,
+          currentOrigin: window.location.origin,
+        })
+      : "/app";
     window.history.replaceState(null, "", homeUrl);
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
@@ -4464,12 +4484,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       ).catch(() => setAuthError(LOGOUT_FAILED_DE));
     }
     nativeHost.setAuthToken(null);
-    const homeUrl = resolveStaticHomeLocationUrl({
-      staticMode: capabilities.staticMode,
-      useHashRouting,
-      basePath: staticBasePath,
-      currentPathname: window.location.pathname,
-    });
+    const homeUrl = IS_BUILD_STATIC_MODE
+      ? resolveStaticHomeLocationUrl({
+          staticMode: true,
+          useHashRouting,
+          basePath: staticBasePath,
+          currentPathname: window.location.pathname,
+          currentOrigin: window.location.origin,
+        })
+      : "/app";
     window.history.replaceState(null, "", homeUrl);
     routeRef.current = { kind: "home" };
     setRoute({ kind: "home" });
@@ -4990,6 +5013,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       readonly statusMessage: string;
       readonly updateTaskMeta?: boolean;
       readonly historyMode?: "push" | "none";
+      readonly syncFocus?: boolean;
     }) => {
       if (isExamMode || isNavigationLocked) {
         return;
@@ -5060,6 +5084,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }
         setRouteStatusNotice(null);
         setConsoleOutput(input.statusMessage);
+        if (input.syncFocus !== undefined) {
+          setFocusMode(input.syncFocus);
+        }
         if (input.historyMode === "none") {
           setRoute({ kind: "workshop", moduleKind: input.moduleKind });
         } else {
@@ -5076,25 +5103,45 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     [closeActiveWorkspace, isExamMode, isNavigationLocked, leaveWorkspace, showRoute],
   );
 
-  decodeAndApplyTaskHashRef.current = async (hash: string, isCancelled?: () => boolean) => {
-    const mod = await import("./task-hash-link.js");
-    if (isCancelled?.() === true) {
-      return;
-    }
-    const decodedTask = mod.decodeServerlessTaskHash(hash);
-    if (decodedTask !== null) {
-      applyLocalProjectState({
-        moduleKind: decodedTask.moduleKind,
-        files: decodedTask.files,
-        activeFilePath: decodedTask.activeFilePath ?? decodedTask.files[0]!.path,
-        ...(decodedTask.title !== undefined ? { title: decodedTask.title } : {}),
-        ...(decodedTask.instructionsMarkdown !== undefined
-          ? { instructionsMarkdown: decodedTask.instructionsMarkdown }
-          : {}),
-        ...(decodedTask.seedSql !== undefined ? { seedSql: decodedTask.seedSql } : {}),
-        statusMessage: `Aufgaben-Link „${decodedTask.title ?? WORKSHOP_TITLES_DE[decodedTask.moduleKind]}“ geladen.`,
-        historyMode: "none",
-      });
+  decodeAndApplyTaskHashRef.current = async (
+    hash: string,
+    opts?: { readonly isCancelled?: () => boolean; readonly syncFocus?: boolean },
+  ) => {
+    try {
+      const mod = await import("./task-hash-link.js");
+      if (opts?.isCancelled?.() === true) {
+        return;
+      }
+      const decodedTask = mod.decodeServerlessTaskHash(hash);
+      if (decodedTask !== null) {
+        applyLocalProjectState({
+          moduleKind: decodedTask.moduleKind,
+          files: decodedTask.files,
+          activeFilePath: decodedTask.activeFilePath ?? decodedTask.files[0]!.path,
+          ...(decodedTask.title !== undefined ? { title: decodedTask.title } : {}),
+          ...(decodedTask.instructionsMarkdown !== undefined
+            ? { instructionsMarkdown: decodedTask.instructionsMarkdown }
+            : {}),
+          ...(decodedTask.seedSql !== undefined ? { seedSql: decodedTask.seedSql } : {}),
+          statusMessage: `Aufgaben-Link „${decodedTask.title ?? WORKSHOP_TITLES_DE[decodedTask.moduleKind]}“ geladen.`,
+          historyMode: "none",
+          ...(opts?.syncFocus !== undefined ? { syncFocus: opts.syncFocus } : {}),
+        });
+      } else {
+        if (opts?.syncFocus !== undefined) {
+          setFocusMode(opts.syncFocus);
+        }
+        setRouteStatusNotice(
+          "Der Aufgaben-Link (#s=v1…) ist unvollständig oder ungültig und konnte nicht geladen werden.",
+        );
+      }
+    } catch {
+      if (opts?.isCancelled?.() === true) {
+        return;
+      }
+      setRouteStatusNotice(
+        "Der Aufgaben-Link konnte nicht geladen werden. Bitte Seite neu laden oder erneut versuchen.",
+      );
     }
   };
 
@@ -5109,11 +5156,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return;
     }
     let cancelled = false;
-    void decodeAndApplyTaskHashRef.current(initialHash, () => cancelled).finally(() => {
-      if (!cancelled) {
-        setInitialTaskHashLoading(false);
-      }
-    });
+    void decodeAndApplyTaskHashRef
+      .current(initialHash, { isCancelled: () => cancelled })
+      .finally(() => {
+        if (!cancelled) {
+          setInitialTaskHashLoading(false);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -5125,13 +5174,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (isNavigationLocked || isExamMode) {
         return;
       }
-      if (parseFocusMode(window.location.search, window.location.hash)) {
-        setFocusMode(true);
-      }
       const currentHash = window.location.hash;
+      const nextFocus = parseFocusMode(window.location.search, currentHash);
       if (hasServerlessTaskHash(currentHash)) {
         if (taskHashControllerRef.current.shouldHandleHashChangeTaskHash(currentHash)) {
-          void decodeAndApplyTaskHashRef.current(currentHash);
+          void decodeAndApplyTaskHashRef.current(currentHash, { syncFocus: nextFocus });
         }
         return;
       }
@@ -5140,9 +5187,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           basePath: staticBasePath,
           staticMode: true,
         });
-        if (!ideRoutesEqual(routeRef.current, next)) {
-          navigateToRoute(next, "sync");
-        }
+        navigateToRoute(next, "sync", nextFocus);
+      } else {
+        navigateToRoute(routeRef.current, "sync", nextFocus);
       }
     };
     window.addEventListener("hashchange", handleHashChange);
@@ -6491,7 +6538,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               : {})}
             theme={theme}
             key={workspaceSessionKey}
-            {...(capabilities.staticMode
+            {...(IS_BUILD_STATIC_MODE
               ? { sandboxUrl: resolveStaticSandboxUrl({ basePath: staticBasePath }) }
               : {})}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
@@ -9075,51 +9122,57 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         );
       })() : null}
 
-      {taskLinkModalOpen && TaskLinkModalComp === null ? (
-        <div
-          class="oide-modal-backdrop"
-          data-theme={theme}
-          data-profile={profile}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              setTaskLinkModalOpen(false);
-            }
-          }}
-        >
-          <DialogBox
-            onEscape={() => setTaskLinkModalOpen(false)}
-            class="oide-modal"
-            role="dialog"
-            aria-label="Aufgaben-Link teilen"
+      {(() => {
+        const fallback =
+          taskLinkModalOpen && TaskLinkModalComp === null
+            ? {
+                label: "Aufgaben-Link teilen",
+                loading: "Aufgaben-Link-Dialog wird geladen…",
+                error: taskLinkChunkError,
+                onRetry: () => setTaskLinkChunkRetryTick((t) => t + 1),
+                onClose: () => setTaskLinkModalOpen(false),
+              }
+            : ramCheckpointsModalOpen && RamCheckpointsModalComp === null
+              ? {
+                  label: "Stände merken",
+                  loading: "Stand-Dialog wird geladen…",
+                  error: ramCheckpointsChunkError,
+                  onRetry: () => setRamCheckpointsChunkRetryTick((t) => t + 1),
+                  onClose: () => setRamCheckpointsModalOpen(false),
+                }
+              : null;
+        if (fallback === null) return null;
+        return (
+          <div
+            class="oide-modal-backdrop"
+            data-theme={theme}
+            data-profile={profile}
+            onClick={(event) => {
+              if (event.target === event.currentTarget) fallback.onClose();
+            }}
           >
-            <div class="oide-empty-state" role={taskLinkChunkError !== null ? "alert" : "status"}>
-              {taskLinkChunkError !== null ? (
-                <>
-                  <p style={{ margin: "0 0 10px 0" }}>{taskLinkChunkError}</p>
-                  <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--primary"
-                      onClick={() => setTaskLinkChunkRetryTick((t) => t + 1)}
-                    >
-                      Erneut versuchen
-                    </button>
-                    <button
-                      type="button"
-                      class="oide-btn"
-                      onClick={() => setTaskLinkModalOpen(false)}
-                    >
-                      Schließen
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p style={{ margin: 0 }}>Aufgaben-Link-Dialog wird geladen…</p>
-              )}
-            </div>
-          </DialogBox>
-        </div>
-      ) : null}
+            <DialogBox onEscape={fallback.onClose} class="oide-modal" role="dialog" aria-label={fallback.label}>
+              <div class="oide-empty-state" role={fallback.error !== null ? "alert" : "status"}>
+                {fallback.error !== null ? (
+                  <>
+                    <p style={{ margin: "0 0 10px 0" }}>{fallback.error}</p>
+                    <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
+                      <button type="button" class="oide-btn oide-btn--primary" onClick={fallback.onRetry}>
+                        Erneut versuchen
+                      </button>
+                      <button type="button" class="oide-btn" onClick={fallback.onClose}>
+                        Schließen
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p style={{ margin: 0 }}>{fallback.loading}</p>
+                )}
+              </div>
+            </DialogBox>
+          </div>
+        );
+      })()}
 
       {ramCheckpointsModalOpen && RamCheckpointsModalComp !== null ? (
         <RamCheckpointsModalComp
@@ -9134,55 +9187,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           onClearAll={handleClearRamCheckpoints}
           onClose={() => setRamCheckpointsModalOpen(false)}
         />
-      ) : null}
-
-      {ramCheckpointsModalOpen && RamCheckpointsModalComp === null ? (
-        <div
-          class="oide-modal-backdrop"
-          data-theme={theme}
-          data-profile={profile}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              setRamCheckpointsModalOpen(false);
-            }
-          }}
-        >
-          <DialogBox
-            onEscape={() => setRamCheckpointsModalOpen(false)}
-            class="oide-modal"
-            role="dialog"
-            aria-label="Stände merken"
-          >
-            <div
-              class="oide-empty-state"
-              role={ramCheckpointsChunkError !== null ? "alert" : "status"}
-            >
-              {ramCheckpointsChunkError !== null ? (
-                <>
-                  <p style={{ margin: "0 0 10px 0" }}>{ramCheckpointsChunkError}</p>
-                  <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
-                    <button
-                      type="button"
-                      class="oide-btn oide-btn--primary"
-                      onClick={() => setRamCheckpointsChunkRetryTick((t) => t + 1)}
-                    >
-                      Erneut versuchen
-                    </button>
-                    <button
-                      type="button"
-                      class="oide-btn"
-                      onClick={() => setRamCheckpointsModalOpen(false)}
-                    >
-                      Schließen
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p style={{ margin: 0 }}>Stand-Dialog wird geladen…</p>
-              )}
-            </div>
-          </DialogBox>
-        </div>
       ) : null}
 
       {practiceModal}

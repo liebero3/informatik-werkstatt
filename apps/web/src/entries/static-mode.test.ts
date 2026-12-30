@@ -7,6 +7,7 @@ import {
   normalizeStaticBasePath,
   resolveRuntimeCapabilities,
   resolveStaticBasePath,
+  resolveStaticEntryPathname,
   resolveStaticHomeLocationUrl,
   resolveStaticSandboxUrl,
 } from "./static-mode.js";
@@ -215,5 +216,34 @@ describe("static-mode — RuntimeCapabilities & zero-API fail-closed guard", () 
         currentPathname: "/app/werkstatt/web",
       }),
     ).toBe("/app");
+
+    // 404.html deep-link under relative `./` hash routing normalizes virtual `/app/...`
+    // via `document.baseURI` back to the real root entry (`/#/`) so reload returns HTTP 200.
+    expect(
+      resolveStaticHomeLocationUrl({
+        staticMode: true,
+        useHashRouting: true,
+        basePath: "./",
+        currentPathname: "/app/werkstatt/sql",
+        currentOrigin: "https://host",
+        documentBaseUri: "https://host/",
+      }),
+    ).toBe("/#/");
+
+    expect(
+      resolveStaticEntryPathname({
+        currentPathname: "/app/werkstatt/sql",
+        currentOrigin: "https://host",
+        basePath: "./",
+        documentBaseUri: "https://host/",
+      }),
+    ).toBe("/");
+
+    expect(
+      resolveStaticEntryPathname({
+        currentPathname: "/schule/app/werkstatt/java",
+        basePath: "./",
+      }),
+    ).toBe("/schule/");
   });
 });
