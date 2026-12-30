@@ -674,6 +674,11 @@ export class GridWorldEngine {
     return this._totalCollisions;
   }
 
+  /** Sequence number of the most recently encoded stage command. */
+  get currentSeq(): number {
+    return this.encoder.lastSeq;
+  }
+
   setSourceAnchor(
     anchor: (Omit<SourceAnchor, "sourceId"> & { readonly sourceId?: number }) | null,
   ): this {

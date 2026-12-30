@@ -22,9 +22,30 @@ import {
 } from "./selection.js";
 import { findNextStop } from "./tree-navigation.js";
 import { preventTextSelection } from "./use-block-drag.js";
+import type { BlocksLoopProgress } from "./vm.js";
 
 /** `hidden`: not drawn at all, because its script is folded. */
 export type MarkVisibility = "visible" | "above" | "below" | "hidden";
+
+export interface BlockLiveVarChip {
+  readonly name: string;
+  readonly textDe: string;
+  readonly changed: boolean;
+}
+
+export interface BlockLiveBadges {
+  /** Active loop iteration counters keyed by loop blockId (supports nested loops). */
+  readonly loops?: Readonly<Record<string, BlocksLoopProgress>>;
+  /** Branch decision (`true` = JA, `false` = NEIN) for the active `if_else` or `while_do` block. */
+  readonly branchDecision?: { readonly blockId: string; readonly taken: boolean } | null;
+  /** Live variable chips for the active block (`44 → 52` or `20`). */
+  readonly varChips?: {
+    readonly blockId: string;
+    readonly chips: readonly BlockLiveVarChip[];
+  } | null;
+  /** Block IDs flagged by the didactic Error Detective. */
+  readonly diagnosticBlockIds?: ReadonlySet<string>;
+}
 
 /**
  * Only `doc` is required. Without callbacks the tree is a plain picture of the program: no
@@ -37,6 +58,8 @@ export interface BlockTreeViewProps {
   readonly selectedBlockId?: string | null;
   /** Block that belongs to the shown program step. */
   readonly activeBlockId?: string | null;
+  /** Inline live debugger badges (loop counter, JA/NEIN branch, variable diffs, diagnostics). */
+  readonly liveBadges?: BlockLiveBadges;
   readonly insertionPoint?: InsertionPoint | null;
   /** `below` is the position under the tapped row, when that is not the head of the block. */
   readonly onSelectBlock?: (blockId: string, below?: InsertionPoint) => void;
@@ -133,9 +156,23 @@ function BlockRow({
   readonly block: BlockNode;
   readonly tree: TreeProps;
 }) {
-  const { onSelectBlock, onBlockKeyDown, onGripPointerDown } = tree;
+  const { onSelectBlock, onBlockKeyDown, onGripPointerDown, liveBadges } = tree;
   const [first, ...rest] = describeBlock(block).parts;
   const isPaused = block.disabled === true;
+  const loopProgress =
+    liveBadges?.loops !== undefined && Object.hasOwn(liveBadges.loops, block.id)
+      ? liveBadges.loops[block.id]
+      : undefined;
+  const branchDecision =
+    liveBadges?.branchDecision?.blockId === block.id ? liveBadges.branchDecision : null;
+  const varChips =
+    liveBadges?.varChips?.blockId === block.id ? liveBadges.varChips.chips : undefined;
+  const hasDiagnostic = liveBadges?.diagnosticBlockIds?.has(block.id) === true;
+  const hasLiveGroup =
+    loopProgress !== undefined ||
+    branchDecision !== null ||
+    (varChips !== undefined && varChips.length > 0) ||
+    hasDiagnostic;
   const name = (
     <>
       {onGripPointerDown === undefined ? <BlockIcon kind={block.kind} /> : null}
@@ -180,6 +217,62 @@ function BlockRow({
       {rest.map((part, index) => (
         <PartView key={index} part={part} tree={tree} />
       ))}
+      {hasLiveGroup ? (
+        <span class="oide-blk-live-group">
+          {loopProgress !== undefined ? (
+            <span
+              class="oide-blk-live oide-blk-live--loop"
+              data-live-kind="loop"
+              aria-label={
+                loopProgress.total !== undefined
+                  ? `Durchlauf ${loopProgress.current} von ${loopProgress.total}`
+                  : `Durchlauf ${loopProgress.current}`
+              }
+            >
+              {loopProgress.total !== undefined
+                ? `${loopProgress.current} / ${loopProgress.total}`
+                : `Durchlauf ${loopProgress.current}`}
+            </span>
+          ) : null}
+          {branchDecision !== null ? (
+            <span
+              class={`oide-blk-live ${branchDecision.taken ? "oide-blk-live--yes" : "oide-blk-live--no"}`}
+              data-live-kind="branch"
+              data-branch={branchDecision.taken ? "yes" : "no"}
+              aria-label={
+                branchDecision.taken ? "Bedingung erfüllt: JA" : "Bedingung nicht erfüllt: NEIN"
+              }
+            >
+              {branchDecision.taken ? "✓ JA" : "✗ NEIN"}
+            </span>
+          ) : null}
+          {varChips?.map((chip) => (
+            <span
+              key={chip.name}
+              class={`oide-blk-live oide-blk-live--var${chip.changed ? " oide-blk-live--changed" : ""}`}
+              data-live-kind="var"
+              data-changed={chip.changed}
+              aria-label={
+                chip.changed
+                  ? `Variable ${chip.name} geändert: ${chip.textDe}`
+                  : `Variable ${chip.name} ist ${chip.textDe}`
+              }
+            >
+              {chip.changed ? `${chip.name}: ${chip.textDe}` : `${chip.name} = ${chip.textDe}`}
+            </span>
+          ))}
+          {hasDiagnostic ? (
+            <span
+              class="oide-blk-live oide-blk-live--diag"
+              data-live-kind="diagnostic"
+              aria-label="Hinweis vom Fehlerdetektiv"
+              title="Hinweis vom Fehlerdetektiv"
+            >
+              ⚠
+            </span>
+          ) : null}
+        </span>
+      ) : null}
       {isPaused ? <span class="oide-blk-badge">Pausiert</span> : null}
     </div>
   );
@@ -314,6 +407,7 @@ function BlockView({
       data-level={depth % 2 === 0 ? "even" : "odd"}
       data-selected={tree.selectedBlockId === block.id}
       data-active={tree.activeBlockId === block.id}
+      data-diagnostic={tree.liveBadges?.diagnosticBlockIds?.has(block.id) === true}
       data-paused={block.disabled === true}
       data-marked={tree.markedBlockIds?.includes(block.id) === true}
       data-dragged={tree.draggedBlockId === block.id}
@@ -498,6 +592,31 @@ export function BlockTreeView(props: BlockTreeViewProps) {
     return () => observer.disconnect();
     // `isEditable` decides whether the mark is drawn at all.
   }, [doc, foldedIds, insertionPoint, isDragging, isEditable, onMarkVisibilityChange]);
+
+  // Spotlight auto-unfold & auto-scroll when stepping or playing through the program (#151)
+  useEffect(() => {
+    const activeId = props.activeBlockId;
+    if (activeId == null) {
+      return;
+    }
+    const path = findBlockPath(doc, activeId);
+    if (path !== null && foldedIds.includes(path.fiberId)) {
+      setFoldedIds((ids) => ids.filter((id) => id !== path.fiberId));
+      return;
+    }
+    const treeEl = treeRef.current;
+    if (treeEl === null || typeof treeEl.querySelector !== "function") {
+      return;
+    }
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(activeId)
+        : activeId.replaceAll('"', '\\"');
+    const row = treeEl.querySelector(`[data-block-id="${escaped}"] > .oide-blk-row`);
+    if (row !== null && typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [doc, foldedIds, props.activeBlockId]);
 
   const tree: TreeProps = { ...props, openElseIds };
   return (

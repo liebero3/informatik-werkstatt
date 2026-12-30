@@ -30,7 +30,7 @@ import type { GridWorldTheme } from "../core/grid-engine.js";
 import { parsePlotSceneJson, type PlotScene } from "../core/plot-engine.js";
 import { StagePrng } from "../core/prng.js";
 import {
-  findSegmentAtPoint,
+  findSegmentHitAtPoint,
   turtleItemsInDrawOrder,
   type TurtleDot,
   type TurtlePolygon,
@@ -239,6 +239,17 @@ export interface HudRenderItem {
   readonly text: string;
 }
 
+export interface GridCellAnchorHit {
+  readonly anchor: SourceAnchor;
+  readonly seq: number;
+}
+
+export interface StageHitTestResult {
+  readonly anchor: SourceAnchor;
+  readonly seq: number;
+  readonly gridCell?: { readonly x: number; readonly y: number };
+}
+
 export interface StageRenderState {
   mode: StageModeValue;
   worldWidth: number;
@@ -267,6 +278,7 @@ export interface StageRenderState {
   gridTheme: string;
   gridCells: GridRenderCell[];
   gridActors: Map<number, GridRenderActor>;
+  gridCellAnchors: Map<number, GridCellAnchorHit>;
   lastPing: GridPingVisual | null;
   lastCollision: GridCollisionVisual | null;
 
@@ -305,6 +317,7 @@ function createInitialRenderState(): StageRenderState {
     gridTheme: "clean",
     gridCells: [],
     gridActors: new Map(),
+    gridCellAnchors: new Map(),
     lastPing: null,
     lastCollision: null,
     sprites: [],
@@ -330,6 +343,10 @@ function cloneWithSharedDrawing(state: StageRenderState): StageRenderState {
   const gridActors = new Map<number, GridRenderActor>();
   for (const [id, a] of state.gridActors) {
     gridActors.set(id, { ...a });
+  }
+  const gridCellAnchors = new Map<number, GridCellAnchorHit>();
+  for (const [idx, hit] of state.gridCellAnchors) {
+    gridCellAnchors.set(idx, hit);
   }
   const speeches = new Map<number, SpriteSpeechVisual>();
   for (const [id, sp] of state.speeches) {
@@ -359,6 +376,7 @@ function cloneWithSharedDrawing(state: StageRenderState): StageRenderState {
     gridTheme: state.gridTheme,
     gridCells: state.gridCells.map((c) => ({ ...c })),
     gridActors,
+    gridCellAnchors,
     lastPing: state.lastPing !== null ? { ...state.lastPing } : null,
     lastCollision: state.lastCollision !== null ? { ...state.lastCollision } : null,
     sprites: state.sprites.slice(),
@@ -549,6 +567,7 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
         arrowDir: null,
       }));
       state.gridActors.clear();
+      state.gridCellAnchors.clear();
       state.lastPing = null;
       state.lastCollision = null;
       break;
@@ -563,6 +582,9 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
         cell.heat = cmd.heat;
         cell.label = cmd.label;
         cell.arrowDir = cmd.arrowDir;
+      }
+      if (cmd.anchor !== undefined) {
+        state.gridCellAnchors.set(idx, { anchor: cmd.anchor, seq: cmd.seq });
       }
       break;
     }
@@ -581,6 +603,18 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
         actor.x = cmd.toX;
         actor.y = cmd.toY;
         actor.dir = cmd.dir;
+      }
+      if (
+        cmd.anchor !== undefined &&
+        cmd.toX >= 0 &&
+        cmd.toX < state.gridCols &&
+        cmd.toY >= 0 &&
+        cmd.toY < state.gridRows
+      ) {
+        state.gridCellAnchors.set(cmd.toY * state.gridCols + cmd.toX, {
+          anchor: cmd.anchor,
+          seq: cmd.seq,
+        });
       }
       state.lastCollision = null;
       break;
@@ -609,6 +643,9 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
           cell.marked = false;
         }
       }
+      if (cmd.anchor !== undefined) {
+        state.gridCellAnchors.set(idx, { anchor: cmd.anchor, seq: cmd.seq });
+      }
       break;
     }
     case StageOpCode.GridCollision:
@@ -617,6 +654,33 @@ function applyCommandToRenderState(state: StageRenderState, cmd: DecodedStageCom
         targetY: cmd.targetY,
         reason: cmd.reason,
       };
+      if (cmd.anchor !== undefined) {
+        if (
+          cmd.targetX >= 0 &&
+          cmd.targetX < state.gridCols &&
+          cmd.targetY >= 0 &&
+          cmd.targetY < state.gridRows
+        ) {
+          state.gridCellAnchors.set(cmd.targetY * state.gridCols + cmd.targetX, {
+            anchor: cmd.anchor,
+            seq: cmd.seq,
+          });
+        } else {
+          const actor = state.gridActors.get(cmd.actorId);
+          if (
+            actor !== undefined &&
+            actor.x >= 0 &&
+            actor.x < state.gridCols &&
+            actor.y >= 0 &&
+            actor.y < state.gridRows
+          ) {
+            state.gridCellAnchors.set(actor.y * state.gridCols + actor.x, {
+              anchor: cmd.anchor,
+              seq: cmd.seq,
+            });
+          }
+        }
+      }
       break;
     case StageOpCode.SpriteFrameBatch:
       state.sprites = cmd.sprites.slice();
@@ -963,12 +1027,15 @@ export class StageCanvas2DRenderer implements StagePort {
     this.applyBatches([packet]);
   }
 
-  /** Applies a whole run and paints once, so long runs do not repaint the drawing per packet. */
-  applyBatches(packets: readonly CommandBatchPacket[]): void {
+  /** Applies a whole run and paints once, optionally seeking straight to `initialSeq`. */
+  applyBatches(packets: readonly CommandBatchPacket[], initialSeq?: number): void {
     for (const packet of packets) {
       this.history.appendBatch(packet);
     }
-    this.renderState = cloneRenderState(this.history.currentLatestState as StageRenderState);
+    this.renderState =
+      initialSeq !== undefined
+        ? this.history.seekToSeq(initialSeq)
+        : cloneRenderState(this.history.currentLatestState as StageRenderState);
     this.render();
   }
 
@@ -984,14 +1051,66 @@ export class StageCanvas2DRenderer implements StagePort {
   }
 
   /**
+   * Reverse Source-Mapping click handler returning both `SourceAnchor` and exact command `seq`.
+   * Supports both Turtle segments and visited/collided GridWorld cells.
+   */
+  hitTestDetail(screenX: number, screenY: number, tolerancePx = 8): StageHitTestResult | null {
+    if (!Number.isFinite(screenX) || !Number.isFinite(screenY)) {
+      return null;
+    }
+    if (this.renderState.mode === StageMode.Turtle) {
+      const worldPt = screenToWorld(screenX, screenY, this.viewport);
+      const worldTolerance = tolerancePx / Math.max(0.01, this.viewport.scale);
+      const direct = findSegmentHitAtPoint(
+        this.renderState.segments,
+        worldPt.x,
+        worldPt.y,
+        worldTolerance,
+      );
+      if (direct !== null) {
+        return direct;
+      }
+      if (this.showGhostPath && this.renderState.seq < this.history.maxSeq) {
+        return findSegmentHitAtPoint(
+          this.history.currentLatestState.segments,
+          worldPt.x,
+          worldPt.y,
+          worldTolerance,
+        );
+      }
+      return null;
+    }
+    if (this.renderState.mode === StageMode.GridWorld) {
+      const cols = this.renderState.gridCols;
+      const rows = this.renderState.gridRows;
+      if (cols <= 0 || rows <= 0) {
+        return null;
+      }
+      const vp = this.viewport;
+      const cellW = (vp.worldWidth / cols) * vp.scale;
+      const cellH = (vp.worldHeight / rows) * vp.scale;
+      if (cellW <= 0 || cellH <= 0) {
+        return null;
+      }
+      const gx = Math.floor((screenX - vp.offsetX) / cellW);
+      const gy = Math.floor((screenY - vp.offsetY) / cellH);
+      if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) {
+        return null;
+      }
+      const hit = this.renderState.gridCellAnchors.get(gy * cols + gx);
+      return hit !== undefined
+        ? { anchor: hit.anchor, seq: hit.seq, gridCell: { x: gx, y: gy } }
+        : null;
+    }
+    return null;
+  }
+
+  /**
    * Reverse Source-Mapping click handler: maps CSS pixel coordinates `(screenX, screenY)`
-   * to world space and returns the `SourceAnchor` of the clicked Turtle segment, if any.
+   * to world space and returns the `SourceAnchor` of the clicked Turtle segment or GridWorld cell.
    */
   hitTest(screenX: number, screenY: number, tolerancePx = 8): SourceAnchor | null {
-    if (this.renderState.mode !== StageMode.Turtle) return null;
-    const worldPt = screenToWorld(screenX, screenY, this.viewport);
-    const worldTolerance = tolerancePx / Math.max(0.01, this.viewport.scale);
-    return findSegmentAtPoint(this.renderState.segments, worldPt.x, worldPt.y, worldTolerance);
+    return this.hitTestDetail(screenX, screenY, tolerancePx)?.anchor ?? null;
   }
 
   render(): void {

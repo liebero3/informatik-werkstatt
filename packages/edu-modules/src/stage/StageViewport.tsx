@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   StageMode,
@@ -17,6 +18,7 @@ import {
   StageCanvas2DRenderer,
   clampDpr,
   type CanvasLike,
+  type StageHitTestResult,
 } from "@oide/stage/renderer";
 import {
   DownloadIcon,
@@ -41,8 +43,20 @@ export interface StageViewportProps {
   readonly initialDemo?: ExtendedStageDemoId;
   /** Optional external timeline sequence number to sync with a parent Time-Travel scrubber. */
   readonly seekSeq?: number;
-  /** Called when the user clicks a drawn Turtle segment with a `SourceAnchor`. */
-  readonly onSelectSourceAnchor?: (anchor: SourceAnchor) => void;
+  /** Hides the built-in timeline footer when an external scrubber drives `seekSeq` (#151). @default false */
+  readonly hideTimeline?: boolean;
+  /** Controlled override for the ghost path overlay (e.g. `false` in PRIMM inspect start state). */
+  readonly showGhostPath?: boolean;
+  /** Called when the user toggles the ghost path overlay button. */
+  readonly onShowGhostPathChange?: (next: boolean) => void;
+  /** Controlled override for the Geodreieck / protractor overlay. */
+  readonly showProtractor?: boolean;
+  /** Called when the user toggles the Geodreieck / protractor button. */
+  readonly onShowProtractorChange?: (next: boolean) => void;
+  /** Optional floating HUD overlay pinned over the canvas (e.g. live variable chips). */
+  readonly hudOverlay?: ComponentChildren;
+  /** Called when the user clicks a drawn Turtle segment or visited GridWorld cell with a `SourceAnchor`. */
+  readonly onSelectSourceAnchor?: (anchor: SourceAnchor, detail?: StageHitTestResult) => void;
   /** Force compact collapsible tools menu for tight embeds such as 360x320 (#130). */
   readonly compactControls?: boolean;
   readonly ariaLabel?: string;
@@ -180,6 +194,12 @@ export function StageViewport({
   showDemoPicker,
   initialDemo = "koch",
   seekSeq,
+  hideTimeline = false,
+  showGhostPath: showGhostPathProp,
+  onShowGhostPathChange,
+  showProtractor: showProtractorProp,
+  onShowProtractorChange,
+  hudOverlay,
   onSelectSourceAnchor,
   compactControls = false,
   ariaLabel = "Interaktive Grafik-Bühne",
@@ -193,12 +213,24 @@ export function StageViewport({
   const [isNarrowContainer, setIsNarrowContainer] = useState<boolean>(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState<boolean>(false);
   const [showGrid, setShowGrid] = useState<boolean>(true);
-  const [showProtractor, setShowProtractor] = useState<boolean>(false);
-  const [showGhostPath, setShowGhostPath] = useState<boolean>(true);
+  const [internalShowProtractor, setInternalShowProtractor] = useState<boolean>(
+    showProtractorProp ?? false,
+  );
+  const [internalShowGhostPath, setInternalShowGhostPath] = useState<boolean>(
+    showGhostPathProp ?? true,
+  );
+  const showProtractor = showProtractorProp ?? internalShowProtractor;
+  const showGhostPath = showGhostPathProp ?? internalShowGhostPath;
   const [showSpriteHitboxes, setShowSpriteHitboxes] = useState<boolean>(true);
   const [currentSeq, setCurrentSeq] = useState<number>(0);
   const currentSeqRef = useRef<number>(0);
   currentSeqRef.current = currentSeq;
+  const seekSeqRef = useRef<number | undefined>(seekSeq);
+  seekSeqRef.current = seekSeq;
+  const lastLoadedRef = useRef<{
+    packets: readonly CommandBatchPacket[] | null;
+    appliedSeq: number | undefined;
+  }>({ packets: null, appliedSeq: undefined });
   const [maxSeq, setMaxSeq] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [stageMode, setStageMode] = useState<number>(StageMode.Turtle);
@@ -355,7 +387,7 @@ export function StageViewport({
     renderer.render();
   }, [showGhostPath, showGrid, showProtractor]);
 
-  // Apply packets whenever they change
+  // Apply packets whenever they change (loads directly at `seekSeq` when controlled to avoid PRIMM spoilers)
   useEffect(() => {
     const renderer = rendererRef.current;
     if (renderer === null) {
@@ -364,14 +396,18 @@ export function StageViewport({
     setIsPlaying(false);
     setSelectedAnchor(null);
     renderer.reset();
-    renderer.applyBatches(activePackets);
+    const initialTarget =
+      seekSeqRef.current !== undefined ? Math.max(0, Math.floor(seekSeqRef.current)) : undefined;
+    renderer.applyBatches(activePackets, initialTarget);
     const total = renderer.history.maxSeq;
+    const applied = initialTarget !== undefined ? Math.min(total, initialTarget) : total;
+    lastLoadedRef.current = { packets: activePackets, appliedSeq: applied };
     setMaxSeq(total);
-    setCurrentSeq(total);
+    setCurrentSeq(applied);
     setStageMode(renderer.currentState.mode);
   }, [activePackets]);
 
-  // Sync external seekSeq when controlled by parent Time-Travel scrubber
+  // Sync external seekSeq when controlled by parent Time-Travel scrubber (O(1) seek, 0 packet reloads)
   useEffect(() => {
     if (seekSeq === undefined) {
       return;
@@ -381,6 +417,13 @@ export function StageViewport({
       return;
     }
     const clamped = Math.max(0, Math.min(renderer.history.maxSeq, Math.floor(seekSeq)));
+    if (
+      lastLoadedRef.current.packets === activePackets &&
+      lastLoadedRef.current.appliedSeq === clamped
+    ) {
+      return;
+    }
+    lastLoadedRef.current = { packets: activePackets, appliedSeq: clamped };
     renderer.seekToSeq(clamped);
     setCurrentSeq(clamped);
   }, [activePackets, seekSeq]);
@@ -395,9 +438,9 @@ export function StageViewport({
     setCurrentSeq(clamped);
   }, []);
 
-  // Playback loop for Timeline-Scrubber (keep renderer side effects outside React/Preact state updaters)
+  // Playback loop for Timeline-Scrubber (disabled when parent drives timeline via `hideTimeline`)
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || hideTimeline) {
       return;
     }
     const stepSize = Math.max(1, Math.ceil(maxSeq / 120));
@@ -419,7 +462,7 @@ export function StageViewport({
     return () => {
       window.clearInterval(timer);
     };
-  }, [isPlaying, maxSeq]);
+  }, [hideTimeline, isPlaying, maxSeq]);
 
   const handleTogglePlay = useCallback(() => {
     if (isPlaying) {
@@ -442,10 +485,10 @@ export function StageViewport({
       const rect = canvas.getBoundingClientRect();
       const screenX = event.clientX - rect.left;
       const screenY = event.clientY - rect.top;
-      const anchor = renderer.hitTest(screenX, screenY, 10);
-      setSelectedAnchor(anchor);
-      if (anchor !== null) {
-        onSelectSourceAnchor?.(anchor);
+      const hit = renderer.hitTestDetail(screenX, screenY, 10);
+      setSelectedAnchor(hit?.anchor ?? null);
+      if (hit !== null) {
+        onSelectSourceAnchor?.(hit.anchor, hit);
       }
     },
     [onSelectSourceAnchor],
@@ -496,11 +539,29 @@ export function StageViewport({
   }, [demoId]);
 
   const isTurtleMode = stageMode === StageMode.Turtle;
+  const isGridMode = stageMode === StageMode.GridWorld;
   const isPlotMode = stageMode === StageMode.Plot;
   const isSpriteMode = stageMode === StageMode.SpriteStage;
   const canExportSvg = isTurtleMode || isPlotMode;
+  const hasToolbarContent = useDemoMode || isTurtleMode || canExportSvg;
   const useCompactToolbar = compactControls || isNarrowContainer;
   const compactTouchStyle = useCompactToolbar ? { minHeight: "44px" } : undefined;
+
+  const handleToggleProtractor = useCallback(() => {
+    const next = !showProtractor;
+    if (showProtractorProp === undefined) {
+      setInternalShowProtractor(next);
+    }
+    onShowProtractorChange?.(next);
+  }, [onShowProtractorChange, showProtractor, showProtractorProp]);
+
+  const handleToggleGhostPath = useCallback(() => {
+    const next = !showGhostPath;
+    if (showGhostPathProp === undefined) {
+      setInternalShowGhostPath(next);
+    }
+    onShowGhostPathChange?.(next);
+  }, [onShowGhostPathChange, showGhostPath, showGhostPathProp]);
 
   const renderToolButtons = () => (
     <>
@@ -575,7 +636,7 @@ export function StageViewport({
             class={`oide-btn oide-btn--compact${showProtractor ? " oide-btn--primary" : ""}`}
             aria-pressed={showProtractor}
             style={compactTouchStyle}
-            onClick={() => setShowProtractor((prev) => !prev)}
+            onClick={handleToggleProtractor}
           >
             Geodreieck
           </button>
@@ -584,7 +645,7 @@ export function StageViewport({
             class={`oide-btn oide-btn--compact${showGhostPath ? " oide-btn--primary" : ""}`}
             aria-pressed={showGhostPath}
             style={compactTouchStyle}
-            onClick={() => setShowGhostPath((prev) => !prev)}
+            onClick={handleToggleGhostPath}
           >
             Geisterpfad
           </button>
@@ -632,6 +693,7 @@ export function StageViewport({
       }}
     >
       {/* Stage Toolbar — collapses tools into a touch-friendly menu on narrow/compact embeds (#130) */}
+      {hasToolbarContent ? (
       <div
         role="toolbar"
         aria-label="Bühnen-Werkzeugleiste"
@@ -689,8 +751,9 @@ export function StageViewport({
           renderToolButtons()
         )}
       </div>
+      ) : null}
 
-      {useCompactToolbar && toolsMenuOpen ? (
+      {hasToolbarContent && useCompactToolbar && toolsMenuOpen ? (
         <div
           id="oide-stage-tools-menu"
           role="region"
@@ -749,13 +812,32 @@ export function StageViewport({
             display: "block",
             width: "100%",
             height: "100%",
-            cursor: isTurtleMode ? "crosshair" : "default",
+            cursor: isTurtleMode
+              ? "crosshair"
+              : isGridMode && onSelectSourceAnchor !== undefined
+                ? "pointer"
+                : "default",
             touchAction: "pan-y",
           }}
         />
+        {hudOverlay !== undefined && hudOverlay !== null && activeToolView === "stage" ? (
+          <div
+            style={{
+              position: "absolute",
+              top: "8px",
+              right: "8px",
+              maxWidth: "min(280px, calc(100% - 16px))",
+              pointerEvents: "none",
+              zIndex: 2,
+            }}
+          >
+            {hudOverlay}
+          </div>
+        ) : null}
       </div>
 
-      {/* Time-Travel Scrubber Footer — wraps cleanly so step counter never clips right on 360px (#130) */}
+      {/* Time-Travel Scrubber Footer — omitted when driven externally via `hideTimeline` (#151) */}
+      {!hideTimeline ? (
       <div
         role="toolbar"
         aria-label="Zeitachsen-Steuerung"
@@ -850,6 +932,7 @@ export function StageViewport({
           </span>
         ) : null}
       </div>
+      ) : null}
     </div>
   );
 }

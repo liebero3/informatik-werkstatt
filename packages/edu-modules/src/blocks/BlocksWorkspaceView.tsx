@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { isProgramFile, type ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
+import type { StageHitTestResult } from "@oide/stage/renderer";
 import {
   AdaptiveTabBar,
   PlayIcon,
@@ -10,22 +11,48 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
+import type { BlockProgramDocument } from "./ast.js";
 import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
 import {
+  StageHudOverlay,
   StagePanel,
   TimeTravelBar,
   VariablesPanel,
   XRayPanel,
 } from "./BlocksInspectorPanels.js";
-import { BlockPicture, BlockTreeView, type MarkVisibility } from "./BlockTreeView.js";
+import {
+  BlockPicture,
+  BlockTreeView,
+  type BlockLiveBadges,
+  type BlockLiveVarChip,
+  type MarkVisibility,
+} from "./BlockTreeView.js";
+import { analyzeBlocksDiagnostics, type BlocksDiagnosticItem } from "./error-detective.js";
 import { BLOCKS_PRESETS } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
+import { findBlockPath } from "./selection.js";
+import {
+  clampTimelineCursor,
+  collectBlockVarNames,
+  findTraceStepForStageHit,
+  getFrameAtCursor,
+  getStageSeqForCursor,
+  playbackIntervalMs,
+  type BlocksExecutionMode,
+  type BlocksPlaybackSpeed,
+} from "./timeline.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
-import { runBlocksProgram } from "./vm.js";
+import {
+  createInitialStagePackets,
+  diffFrameVars,
+  formatVarDiffDe,
+  runBlocksProgram,
+  type BlocksRunResult,
+} from "./vm.js";
 import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
 
 export interface BlocksWorkspaceViewProps {
@@ -40,6 +67,12 @@ export interface BlocksWorkspaceViewProps {
 }
 
 type InspectorTab = "stage" | "xray" | "vars";
+
+interface CachedBlocksRun {
+  readonly source: string;
+  readonly doc: BlockProgramDocument;
+  readonly run: BlocksRunResult;
+}
 
 const PALETTE_ID = "oide-blocks-palette-drawer";
 
@@ -164,8 +197,8 @@ export function BlocksWorkspaceView(props: BlocksWorkspaceViewProps) {
 
 /**
  * Kl. 6 touch-friendly blocks workspace: tap an insertion mark, tap a building block; or drag
- * blocks by their grip, or use the keyboard. This shell only connects editing
- * (`use-block-editor.ts`), dragging, tree, palette and the views next to them.
+ * blocks by their grip, or use the keyboard. Drives a single O(1) timeline across blocks, stage,
+ * X-Ray, live variables and Error Detective (#151).
  */
 function BlocksEditor({
   source,
@@ -175,19 +208,28 @@ function BlocksEditor({
 }: BlocksWorkspaceViewProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("stage");
   const [xrayLang, setXrayLang] = useState<"python" | "java">("python");
-  const [scrubStep, setScrubStep] = useState<number | null>(null);
+  const [mode, setMode] = useState<BlocksExecutionMode>("inspect");
+  const [playbackSpeed, setPlaybackSpeed] = useState<BlocksPlaybackSpeed>(1);
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [cursor, setCursor] = useState<number>(0);
+  const [showGhostPath, setShowGhostPath] = useState<boolean>(false);
+  const [showProtractor, setShowProtractor] = useState<boolean>(false);
+  const [pinStageHud, setPinStageHud] = useState<boolean>(false);
+  const [executedRun, setExecutedRun] = useState<CachedBlocksRun | null>(null);
+  const [backJumpLabelDe, setBackJumpLabelDe] = useState<string | null>(null);
   const [markVisibility, setMarkVisibility] = useState<MarkVisibility>("visible");
   const [paletteOpen, setPaletteOpen] = usePaletteOpen();
   const [focusTabRequest, setFocusTabRequest] = useState<WorkbenchSecondaryTabFocusRequest | null>(
     null,
   );
-  const leaveTimeTravel = useCallback(() => setScrubStep(null), []);
+
+  const pausePlayback = useCallback(() => setIsPlaying(false), []);
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
   const editor = useBlockEditor({
     source,
     readOnly,
     onChange,
-    onInteract: leaveTimeTravel,
+    onInteract: pausePlayback,
     onOpenPalette: openPalette,
   });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
@@ -201,36 +243,328 @@ function BlocksEditor({
     drag === null ? null : drag.target?.kind === "bin" && drag.target.bin === bin;
   const paletteItems = useMemo(() => getPaletteItems(doc.mode), [doc.mode]);
 
-  const fullRun = useMemo(() => runBlocksProgram(doc), [doc]);
-  const stepCount = fullRun.trace.length;
-  const stepIndex = scrubStep === null ? stepCount - 1 : Math.min(stepCount - 1, scrubStep);
-  const activeFrame = fullRun.trace[stepIndex] ?? null;
-  const stagePackets = useMemo(
-    () =>
-      stepIndex < 0 || stepIndex >= stepCount - 1
-        ? fullRun.packets
-        : runBlocksProgram(doc, { maxSteps: stepIndex + 1 }).packets,
-    [doc, fullRun.packets, stepCount, stepIndex],
+  const gridMapKey = useMemo(
+    () => (doc.gridMap !== undefined ? JSON.stringify(doc.gridMap) : ""),
+    [doc.gridMap],
   );
-  const activeBlockId = scrubStep === null ? null : (activeFrame?.blockId ?? null);
+
+  // Initial empty stage before explicit start (0 VM block steps executed, 0 PRIMM spoiler)
+  const initialStage = useMemo(
+    () =>
+      createInitialStagePackets({
+        mode: doc.mode,
+        ...(doc.gridMap !== undefined ? { gridMap: doc.gridMap } : {}),
+      }),
+    [doc.mode, gridMapKey],
+  );
+
+  // Stop playback when the user edits without auto-rerunning the VM
+  useEffect(() => {
+    setIsPlaying(false);
+    setBackJumpLabelDe(null);
+  }, [source]);
+
+  // Reset cached run when switching stage mode or grid level (e.g. loading another template)
+  useEffect(() => {
+    setExecutedRun(null);
+    setCursor(0);
+    setMode("inspect");
+    setShowGhostPath(false);
+  }, [doc.mode, gridMapKey]);
+
+  const isStale = executedRun !== null && executedRun.source !== source;
+  const freshRun = executedRun !== null && !isStale ? executedRun.run : null;
+  const hasRun = executedRun !== null;
+  const stepCount = freshRun?.trace.length ?? 0;
+
+  const ensureFreshRun = useCallback((): { readonly run: BlocksRunResult; readonly wasStale: boolean } => {
+    if (executedRun !== null && executedRun.source === source) {
+      return { run: executedRun.run, wasStale: false };
+    }
+    const run = runBlocksProgram(doc);
+    setExecutedRun({ source, doc, run });
+    return { run, wasStale: true };
+  }, [doc, executedRun, source]);
+
+  // Playback timer: advances cached cursor in O(1) with ZERO VM re-runs
+  useEffect(() => {
+    if (!isPlaying || freshRun === null || stepCount === 0) {
+      return;
+    }
+    const interval = window.setInterval(() => {
+      setCursor((prev) => {
+        const next = prev + 1;
+        if (next >= stepCount) {
+          setIsPlaying(false);
+          return stepCount;
+        }
+        return next;
+      });
+    }, playbackIntervalMs(playbackSpeed));
+    return () => window.clearInterval(interval);
+  }, [freshRun, isPlaying, playbackSpeed, stepCount]);
+
+  const handleSelectMode = useCallback(
+    (nextMode: BlocksExecutionMode) => {
+      if (opened.status === "unreadable") {
+        return;
+      }
+      setBackJumpLabelDe(null);
+      if (nextMode === "inspect") {
+        ensureFreshRun();
+        setMode("inspect");
+        setIsPlaying(false);
+        setShowGhostPath(false);
+        setCursor(0);
+        return;
+      }
+      if (nextMode === "play") {
+        const { run, wasStale } = ensureFreshRun();
+        setMode("play");
+        setShowGhostPath(false);
+        if (wasStale || cursor >= run.trace.length) {
+          setCursor(0);
+        }
+        setIsPlaying(run.trace.length > 0);
+        return;
+      }
+      const { run } = ensureFreshRun();
+      setMode("instant");
+      setIsPlaying(false);
+      setShowGhostPath(true);
+      setCursor(run.trace.length);
+    },
+    [cursor, ensureFreshRun, opened.status],
+  );
+
+  const handleExplicitRun = useCallback(() => {
+    if (opened.status === "unreadable") {
+      return;
+    }
+    const run = runBlocksProgram(doc);
+    setExecutedRun({ source, doc, run });
+    setBackJumpLabelDe(null);
+    setInspectorTab("stage");
+    setFocusTabRequest((prev) => ({
+      tabId: "stage",
+      seq: (prev?.seq ?? 0) + 1,
+      revealOnCompact: true,
+    }));
+    if (mode === "instant") {
+      setIsPlaying(false);
+      setShowGhostPath(true);
+      setCursor(run.trace.length);
+      return;
+    }
+    // From PRIMM inspect start state or play mode, explicit "Ausführen" plays visibly step-by-step
+    setMode("play");
+    setShowGhostPath(false);
+    setCursor(0);
+    setIsPlaying(run.trace.length > 0);
+  }, [doc, mode, opened.status, source]);
+
+  const handleTogglePlay = useCallback(() => {
+    if (isPlaying) {
+      setIsPlaying(false);
+      return;
+    }
+    const { run, wasStale } = ensureFreshRun();
+    if (wasStale || cursor >= run.trace.length) {
+      setCursor(0);
+    }
+    setIsPlaying(run.trace.length > 0);
+  }, [cursor, ensureFreshRun, isPlaying]);
+
+  const handleStepBack = useCallback(() => {
+    setIsPlaying(false);
+    setBackJumpLabelDe(null);
+    setCursor((prev) => Math.max(0, prev - 1));
+  }, []);
+
+  const handleStepForward = useCallback(() => {
+    if (opened.status === "unreadable") {
+      return;
+    }
+    const { run, wasStale } = ensureFreshRun();
+    setIsPlaying(false);
+    setBackJumpLabelDe(null);
+    if (wasStale) {
+      setCursor(run.trace.length > 0 ? 1 : 0);
+      return;
+    }
+    setCursor((prev) => Math.min(run.trace.length, prev + 1));
+  }, [ensureFreshRun, opened.status]);
+
+  const handleSeekCursor = useCallback(
+    (nextCursor: number) => {
+      setIsPlaying(false);
+      setBackJumpLabelDe(null);
+      setCursor(clampTimelineCursor(nextCursor, stepCount));
+    },
+    [stepCount],
+  );
+
+  const activeFrame = useMemo(() => getFrameAtCursor(freshRun, cursor), [cursor, freshRun]);
+  const varDiffs = useMemo(() => diffFrameVars(activeFrame), [activeFrame]);
+  const diagnostics = useMemo(
+    () =>
+      executedRun !== null && !isStale
+        ? analyzeBlocksDiagnostics(executedRun.doc, executedRun.run)
+        : [],
+    [executedRun, isStale],
+  );
+
+  // Stage renders from cached packets & exact encoder seq — ZERO VM re-runs when scrubbing!
+  const stagePackets =
+    executedRun !== null ? executedRun.run.packets : initialStage.packets;
+  const stageSeekSeq =
+    executedRun !== null
+      ? getStageSeqForCursor(executedRun.run, executedRun.run.initSeq, cursor)
+      : initialStage.initSeq;
+
+  const activeBlockId = activeFrame?.blockId ?? null;
   const highlightedBlockId = activeBlockId ?? selectedBlock?.id ?? null;
+
+  const liveBadges = useMemo((): BlockLiveBadges | undefined => {
+    if (freshRun === null) {
+      return undefined;
+    }
+    const diagnosticBlockIds =
+      diagnostics.length > 0 ? new Set(diagnostics.map((item) => item.blockId)) : undefined;
+
+    let varChips: BlockLiveBadges["varChips"] = null;
+    if (activeFrame !== null) {
+      const activeNode = findBlockPath(doc, activeFrame.blockId)?.block;
+      const names = new Set<string>(activeNode !== undefined ? collectBlockVarNames(activeNode) : []);
+      for (const changedName of activeFrame.changedVars ?? []) {
+        names.add(changedName);
+      }
+      const changedSet = new Set(activeFrame.changedVars ?? []);
+      const chips: BlockLiveVarChip[] = [];
+      for (const varName of names) {
+        if (!Object.hasOwn(activeFrame.vars, varName)) {
+          continue;
+        }
+        const current = activeFrame.vars[varName]!;
+        const changed = changedSet.has(varName);
+        const previous =
+          activeFrame.prevVars !== undefined && Object.hasOwn(activeFrame.prevVars, varName)
+            ? activeFrame.prevVars[varName]
+            : undefined;
+        chips.push({
+          name: varName,
+          textDe: formatVarDiffDe(previous, current, changed),
+          changed,
+        });
+      }
+      if (chips.length > 0) {
+        varChips = { blockId: activeFrame.blockId, chips };
+      }
+    }
+
+    const branchDecision =
+      activeFrame !== null && activeFrame.branchTaken !== undefined
+        ? { blockId: activeFrame.blockId, taken: activeFrame.branchTaken }
+        : null;
+
+    if (
+      activeFrame?.activeLoops === undefined &&
+      branchDecision === null &&
+      varChips === null &&
+      diagnosticBlockIds === undefined
+    ) {
+      return undefined;
+    }
+    return {
+      ...(activeFrame?.activeLoops !== undefined ? { loops: activeFrame.activeLoops } : {}),
+      ...(branchDecision !== null ? { branchDecision } : {}),
+      ...(varChips !== null ? { varChips } : {}),
+      ...(diagnosticBlockIds !== undefined ? { diagnosticBlockIds } : {}),
+    };
+  }, [activeFrame, diagnostics, doc, freshRun]);
+
   const xrayEmission = useMemo(
     () => (xrayLang === "python" ? emitBlocksToPython(doc) : emitBlocksToJava(doc)),
     [doc, xrayLang],
   );
+
   const handleStageAnchor = useCallback(
-    (anchor: SourceAnchor) => {
+    (anchor: SourceAnchor, detail?: StageHitTestResult) => {
+      if (freshRun !== null) {
+        const match = findTraceStepForStageHit(freshRun, anchor, detail?.seq, cursor);
+        if (match !== null) {
+          setIsPlaying(false);
+          setCursor(match.cursor);
+          revealBlock(match.blockId);
+          const blockNode = findBlockPath(doc, match.blockId)?.block;
+          const blockLabel = blockNode !== undefined ? `„${getBlockTextDe(blockNode)}“` : match.blockId;
+          const iterLabel =
+            match.loopProgress !== undefined
+              ? match.loopProgress.total !== undefined
+                ? ` · Durchlauf ${match.loopProgress.current} / ${match.loopProgress.total}`
+                : ` · Durchlauf ${match.loopProgress.current}`
+              : "";
+          setBackJumpLabelDe(`${blockLabel} · Schritt ${match.cursor}${iterLabel}`);
+          return;
+        }
+      }
       if (anchor.blockId !== undefined) {
         revealBlock(anchor.blockId);
       }
     },
-    [revealBlock],
+    [cursor, doc, freshRun, revealBlock],
   );
+
+  const handleJumpToDiagnostic = useCallback(
+    (item: BlocksDiagnosticItem) => {
+      setIsPlaying(false);
+      setBackJumpLabelDe(null);
+      if (item.stepIndex !== null && freshRun !== null) {
+        setMode("inspect");
+        setCursor(clampTimelineCursor(item.stepIndex + 1, freshRun.trace.length));
+      }
+      revealBlock(item.blockId);
+    },
+    [freshRun, revealBlock],
+  );
+
+  const togglePinStageHud = useCallback(() => setPinStageHud((prev) => !prev), []);
+  const dismissBackJump = useCallback(() => setBackJumpLabelDe(null), []);
 
   const secondaryTabs = useMemo((): readonly WorkbenchInspectorTab[] => {
     const footer = (
-      <TimeTravelBar stepIndex={stepIndex} stepCount={stepCount} onSeek={setScrubStep} />
+      <TimeTravelBar
+        mode={mode}
+        onSelectMode={handleSelectMode}
+        speed={playbackSpeed}
+        onSelectSpeed={setPlaybackSpeed}
+        isPlaying={isPlaying}
+        onTogglePlay={handleTogglePlay}
+        cursor={cursor}
+        stepCount={stepCount}
+        hasRun={hasRun}
+        isStale={isStale}
+        activeFrame={activeFrame}
+        varDiffs={varDiffs}
+        pinStageHud={pinStageHud}
+        onTogglePinStageHud={togglePinStageHud}
+        backJumpLabelDe={backJumpLabelDe}
+        onDismissBackJump={dismissBackJump}
+        onStepBack={handleStepBack}
+        onStepForward={handleStepForward}
+        onSeekCursor={handleSeekCursor}
+        onRunNow={handleExplicitRun}
+      />
     );
+    const hudOverlay = pinStageHud ? (
+      <StageHudOverlay
+        cursor={cursor}
+        stepCount={stepCount}
+        hasRun={hasRun && !isStale}
+        activeFrame={activeFrame}
+        varDiffs={varDiffs}
+      />
+    ) : null;
     return [
       {
         id: "stage",
@@ -239,6 +573,15 @@ function BlocksEditor({
         render: () => (
           <StagePanel
             packets={stagePackets}
+            seekSeq={stageSeekSeq}
+            showGhostPath={showGhostPath}
+            onShowGhostPathChange={setShowGhostPath}
+            showProtractor={showProtractor}
+            onShowProtractorChange={setShowProtractor}
+            hudOverlay={hudOverlay}
+            diagnostics={diagnostics}
+            {...(freshRun?.error !== undefined ? { runtimeError: freshRun.error } : {})}
+            onJumpToDiagnostic={handleJumpToDiagnostic}
             onSelectSourceAnchor={handleStageAnchor}
             footer={footer}
           />
@@ -262,19 +605,50 @@ function BlocksEditor({
         id: "vars",
         labelDe: "Variablen",
         render: () => (
-          <VariablesPanel run={fullRun} frame={activeFrame} stepIndex={stepIndex} footer={footer} />
+          <VariablesPanel
+            run={freshRun}
+            frame={activeFrame}
+            cursor={cursor}
+            varDiffs={varDiffs}
+            diagnostics={diagnostics}
+            pinStageHud={pinStageHud}
+            onTogglePinStageHud={togglePinStageHud}
+            onJumpToDiagnostic={handleJumpToDiagnostic}
+            footer={footer}
+          />
         ),
       },
     ];
   }, [
     activeFrame,
-    fullRun,
+    backJumpLabelDe,
+    cursor,
+    diagnostics,
+    dismissBackJump,
+    freshRun,
+    handleExplicitRun,
+    handleJumpToDiagnostic,
+    handleSeekCursor,
+    handleSelectMode,
     handleStageAnchor,
+    handleStepBack,
+    handleStepForward,
+    handleTogglePlay,
+    hasRun,
     highlightedBlockId,
+    isPlaying,
+    isStale,
+    mode,
+    pinStageHud,
+    playbackSpeed,
     revealBlock,
+    showGhostPath,
+    showProtractor,
     stagePackets,
+    stageSeekSeq,
     stepCount,
-    stepIndex,
+    togglePinStageHud,
+    varDiffs,
     xrayEmission,
   ]);
 
@@ -291,6 +665,13 @@ function BlocksEditor({
   const markPlaceDe = describeInsertionPointDe(doc, editor.insertionPoint);
   const presetId = BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
   const isSplitSlot = onSecondarySlotChange !== undefined;
+  const runMetaDe =
+    freshRun !== null
+      ? `${freshRun.stepsExecuted} Schritte`
+      : isStale
+        ? "Geändert"
+        : "Bereit";
+
   const editorPane = (
     <div
       ref={editor.paneRef}
@@ -303,15 +684,7 @@ function BlocksEditor({
           type="button"
           class="oide-btn oide-btn--primary"
           disabled={opened.status === "unreadable"}
-          onClick={() => {
-            setScrubStep(null);
-            setInspectorTab("stage");
-            setFocusTabRequest((prev) => ({
-              tabId: "stage",
-              seq: (prev?.seq ?? 0) + 1,
-              revealOnCompact: true,
-            }));
-          }}
+          onClick={handleExplicitRun}
         >
           <PlayIcon size={16} />
           <span>Ausführen</span>
@@ -344,7 +717,7 @@ function BlocksEditor({
           />
         ) : null}
         <span class="oide-toolbar-meta">
-          {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {fullRun.stepsExecuted} Schritte
+          {doc.mode === "turtle" ? "Turtle" : "GridWorld"} · {runMetaDe}
         </span>
       </div>
 
@@ -410,6 +783,7 @@ function BlocksEditor({
               readOnly={!canEdit}
               selectedBlockId={selectedBlock?.id ?? null}
               activeBlockId={activeBlockId}
+              {...(liveBadges !== undefined ? { liveBadges } : {})}
               insertionPoint={editor.insertionPoint}
               markedBlockIds={editor.wrapIds}
               onSelectBlock={editor.selectBlock}
