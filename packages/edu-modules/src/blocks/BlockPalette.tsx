@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import { useMemo, useState } from "preact/hooks";
 import { TrashIcon } from "@oide/ui";
 import { BlockIcon } from "./block-icons.js";
@@ -48,10 +49,19 @@ export interface BlockPaletteProps {
   readonly onLeave: () => void;
   /** `null` while no block is dragged; the palette takes blocks back then. */
   readonly isOverBin: boolean | null;
+  /** Optional variable manager shown when the "Variablen" category is selected. */
+  readonly variableManager?: ComponentChildren;
 }
 
 /** Building blocks to tap. Contains no knowledge about the program it inserts into. */
-export function BlockPalette({ id, items, onInsert, onLeave, isOverBin }: BlockPaletteProps) {
+export function BlockPalette({
+  id,
+  items,
+  onInsert,
+  onLeave,
+  isOverBin,
+  variableManager,
+}: BlockPaletteProps) {
   const [filter, setFilter] = useState<BlockCategory | "all">("all");
   const hasCategories = items.length > MAX_ITEMS_WITHOUT_CATEGORIES;
   const visibleItems = useMemo(
@@ -91,6 +101,9 @@ export function BlockPalette({ id, items, onInsert, onLeave, isOverBin }: BlockP
         {visibleItems.map((item) => (
           <PaletteButton key={item.labelDe} item={item} onInsert={onInsert} />
         ))}
+        {variableManager !== undefined && hasCategories && filter === "vars"
+          ? variableManager
+          : null}
       </div>
       {isOverBin !== null ? (
         <div class="oide-blk-bin" data-over={isOverBin}>

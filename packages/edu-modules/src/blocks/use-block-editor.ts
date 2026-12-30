@@ -12,14 +12,20 @@ import {
   type HistoryDirection,
 } from "./history.js";
 import {
+  countProgramVariableReferences,
   duplicateBlock,
   insertAt,
+  listProgramVariables,
+  mergeVariableNames,
   moveBlock,
   removeById,
+  renameVariable,
   toggleDisabled,
   updateBlock,
+  validateVariableNameDe,
   wrapRange,
 } from "./operations.js";
+import { inferProgramVariableTypes } from "./expr-types.js";
 import { getPaletteItems, type PaletteItem } from "./palette-items.js";
 import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
@@ -91,6 +97,8 @@ interface RecentItems {
 export interface UseBlockEditorOptions {
   readonly source: string;
   readonly readOnly: boolean;
+  /** Policy toggle (#152): blocks variable creation/renaming when `false`. @default true */
+  readonly allowVariables?: boolean;
   readonly onChange: ((nextSource: string) => void) | undefined;
   /** Called whenever the user turns to the program itself (edit or selection). */
   readonly onInteract: () => void;
@@ -105,6 +113,7 @@ export interface UseBlockEditorOptions {
 export function useBlockEditor({
   source,
   readOnly,
+  allowVariables = true,
   onChange,
   onInteract,
   onOpenPalette,
@@ -112,6 +121,7 @@ export function useBlockEditor({
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [mark, setMark] = useState<InsertionPoint | null>(null);
   const [recent, setRecent] = useState<RecentItems>({ mode: "turtle", items: [] });
+  const [declaredVars, setDeclaredVars] = useState<readonly string[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingTemplate, setPendingTemplate] = useState<BlockTemplate | null>(null);
   const [announcement, setAnnouncement] = useState("");
@@ -147,7 +157,22 @@ export function useBlockEditor({
 
   const opened = useMemo(() => openBlockProgram(source), [source]);
   const { doc } = opened;
-  const recentItems = recent.mode === doc.mode ? recent.items : [];
+  const programVariables = useMemo(() => listProgramVariables(doc), [doc]);
+  const availableVariables = useMemo(
+    () =>
+      allowVariables
+        ? mergeVariableNames(programVariables, declaredVars)
+        : programVariables,
+    [allowVariables, declaredVars, programVariables],
+  );
+  const variableReferenceCounts = useMemo(() => countProgramVariableReferences(doc), [doc]);
+  const variableTypes = useMemo(() => inferProgramVariableTypes(doc), [doc]);
+  const recentItems = useMemo(() => {
+    const items = recent.mode === doc.mode ? recent.items : [];
+    return allowVariables
+      ? items
+      : items.filter((item) => item.block.kind !== "set_var" && item.block.kind !== "change_var");
+  }, [allowVariables, doc.mode, recent]);
   const selectedBlock =
     selectedBlockId === null ? null : (findBlockPath(doc, selectedBlockId)?.block ?? null);
   const insertionPoint = useMemo(
@@ -348,6 +373,12 @@ export function useBlockEditor({
 
   const insertItem = useCallback(
     (item: PaletteItem) => {
+      if (
+        !allowVariables &&
+        (item.block.kind === "set_var" || item.block.kind === "change_var")
+      ) {
+        return;
+      }
       const nextDoc = insertAt(doc, insertionPoint, item.block);
       const inserted = getBlocksAt(nextDoc, insertionPoint)?.[insertionPoint.index];
       const returnsToProgram = returnsToProgramRef.current;
@@ -365,7 +396,7 @@ export function useBlockEditor({
         requestFocus(nameSelector(inserted.id));
       }
     },
-    [commit, doc, insertionPoint, recentItems, requestFocus, scrollIntoView, selectIn],
+    [allowVariables, commit, doc, insertionPoint, recentItems, requestFocus, scrollIntoView, selectIn],
   );
 
   const openPalette = useCallback(() => {
@@ -394,11 +425,122 @@ export function useBlockEditor({
       setPendingTemplate(null);
       if (commit(template.document)) {
         fileRef.current.edited = null; // another program, even if its blocks have the same ids
+        setDeclaredVars([]);
         setSelectedBlockId(null);
         setMark(null);
       }
     },
     [commit],
+  );
+
+  const createVariable = useCallback(
+    (rawName: string): string | null => {
+      if (readOnly || !allowVariables || opened.status !== "ready") {
+        return "In dieser Aufgabe können keine neuen Variablen angelegt werden.";
+      }
+      const err = validateVariableNameDe(rawName, availableVariables);
+      if (err !== null) {
+        return err;
+      }
+      const trimmed = rawName.trim();
+      setDeclaredVars((prev) => mergeVariableNames(prev, [trimmed]));
+      setAnnouncement(`Variable „${trimmed}“ angelegt.`);
+      return null;
+    },
+    [allowVariables, availableVariables, opened.status, readOnly],
+  );
+
+  const renameProgramVariable = useCallback(
+    (oldName: string, rawNewName: string): string | null => {
+      if (readOnly || !allowVariables || opened.status !== "ready") {
+        return "In dieser Aufgabe können Variablen nicht umbenannt werden.";
+      }
+      const trimmedOld = oldName.trim();
+      const err = validateVariableNameDe(rawNewName, availableVariables, trimmedOld);
+      if (err !== null) {
+        return err;
+      }
+      const trimmedNew = rawNewName.trim();
+      if (trimmedNew === trimmedOld) {
+        return null;
+      }
+      const usedCount = Object.hasOwn(variableReferenceCounts, trimmedOld)
+        ? (variableReferenceCounts[trimmedOld] ?? 0)
+        : 0;
+      if (usedCount > 0) {
+        const nextDoc = renameVariable(doc, trimmedOld, trimmedNew);
+        if (nextDoc === doc || !commit(nextDoc)) {
+          return "Die Variable konnte nicht umbenannt werden.";
+        }
+        // Drop the old name from RAM-only declarations; the new name now lives in `doc`.
+        setDeclaredVars((prev) => prev.filter((name) => name !== trimmedOld));
+      } else {
+        setDeclaredVars((prev) =>
+          mergeVariableNames(
+            prev.filter((name) => name !== trimmedOld),
+            [trimmedNew],
+          ),
+        );
+      }
+      setRecent((prev) => {
+        const seenLabels = new Set<string>();
+        const updated: PaletteItem[] = [];
+        for (const item of prev.items) {
+          let nextItem = item;
+          if (
+            (item.block.kind === "set_var" || item.block.kind === "change_var") &&
+            item.block.name === trimmedOld
+          ) {
+            const nextBlock = { ...item.block, name: trimmedNew };
+            const nextLabelDe =
+              item.labelDe === `Setze ${trimmedOld} auf 0`
+                ? `Setze ${trimmedNew} auf 0`
+                : item.labelDe === `Ändere ${trimmedOld} um 1`
+                  ? `Ändere ${trimmedNew} um 1`
+                  : item.labelDe;
+            nextItem = { ...item, labelDe: nextLabelDe, block: nextBlock };
+          }
+          if (!seenLabels.has(nextItem.labelDe)) {
+            seenLabels.add(nextItem.labelDe);
+            updated.push(nextItem);
+          }
+        }
+        return { ...prev, items: updated };
+      });
+      setAnnouncement(`Variable „${trimmedOld}“ in „${trimmedNew}“ umbenannt.`);
+      return null;
+    },
+    [allowVariables, availableVariables, commit, doc, opened.status, readOnly, variableReferenceCounts],
+  );
+
+  const removeUnusedVariable = useCallback(
+    (name: string) => {
+      const trimmed = name.trim();
+      const usedCount = Object.hasOwn(variableReferenceCounts, trimmed)
+        ? (variableReferenceCounts[trimmed] ?? 0)
+        : 0;
+      if (usedCount > 0) {
+        return;
+      }
+      setDeclaredVars((prev) => prev.filter((item) => item !== trimmed));
+      setAnnouncement(`Unbenutzte Variable „${trimmed}“ entfernt.`);
+    },
+    [variableReferenceCounts],
+  );
+
+  const insertVariableBlock = useCallback(
+    (kind: "set_var" | "change_var", name: string) => {
+      if (readOnly || !allowVariables || opened.status !== "ready") {
+        return;
+      }
+      const block: BlockNode =
+        kind === "set_var"
+          ? { id: "set_var-1", kind: "set_var", name, value: { kind: "number", value: 0 } }
+          : { id: "change_var-1", kind: "change_var", name, delta: { kind: "number", value: 1 } };
+      const labelDe = kind === "set_var" ? `Setze ${name} auf 0` : `Ändere ${name} um 1`;
+      insertItem({ labelDe, category: "vars", block });
+    },
+    [allowVariables, insertItem, opened.status, readOnly],
   );
 
   const cancelTemplate = useCallback(() => setPendingTemplate(null), []);
@@ -588,8 +730,8 @@ export function useBlockEditor({
         direction === null ||
         isDialogOpen ||
         (target !== document.body && pane?.contains(target) !== true) ||
-        // Text fields undo what was typed in them. Numbers also change without typing.
-        target.matches("input:not([data-slot-trigger])")
+        // Text fields undo what was typed in them. Number spinbuttons also change without typing.
+        target.matches('input:not([role="spinbutton"])')
       ) {
         return;
       }
@@ -728,5 +870,12 @@ export function useBlockEditor({
     wrapIds,
     wrapBlocks,
     cancelWrap,
+    availableVariables,
+    variableReferenceCounts,
+    variableTypes,
+    createVariable,
+    renameProgramVariable,
+    removeUnusedVariable,
+    insertVariableBlock,
   };
 }

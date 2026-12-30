@@ -60,9 +60,13 @@ const pane = {
       : { focus: () => focused.push(selector), scrollIntoView: () => {} },
 };
 
-function open(source: string) {
+function open(source: string, initialOptions: { readonly allowVariables?: boolean } = {}) {
   const root = { childNodes: [], firstChild: null };
-  let props = { source, readOnly: false };
+  let props: { source: string; readOnly: boolean; allowVariables?: boolean } = {
+    source,
+    readOnly: false,
+    ...initialOptions,
+  };
   let writes = 0;
   const now = {} as { editor: Editor; drag: Drag };
   const View = () => {
@@ -649,5 +653,186 @@ describe("an edit that leaves the program as it is", () => {
     await view.do((editor) => editor.replaceBlock(slot!.apply({ kind: "number", value: 2.5 }), true));
     expect(view.source).toBe(before);
     expect(view.writes).toBe(0);
+  });
+});
+
+describe("variable management and undo history (#168)", () => {
+  const setVar = (id: string, name: string, value: number): BlockNode => ({
+    id,
+    kind: "set_var",
+    name,
+    value: { kind: "number", value },
+  });
+  const useVar = (id: string, name: string): BlockNode => ({
+    id,
+    kind: "turtle_forward",
+    steps: { kind: "var", name },
+  });
+
+  it("creates RAM-only variables, inserts blocks, and renames with 1-click undo", async () => {
+    const view = await openWith(setVar("s", "laenge", 20), useVar("g", "laenge"));
+    expect(view.editor.availableVariables).toEqual(["laenge"]);
+    expect(view.editor.variableReferenceCounts["laenge"]).toBe(2);
+
+    // Create a new variable in RAM (zero file writes)
+    let err: string | null = "unset";
+    const writesBefore = view.writes;
+    await view.do((editor) => {
+      err = editor.createVariable("punkte");
+    });
+    expect(err).toBeNull();
+    expect(view.writes).toBe(writesBefore);
+    expect(view.editor.availableVariables).toEqual(["laenge", "punkte"]);
+    expect(view.editor.variableReferenceCounts["punkte"]).toBeUndefined();
+
+    // Duplicate and reserved names are refused with German messages
+    await view.do((editor) => {
+      err = editor.createVariable("punkte");
+    });
+    expect(err).toMatch(/gibt es bereits/);
+    await view.do((editor) => {
+      err = editor.createVariable("__proto__");
+    });
+    expect(err).toMatch(/reserviert/);
+
+    // Rename an unused RAM variable without polluting undo history
+    await view.do((editor) => {
+      err = editor.renameProgramVariable("punkte", "score");
+    });
+    expect(err).toBeNull();
+    expect(view.editor.availableVariables).toEqual(["laenge", "score"]);
+    expect(view.editor.canUndo).toBe(false);
+
+    // Remove unused RAM variable
+    await view.do((editor) => editor.removeUnusedVariable("score"));
+    expect(view.editor.availableVariables).toEqual(["laenge"]);
+
+    // Rename an in-program variable and undo in one click
+    const beforeRename = view.source;
+    await view.do((editor) => {
+      err = editor.renameProgramVariable("laenge", "seite");
+    });
+    expect(err).toBeNull();
+    expect(view.editor.availableVariables).toEqual(["seite"]);
+    expect(view.editor.variableReferenceCounts["seite"]).toBe(2);
+    expect(view.editor.canUndo).toBe(true);
+
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.source).toBe(beforeRename);
+    expect(view.editor.availableVariables).toEqual(["laenge"]);
+    expect(view.editor.variableReferenceCounts["laenge"]).toBe(2);
+
+    // Insert set_var / change_var blocks for a named variable
+    await view.do((editor) => editor.insertVariableBlock("change_var", "laenge"));
+    expect(view.editor.variableReferenceCounts["laenge"]).toBe(3);
+  });
+
+  it("synchronizes recentItems on variable rename and enforces allowVariables=false", async () => {
+    const view = await openWith(setVar("s", "laenge", 20));
+
+    // Insert via insertVariableBlock -> recorded in recentItems
+    await view.do((editor) => editor.insertVariableBlock("set_var", "laenge"));
+    expect(view.editor.recentItems).toHaveLength(1);
+    expect(view.editor.recentItems[0]!.labelDe).toBe("Setze laenge auf 0");
+    expect(view.editor.recentItems[0]!.block).toMatchObject({ kind: "set_var", name: "laenge" });
+
+    // Rename laenge -> seite updates recentItems as well
+    await view.do((editor) => editor.renameProgramVariable("laenge", "seite"));
+    expect(view.editor.recentItems[0]!.labelDe).toBe("Setze seite auf 0");
+    expect(view.editor.recentItems[0]!.block).toMatchObject({ kind: "set_var", name: "seite" });
+
+    // Disabling allowVariables hides variable items from recentItems and blocks insertItem
+    await view.outside({ allowVariables: false });
+    expect(view.editor.recentItems).toEqual([]);
+    const beforeBlocked = view.source;
+    await view.do((editor) =>
+      editor.insertItem({
+        labelDe: "Setze Variable",
+        category: "vars",
+        block: setVar("x1", "seite", 5),
+      }),
+    );
+    expect(view.source).toBe(beforeBlocked);
+
+    // Non-variable blocks (like say / turtle_forward) still work under allowVariables=false
+    await view.do((editor) =>
+      editor.insertItem({ labelDe: "Gehe", category: "motion", block: go("m1") }),
+    );
+    expect(view.editor.doc.fibers[0]!.blocks.some((b) => b.kind === "turtle_forward")).toBe(true);
+  });
+
+  it("leaves Ctrl+Z to native browser undo on inline text inputs, while still handling spinbuttons", async () => {
+    const view = await openWith(go("a"));
+    await view.do((editor) => editor.replaceBlock(steps("a", 5), true));
+    expect(view.editor.canUndo).toBe(true);
+
+    /** Evaluates simple tag / attribute / :not() CSS selectors against realistic element attributes. */
+    const matchesSimple = (
+      tagName: string,
+      attrs: Readonly<Record<string, string>>,
+      selector: string,
+    ): boolean => {
+      const trimmed = selector.trim();
+      const tagMatch = /^[a-z]+/i.exec(trimmed);
+      if (tagMatch !== null && tagMatch[0].toLowerCase() !== tagName.toLowerCase()) {
+        return false;
+      }
+      let rest = tagMatch === null ? trimmed : trimmed.slice(tagMatch[0].length);
+      for (const neg of [...rest.matchAll(/:not\(([^)]+)\)/g)]) {
+        if (matchesSimple(tagName, attrs, neg[1]!)) {
+          return false;
+        }
+        rest = rest.replace(neg[0], "");
+      }
+      for (const attr of rest.matchAll(/\[([^=\]]+)(?:=["']?([^"'\]]+)["']?)?\]/g)) {
+        const key = attr[1]!;
+        const expected = attr[2];
+        if (!Object.hasOwn(attrs, key)) {
+          return false;
+        }
+        if (expected !== undefined && attrs[key] !== expected) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const createFakeTarget = (tagName: string, attrs: Readonly<Record<string, string>>) => ({
+      tagName: tagName.toUpperCase(),
+      matches: (selectorList: string) =>
+        selectorList.split(",").some((part) => matchesSimple(tagName, attrs, part)),
+      closest: () => null,
+    });
+
+    const dispatchCtrlZ = (tagName: string, attrs: Readonly<Record<string, string>>) => {
+      const event = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "z",
+        ctrlKey: true,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+      });
+      Object.defineProperty(event, "target", { value: createFakeTarget(tagName, attrs) });
+      vi.spyOn(pane, "contains").mockReturnValue(true);
+      document.dispatchEvent(event);
+      vi.restoreAllMocks();
+      return event.defaultPrevented;
+    };
+
+    // Inline text input (carries data-slot-trigger, no role="spinbutton") -> NOT hijacked
+    expect(dispatchCtrlZ("input", { type: "text", "data-slot-trigger": "" })).toBe(false);
+    expect(view.source).toBe(programOf(steps("a", 5)));
+
+    // Plain input inside VariableManager / ExprBuilder -> NOT hijacked
+    expect(dispatchCtrlZ("input", { type: "text" })).toBe(false);
+    expect(view.source).toBe(programOf(steps("a", 5)));
+
+    // Number spinbutton -> handled by block history
+    await act(() => {
+      expect(
+        dispatchCtrlZ("input", { type: "text", role: "spinbutton", "data-slot-trigger": "" }),
+      ).toBe(true);
+    });
+    expect(view.source).toBe(programOf(go("a")));
   });
 });

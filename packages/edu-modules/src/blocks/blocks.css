@@ -75,7 +75,8 @@
 
   /* Finger-sized targets in every profile, not only "explorer". */
   .oide-blk-tree,
-  .oide-blk-editor {
+  .oide-blk-editor,
+  .oide-blk-var-manager {
     --blk-target: 48px;
     --oide-touch-min: 48px;
   }
@@ -630,9 +631,40 @@
     font-size: 20px;
   }
 
-  .oide-blk-numpad > .oide-btn--primary {
-    grid-column: span 2;
-    font-size: 16px;
+  .oide-blk-numpad-footer {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .oide-blk-numpad-footer > .oide-btn {
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
+  }
+
+  .oide-blk-numpad-del {
+    flex: none;
+    width: var(--blk-target);
+    padding: 0;
+    border-color: var(--oide-fg-muted);
+    font-size: 20px;
+  }
+
+  .oide-blk-expr-toggle {
+    flex: 1 1 auto;
+    padding-inline: 10px;
+  }
+
+  .oide-blk-cond-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .oide-blk-cond-actions > .oide-btn {
+    flex: 1 1 auto;
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
   }
 
   .oide-blk-conditions {
@@ -645,6 +677,240 @@
   .oide-blk-conditions [aria-pressed="true"] .oide-blk-value > span {
     background: var(--fill);
     color: var(--ink);
+  }
+
+  /* ---------- Expression builder inside SlotPopover (#168) ---------- */
+
+  .oide-blk-expr-builder {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: min(23em, calc(100vw - 40px));
+    max-width: calc(100vw - 40px);
+  }
+
+  .oide-blk-expr-modes,
+  .oide-blk-expr-ops,
+  .oide-blk-expr-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .oide-blk-expr-modes > .oide-btn,
+  .oide-blk-expr-ops > .oide-btn,
+  .oide-blk-expr-chips > .oide-btn {
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
+  }
+
+  .oide-blk-expr-modes > .oide-btn[aria-pressed="true"],
+  .oide-blk-expr-ops > .oide-btn[aria-pressed="true"],
+  .oide-blk-expr-chips > .oide-btn[aria-pressed="true"] {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent-soft);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-expr-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .oide-blk-expr-note {
+    margin: 0;
+    color: var(--oide-fg-muted);
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+  }
+
+  .oide-blk-operand {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface);
+  }
+
+  .oide-blk-operand--nested {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-left: 8px;
+    border-left: 3px solid var(--oide-accent);
+  }
+
+  .oide-blk-operand--leaf {
+    padding: 6px;
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-blk-operand-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .oide-blk-operand-label {
+    min-width: 3.5em;
+    color: var(--oide-fg-muted);
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  .oide-blk-expr-select,
+  .oide-blk-expr-input {
+    flex: 1 1 8em;
+    min-width: 0;
+    min-height: var(--blk-target);
+    padding: 0 10px;
+    border: 2px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .oide-blk-expr-input--number {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- Variable manager (#168) ---------- */
+
+  .oide-blk-var-manager {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 15px;
+  }
+
+  .oide-blk-var-manager[data-compact="true"] {
+    width: 100%;
+    margin-top: 4px;
+  }
+
+  .oide-blk-var-header h4 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  .oide-blk-var-locked,
+  .oide-blk-var-empty {
+    margin: 0;
+    color: var(--oide-fg-muted);
+    font-size: 14px;
+    line-height: 1.35;
+  }
+
+  .oide-blk-var-create,
+  .oide-blk-var-rename {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .oide-blk-var-input {
+    flex: 1 1 9em;
+    min-width: 0;
+    min-height: var(--blk-target);
+    padding: 0 10px;
+    border: 2px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface);
+    color: var(--oide-fg);
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .oide-blk-var-create > .oide-btn,
+  .oide-blk-var-actions > .oide-btn {
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .oide-blk-var-error {
+    flex: 1 0 100%;
+    margin: 0;
+    padding: 6px 8px;
+    border-left: 4px solid var(--oide-danger);
+    border-radius: 4px;
+    background: var(--oide-danger-soft);
+    color: var(--oide-fg);
+    font-size: 14px;
+    font-weight: 600;
+  }
+
+  .oide-blk-var-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .oide-blk-var-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--oide-border);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface-raised);
+  }
+
+  .oide-blk-var-info {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    min-width: 0;
+  }
+
+  .oide-blk-var-name {
+    font-family: var(--oide-font-mono);
+    font-size: 15px;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+  }
+
+  .oide-blk-var-count {
+    color: var(--oide-fg-muted);
+    font-size: 13px;
+  }
+
+  .oide-blk-var-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* Keep >= 16px on coarse pointers so iPadOS Safari never auto-zooms inputs or selects. */
+  @media (pointer: coarse) {
+    .oide-blk-popover input,
+    .oide-blk-popover select,
+    .oide-blk-var-manager input,
+    .oide-blk-var-manager select {
+      font-size: 16px;
+    }
   }
 
   .oide-blk-dial {

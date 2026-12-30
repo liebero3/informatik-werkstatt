@@ -8,6 +8,7 @@ export * from "./xray.js";
 export * from "./examples.js";
 export * from "./selection.js";
 export * from "./operations.js";
+export * from "./expr-types.js";
 export * from "./block-registry.js";
 export * from "./palette-items.js";
 export * from "./program-source.js";

@@ -52,6 +52,9 @@ export function useSlotVisit({
   const { visit, replaced } = state.revision === revision ? state : fresh;
   const slotRef = useRef<HTMLSpanElement | null>(null);
   const wantsFocus = useRef(false);
+  /** Mirrors the latest draft synchronously so `setDraft(null); close()` never sees a stale draft. */
+  const draftRef = useRef<string | null>(null);
+  draftRef.current = visit?.draft ?? null;
 
   // The program changed under the visit: the focused part may go, but the focus stays here.
   if (state.revision !== revision && slotRef.current?.contains(document.activeElement) === true) {
@@ -85,12 +88,20 @@ export function useSlotVisit({
     onChange(next);
   };
 
+  /** Records an inline edit without opening the popover, so leaving still fires `onLeft` once. */
+  const editInline = (next: ExprNode) => {
+    continueVisit({});
+    change(next);
+  };
+
   /** Ends the visit and writes at most once: `last`, or else what the typed text becomes. */
   const leave = (last: ExprNode | null = null) => {
     if (visit === null) {
       return;
     }
-    const completed = last ?? (visit.draft === null ? null : (complete?.(visit.draft) ?? null));
+    const activeDraft = draftRef.current;
+    draftRef.current = null;
+    const completed = last ?? (activeDraft === null ? null : (complete?.(activeDraft) ?? null));
     update(() => ({ visit: null }));
     if (completed !== null) {
       change(completed);
@@ -98,10 +109,15 @@ export function useSlotVisit({
     onLeft?.();
   };
 
+  /** Keeps focus safely inside the popover before swapping out a focused inline input. */
+  const focusPopover = () => {
+    slotRef.current?.querySelector<HTMLElement>("[popover]")?.focus({ preventScroll: true });
+  };
+
   /** Moves the focus to the slot with the next render. */
   const focusSlot = () => {
     // A focused button must not disappear: some browsers report that as leaving the slot.
-    slotRef.current?.querySelector<HTMLElement>("[popover]")?.focus({ preventScroll: true });
+    focusPopover();
     wantsFocus.current = true;
   };
   const close = (last: ExprNode | null = null) => {
@@ -138,7 +154,7 @@ export function useSlotVisit({
     // Tapping a button leaves the focus where it is, and with it the caret in the field. Safari
     // would take the focus away from the whole slot, which closes the box before the tap counts.
     onMouseDown: (event: MouseEvent) => {
-      if (!(event.target as Element).matches("input")) {
+      if (!(event.target as Element).matches("input, select, option")) {
         event.preventDefault();
       }
     },
@@ -154,6 +170,7 @@ export function useSlotVisit({
         close();
       } else if (getHistoryShortcut(event) === "undo" && hasOnlyDraft()) {
         event.preventDefault(); // nothing else is undone: the text was the last thing that happened
+        draftRef.current = null;
         focusSlot();
         update(() => ({ visit: null }));
       }
@@ -165,9 +182,14 @@ export function useSlotVisit({
     isOpen: visit?.isOpen === true,
     draft: visit?.draft ?? null,
     open: () => continueVisit({ isOpen: true }),
-    setDraft: (draft: string | null) => continueVisit({ draft }),
+    setDraft: (draft: string | null) => {
+      draftRef.current = draft;
+      continueVisit({ draft });
+    },
     change,
+    editInline,
     close,
+    focusPopover,
     focusSlot,
     /** Can be put back instead of the simple value that is there now. */
     restorable: isSimple(expr) ? replaced : null,

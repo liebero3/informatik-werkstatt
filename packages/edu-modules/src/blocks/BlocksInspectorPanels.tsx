@@ -168,14 +168,17 @@ export interface VariablesPanelProps {
   readonly frame: BlocksTraceFrame | null;
   readonly stepIndex: number;
   readonly footer: ComponentChildren;
+  /** Optional variable manager shown above the runtime table (#168). */
+  readonly manager?: ComponentChildren;
 }
 
-export function VariablesPanel({ run, frame, stepIndex, footer }: VariablesPanelProps) {
+export function VariablesPanel({ run, frame, stepIndex, footer, manager }: VariablesPanelProps) {
   const variables = Object.entries(frame?.vars ?? {});
   const stdout = frame?.stdout ?? run.stdout;
   return (
     <div class="oide-workspace-pane">
       <div class="oide-stack" style={{ flex: "1 1 auto", overflow: "auto" }}>
+        {manager ?? null}
         <section>
           <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
             Variablen (Schritt {stepIndex + 1})
