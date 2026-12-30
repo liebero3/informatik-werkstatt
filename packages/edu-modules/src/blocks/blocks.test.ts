@@ -894,4 +894,45 @@ describe("custom procedures (`oide.blocks.v2`, #154 & #169)", () => {
     expect(turtle.snapshot().segments).toHaveLength(4);
     expect(compiled.stdout.trim().split("\n")).toEqual(["42.0", "hi"]);
   });
+
+  it("disambiguates Java X-Ray procedure names against on_broadcast/on_key event handlers", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-collide",
+          name: "onEvent_los",
+          params: [],
+          body: [{ id: "say-proc", kind: "say", text: { kind: "string", value: "from-proc" } }],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "call-p", kind: "call_procedure", procedureId: "proc-collide", args: {} },
+            { id: "bcast", kind: "broadcast", eventName: "los" },
+          ],
+        },
+        {
+          id: "evt-los",
+          trigger: "on_broadcast",
+          eventName: "los",
+          blocks: [{ id: "say-evt", kind: "say", text: { kind: "string", value: "from-event" } }],
+        },
+      ],
+    };
+
+    const java = emitBlocksToJava(doc);
+    expect(java.code).toContain("private static void onEvent_los(Turtle t)");
+    expect(java.code).toContain("private static void onEvent_los_2(Turtle t)");
+
+    const turtle = new TurtleEngine();
+    const compiled = compileAndRunJavaWithStdlib(java.code, { turtlePort: turtle });
+    expect(compiled.compiled, JSON.stringify(compiled.diagnostics)).toBe(true);
+    expect(compiled.exitStatus, compiled.trap?.message).toBe("ok");
+    expect(compiled.stdout.trim().split("\n")).toEqual(["from-proc", "from-event"]);
+  });
 });

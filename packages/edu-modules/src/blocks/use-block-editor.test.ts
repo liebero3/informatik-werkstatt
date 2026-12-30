@@ -876,4 +876,44 @@ describe("custom procedures in useBlockEditor", () => {
     expect(view.editor.notice).toContain("Bausteine");
     expect(view.editor.announcement).toContain(String(MAX_PROCEDURES));
   });
+
+  it("skips disabled palette create buttons on keyboard open and cancels pending tree focus after dialog open", async () => {
+    const fullDoc: BlockProgramDocument = {
+      schema: "oide.blocks.v2",
+      mode: "turtle",
+      procedures: Array.from({ length: MAX_PROCEDURES }, (_, index) => ({
+        id: `proc-${index + 1}`,
+        name: `Block${index + 1}`,
+        params: [],
+        body: [],
+      })),
+      fibers: [{ id: "main", trigger: "on_start", blocks: [go("a")] }],
+    };
+    const view = open(serializeBlockProgram(fullDoc));
+    await view.outside({});
+
+    // Opening palette via '+' on the insertion mark must target `:not(:disabled)` buttons
+    focused = [];
+    await view.do((editor) =>
+      editor.handleInsertionKeyDown(
+        { fiberId: "main", branch: "blocks", index: 0 },
+        {
+          key: "+",
+          preventDefault: () => {},
+        } as KeyboardEvent,
+      ),
+    );
+    expect(focused.at(-1)).toBe(".oide-blk-palette .oide-blocks-palette-btn:not(:disabled)");
+
+    // Cancelling return focus (e.g. opening & cancelling procedure dialog) prevents a later
+    // pointer/touch insert from yanking focus back to the block tree.
+    focused = [];
+    await view.do((editor) => {
+      editor.cancelPaletteReturnFocus();
+    });
+    await view.do((editor) =>
+      editor.insertItem({ labelDe: "Gehe", category: "motion", block: go("inserted") }),
+    );
+    expect(focused.some((selector) => selector.includes(".oide-blk-name"))).toBe(false);
+  });
 });

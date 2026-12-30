@@ -537,11 +537,17 @@ export function addProcedure(
     return doc;
   }
   const seenParamIds = new Set<string>();
+  const normalizedParams: ProcedureParam[] = [];
   for (const param of procedure.params) {
-    if (!isValidParamName(param.id) || !isValidParamName(param.name) || seenParamIds.has(param.id)) {
+    if (!isValidParamName(param.id) || !isValidParamName(param.name)) {
       return doc;
     }
-    seenParamIds.add(param.id);
+    const id = param.id.trim();
+    if (seenParamIds.has(id)) {
+      return doc;
+    }
+    seenParamIds.add(id);
+    normalizedParams.push({ id, name: param.name.trim(), type: param.type });
   }
   const usedStackIds = getAllUsedStackIds(doc);
   const procId =
@@ -554,7 +560,7 @@ export function addProcedure(
     ...procedure,
     id: procId,
     name: procedure.name.trim(),
-    params: procedure.params.map((p) => ({ ...p, id: p.id.trim(), name: p.name.trim() })),
+    params: normalizedParams,
     body,
   };
   return normalizeDocSchema({

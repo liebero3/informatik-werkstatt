@@ -3,6 +3,7 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BLOCKS_SCHEMA_VERSION_V2,
+  serializeBlockProgram,
   type BlockProgramDocument,
   type ExprNode,
   type ProcedureParam,
@@ -11,7 +12,7 @@ import { describeBlock, getBlockTextDe } from "./block-registry.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
 import { BlockPalette } from "./BlockPalette.js";
 import { VariablesPanel } from "./BlocksInspectorPanels.js";
-import { getVisibleBlocksPresets } from "./BlocksWorkspaceView.js";
+import { BlocksWorkspaceView, getVisibleBlocksPresets } from "./BlocksWorkspaceView.js";
 import { ExprSlot } from "./ExprSlot.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
@@ -61,7 +62,15 @@ class FakeNode {
     this.open = true;
   }
   close(): void {
+    const wasOpen = this.open;
     this.open = false;
+    if (wasOpen) {
+      this.listeners.get("close")?.({ type: "close", currentTarget: this, target: this });
+    }
+  }
+  scrollIntoView(): void {}
+  closest(): null {
+    return null;
   }
   togglePopover(): void {}
   getBoundingClientRect() {
@@ -1169,5 +1178,138 @@ describe("Procedures UI (BlockTreeView, ProcedureDialog, VariablesPanel)", () =>
     expect(saved).toHaveLength(1);
     const lowerNames = saved[0]!.params.map((p) => p.name.toLowerCase());
     expect(new Set(lowerNames).size).toBe(3);
+  });
+
+  it("clears stale procedure dialogs on readOnly, allowProcedures, and external procedure deletion without blocking Ctrl+Z", async () => {
+    const keydownListeners = new Set<(event: unknown) => void>();
+    const body = new FakeNode("body");
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
+    vi.stubGlobal("requestAnimationFrame", (cb: () => void) => {
+      cb();
+      return 1;
+    });
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe(): void {}
+        disconnect(): void {}
+      },
+    );
+    vi.stubGlobal("document", {
+      body,
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: body,
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (type === "keydown") keydownListeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (type === "keydown") keydownListeners.delete(fn);
+      },
+    });
+
+    const polyDoc = getBlocksPreset("polygon").document;
+    const withoutProcsDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+    };
+
+    const root = new FakeNode("root");
+    let currentSource = serializeBlockProgram(polyDoc);
+    let readOnly = false;
+    let allowProcedures: "none" | "simple" | "params" = "params";
+    const renderWorkspace = () =>
+      act(() => {
+        render(
+          h(BlocksWorkspaceView, {
+            source: currentSource,
+            readOnly,
+            allowProcedures,
+            onChange: (next) => {
+              currentSource = next;
+            },
+            onSecondarySlotChange: () => {},
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    const hasDialog = () => root.descendants.some((n) => n.localName === "dialog");
+    const fireCtrlZ = async () => {
+      let prevented = false;
+      const event = {
+        key: "z",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
+        defaultPrevented: false,
+        target: body,
+        preventDefault: () => {
+          prevented = true;
+        },
+      };
+      await act(() => {
+        for (const fn of [...keydownListeners]) fn(event);
+      });
+      return prevented;
+    };
+
+    // 1. Open edit dialog, toggle readOnly false -> true -> false: must close and NOT reopen, and Ctrl+Z works again
+    await renderWorkspace();
+    const editBtn = root.descendants.find(
+      (n) => n.attributes.get("aria-label") === "Baustein „Vieleck“ bearbeiten",
+    )!;
+    await act(() => editBtn.listeners.get("click")!({ type: "click" }));
+    expect(hasDialog()).toBe(true);
+    expect(await fireCtrlZ()).toBe(false);
+
+    readOnly = true;
+    await renderWorkspace();
+    expect(hasDialog()).toBe(false);
+
+    readOnly = false;
+    await renderWorkspace();
+    expect(hasDialog()).toBe(false);
+    expect(await fireCtrlZ()).toBe(true);
+
+    // 2. Open create dialog, toggle allowProcedures "params" -> "none" -> "params": must stay closed
+    const createBtn = root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => String(d.data).includes("Neuen Block erstellen")),
+    )!;
+    await act(() => createBtn.listeners.get("click")!({ type: "click" }));
+    expect(hasDialog()).toBe(true);
+
+    allowProcedures = "none";
+    await renderWorkspace();
+    expect(hasDialog()).toBe(false);
+    expect(await fireCtrlZ()).toBe(true);
+
+    allowProcedures = "params";
+    await renderWorkspace();
+    expect(hasDialog()).toBe(false);
+
+    // 3. Open delete confirmation dialog, then externally delete the procedure in source:
+    // dialog must close immediately and Ctrl+Z must not stay blocked.
+    const deleteBtn = root.descendants.find(
+      (n) => n.attributes.get("aria-label") === "Baustein „Vieleck“ löschen",
+    )!;
+    await act(() => deleteBtn.listeners.get("click")!({ type: "click" }));
+    expect(hasDialog()).toBe(true);
+    expect(await fireCtrlZ()).toBe(false);
+
+    currentSource = serializeBlockProgram(withoutProcsDoc);
+    await renderWorkspace();
+    expect(hasDialog()).toBe(false);
+    expect(await fireCtrlZ()).toBe(true);
   });
 });

@@ -165,11 +165,8 @@ function getControlItems(mode: BlockProgramMode): readonly PaletteItem[] {
   ];
 }
 
-export function getPaletteItems(
-  mode: BlockProgramMode,
-  procedures?: readonly ProcedureDefinition[],
-): readonly PaletteItem[] {
-  const procedureItems: readonly PaletteItem[] = (procedures ?? []).map((proc) => ({
+export function createProcedurePaletteItem(proc: ProcedureDefinition): PaletteItem {
+  return {
     labelDe:
       proc.params.length === 0
         ? proc.name
@@ -177,7 +174,14 @@ export function getPaletteItems(
     category: "procedures",
     block: createProcedureCallBlock(proc),
     procedureId: proc.id,
-  }));
+  };
+}
+
+export function getPaletteItems(
+  mode: BlockProgramMode,
+  procedures?: readonly ProcedureDefinition[],
+): readonly PaletteItem[] {
+  const procedureItems: readonly PaletteItem[] = (procedures ?? []).map(createProcedurePaletteItem);
   return [
     ...(mode === "turtle" ? TURTLE_ITEMS : GRID_ITEMS),
     ...getControlItems(mode),

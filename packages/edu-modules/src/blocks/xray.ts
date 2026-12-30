@@ -807,9 +807,22 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
   const lineToBlockId: Record<number, string> = Object.create(null) as Record<number, string>;
   let loopCounter = 0;
 
+  const startFibers = doc.fibers.filter((f) => f.trigger === "on_start");
+  const eventFibers = doc.fibers.filter((f) => f.trigger !== "on_start");
   const procedures = doc.procedures ?? [];
   const proceduresById = new Map<string, ProcedureDefinition>(procedures.map((p) => [p.id, p]));
   const usedJavaMethods = new Set<string>(["main"]);
+  const javaEventMethodNames = new Map<string, string>();
+  for (const fiber of eventFibers) {
+    const base =
+      fiber.trigger === "on_broadcast"
+        ? `onEvent_${sanitizeJavaIdentifier(fiber.eventName ?? fiber.id)}`
+        : `onKey_${sanitizeJavaIdentifier(fiber.key ?? fiber.id)}`;
+    let name = base;
+    for (let n = 2; usedJavaMethods.has(name); n += 1) name = `${base}_${n}`;
+    usedJavaMethods.add(name);
+    javaEventMethodNames.set(fiber.id, name);
+  }
   const javaProcNames = new Map<string, string>();
   for (const proc of procedures) {
     const base = sanitizeJavaIdentifier(proc.name);
@@ -1028,9 +1041,6 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
     pushLine("        GridRobot bot = world.robot();");
   }
 
-  const startFibers = doc.fibers.filter((f) => f.trigger === "on_start");
-  const eventFibers = doc.fibers.filter((f) => f.trigger !== "on_start");
-
   const mainDeclared = new Set<string>();
   const mainBodyVars = new Set<string>();
   for (const fiber of startFibers) {
@@ -1060,10 +1070,7 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
 
   for (const fiber of eventFibers) {
     pushLine("");
-    const methodName =
-      fiber.trigger === "on_broadcast"
-        ? `onEvent_${sanitizeJavaIdentifier(fiber.eventName ?? fiber.id)}`
-        : `onKey_${sanitizeJavaIdentifier(fiber.key ?? fiber.id)}`;
+    const methodName = javaEventMethodNames.get(fiber.id)!;
     const fiberVars = new Set<string>();
     collectJavaVariablesInBlocks(fiber.blocks, fiberVars);
     pushLine(`    private static void ${methodName}(${stageParam}) {`);

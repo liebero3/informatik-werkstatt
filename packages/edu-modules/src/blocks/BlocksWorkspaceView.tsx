@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "preact/hooks";
 import { isProgramFile, type ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
@@ -223,16 +223,38 @@ function BlocksEditor({
   );
   const leaveTimeTravel = useCallback(() => setScrubStep(null), []);
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
+  const proceduresAllowed = allowProcedures !== "none";
   const editor = useBlockEditor({
     source,
     readOnly,
     onChange,
     onInteract: leaveTimeTravel,
     onOpenPalette: openPalette,
-    hasExternalDialogOpen: procedureDialog !== null || pendingDeleteProc !== null,
+    hasExternalDialogOpen:
+      !readOnly && proceduresAllowed && (procedureDialog !== null || pendingDeleteProc !== null),
   });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
-  const proceduresAllowed = allowProcedures !== "none";
+  const liveProcedures = doc.procedures ?? [];
+  const activeProcedureDialog =
+    !canEdit || !proceduresAllowed || procedureDialog === null
+      ? null
+      : procedureDialog.kind === "create"
+        ? procedureDialog
+        : liveProcedures.some((proc) => proc.id === procedureDialog.procedure.id)
+          ? procedureDialog
+          : null;
+  const activePendingDeleteProc =
+    !canEdit || !proceduresAllowed || pendingDeleteProc === null
+      ? null
+      : (liveProcedures.find((proc) => proc.id === pendingDeleteProc.id) ?? null);
+  useLayoutEffect(() => {
+    if (procedureDialog !== null && activeProcedureDialog === null) {
+      setProcedureDialog(null);
+    }
+    if (pendingDeleteProc !== null && activePendingDeleteProc === null) {
+      setPendingDeleteProc(null);
+    }
+  }, [activePendingDeleteProc, activeProcedureDialog, pendingDeleteProc, procedureDialog]);
   const { drag, pictureRef, startDrag } = useBlockDrag({
     paneRef: editor.paneRef,
     source,
@@ -254,6 +276,7 @@ function BlocksEditor({
   );
   const requestDeleteProcedure = useCallback(
     (procedure: ProcedureDefinition) => {
+      editor.cancelPaletteReturnFocus();
       if (countProcedureCalls(doc, procedure.id) > 0) {
         setPendingDeleteProc(procedure);
       } else {
@@ -475,7 +498,10 @@ function BlocksEditor({
               isOverBin={isOverBin("palette")}
               {...(proceduresAllowed
                 ? {
-                    onCreateProcedure: () => setProcedureDialog({ kind: "create" }),
+                    onCreateProcedure: () => {
+                      editor.cancelPaletteReturnFocus();
+                      setProcedureDialog({ kind: "create" });
+                    },
                     canCreateProcedure: (doc.procedures?.length ?? 0) < MAX_PROCEDURES,
                   }
                 : {})}
@@ -504,8 +530,10 @@ function BlocksEditor({
                 : {})}
               {...(canEdit && proceduresAllowed
                 ? {
-                    onEditProcedure: (procedure: ProcedureDefinition) =>
-                      setProcedureDialog({ kind: "edit", procedure }),
+                    onEditProcedure: (procedure: ProcedureDefinition) => {
+                      editor.cancelPaletteReturnFocus();
+                      setProcedureDialog({ kind: "edit", procedure });
+                    },
                     onDeleteProcedure: requestDeleteProcedure,
                   }
                 : {})}
@@ -570,35 +598,38 @@ function BlocksEditor({
           }}
         />
       ) : null}
-      {procedureDialog !== null && canEdit && allowProcedures !== "none" ? (
+      {activeProcedureDialog !== null && allowProcedures !== "none" ? (
         <ProcedureDialog
           mode={allowProcedures}
           existingNames={(doc.procedures ?? [])
             .filter(
               (proc) =>
-                procedureDialog.kind === "create" || proc.id !== procedureDialog.procedure.id,
+                activeProcedureDialog.kind === "create" ||
+                proc.id !== activeProcedureDialog.procedure.id,
             )
             .map((proc) => proc.name)}
           createParamId={(extraUsed) => createUnusedParamId(doc, extraUsed)}
           onCancel={() => setProcedureDialog(null)}
           onSave={({ name, params }) => {
             setProcedureDialog(null);
-            if (procedureDialog.kind === "create") {
+            if (activeProcedureDialog.kind === "create") {
               editor.createProcedure(name, params);
             } else {
-              editor.editProcedure(procedureDialog.procedure.id, { name, params });
+              editor.editProcedure(activeProcedureDialog.procedure.id, { name, params });
             }
           }}
-          {...(procedureDialog.kind === "edit" ? { initial: procedureDialog.procedure } : {})}
+          {...(activeProcedureDialog.kind === "edit"
+            ? { initial: activeProcedureDialog.procedure }
+            : {})}
         />
       ) : null}
-      {pendingDeleteProc !== null && canEdit && proceduresAllowed ? (
+      {activePendingDeleteProc !== null ? (
         <DeleteProcedureDialog
-          procedureName={pendingDeleteProc.name}
-          callCount={countProcedureCalls(doc, pendingDeleteProc.id)}
+          procedureName={activePendingDeleteProc.name}
+          callCount={countProcedureCalls(doc, activePendingDeleteProc.id)}
           onCancel={() => setPendingDeleteProc(null)}
           onConfirm={() => {
-            const target = pendingDeleteProc;
+            const target = activePendingDeleteProc;
             setPendingDeleteProc(null);
             editor.deleteProcedure(target.id);
           }}

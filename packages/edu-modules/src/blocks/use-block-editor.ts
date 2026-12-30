@@ -20,7 +20,6 @@ import {
 } from "./history.js";
 import {
   addProcedure,
-  createProcedureCallBlock,
   createProcedureDefinition,
   duplicateBlock,
   insertAt,
@@ -32,7 +31,7 @@ import {
   updateProcedure,
   wrapRange,
 } from "./operations.js";
-import { getPaletteItems, type PaletteItem } from "./palette-items.js";
+import { createProcedurePaletteItem, getPaletteItems, type PaletteItem } from "./palette-items.js";
 import { MAX_PROCEDURES_NOTICE_DE, openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
@@ -52,7 +51,7 @@ import {
 } from "./selection.js";
 
 const ACTIVE_SEAM = ".oide-blk-seam[data-active=true]";
-const FIRST_PALETTE_ITEM = ".oide-blk-palette .oide-blocks-palette-btn";
+const FIRST_PALETTE_ITEM = ".oide-blk-palette .oide-blocks-palette-btn:not(:disabled)";
 const SLOT = ".oide-blk-slot";
 const FIRST_WRAP_BUTTON = ".oide-blk-card button";
 
@@ -172,20 +171,7 @@ export function useBlockEditor({
         return [item];
       }
       const liveProc = procsById.get(item.procedureId);
-      if (liveProc === undefined) {
-        return [];
-      }
-      return [
-        {
-          labelDe:
-            liveProc.params.length === 0
-              ? liveProc.name
-              : `${liveProc.name} (${liveProc.params.map((p) => p.name).join(", ")})`,
-          category: "procedures",
-          block: createProcedureCallBlock(liveProc),
-          procedureId: liveProc.id,
-        },
-      ];
+      return liveProc === undefined ? [] : [createProcedurePaletteItem(liveProc)];
     });
   }, [doc.mode, doc.procedures, recent]);
   const selectedBlock =
@@ -419,6 +405,11 @@ export function useBlockEditor({
     returnsToProgramRef.current = false;
     returnToProgram(selectedBlock?.id ?? null);
   }, [returnToProgram, selectedBlock]);
+
+  /** Cancels pending keyboard focus return to the tree (e.g. when a modal dialog opens). */
+  const cancelPaletteReturnFocus = useCallback(() => {
+    returnsToProgramRef.current = false;
+  }, []);
 
   const replaceBlock = useCallback(
     (block: BlockNode, isValue: boolean) => {
@@ -824,6 +815,7 @@ export function useBlockEditor({
     handleInsertionKeyDown,
     dropBlock,
     leavePalette,
+    cancelPaletteReturnFocus,
     endTyping,
     revision,
     travelHistory,

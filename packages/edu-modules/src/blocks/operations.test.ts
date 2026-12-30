@@ -568,6 +568,25 @@ describe("custom procedure operations (#154 / #169)", () => {
     });
   });
 
+  it("rejects duplicate parameter ids in addProcedure even when they only differ by whitespace", () => {
+    const base: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+    };
+    const result = addProcedure(base, {
+      id: "proc-dup",
+      name: "Doppelt",
+      params: [
+        { id: "p-1", name: "eins", type: "number" },
+        { id: " p-1 ", name: "zwei", type: "number" },
+      ],
+      body: [],
+    });
+    expect(result).toBe(base);
+    expect(result.procedures).toBeUndefined();
+  });
+
   it("repairs duplicate block ids across fibers and procedure bodies", () => {
     const doc: BlockProgramDocument = {
       schema: BLOCKS_SCHEMA_VERSION_V2,
