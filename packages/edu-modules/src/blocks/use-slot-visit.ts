@@ -85,6 +85,12 @@ export function useSlotVisit({
     onChange(next);
   };
 
+  /** Records an inline edit without opening the popover, so leaving still fires `onLeft` once. */
+  const editInline = (next: ExprNode) => {
+    continueVisit({});
+    change(next);
+  };
+
   /** Ends the visit and writes at most once: `last`, or else what the typed text becomes. */
   const leave = (last: ExprNode | null = null) => {
     if (visit === null) {
@@ -172,6 +178,7 @@ export function useSlotVisit({
     open: () => continueVisit({ isOpen: true }),
     setDraft: (draft: string | null) => continueVisit({ draft }),
     change,
+    editInline,
     close,
     focusPopover,
     focusSlot,

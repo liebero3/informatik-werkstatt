@@ -1,4 +1,5 @@
 import { ChevronDownIcon } from "@oide/ui";
+import type { RefObject } from "preact";
 import { useId, useRef, useState } from "preact/hooks";
 import { AngleDial } from "./AngleDial.js";
 import type { BlockProgramMode, ExprNode, SensorKind } from "./ast.js";
@@ -65,6 +66,37 @@ function RestoreButton({
   );
 }
 
+function SlotTriggerButton({
+  labelDe,
+  expr,
+  shape,
+  isOpen,
+  hintId,
+  onClick,
+}: {
+  readonly labelDe: string;
+  readonly expr: ExprNode;
+  readonly shape: "hexagon" | "pill";
+  readonly isOpen: boolean;
+  readonly hintId: string | undefined;
+  readonly onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-slot-trigger
+      class="oide-blk-slot-btn"
+      aria-label={`${labelDe}: ${formatExprDe(expr)}`}
+      aria-haspopup="dialog"
+      aria-expanded={isOpen}
+      aria-describedby={hintId}
+      onClick={onClick}
+    >
+      <ExprText expr={expr} shape={shape} isTrigger />
+    </button>
+  );
+}
+
 const DIGIT_KEYS = ["7", "8", "9", "4", "5", "6", "1", "2", "3"] as const;
 
 /** Edits the field like a keyboard would: at the caret, replacing what is selected. */
@@ -110,6 +142,267 @@ function NumberPad({
   );
 }
 
+interface NumberFieldInputProps {
+  readonly inputRef: RefObject<HTMLInputElement | null>;
+  readonly labelDe: string;
+  readonly shown: string;
+  readonly value: number | null;
+  readonly min: number | undefined;
+  readonly whole: boolean;
+  readonly canBeNegative: boolean;
+  readonly hintId: string | undefined;
+  readonly helpId: string;
+  readonly isOpen: boolean;
+  readonly onDraft: (raw: string) => void;
+  readonly onStep: (delta: 1 | -1) => void;
+  readonly onOpen: () => void;
+  readonly onClose: () => void;
+}
+
+/** Shared inline spinbutton for `NumberSlot` and `AnySlot`. */
+function NumberFieldInput({
+  inputRef,
+  labelDe,
+  shown,
+  value,
+  min,
+  whole,
+  canBeNegative,
+  hintId,
+  helpId,
+  isOpen,
+  onDraft,
+  onStep,
+  onOpen,
+  onClose,
+}: NumberFieldInputProps) {
+  return (
+    <>
+      <input
+        ref={inputRef}
+        data-slot-trigger
+        type="text"
+        role="spinbutton"
+        // The number pad opens with the same tap; the screen keyboard must not cover it.
+        inputMode="none"
+        autocomplete="off"
+        class="oide-blk-field oide-blk-field--number"
+        style={{ width: `max(4.2em, calc(${shown.length}ch + 1.6em))` }}
+        aria-label={labelDe}
+        aria-describedby={hintId === undefined ? helpId : `${hintId} ${helpId}`}
+        aria-valuetext={shown}
+        {...(value !== null ? { "aria-valuenow": value } : {})}
+        {...(min !== undefined ? { "aria-valuemin": min } : {})}
+        value={shown}
+        // The same characters as on the number pad, for keys and for pasted text.
+        onBeforeInput={(e) => {
+          const usable = `\\d\\s${whole ? "" : ".,"}${canBeNegative ? "−-" : ""}`;
+          if (new RegExp(`[^${usable}]`).test(e.data ?? "")) {
+            e.preventDefault();
+          }
+        }}
+        onInput={(e) => onDraft(e.currentTarget.value)}
+        onClick={(e) => {
+          if (!isOpen) {
+            onOpen();
+            e.currentTarget.select();
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            e.preventDefault();
+            onStep(e.key === "ArrowUp" ? 1 : -1);
+          } else if (e.key === "Enter") {
+            if (isOpen) {
+              onClose();
+            } else {
+              onOpen();
+              e.currentTarget.select();
+            }
+          }
+        }}
+      />
+      <span id={helpId} class="oide-sr-only">
+        Eingabetaste öffnet den Ziffernblock.
+      </span>
+    </>
+  );
+}
+
+interface NumberPadViewProps {
+  readonly labelDe: string;
+  readonly shown: string;
+  readonly value: number | null;
+  readonly turn: "left" | "right" | undefined;
+  readonly canBeNegative: boolean;
+  readonly canHaveComma: boolean;
+  readonly builderToggleAriaDe: string | null;
+  readonly restorable: ExprNode | null;
+  readonly onSetNumber: (next: number) => void;
+  readonly onKey: (key: string) => void;
+  readonly onOpenBuilder: () => void;
+  readonly onRestore: (expr: ExprNode) => void;
+  readonly onDone: () => void;
+}
+
+/** Shared number pad + optional angle dial + footer shared by `NumberSlot` and `AnySlot`. */
+function NumberPadView({
+  labelDe,
+  shown,
+  value,
+  turn,
+  canBeNegative,
+  canHaveComma,
+  builderToggleAriaDe,
+  restorable,
+  onSetNumber,
+  onKey,
+  onOpenBuilder,
+  onRestore,
+  onDone,
+}: NumberPadViewProps) {
+  return (
+    <>
+      {/* Repeats the field, in case a small screen leaves no room beside it. */}
+      <p class="oide-blk-popover-title" aria-hidden="true">
+        {labelDe}: <strong>{shown}</strong>
+      </p>
+      <div class="oide-blk-popover-row">
+        {turn !== undefined ? (
+          <AngleDial value={value ?? 0} turn={turn} labelDe={labelDe} onChange={onSetNumber} />
+        ) : null}
+        <NumberPad canBeNegative={canBeNegative} canHaveComma={canHaveComma} onKey={onKey} />
+      </div>
+      <div class="oide-blk-numpad-footer">
+        <button
+          type="button"
+          class="oide-btn oide-blk-numpad-del"
+          aria-label="Löschen"
+          onClick={() => onKey("delete")}
+        >
+          ⌫
+        </button>
+        {builderToggleAriaDe !== null ? (
+          <button
+            type="button"
+            class="oide-btn oide-blk-expr-toggle"
+            aria-label={builderToggleAriaDe}
+            onClick={onOpenBuilder}
+          >
+            Rechnen / x
+          </button>
+        ) : null}
+        <button type="button" class="oide-btn oide-btn--primary" onClick={onDone}>
+          Fertig
+        </button>
+      </div>
+      <RestoreButton expr={restorable} onRestore={onRestore} />
+    </>
+  );
+}
+
+/** Shared inline text field for `TextSlot` and `AnySlot`; keeps `onLeft` firing on blur/focusout. */
+function TextFieldInput({
+  labelDe,
+  value,
+  hintId,
+  canOpenPopover,
+  isOpen,
+  onEditInline,
+  onOpen,
+  onClose,
+}: {
+  readonly labelDe: string;
+  readonly value: string;
+  readonly hintId: string | undefined;
+  readonly canOpenPopover: boolean;
+  readonly isOpen: boolean;
+  readonly onEditInline: (next: ExprNode) => void;
+  readonly onOpen: () => void;
+  readonly onClose: () => void;
+}) {
+  return (
+    <input
+      data-slot-trigger
+      type="text"
+      class="oide-blk-field oide-blk-field--text"
+      aria-label={labelDe}
+      aria-describedby={hintId}
+      maxLength={512}
+      value={value}
+      onInput={(e) => onEditInline({ kind: "string", value: e.currentTarget.value })}
+      onClick={() => {
+        if (!isOpen && canOpenPopover) {
+          onOpen();
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && canOpenPopover) {
+          if (isOpen) {
+            onClose();
+          } else {
+            onOpen();
+          }
+        }
+      }}
+    />
+  );
+}
+
+/** "6,5" times is no number here. Saving 6 would show one number and use another. */
+function parseSlotNumber(text: string, whole: boolean): number | null {
+  const typed = parseNumberDe(text);
+  return typed !== null && whole && !Number.isInteger(typed) ? null : typed;
+}
+
+function useNumberDraftControls({
+  value,
+  draft,
+  min,
+  whole,
+  inputRef,
+  setDraft,
+  changeExpr,
+}: {
+  readonly value: number | null;
+  readonly draft: string | null;
+  readonly min: number | undefined;
+  readonly whole: boolean;
+  readonly inputRef: RefObject<HTMLInputElement | null>;
+  readonly setDraft: (draft: string | null) => void;
+  readonly changeExpr: (next: ExprNode) => void;
+}) {
+  const parse = (text: string): number | null => parseSlotNumber(text, whole);
+  const changeNumber = (next: number) => {
+    if (next !== value) {
+      changeExpr({ kind: "number", value: next });
+    }
+  };
+  const typeDraft = (raw: string) => {
+    setDraft(raw);
+    const typed = parse(raw);
+    if (typed !== null && (min === undefined || typed >= min)) {
+      changeNumber(typed);
+    }
+  };
+  const setNumber = (next: number) => {
+    setDraft(null);
+    changeNumber(next);
+  };
+  const step = (delta: 1 | -1) => {
+    const current = (draft === null ? null : parse(draft)) ?? value ?? 0;
+    const next = stepNumber(current, delta);
+    setNumber(min === undefined ? next : Math.max(min, next));
+  };
+  const pressPadKey = (key: string) => {
+    if (inputRef.current !== null) {
+      pressKey(inputRef.current, key);
+      typeDraft(inputRef.current.value);
+    }
+  };
+  return { parse, typeDraft, setNumber, step, pressPadKey };
+}
+
 const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
 
 /**
@@ -138,11 +431,7 @@ function NumberSlot({
   const value = expr.kind === "number" ? expr.value : null;
   const canBuildExpr = hasExpressionOptions(expected, mode, allowVariables, allowedOperators);
 
-  /** "6,5" times is no number here. Saving 6 would show one number and use another. */
-  const parse = (text: string): number | null => {
-    const typed = parseNumberDe(text);
-    return typed !== null && whole && !Number.isInteger(typed) ? null : typed;
-  };
+  const parse = (text: string): number | null => parseSlotNumber(text, whole);
   const visit = useSlotVisit({
     expr,
     revision,
@@ -161,36 +450,21 @@ function NumberSlot({
       onLeft?.();
     },
   });
-  /** An empty draft over an expression asks for a number; the expression stays until there is one. */
   const { draft } = visit;
   const isBuilderOpen = visit.isOpen && showBuilder;
+  const controls = useNumberDraftControls({
+    value,
+    draft,
+    min,
+    whole,
+    inputRef,
+    setDraft: visit.setDraft,
+    changeExpr: visit.change,
+  });
 
-  const change = (next: number) => {
-    if (next !== value) {
-      visit.change({ kind: "number", value: next });
-    }
-  };
-  const typeDraft = (raw: string) => {
-    visit.setDraft(raw);
-    const typed = parse(raw);
-    if (typed !== null && (min === undefined || typed >= min)) {
-      change(typed);
-    }
-  };
-  const setNumber = (next: number) => {
-    visit.setDraft(null);
-    change(next);
-  };
-  const step = (delta: 1 | -1) => {
-    const current = (draft === null ? null : parse(draft)) ?? value ?? 0;
-    const next = stepNumber(current, delta);
-    setNumber(min === undefined ? next : Math.max(min, next));
-  };
-  const pressPadKey = (key: string) => {
-    if (inputRef.current !== null) {
-      pressKey(inputRef.current, key);
-      typeDraft(inputRef.current.value);
-    }
+  const switchView = (nextBuilder: boolean) => {
+    visit.focusPopover();
+    setShowBuilder(nextBuilder);
   };
 
   const isField = value !== null || draft !== null;
@@ -198,61 +472,37 @@ function NumberSlot({
   return (
     <span {...visit.slotProps}>
       {isField ? (
-        <input
-          ref={inputRef}
-          data-slot-trigger
-          type="text"
-          role="spinbutton"
-          // The number pad opens with the same tap; the screen keyboard must not cover it.
-          inputMode="none"
-          autocomplete="off"
-          class="oide-blk-field oide-blk-field--number"
-          style={{ width: `max(4.2em, calc(${shown.length}ch + 1.6em))` }}
-          aria-label={labelDe}
-          aria-describedby={hintId === undefined ? helpId : `${hintId} ${helpId}`}
-          aria-valuetext={shown}
-          {...(value !== null ? { "aria-valuenow": value } : {})}
-          {...(min !== undefined ? { "aria-valuemin": min } : {})}
-          value={shown}
-          // The same characters as on the number pad, for keys and for pasted text.
-          onBeforeInput={(e) => {
-            const usable = `\\d\\s${whole ? "" : ".,"}${canBeNegative ? "−-" : ""}`;
-            if (new RegExp(`[^${usable}]`).test(e.data ?? "")) {
-              e.preventDefault();
-            }
+        <NumberFieldInput
+          inputRef={inputRef}
+          labelDe={labelDe}
+          shown={shown}
+          value={value}
+          min={min}
+          whole={whole}
+          canBeNegative={canBeNegative}
+          hintId={hintId}
+          helpId={helpId}
+          isOpen={visit.isOpen}
+          onDraft={controls.typeDraft}
+          onStep={controls.step}
+          onOpen={() => {
+            setShowBuilder(false);
+            visit.open();
           }}
-          onInput={(e) => typeDraft(e.currentTarget.value)}
-          onClick={(e) => {
-            if (!visit.isOpen) {
-              setShowBuilder(false);
-              visit.open();
-              e.currentTarget.select();
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-              e.preventDefault();
-              step(e.key === "ArrowUp" ? 1 : -1);
-            } else if (e.key === "Enter") {
-              if (visit.isOpen) {
-                visit.close();
-              } else {
-                setShowBuilder(false);
-                visit.open();
-                e.currentTarget.select();
-              }
-            }
-          }}
+          onClose={() => visit.close()}
         />
       ) : (
-        <button
-          type="button"
-          data-slot-trigger
-          class="oide-blk-slot-btn"
-          aria-label={`${labelDe}: ${formatExprDe(expr)}`}
-          aria-haspopup="dialog"
-          aria-expanded={visit.isOpen}
-          aria-describedby={hintId}
+        <SlotTriggerButton
+          labelDe={labelDe}
+          expr={expr}
+          shape={
+            inferExprType(expr, variableTypes !== undefined ? { variableTypes } : undefined) ===
+            "boolean"
+              ? "hexagon"
+              : "pill"
+          }
+          isOpen={visit.isOpen}
+          hintId={hintId}
           onClick={() => {
             setShowBuilder(false);
             if (visit.isOpen) {
@@ -261,131 +511,59 @@ function NumberSlot({
               visit.open();
             }
           }}
-        >
-          <ExprText
-            expr={expr}
-            shape={
-              inferExprType(expr, variableTypes !== undefined ? { variableTypes } : undefined) ===
-              "boolean"
-                ? "hexagon"
-                : "pill"
-            }
-            isTrigger
-          />
-        </button>
+        />
       )}
-      {isField ? (
-        <span id={helpId} class="oide-sr-only">
-          Eingabetaste öffnet den Ziffernblock.
-        </span>
-      ) : null}
       {visit.isOpen ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           {isField && !isBuilderOpen ? (
-            <>
-              {/* Repeats the field, in case a small screen leaves no room beside it. */}
-              <p class="oide-blk-popover-title" aria-hidden="true">
-                {labelDe}: <strong>{shown}</strong>
-              </p>
-              <div class="oide-blk-popover-row">
-                {turn !== undefined ? (
-                  <AngleDial value={value ?? 0} turn={turn} labelDe={labelDe} onChange={setNumber} />
-                ) : null}
-                <NumberPad
-                  canBeNegative={canBeNegative}
-                  canHaveComma={!whole}
-                  onKey={pressPadKey}
-                />
-              </div>
-              <div class="oide-blk-numpad-footer">
-                <button
-                  type="button"
-                  class="oide-btn oide-blk-numpad-del"
-                  aria-label="Löschen"
-                  onClick={() => pressPadKey("delete")}
-                >
-                  ⌫
-                </button>
-                {canBuildExpr ? (
-                  <button
-                    type="button"
-                    class="oide-btn oide-blk-expr-toggle"
-                    aria-label="Variable, Sensor oder Rechnung wählen"
-                    onClick={() => {
-                      visit.focusPopover();
-                      setShowBuilder(true);
-                    }}
-                  >
-                    Rechnen / x
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--primary"
-                  onClick={() => visit.close()}
-                >
-                  Fertig
-                </button>
-              </div>
-              <RestoreButton expr={visit.restorable} onRestore={visit.close} />
-            </>
-          ) : isField && isBuilderOpen ? (
-            <>
-              <p class="oide-blk-popover-title">
-                {labelDe}: <strong>{formatExprDe(expr)}</strong>
-              </p>
-              <button
-                type="button"
-                class="oide-btn oide-blk-popover-wide"
-                onClick={() => setShowBuilder(false)}
-              >
-                ← Zurück zur Zahl
-              </button>
-              <ExprBuilder
-                key="builder"
-                expr={expr}
-                expected={expected}
-                slotLabelDe={labelDe}
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                onChange={(next) => {
-                  if (next.kind !== "number") {
-                    visit.focusPopover();
-                  }
-                  visit.setDraft(null);
-                  visit.change(next);
-                }}
-                onCreateVariable={onCreateVariable}
-                onDone={() => visit.close()}
-              />
-              <button
-                type="button"
-                class="oide-btn oide-btn--primary oide-blk-popover-wide"
-                onClick={() => visit.close()}
-              >
-                Fertig
-              </button>
-            </>
+            <NumberPadView
+              labelDe={labelDe}
+              shown={shown}
+              value={value}
+              turn={turn}
+              canBeNegative={canBeNegative}
+              canHaveComma={!whole}
+              builderToggleAriaDe={canBuildExpr ? "Variable, Sensor oder Rechnung wählen" : null}
+              restorable={visit.restorable}
+              onSetNumber={controls.setNumber}
+              onKey={controls.pressPadKey}
+              onOpenBuilder={() => switchView(true)}
+              onRestore={visit.close}
+              onDone={() => visit.close()}
+            />
           ) : (
             <>
               <p class="oide-blk-popover-title">
-                Hier steht „{formatExprDe(expr)}“.
+                {isField ? (
+                  <>
+                    {labelDe}: <strong>{formatExprDe(expr)}</strong>
+                  </>
+                ) : (
+                  <>Hier steht „{formatExprDe(expr)}“.</>
+                )}
               </p>
-              <button
-                type="button"
-                autofocus
-                class="oide-btn oide-blk-popover-wide"
-                onClick={() => {
-                  setShowBuilder(false);
-                  visit.focusSlot();
-                  visit.setDraft("");
-                }}
-              >
-                Stattdessen eine Zahl eingeben
-              </button>
+              {isField ? (
+                <button
+                  type="button"
+                  class="oide-btn oide-blk-popover-wide"
+                  onClick={() => switchView(false)}
+                >
+                  ← Zurück zur Zahl
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  autofocus
+                  class="oide-btn oide-blk-popover-wide"
+                  onClick={() => {
+                    setShowBuilder(false);
+                    visit.focusSlot();
+                    visit.setDraft("");
+                  }}
+                >
+                  Stattdessen eine Zahl eingeben
+                </button>
+              )}
               {canBuildExpr ? (
                 <ExprBuilder
                   key="builder"
@@ -397,7 +575,16 @@ function NumberSlot({
                   variableTypes={variableTypes}
                   allowVariables={allowVariables}
                   allowedOperators={allowedOperators}
-                  onChange={visit.change}
+                  onBeforeReplace={visit.focusPopover}
+                  onChange={(next) => {
+                    if (isField && next.kind !== "number") {
+                      visit.focusPopover();
+                    }
+                    if (draft !== null) {
+                      visit.setDraft(null);
+                    }
+                    visit.change(next);
+                  }}
                   onCreateVariable={onCreateVariable}
                   onDone={() => visit.close()}
                 />
@@ -486,17 +673,19 @@ function ConditionSlot({
     },
   });
   const isBuilderOpen = visit.isOpen && showBuilder;
+  const switchView = (nextBuilder: boolean) => {
+    visit.focusPopover();
+    setShowBuilder(nextBuilder);
+  };
 
   return (
     <span {...visit.slotProps}>
-      <button
-        type="button"
-        data-slot-trigger
-        class="oide-blk-slot-btn"
-        aria-label={`${labelDe}: ${formatExprDe(expr)}`}
-        aria-haspopup="dialog"
-        aria-expanded={visit.isOpen}
-        aria-describedby={hintId}
+      <SlotTriggerButton
+        labelDe={labelDe}
+        expr={expr}
+        shape="hexagon"
+        isOpen={visit.isOpen}
+        hintId={hintId}
         onClick={() => {
           setShowBuilder(false);
           if (visit.isOpen) {
@@ -505,9 +694,7 @@ function ConditionSlot({
             visit.open();
           }
         }}
-      >
-        <ExprText expr={expr} shape="hexagon" isTrigger />
-      </button>
+      />
       {visit.isOpen ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           <p class="oide-blk-popover-title">
@@ -518,7 +705,7 @@ function ConditionSlot({
               <button
                 type="button"
                 class="oide-btn oide-blk-popover-wide"
-                onClick={() => setShowBuilder(false)}
+                onClick={() => switchView(false)}
               >
                 ← Ja/Nein-Fragen
               </button>
@@ -531,6 +718,7 @@ function ConditionSlot({
                 variableTypes={variableTypes}
                 allowVariables={allowVariables}
                 allowedOperators={allowedOperators}
+                onBeforeReplace={visit.focusPopover}
                 onChange={visit.change}
                 onCreateVariable={onCreateVariable}
                 onDone={() => visit.close()}
@@ -560,7 +748,7 @@ function ConditionSlot({
                   <button
                     type="button"
                     class="oide-btn"
-                    onClick={() => setShowBuilder(true)}
+                    onClick={() => switchView(true)}
                   >
                     {current < 0 && hintId === undefined
                       ? "Ausdruck bearbeiten"
@@ -625,52 +813,30 @@ function TextSlot({
   return (
     <span {...visit.slotProps}>
       {isField ? (
-        <input
-          data-slot-trigger
-          type="text"
-          class="oide-blk-field oide-blk-field--text"
-          aria-label={labelDe}
-          aria-describedby={hintId}
-          maxLength={512}
+        <TextFieldInput
+          labelDe={labelDe}
           value={expr.value}
-          onInput={(e) => visit.change({ kind: "string", value: e.currentTarget.value })}
-          onClick={() => {
-            if (!visit.isOpen && canBuildExpr) {
-              visit.open();
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && canBuildExpr) {
-              if (visit.isOpen) {
-                visit.close();
-              } else {
-                visit.open();
-              }
-            }
-          }}
+          hintId={hintId}
+          canOpenPopover={canBuildExpr}
+          isOpen={visit.isOpen}
+          onEditInline={visit.editInline}
+          onOpen={visit.open}
+          onClose={() => visit.close()}
         />
       ) : (
-        <button
-          type="button"
-          data-slot-trigger
-          class="oide-blk-slot-btn"
-          aria-label={`${labelDe}: ${formatExprDe(expr)}`}
-          aria-haspopup="dialog"
-          aria-expanded={visit.isOpen}
-          aria-describedby={hintId}
+        <SlotTriggerButton
+          labelDe={labelDe}
+          expr={expr}
+          shape={
+            inferExprType(expr, variableTypes !== undefined ? { variableTypes } : undefined) ===
+            "boolean"
+              ? "hexagon"
+              : "pill"
+          }
+          isOpen={visit.isOpen}
+          hintId={hintId}
           onClick={() => (visit.isOpen ? visit.close() : visit.open())}
-        >
-          <ExprText
-            expr={expr}
-            shape={
-              inferExprType(expr, variableTypes !== undefined ? { variableTypes } : undefined) ===
-              "boolean"
-                ? "hexagon"
-                : "pill"
-            }
-            isTrigger
-          />
-        </button>
+        />
       )}
       {visit.isOpen && canBuildExpr ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
@@ -699,6 +865,7 @@ function TextSlot({
             variableTypes={variableTypes}
             allowVariables={allowVariables}
             allowedOperators={allowedOperators}
+            onBeforeReplace={visit.focusPopover}
             onChange={(next) => {
               if (isField && next.kind !== "string") {
                 visit.focusPopover();
@@ -771,112 +938,64 @@ function AnySlot({
     (expr.kind === "unary" && expr.op === "not") ||
     inferExprType(expr, typeContext) === "boolean";
 
-  const changeNumber = (next: number) => {
-    if (next !== value) {
-      visit.change({ kind: "number", value: next });
-    }
-  };
-  const typeDraft = (raw: string) => {
-    visit.setDraft(raw);
-    const typed = parseNumberDe(raw);
-    if (typed !== null) {
-      changeNumber(typed);
-    }
-  };
-  const step = (delta: 1 | -1) => {
-    const current = (draft === null ? null : parseNumberDe(draft)) ?? value ?? 0;
-    visit.setDraft(null);
-    changeNumber(stepNumber(current, delta));
-  };
-  const pressPadKey = (key: string) => {
-    if (numInputRef.current !== null) {
-      pressKey(numInputRef.current, key);
-      typeDraft(numInputRef.current.value);
-    }
+  const controls = useNumberDraftControls({
+    value,
+    draft,
+    min: undefined,
+    whole: false,
+    inputRef: numInputRef,
+    setDraft: visit.setDraft,
+    changeExpr: visit.change,
+  });
+  const switchView = (nextBuilder: boolean) => {
+    visit.focusPopover();
+    setShowBuilder(nextBuilder);
   };
   const shown = draft ?? (value === null ? "" : formatNumberDe(value));
 
   return (
     <span {...visit.slotProps}>
       {isNumberField ? (
-        <input
-          ref={numInputRef}
-          data-slot-trigger
-          type="text"
-          role="spinbutton"
-          inputMode="none"
-          autocomplete="off"
-          class="oide-blk-field oide-blk-field--number"
-          style={{ width: `max(4.2em, calc(${shown.length}ch + 1.6em))` }}
-          aria-label={labelDe}
-          aria-describedby={hintId === undefined ? helpId : `${hintId} ${helpId}`}
-          aria-valuetext={shown}
-          {...(value !== null ? { "aria-valuenow": value } : {})}
-          value={shown}
-          onBeforeInput={(e) => {
-            if (/[^\d\s.,−-]/.test(e.data ?? "")) {
-              e.preventDefault();
-            }
+        <NumberFieldInput
+          inputRef={numInputRef}
+          labelDe={labelDe}
+          shown={shown}
+          value={value}
+          min={undefined}
+          whole={false}
+          canBeNegative
+          hintId={hintId}
+          helpId={helpId}
+          isOpen={visit.isOpen}
+          onDraft={controls.typeDraft}
+          onStep={controls.step}
+          onOpen={() => {
+            setShowBuilder(false);
+            visit.open();
           }}
-          onInput={(e) => typeDraft(e.currentTarget.value)}
-          onClick={(e) => {
-            if (!visit.isOpen) {
-              setShowBuilder(false);
-              visit.open();
-              e.currentTarget.select();
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-              e.preventDefault();
-              step(e.key === "ArrowUp" ? 1 : -1);
-            } else if (e.key === "Enter") {
-              if (visit.isOpen) {
-                visit.close();
-              } else {
-                setShowBuilder(false);
-                visit.open();
-                e.currentTarget.select();
-              }
-            }
-          }}
+          onClose={() => visit.close()}
         />
       ) : isTextField ? (
-        <input
-          data-slot-trigger
-          type="text"
-          class="oide-blk-field oide-blk-field--text"
-          aria-label={labelDe}
-          aria-describedby={hintId}
-          maxLength={512}
+        <TextFieldInput
+          labelDe={labelDe}
           value={expr.value}
-          onInput={(e) => visit.change({ kind: "string", value: e.currentTarget.value })}
-          onClick={() => {
-            if (!visit.isOpen) {
-              setShowBuilder(true);
-              visit.open();
-            }
+          hintId={hintId}
+          canOpenPopover
+          isOpen={visit.isOpen}
+          onEditInline={visit.editInline}
+          onOpen={() => {
+            setShowBuilder(true);
+            visit.open();
           }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              if (visit.isOpen) {
-                visit.close();
-              } else {
-                setShowBuilder(true);
-                visit.open();
-              }
-            }
-          }}
+          onClose={() => visit.close()}
         />
       ) : (
-        <button
-          type="button"
-          data-slot-trigger
-          class="oide-blk-slot-btn"
-          aria-label={`${labelDe}: ${formatExprDe(expr)}`}
-          aria-haspopup="dialog"
-          aria-expanded={visit.isOpen}
-          aria-describedby={hintId}
+        <SlotTriggerButton
+          labelDe={labelDe}
+          expr={expr}
+          shape={isBooleanShape ? "hexagon" : "pill"}
+          isOpen={visit.isOpen}
+          hintId={hintId}
           onClick={() => {
             if (visit.isOpen) {
               visit.close();
@@ -885,55 +1004,26 @@ function AnySlot({
               visit.open();
             }
           }}
-        >
-          <ExprText expr={expr} shape={isBooleanShape ? "hexagon" : "pill"} isTrigger />
-        </button>
+        />
       )}
-      {isNumberField ? (
-        <span id={helpId} class="oide-sr-only">
-          Eingabetaste öffnet den Ziffernblock.
-        </span>
-      ) : null}
       {visit.isOpen ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           {isNumberField && !isBuilderOpen ? (
-            <>
-              <p class="oide-blk-popover-title" aria-hidden="true">
-                {labelDe}: <strong>{shown}</strong>
-              </p>
-              <div class="oide-blk-popover-row">
-                <NumberPad canBeNegative canHaveComma onKey={pressPadKey} />
-              </div>
-              <div class="oide-blk-numpad-footer">
-                <button
-                  type="button"
-                  class="oide-btn oide-blk-numpad-del"
-                  aria-label="Löschen"
-                  onClick={() => pressPadKey("delete")}
-                >
-                  ⌫
-                </button>
-                <button
-                  type="button"
-                  class="oide-btn oide-blk-expr-toggle"
-                  aria-label="Variable, Text, Sensor oder Rechnung wählen"
-                  onClick={() => {
-                    visit.focusPopover();
-                    setShowBuilder(true);
-                  }}
-                >
-                  Rechnen / x
-                </button>
-                <button
-                  type="button"
-                  class="oide-btn oide-btn--primary"
-                  onClick={() => visit.close()}
-                >
-                  Fertig
-                </button>
-              </div>
-              <RestoreButton expr={visit.restorable} onRestore={visit.close} />
-            </>
+            <NumberPadView
+              labelDe={labelDe}
+              shown={shown}
+              value={value}
+              turn={undefined}
+              canBeNegative
+              canHaveComma
+              builderToggleAriaDe="Variable, Text, Sensor oder Rechnung wählen"
+              restorable={visit.restorable}
+              onSetNumber={controls.setNumber}
+              onKey={controls.pressPadKey}
+              onOpenBuilder={() => switchView(true)}
+              onRestore={visit.close}
+              onDone={() => visit.close()}
+            />
           ) : (
             <>
               <p class="oide-blk-popover-title">
@@ -943,7 +1033,7 @@ function AnySlot({
                 <button
                   type="button"
                   class="oide-btn oide-blk-popover-wide"
-                  onClick={() => setShowBuilder(false)}
+                  onClick={() => switchView(false)}
                 >
                   ← Zurück zum Ziffernblock
                 </button>
@@ -970,6 +1060,7 @@ function AnySlot({
                 variableTypes={variableTypes}
                 allowVariables={allowVariables}
                 allowedOperators={allowedOperators}
+                onBeforeReplace={visit.focusPopover}
                 onChange={(next) => {
                   if (next.kind !== expr.kind) {
                     visit.focusPopover();

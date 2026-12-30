@@ -249,6 +249,8 @@ describe("expression nesting depth & policy operator filters (#168)", () => {
     expect(isEditableExprDepth(depth2Arith, "number")).toBe(true);
     expect(isEditableExprDepth(depth2Logic, "boolean")).toBe(true);
     expect(isEditableExprDepth(not(depth2Logic), "boolean")).toBe(true);
+    expect(isEditableExprDepth(not(depth2Logic), "any")).toBe(true);
+    expect(isEditableExprDepth(not(depth2Logic), "number")).toBe(false);
     expect(isEditableExprDepth(depth3, "number")).toBe(false);
   });
 

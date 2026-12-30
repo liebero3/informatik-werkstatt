@@ -440,21 +440,6 @@ export function listProgramVariables(doc: BlockProgramDocument): readonly string
   return [...names].sort(compareNames);
 }
 
-/** Counts every occurrence (`set_var`, `change_var`, and `var` expression) of one variable. */
-export function countVariableReferences(doc: BlockProgramDocument, name: string): number {
-  const target = name.trim();
-  if (target.length === 0) {
-    return 0;
-  }
-  let count = 0;
-  visitAllProgramVarNames(doc, (found) => {
-    if (found === target) {
-      count += 1;
-    }
-  });
-  return count;
-}
-
 /**
  * Prototype-safe dictionary (`Object.create(null)`) mapping each variable name in `doc`
  * to its total reference count across all fibers.

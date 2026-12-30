@@ -167,7 +167,12 @@ export function useBlockEditor({
   );
   const variableReferenceCounts = useMemo(() => countProgramVariableReferences(doc), [doc]);
   const variableTypes = useMemo(() => inferProgramVariableTypes(doc), [doc]);
-  const recentItems = recent.mode === doc.mode ? recent.items : [];
+  const recentItems = useMemo(() => {
+    const items = recent.mode === doc.mode ? recent.items : [];
+    return allowVariables
+      ? items
+      : items.filter((item) => item.block.kind !== "set_var" && item.block.kind !== "change_var");
+  }, [allowVariables, doc.mode, recent]);
   const selectedBlock =
     selectedBlockId === null ? null : (findBlockPath(doc, selectedBlockId)?.block ?? null);
   const insertionPoint = useMemo(
@@ -368,6 +373,12 @@ export function useBlockEditor({
 
   const insertItem = useCallback(
     (item: PaletteItem) => {
+      if (
+        !allowVariables &&
+        (item.block.kind === "set_var" || item.block.kind === "change_var")
+      ) {
+        return;
+      }
       const nextDoc = insertAt(doc, insertionPoint, item.block);
       const inserted = getBlocksAt(nextDoc, insertionPoint)?.[insertionPoint.index];
       const returnsToProgram = returnsToProgramRef.current;
@@ -385,7 +396,7 @@ export function useBlockEditor({
         requestFocus(nameSelector(inserted.id));
       }
     },
-    [commit, doc, insertionPoint, recentItems, requestFocus, scrollIntoView, selectIn],
+    [allowVariables, commit, doc, insertionPoint, recentItems, requestFocus, scrollIntoView, selectIn],
   );
 
   const openPalette = useCallback(() => {
@@ -471,6 +482,31 @@ export function useBlockEditor({
           ),
         );
       }
+      setRecent((prev) => {
+        const seenLabels = new Set<string>();
+        const updated: PaletteItem[] = [];
+        for (const item of prev.items) {
+          let nextItem = item;
+          if (
+            (item.block.kind === "set_var" || item.block.kind === "change_var") &&
+            item.block.name === trimmedOld
+          ) {
+            const nextBlock = { ...item.block, name: trimmedNew };
+            const nextLabelDe =
+              item.labelDe === `Setze ${trimmedOld} auf 0`
+                ? `Setze ${trimmedNew} auf 0`
+                : item.labelDe === `Ändere ${trimmedOld} um 1`
+                  ? `Ändere ${trimmedNew} um 1`
+                  : item.labelDe;
+            nextItem = { ...item, labelDe: nextLabelDe, block: nextBlock };
+          }
+          if (!seenLabels.has(nextItem.labelDe)) {
+            seenLabels.add(nextItem.labelDe);
+            updated.push(nextItem);
+          }
+        }
+        return { ...prev, items: updated };
+      });
       setAnnouncement(`Variable „${trimmedOld}“ in „${trimmedNew}“ umbenannt.`);
       return null;
     },
@@ -694,8 +730,8 @@ export function useBlockEditor({
         direction === null ||
         isDialogOpen ||
         (target !== document.body && pane?.contains(target) !== true) ||
-        // Text fields undo what was typed in them. Numbers also change without typing.
-        target.matches("input:not([data-slot-trigger])")
+        // Text fields undo what was typed in them. Number spinbuttons also change without typing.
+        target.matches('input:not([role="spinbutton"])')
       ) {
         return;
       }

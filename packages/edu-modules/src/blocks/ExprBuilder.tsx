@@ -14,6 +14,7 @@ import {
   filterAllowedOperators,
   getExprNestingDepth,
   inferExprType,
+  isEditableExprDepth,
   isOperatorAllowed,
   LOGIC_OPERATORS,
   MAX_EDITABLE_EXPR_DEPTH,
@@ -92,6 +93,18 @@ const isArithmeticOp = (op: BinaryOp): boolean => ARITHMETIC_OPERATORS.includes(
 const isComparisonOp = (op: BinaryOp): boolean => COMPARISON_OPERATORS.includes(op);
 const isLogicOp = (op: BinaryOp): boolean => LOGIC_OPERATORS.includes(op);
 
+function isStringConcatExpr(
+  expr: ExprNode,
+  expected: SlotType,
+  variableTypes?: Readonly<Record<string, ExprType>>,
+): boolean {
+  return (
+    expr.kind === "binary" &&
+    expr.op === "+" &&
+    (expected === "string" || inferExprType(expr, { variableTypes }) === "string")
+  );
+}
+
 function isCompatibleVariable(
   name: string,
   expected: SlotType,
@@ -122,6 +135,36 @@ function defaultLeafFor(
     }
   }
   return { kind: "number", value: 0 };
+}
+
+function buildConcatExpr(
+  seed: ExprNode,
+  maxSeedDepth: number,
+  mode: BlockProgramMode,
+  variables: readonly string[],
+  allowVariables: boolean,
+  variableTypes?: Readonly<Record<string, ExprType>>,
+): ExprNode {
+  const seedDepth = getExprNestingDepth(seed);
+  const seedType = inferExprType(seed, { variableTypes });
+  // Guarantee at least one string operand so `expected="any"` keeps this classified as `"concat"`.
+  if (seedDepth <= maxSeedDepth && seedType === "string") {
+    return {
+      kind: "binary",
+      op: "+",
+      left: seed,
+      right: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
+    };
+  }
+  return {
+    kind: "binary",
+    op: "+",
+    left: { kind: "string", value: "" },
+    right:
+      seedDepth <= maxSeedDepth
+        ? seed
+        : defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
+  };
 }
 
 function NumberOperandInput({
@@ -221,6 +264,7 @@ function classifyOperand(
   expected: SlotType,
   canNest: boolean,
   caps: OperatorCapabilities,
+  variableTypes?: Readonly<Record<string, ExprType>>,
 ): OperandKind {
   switch (expr.kind) {
     case "number":
@@ -244,16 +288,32 @@ function classifyOperand(
       if (!canNest) {
         return "custom";
       }
-      if (expected === "string" && expr.op === "+" && caps.allowConcat) {
+      if (
+        (expected === "string" || expected === "any") &&
+        caps.allowConcat &&
+        isStringConcatExpr(expr, expected, variableTypes)
+      ) {
         return "concat";
       }
-      if (isArithmeticOp(expr.op) && (expected === "number" || expected === "any") && caps.arithOps.length > 0) {
+      if (
+        isArithmeticOp(expr.op) &&
+        (expected === "number" || expected === "any") &&
+        caps.arithOps.length > 0
+      ) {
         return "arith";
       }
-      if (isComparisonOp(expr.op) && (expected === "boolean" || expected === "any") && caps.compOps.length > 0) {
+      if (
+        isComparisonOp(expr.op) &&
+        (expected === "boolean" || expected === "any") &&
+        caps.compOps.length > 0
+      ) {
         return "compare";
       }
-      if (isLogicOp(expr.op) && (expected === "boolean" || expected === "any") && caps.logicOps.length > 0) {
+      if (
+        isLogicOp(expr.op) &&
+        (expected === "boolean" || expected === "any") &&
+        caps.logicOps.length > 0
+      ) {
         return "logic";
       }
       return "custom";
@@ -355,7 +415,7 @@ function OperandEditor({
   const compatibleVariables = variables.filter((v) =>
     isCompatibleVariable(v, expected, variableTypes),
   );
-  const kind = classifyOperand(expr, expected, canNest, caps);
+  const kind = classifyOperand(expr, expected, canNest, caps, variableTypes);
   const shared: OperandSharedProps = {
     mode,
     variables,
@@ -386,7 +446,7 @@ function OperandEditor({
   if (canNest && (expected === "number" || expected === "any") && arithOps.length > 0) {
     kindOptions.push({ value: "arith", labelDe: "Rechnung (Ebene 2)" });
   }
-  if (canNest && expected === "string" && allowConcat) {
+  if (canNest && (expected === "string" || expected === "any") && allowConcat) {
     kindOptions.push({ value: "concat", labelDe: "Text + Wert (Ebene 2)" });
   }
   if (canNest && (expected === "boolean" || expected === "any") && compOps.length > 0) {
@@ -440,17 +500,9 @@ function OperandEditor({
         onChange({ kind: "binary", op, left, right: { kind: "number", value: 1 } });
         return;
       }
-      case "concat": {
-        const left: ExprNode =
-          getExprNestingDepth(expr) === 0 ? expr : { kind: "string", value: "" };
-        onChange({
-          kind: "binary",
-          op: "+",
-          left,
-          right: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
-        });
+      case "concat":
+        onChange(buildConcatExpr(expr, 0, mode, variables, allowVariables, variableTypes));
         return;
-      }
       case "compare": {
         const op = compOps[0];
         if (op === undefined) {
@@ -659,20 +711,33 @@ function getAvailableModes(
   if ((expected === "number" || expected === "any") && arithOps.length > 0) {
     modes.push({ id: "arith", labelDe: "Rechnung" });
   }
-  if (expected === "string" && allowConcat) modes.push({ id: "concat", labelDe: "Text + Wert" });
+  if ((expected === "string" || expected === "any") && allowConcat) {
+    modes.push({ id: "concat", labelDe: "Text + Wert" });
+  }
   if (expected === "any" && compOps.length > 0) modes.push({ id: "compare", labelDe: "Vergleich" });
   if (expected === "any" && logicOps.length > 0) modes.push({ id: "logic", labelDe: "und / oder" });
   return modes;
 }
 
-function detectInitialMode(expr: ExprNode, expected: SlotType, modes: readonly ModeOption[]): BuilderMode | null {
+function detectInitialMode(
+  expr: ExprNode,
+  expected: SlotType,
+  modes: readonly ModeOption[],
+  variableTypes?: Readonly<Record<string, ExprType>>,
+): BuilderMode | null {
   const has = (id: BuilderMode) => modes.some((m) => m.id === id);
   const inner =
     (expected === "boolean" || expected === "any") && expr.kind === "unary" && expr.op === "not"
       ? expr.arg
       : expr;
   if (inner.kind === "binary") {
-    if (expected === "string" && inner.op === "+" && has("concat")) return "concat";
+    if (
+      (expected === "string" || expected === "any") &&
+      isStringConcatExpr(inner, expected, variableTypes) &&
+      has("concat")
+    ) {
+      return "concat";
+    }
     if (isArithmeticOp(inner.op) && has("arith")) return "arith";
     if (isComparisonOp(inner.op) && has("compare")) return "compare";
     if (isLogicOp(inner.op) && has("logic")) return "logic";
@@ -699,6 +764,8 @@ export interface ExprBuilderProps {
   readonly allowVariables: boolean;
   readonly allowedOperators?: readonly string[] | undefined;
   readonly onChange: (next: ExprNode) => void;
+  /** Called before replacing a >=3-level expression so focus stays inside the popover. */
+  readonly onBeforeReplace?: (() => void) | undefined;
   readonly onCreateVariable?: ((name: string) => string | null) | undefined;
   readonly onDone?: (() => void) | undefined;
 }
@@ -718,17 +785,19 @@ export function ExprBuilder({
   allowVariables,
   allowedOperators,
   onChange,
+  onBeforeReplace,
   onCreateVariable,
   onDone,
 }: ExprBuilderProps) {
   const modes = getAvailableModes(expected, mode, allowVariables, allowedOperators);
   const [activeMode, setActiveMode] = useState<BuilderMode | null>(() =>
-    detectInitialMode(expr, expected, modes),
+    detectInitialMode(expr, expected, modes, variableTypes),
   );
   const [newVarName, setNewVarName] = useState("");
   const [newVarError, setNewVarError] = useState<string | null>(null);
 
-  const { arithOps, compOps, logicOps, allowNot } = getOperatorCapabilities(allowedOperators);
+  const { arithOps, compOps, logicOps, allowNot, allowConcat } =
+    getOperatorCapabilities(allowedOperators);
   const sensors = getSensorsForSlot(mode, expected);
   const shared: OperandSharedProps = {
     mode,
@@ -748,21 +817,31 @@ export function ExprBuilder({
     (allowNot || isNegated) &&
     (expected === "boolean" || (expected === "any" && (isNegated || inferred === "boolean")));
 
-  const depth = getExprNestingDepth(effective);
   const validation = validateExprForSlot(expr, expected, {
     ...(variableTypes !== undefined ? { variableTypes } : {}),
     ...(slotLabelDe !== undefined ? { slotLabelDe } : {}),
   });
 
-  if (depth > MAX_EDITABLE_EXPR_DEPTH) {
+  if (!isEditableExprDepth(expr, expected)) {
+    const depth = getExprNestingDepth(effective);
     const buildReplacement = (): ExprNode => {
-      if (expected === "boolean" && compOps.length > 0) {
-        return {
-          kind: "binary",
-          op: compOps[0]!,
-          left: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
-          right: { kind: "number", value: 0 },
-        };
+      if (expected === "boolean") {
+        if (compOps.length > 0) {
+          return {
+            kind: "binary",
+            op: compOps[0]!,
+            left: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
+            right: { kind: "number", value: 0 },
+          };
+        }
+        if (logicOps.length > 0) {
+          return {
+            kind: "binary",
+            op: logicOps[0]!,
+            left: defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes),
+            right: defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes),
+          };
+        }
       }
       if (expected === "number" && arithOps.length > 0) {
         return {
@@ -771,6 +850,16 @@ export function ExprBuilder({
           left: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
           right: { kind: "number", value: 1 },
         };
+      }
+      if (expected === "string" && allowConcat) {
+        return buildConcatExpr(
+          { kind: "string", value: "" },
+          0,
+          mode,
+          variables,
+          allowVariables,
+          variableTypes,
+        );
       }
       return defaultLeafFor(expected, mode, variables, allowVariables, variableTypes);
     };
@@ -784,7 +873,12 @@ export function ExprBuilder({
           <button
             type="button"
             class="oide-btn oide-blk-popover-wide"
-            onClick={() => onChange(buildReplacement())}
+            onClick={() => {
+              const next = buildReplacement();
+              onBeforeReplace?.();
+              setActiveMode(detectInitialMode(next, expected, modes, variableTypes));
+              onChange(next);
+            }}
           >
             Neuen Ausdruck erstellen
           </button>
@@ -804,7 +898,7 @@ export function ExprBuilder({
     setActiveMode(nextMode);
     const effectiveType = inferExprType(effective, { variableTypes });
     if (nextMode === "arith" && arithOps.length > 0) {
-      if (!(effective.kind === "binary" && isArithmeticOp(effective.op))) {
+      if (!(effective.kind === "binary" && isArithmeticOp(effective.op) && !isStringConcatExpr(effective, expected, variableTypes))) {
         const left: ExprNode =
           getExprNestingDepth(effective) <= 1 &&
           (effectiveType === "number" || effectiveType === "unknown")
@@ -812,21 +906,16 @@ export function ExprBuilder({
             : defaultLeafFor("number", mode, variables, allowVariables, variableTypes);
         onChange({ kind: "binary", op: arithOps[0]!, left, right: { kind: "number", value: 1 } });
       }
-    } else if (nextMode === "concat") {
+    } else if (nextMode === "concat" && allowConcat) {
       if (!(effective.kind === "binary" && effective.op === "+")) {
-        const left: ExprNode =
-          getExprNestingDepth(effective) <= 1 ? effective : { kind: "string", value: "" };
-        onChange({
-          kind: "binary",
-          op: "+",
-          left,
-          right: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
-        });
+        onChange(buildConcatExpr(effective, 1, mode, variables, allowVariables, variableTypes));
       }
     } else if (nextMode === "compare" && compOps.length > 0) {
       if (!(effective.kind === "binary" && isComparisonOp(effective.op))) {
         const left = defaultLeafFor("number", mode, variables, allowVariables, variableTypes);
-        onChange(wrapNegation({ kind: "binary", op: compOps[0]!, left, right: { kind: "number", value: 0 } }));
+        onChange(
+          wrapNegation({ kind: "binary", op: compOps[0]!, left, right: { kind: "number", value: 0 } }),
+        );
       }
     } else if (nextMode === "logic" && logicOps.length > 0) {
       if (!(effective.kind === "binary" && isLogicOp(effective.op))) {
@@ -854,7 +943,11 @@ export function ExprBuilder({
     const created = newVarName.trim();
     setNewVarName("");
     setNewVarError(null);
-    onChange(expected === "boolean" ? wrapNegation({ kind: "var", name: created }) : { kind: "var", name: created });
+    onChange(
+      expected === "boolean"
+        ? wrapNegation({ kind: "var", name: created })
+        : { kind: "var", name: created },
+    );
   };
 
   return (
@@ -1074,7 +1167,7 @@ export function ExprBuilder({
         </div>
       ) : null}
 
-      {currentMode === "concat" ? (
+      {currentMode === "concat" && allowConcat ? (
         <div class="oide-blk-expr-section">
           {effective.kind === "binary" && effective.op === "+" ? (
             <BinaryOperands

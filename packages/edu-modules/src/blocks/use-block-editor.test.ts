@@ -60,9 +60,13 @@ const pane = {
       : { focus: () => focused.push(selector), scrollIntoView: () => {} },
 };
 
-function open(source: string) {
+function open(source: string, initialOptions: { readonly allowVariables?: boolean } = {}) {
   const root = { childNodes: [], firstChild: null };
-  let props = { source, readOnly: false };
+  let props: { source: string; readOnly: boolean; allowVariables?: boolean } = {
+    source,
+    readOnly: false,
+    ...initialOptions,
+  };
   let writes = 0;
   const now = {} as { editor: Editor; drag: Drag };
   const View = () => {
@@ -721,5 +725,74 @@ describe("variable management and undo history (#168)", () => {
     // Insert set_var / change_var blocks for a named variable
     await view.do((editor) => editor.insertVariableBlock("change_var", "laenge"));
     expect(view.editor.variableReferenceCounts["laenge"]).toBe(3);
+  });
+
+  it("synchronizes recentItems on variable rename and enforces allowVariables=false", async () => {
+    const view = await openWith(setVar("s", "laenge", 20));
+
+    // Insert via insertVariableBlock -> recorded in recentItems
+    await view.do((editor) => editor.insertVariableBlock("set_var", "laenge"));
+    expect(view.editor.recentItems).toHaveLength(1);
+    expect(view.editor.recentItems[0]!.labelDe).toBe("Setze laenge auf 0");
+    expect(view.editor.recentItems[0]!.block).toMatchObject({ kind: "set_var", name: "laenge" });
+
+    // Rename laenge -> seite updates recentItems as well
+    await view.do((editor) => editor.renameProgramVariable("laenge", "seite"));
+    expect(view.editor.recentItems[0]!.labelDe).toBe("Setze seite auf 0");
+    expect(view.editor.recentItems[0]!.block).toMatchObject({ kind: "set_var", name: "seite" });
+
+    // Disabling allowVariables hides variable items from recentItems and blocks insertItem
+    await view.outside({ allowVariables: false });
+    expect(view.editor.recentItems).toEqual([]);
+    const beforeBlocked = view.source;
+    await view.do((editor) =>
+      editor.insertItem({
+        labelDe: "Setze Variable",
+        category: "vars",
+        block: setVar("x1", "seite", 5),
+      }),
+    );
+    expect(view.source).toBe(beforeBlocked);
+
+    // Non-variable blocks (like say / turtle_forward) still work under allowVariables=false
+    await view.do((editor) =>
+      editor.insertItem({ labelDe: "Gehe", category: "motion", block: go("m1") }),
+    );
+    expect(view.editor.doc.fibers[0]!.blocks.some((b) => b.kind === "turtle_forward")).toBe(true);
+  });
+
+  it("leaves Ctrl+Z to native browser undo on inline text inputs, while still handling spinbuttons", async () => {
+    const view = await openWith(go("a"));
+    await view.do((editor) => editor.replaceBlock(steps("a", 5), true));
+    expect(view.editor.canUndo).toBe(true);
+
+    const dispatchCtrlZ = (matchesSelector: (sel: string) => boolean) => {
+      const event = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "z",
+        ctrlKey: true,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+      });
+      const fakeTarget = {
+        matches: matchesSelector,
+        closest: () => null,
+      };
+      Object.defineProperty(event, "target", { value: fakeTarget });
+      vi.spyOn(pane, "contains").mockReturnValue(true);
+      document.dispatchEvent(event);
+      vi.restoreAllMocks();
+      return event.defaultPrevented;
+    };
+
+    // Inline text input (even with data-slot-trigger, no role="spinbutton") -> NOT hijacked
+    expect(dispatchCtrlZ((sel) => sel === 'input:not([role="spinbutton"])')).toBe(false);
+    expect(view.source).toBe(programOf(steps("a", 5)));
+
+    // Number spinbutton -> handled by block history
+    await act(() => {
+      expect(dispatchCtrlZ(() => false)).toBe(true);
+    });
+    expect(view.source).toBe(programOf(go("a")));
   });
 });

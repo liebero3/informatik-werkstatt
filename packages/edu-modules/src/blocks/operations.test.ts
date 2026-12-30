@@ -9,7 +9,6 @@ import {
 import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
 import {
   countProgramVariableReferences,
-  countVariableReferences,
   duplicateBlock,
   ensureUniqueBlockIds,
   insertAt,
@@ -489,16 +488,16 @@ describe("program variable operations (#168)", () => {
   });
 
   it("counts variable references prototype-safely", () => {
-    expect(countVariableReferences(getBlocksPreset("spiral").document, "laenge")).toBe(3);
-    expect(countVariableReferences(richDoc, "laenge")).toBe(9);
-    expect(countVariableReferences(richDoc, "winkel")).toBe(2);
-    expect(countVariableReferences(richDoc, "runden")).toBe(1);
-    expect(countVariableReferences(richDoc, "missing")).toBe(0);
-    expect(countVariableReferences(richDoc, "__proto__")).toBe(0);
+    const spiralCounts = countProgramVariableReferences(getBlocksPreset("spiral").document);
+    expect(spiralCounts["laenge"] ?? 0).toBe(3);
 
     const counts = countProgramVariableReferences(richDoc);
     expect(Object.getPrototypeOf(counts)).toBeNull();
-    expect(counts["laenge"]).toBe(9);
+    expect(counts["laenge"] ?? 0).toBe(9);
+    expect(counts["winkel"] ?? 0).toBe(2);
+    expect(counts["runden"] ?? 0).toBe(1);
+    expect(counts["missing"] ?? 0).toBe(0);
+    expect(counts["__proto__"] ?? 0).toBe(0);
     expect(counts["toString"]).toBeUndefined();
   });
 
@@ -521,8 +520,9 @@ describe("program variable operations (#168)", () => {
     expect(renamed).not.toBe(richDoc);
     expect(JSON.stringify(richDoc)).toBe(beforeJson);
     expect(listProgramVariables(renamed)).toEqual(["runden", "seite", "winkel"]);
-    expect(countVariableReferences(renamed, "laenge")).toBe(0);
-    expect(countVariableReferences(renamed, "seite")).toBe(9);
+    const renamedCounts = countProgramVariableReferences(renamed);
+    expect(renamedCounts["laenge"] ?? 0).toBe(0);
+    expect(renamedCounts["seite"] ?? 0).toBe(9);
     // Untouched blocks keep their exact object identity
     expect(renamed.fibers[0]!.blocks[3]).toBe(richDoc.fibers[0]!.blocks[3]);
     expect(parseBlockProgram(serializeBlockProgram(renamed))).toEqual(renamed);
@@ -548,7 +548,7 @@ describe("program variable operations (#168)", () => {
     // Explicit merge allowed when opted in
     const merged = renameVariable(richDoc, "laenge", "winkel", { allowMerge: true });
     expect(listProgramVariables(merged)).toEqual(["runden", "winkel"]);
-    expect(countVariableReferences(merged, "winkel")).toBe(11);
+    expect(countProgramVariableReferences(merged)["winkel"] ?? 0).toBe(11);
     // Locked block touching oldName aborts the whole rename
     expect(renameVariable(richDoc, "laenge", "seite", { lockedBlockIds: new Set(["fwd"]) })).toBe(
       richDoc,
@@ -557,7 +557,7 @@ describe("program variable operations (#168)", () => {
     const withUnrelatedLock = renameVariable(richDoc, "laenge", "seite", {
       lockedBlockIds: new Set(["untouched"]),
     });
-    expect(countVariableReferences(withUnrelatedLock, "seite")).toBe(9);
+    expect(countProgramVariableReferences(withUnrelatedLock)["seite"] ?? 0).toBe(9);
   });
 
   it("handles prototype property names safely during listing, counting and renaming", () => {
@@ -566,11 +566,10 @@ describe("program variable operations (#168)", () => {
       { id: "p2", kind: "say", text: { kind: "var", name: "toString" } },
     ]);
     expect(listProgramVariables(protoDoc)).toEqual(["toString"]);
-    expect(countVariableReferences(protoDoc, "toString")).toBe(2);
     const counts = countProgramVariableReferences(protoDoc);
-    expect(counts["toString"]).toBe(2);
+    expect(counts["toString"] ?? 0).toBe(2);
     const renamed = renameVariable(protoDoc, "toString", "wert");
     expect(listProgramVariables(renamed)).toEqual(["wert"]);
-    expect(countVariableReferences(renamed, "wert")).toBe(2);
+    expect(countProgramVariableReferences(renamed)["wert"] ?? 0).toBe(2);
   });
 });

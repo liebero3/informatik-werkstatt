@@ -8,6 +8,8 @@ import { ExprBuilder, type ExprBuilderProps } from "./ExprBuilder.js";
 import { ExprSlot } from "./ExprSlot.js";
 import { VariableManager, type VariableManagerProps } from "./VariableManager.js";
 
+let fakeActiveElement: FakeNode | null = null;
+
 class FakeNode {
   readonly childNodes: FakeNode[] = [];
   readonly attributes = new Map<string, string>();
@@ -27,6 +29,15 @@ class FakeNode {
     const siblings = this.parentNode?.childNodes ?? [];
     return siblings[siblings.indexOf(this) + 1] ?? null;
   }
+  contains(target: FakeNode | null): boolean {
+    if (target === null) return false;
+    let cur: FakeNode | null = target;
+    while (cur !== null) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   insertBefore(node: FakeNode, before: FakeNode | null): FakeNode {
     node.parentNode?.removeChild(node);
     const index = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
@@ -35,6 +46,16 @@ class FakeNode {
     return node;
   }
   removeChild(node: FakeNode): void {
+    // Emulate browser behavior: removing a focused element drops focus out of the container.
+    if (fakeActiveElement !== null && node.contains(fakeActiveElement)) {
+      const lost = fakeActiveElement;
+      fakeActiveElement = null;
+      let cur: FakeNode | null = this;
+      while (cur !== null) {
+        cur.listeners.get("focusout")?.({ target: lost, relatedTarget: null });
+        cur = cur.parentNode;
+      }
+    }
     this.childNodes.splice(this.childNodes.indexOf(node), 1);
     node.parentNode = null;
   }
@@ -51,11 +72,26 @@ class FakeNode {
     this.listeners.set(type.toLowerCase(), listener.bind(this));
   }
   removeEventListener(): void {}
-  querySelector(): FakeNode | null {
+  querySelector(selector: string): FakeNode | null {
+    if (selector === "[popover]") {
+      return this.descendants.find((node) => node.attributes.has("popover")) ?? null;
+    }
+    if (selector === "[data-slot-trigger]") {
+      return this.descendants.find((node) => node.attributes.has("data-slot-trigger")) ?? null;
+    }
     return this.descendants.find((node) => node.attributes.get("data-active") === "true") ?? null;
   }
-  togglePopover(): void {}
-  focus(): void {}
+  togglePopover(force?: boolean): void {
+    if (force !== false) {
+      const auto = this.descendants.find((node) => node.attributes.has("autofocus"));
+      if (auto !== undefined) {
+        auto.focus();
+      }
+    }
+  }
+  focus(): void {
+    fakeActiveElement = this;
+  }
   getBoundingClientRect() {
     return { left: 100, right: 170, top: 100, bottom: 148, width: 70, height: 48 };
   }
@@ -93,11 +129,14 @@ function mount<P extends object>(
 
 describe("VariableManager & ExprBuilder UI (#168)", () => {
   beforeEach(() => {
+    fakeActiveElement = null;
     vi.stubGlobal("document", {
       createElementNS: (_ns: string, name: string) => new FakeNode(name),
       createTextNode: (data: string) => new FakeNode("#text", data),
       documentElement: { clientWidth: 1024 },
-      activeElement: null,
+      get activeElement() {
+        return fakeActiveElement;
+      },
       addEventListener: () => {},
       removeEventListener: () => {},
     });
@@ -560,6 +599,152 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       await view.rerender();
       expect(view.nodes().some((n) => n.attributes.get("role") === "status")).toBe(false);
     });
+
+    it("edits 2-level string concatenation in 'string' and 'any' slots without falling back to 'arith'", async () => {
+      // ("Punkte: " + punkte) + "!" in expected="string"
+      const changes: ExprNode[] = [];
+      const twoLevelConcat: ExprNode = {
+        kind: "binary",
+        op: "+",
+        left: {
+          kind: "binary",
+          op: "+",
+          left: { kind: "string", value: "Punkte: " },
+          right: { kind: "var", name: "punkte" },
+        },
+        right: { kind: "string", value: "!" },
+      };
+      const sayView = mount(ExprBuilder, {
+        expr: twoLevelConcat,
+        expected: "string",
+        mode: "turtle",
+        variables: ["punkte", "text"],
+        variableTypes: { punkte: "number", text: "string" },
+        allowVariables: true,
+        onChange: (next) => changes.push(next),
+      });
+      await sayView.rerender();
+
+      // Inner Left classifies as 'concat', NOT 'arith' or 'custom'
+      expect(sayView.selects()[0]!.value).toBe("concat");
+      const nestedCard = sayView
+        .nodes()
+        .find((n) => n.attributes.get("class") === "oide-blk-operand--nested")!;
+      const innerTextInput = nestedCard.descendants.find((n) => n.localName === "input")!;
+      expect(innerTextInput.value).toBe("Punkte: ");
+      await act(() =>
+        innerTextInput.listeners.get("input")!({ currentTarget: { value: "Score: " } }),
+      );
+      expect(changes.at(-1)).toEqual({
+        ...twoLevelConcat,
+        left: { kind: "binary", op: "+", left: { kind: "string", value: "Score: " }, right: { kind: "var", name: "punkte" } },
+      });
+
+      // "P: " + punkte and text + 1 (variableTypes={text:"string"}) in expected="any"
+      const anyLiteralConcat = mount(ExprBuilder, {
+        expr: { kind: "binary", op: "+", left: { kind: "string", value: "P: " }, right: { kind: "var", name: "punkte" } },
+        expected: "any",
+        mode: "turtle",
+        variables: ["punkte", "text"],
+        variableTypes: { punkte: "number", text: "string" },
+        allowVariables: true,
+        onChange: () => {},
+      });
+      await anyLiteralConcat.rerender();
+      const concatModeBtn = anyLiteralConcat.buttons().find((b) => b.text === "Text + Wert")!;
+      expect(concatModeBtn.attributes.get("aria-pressed")).toBe("true");
+      expect(anyLiteralConcat.inputs().some((i) => i.value === "P: ")).toBe(true);
+
+      const anyVarConcat = mount(ExprBuilder, {
+        expr: { kind: "binary", op: "+", left: { kind: "var", name: "text" }, right: { kind: "number", value: 1 } },
+        expected: "any",
+        mode: "turtle",
+        variables: ["punkte", "text"],
+        variableTypes: { punkte: "number", text: "string" },
+        allowVariables: true,
+        onChange: () => {},
+      });
+      await anyVarConcat.rerender();
+      expect(
+        anyVarConcat.buttons().find((b) => b.text === "Text + Wert")!.attributes.get("aria-pressed"),
+      ).toBe("true");
+      // String variable 'text' is editable and NOT locked as '(passt nicht)'
+      expect(anyVarConcat.root.text).not.toContain("passt nicht");
+    });
+
+    it("synchronizes activeMode and preserves popover focus when replacing depth >= 3 expressions", async () => {
+      const deepArith: ExprNode = {
+        kind: "binary",
+        op: "+",
+        left: {
+          kind: "binary",
+          op: "*",
+          left: { kind: "binary", op: "+", left: { kind: "var", name: "a" }, right: { kind: "number", value: 1 } },
+          right: { kind: "number", value: 2 },
+        },
+        right: { kind: "number", value: 3 },
+      };
+
+      // (a) expected="any" with variables=["a"] -> replaces with var "a" and selects mode "Variable"
+      let beforeReplaceCalled = 0;
+      function StatefulAnyDeep() {
+        const [expr, setExpr] = useState<ExprNode>(deepArith);
+        return h(ExprBuilder, {
+          expr,
+          expected: "any",
+          mode: "turtle",
+          variables: ["a"],
+          allowVariables: true,
+          onBeforeReplace: () => {
+            beforeReplaceCalled += 1;
+          },
+          onChange: setExpr,
+        });
+      }
+      const anyDeepView = mount(StatefulAnyDeep, {});
+      await anyDeepView.rerender();
+      await act(() =>
+        anyDeepView.buttons().find((b) => b.text === "Neuen Ausdruck erstellen")!.listeners.get("click")!({}),
+      );
+      expect(beforeReplaceCalled).toBe(1);
+      expect(
+        anyDeepView.buttons().find((b) => b.text === "Variable")!.attributes.get("aria-pressed"),
+      ).toBe("true");
+
+      // (b) expected="boolean" with allowedOperators=["and"] -> replaces with `and` and selects mode "und / oder"
+      const deepBool: ExprNode = {
+        kind: "binary",
+        op: "and",
+        left: {
+          kind: "binary",
+          op: "<",
+          left: { kind: "binary", op: "+", left: { kind: "var", name: "a" }, right: { kind: "number", value: 1 } },
+          right: { kind: "number", value: 10 },
+        },
+        right: { kind: "boolean", value: true },
+      };
+      function StatefulBoolDeep() {
+        const [expr, setExpr] = useState<ExprNode>(deepBool);
+        return h(ExprBuilder, {
+          expr,
+          expected: "boolean",
+          mode: "turtle",
+          variables: ["a"],
+          allowVariables: true,
+          allowedOperators: ["and"],
+          onChange: setExpr,
+        });
+      }
+      const boolDeepView = mount(StatefulBoolDeep, {});
+      await boolDeepView.rerender();
+      await act(() =>
+        boolDeepView.buttons().find((b) => b.text === "Neuen Ausdruck erstellen")!.listeners.get("click")!({}),
+      );
+      expect(
+        boolDeepView.buttons().find((b) => b.text === "und / oder")!.attributes.get("aria-pressed"),
+      ).toBe("true");
+      expect(boolDeepView.buttons().some((b) => b.attributes.get("aria-label") === "Und")).toBe(true);
+    });
   });
 
   describe("BlockTreeView variable selector & allowVariables policy", () => {
@@ -792,6 +977,144 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       expect(dialog()).toBeDefined();
       const notToggle = view.buttons().find((b) => b.text === "nicht (umkehren)")!;
       expect(notToggle.attributes.get("aria-pressed")).toBe("true");
+    });
+
+    it("preserves popover focus across ConditionSlot, NumberSlot and AnySlot view toggles and handles Escape", async () => {
+      // ConditionSlot: togglePopover focuses autofocus button; switching to builder and back must keep dialog open!
+      const condView = mount(ExprSlot, {
+        slot: {
+          type: "slot",
+          labelDe: "Bedingung",
+          expected: "boolean",
+          expr: { kind: "boolean", value: true },
+          apply: (cond) => ({ id: "if1", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+        },
+        mode: "turtle",
+        readOnly: false,
+        revision: 0,
+        variables: ["x"],
+        allowVariables: true,
+        onChange: () => {},
+      });
+      await condView.rerender();
+      const condDialog = () => condView.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      await act(() => condView.buttons()[0]!.listeners.get("click")!({}));
+      expect(condDialog()).toBeDefined();
+      // autofocus landed on a button inside .oide-blk-conditions
+      expect(fakeActiveElement?.localName).toBe("button");
+
+      // Switch to builder -> focus moves safely to [popover], dialog stays open
+      await act(() =>
+        condView.buttons().find((b) => b.text === "Vergleich / und / oder")!.listeners.get("click")!({}),
+      );
+      expect(condDialog()).toBeDefined();
+      expect(fakeActiveElement).toBe(condDialog());
+
+      // Focus the back button (keyboard user) and switch back to Ja/Nein-Fragen -> dialog stays open
+      const backBtn = condView.buttons().find((b) => b.text === "← Ja/Nein-Fragen")!;
+      backBtn.focus();
+      await act(() => backBtn.listeners.get("click")!({}));
+      expect(condDialog()).toBeDefined();
+
+      // Escape closes dialog and restores focus to trigger
+      const slotSpan = condView.nodes().find((n) => n.attributes.get("class") === "oide-blk-slot")!;
+      await act(() =>
+        slotSpan.listeners.get("keydown")!({
+          key: "Escape",
+          preventDefault: () => {},
+          stopPropagation: () => {},
+        }),
+      );
+      expect(condDialog()).toBeUndefined();
+      expect(fakeActiveElement?.attributes.has("data-slot-trigger")).toBe(true);
+
+      // NumberSlot: keyboard focus on "← Zurück zur Zahl" keeps dialog open
+      const numView = mount(ExprSlot, {
+        slot: {
+          type: "slot",
+          labelDe: "Schritte vorwärts",
+          expected: "number",
+          expr: { kind: "number", value: 60 },
+          apply: (steps) => ({ id: "f1", kind: "turtle_forward", steps }),
+        },
+        mode: "turtle",
+        readOnly: false,
+        revision: 0,
+        variables: ["x"],
+        allowVariables: true,
+        onChange: () => {},
+      });
+      await numView.rerender();
+      const numDialog = () => numView.nodes().find((n) => n.attributes.get("role") === "dialog");
+      await act(() =>
+        numView.inputs()[0]!.listeners.get("click")!({ currentTarget: { select: () => {} } }),
+      );
+      const numToggle = numView
+        .buttons()
+        .find((b) => b.attributes.get("aria-label") === "Variable, Sensor oder Rechnung wählen")!;
+      numToggle.focus();
+      await act(() => numToggle.listeners.get("click")!({}));
+      expect(numDialog()).toBeDefined();
+      const numBack = numView.buttons().find((b) => b.text === "← Zurück zur Zahl")!;
+      numBack.focus();
+      await act(() => numBack.listeners.get("click")!({}));
+      expect(numDialog()).toBeDefined();
+    });
+
+    it("fires onLeft exactly once after inline typing without opening popover in TextSlot and AnySlot", async () => {
+      for (const expected of ["string", "any"] as const) {
+        let leftCount = 0;
+        let current: ExprNode = { kind: "string", value: "Hallo" };
+        function Host() {
+          const [expr, setExpr] = useState<ExprNode>(current);
+          current = expr;
+          return h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: expected === "string" ? "Ausgabetext" : "Wert für x",
+              expected,
+              expr,
+              apply: (v) =>
+                expected === "string"
+                  ? { id: "s1", kind: "say", text: v }
+                  : { id: "v1", kind: "set_var", name: "x", value: v },
+            },
+            mode: "turtle",
+            readOnly: false,
+            revision: 0,
+            variables: ["x"],
+            allowVariables: true,
+            onChange: setExpr,
+            onLeft: () => {
+              leftCount += 1;
+            },
+          });
+        }
+        const view = mount(Host, {});
+        await view.rerender();
+        const slotSpan = view.nodes().find((n) => n.attributes.get("class") === "oide-blk-slot")!;
+        const input = view.inputs()[0]!;
+
+        // Tab in & out without typing -> onLeft does not fire
+        input.focus();
+        await act(() => slotSpan.listeners.get("focusout")!({ relatedTarget: null }));
+        expect(leftCount).toBe(0);
+
+        // Tab in, type directly (no click / no open popover), Tab out -> onLeft fires ONCE
+        input.focus();
+        await act(() => input.listeners.get("input")!({ currentTarget: { value: "Hallo Welt" } }));
+        expect(current).toEqual({ kind: "string", value: "Hallo Welt" });
+        expect(view.nodes().some((n) => n.attributes.get("role") === "dialog")).toBe(false);
+        await act(() => slotSpan.listeners.get("focusout")!({ relatedTarget: null }));
+        expect(leftCount).toBe(1);
+
+        // Open popover, type, close via Fertig -> onLeft fires ONCE more (not twice)
+        await act(() => input.listeners.get("click")!({}));
+        await act(() => input.listeners.get("input")!({ currentTarget: { value: "Neu" } }));
+        await act(() => view.buttons().find((b) => b.text === "Fertig")!.listeners.get("click")!({}));
+        expect(leftCount).toBe(2);
+      }
     });
   });
 });

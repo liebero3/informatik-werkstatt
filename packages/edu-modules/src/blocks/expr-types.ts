@@ -3,7 +3,6 @@ import type {
   BlockNode,
   BlockProgramDocument,
   ExprNode,
-  UnaryOp,
 } from "./ast.js";
 import { BINARY_OP_DE, type SlotType } from "./block-registry.js";
 import { assertNever, getBlockBranches } from "./selection.js";
@@ -22,12 +21,6 @@ export const MAX_EDITABLE_EXPR_DEPTH = 2;
 export const ARITHMETIC_OPERATORS: readonly BinaryOp[] = ["+", "-", "*", "/", "%"];
 export const COMPARISON_OPERATORS: readonly BinaryOp[] = ["==", "!=", "<", "<=", ">", ">="];
 export const LOGIC_OPERATORS: readonly BinaryOp[] = ["and", "or"];
-export const ALL_BINARY_OPERATORS: readonly BinaryOp[] = [
-  ...ARITHMETIC_OPERATORS,
-  ...COMPARISON_OPERATORS,
-  ...LOGIC_OPERATORS,
-];
-export const ALL_UNARY_OPERATORS: readonly UnaryOp[] = ["not", "-"];
 
 export interface ExprTypeContext {
   /** Prototype-safe map of known variable types inferred from assignments. */
@@ -90,11 +83,13 @@ export function getExprNestingDepth(expr: ExprNode): number {
 
 /**
  * Whether the SlotPopover can edit `expr` directly without losing structure.
- * For boolean slots a single outer `not` is handled by the top-level toggle button.
+ * For `boolean` and `any` slots a single outer `not` is handled by the top-level toggle button.
  */
 export function isEditableExprDepth(expr: ExprNode, expected?: SlotType): boolean {
   const effective =
-    expected === "boolean" && expr.kind === "unary" && expr.op === "not" ? expr.arg : expr;
+    (expected === "boolean" || expected === "any") && expr.kind === "unary" && expr.op === "not"
+      ? expr.arg
+      : expr;
   return getExprNestingDepth(effective) <= MAX_EDITABLE_EXPR_DEPTH;
 }
 
