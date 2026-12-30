@@ -20,6 +20,17 @@ export function parseMissingExamLink(
   return { courseId, slug };
 }
 
+/** Resolves the course referenced by a `missingExam=1` handoff link among the user's courses. */
+export function findCourseForMissingExam<T extends { readonly id: string }>(
+  courses: readonly T[],
+  link: MissingExamLink | null,
+): T | undefined {
+  if (link === null) {
+    return undefined;
+  }
+  return courses.find((course) => course.id === link.courseId);
+}
+
 export function describeExamStateDe(state: ExamLifecycleState): {
   readonly labelDe: string;
   readonly tone: "neutral" | "accent" | "warning" | "success";
@@ -240,26 +251,61 @@ export async function loadExamPanelModule<T>(
   }
 }
 
+/** Exam session explicitly entered by the signed-in user for one concrete workspace. */
+export interface EnteredExamWorkspace {
+  readonly examId: string;
+  readonly workspaceId: string;
+}
+
 /**
- * True ONLY for the learner currently writing this active, unfrozen exam attempt —
- * never for teachers or proctors opening a student's `writing` workspace via "Abgabe ansehen".
+ * Resolves the active exam ID for the currently opened workspace.
+ * The server-authoritative `workspaceExamId` always takes precedence; a locally cached
+ * `enteredExam` applies ONLY when its `workspaceId` matches the currently opened workspace.
+ */
+export function resolveActiveExamIdForWorkspace(params: {
+  readonly workspaceId: string | null;
+  readonly workspaceExamId: string | undefined;
+  readonly enteredExam: EnteredExamWorkspace | null;
+}): string | null {
+  if (params.workspaceExamId !== undefined) {
+    return params.workspaceExamId;
+  }
+  if (
+    params.workspaceId !== null &&
+    params.enteredExam !== null &&
+    params.enteredExam.workspaceId === params.workspaceId
+  ) {
+    return params.enteredExam.examId;
+  }
+  return null;
+}
+
+/**
+ * True ONLY for the learner currently writing this active, unfrozen exam workspace —
+ * never for teachers or proctors opening another student's `writing` workspace via "Abgabe ansehen".
  */
 export function canShowExamSubmitButton(params: {
   readonly effectiveActiveExamId: string | null;
-  readonly activeExamId: string | null;
+  readonly workspaceId: string | null;
+  readonly enteredExam: EnteredExamWorkspace | null;
   readonly isExamAttempt: boolean;
   readonly workspaceFrozen: boolean;
   readonly principal: Pick<Principal, "examLockAttemptId" | "sessionScope"> | null;
 }): boolean {
   if (
     params.effectiveActiveExamId === null ||
+    params.workspaceId === null ||
     !params.isExamAttempt ||
     params.workspaceFrozen
   ) {
     return false;
   }
+  const matchesEnteredWorkspace =
+    params.enteredExam !== null &&
+    params.enteredExam.workspaceId === params.workspaceId &&
+    params.enteredExam.examId === params.effectiveActiveExamId;
   return (
-    params.activeExamId !== null ||
+    matchesEnteredWorkspace ||
     params.principal?.examLockAttemptId !== undefined ||
     params.principal?.sessionScope.kind === "exam_only"
   );

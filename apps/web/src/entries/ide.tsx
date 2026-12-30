@@ -97,9 +97,12 @@ import type {
 } from "./ExamEntryPanel.js";
 import {
   canShowExamSubmitButton,
+  findCourseForMissingExam,
   flushAndSubmitExam,
   loadExamPanelModule,
   parseMissingExamLink,
+  resolveActiveExamIdForWorkspace,
+  type EnteredExamWorkspace,
   type MissingExamLink,
 } from "./exam-entry-helpers.js";
 
@@ -620,8 +623,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [unusableLink, setUnusableLink] = useState<UnusableLink | null>(null);
   /** Set after an LTI launch whose `exam_slug` does not match an exam yet (#187). */
   const [missingExamLink, setMissingExamLink] = useState<MissingExamLink | null>(null);
-  /** Active exam id while writing an exam workspace entered from `/app/pruefung/:examId`. */
-  const [activeExamId, setActiveExamId] = useState<string | null>(null);
+  /** Exam session entered from `/app/pruefung/:examId`, bound strictly to its workspace id. */
+  const [enteredExam, setEnteredExam] = useState<EnteredExamWorkspace | null>(null);
   const [examSubmitBusy, setExamSubmitBusy] = useState<boolean>(false);
   const [examSubmitError, setExamSubmitError] = useState<string | null>(null);
   const [ExamEntryPanelComp, setExamEntryPanelComp] = useState<
@@ -1234,7 +1237,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const isExamAttempt =
     activeWorkspace?.examId !== undefined ||
     (activeWorkspace?.preset === "exam" && activeWorkspace.assignmentId === undefined);
-  const effectiveActiveExamId = activeExamId ?? activeWorkspace?.examId ?? null;
+  const effectiveActiveExamId = resolveActiveExamIdForWorkspace({
+    workspaceId: activeWorkspace?.id ?? null,
+    workspaceExamId: activeWorkspace?.examId,
+    enteredExam,
+  });
   const hasActiveExamSession =
     activeWorkspace?.frozen === true ||
     isExamAttempt ||
@@ -1247,7 +1254,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       principal?.examLockAttemptId !== undefined);
   const canSubmitActiveExam = canShowExamSubmitButton({
     effectiveActiveExamId,
-    activeExamId,
+    workspaceId: activeWorkspace?.id ?? null,
+    enteredExam,
     isExamAttempt,
     workspaceFrozen: activeWorkspace?.frozen === true,
     principal,
@@ -1351,7 +1359,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
         setMissingExamLink(null);
-        setActiveExamId(null);
+        setEnteredExam(null);
+        setExamSubmitConfirmOpen(false);
+        setExamSubmitError(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1385,7 +1395,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
         setMissingExamLink(null);
-        setActiveExamId(null);
+        setEnteredExam(null);
+        setExamSubmitConfirmOpen(false);
+        setExamSubmitError(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
         changeWorkspaceFiles(() => []);
@@ -2242,6 +2254,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
+    setEnteredExam(null);
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
     resetGradeState();
     resetHistoryState();
     setProjectSearchOpen(false);
@@ -2486,12 +2501,26 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setSelectedCourseId(unusableLinkCourseId);
     }
   }, [unusableLinkCourseId]);
+  const missingExamCourse =
+    principal !== null && route.kind === "home"
+      ? findCourseForMissingExam(courses, missingExamLink)
+      : undefined;
+  const missingExamCourseId = missingExamCourse?.id;
+  useEffect(() => {
+    if (missingExamCourseId !== undefined) {
+      setSelectedCourseId(missingExamCourseId);
+    }
+  }, [missingExamCourseId]);
   useEffect(() => {
     if (route.kind !== "home") {
       setUnusableLink(null);
       setMissingExamLink(null);
     }
   }, [route.kind]);
+  useEffect(() => {
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
+  }, [activeWorkspace?.id]);
 
   // Lazy-load exam entry & missing-exam panels so Zone-1 eager bundle stays unaffected.
   useEffect(() => {
@@ -2552,7 +2581,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       );
       setSaveState("exam_frozen");
       const submittedExamId = effectiveActiveExamId;
-      setActiveExamId(null);
+      setEnteredExam(null);
       await authClient.refreshMe().catch(() => {});
       showRoute({ kind: "exam", examId: submittedExamId, mode: "entry" }, "replace");
     } finally {
@@ -4213,6 +4242,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       // The app throws this page away, and with it a logout that is still on its way.
       .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
+    setEnteredExam(null);
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
@@ -4285,6 +4317,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     clearAllFreeDrafts();
     resetGradeState();
     resetUiPreferences();
+    setEnteredExam(null);
+    setExamSubmitConfirmOpen(false);
+    setExamSubmitError(null);
     setActiveWorkspace(null);
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
@@ -4382,10 +4417,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }}
       />
     ) : null;
-  const missingExamCourse =
-    principal !== null && route.kind === "home" && missingExamLink !== null
-      ? courses.find((course) => course.id === missingExamLink.courseId)
-      : undefined;
   const missingExamPanel =
     principal !== null &&
     missingExamLink !== null &&
@@ -4397,6 +4428,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           canManage={canManageCourse(missingExamCourse.role, principal.schoolRole)}
           slug={missingExamLink.slug}
           onShowCourse={() => {
+            setSelectedCourseId(missingExamCourse.id);
             setMissingExamLink(null);
             scrollToCourses();
           }}
@@ -4428,6 +4460,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               type="button"
               class="oide-btn"
               onClick={() => {
+                setSelectedCourseId(missingExamCourse.id);
                 setMissingExamLink(null);
                 scrollToCourses();
               }}
@@ -7123,7 +7156,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             currentUserId={principal?.userId ?? null}
             apiFetch={apiFetch}
             onEnteredExam={async (enteredExamId, workspaceId) => {
-              setActiveExamId(enteredExamId);
+              setEnteredExam({ examId: enteredExamId, workspaceId });
+              setExamSubmitConfirmOpen(false);
               setExamSubmitError(null);
               await authClient.refreshMe().catch(() => {});
               showRoute({ kind: "workspace", workspaceId }, "push");

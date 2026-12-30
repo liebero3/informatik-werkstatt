@@ -9,10 +9,12 @@ import {
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
+  findCourseForMissingExam,
   findOwnExamAttempt,
   flushAndSubmitExam,
   loadExamPanelModule,
   parseMissingExamLink,
+  resolveActiveExamIdForWorkspace,
   resolveLearnerExamEntryView,
 } from "./exam-entry-helpers.js";
 
@@ -176,12 +178,43 @@ describe("exam-entry-helpers", () => {
     expect(recovered).toEqual({ ok: true, module: fakeMod });
   });
 
-  it("shows the exam submit button ONLY for the actively writing examinee, never for teachers inspecting a student's writing workspace", () => {
-    // Teacher opens a student's active `writing` workspace via "Abgabe ansehen".
+  it("shows the exam submit button ONLY for the actively writing examinee on their own workspace and gives workspaceExamId precedence", () => {
+    const priorTrial = { examId: "7", workspaceId: "ws-teacher-trial" };
+
+    // Server-authoritative workspaceExamId ALWAYS takes precedence over stale enteredExam!
+    expect(
+      resolveActiveExamIdForWorkspace({
+        workspaceId: "ws-student-1",
+        workspaceExamId: "99",
+        enteredExam: priorTrial,
+      }),
+    ).toBe("99");
+
+    // Stale enteredExam from another workspace NEVER applies to a different workspace!
+    expect(
+      resolveActiveExamIdForWorkspace({
+        workspaceId: "ws-student-1",
+        workspaceExamId: undefined,
+        enteredExam: priorTrial,
+      }),
+    ).toBeNull();
+
+    // Matching workspaceId uses enteredExam before workspace metadata carries examId.
+    expect(
+      resolveActiveExamIdForWorkspace({
+        workspaceId: "ws-teacher-trial",
+        workspaceExamId: undefined,
+        enteredExam: priorTrial,
+      }),
+    ).toBe("7");
+
+    // Teacher opens a student's active `writing` workspace via "Abgabe ansehen" —
+    // even if a previous trial `enteredExam` was cached for another workspace, button stays hidden!
     expect(
       canShowExamSubmitButton({
         effectiveActiveExamId: "7",
-        activeExamId: null,
+        workspaceId: "ws-student-1",
+        enteredExam: priorTrial,
         isExamAttempt: true,
         workspaceFrozen: false,
         principal: {
@@ -190,11 +223,12 @@ describe("exam-entry-helpers", () => {
       }),
     ).toBe(false);
 
-    // Writing examinee right after entering exam.
+    // Writing examinee right after entering exam on the matching workspace.
     expect(
       canShowExamSubmitButton({
         effectiveActiveExamId: "7",
-        activeExamId: "7",
+        workspaceId: "ws-student-1",
+        enteredExam: { examId: "7", workspaceId: "ws-student-1" },
         isExamAttempt: true,
         workspaceFrozen: false,
         principal: {
@@ -204,11 +238,12 @@ describe("exam-entry-helpers", () => {
       }),
     ).toBe(true);
 
-    // Writing examinee after full page reload (activeExamId reset, examLockAttemptId from /auth/me).
+    // Writing examinee after full page reload (enteredExam cleared, examLockAttemptId from /auth/me).
     expect(
       canShowExamSubmitButton({
         effectiveActiveExamId: "7",
-        activeExamId: null,
+        workspaceId: "ws-student-1",
+        enteredExam: null,
         isExamAttempt: true,
         workspaceFrozen: false,
         principal: {
@@ -222,7 +257,8 @@ describe("exam-entry-helpers", () => {
     expect(
       canShowExamSubmitButton({
         effectiveActiveExamId: "7",
-        activeExamId: null,
+        workspaceId: "ws-student-1",
+        enteredExam: null,
         isExamAttempt: true,
         workspaceFrozen: false,
         principal: {
@@ -235,7 +271,8 @@ describe("exam-entry-helpers", () => {
     expect(
       canShowExamSubmitButton({
         effectiveActiveExamId: "7",
-        activeExamId: "7",
+        workspaceId: "ws-student-1",
+        enteredExam: { examId: "7", workspaceId: "ws-student-1" },
         isExamAttempt: true,
         workspaceFrozen: true,
         principal: {
@@ -244,6 +281,20 @@ describe("exam-entry-helpers", () => {
         },
       }),
     ).toBe(false);
+  });
+
+  it("resolves the target course for missingExam links across multi-course enrollments", () => {
+    const courses = [
+      { id: "10", title: "EF Informatik" },
+      { id: "42", title: "Q1 Informatik" },
+    ];
+    expect(
+      findCourseForMissingExam(courses, { courseId: "42", slug: "q1/klausur-1" }),
+    ).toEqual({ id: "42", title: "Q1 Informatik" });
+    expect(
+      findCourseForMissingExam(courses, { courseId: "99", slug: "q2/klausur-1" }),
+    ).toBeUndefined();
+    expect(findCourseForMissingExam(courses, null)).toBeUndefined();
   });
 
   it("matches only the signed-in user's own attempt and never picks another student's attempt for staff/proctors", () => {
