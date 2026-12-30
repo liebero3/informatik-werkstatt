@@ -9,7 +9,6 @@ import {
   isAttemptGradable,
   parseExamScoreInputs,
   reconcileScoreDrafts,
-  resolveEffectiveExamState,
   type ExamAttemptDetail,
   type ScoreDraft,
 } from "./exam-grade-helpers.js";
@@ -219,28 +218,8 @@ describe("exam-grade-helpers", () => {
 
     expect(isAttemptGradable("frozen", "running")).toBe(true);
     expect(isAttemptGradable("writing", "running")).toBe(false);
+    expect(isAttemptGradable("writing", "collecting")).toBe(true);
     expect(isAttemptGradable("writing", "closed")).toBe(true);
     expect(describeExamAttemptStateDe("sent")).toBe("Gesendet");
-
-    // Parent transitioning running -> collecting/closed makes unsubmitted writing attempts
-    // immediately gradable even before a stale cached detail snapshot refreshes.
-    expect(
-      isAttemptGradable(
-        "writing",
-        resolveEffectiveExamState("running", undefined),
-      ),
-    ).toBe(false);
-    expect(
-      isAttemptGradable(
-        "writing",
-        resolveEffectiveExamState("running", "collecting"),
-      ),
-    ).toBe(true);
-    expect(
-      isAttemptGradable(
-        "writing",
-        resolveEffectiveExamState("running", "closed"),
-      ),
-    ).toBe(true);
   });
 });

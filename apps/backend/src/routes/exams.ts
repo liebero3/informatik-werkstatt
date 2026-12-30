@@ -457,10 +457,10 @@ export function registerExamRoutes(
           }
           const assign = db
             .prepare(
-              "SELECT id, slug FROM assignments WHERE id = ? AND course_id = ?",
+              "SELECT id, slug, kind FROM assignments WHERE id = ? AND course_id = ?",
             )
             .get(parsedAssignId, course.id) as
-            | { id: number; slug: string }
+            | { id: number; slug: string; kind: ModuleKind }
             | undefined;
           if (assign === undefined) {
             return {
@@ -470,15 +470,23 @@ export function registerExamRoutes(
               message: "Assignment not found in this course",
             };
           }
+          if (assign.kind !== body.moduleKind) {
+            return {
+              kind: "error" as const,
+              status: 400,
+              code: "assignment_module_mismatch",
+              message: `Linked assignment uses module '${assign.kind}', not '${body.moduleKind}'`,
+            };
+          }
           linkedAssignmentId = assign.id;
           linkedAssignmentSlug = assign.slug;
         } else if (body.assignmentSlug !== undefined) {
           const assign = db
             .prepare(
-              "SELECT id, slug FROM assignments WHERE slug = ? AND course_id = ?",
+              "SELECT id, slug, kind FROM assignments WHERE slug = ? AND course_id = ?",
             )
             .get(body.assignmentSlug, course.id) as
-            | { id: number; slug: string }
+            | { id: number; slug: string; kind: ModuleKind }
             | undefined;
           if (assign === undefined) {
             return {
@@ -486,6 +494,14 @@ export function registerExamRoutes(
               status: 404,
               code: "assignment_not_found",
               message: "Assignment not found in this course",
+            };
+          }
+          if (assign.kind !== body.moduleKind) {
+            return {
+              kind: "error" as const,
+              status: 400,
+              code: "assignment_module_mismatch",
+              message: `Linked assignment uses module '${assign.kind}', not '${body.moduleKind}'`,
             };
           }
           linkedAssignmentId = assign.id;

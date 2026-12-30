@@ -9,7 +9,6 @@ import {
   isAttemptGradable,
   parseExamScoreInputs,
   reconcileScoreDrafts,
-  resolveEffectiveExamState,
   type ExamAttemptDetail,
   type ExamDetailResponse,
   type GradeStatusTone,
@@ -436,10 +435,7 @@ export function ExamGradeReleaseSection({
         <div class="oide-ctrl-list">
           {detail.attempts.map((attempt) => {
             const statusView = describeAttemptGradeStatusDe(attempt);
-            const effectiveExamState = resolveEffectiveExamState(
-              detail.state,
-              examState,
-            );
+            const effectiveExamState = examState ?? detail.state;
             const gradable =
               canManage && isAttemptGradable(attempt.state, effectiveExamState);
             const draft =

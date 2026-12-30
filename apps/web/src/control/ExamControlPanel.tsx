@@ -113,6 +113,11 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
     }
   }, [initialExamId]);
 
+  useEffect(() => {
+    setLinkedAssignmentId("");
+    setSourceAssignmentSlug("");
+  }, [selectedCourseId]);
+
   const handleCreateExam = async (event: Event) => {
     event.preventDefault();
     onError(null);
@@ -312,7 +317,14 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
             aria-label="Verknüpfte Kursaufgabe (optional)"
             class="oide-select oide-ctrl-select"
             value={linkedAssignmentId}
-            onChange={(e) => setLinkedAssignmentId(e.currentTarget.value)}
+            onChange={(e) => {
+              const nextId = e.currentTarget.value;
+              setLinkedAssignmentId(nextId);
+              const linked = assignments.find((a) => a.id === nextId);
+              if (linked !== undefined) {
+                setModuleKind(linked.moduleKind);
+              }
+            }}
           >
             <option value="">Ohne verknüpfte Kursaufgabe</option>
             {assignments.map((a) => (
@@ -326,6 +338,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
             aria-label="Prüfungsmodul"
             class="oide-select oide-ctrl-select"
             value={moduleKind}
+            disabled={linkedAssignmentId.length > 0}
             onChange={(e) => setModuleKind(e.currentTarget.value as ModuleKind)}
           >
             {MODULE_OPTIONS.map((m) => (

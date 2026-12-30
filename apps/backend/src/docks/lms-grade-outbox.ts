@@ -892,6 +892,7 @@ export class LmsGradeOutboxWorker {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private immediateTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightDrain: Promise<DrainOutboxResult> | null = null;
+  private pendingImmediateDrain = false;
   private stopped = false;
 
   constructor(options: LmsGradeOutboxWorkerOptions) {
@@ -934,10 +935,18 @@ export class LmsGradeOutboxWorker {
   }
 
   /**
-   * Requests a single near-immediate asynchronous drain if running and `autoDrain` is enabled.
+   * Requests a near-immediate asynchronous drain if running and `autoDrain` is enabled.
+   * If a drain is already in flight, marks a follow-up drain so new releases are never lost.
    */
   scheduleImmediateDrain(): void {
-    if (this.stopped || !this.autoDrain || this.immediateTimer !== null) {
+    if (this.stopped || !this.autoDrain) {
+      return;
+    }
+    if (this.inFlightDrain !== null) {
+      this.pendingImmediateDrain = true;
+      return;
+    }
+    if (this.immediateTimer !== null) {
       return;
     }
     this.immediateTimer = setTimeout(() => {
@@ -957,6 +966,7 @@ export class LmsGradeOutboxWorker {
    */
   async stop(): Promise<void> {
     this.stopped = true;
+    this.pendingImmediateDrain = false;
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -997,6 +1007,15 @@ export class LmsGradeOutboxWorker {
     const run = this.executeDrain(now).finally(() => {
       if (this.inFlightDrain === run) {
         this.inFlightDrain = null;
+      }
+      if (
+        this.pendingImmediateDrain &&
+        !this.stopped &&
+        this.autoDrain &&
+        !this.dbManager.isClosed()
+      ) {
+        this.pendingImmediateDrain = false;
+        this.scheduleImmediateDrain();
       }
     });
     this.inFlightDrain = run;
@@ -1202,6 +1221,9 @@ export class LmsGradeOutboxWorker {
     const startedWallMs = Date.now();
     const currentNowMs = () => baseNowMs + Math.max(0, Date.now() - startedWallMs);
     const claimedRows = this.claimDueRows(baseNowMs);
+    if (claimedRows.length >= this.batchSize && this.autoDrain && !this.stopped) {
+      this.pendingImmediateDrain = true;
+    }
     let sent = 0;
     let retryable = 0;
     let permanent = 0;

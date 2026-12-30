@@ -2788,5 +2788,188 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         baseWallMs + 180_000 + 30_000,
       );
     });
+
+    it("rejects linking an exam to a course assignment whose moduleKind differs (HTTP 400)", async () => {
+      const { backend, launchLti11 } = await createHarness();
+      const teacher = await launchLti11({
+        user: "teacher-mod-mismatch",
+        role: "Instructor",
+      });
+
+      const pyAssignRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/assignments`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          slug: "q1/python-klausur",
+          title: "Python Klausur",
+          moduleKind: "python",
+          preset: "exam",
+        },
+      });
+      expect(pyAssignRes.statusCode).toBe(201);
+      const pyAssignId = pyAssignRes.json<{ id: string }>().id;
+
+      // Mismatch via assignmentId -> 400 assignment_module_mismatch.
+      const mismatchById = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Falsche Modulart ID",
+          assignmentId: pyAssignId,
+          moduleKind: "java",
+          examMode: "klausur",
+          durationMinutes: 45,
+          startCode: "1212",
+        },
+      });
+      expect(mismatchById.statusCode).toBe(400);
+      expect(mismatchById.json<{ code: string }>().code).toBe(
+        "assignment_module_mismatch",
+      );
+
+      // Mismatch via assignmentSlug -> 400 assignment_module_mismatch.
+      const mismatchBySlug = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Falsche Modulart Slug",
+          assignmentSlug: "q1/python-klausur",
+          moduleKind: "sql",
+          examMode: "test",
+          durationMinutes: 30,
+          startCode: "1313",
+        },
+      });
+      expect(mismatchBySlug.statusCode).toBe(400);
+      expect(mismatchBySlug.json<{ code: string }>().code).toBe(
+        "assignment_module_mismatch",
+      );
+
+      // Matching moduleKind -> 201 Created.
+      const matchingRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Korrekte Python Klausur",
+          assignmentId: pyAssignId,
+          moduleKind: "python",
+          examMode: "klausur",
+          durationMinutes: 45,
+          startCode: "1414",
+        },
+      });
+      expect(matchingRes.statusCode).toBe(201);
+    });
+
+    it("does not lose immediate drain wakeups when a second grade is released while a first delivery is in flight (pollIntervalMs: 0, autoDrain: true)", async () => {
+      const firstStarted = Promise.withResolvers<void>();
+      const releaseFirst = Promise.withResolvers<void>();
+      const deliveredSourcedIds: string[] = [];
+
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        const body = typeof init?.body === "string" ? init.body : "";
+        const match = /<sourcedId>([^<]+)<\/sourcedId>/.exec(body);
+        const sourcedId = match?.[1] ?? "unknown";
+        if (sourcedId === "src-wakeup-1") {
+          firstStarted.resolve();
+          await releaseFirst.promise;
+        }
+        deliveredSourcedIds.push(sourcedId);
+        return new Response(poxResponseXml("success"), { status: 200 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+        pollIntervalMs: 0,
+        autoDrain: true,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-wakeup",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Wakeup Test",
+          examSlug: "q1/wakeup-test",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 20,
+          startCode: "4545",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const attemptIds: string[] = [];
+      for (const idx of [1, 2]) {
+        const stu = await launchLti11({
+          user: `stu-wakeup-${idx}`,
+          role: "Learner",
+          resourceLinkId: "rl-wakeup",
+          custom: { exam_slug: "q1/wakeup-test" },
+          outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+          sourcedId: `src-wakeup-${idx}`,
+        });
+        const enter = await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/exams/${examId}/enter`,
+          headers: { host: HOST, authorization: `Bearer ${stu.accessToken}` },
+          payload: { startCode: "4545" },
+        });
+        const attemptId = enter.json<{ attemptId: string }>().attemptId;
+        attemptIds.push(attemptId);
+        await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/exams/${examId}/submit`,
+          headers: { host: HOST, authorization: `Bearer ${stu.accessToken}` },
+        });
+        await backend.app.inject({
+          method: "PUT",
+          url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+          headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+          payload: { points: 15 + idx, pointsMax: 20 },
+        });
+      }
+
+      // 1. Release attempt 1 -> starts immediate drain (in-flight on firstStarted).
+      const rel1 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { attemptIds: [attemptIds[0]] },
+      });
+      expect(rel1.statusCode).toBe(200);
+      await firstStarted.promise;
+
+      // 2. While attempt 1's HTTP delivery is still in flight, release attempt 2!
+      //    With pollIntervalMs: 0, only a follow-up drain from pendingImmediateDrain can deliver it.
+      const rel2 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { attemptIds: [attemptIds[1]] },
+      });
+      expect(rel2.statusCode).toBe(200);
+
+      // 3. Unblock attempt 1 and verify attempt 2 is automatically drained right afterwards!
+      releaseFirst.resolve();
+      await vi.waitFor(() => {
+        expect(deliveredSourcedIds).toEqual(["src-wakeup-1", "src-wakeup-2"]);
+      });
+    });
   });
 });
