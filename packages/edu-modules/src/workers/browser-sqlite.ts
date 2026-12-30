@@ -316,7 +316,11 @@ const SUBQUERY_START_KEYWORDS: ReadonlySet<string> = new Set([
  * `FROM ((c))`, `FROM (c JOIN t)`, and `FROM (t, c)`, while ignoring column names in
  * `SELECT`/`WHERE` expressions).
  */
-function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<string> {
+function collectReferencedTableNames(
+  tokens: readonly SqlToken[],
+  options: { readonly includeSchemaQualified?: boolean } = {},
+): ReadonlySet<string> {
+  const includeSchemaQualified = options.includeSchemaQualified === true;
   const refs = new Set<string>();
   const fromStack: boolean[] = [false];
   let expectTable = false;
@@ -375,9 +379,15 @@ function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<s
         if (upper === "LATERAL") {
           continue;
         }
-        // Handle optional schema qualification (`schema.table`): only unqualified names can reference CTEs.
+        // Handle optional schema qualification (`schema.table`): CTEs are always unqualified,
+        // whereas table-level blocks (e.g. `main.pragma_compile_options`) also inspect the
+        // table identifier after the dot.
         if (tokens[i + 1]?.kind === "dot") {
-          expectTable = false;
+          if (includeSchemaQualified) {
+            i += 1;
+          } else {
+            expectTable = false;
+          }
           continue;
         }
         refs.add(tok.value.toLowerCase());
@@ -387,7 +397,11 @@ function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<s
     }
     if ((tok.kind === "identifier" || tok.kind === "string") && expectTable) {
       if (tokens[i + 1]?.kind === "dot") {
-        expectTable = false;
+        if (includeSchemaQualified) {
+          i += 1;
+        } else {
+          expectTable = false;
+        }
         continue;
       }
       const unquoted = unquoteSqliteName(tok);
@@ -566,26 +580,31 @@ export function validateBrowserSqlStatement(
     };
   }
 
-  // Block dangerous SQLite built-in functions and `pragma_*` eponymous table-valued
-  // functions anywhere in the statement (unquoted words, quoted/backtick/bracket identifiers,
-  // and SQLite single-quoted names).
+  // Block `pragma_*` eponymous table-valued functions in table positions (including
+  // schema-qualified `main.pragma_*`, parenthesized `(pragma_*)`, and single-quoted `'pragma_*'`).
+  for (const tableRef of collectReferencedTableNames(tokens, { includeSchemaQualified: true })) {
+    if (tableRef.startsWith("pragma_")) {
+      return {
+        ok: false,
+        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${tableRef} ist gesperrt.`,
+      };
+    }
+  }
+
+  // Block dangerous SQLite built-in functions and `pragma_*` function calls (`name(...)`)
+  // anywhere in the statement without false-positiving on ordinary SQL string literals
+  // such as `WHERE titel LIKE 'pragma_%'`.
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
+    if (tokens[i + 1]?.kind !== "lparen") {
+      continue;
+    }
     const ident = unquoteSqliteName(tok);
     if (ident === null) {
       continue;
     }
     const lower = ident.toLowerCase();
-    if (lower.startsWith("pragma_")) {
-      return {
-        ok: false,
-        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${ident} ist gesperrt.`,
-      };
-    }
-    if (
-      BLOCKED_SQLITE_FUNCTIONS.has(lower) &&
-      tokens[i + 1]?.kind === "lparen"
-    ) {
+    if (lower.startsWith("pragma_") || BLOCKED_SQLITE_FUNCTIONS.has(lower)) {
       return {
         ok: false,
         errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Funktion ${ident}() ist gesperrt.`,

@@ -76,7 +76,6 @@ import {
   cancelJavaWorkerIfBusy,
   extractDatabaseFromProjectFiles,
   filterVisibleJavaStarterExamples,
-  isJavaDatabasePanelBusy,
   JavaDbInspectScheduler,
   readForSession,
   resolveEffectiveJavaDatabase,
@@ -3367,7 +3366,7 @@ export function JavaWorkspaceView({
         lastJavaStatements={dbStatements}
         testSql={dbTestSql}
         queryResult={dbQueryResult}
-        busy={isJavaDatabasePanelBusy({ dbBusy, debugDbLoading, isRunning })}
+        busy={dbBusy || debugDbLoading || isRunning}
         error={dbError}
         onTestSqlChange={setDbTestSql}
         onExecuteTestSql={handleExecuteTestSql}

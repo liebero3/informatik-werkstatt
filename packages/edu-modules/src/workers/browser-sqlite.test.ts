@@ -223,6 +223,9 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "SELECT * FROM 'pragma_compile_options' LIMIT 3",
         "SELECT * FROM 'pragma_table_info'('users')",
         "SELECT * FROM 'pragma_database_list'",
+        "SELECT * FROM main.pragma_compile_options LIMIT 3",
+        "SELECT * FROM main.'pragma_compile_options' LIMIT 3",
+        "SELECT * FROM (users, 'pragma_database_list')",
         "SELECT load_extension('evil.so')",
         "SELECT sqlite_compileoption_get(0)",
         "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
@@ -283,6 +286,19 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       );
       expect(sameColCte.ok).toBe(true);
       expect(sameColCte.rows).toEqual([["ada_l"]]);
+
+      // Ordinary SQL string literals starting with 'pragma_' must NOT be false-positived (matches node:sqlite)!
+      const pragmaLiteralPort = port.executeStatement(
+        "SELECT username FROM users WHERE username LIKE 'pragma_%'",
+      );
+      expect(pragmaLiteralPort.ok).toBe(true);
+      expect(pragmaLiteralPort.data).toEqual([]);
+
+      const pragmaLiteralInteractive = session.executeInteractiveSql(
+        "SELECT 'pragma_handbuch' AS titel FROM users WHERE username LIKE 'pragma_%' OR id = 1;",
+      );
+      expect(pragmaLiteralInteractive.ok).toBe(true);
+      expect(pragmaLiteralInteractive.rows).toEqual([["pragma_handbuch"]]);
     } finally {
       session.dispose();
     }

@@ -396,14 +396,7 @@ function buildGradeRequest(
         const lockedOnly = hasHidden || hasLockedFiles;
         const fromSqlFiles = extractJavaDatabaseSqlFromFiles(files, { lockedOnly });
         databaseSchemaSql = fromSqlFiles?.schemaSql;
-        databaseSeedSql =
-          fromSqlFiles?.seedSql ??
-          (!lockedOnly &&
-          fromSqlFiles === null &&
-          body.seedSql !== undefined &&
-          body.seedSql.trim().length > 0
-            ? body.seedSql
-            : undefined);
+        databaseSeedSql = fromSqlFiles?.seedSql;
       }
       return {
         ok: true,
