@@ -14,12 +14,17 @@ import {
   type CourseSyncResponse,
   type CourseSyncTask,
 } from "@oide/contracts";
+import {
+  normalizeBlocksPolicy,
+  validateBlocksPolicyConfig,
+} from "@oide/edu-modules/blocks/core";
 import type { AgentKeyContext } from "../agent/agent-auth.js";
 import { sha256Hex } from "../auth/session-service.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import { canManageCourse, hasUnarchivedExam, isCourseStaffRole } from "./assignment-access.js";
 import {
   parseAssignmentConfig,
+  readAssignmentBlocksPolicy,
   readStarterFiles,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
@@ -111,6 +116,18 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
       },
     ]);
   }
+  if (manifest.runtime?.blocks !== undefined) {
+    const validatedBlocks = validateBlocksPolicyConfig(manifest.runtime.blocks);
+    if (!validatedBlocks.ok) {
+      throw new CourseSyncError(400, "invalid_blocks_policy", "", [
+        {
+          slug: manifest.slug,
+          code: "invalid_blocks_policy",
+          message: validatedBlocks.reasonDe,
+        },
+      ]);
+    }
+  }
   return {
     title: manifest.title.trim(),
     moduleKind: manifest.module,
@@ -123,6 +140,12 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
       manifest.hints !== undefined || synced?.hints !== undefined
         ? mapTaskHintsToAssignment(manifest)
         : undefined,
+    blocksPolicy:
+      manifest.runtime?.blocks !== undefined
+        ? (normalizeBlocksPolicy(manifest.runtime.blocks) ?? null)
+        : synced?.blocksPolicy !== undefined
+          ? null
+          : undefined,
   };
 }
 
@@ -136,6 +159,7 @@ function valuesOfAssignment(row: AssignmentRow): SyncedValues {
     instructionsMarkdown: row.instructions_md,
     starterFiles: [...normalizeStarterFiles(readStarterFiles(row))].sort(byPath),
     hints: [...readAssignmentHints(row)],
+    blocksPolicy: readAssignmentBlocksPolicy(row) ?? null,
   };
 }
 

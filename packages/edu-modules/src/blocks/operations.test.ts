@@ -3,14 +3,17 @@ import {
   BLOCKS_SCHEMA_VERSION,
   parseBlockProgram,
   serializeBlockProgram,
+  validateBlockProgram,
   type BlockNode,
   type BlockProgramDocument,
 } from "./ast.js";
 import { BLOCKS_PRESETS } from "./examples.js";
 import {
+  containsLockedBlock,
   duplicateBlock,
   ensureUniqueBlockIds,
   insertAt,
+  isBlockLocked,
   moveBlock,
   removeById,
   toggleDisabled,
@@ -383,5 +386,85 @@ describe("paused blocks", () => {
   it("cost nothing if there are none", () => {
     const doc = program([say("a"), repeat("r", [say("b")])]);
     expect(withoutDisabledBlocks(doc)).toBe(doc);
+  });
+});
+
+describe("locked blocks (Faded Worked Examples, #152)", () => {
+  const locked = <T extends BlockNode>(block: T): T => ({ ...block, locked: true });
+
+  it("validates optional boolean locked field in AST while preserving backwards compatibility", () => {
+    const doc = program([locked(repeat("r", [say("b")]))]);
+    const roundTripped = parseBlockProgram(serializeBlockProgram(doc));
+    expect(roundTripped.fibers[0]!.blocks[0]!.locked).toBe(true);
+    expect(isBlockLocked(roundTripped.fibers[0]!.blocks[0]!)).toBe(true);
+
+    const invalid = validateBlockProgram({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [{ ...say("a"), locked: "ja" }] }],
+    });
+    expect(invalid.valid).toBe(false);
+    expect(invalid.issues).toEqual([
+      { path: "$.fibers[0].blocks[0].locked", message: "'locked' must be a boolean." },
+    ]);
+  });
+
+  it("forbids deleting, moving, pausing, editing, duplicating, or wrapping locked blocks", () => {
+    const doc = program([
+      say("before"),
+      locked(repeat("r", [say("inside")])),
+      locked(ifElse("cond", [], [])),
+    ]);
+
+    expect(removeById(doc, "r")).toBe(doc);
+    expect(moveBlock(doc, "r", top(0))).toBe(doc);
+    expect(toggleDisabled(doc, "r")).toBe(doc);
+    expect(
+      updateBlock(doc, "r", (block) =>
+        block.kind === "repeat" ? { ...block, times: { kind: "number", value: 99 } } : block,
+      ),
+    ).toBe(doc);
+    expect(duplicateBlock(doc, "r")).toBe(doc);
+    expect(wrapRange(doc, ["before", "r"], repeat("wrap"))).toBe(doc);
+
+    // An unlocked container holding a locked child cannot be deleted, moved, paused or wrapped either
+    const parentDoc = program([repeat("outer", [locked(say("inner"))]), say("tail")]);
+    expect(containsLockedBlock(parentDoc.fibers[0]!.blocks[0]!)).toBe(true);
+    expect(removeById(parentDoc, "outer")).toBe(parentDoc);
+    expect(moveBlock(parentDoc, "outer", top(2))).toBe(parentDoc);
+    expect(toggleDisabled(parentDoc, "outer")).toBe(parentDoc);
+    expect(wrapRange(parentDoc, ["outer"], repeat("wrap"))).toBe(parentDoc);
+  });
+
+  it("explicitly ALLOWS inserting, editing, moving, pausing and deleting unlocked blocks inside open bodies of locked C-/E-blocks", () => {
+    const doc = program([
+      locked(repeat("r", [say("inside", "alt")])),
+      locked(ifElse("cond", [], [])),
+    ]);
+
+    // Insert into locked repeat body, locked if_else thenBody and elseBody
+    const insertedBody = insertAt(doc, inside("r", "body", 1), say("added"));
+    expect(sketchDoc(insertedBody)).toBe("r(inside added) cond(|)");
+
+    const insertedThen = insertAt(insertedBody, inside("cond", "thenBody", 0), say("t1"));
+    const insertedElse = insertAt(insertedThen, inside("cond", "elseBody", 0), say("e1"));
+    expect(sketchDoc(insertedElse)).toBe("r(inside added) cond(t1|e1)");
+
+    // Edit unlocked block inside locked repeat
+    const edited = updateBlock(insertedElse, "inside", () => say("inside", "neu"));
+    expect(findBlockPath(edited, "inside")?.block).toEqual(say("inside", "neu"));
+    expect(findBlockPath(edited, "r")?.block.locked).toBe(true);
+
+    // Move unlocked block from locked repeat into locked if_else elseBody
+    const moved = moveBlock(edited, "added", inside("cond", "elseBody", 1));
+    expect(sketchDoc(moved)).toBe("r(inside) cond(t1|e1 added)");
+
+    // Pause unlocked block inside locked container
+    const paused = toggleDisabled(moved, "t1");
+    expect(findBlockPath(paused, "t1")?.block.disabled).toBe(true);
+
+    // Delete unlocked block inside locked container
+    const deleted = removeById(paused, "e1");
+    expect(sketchDoc(deleted)).toBe("r(inside) cond(t1|added)");
   });
 });

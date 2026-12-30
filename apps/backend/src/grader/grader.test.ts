@@ -588,6 +588,307 @@ while name != "Uhu0":
     expect(res.passed).toBe(true);
   });
 
+  it("Blocks AST-VM: enforces blocksPolicy (maxBlocks, allowedBlocks, quotas) server-side (#152)", async () => {
+    const spiral = getBlocksPreset("spiral").document;
+    const failed = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(spiral),
+      blocksPolicy: {
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 5,
+      },
+    });
+    expect(failed.ok).toBe(true);
+    expect(failed.passed).toBe(false);
+    expect(failed.tests.some((t) => t.name.includes("Werkzeugkasten") && !t.passed)).toBe(true);
+    expect(failed.tests.find((t) => t.name.includes("Werkzeugkasten"))?.message).toContain(
+      "7 von maximal 5",
+    );
+
+    const hexagon = getBlocksPreset("hexagon").document;
+    const passed = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(hexagon),
+      blocksPolicy: {
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 12,
+      },
+      turtleAssertions: { exactSegments: 6, closedPolygon: true },
+    });
+    expect(passed.ok).toBe(true);
+    expect(passed.passed).toBe(true);
+  });
+
+  it("Blocks AST-VM: evaluates multi-map grid variants, overwrites tampered gridMap, and redacts hidden variants (#153 M4)", async () => {
+    const canonicalGridMap = {
+      schema: "oide.gridworld.v1",
+      title: "Gerader Gang",
+      cols: 5,
+      rows: 3,
+      theme: "clean",
+      cells: ["#####", "#S.G#", "#####"],
+      actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+      variants: [
+        {
+          id: "geheim-labyrinth",
+          title: "GEHEIM_ZEBRAFINK_KARTE",
+          hidden: true,
+          cols: 5,
+          rows: 4,
+          cells: ["#####", "#S.##", "##G##", "#####"],
+          actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+        },
+      ],
+    };
+
+    // Student cheats by moving G next to S in their own JSON and only doing 2 steps forward
+    const tamperedDoc = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      gridMap: {
+        schema: "oide.gridworld.v1",
+        title: "Geschummelt",
+        cols: 3,
+        rows: 1,
+        theme: "clean",
+        cells: ["SG."],
+        actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+      },
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "m1", kind: "grid_move" },
+            { id: "m2", kind: "grid_move" },
+          ],
+        },
+      ],
+    };
+
+    const cheatedRes = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(tamperedDoc),
+      gridMap: canonicalGridMap,
+      gridGoalRequired: true,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(cheatedRes.ok).toBe(true);
+    expect(cheatedRes.passed).toBe(false);
+    // Visible primary map passed (2 moves east reaches G), hidden corner map FAILED & is redacted!
+    const hiddenTest = cheatedRes.tests.find((t) => t.hidden);
+    expect(hiddenTest).toEqual({
+      name: "Versteckter Test #1",
+      hidden: true,
+      passed: false,
+    });
+    expect(JSON.stringify(cheatedRes)).not.toContain("GEHEIM_ZEBRAFINK_KARTE");
+
+    // Switching mode to "turtle" also fails multi-map grading!
+    const wrongModeRes = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify({ ...tamperedDoc, mode: "turtle" }),
+      gridMap: canonicalGridMap,
+      gridGoalRequired: true,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(wrongModeRes.ok).toBe(true);
+    expect(wrongModeRes.passed).toBe(false);
+
+    // General sensor program passes both primary and hidden variant!
+    const generalDoc = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "loop",
+              kind: "while_do",
+              cond: { kind: "unary", op: "not", arg: { kind: "sensor", sensor: "grid_on_goal" } },
+              body: [
+                {
+                  id: "if-front",
+                  kind: "if_else",
+                  cond: { kind: "sensor", sensor: "grid_front_clear" },
+                  thenBody: [{ id: "move", kind: "grid_move" }],
+                  elseBody: [{ id: "right", kind: "grid_turn_right" }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const generalRes = await grader.grade({
+      engine: "blocks",
+      document: JSON.stringify(generalDoc),
+      gridMap: canonicalGridMap,
+      gridGoalRequired: true,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(generalRes.ok).toBe(true);
+    expect(generalRes.passed).toBe(true);
+    expect(generalRes.tests.find((t) => t.hidden)).toEqual({
+      name: "Versteckter Test #1",
+      hidden: true,
+      passed: true,
+    });
+  });
+
+  it("Blocks AST-VM: respects forbidCollisions without requireGoal on multi-map variants (Finding 1)", async () => {
+    const mapWithVariants = {
+      schema: "oide.gridworld.v1",
+      title: "Gang A",
+      cols: 6,
+      rows: 3,
+      theme: "clean",
+      cells: ["######", "#S..G#", "######"],
+      actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+      variants: [
+        {
+          id: "v-short",
+          title: "Gang B",
+          hidden: true,
+          cols: 5,
+          rows: 3,
+          cells: ["#####", "#S.G#", "#####"],
+          actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+        },
+      ],
+    };
+    const oneStepDoc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [{ id: "m1", kind: "grid_move" }] }],
+    });
+    const crashDoc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "m1", kind: "grid_move" },
+            { id: "m2", kind: "grid_move" },
+            { id: "m3", kind: "grid_move" },
+          ],
+        },
+      ],
+    });
+
+    // Explicit gridGoalRequired: false + forbidCollisions: true -> 1 step passes without reaching goal
+    const passExplicitFalse = await grader.grade({
+      engine: "blocks",
+      document: oneStepDoc,
+      gridMap: mapWithVariants,
+      gridGoalRequired: false,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(passExplicitFalse.ok).toBe(true);
+    expect(passExplicitFalse.passed).toBe(true);
+
+    // Omitted gridGoalRequired + forbidCollisions: true -> 1 step also passes without reaching goal
+    const passOmittedGoal = await grader.grade({
+      engine: "blocks",
+      document: oneStepDoc,
+      gridMap: mapWithVariants,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(passOmittedGoal.ok).toBe(true);
+    expect(passOmittedGoal.passed).toBe(true);
+
+    // Colliding on hidden variant fails
+    const failOnCollision = await grader.grade({
+      engine: "blocks",
+      document: crashDoc,
+      gridMap: mapWithVariants,
+      gridGoalRequired: false,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(failOnCollision.ok).toBe(true);
+    expect(failOnCollision.passed).toBe(false);
+  });
+
+  it("Blocks AST-VM: evaluates visible blocksPolicy and hiddenBlocksPolicy independently with redaction (Finding 4)", async () => {
+    const doc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "b1", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+            { id: "b2", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+            { id: "b3", kind: "say", text: { kind: "string", value: "ok" } },
+          ],
+        },
+      ],
+    });
+
+    // 1. Hidden blocksPolicy stays hidden & redacted even alongside expectedStdout
+    const hiddenFail = await grader.grade({
+      engine: "blocks",
+      document: doc,
+      expectedStdout: "ok",
+      hiddenExpectations: true,
+      blocksPolicy: { maxBlocks: 5 },
+      hiddenBlocksPolicy: { blockQuotas: { turtle_forward: 1 } },
+    });
+    expect(hiddenFail.ok).toBe(true);
+    expect(hiddenFail.passed).toBe(false);
+    const hiddenTests = hiddenFail.tests.filter((t) => t.hidden);
+    expect(hiddenTests).toHaveLength(2);
+    expect(hiddenTests.some((t) => !t.passed)).toBe(true);
+    expect(JSON.stringify(hiddenFail)).not.toContain("Kontingent");
+    expect(JSON.stringify(hiddenFail)).not.toContain("Gehe vor");
+    expect(JSON.stringify(hiddenFail)).not.toContain("turtle_forward");
+
+    // 2. Looser hiddenBlocksPolicy never weakens stricter visible blocksPolicy
+    const visibleFail = await grader.grade({
+      engine: "blocks",
+      document: doc,
+      hiddenExpectations: true,
+      blocksPolicy: { maxBlocks: 2 },
+      hiddenBlocksPolicy: { maxBlocks: 10 },
+    });
+    expect(visibleFail.ok).toBe(true);
+    expect(visibleFail.passed).toBe(false);
+    expect(visibleFail.tests.find((t) => !t.hidden && !t.passed)?.message).toContain(
+      "3 von maximal 2",
+    );
+  });
+
+  it("Blocks AST-VM: treats inactive no-op blocksPolicy as unchecked instead of passing an empty program", async () => {
+    const emptyDoc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+    });
+
+    for (const noOpPolicy of [{ toolboxProfile: "full" as const }, { allowExtraBlocksToggle: true }]) {
+      const res = await grader.grade({
+        engine: "blocks",
+        document: emptyDoc,
+        blocksPolicy: noOpPolicy,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.unchecked).toBe(true);
+      expect(res.passed).toBe(false);
+      expect(res.totalTests).toBe(0);
+    }
+  });
+
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
     const preset = getAutomataPreset("even-ones-dfa");
 
@@ -1045,6 +1346,58 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
       payload: {},
     });
     expect(validCsrf.statusCode).toBe(200);
+  });
+
+  it("returns 400 when POST /workspaces/:wsId/grade receives an invalid blocksPolicy (unknown kinds or prototype keys)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const student = await devLogin(backend, "bad-policy-student", "student");
+    const wsRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        title: "Bad Policy Test",
+        moduleKind: "blocks",
+        files: [
+          {
+            path: "program.blocks.json",
+            content: JSON.stringify({
+              schema: "oide.blocks.v1",
+              mode: "turtle",
+              fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+            }),
+          },
+        ],
+      },
+    });
+    expect(wsRes.statusCode).toBe(201);
+    const wsId = (wsRes.json() as { id: string }).id;
+
+    for (const invalidPolicy of [
+      { blockQuotas: { toString: 0 } },
+      { blockQuotas: { constructor: 1 } },
+      { allowedBlocks: ["turtle_fly"] },
+      { allowedOperators: ["xor"] },
+      { toolboxProfile: "turtel-basic" },
+    ]) {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${wsId}/grade`,
+        headers: {
+          host: "ide.school.test",
+          authorization: `Bearer ${student.accessToken}`,
+        },
+        payload: { blocksPolicy: invalidPolicy },
+      });
+      expect(res.statusCode, JSON.stringify(invalidPolicy)).toBe(400);
+    }
   });
 
   it("returns 503 with Retry-After: 1 when all worker slots and the queue are full", async () => {

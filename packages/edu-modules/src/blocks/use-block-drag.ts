@@ -101,7 +101,15 @@ export function useBlockDrag({ paneRef, source, isEnabled, onDrop }: UseBlockDra
       const grip = event.currentTarget as HTMLElement;
       const pane = paneRef.current;
       const block = grip.closest("[data-block-id]");
-      if (!isEnabled || !event.isPrimary || event.button !== 0 || pane === null || block === null) {
+      if (
+        !isEnabled ||
+        !event.isPrimary ||
+        event.button !== 0 ||
+        pane === null ||
+        block === null ||
+        block.getAttribute?.("data-locked") === "true" ||
+        block.querySelector?.('[data-locked="true"]') != null
+      ) {
         return;
       }
       endDrag();

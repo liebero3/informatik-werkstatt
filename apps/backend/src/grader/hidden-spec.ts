@@ -6,6 +6,11 @@ import {
   type AutomatonDocument,
   type WordTestCase,
 } from "@oide/edu-modules/automata";
+import {
+  isBlocksPolicyActive,
+  validateBlocksPolicyConfig,
+  type BlocksPolicyConfig,
+} from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
 import { splitSqlStatements, type SqlProfile } from "@oide/sql-engine/profile";
 import { parseGridWorldV1 } from "@oide/stage/core";
@@ -35,10 +40,14 @@ export interface HiddenTestsByEngine {
     readonly hiddenExpectations: true;
     readonly expectedStdout?: string;
     readonly turtleAssertions?: TurtleAssertions;
-    readonly gridGoalRequired?: true;
+    readonly gridGoalRequired?: boolean;
     readonly forbidCollisions?: true;
     /** Replaces the map in the program, which learners could have made easier. */
     readonly gridMap?: Record<string, unknown>;
+    /** Evaluates the primary map and all `gridMap.variants` (including hidden variants). */
+    readonly evaluateGridVariants?: true;
+    /** Hidden task toolbox/quota/maxBlocks policy evaluated with `hidden: true` & redacted. */
+    readonly hiddenBlocksPolicy?: BlocksPolicyConfig;
   };
   readonly automata: {
     readonly referenceDoc?: AutomatonDocument;
@@ -150,6 +159,11 @@ function isGridMap(value: unknown): boolean {
   }
 }
 
+const isBlocksPolicy: Validator = (value, strict) => {
+  const result = validateBlocksPolicyConfig(value, { allowUnknownKeys: !strict });
+  return result.ok && isBlocksPolicyActive(result.policy);
+};
+
 /** Only a query has a result to compare. */
 function returnsRows(sql: unknown): boolean {
   const last = typeof sql === "string" ? splitSqlStatements(sql).at(-1) : undefined;
@@ -178,6 +192,8 @@ const JSON_TEST_KEYS: Readonly<Record<JsonTestEngine, Readonly<Record<string, Va
     gridGoalRequired: isBoolean,
     forbidCollisions: isBoolean,
     gridMap: isGridMap,
+    evaluateGridVariants: isBoolean,
+    blocksPolicy: isBlocksPolicy,
   },
   automata: {
     referenceDoc: (value) => parseReference(value) !== undefined,
@@ -346,21 +362,60 @@ function readBlocks(all: ValuesOf): HiddenTestsByEngine["blocks"] | undefined {
   );
   const turtleAssertions = mergeTurtle(all("turtleAssertions"));
   const gridMap = agreed("gridMap", all<Record<string, unknown>>("gridMap"));
-  const gridGoalRequired = all("gridGoalRequired").includes(true);
+  const hiddenBlocksPolicy = agreed(
+    "blocksPolicy",
+    defined(
+      all("blocksPolicy").map((entry) => {
+        const res = validateBlocksPolicyConfig(entry, { allowUnknownKeys: true });
+        return res.ok ? res.policy : undefined;
+      }),
+    ),
+  );
+  const gridGoalValues = all<boolean>("gridGoalRequired");
+  const gridGoalRequired = gridGoalValues.includes(true)
+    ? true
+    : gridGoalValues.includes(false)
+      ? false
+      : undefined;
   const forbidCollisions = all("forbidCollisions").includes(true);
-  if ((gridGoalRequired || forbidCollisions) && gridMap === undefined) {
+  const hasGridVariants =
+    gridMap !== undefined && Array.isArray(gridMap["variants"]) && gridMap["variants"].length > 0;
+  const evalVariants = all<boolean>("evaluateGridVariants");
+  const evaluateGridVariants =
+    evalVariants.includes(true) ||
+    (!evalVariants.includes(false) &&
+      hasGridVariants &&
+      (gridGoalRequired === true || forbidCollisions));
+  if (
+    (gridGoalRequired === true || forbidCollisions || evaluateGridVariants) &&
+    gridMap === undefined
+  ) {
     throw new HiddenTestProblem(
-      "Zu „gridGoalRequired“ und „forbidCollisions“ gehört die Karte „gridMap“ im versteckten Test. Sonst zählt die Karte im Programm, und die können Lernende ändern.",
+      "Zu „gridGoalRequired“, „forbidCollisions“ und „evaluateGridVariants“ gehört die Karte „gridMap“ im versteckten Test. Sonst zählt die Karte im Programm, und die können Lernende ändern.",
     );
   }
+  if (evalVariants.includes(true) && gridGoalRequired === false && !forbidCollisions) {
+    throw new HiddenTestProblem(
+      "„evaluateGridVariants“ mit „gridGoalRequired“ = false braucht zusätzlich „forbidCollisions“.",
+    );
+  }
+  const effectiveEvaluateGridVariants =
+    evaluateGridVariants && (gridGoalRequired !== false || forbidCollisions);
   const checks = {
     ...(expectedStdout !== undefined ? { expectedStdout } : {}),
     ...(turtleAssertions !== undefined ? { turtleAssertions } : {}),
-    ...(gridGoalRequired ? { gridGoalRequired } : {}),
+    ...(gridGoalRequired === true ? { gridGoalRequired: true } : {}),
     ...(forbidCollisions ? { forbidCollisions } : {}),
+    ...(effectiveEvaluateGridVariants ? { evaluateGridVariants: true as const } : {}),
+    ...(hiddenBlocksPolicy !== undefined ? { hiddenBlocksPolicy } : {}),
   };
   return Object.keys(checks).length > 0
-    ? { hiddenExpectations: true, ...checks, ...(gridMap !== undefined ? { gridMap } : {}) }
+    ? {
+        hiddenExpectations: true,
+        ...checks,
+        ...(gridGoalRequired === false ? { gridGoalRequired: false } : {}),
+        ...(gridMap !== undefined ? { gridMap } : {}),
+      }
     : undefined;
 }
 

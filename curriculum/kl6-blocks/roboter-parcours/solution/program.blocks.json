@@ -1,0 +1,99 @@
+{
+  "schema": "oide.blocks.v1",
+  "mode": "grid",
+  "gridMap": {
+    "schema": "oide.gridworld.v1",
+    "title": "Gerader Gang",
+    "cols": 7,
+    "rows": 3,
+    "theme": "clean",
+    "cells": [
+      "#######",
+      "#S...G#",
+      "#######"
+    ],
+    "actors": [
+      { "id": "bot", "x": 1, "y": 1, "dir": "east", "skin": "robot" }
+    ],
+    "variants": [
+      {
+        "id": "ecke",
+        "title": "Gang mit Ecke",
+        "hidden": false,
+        "cols": 6,
+        "rows": 5,
+        "cells": [
+          "######",
+          "#S..##",
+          "###.##",
+          "###.G#",
+          "######"
+        ],
+        "actors": [
+          { "id": "bot", "x": 1, "y": 1, "dir": "east", "skin": "robot" }
+        ]
+      },
+      {
+        "id": "linkskurve",
+        "title": "Gang mit Linkskurve",
+        "hidden": false,
+        "cols": 6,
+        "rows": 5,
+        "cells": [
+          "######",
+          "###G##",
+          "###.##",
+          "#S..##",
+          "######"
+        ],
+        "actors": [
+          { "id": "bot", "x": 1, "y": 3, "dir": "east", "skin": "robot" }
+        ]
+      }
+    ]
+  },
+  "meta": {
+    "title": "Roboter-Parcours (Musterlösung)"
+  },
+  "fibers": [
+    {
+      "id": "main",
+      "trigger": "on_start",
+      "blocks": [
+        {
+          "id": "parcours-loop",
+          "kind": "while_do",
+          "locked": true,
+          "cond": {
+            "kind": "unary",
+            "op": "not",
+            "arg": { "kind": "sensor", "sensor": "grid_on_goal" }
+          },
+          "body": [
+            {
+              "id": "parcours-front",
+              "kind": "if_else",
+              "cond": { "kind": "sensor", "sensor": "grid_front_clear" },
+              "thenBody": [
+                { "id": "parcours-move", "kind": "grid_move" }
+              ],
+              "elseBody": [
+                {
+                  "id": "parcours-right-check",
+                  "kind": "if_else",
+                  "cond": { "kind": "sensor", "sensor": "grid_right_clear" },
+                  "thenBody": [
+                    { "id": "parcours-right", "kind": "grid_turn_right" }
+                  ],
+                  "elseBody": [
+                    { "id": "parcours-left", "kind": "grid_turn_left" }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

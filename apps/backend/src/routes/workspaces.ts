@@ -59,11 +59,15 @@ import {
   withoutProtectedPaths,
   insertWorkspaceFiles,
   isStoredHiddenTestPath,
+  keepsStoredProtectedFiles,
+  readAssignmentBlocksPolicy,
+  readFileOwner,
   readStarterFiles,
   storedPathOf,
   type AssignmentFilesRow,
 } from "../courses/assignment-files.js";
 import { readWorkspaceHelp } from "../courses/assignment-hints.js";
+import { readHiddenTests } from "../grader/hidden-spec.js";
 import { sha256Hex } from "../auth/session-service.js";
 
 const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
@@ -424,6 +428,9 @@ interface WorkspaceRow {
   exam_attempt_state: string | null;
   assignment_preset: PedagogicalPreset | null;
   instructions_md?: string | null;
+  assignment_config_json?: string | null;
+  created_at?: string;
+  is_learner?: number;
 }
 
 /** Everything `mapWorkspaceSummary` needs, shared by all queries that return workspaces. */
@@ -630,8 +637,14 @@ export function loadWorkspaceDetail(
     const ws = db
       .prepare(
         `SELECT ${WORKSPACE_COLUMNS},
-                a.instructions_md
+                w.created_at,
+                COALESCE(cm.role, u.school_role) = 'student' AS is_learner,
+                a.instructions_md,
+                a.config_json AS assignment_config_json
            FROM ${WORKSPACE_TABLES}
+           JOIN users u ON u.id = w.owner_id
+           LEFT JOIN course_memberships cm
+                  ON cm.course_id = w.course_id AND cm.user_id = w.owner_id
           WHERE w.id = ?`,
       )
       .get(wsId) as unknown as WorkspaceRow | undefined;
@@ -657,9 +670,53 @@ export function loadWorkspaceDetail(
         ? ws.instructions_md
         : undefined;
 
+    const blocksPolicy =
+      ws.kind === "blocks" && typeof ws.assignment_config_json === "string"
+        ? readAssignmentBlocksPolicy({ config_json: ws.assignment_config_json })
+        : undefined;
+
+    let hasServerGridSpec = false;
+    if (ws.kind === "blocks") {
+      const assignmentConfig =
+        ws.assignment_id !== null && typeof ws.assignment_config_json === "string"
+          ? {
+              id: ws.assignment_id,
+              kind: ws.kind,
+              preset: ws.assignment_preset ?? ("practice" as const),
+              config_json: ws.assignment_config_json,
+            }
+          : undefined;
+      const useStoredFiles =
+        assignmentConfig === undefined ||
+        keepsStoredProtectedFiles(readFileOwner(assignmentConfig), {
+          is_readonly: ws.is_readonly,
+          exam_attempt_id: ws.exam_attempt_id,
+          created_at: ws.created_at ?? "",
+          is_learner: ws.is_learner ?? 1,
+        });
+      const hiddenFiles = useStoredFiles
+        ? (
+            db
+              .prepare(
+                `SELECT path, content_text FROM workspace_files
+                  WHERE workspace_id = ? AND is_hidden_test = 1`,
+              )
+              .all(wsId) as Array<{ path: string; content_text: string }>
+          ).map((f) => ({ path: f.path, content: f.content_text }))
+        : readStarterFiles(assignmentConfig)
+            .filter((file) => fileModeOf(file) === "hidden")
+            .map((file) => ({ path: storedPathOf(file), content: file.content }));
+      if (hiddenFiles.length > 0) {
+        const parsed = readHiddenTests("blocks", hiddenFiles, { strict: false });
+        hasServerGridSpec = parsed.ok && parsed.tests.gridMap !== undefined;
+      }
+    }
+
     return {
       ...mapWorkspaceSummary(ws),
       ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
+      ...(blocksPolicy !== undefined ? { blocksPolicy } : {}),
+      ...(hasServerGridSpec ? { hasServerGridSpec: true } : {}),
       ...readWorkspaceHelp(db, wsId, viewer),
       files: fileRows.map(mapWorkspaceFile),
     };

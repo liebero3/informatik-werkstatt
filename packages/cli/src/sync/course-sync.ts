@@ -159,21 +159,28 @@ function defaultFetch(
 
 /** Settings without a place in an assignment. They must not get lost without a word. */
 function listNotTransferred(task: OideTaskYamlV1): readonly string[] {
+  const hasUnsupportedRuntime =
+    task.runtime !== undefined &&
+    (task.runtime.java !== undefined ||
+      task.runtime.sql !== undefined ||
+      task.runtime.python !== undefined ||
+      task.runtime.web !== undefined);
   return [
-    ...(task.runtime !== undefined ? ["Laufzeit-Einstellungen (runtime)"] : []),
+    ...(hasUnsupportedRuntime ? ["Laufzeit-Einstellungen (runtime)"] : []),
     ...(task.exam !== undefined ? ["Prüfungs-Einstellungen (exam)"] : []),
   ];
 }
 
 /** Only what the server needs to know; see `CourseSyncManifestSchema`. */
 function toSyncManifest(task: OideTaskYamlV1): CourseSyncManifest {
-  const { slug, title, module, visibility, pedagogy, files, testing, hints, exam } = task;
+  const { slug, title, module, visibility, pedagogy, runtime, files, testing, hints, exam } = task;
   return {
     slug,
     title,
     module,
     visibility,
     pedagogy: { layer: pedagogy.layer, preset: pedagogy.preset },
+    ...(runtime?.blocks !== undefined ? { runtime: { blocks: runtime.blocks } } : {}),
     files,
     ...(testing !== undefined ? { testing } : {}),
     ...(hints !== undefined ? { hints } : {}),

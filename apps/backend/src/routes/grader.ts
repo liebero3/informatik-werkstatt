@@ -1,18 +1,25 @@
 import { Type, type Static } from "typebox";
 import type { FastifyInstance } from "fastify";
 import {
+  BlocksRuntimeConfigSchema,
   isProgramFile,
   isPythonDataFile,
   OIDE_API_PREFIX,
   pickMainProgram,
+  type BlocksRuntimeConfig,
   type ModuleKind,
   type Principal,
 } from "@oide/contracts";
 import type { AutomatonDocument } from "@oide/edu-modules/automata";
+import {
+  isBlocksPolicyActive,
+  validateBlocksPolicyConfig,
+} from "@oide/edu-modules/blocks/core";
 import { parseGridWorldV1 } from "@oide/stage/core";
 import {
   fileModeOf,
   keepsStoredProtectedFiles,
+  readAssignmentBlocksPolicy,
   readFileOwner,
   readStarterFiles,
   storedPathOf,
@@ -131,6 +138,8 @@ const GradeWorkspaceBodySchema = Type.Object(
     turtleAssertions: Type.Optional(TurtleAssertionsSchema),
     gridGoalRequired: Type.Optional(Type.Boolean()),
     forbidCollisions: Type.Optional(Type.Boolean()),
+    evaluateGridVariants: Type.Optional(Type.Boolean()),
+    blocksPolicy: Type.Optional(BlocksRuntimeConfigSchema),
     referenceAutomaton: Type.Optional(ReferenceAutomatonSchema),
     wordTests: Type.Optional(Type.Array(WordTestCaseSchema, { maxItems: 128 })),
     referenceSql: Type.Optional(Type.String({ maxLength: 32 * 1024 })),
@@ -332,6 +341,7 @@ function buildGradeRequest(
   engine: GraderEngine,
   files: readonly WorkspaceGradeFileRow[],
   body: GradeWorkspaceBody,
+  assignmentBlocksPolicy?: BlocksRuntimeConfig,
 ): BuiltGradeRequest {
   const ownPrograms = files.filter(
     (f) => f.is_locked === 0 && f.is_hidden_test === 0 && isProgramFile(engine, f.path),
@@ -433,6 +443,9 @@ function buildGradeRequest(
       if (hidden?.ok === false) {
         return HIDDEN_TESTS_INVALID;
       }
+      const activeAssignmentBlocksPolicy = isBlocksPolicyActive(assignmentBlocksPolicy)
+        ? assignmentBlocksPolicy
+        : undefined;
       if (hidden !== undefined) {
         return {
           ok: true,
@@ -443,9 +456,16 @@ function buildGradeRequest(
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...hidden.tests,
+            ...(activeAssignmentBlocksPolicy !== undefined
+              ? { blocksPolicy: activeAssignmentBlocksPolicy }
+              : {}),
           },
         };
       }
+      const candidateBlocksPolicy = assignmentBlocksPolicy ?? body.blocksPolicy;
+      const effectiveBlocksPolicy = isBlocksPolicyActive(candidateBlocksPolicy)
+        ? candidateBlocksPolicy
+        : undefined;
       return {
         ok: true,
         request: {
@@ -465,6 +485,12 @@ function buildGradeRequest(
             : {}),
           ...(body.forbidCollisions !== undefined
             ? { forbidCollisions: body.forbidCollisions }
+            : {}),
+          ...(body.evaluateGridVariants !== undefined
+            ? { evaluateGridVariants: body.evaluateGridVariants }
+            : {}),
+          ...(effectiveBlocksPolicy !== undefined
+            ? { blocksPolicy: effectiveBlocksPolicy }
             : {}),
         },
       };
@@ -675,11 +701,30 @@ export function registerGraderRoutes(
         return reply.code(409).send(HIDDEN_TESTS_MISSING_ERROR);
       }
       const state = dbManager.read((db) => readWorkspaceState(db, ws.id));
+      const assignmentBlocksPolicy =
+        ws.kind === "blocks" && ws.assignment_id !== null
+          ? dbManager.read((db) => {
+              const assignment = getAssignment(db, ws.assignment_id!);
+              return assignment !== undefined
+                ? readAssignmentBlocksPolicy(assignment)
+                : undefined;
+            })
+          : undefined;
 
       // Learners must not hold a worker slot longer than the server allows by default.
       const { timeoutMs: _timeoutMs, maxSteps: _maxSteps, ...learnerBody } = request.body ?? {};
-      const body = access.isStaff ? (request.body ?? {}) : learnerBody;
-      const built = buildGradeRequest(ws.kind, files, body);
+      let body = access.isStaff ? (request.body ?? {}) : learnerBody;
+      if (body.blocksPolicy !== undefined) {
+        const validatedPolicy = validateBlocksPolicyConfig(body.blocksPolicy);
+        if (!validatedPolicy.ok) {
+          return reply.code(400).send({
+            code: "invalid_blocks_policy",
+            message: validatedPolicy.reasonDe,
+          });
+        }
+        body = { ...body, blocksPolicy: validatedPolicy.policy };
+      }
+      const built = buildGradeRequest(ws.kind, files, body, assignmentBlocksPolicy);
       if (!built.ok) {
         return built.problem === "hidden_tests_invalid"
           ? reply.code(422).send(HIDDEN_TESTS_INVALID_ERROR)

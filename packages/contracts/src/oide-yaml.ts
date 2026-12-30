@@ -1,10 +1,29 @@
 import { Type, type Static } from "typebox";
 import {
+  BLOCKS_TOOLBOX_PROFILES,
+  BlocksProcedureModeSchema,
+  BlocksRuntimeConfigSchema,
+  BlocksToolboxProfileSchema,
+  type BlocksProcedureMode,
+  type BlocksRuntimeConfig,
+  type BlocksToolboxProfile,
+} from "./blocks-runtime.js";
+import {
   CanonicalSlugSchema,
   ModuleKindSchema,
   PedagogicalPresetSchema,
 } from "./common.js";
 import { TaskHintsSchema } from "./task-hints.js";
+
+export {
+  BLOCKS_TOOLBOX_PROFILES,
+  BlocksProcedureModeSchema,
+  BlocksRuntimeConfigSchema,
+  BlocksToolboxProfileSchema,
+  type BlocksProcedureMode,
+  type BlocksRuntimeConfig,
+  type BlocksToolboxProfile,
+};
 
 /**
  * API version literal for all Course-as-Code YAML manifests.
@@ -145,12 +164,7 @@ export const OideTaskYamlV1Schema = Type.Object({
           entryHtml: Type.Optional(Type.String({ minLength: 1 })),
         }),
       ),
-      blocks: Type.Optional(
-        Type.Object({
-          toolboxProfile: Type.Optional(Type.String({ minLength: 1 })),
-          maxBlocks: Type.Optional(Type.Integer({ minimum: 1 })),
-        }),
-      ),
+      blocks: Type.Optional(BlocksRuntimeConfigSchema),
     }),
   ),
   files: Type.Object({

@@ -5677,8 +5677,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             key={programKey}
             source={source}
             theme={theme}
+            profile={profile}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
+            inExam={isExamMode}
             filePath={activeFilePath}
+            {...(activeWorkspace?.blocksPolicy !== undefined
+              ? { blocksPolicy: activeWorkspace.blocksPolicy }
+              : {})}
+            {...(activeWorkspace?.hasServerGridSpec === true
+              ? { hasServerGridSpec: true }
+              : {})}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5795,7 +5803,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeFile?.path,
     activeFile?.readOnly,
     activeFilePath,
+    activeWorkspace?.blocksPolicy,
     activeWorkspace?.frozen,
+    activeWorkspace?.hasServerGridSpec,
     canChangeFiles,
     activeWorkspace?.title,
     config.showVmMetrics,

@@ -10,4 +10,6 @@ export * from "./selection.js";
 export * from "./operations.js";
 export * from "./block-registry.js";
 export * from "./palette-items.js";
+export * from "./policy.js";
+export * from "./grid-variants.js";
 export * from "./program-source.js";

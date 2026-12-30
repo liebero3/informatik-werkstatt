@@ -721,4 +721,78 @@ describe("@oide/cli Course-as-Code sync", () => {
       [...spies, fetchSpy].forEach((spy) => spy.mockRestore());
     }
   });
+
+  it("transfers runtime.blocks policy in sync manifest without flagging it as notTransferred (#152 M3)", () => {
+    const course = makeTempDir("oide-sync-blocks-");
+    const taskDir = path.join(course, "t1");
+    mkdirSync(path.join(taskDir, "starter"), { recursive: true });
+    writeFileSync(
+      path.join(course, "oide-course.yaml"),
+      [
+        "apiVersion: oide.dev/v1",
+        "kind: Course",
+        "namespace: kl6-blocks",
+        'slug: "2026-27/kl6-inf"',
+        'title: "Kl. 6 Informatik"',
+        'schoolYear: "2026/27"',
+        "gradeBand: sek1_56",
+        "blocks:",
+        "  - slug: b1",
+        '    title: "Blöcke"',
+        "    tasks:",
+        "      - path: t1",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(taskDir, "oide.yaml"),
+      [
+        "apiVersion: oide.dev/v1",
+        "kind: Task",
+        "slug: kl6-blocks/parsons-einstieg",
+        'title: "Parsons Einstieg"',
+        "module: blocks",
+        "visibility: department",
+        "materialScope: oer",
+        'license: "MIT"',
+        "pedagogy:",
+        "  layer: intro",
+        "  preset: practice",
+        "runtime:",
+        "  blocks:",
+        "    toolboxProfile: grid-basic",
+        "    maxBlocks: 6",
+        "    blockQuotas:",
+        "      grid_move: 2",
+        "      repeat: 1",
+        "    allowExtraBlocksToggle: false",
+        "files:",
+        "  starterDir: starter",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(taskDir, "starter", "program.blocks.json"),
+      JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      }),
+      "utf8",
+    );
+
+    const planned = planCourseSync(course);
+    expect(planned.ok).toBe(true);
+    expect(planned.plan!.tasks[0]!.notTransferred).toEqual([]);
+    expect(planned.tasks![0]!.manifest.runtime).toEqual({
+      blocks: {
+        toolboxProfile: "grid-basic",
+        maxBlocks: 6,
+        blockQuotas: { grid_move: 2, repeat: 1 },
+        allowExtraBlocksToggle: false,
+      },
+    });
+  });
 });

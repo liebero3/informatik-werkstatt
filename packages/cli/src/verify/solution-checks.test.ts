@@ -165,6 +165,21 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(diagnostics[0]?.message).toContain("6 Blöcke");
   });
 
+  it("enforces toolboxProfile and blockQuotas policy on blocks solutions and verifies kl6-blocks/roboter-parcours (#152, #153)", () => {
+    // Disallow `say` in buntes-sechseck -> solution uses `say` -> BLOCKS_POLICY_VIOLATION
+    edit(
+      `${BLOCKS}/oide.yaml`,
+      "    maxBlocks: 12",
+      "    maxBlocks: 12\n    allowedBlocks:\n      - turtle_color\n      - turtle_width\n      - repeat\n      - turtle_forward\n      - turtle_turn_left",
+    );
+    expect(codes(verifyTask(BLOCKS).diagnostics)).toContain("BLOCKS_POLICY_VIOLATION");
+
+    // Verify the multi-map Kl. 6 GridWorld starter example cleanly
+    const parcoursRes = verifyTaskDir(path.join(CURRICULUM_DIR, "kl6-blocks/roboter-parcours"));
+    expect(parcoursRes.ok).toBe(true);
+    expect(parcoursRes.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+  });
+
   it("runs the JUnit tests against the Java solution", () => {
     const solution = `${JAVA}/solution/DruckerWarteschlange.java`;
     edit(solution, "this.auftraege.dequeue();", "");
@@ -687,6 +702,28 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     remove(`${BLOCKS}/solution/program.blocks.json`);
     write(`${BLOCKS}/solution/loesung.txt`, "siehe Tafel\n");
     expect(codes(verifyTask(BLOCKS).diagnostics)).toEqual(["SOLUTION_FILES_MISSING"]);
+  });
+
+  it("rejects invalid runtime.blocks toolboxProfile and unknown block kinds even without solutionDir", () => {
+    // 1. Typo in toolboxProfile -> rejected by schema
+    edit(`${BLOCKS}/oide.yaml`, "toolboxProfile: turtle-basic", "toolboxProfile: turtel-basic");
+    expect(verifyTask(BLOCKS).ok).toBe(false);
+
+    // 2. Restore toolboxProfile, add unknown block kind in allowedBlocks, and remove solutionDir
+    edit(`${BLOCKS}/oide.yaml`, "toolboxProfile: turtel-basic", "toolboxProfile: turtle-basic");
+    edit(
+      `${BLOCKS}/oide.yaml`,
+      "  solutionDir: ./solution\n",
+      "",
+    );
+    edit(
+      `${BLOCKS}/oide.yaml`,
+      "    maxBlocks: 12",
+      "    maxBlocks: 12\n    allowedBlocks:\n      - turtle_fly",
+    );
+    const result = verifyTask(BLOCKS);
+    expect(result.ok).toBe(false);
+    expect(codes(result.diagnostics)).toEqual(["BLOCKS_POLICY_INVALID"]);
   });
 });
 

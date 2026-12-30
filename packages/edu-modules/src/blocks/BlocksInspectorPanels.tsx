@@ -61,12 +61,14 @@ export function TimeTravelBar({ stepIndex, stepCount, onSeek }: TimeTravelBarPro
 export interface StagePanelProps {
   readonly packets: readonly CommandBatchPacket[];
   readonly onSelectSourceAnchor: (anchor: SourceAnchor) => void;
+  readonly header?: ComponentChildren;
   readonly footer: ComponentChildren;
 }
 
-export function StagePanel({ packets, onSelectSourceAnchor, footer }: StagePanelProps) {
+export function StagePanel({ packets, onSelectSourceAnchor, header, footer }: StagePanelProps) {
   return (
     <div class="oide-workspace-pane">
+      {header}
       <div class="oide-workspace-editor-slot">
         <StageViewport
           packets={packets}

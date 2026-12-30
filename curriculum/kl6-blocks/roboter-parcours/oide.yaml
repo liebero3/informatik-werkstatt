@@ -1,0 +1,43 @@
+apiVersion: oide.dev/v1
+kind: Task
+slug: kl6-blocks/roboter-parcours
+title: "Roboter-Parcours auf mehreren Karten"
+module: blocks
+visibility: embed_public
+materialScope: oer
+license: MIT
+pedagogy:
+  layer: core
+  estimatedMinutes: 20
+  preset: practice
+  competencies:
+    - "Bedingte Schleifen und Verzweigungen mit Sensoren kombinieren"
+    - "Einen allgemeinen Algorithmus statt einer festen Schrittfolge entwickeln"
+  plenumGuideQuestion: "Warum funktioniert eine feste Schrittfolge nur auf einer Karte, ein Sensor-Algorithmus aber auf allen?"
+runtime:
+  blocks:
+    toolboxProfile: grid-sensors
+    maxBlocks: 10
+    allowExtraBlocksToggle: false
+files:
+  statement: ./aufgabe.md
+  starterDir: ./starter
+  solutionDir: ./solution
+testing:
+  runner: blocks-world-replay
+  tiers:
+    - name: hidden-maps
+      dir: ./tests/hidden
+      visibleToStudents: false
+      weight: 1
+hints:
+  - level: 1
+    unlockAfterFailedRuns: 1
+    title: "Prüfe zuerst, ob vor dem Roboter frei ist"
+    body: "Setze in die vorgegebene Solange-Schleife einen Wenn/Sonst-Block mit „vor mir frei?“."
+  - level: 2
+    unlockAfterFailedRuns: 2
+    title: "Was tun an einer Wand?"
+    body: "Wenn vor dem Roboter eine Wand ist, prüfe im Sonst-Teil mit „rechts frei?“, ob der Roboter nach rechts oder nach links abbiegen muss."
+embed:
+  publish: true

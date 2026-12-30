@@ -1,6 +1,7 @@
 import { h, render, type ComponentChild } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseGridWorldV1 } from "@oide/stage/core";
 import {
   parseBlockProgram,
   serializeBlockProgram,
@@ -9,6 +10,8 @@ import {
   type ExprNode,
 } from "./ast.js";
 import { describeBlock, parseNumberDe } from "./block-registry.js";
+import { getPaletteItems } from "./palette-items.js";
+import type { BlocksPolicyConfig } from "./policy.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor } from "./use-block-editor.js";
 
@@ -60,9 +63,28 @@ const pane = {
       : { focus: () => focused.push(selector), scrollIntoView: () => {} },
 };
 
-function open(source: string) {
+function open(
+  source: string,
+  extraOptions?: {
+    readonly policy?: BlocksPolicyConfig;
+    readonly extraBlocksUnlocked?: boolean;
+    readonly inExam?: boolean;
+    readonly hasServerGridSpec?: boolean;
+  },
+) {
   const root = { childNodes: [], firstChild: null };
-  let props = { source, readOnly: false };
+  let props = {
+    source,
+    readOnly: false,
+    ...(extraOptions?.policy !== undefined ? { policy: extraOptions.policy } : {}),
+    ...(extraOptions?.extraBlocksUnlocked !== undefined
+      ? { extraBlocksUnlocked: extraOptions.extraBlocksUnlocked }
+      : {}),
+    ...(extraOptions?.inExam !== undefined ? { inExam: extraOptions.inExam } : {}),
+    ...(extraOptions?.hasServerGridSpec !== undefined
+      ? { hasServerGridSpec: extraOptions.hasServerGridSpec }
+      : {}),
+  };
   let writes = 0;
   const now = {} as { editor: Editor; drag: Drag };
   const View = () => {
@@ -649,5 +671,179 @@ describe("an edit that leaves the program as it is", () => {
     await view.do((editor) => editor.replaceBlock(slot!.apply({ kind: "number", value: 2.5 }), true));
     expect(view.source).toBe(before);
     expect(view.writes).toBe(0);
+  });
+
+  it("enforces locked blocks and toolbox quotas/maxBlocks in editor actions (#152)", async () => {
+    const lockedLoop: BlockNode = { ...loop("r", [go("inside")]), locked: true };
+    // programOf adds a 2nd fiber with 1 block ("other"), so total initial blocks = 3
+    const view = open(programOf(lockedLoop), {
+      policy: {
+        toolboxProfile: "turtle-basic",
+        maxBlocks: 3,
+        blockQuotas: { turtle_forward: 2 },
+      },
+    });
+    await view.outside({});
+
+    // Selecting the locked repeat disables destructive actions
+    await view.do((editor) => editor.selectBlock("r"));
+    expect(view.editor.canApplyAction("delete")).toBe(false);
+    expect(view.editor.canApplyAction("pause")).toBe(false);
+    expect(view.editor.canApplyAction("duplicate")).toBe(false);
+    expect(view.editor.canApplyAction("wrap")).toBe(false);
+
+    // Selecting the unlocked child allows delete/pause, while policy blocks inserting another block (maxBlocks: 2)
+    await view.do((editor) => editor.selectBlock("inside"));
+    expect(view.editor.canApplyAction("delete")).toBe(true);
+    expect(view.editor.canApplyAction("pause")).toBe(true);
+    const fwdItem = getPaletteItems("turtle").find((i) => i.block.kind === "turtle_forward")!;
+    await view.do((editor) => editor.insertItem(fwdItem));
+    expect(view.writes).toBe(0);
+    expect(view.editor.notice).toContain("Höchstzahl");
+
+    // Deleting the unlocked child inside the locked repeat succeeds and frees a slot
+    await view.do((editor) => editor.applyAction("delete", "inside"));
+    expect(view.writes).toBe(1);
+    expect(view.editor.doc.fibers[0]!.blocks[0]!.kind).toBe("repeat");
+    if (view.editor.doc.fibers[0]!.blocks[0]!.kind === "repeat") {
+      expect(view.editor.doc.fibers[0]!.blocks[0]!.body).toHaveLength(0);
+    }
+    // Inserting into the open body of the locked repeat succeeds
+    await view.do((editor) =>
+      editor.selectInsertionPoint({
+        fiberId: "main",
+        containerBlockId: "r",
+        branch: "body",
+        index: 0,
+      }),
+    );
+    await view.do((editor) => editor.insertItem(fwdItem));
+    expect(view.writes).toBe(2);
+    if (view.editor.doc.fibers[0]!.blocks[0]!.kind === "repeat") {
+      expect(view.editor.doc.fibers[0]!.blocks[0]!.body).toHaveLength(1);
+    }
+  });
+
+  it("commits GridWorld level edits via updateGridMap while preserving variants and undo history (#153)", async () => {
+    const initialMap = parseGridWorldV1({
+      schema: "oide.gridworld.v1",
+      title: "Start",
+      cols: 4,
+      rows: 2,
+      theme: "clean",
+      cells: ["S..G", "...."],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+      variants: [
+        {
+          id: "v1",
+          title: "Variante 1",
+          hidden: false,
+          cols: 4,
+          rows: 2,
+          cells: ["S.#G", "...."],
+          actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+        },
+      ],
+    });
+    const gridDoc: BlockProgramDocument = {
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      gridMap: initialMap,
+      fibers: [{ id: "main", trigger: "on_start", blocks: [{ id: "m1", kind: "grid_move" }] }],
+    };
+    const view = open(serializeBlockProgram(gridDoc));
+    await view.outside({});
+
+    const editedPrimary = parseGridWorldV1({
+      schema: "oide.gridworld.v1",
+      title: "Bearbeitet",
+      cols: 4,
+      rows: 2,
+      theme: "meadow",
+      cells: ["S#.G", "...."],
+      actors: [{ id: "bot", x: 0, y: 0, dir: "south", skin: "robot" }],
+    });
+    await view.do((editor) => editor.updateGridMap(editedPrimary));
+    expect(view.writes).toBe(1);
+    expect(view.editor.doc.gridMap?.theme).toBe("meadow");
+    expect(view.editor.doc.gridMap?.variants).toHaveLength(1);
+    expect(view.editor.canUndo).toBe(true);
+
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.editor.doc.gridMap?.theme).toBe("clean");
+  });
+
+  it("blocks template loading & replacement for locked blocks, active policy (prop or meta), exams, and server grid specs", async () => {
+    const template = {
+      labelDe: "Labyrinth",
+      document: parseBlockProgram(programOf(go("tpl"))),
+    };
+
+    // 1. Document containing a locked block
+    const lockedSource = programOf({ ...loop("r", [go("inside")]), locked: true });
+    const lockedView = open(lockedSource);
+    await lockedView.outside({});
+    expect(lockedView.editor.canLoadTemplates).toBe(false);
+    expect(lockedView.editor.templatesRestrictedByTask).toBe(true);
+    await lockedView.do((editor) => editor.requestTemplate(template));
+    expect(lockedView.editor.pendingTemplate).toBeNull();
+    await lockedView.do((editor) => editor.replaceProgram(template));
+    expect(lockedView.writes).toBe(0);
+    expect(lockedView.source).toBe(lockedSource);
+    expect(lockedView.editor.notice).toContain("keine anderen Vorlagen");
+
+    // 2. Active policy via prop
+    const policyView = open(programOf(go("a")), { policy: { toolboxProfile: "turtle-basic" } });
+    await policyView.outside({});
+    expect(policyView.editor.canLoadTemplates).toBe(false);
+    expect(policyView.editor.templatesRestrictedByTask).toBe(true);
+    await policyView.do((editor) => editor.replaceProgram(template));
+    expect(policyView.writes).toBe(0);
+
+    // 3. Active policy via doc.meta.blocksPolicy (standalone/serverless)
+    const metaPolicyDoc: BlockProgramDocument = {
+      ...parseBlockProgram(programOf(go("a"))),
+      meta: { blocksPolicy: { toolboxProfile: "grid-sensors", maxBlocks: 10 } },
+    };
+    const metaView = open(serializeBlockProgram(metaPolicyDoc));
+    await metaView.outside({});
+    expect(metaView.editor.effectivePolicy).toEqual({
+      toolboxProfile: "grid-sensors",
+      maxBlocks: 10,
+    });
+    expect(metaView.editor.canLoadTemplates).toBe(false);
+    await metaView.do((editor) => editor.requestTemplate(template));
+    expect(metaView.editor.pendingTemplate).toBeNull();
+    expect(metaView.writes).toBe(0);
+
+    // 4. Exam mode
+    const examView = open(programOf(go("a")), { inExam: true });
+    await examView.outside({});
+    expect(examView.editor.canLoadTemplates).toBe(false);
+    await examView.do((editor) => editor.replaceProgram(template));
+    expect(examView.writes).toBe(0);
+
+    // 5. Server-graded GridWorld assignment
+    const serverGridView = open(programOf(go("a")), { hasServerGridSpec: true });
+    await serverGridView.outside({});
+    expect(serverGridView.editor.canLoadTemplates).toBe(false);
+    await serverGridView.do((editor) => editor.replaceProgram(template));
+    expect(serverGridView.writes).toBe(0);
+  });
+
+  it("disables wrap action and refuses wrap mode when neither repeat nor if_else is allowed by policy", async () => {
+    const view = open(programOf(go("a")), {
+      policy: { allowedBlocks: ["turtle_forward", "turtle_turn_right"] },
+    });
+    await view.outside({});
+    await view.do((editor) => editor.selectBlock("a"));
+    expect(view.editor.canWrapRepeat).toBe(false);
+    expect(view.editor.canWrapIfElse).toBe(false);
+    expect(view.editor.canApplyAction("wrap")).toBe(false);
+
+    // Invoking wrap action directly must not enter empty wrap mode
+    await view.do((editor) => editor.applyAction("wrap", "a"));
+    expect(view.editor.wrapIds).toEqual([]);
+    expect(view.editor.notice).toContain("Umschließen");
   });
 });

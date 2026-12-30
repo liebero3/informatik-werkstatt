@@ -308,6 +308,12 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["python", "x.json", '{"turtleAssertions": {"segments": 4}}', "turtleAssertions"],
       ["blocks", "x.json", "{}", "expectedStdout"],
       ["blocks", "x.json", '{"gridGoalRequired": false}', "expectedStdout"],
+      ["blocks", "x.json", '{"blocksPolicy": {"toolboxProfile": "turtel-basic"}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"maxBlocks": "zehn"}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"blockQuotas": {"repeat": -2}}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"allowedBlocks": ["turtle_fly"]}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"toolboxProfile": "full"}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"allowExtraBlocksToggle": true}}', "blocksPolicy"],
       ["automata", "x.json", '{"wordTests": [{"word": "a", "expected": "ja"}]}', "wordTests"],
       ["automata", "x.json", '{"referenceDoc": {"kind": "dfa"}}', "referenceDoc"],
       ["sql", "loesung.sql", "SELECT 1;", ".json"],
@@ -372,6 +378,11 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["blocks", [{ expectedStdout: "a", gridMap: maze(1) }, { gridMap: maze(2) }], "gridMap"],
       // The map in the program belongs to the learner.
       ["blocks", [{ gridGoalRequired: true }], "gridMap"],
+      [
+        "blocks",
+        [{ evaluateGridVariants: true, gridGoalRequired: false, gridMap: maze(2) }],
+        "forbidCollisions",
+      ],
       ["blocks", [{ expectedStdout: "a" }, { forbidCollisions: true }], "gridMap"],
       [
         "automata",
@@ -1189,6 +1200,143 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(await grade(student, ws.id)).toMatchObject({ passed: false, failedTests: 1 });
     });
 
+    it("M4 security: blocks tampering with studentFile.gridMap cannot bypass server hiddenSpec or leak hidden variants (#153)", async () => {
+      const serverGridMap = {
+        schema: "oide.gridworld.v1",
+        title: "Gerader Gang",
+        cols: 5,
+        rows: 3,
+        theme: "clean",
+        cells: ["#####", "#S.G#", "#####"],
+        actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+        variants: [
+          {
+            id: "secret-corner",
+            title: "SeeadlerGeheimkarte",
+            hidden: true,
+            cols: 5,
+            rows: 4,
+            cells: ["#####", "#S.##", "##G##", "#####"],
+            actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+          },
+        ],
+      };
+
+      // Starter has a tampered/easy map where goal is 1 step away
+      const easyStarter = mazeProgram(1, 1);
+      const id = await create(
+        [
+          { path: "program.blocks.json", content: easyStarter },
+          {
+            path: "grid-hidden.json",
+            content: JSON.stringify({
+              gridGoalRequired: true,
+              forbidCollisions: true,
+              evaluateGridVariants: true,
+              gridMap: serverGridMap,
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks" },
+      );
+
+      const ws = await open(student, id);
+      // WorkspaceDetail signals hasServerGridSpec without leaking hidden map contents
+      expect(ws.hasServerGridSpec).toBe(true);
+      expect(JSON.stringify(ws)).not.toContain("SeeadlerGeheimkarte");
+
+      const saveProgram = async (content: string) => {
+        const latest = (
+          await call(student, "GET", `/workspaces/${ws.id}`)
+        ).json() as WorkspaceDetail;
+        expect((await save(student, latest, "program.blocks.json", content)).statusCode).toBe(200);
+      };
+
+      // Student moves goal right next to start in program.blocks.json and sends forged overrides
+      const tampered = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1),
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [{ id: "b1", kind: "grid_move" }],
+          },
+        ],
+      });
+      await saveProgram(tampered);
+
+      const cheated = await grade(student, ws.id, {
+        gridGoalRequired: false,
+        forbidCollisions: false,
+        evaluateGridVariants: false,
+      });
+      expect(cheated.passed).toBe(false);
+      expect(cheated.tests.filter((t) => t.hidden)).toHaveLength(2);
+      expect(JSON.stringify(cheated)).not.toContain("SeeadlerGeheimkarte");
+
+      // Even 2 straight moves only solves the primary map, NOT the hidden corner map
+      const straightOnly = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1),
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "m1", kind: "grid_move" },
+              { id: "m2", kind: "grid_move" },
+            ],
+          },
+        ],
+      });
+      await saveProgram(straightOnly);
+      const halfSolved = await grade(student, ws.id);
+      expect(halfSolved.passed).toBe(false);
+      expect(halfSolved.tests.filter((t) => t.hidden).map((t) => t.passed)).toEqual([true, false]);
+      expect(JSON.stringify(halfSolved)).not.toContain("SeeadlerGeheimkarte");
+
+      // General sensor solution passes ALL server maps (primary + hidden variant)
+      const sensorSolution = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1), // student's own map is still ignored; server map decides!
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              {
+                id: "loop",
+                kind: "while_do",
+                cond: {
+                  kind: "unary",
+                  op: "not",
+                  arg: { kind: "sensor", sensor: "grid_on_goal" },
+                },
+                body: [
+                  {
+                    id: "front",
+                    kind: "if_else",
+                    cond: { kind: "sensor", sensor: "grid_front_clear" },
+                    thenBody: [{ id: "m", kind: "grid_move" }],
+                    elseBody: [{ id: "r", kind: "grid_turn_right" }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      await saveProgram(sensorSolution);
+      const solved = await grade(student, ws.id);
+      expect(solved.passed).toBe(true);
+      expect(solved.tests.filter((t) => t.hidden).map((t) => t.passed)).toEqual([true, true]);
+    }, 30_000);
+
     it.each([
       ["java", "Main.java", "class Main { public static void main(String[] a) {} }", "class Main {"],
       ["python", "main.py", "# Python starter", "print(1 / 0)"],
@@ -1377,6 +1525,182 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       const ws = await open(student, id);
       await save(student, ws, "p.blocks.json", mazeProgram(2, 0).replace('"grid"', '"turtle"'));
       expect((await grade(student, ws.id)).passed).toBe(false);
+    });
+
+    it("supports hidden grid variants with forbidCollisions without forcing gridGoalRequired", async () => {
+      const mapWithVariant = {
+        ...maze(3),
+        variants: [
+          {
+            id: "v-short",
+            title: "GeheimerKurzerGang",
+            hidden: true,
+            cols: 4,
+            rows: 1,
+            cells: ["S.G#"],
+            actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+          },
+        ],
+      };
+
+      for (const [index, spec] of [
+        { forbidCollisions: true, gridGoalRequired: false, gridMap: mapWithVariant },
+        { forbidCollisions: true, gridMap: mapWithVariant },
+      ].entries()) {
+        const id = await create(
+          [
+            { path: "p.blocks.json", content: mazeProgram(3, 1) },
+            { path: "x.json", content: JSON.stringify(spec), mode: "hidden" },
+          ],
+          { moduleKind: "blocks", slug: `kl6-blocks/grid-nocoll-${index}` },
+        );
+        const ws = await open(student, id);
+        // 1 step forward: does not reach goal on either map, but never collides -> PASSES!
+        expect((await grade(student, ws.id)).passed).toBe(true);
+        // 3 steps forward: collides with wall on the shorter hidden variant -> FAILS!
+        await save(student, ws, "p.blocks.json", mazeProgram(3, 3));
+        const crashed = await grade(student, ws.id);
+        expect(crashed.passed).toBe(false);
+        expect(JSON.stringify(crashed)).not.toContain("GeheimerKurzerGang");
+      }
+    });
+
+    it("respects explicit evaluateGridVariants: false even when gridMap defines variants", async () => {
+      const mapWithFailingVariant = {
+        ...maze(1),
+        variants: [
+          {
+            id: "v-long",
+            title: "LangerGeheimGang",
+            hidden: true,
+            cols: 4,
+            rows: 1,
+            cells: ["S..G"],
+            actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+          },
+        ],
+      };
+
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: mazeProgram(1, 1) },
+          {
+            path: "x.json",
+            content: JSON.stringify({
+              gridMap: mapWithFailingVariant,
+              gridGoalRequired: true,
+              evaluateGridVariants: false,
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks", slug: "kl6-blocks/grid-variants-disabled" },
+      );
+
+      const ws = await open(student, id);
+      const res = await grade(student, ws.id);
+      expect(res.passed).toBe(true);
+      expect(res.tests.filter((t) => t.hidden)).toHaveLength(1);
+    });
+
+    it("redacts hidden blocksPolicy alongside other expectations and never weakens assignment blocksPolicy", async () => {
+      const twoMovesAndSay = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "turtle",
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "m1", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+              { id: "m2", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+              { id: "s1", kind: "say", text: { kind: "string", value: "ok" } },
+            ],
+          },
+        ],
+      });
+
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: twoMovesAndSay },
+          {
+            path: "hidden-policy.json",
+            content: JSON.stringify({
+              expectedStdout: "ok",
+              blocksPolicy: { blockQuotas: { turtle_forward: 1 }, maxBlocks: 10 },
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks" },
+      );
+
+      // Attach a stricter assignment-level blocksPolicy (maxBlocks: 2) in config_json
+      backend.dbManager.writeTx((db) => {
+        const row = db
+          .prepare("SELECT config_json FROM assignments WHERE id = ?")
+          .get(Number(id)) as { config_json: string };
+        const cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+        cfg["blocksPolicy"] = { maxBlocks: 2 };
+        db.prepare("UPDATE assignments SET config_json = ? WHERE id = ?").run(
+          JSON.stringify(cfg),
+          Number(id),
+        );
+      });
+
+      const ws = await open(student, id);
+      const res = await grade(student, ws.id);
+      expect(res.passed).toBe(false);
+      // Visible assignment policy (maxBlocks: 2) still failed and was NOT weakened by hidden maxBlocks: 10
+      const visiblePolicyTest = res.tests.find(
+        (t) => !t.hidden && t.name.includes("Werkzeugkasten"),
+      );
+      expect(visiblePolicyTest?.passed).toBe(false);
+      expect(visiblePolicyTest?.message).toContain("3 von maximal 2");
+      // Hidden policy test failed AND is redacted (never leaks quota or hidden block kind!)
+      const hiddenTests = res.tests.filter((t) => t.hidden);
+      expect(hiddenTests).toHaveLength(2);
+      expect(hiddenTests.filter((t) => !t.passed)).toHaveLength(1);
+      expect(JSON.stringify(res)).not.toContain("Kontingent");
+      expect(JSON.stringify(res)).not.toContain("Gehe vor");
+      expect(JSON.stringify(res)).not.toContain("turtle_forward");
+    });
+
+    it("omits stdout when grading against a hidden server gridMap so sensors cannot probe the layout", async () => {
+      const probingProgram = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1),
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "s1", kind: "say", text: { kind: "sensor", sensor: "grid_front_clear" } },
+              { id: "m1", kind: "grid_move" },
+              { id: "s2", kind: "say", text: { kind: "sensor", sensor: "grid_on_goal" } },
+            ],
+          },
+        ],
+      });
+
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: probingProgram },
+          {
+            path: "hidden-map.json",
+            content: JSON.stringify({ gridMap: maze(2), gridGoalRequired: true }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks", slug: "kl6-blocks/grid-no-stdout-leak" },
+      );
+
+      const ws = await open(student, id);
+      const res = await grade(student, ws.id);
+      expect(res.passed).toBe(false);
+      expect(res).not.toHaveProperty("stdout");
+      expect(JSON.stringify(res)).not.toContain('"stdout"');
     });
 
     it.each([
