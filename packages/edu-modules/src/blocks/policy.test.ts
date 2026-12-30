@@ -18,6 +18,7 @@ import {
   isKnownToolboxProfile,
   normalizeBlocksPolicy,
   resolveBlocksPolicy,
+  validateBlocksPolicyConfig,
   type BlocksPolicyConfig,
 } from "./policy.js";
 
@@ -289,5 +290,112 @@ describe("Kl. 6 Blocks isomorphic policy engine (#152)", () => {
       allowProcedures: "simple",
       blockQuotas: { grid_move: 3, repeat: 1 },
     });
+  });
+
+  it("strictly validates blocksPolicy fail-closed (rejecting typos, bad types, unknown blocks/ops, no-op policies)", () => {
+    expect(validateBlocksPolicyConfig({ toolboxProfile: "turtel-basic" }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ maxBlocks: "zehn" }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ maxBlocks: 0 }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ blockQuotas: { repeat: -2 } }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ blockQuotas: { unknown_block: 2 } }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ blockQuotas: {} }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ allowedBlocks: ["turtle_fly"] }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ allowedOperators: ["xor"] }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ allowVariables: "false" }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ allowProcedures: "recursive" }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ unknownKey: true }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({}).ok).toBe(false);
+
+    // Unknown keys can be ignored when explicitly requested (e.g. non-strict read), but invalid values still fail
+    expect(
+      validateBlocksPolicyConfig({ maxBlocks: 5, extra: 1 }, { allowUnknownKeys: true }),
+    ).toEqual({ ok: true, policy: { maxBlocks: 5 } });
+    expect(
+      validateBlocksPolicyConfig({ maxBlocks: "zehn", extra: 1 }, { allowUnknownKeys: true }).ok,
+    ).toBe(false);
+
+    // No-op policies are valid objects in oide.yaml but NOT active restrictions
+    expect(isBlocksPolicyActive({ toolboxProfile: "full" })).toBe(false);
+    expect(isBlocksPolicyActive({ allowExtraBlocksToggle: true })).toBe(false);
+    expect(isBlocksPolicyActive({ allowVariables: true, allowProcedures: "params" })).toBe(false);
+    expect(isBlocksPolicyActive({ allowVariables: false })).toBe(true);
+    expect(isBlocksPolicyActive({ allowProcedures: "none" })).toBe(true);
+  });
+
+  it("checks expressions in canInsertBlockUnderPolicy and adapts grid while_do default when 'not' is disallowed", () => {
+    const doc = docOf("turtle", []);
+
+    // Duplicating/inserting a block whose expression reads a variable fails when allowVariables is false
+    const varExprBlock: BlockNode = {
+      id: "f-var",
+      kind: "turtle_forward",
+      steps: { kind: "var", name: "strecke" },
+    };
+    const noVarCheck = canInsertBlockUnderPolicy(doc, varExprBlock, {
+      toolboxProfile: "turtle-basic",
+    });
+    expect(noVarCheck.allowed).toBe(false);
+    if (!noVarCheck.allowed) {
+      expect(noVarCheck.reasonDe).toContain("Variablen");
+    }
+
+    // Duplicating/inserting a block whose expression uses a disallowed operator fails
+    const opExprBlock: BlockNode = {
+      id: "f-op",
+      kind: "turtle_forward",
+      steps: {
+        kind: "binary",
+        op: "*",
+        left: { kind: "number", value: 10 },
+        right: { kind: "number", value: 5 },
+      },
+    };
+    const noOpCheck = canInsertBlockUnderPolicy(doc, opExprBlock, {
+      toolboxProfile: "turtle-basic",
+      allowedOperators: ["+"],
+    });
+    expect(noOpCheck.allowed).toBe(false);
+    if (!noOpCheck.allowed) {
+      expect(noOpCheck.reasonDe).toContain("Operator");
+    }
+
+    // Grid while_do adapts default condition to grid_front_clear when 'not' is disallowed
+    const gridDoc = docOf("grid", []);
+    const gridItems = getPaletteItems("grid");
+    const noNotPolicy: BlocksPolicyConfig = {
+      toolboxProfile: "grid-sensors",
+      allowedOperators: [],
+    };
+    const adaptedEntries = filterPaletteItemsByPolicy(gridItems, gridDoc, noNotPolicy);
+    const adaptedWhile = adaptedEntries.find((e) => e.item.block.kind === "while_do");
+    expect(adaptedWhile).toBeDefined();
+    expect(adaptedWhile?.disabled).toBe(false);
+    expect(adaptedWhile?.item.block.kind).toBe("while_do");
+    if (adaptedWhile?.item.block.kind === "while_do") {
+      expect(adaptedWhile.item.block.cond).toEqual({
+        kind: "sensor",
+        sensor: "grid_front_clear",
+      });
+      // Inserting the adapted while_do MUST satisfy both canInsertBlockUnderPolicy and evaluateBlocksPolicy
+      expect(canInsertBlockUnderPolicy(gridDoc, adaptedWhile.item.block, noNotPolicy).allowed).toBe(
+        true,
+      );
+      expect(evaluateBlocksPolicy(docOf("grid", [adaptedWhile.item.block]), noNotPolicy).passed).toBe(
+        true,
+      );
+    }
+
+    // When 'not' IS allowed (grid-sensors default), while_do keeps its not(grid_on_goal) default
+    const defaultEntries = filterPaletteItemsByPolicy(gridItems, gridDoc, {
+      toolboxProfile: "grid-sensors",
+    });
+    const defaultWhile = defaultEntries.find((e) => e.item.block.kind === "while_do");
+    if (defaultWhile?.item.block.kind === "while_do") {
+      expect(defaultWhile.item.block.cond).toEqual({
+        kind: "unary",
+        op: "not",
+        arg: { kind: "sensor", sensor: "grid_on_goal" },
+      });
+    }
   });
 });

@@ -65,7 +65,12 @@ const pane = {
 
 function open(
   source: string,
-  extraOptions?: { readonly policy?: BlocksPolicyConfig; readonly extraBlocksUnlocked?: boolean },
+  extraOptions?: {
+    readonly policy?: BlocksPolicyConfig;
+    readonly extraBlocksUnlocked?: boolean;
+    readonly inExam?: boolean;
+    readonly hasServerGridSpec?: boolean;
+  },
 ) {
   const root = { childNodes: [], firstChild: null };
   let props = {
@@ -74,6 +79,10 @@ function open(
     ...(extraOptions?.policy !== undefined ? { policy: extraOptions.policy } : {}),
     ...(extraOptions?.extraBlocksUnlocked !== undefined
       ? { extraBlocksUnlocked: extraOptions.extraBlocksUnlocked }
+      : {}),
+    ...(extraOptions?.inExam !== undefined ? { inExam: extraOptions.inExam } : {}),
+    ...(extraOptions?.hasServerGridSpec !== undefined
+      ? { hasServerGridSpec: extraOptions.hasServerGridSpec }
       : {}),
   };
   let writes = 0;
@@ -762,5 +771,79 @@ describe("an edit that leaves the program as it is", () => {
 
     await view.do((editor) => editor.travelHistory("undo", false));
     expect(view.editor.doc.gridMap?.theme).toBe("clean");
+  });
+
+  it("blocks template loading & replacement for locked blocks, active policy (prop or meta), exams, and server grid specs", async () => {
+    const template = {
+      labelDe: "Labyrinth",
+      document: parseBlockProgram(programOf(go("tpl"))),
+    };
+
+    // 1. Document containing a locked block
+    const lockedSource = programOf({ ...loop("r", [go("inside")]), locked: true });
+    const lockedView = open(lockedSource);
+    await lockedView.outside({});
+    expect(lockedView.editor.canLoadTemplates).toBe(false);
+    expect(lockedView.editor.templatesRestrictedByTask).toBe(true);
+    await lockedView.do((editor) => editor.requestTemplate(template));
+    expect(lockedView.editor.pendingTemplate).toBeNull();
+    await lockedView.do((editor) => editor.replaceProgram(template));
+    expect(lockedView.writes).toBe(0);
+    expect(lockedView.source).toBe(lockedSource);
+    expect(lockedView.editor.notice).toContain("keine anderen Vorlagen");
+
+    // 2. Active policy via prop
+    const policyView = open(programOf(go("a")), { policy: { toolboxProfile: "turtle-basic" } });
+    await policyView.outside({});
+    expect(policyView.editor.canLoadTemplates).toBe(false);
+    expect(policyView.editor.templatesRestrictedByTask).toBe(true);
+    await policyView.do((editor) => editor.replaceProgram(template));
+    expect(policyView.writes).toBe(0);
+
+    // 3. Active policy via doc.meta.blocksPolicy (standalone/serverless)
+    const metaPolicyDoc: BlockProgramDocument = {
+      ...parseBlockProgram(programOf(go("a"))),
+      meta: { blocksPolicy: { toolboxProfile: "grid-sensors", maxBlocks: 10 } },
+    };
+    const metaView = open(serializeBlockProgram(metaPolicyDoc));
+    await metaView.outside({});
+    expect(metaView.editor.effectivePolicy).toEqual({
+      toolboxProfile: "grid-sensors",
+      maxBlocks: 10,
+    });
+    expect(metaView.editor.canLoadTemplates).toBe(false);
+    await metaView.do((editor) => editor.requestTemplate(template));
+    expect(metaView.editor.pendingTemplate).toBeNull();
+    expect(metaView.writes).toBe(0);
+
+    // 4. Exam mode
+    const examView = open(programOf(go("a")), { inExam: true });
+    await examView.outside({});
+    expect(examView.editor.canLoadTemplates).toBe(false);
+    await examView.do((editor) => editor.replaceProgram(template));
+    expect(examView.writes).toBe(0);
+
+    // 5. Server-graded GridWorld assignment
+    const serverGridView = open(programOf(go("a")), { hasServerGridSpec: true });
+    await serverGridView.outside({});
+    expect(serverGridView.editor.canLoadTemplates).toBe(false);
+    await serverGridView.do((editor) => editor.replaceProgram(template));
+    expect(serverGridView.writes).toBe(0);
+  });
+
+  it("disables wrap action and refuses wrap mode when neither repeat nor if_else is allowed by policy", async () => {
+    const view = open(programOf(go("a")), {
+      policy: { allowedBlocks: ["turtle_forward", "turtle_turn"] },
+    });
+    await view.outside({});
+    await view.do((editor) => editor.selectBlock("a"));
+    expect(view.editor.canWrapRepeat).toBe(false);
+    expect(view.editor.canWrapIfElse).toBe(false);
+    expect(view.editor.canApplyAction("wrap")).toBe(false);
+
+    // Invoking wrap action directly must not enter empty wrap mode
+    await view.do((editor) => editor.applyAction("wrap", "a"));
+    expect(view.editor.wrapIds).toEqual([]);
+    expect(view.editor.notice).toContain("Umschließen");
   });
 });

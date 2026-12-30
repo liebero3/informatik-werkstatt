@@ -14,6 +14,7 @@ import {
   type CourseSyncResponse,
   type CourseSyncTask,
 } from "@oide/contracts";
+import { validateBlocksPolicyConfig } from "@oide/edu-modules/blocks/core";
 import type { AgentKeyContext } from "../agent/agent-auth.js";
 import { sha256Hex } from "../auth/session-service.js";
 import type { DatabaseManager } from "../db/database-manager.js";
@@ -112,6 +113,18 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
         message: `Diese Dateien gehören nicht in die Hände von Lernenden oder kommen doppelt vor: ${refused.join(", ")}. Musterlösungen und Beispiele für Fehlvorstellungen bleiben auf deinem Rechner. Ist deine Version von „oide“ aktuell?`,
       },
     ]);
+  }
+  if (manifest.runtime?.blocks !== undefined) {
+    const validatedBlocks = validateBlocksPolicyConfig(manifest.runtime.blocks);
+    if (!validatedBlocks.ok) {
+      throw new CourseSyncError(400, "invalid_blocks_policy", "", [
+        {
+          slug: manifest.slug,
+          code: "invalid_blocks_policy",
+          message: validatedBlocks.reasonDe,
+        },
+      ]);
+    }
   }
   return {
     title: manifest.title.trim(),

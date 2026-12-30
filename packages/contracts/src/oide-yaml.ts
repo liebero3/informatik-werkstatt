@@ -1,9 +1,12 @@
 import { Type, type Static } from "typebox";
 import {
+  BLOCKS_TOOLBOX_PROFILES,
   BlocksProcedureModeSchema,
   BlocksRuntimeConfigSchema,
+  BlocksToolboxProfileSchema,
   type BlocksProcedureMode,
   type BlocksRuntimeConfig,
+  type BlocksToolboxProfile,
 } from "./blocks-runtime.js";
 import {
   CanonicalSlugSchema,
@@ -13,10 +16,13 @@ import {
 import { TaskHintsSchema } from "./task-hints.js";
 
 export {
+  BLOCKS_TOOLBOX_PROFILES,
   BlocksProcedureModeSchema,
   BlocksRuntimeConfigSchema,
+  BlocksToolboxProfileSchema,
   type BlocksProcedureMode,
   type BlocksRuntimeConfig,
+  type BlocksToolboxProfile,
 };
 
 /**

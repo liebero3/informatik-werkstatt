@@ -11,6 +11,7 @@ import {
   parseBlockProgram,
   runBlocksProgram,
   validateBlockProgram,
+  validateBlocksPolicyConfig,
 } from "@oide/edu-modules/blocks/core";
 import { parsePython, PythonSyntaxError, runPython } from "@oide/edu-modules/python";
 import { parseStruktogrammDocument } from "@oide/edu-modules/struktogramm/doc";
@@ -444,13 +445,15 @@ function checkBlocksSolution(
   solution: readonly TaskSourceFile[],
 ): VerifyDiagnostic[] {
   const blocksPolicy = contents.manifest.runtime?.blocks;
+  const blocksPolicyValid =
+    blocksPolicy !== undefined && validateBlocksPolicyConfig(blocksPolicy).ok;
   return solution.flatMap((file) => {
     if (!validateBlockProgram(file.content).valid) {
       return []; // Already reported by the document check.
     }
     const diagnostics: VerifyDiagnostic[] = [];
     const doc = parseBlockProgram(file.content);
-    if (blocksPolicy !== undefined) {
+    if (blocksPolicy !== undefined && blocksPolicyValid) {
       const policyResult = evaluateBlocksPolicy(doc, blocksPolicy);
       if (blocksPolicy.maxBlocks !== undefined && policyResult.blockCount > blocksPolicy.maxBlocks) {
         diagnostics.push(

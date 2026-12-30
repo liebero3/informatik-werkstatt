@@ -30,16 +30,13 @@ import {
 } from "./grid-variants.js";
 import { getPaletteItems } from "./palette-items.js";
 import {
-  canInsertBlockUnderPolicy,
   evaluateBlocksPolicy,
   filterPaletteItemsByPolicy,
   getAllowedConditionOperators,
   isBlocksPolicyActive,
-  normalizeBlocksPolicy,
   type BlocksPolicyConfig,
 } from "./policy.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
-import { openBlockProgram } from "./program-source.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
 import { DEFAULT_GRID_MAP, runBlocksProgram } from "./vm.js";
@@ -280,37 +277,36 @@ function BlocksEditor({
   const leaveTimeTravel = useCallback(() => setScrubStep(null), []);
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
 
-  const metaPolicyFromSource = useMemo<BlocksPolicyConfig | undefined>(() => {
-    if (blocksPolicy !== undefined) {
-      return undefined;
-    }
-    const parsed = openBlockProgram(source);
-    return parsed.status === "ready"
-      ? normalizeBlocksPolicy(parsed.doc.meta?.blocksPolicy)
-      : undefined;
-  }, [blocksPolicy, source]);
-  const activePolicy = blocksPolicy ?? metaPolicyFromSource;
-  const canToggleExtraBlocks =
-    !readOnly && !inExam && activePolicy?.allowExtraBlocksToggle === true;
+  const editor = useBlockEditor({
+    source,
+    readOnly,
+    policy: blocksPolicy,
+    extraBlocksUnlocked,
+    inExam,
+    hasServerGridSpec,
+    isModalOpen: levelEditorOpen,
+    onChange,
+    onInteract: leaveTimeTravel,
+    onOpenPalette: openPalette,
+  });
+  const {
+    opened,
+    doc,
+    canEdit,
+    effectivePolicy: activePolicy,
+    canToggleExtraBlocks,
+    extraUnlockedActive,
+    canWrapRepeat,
+    canWrapIfElse,
+    selectedBlock,
+    revealBlock,
+  } = editor;
 
   useEffect(() => {
     if (!canToggleExtraBlocks && extraBlocksUnlocked) {
       setExtraBlocksUnlocked(false);
     }
   }, [canToggleExtraBlocks, extraBlocksUnlocked]);
-
-  const extraUnlockedActive = canToggleExtraBlocks && extraBlocksUnlocked;
-  const editor = useBlockEditor({
-    source,
-    readOnly,
-    policy: activePolicy,
-    extraBlocksUnlocked: extraUnlockedActive,
-    isModalOpen: levelEditorOpen,
-    onChange,
-    onInteract: leaveTimeTravel,
-    onOpenPalette: openPalette,
-  });
-  const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
 
   const policyActive = isBlocksPolicyActive(activePolicy);
   const policyEval = useMemo(
@@ -342,26 +338,6 @@ function BlocksEditor({
       }),
     [activePolicy, extraUnlockedActive],
   );
-
-  const canWrapRepeat = useMemo(() => {
-    const wrapper = basePaletteItems.find((item) => item.block.kind === "repeat")?.block;
-    return (
-      wrapper !== undefined &&
-      canInsertBlockUnderPolicy(doc, wrapper, activePolicy, {
-        extraBlocksUnlocked: extraUnlockedActive,
-      }).allowed
-    );
-  }, [activePolicy, basePaletteItems, doc, extraUnlockedActive]);
-
-  const canWrapIfElse = useMemo(() => {
-    const wrapper = basePaletteItems.find((item) => item.block.kind === "if_else")?.block;
-    return (
-      wrapper !== undefined &&
-      canInsertBlockUnderPolicy(doc, wrapper, activePolicy, {
-        extraBlocksUnlocked: extraUnlockedActive,
-      }).allowed
-    );
-  }, [activePolicy, basePaletteItems, doc, extraUnlockedActive]);
 
   // GridWorld direct level editor (M4 security guard: hidden in exams or server-graded grid tasks)
   const canEditGridLevel =
@@ -591,26 +567,28 @@ function BlocksEditor({
             Auf allen Karten testen
           </button>
         ) : null}
-        <select
-          aria-label="Block-Vorlage auswählen"
-          class="oide-select oide-toolbar-select"
-          disabled={!canEdit}
-          value={presetId}
-          onChange={(e) => {
-            const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
-            e.currentTarget.value = presetId; // names the loaded template, not the wish
-            if (preset !== undefined) {
-              editor.requestTemplate(preset);
-            }
-          }}
-        >
-          <option value="">Vorlage laden…</option>
-          {BLOCKS_PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.labelDe}
-            </option>
-          ))}
-        </select>
+        {!editor.templatesRestrictedByTask ? (
+          <select
+            aria-label="Block-Vorlage auswählen"
+            class="oide-select oide-toolbar-select"
+            disabled={!editor.canLoadTemplates}
+            value={presetId}
+            onChange={(e) => {
+              const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
+              e.currentTarget.value = presetId; // names the loaded template, not the wish
+              if (preset !== undefined) {
+                editor.requestTemplate(preset);
+              }
+            }}
+          >
+            <option value="">Vorlage laden…</option>
+            {BLOCKS_PRESETS.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.labelDe}
+              </option>
+            ))}
+          </select>
+        ) : null}
         {canEdit ? (
           <HistoryButtons
             canUndo={editor.canUndo}

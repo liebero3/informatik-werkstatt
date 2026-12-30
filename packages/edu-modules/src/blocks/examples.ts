@@ -198,11 +198,6 @@ const CORRIDOR_DOC: BlockProgramDocument = {
   gridMap: CORRIDOR_GRID_MAP,
   meta: {
     title: "Roboter-Parcours (Mehrere Karten)",
-    blocksPolicy: {
-      toolboxProfile: "grid-sensors",
-      maxBlocks: 10,
-      allowExtraBlocksToggle: true,
-    },
   },
   fibers: [
     {

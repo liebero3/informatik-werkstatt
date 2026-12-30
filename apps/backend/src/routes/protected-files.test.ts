@@ -308,6 +308,12 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["python", "x.json", '{"turtleAssertions": {"segments": 4}}', "turtleAssertions"],
       ["blocks", "x.json", "{}", "expectedStdout"],
       ["blocks", "x.json", '{"gridGoalRequired": false}', "expectedStdout"],
+      ["blocks", "x.json", '{"blocksPolicy": {"toolboxProfile": "turtel-basic"}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"maxBlocks": "zehn"}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"blockQuotas": {"repeat": -2}}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"allowedBlocks": ["turtle_fly"]}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"toolboxProfile": "full"}}', "blocksPolicy"],
+      ["blocks", "x.json", '{"blocksPolicy": {"allowExtraBlocksToggle": true}}', "blocksPolicy"],
       ["automata", "x.json", '{"wordTests": [{"word": "a", "expected": "ja"}]}', "wordTests"],
       ["automata", "x.json", '{"referenceDoc": {"kind": "dfa"}}', "referenceDoc"],
       ["sql", "loesung.sql", "SELECT 1;", ".json"],
@@ -372,6 +378,11 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       ["blocks", [{ expectedStdout: "a", gridMap: maze(1) }, { gridMap: maze(2) }], "gridMap"],
       // The map in the program belongs to the learner.
       ["blocks", [{ gridGoalRequired: true }], "gridMap"],
+      [
+        "blocks",
+        [{ evaluateGridVariants: true, gridGoalRequired: false, gridMap: maze(2) }],
+        "forbidCollisions",
+      ],
       ["blocks", [{ expectedStdout: "a" }, { forbidCollisions: true }], "gridMap"],
       [
         "automata",
@@ -1514,6 +1525,106 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       const ws = await open(student, id);
       await save(student, ws, "p.blocks.json", mazeProgram(2, 0).replace('"grid"', '"turtle"'));
       expect((await grade(student, ws.id)).passed).toBe(false);
+    });
+
+    it("supports hidden grid variants with forbidCollisions without forcing gridGoalRequired", async () => {
+      const mapWithVariant = {
+        ...maze(3),
+        variants: [
+          {
+            id: "v-short",
+            title: "GeheimerKurzerGang",
+            hidden: true,
+            cols: 4,
+            rows: 1,
+            cells: ["S.G#"],
+            actors: [{ id: "bot", x: 0, y: 0, dir: "east", skin: "robot" }],
+          },
+        ],
+      };
+
+      for (const [index, spec] of [
+        { forbidCollisions: true, gridGoalRequired: false, gridMap: mapWithVariant },
+        { forbidCollisions: true, gridMap: mapWithVariant },
+      ].entries()) {
+        const id = await create(
+          [
+            { path: "p.blocks.json", content: mazeProgram(3, 1) },
+            { path: "x.json", content: JSON.stringify(spec), mode: "hidden" },
+          ],
+          { moduleKind: "blocks", slug: `kl6-blocks/grid-nocoll-${index}` },
+        );
+        const ws = await open(student, id);
+        // 1 step forward: does not reach goal on either map, but never collides -> PASSES!
+        expect((await grade(student, ws.id)).passed).toBe(true);
+        // 3 steps forward: collides with wall on the shorter hidden variant -> FAILS!
+        await save(student, ws, "p.blocks.json", mazeProgram(3, 3));
+        const crashed = await grade(student, ws.id);
+        expect(crashed.passed).toBe(false);
+        expect(JSON.stringify(crashed)).not.toContain("GeheimerKurzerGang");
+      }
+    });
+
+    it("redacts hidden blocksPolicy alongside other expectations and never weakens assignment blocksPolicy", async () => {
+      const twoMovesAndSay = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "turtle",
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "m1", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+              { id: "m2", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+              { id: "s1", kind: "say", text: { kind: "string", value: "ok" } },
+            ],
+          },
+        ],
+      });
+
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: twoMovesAndSay },
+          {
+            path: "hidden-policy.json",
+            content: JSON.stringify({
+              expectedStdout: "ok",
+              blocksPolicy: { blockQuotas: { turtle_forward: 1 }, maxBlocks: 10 },
+            }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks" },
+      );
+
+      // Attach a stricter assignment-level blocksPolicy (maxBlocks: 2) in config_json
+      backend.dbManager.writeTx((db) => {
+        const row = db
+          .prepare("SELECT config_json FROM assignments WHERE id = ?")
+          .get(Number(id)) as { config_json: string };
+        const cfg = JSON.parse(row.config_json) as Record<string, unknown>;
+        cfg["blocksPolicy"] = { maxBlocks: 2 };
+        db.prepare("UPDATE assignments SET config_json = ? WHERE id = ?").run(
+          JSON.stringify(cfg),
+          Number(id),
+        );
+      });
+
+      const ws = await open(student, id);
+      const res = await grade(student, ws.id);
+      expect(res.passed).toBe(false);
+      // Visible assignment policy (maxBlocks: 2) still failed and was NOT weakened by hidden maxBlocks: 10
+      const visiblePolicyTest = res.tests.find(
+        (t) => !t.hidden && t.name.includes("Werkzeugkasten"),
+      );
+      expect(visiblePolicyTest?.passed).toBe(false);
+      expect(visiblePolicyTest?.message).toContain("3 von maximal 2");
+      // Hidden policy test failed AND is redacted (never leaks quota or hidden block kind!)
+      const hiddenTests = res.tests.filter((t) => t.hidden);
+      expect(hiddenTests).toHaveLength(2);
+      expect(hiddenTests.filter((t) => !t.passed)).toHaveLength(1);
+      expect(JSON.stringify(res)).not.toContain("Kontingent");
+      expect(JSON.stringify(res)).not.toContain("Gehe vorwärts");
     });
 
     it.each([

@@ -717,21 +717,25 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
   ];
 
   const hidden = request.hiddenExpectations === true;
-  const hasOtherExpectations =
-    request.turtleAssertions !== undefined ||
-    request.gridGoalRequired === true ||
-    request.forbidCollisions === true ||
-    request.evaluateGridVariants === true ||
-    request.expectedStdout !== undefined;
 
   if (request.blocksPolicy !== undefined) {
     const policyEval = evaluateBlocksPolicy(document, request.blocksPolicy);
     rawTests.push({
       name: "Aufgaben-Werkzeugkasten (Baustein-Regeln)",
-      hidden: hidden && !hasOtherExpectations,
+      hidden: false,
       passed: policyEval.passed,
       status: policyEval.passed ? "passed" : "failed",
       ...(policyEval.passed ? {} : { message: policyEval.messagesDe.join(" ") }),
+    });
+  }
+
+  if (request.hiddenBlocksPolicy !== undefined) {
+    const hiddenPolicyEval = evaluateBlocksPolicy(document, request.hiddenBlocksPolicy);
+    rawTests.push({
+      name: "Versteckter Werkzeugkasten-Test",
+      hidden: true,
+      passed: hiddenPolicyEval.passed,
+      status: hiddenPolicyEval.passed ? "passed" : "failed",
     });
   }
 
@@ -750,9 +754,12 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
   }
 
   if (request.evaluateGridVariants === true) {
+    const requireGoal =
+      request.gridGoalRequired === true ||
+      (request.gridGoalRequired !== false && request.forbidCollisions !== true);
     const variantReport = evaluateGridVariants(document, {
       includeHidden: true,
-      requireGoal: request.gridGoalRequired !== false,
+      requireGoal,
       forbidCollisions: request.forbidCollisions === true,
       ...(request.maxSteps !== undefined ? { maxSteps: request.maxSteps } : {}),
       ...(request.pressedKeys !== undefined ? { pressedKeys: request.pressedKeys } : {}),

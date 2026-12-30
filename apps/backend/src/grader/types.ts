@@ -94,8 +94,10 @@ export interface BlocksGradeRequest {
   readonly gridMap?: Record<string, unknown>;
   /** Evaluates the primary `gridMap` and all `gridMap.variants` (redacting `hidden: true` maps). */
   readonly evaluateGridVariants?: boolean;
-  /** Server-side toolbox/quota/maxBlocks policy enforced in the grader worker (#152). */
+  /** Visible task toolbox/quota/maxBlocks policy from `runtime.blocks` (`hidden: false`). */
   readonly blocksPolicy?: BlocksPolicyConfig;
+  /** Hidden test toolbox/quota/maxBlocks policy from server `hiddenSpec` (`hidden: true`, redacted). */
+  readonly hiddenBlocksPolicy?: BlocksPolicyConfig;
   /** Expectations come from a hidden test: only report whether they are met. */
   readonly hiddenExpectations?: boolean;
 }
@@ -213,7 +215,7 @@ export function usesHiddenTests(request: UnifiedGradeRequest): boolean {
     case "python":
       return (request.hiddenAssertions?.length ?? 0) > 0;
     case "blocks": {
-      if (request.hiddenExpectations === true) {
+      if (request.hiddenExpectations === true || request.hiddenBlocksPolicy !== undefined) {
         return true;
       }
       const variants = (request.gridMap as { readonly variants?: readonly unknown[] } | undefined)

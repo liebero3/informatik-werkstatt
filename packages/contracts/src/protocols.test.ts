@@ -379,6 +379,17 @@ describe("@oide/contracts oide-yaml", () => {
         module: "blocks",
         runtime: {
           blocks: {
+            toolboxProfile: "turtel-basic",
+          },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      Value.Check(OideTaskYamlV1Schema, {
+        ...baseTask,
+        module: "blocks",
+        runtime: {
+          blocks: {
             blockQuotas: { grid_move: -1 },
           },
         },

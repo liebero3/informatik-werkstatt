@@ -1,6 +1,28 @@
 import { Type, type Static } from "typebox";
 
 /**
+ * Supported named toolbox profiles for Kl. 6 Blocks tasks (`runtime.blocks.toolboxProfile`).
+ */
+export const BLOCKS_TOOLBOX_PROFILES = [
+  "turtle-basic",
+  "turtle-loops",
+  "turtle-vars",
+  "grid-basic",
+  "grid-sensors",
+  "full",
+] as const;
+
+export const BlocksToolboxProfileSchema = Type.Union([
+  Type.Literal("turtle-basic"),
+  Type.Literal("turtle-loops"),
+  Type.Literal("turtle-vars"),
+  Type.Literal("grid-basic"),
+  Type.Literal("grid-sensors"),
+  Type.Literal("full"),
+]);
+export type BlocksToolboxProfile = Static<typeof BlocksToolboxProfileSchema>;
+
+/**
  * Allowed procedure complexity in Kl. 6 Blocks tasks (`runtime.blocks.allowProcedures`).
  */
 export const BlocksProcedureModeSchema = Type.Union([
@@ -17,7 +39,7 @@ export type BlocksProcedureMode = Static<typeof BlocksProcedureModeSchema>;
  */
 export const BlocksRuntimeConfigSchema = Type.Object(
   {
-    toolboxProfile: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+    toolboxProfile: Type.Optional(BlocksToolboxProfileSchema),
     maxBlocks: Type.Optional(Type.Integer({ minimum: 1, maximum: 512 })),
     allowedBlocks: Type.Optional(
       Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 64 }),

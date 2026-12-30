@@ -6,6 +6,7 @@ import {
   type OideCourseYamlV1,
   type OideTaskYamlV1,
 } from "@oide/contracts/oide-yaml";
+import { validateBlocksPolicyConfig } from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine";
 import { checkSqlSeed, checkTaskContents, type TaskSourceFile } from "./solution-checks.js";
 import {
@@ -256,6 +257,14 @@ export function verifyTaskDir(
           manifestName,
         ),
       );
+    }
+    if (runtime?.blocks !== undefined) {
+      const validatedBlocks = validateBlocksPolicyConfig(runtime.blocks);
+      if (!validatedBlocks.ok) {
+        diagnostics.push(
+          error("BLOCKS_POLICY_INVALID", validatedBlocks.reasonDe, manifestName),
+        );
+      }
     }
   }
 

@@ -741,6 +741,133 @@ while name != "Uhu0":
     });
   });
 
+  it("Blocks AST-VM: respects forbidCollisions without requireGoal on multi-map variants (Finding 1)", async () => {
+    const mapWithVariants = {
+      schema: "oide.gridworld.v1",
+      title: "Gang A",
+      cols: 6,
+      rows: 3,
+      theme: "clean",
+      cells: ["######", "#S..G#", "######"],
+      actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+      variants: [
+        {
+          id: "v-short",
+          title: "Gang B",
+          hidden: true,
+          cols: 5,
+          rows: 3,
+          cells: ["#####", "#S.G#", "#####"],
+          actors: [{ id: "bot", x: 1, y: 1, dir: "east", skin: "robot" }],
+        },
+      ],
+    };
+    const oneStepDoc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [{ id: "m1", kind: "grid_move" }] }],
+    });
+    const crashDoc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "grid",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "m1", kind: "grid_move" },
+            { id: "m2", kind: "grid_move" },
+            { id: "m3", kind: "grid_move" },
+          ],
+        },
+      ],
+    });
+
+    // Explicit gridGoalRequired: false + forbidCollisions: true -> 1 step passes without reaching goal
+    const passExplicitFalse = await grader.grade({
+      engine: "blocks",
+      document: oneStepDoc,
+      gridMap: mapWithVariants,
+      gridGoalRequired: false,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(passExplicitFalse.ok).toBe(true);
+    expect(passExplicitFalse.passed).toBe(true);
+
+    // Omitted gridGoalRequired + forbidCollisions: true -> 1 step also passes without reaching goal
+    const passOmittedGoal = await grader.grade({
+      engine: "blocks",
+      document: oneStepDoc,
+      gridMap: mapWithVariants,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(passOmittedGoal.ok).toBe(true);
+    expect(passOmittedGoal.passed).toBe(true);
+
+    // Colliding on hidden variant fails
+    const failOnCollision = await grader.grade({
+      engine: "blocks",
+      document: crashDoc,
+      gridMap: mapWithVariants,
+      gridGoalRequired: false,
+      forbidCollisions: true,
+      evaluateGridVariants: true,
+    });
+    expect(failOnCollision.ok).toBe(true);
+    expect(failOnCollision.passed).toBe(false);
+  });
+
+  it("Blocks AST-VM: evaluates visible blocksPolicy and hiddenBlocksPolicy independently with redaction (Finding 4)", async () => {
+    const doc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "b1", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+            { id: "b2", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+            { id: "b3", kind: "say", text: { kind: "string", value: "ok" } },
+          ],
+        },
+      ],
+    });
+
+    // 1. Hidden blocksPolicy stays hidden & redacted even alongside expectedStdout
+    const hiddenFail = await grader.grade({
+      engine: "blocks",
+      document: doc,
+      expectedStdout: "ok",
+      hiddenExpectations: true,
+      blocksPolicy: { maxBlocks: 5 },
+      hiddenBlocksPolicy: { blockQuotas: { turtle_forward: 1 } },
+    });
+    expect(hiddenFail.ok).toBe(true);
+    expect(hiddenFail.passed).toBe(false);
+    const hiddenTests = hiddenFail.tests.filter((t) => t.hidden);
+    expect(hiddenTests).toHaveLength(2);
+    expect(hiddenTests.some((t) => !t.passed)).toBe(true);
+    expect(JSON.stringify(hiddenFail)).not.toContain("Kontingent");
+    expect(JSON.stringify(hiddenFail)).not.toContain("Gehe vorwärts");
+
+    // 2. Looser hiddenBlocksPolicy never weakens stricter visible blocksPolicy
+    const visibleFail = await grader.grade({
+      engine: "blocks",
+      document: doc,
+      hiddenExpectations: true,
+      blocksPolicy: { maxBlocks: 2 },
+      hiddenBlocksPolicy: { maxBlocks: 10 },
+    });
+    expect(visibleFail.ok).toBe(true);
+    expect(visibleFail.passed).toBe(false);
+    expect(visibleFail.tests.find((t) => !t.hidden && !t.passed)?.message).toContain(
+      "3 von maximal 2",
+    );
+  });
+
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
     const preset = getAutomataPreset("even-ones-dfa");
 

@@ -440,10 +440,6 @@ function buildGradeRequest(
         return HIDDEN_TESTS_INVALID;
       }
       if (hidden !== undefined) {
-        const effectiveBlocksPolicy =
-          assignmentBlocksPolicy !== undefined && hidden.tests.blocksPolicy !== undefined
-            ? { ...assignmentBlocksPolicy, ...hidden.tests.blocksPolicy }
-            : (hidden.tests.blocksPolicy ?? assignmentBlocksPolicy);
         return {
           ok: true,
           request: {
@@ -453,8 +449,8 @@ function buildGradeRequest(
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...hidden.tests,
-            ...(effectiveBlocksPolicy !== undefined
-              ? { blocksPolicy: effectiveBlocksPolicy }
+            ...(assignmentBlocksPolicy !== undefined
+              ? { blocksPolicy: assignmentBlocksPolicy }
               : {}),
           },
         };

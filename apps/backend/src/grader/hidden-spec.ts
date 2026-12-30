@@ -7,7 +7,8 @@ import {
   type WordTestCase,
 } from "@oide/edu-modules/automata";
 import {
-  normalizeBlocksPolicy,
+  isBlocksPolicyActive,
+  validateBlocksPolicyConfig,
   type BlocksPolicyConfig,
 } from "@oide/edu-modules/blocks/core";
 import type { SqlDatasetSpec } from "@oide/sql-engine/equivalence";
@@ -39,14 +40,14 @@ export interface HiddenTestsByEngine {
     readonly hiddenExpectations: true;
     readonly expectedStdout?: string;
     readonly turtleAssertions?: TurtleAssertions;
-    readonly gridGoalRequired?: true;
+    readonly gridGoalRequired?: boolean;
     readonly forbidCollisions?: true;
     /** Replaces the map in the program, which learners could have made easier. */
     readonly gridMap?: Record<string, unknown>;
     /** Evaluates the primary map and all `gridMap.variants` (including hidden variants). */
     readonly evaluateGridVariants?: true;
-    /** Optional task toolbox/quota/maxBlocks policy enforced server-side. */
-    readonly blocksPolicy?: BlocksPolicyConfig;
+    /** Hidden task toolbox/quota/maxBlocks policy evaluated with `hidden: true` & redacted. */
+    readonly hiddenBlocksPolicy?: BlocksPolicyConfig;
   };
   readonly automata: {
     readonly referenceDoc?: AutomatonDocument;
@@ -159,27 +160,8 @@ function isGridMap(value: unknown): boolean {
 }
 
 const isBlocksPolicy: Validator = (value, strict) => {
-  if (!isRecord(value)) {
-    return false;
-  }
-  const normalized = normalizeBlocksPolicy(value);
-  if (normalized === undefined) {
-    return false;
-  }
-  if (!strict) {
-    return true;
-  }
-  const allowedKeys = new Set([
-    "toolboxProfile",
-    "maxBlocks",
-    "allowedBlocks",
-    "allowedOperators",
-    "allowVariables",
-    "allowProcedures",
-    "blockQuotas",
-    "allowExtraBlocksToggle",
-  ]);
-  return Object.keys(value).every((key) => allowedKeys.has(key));
+  const result = validateBlocksPolicyConfig(value, { allowUnknownKeys: !strict });
+  return result.ok && isBlocksPolicyActive(result.policy);
 };
 
 /** Only a query has a result to compare. */
@@ -380,32 +362,57 @@ function readBlocks(all: ValuesOf): HiddenTestsByEngine["blocks"] | undefined {
   );
   const turtleAssertions = mergeTurtle(all("turtleAssertions"));
   const gridMap = agreed("gridMap", all<Record<string, unknown>>("gridMap"));
-  const blocksPolicy = agreed(
+  const hiddenBlocksPolicy = agreed(
     "blocksPolicy",
-    defined(all("blocksPolicy").map((entry) => normalizeBlocksPolicy(entry))),
+    defined(
+      all("blocksPolicy").map((entry) => {
+        const res = validateBlocksPolicyConfig(entry, { allowUnknownKeys: true });
+        return res.ok ? res.policy : undefined;
+      }),
+    ),
   );
-  const gridGoalRequired = all("gridGoalRequired").includes(true);
+  const gridGoalValues = all<boolean>("gridGoalRequired");
+  const gridGoalRequired = gridGoalValues.includes(true)
+    ? true
+    : gridGoalValues.includes(false)
+      ? false
+      : undefined;
   const forbidCollisions = all("forbidCollisions").includes(true);
   const hasGridVariants =
     gridMap !== undefined && Array.isArray(gridMap["variants"]) && gridMap["variants"].length > 0;
   const evaluateGridVariants =
     all("evaluateGridVariants").includes(true) ||
-    (hasGridVariants && (gridGoalRequired || forbidCollisions));
-  if ((gridGoalRequired || forbidCollisions || evaluateGridVariants) && gridMap === undefined) {
+    (hasGridVariants && (gridGoalRequired === true || forbidCollisions));
+  if (
+    (gridGoalRequired === true || forbidCollisions || evaluateGridVariants) &&
+    gridMap === undefined
+  ) {
     throw new HiddenTestProblem(
       "Zu „gridGoalRequired“, „forbidCollisions“ und „evaluateGridVariants“ gehört die Karte „gridMap“ im versteckten Test. Sonst zählt die Karte im Programm, und die können Lernende ändern.",
     );
   }
+  if (all("evaluateGridVariants").includes(true) && gridGoalRequired === false && !forbidCollisions) {
+    throw new HiddenTestProblem(
+      "„evaluateGridVariants“ mit „gridGoalRequired“ = false braucht zusätzlich „forbidCollisions“.",
+    );
+  }
+  const effectiveEvaluateGridVariants =
+    evaluateGridVariants && (gridGoalRequired !== false || forbidCollisions);
   const checks = {
     ...(expectedStdout !== undefined ? { expectedStdout } : {}),
     ...(turtleAssertions !== undefined ? { turtleAssertions } : {}),
-    ...(gridGoalRequired ? { gridGoalRequired } : {}),
+    ...(gridGoalRequired === true ? { gridGoalRequired: true } : {}),
     ...(forbidCollisions ? { forbidCollisions } : {}),
-    ...(evaluateGridVariants ? { evaluateGridVariants } : {}),
-    ...(blocksPolicy !== undefined ? { blocksPolicy } : {}),
+    ...(effectiveEvaluateGridVariants ? { evaluateGridVariants: true as const } : {}),
+    ...(hiddenBlocksPolicy !== undefined ? { hiddenBlocksPolicy } : {}),
   };
   return Object.keys(checks).length > 0
-    ? { hiddenExpectations: true, ...checks, ...(gridMap !== undefined ? { gridMap } : {}) }
+    ? {
+        hiddenExpectations: true,
+        ...checks,
+        ...(gridGoalRequired === false ? { gridGoalRequired: false } : {}),
+        ...(gridMap !== undefined ? { gridMap } : {}),
+      }
     : undefined;
 }
 

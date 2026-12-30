@@ -24,7 +24,12 @@ import {
   wrapRange,
 } from "./operations.js";
 import { getPaletteItems, type PaletteItem } from "./palette-items.js";
-import { canInsertBlockUnderPolicy, type BlocksPolicyConfig } from "./policy.js";
+import {
+  canInsertBlockUnderPolicy,
+  isBlocksPolicyActive,
+  normalizeBlocksPolicy,
+  type BlocksPolicyConfig,
+} from "./policy.js";
 import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
@@ -94,6 +99,10 @@ interface RecentItems {
 
 const LOCKED_BLOCK_NOTICE_DE =
   "Dieser Baustein ist fest vorgegeben und kann nicht verändert werden.";
+const TEMPLATE_BLOCKED_NOTICE_DE =
+  "In dieser Aufgabe können keine anderen Vorlagen geladen werden.";
+const WRAP_UNAVAILABLE_NOTICE_DE =
+  "Zum Umschließen ist in diesem Werkzeugkasten kein passender Steuerungs-Baustein verfügbar.";
 
 export interface UseBlockEditorOptions {
   readonly source: string;
@@ -102,6 +111,10 @@ export interface UseBlockEditorOptions {
   readonly policy?: BlocksPolicyConfig | undefined;
   /** Optional differentiation toggle for free practice (#152). */
   readonly extraBlocksUnlocked?: boolean | undefined;
+  /** True in locked exam mode: blocks template replacement and extra-blocks toggle. */
+  readonly inExam?: boolean | undefined;
+  /** True when server-side grading uses canonical GridWorld maps (`hiddenSpec`). */
+  readonly hasServerGridSpec?: boolean | undefined;
   /** True while an external modal (e.g. GridLevelEditor) is open so Ctrl+Z stays inside it. */
   readonly isModalOpen?: boolean | undefined;
   readonly onChange: ((nextSource: string) => void) | undefined;
@@ -120,6 +133,8 @@ export function useBlockEditor({
   readOnly,
   policy,
   extraBlocksUnlocked = false,
+  inExam = false,
+  hasServerGridSpec = false,
   isModalOpen = false,
   onChange,
   onInteract,
@@ -163,15 +178,56 @@ export function useBlockEditor({
 
   const opened = useMemo(() => openBlockProgram(source), [source]);
   const { doc } = opened;
+  const canEdit = !readOnly && opened.status === "ready";
+  const effectivePolicy = useMemo<BlocksPolicyConfig | undefined>(
+    () =>
+      policy ??
+      (opened.status === "ready" ? normalizeBlocksPolicy(doc.meta?.blocksPolicy) : undefined),
+    [doc.meta?.blocksPolicy, opened.status, policy],
+  );
+  const canToggleExtraBlocks =
+    !readOnly && !inExam && effectivePolicy?.allowExtraBlocksToggle === true;
+  const extraUnlockedActive = canToggleExtraBlocks && extraBlocksUnlocked;
+  const hasLockedBlocks = useMemo(
+    () => doc.fibers.some((fiber) => fiber.blocks.some(containsLockedBlock)),
+    [doc],
+  );
+  const templatesRestrictedByTask =
+    inExam || hasServerGridSpec || isBlocksPolicyActive(effectivePolicy) || hasLockedBlocks;
+  const canLoadTemplates = canEdit && !templatesRestrictedByTask;
+
+  const modePaletteItems = useMemo(() => getPaletteItems(doc.mode), [doc.mode]);
+  const canWrapRepeat = useMemo(() => {
+    const wrapper = modePaletteItems.find((item) => item.block.kind === "repeat")?.block;
+    return (
+      wrapper !== undefined &&
+      canInsertBlockUnderPolicy(doc, wrapper, effectivePolicy, {
+        extraBlocksUnlocked: extraUnlockedActive,
+      }).allowed
+    );
+  }, [doc, effectivePolicy, extraUnlockedActive, modePaletteItems]);
+  const canWrapIfElse = useMemo(() => {
+    const wrapper = modePaletteItems.find((item) => item.block.kind === "if_else")?.block;
+    return (
+      wrapper !== undefined &&
+      canInsertBlockUnderPolicy(doc, wrapper, effectivePolicy, {
+        extraBlocksUnlocked: extraUnlockedActive,
+      }).allowed
+    );
+  }, [doc, effectivePolicy, extraUnlockedActive, modePaletteItems]);
+  const canWrapAny = canWrapRepeat || canWrapIfElse;
+
   const recentItems = useMemo(
     () =>
       recent.mode === doc.mode
         ? recent.items.filter(
             (item) =>
-              canInsertBlockUnderPolicy(doc, item.block, policy, { extraBlocksUnlocked }).allowed,
+              canInsertBlockUnderPolicy(doc, item.block, effectivePolicy, {
+                extraBlocksUnlocked: extraUnlockedActive,
+              }).allowed,
           )
         : [],
-    [doc, extraBlocksUnlocked, policy, recent],
+    [doc, effectivePolicy, extraUnlockedActive, recent],
   );
   const selectedBlock =
     selectedBlockId === null ? null : (findBlockPath(doc, selectedBlockId)?.block ?? null);
@@ -182,8 +238,10 @@ export function useBlockEditor({
   );
   const wrapIds = useMemo(
     () =>
-      wrapChoice === null || readOnly ? [] : getBlockRange(doc, wrapChoice.fromId, wrapChoice.toId),
-    [doc, readOnly, wrapChoice],
+      wrapChoice === null || readOnly || !canWrapAny
+        ? []
+        : getBlockRange(doc, wrapChoice.fromId, wrapChoice.toId),
+    [canWrapAny, doc, readOnly, wrapChoice],
   );
   const isWrapping = wrapIds.length > 0;
 
@@ -205,6 +263,12 @@ export function useBlockEditor({
       setWrapChoice(null);
     }
   }, [isWrapping]);
+
+  useLayoutEffect(() => {
+    if (!canLoadTemplates) {
+      setPendingTemplate(null);
+    }
+  }, [canLoadTemplates]);
 
   /** Scrolls once the pending render is on screen; the last selector matters most. */
   const scrollIntoView = useCallback((...selectors: readonly string[]) => {
@@ -310,6 +374,11 @@ export function useBlockEditor({
   /** Extends the blocks for a new bracket up to `toId`. */
   const extendWrap = useCallback(
     (fromId: string, toId: string) => {
+      if (!canWrapAny) {
+        setNotice(WRAP_UNAVAILABLE_NOTICE_DE);
+        setAnnouncement(WRAP_UNAVAILABLE_NOTICE_DE);
+        return;
+      }
       const ids = getBlockRange(doc, fromId, toId);
       const count = ids.length;
       if (count === 0) {
@@ -332,7 +401,7 @@ export function useBlockEditor({
       setAnnouncement(`${countBlocksDe(count)} zum Umschließen markiert.`);
       scrollIntoView(rowSelector(toId));
     },
-    [doc, scrollIntoView],
+    [canWrapAny, doc, scrollIntoView],
   );
 
   const selectBlock = useCallback(
@@ -384,8 +453,8 @@ export function useBlockEditor({
 
   const insertItem = useCallback(
     (item: PaletteItem) => {
-      const policyCheck = canInsertBlockUnderPolicy(doc, item.block, policy, {
-        extraBlocksUnlocked,
+      const policyCheck = canInsertBlockUnderPolicy(doc, item.block, effectivePolicy, {
+        extraBlocksUnlocked: extraUnlockedActive,
       });
       if (!policyCheck.allowed) {
         setNotice(policyCheck.reasonDe);
@@ -412,9 +481,9 @@ export function useBlockEditor({
     [
       commit,
       doc,
-      extraBlocksUnlocked,
+      effectivePolicy,
+      extraUnlockedActive,
       insertionPoint,
-      policy,
       recentItems,
       requestFocus,
       scrollIntoView,
@@ -469,13 +538,18 @@ export function useBlockEditor({
   const replaceProgram = useCallback(
     (template: BlockTemplate) => {
       setPendingTemplate(null);
+      if (!canLoadTemplates) {
+        setNotice(TEMPLATE_BLOCKED_NOTICE_DE);
+        setAnnouncement(TEMPLATE_BLOCKED_NOTICE_DE);
+        return;
+      }
       if (commit(template.document)) {
         fileRef.current.edited = null; // another program, even if its blocks have the same ids
         setSelectedBlockId(null);
         setMark(null);
       }
     },
-    [commit],
+    [canLoadTemplates, commit],
   );
 
   const cancelTemplate = useCallback(() => setPendingTemplate(null), []);
@@ -483,13 +557,19 @@ export function useBlockEditor({
   /** Loads a template; asks first when that would delete blocks. */
   const requestTemplate = useCallback(
     (template: BlockTemplate) => {
+      if (!canLoadTemplates) {
+        setPendingTemplate(null);
+        setNotice(TEMPLATE_BLOCKED_NOTICE_DE);
+        setAnnouncement(TEMPLATE_BLOCKED_NOTICE_DE);
+        return;
+      }
       if (flattenBlockIds(doc).length === 0) {
         replaceProgram(template);
       } else {
         setPendingTemplate(template);
       }
     },
-    [doc, replaceProgram],
+    [canLoadTemplates, doc, replaceProgram],
   );
 
   const deleteBlock = useCallback(
@@ -523,7 +603,9 @@ export function useBlockEditor({
         setAnnouncement(LOCKED_BLOCK_NOTICE_DE);
         return;
       }
-      const policyCheck = canInsertBlockUnderPolicy(doc, block, policy, { extraBlocksUnlocked });
+      const policyCheck = canInsertBlockUnderPolicy(doc, block, effectivePolicy, {
+        extraBlocksUnlocked: extraUnlockedActive,
+      });
       if (!policyCheck.allowed) {
         setNotice(policyCheck.reasonDe);
         setAnnouncement(policyCheck.reasonDe);
@@ -538,7 +620,7 @@ export function useBlockEditor({
         scrollIntoView(rowSelector(copy.id));
       }
     },
-    [commit, doc, extraBlocksUnlocked, policy, scrollIntoView, selectIn],
+    [commit, doc, effectivePolicy, extraUnlockedActive, scrollIntoView, selectIn],
   );
 
   const moveTo = useCallback(
@@ -606,12 +688,14 @@ export function useBlockEditor({
 
   const wrapBlocks = useCallback(
     (kind: WrapperKind) => {
-      const wrapper = getPaletteItems(doc.mode).find((item) => item.block.kind === kind)?.block;
+      const wrapper = modePaletteItems.find((item) => item.block.kind === kind)?.block;
       const point = wrapIds[0] === undefined ? null : getPointBefore(doc, wrapIds[0]);
       if (wrapper === undefined || point === null) {
         return;
       }
-      const policyCheck = canInsertBlockUnderPolicy(doc, wrapper, policy, { extraBlocksUnlocked });
+      const policyCheck = canInsertBlockUnderPolicy(doc, wrapper, effectivePolicy, {
+        extraBlocksUnlocked: extraUnlockedActive,
+      });
       if (!policyCheck.allowed) {
         setNotice(policyCheck.reasonDe);
         setAnnouncement(policyCheck.reasonDe);
@@ -626,7 +710,17 @@ export function useBlockEditor({
         scrollIntoView(rowSelector(bracket.id));
       }
     },
-    [commit, doc, extraBlocksUnlocked, policy, requestFocus, scrollIntoView, selectIn, wrapIds],
+    [
+      commit,
+      doc,
+      effectivePolicy,
+      extraUnlockedActive,
+      modePaletteItems,
+      requestFocus,
+      scrollIntoView,
+      selectIn,
+      wrapIds,
+    ],
   );
 
   /**
@@ -742,11 +836,16 @@ export function useBlockEditor({
     if (action === "duplicate") {
       return (
         !isBlockLocked(selectedBlock) &&
-        canInsertBlockUnderPolicy(doc, selectedBlock, policy, { extraBlocksUnlocked }).allowed
+        canInsertBlockUnderPolicy(doc, selectedBlock, effectivePolicy, {
+          extraBlocksUnlocked: extraUnlockedActive,
+        }).allowed
       );
     }
     if (containsLockedBlock(selectedBlock)) {
       return false;
+    }
+    if (action === "wrap") {
+      return isWrapping || canWrapAny;
     }
     if (action === "up" || action === "down") {
       return getMoveTarget(doc, selectedBlock.id, action) !== null;
@@ -820,7 +919,14 @@ export function useBlockEditor({
     paneRef,
     opened,
     doc,
-    canEdit: !readOnly && opened.status === "ready",
+    canEdit,
+    effectivePolicy,
+    canToggleExtraBlocks,
+    extraUnlockedActive,
+    templatesRestrictedByTask,
+    canLoadTemplates,
+    canWrapRepeat,
+    canWrapIfElse,
     selectedBlock,
     insertionPoint,
     recentItems,

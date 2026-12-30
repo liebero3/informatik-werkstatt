@@ -71,7 +71,7 @@ export function readStarterFiles(
 
 /** Canonicalizes a `runtime.blocks` policy so identical policies always hash identically. */
 export function normalizeBlocksPolicyConfig(raw: unknown): BlocksRuntimeConfig | undefined {
-  return normalizeBlocksPolicy(raw) as BlocksRuntimeConfig | undefined;
+  return normalizeBlocksPolicy(raw);
 }
 
 /** Blocks toolbox/quota/maxBlocks policy synced from `oide.yaml` (`runtime.blocks`), if any. */

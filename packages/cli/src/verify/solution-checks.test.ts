@@ -703,6 +703,28 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     write(`${BLOCKS}/solution/loesung.txt`, "siehe Tafel\n");
     expect(codes(verifyTask(BLOCKS).diagnostics)).toEqual(["SOLUTION_FILES_MISSING"]);
   });
+
+  it("rejects invalid runtime.blocks toolboxProfile and unknown block kinds even without solutionDir", () => {
+    // 1. Typo in toolboxProfile -> rejected by schema
+    edit(`${BLOCKS}/oide.yaml`, "toolboxProfile: turtle-basic", "toolboxProfile: turtel-basic");
+    expect(verifyTask(BLOCKS).ok).toBe(false);
+
+    // 2. Restore toolboxProfile, add unknown block kind in allowedBlocks, and remove solutionDir
+    edit(`${BLOCKS}/oide.yaml`, "toolboxProfile: turtel-basic", "toolboxProfile: turtle-basic");
+    edit(
+      `${BLOCKS}/oide.yaml`,
+      "  solutionDir: ./solution\n",
+      "",
+    );
+    edit(
+      `${BLOCKS}/oide.yaml`,
+      "    maxBlocks: 12",
+      "    maxBlocks: 12\n    allowedBlocks:\n      - turtle_fly",
+    );
+    const result = verifyTask(BLOCKS);
+    expect(result.ok).toBe(false);
+    expect(codes(result.diagnostics)).toEqual(["BLOCKS_POLICY_INVALID"]);
+  });
 });
 
 describe("sample curriculum content", SLOW, () => {

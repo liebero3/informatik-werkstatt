@@ -1490,6 +1490,53 @@ ${names.map((name) => `      - path: ${name}\n`).join("")}`,
         toolboxProfile: "turtle-basic",
         maxBlocks: 8,
       });
+
+      // Invalid runtime.blocks (unknown toolboxProfile or unknown block kind) is rejected fail-closed
+      const badProfileRes = await sync(
+        token,
+        request([
+          syncTask("q1/sechseck-bad-profile", {
+            manifest: {
+              title: "Ungültiges Profil",
+              module: "blocks",
+              runtime: {
+                blocks: {
+                  toolboxProfile: "turtel-basic" as never,
+                },
+              },
+              files: { starterDir: "starter" },
+            },
+            files: [{ path: "starter/program.blocks.json", content: blocksStarter }],
+          }),
+        ]),
+      );
+      expect(badProfileRes.statusCode).toBe(400);
+
+      const badKindRes = await sync(
+        token,
+        request([
+          syncTask("q1/sechseck-bad-kind", {
+            manifest: {
+              title: "Ungültiger Baustein",
+              module: "blocks",
+              runtime: {
+                blocks: {
+                  allowedBlocks: ["turtle_fly"],
+                },
+              },
+              files: { starterDir: "starter" },
+            },
+            files: [{ path: "starter/program.blocks.json", content: blocksStarter }],
+          }),
+        ]),
+      );
+      expect(badKindRes.statusCode).toBe(400);
+      expect(badKindRes.json()).toMatchObject({
+        code: "course_sync_rejected",
+        details: {
+          problems: [expect.objectContaining({ code: "invalid_blocks_policy" })],
+        },
+      });
     }, 30_000);
   });
 });
