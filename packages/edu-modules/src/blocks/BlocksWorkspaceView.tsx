@@ -373,12 +373,16 @@ function BlocksEditor({
       setIsPlaying(false);
       return;
     }
+    if (opened.status === "unreadable") {
+      return;
+    }
+    setBackJumpLabelDe(null);
     const { run, wasStale } = ensureFreshRun();
     if (wasStale || cursor >= run.trace.length) {
       setCursor(0);
     }
     setIsPlaying(run.trace.length > 0);
-  }, [cursor, ensureFreshRun, isPlaying]);
+  }, [cursor, ensureFreshRun, isPlaying, opened.status]);
 
   const handleStepBack = useCallback(() => {
     setIsPlaying(false);
@@ -394,11 +398,15 @@ function BlocksEditor({
     setIsPlaying(false);
     setBackJumpLabelDe(null);
     if (wasStale) {
+      if (mode === "instant") {
+        setMode("inspect");
+        setShowGhostPath(false);
+      }
       setCursor(run.trace.length > 0 ? 1 : 0);
       return;
     }
     setCursor((prev) => Math.min(run.trace.length, prev + 1));
-  }, [ensureFreshRun, opened.status]);
+  }, [ensureFreshRun, mode, opened.status]);
 
   const handleSeekCursor = useCallback(
     (nextCursor: number) => {
@@ -560,7 +568,8 @@ function BlocksEditor({
       <StageHudOverlay
         cursor={cursor}
         stepCount={stepCount}
-        hasRun={hasRun && !isStale}
+        hasRun={hasRun}
+        isStale={isStale}
         activeFrame={activeFrame}
         varDiffs={varDiffs}
       />

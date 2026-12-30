@@ -551,6 +551,7 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   const [foldedIds, setFoldedIds] = useState<readonly string[]>([]);
   const [openElseIds, setOpenElseIds] = useState<readonly string[]>([]);
   const treeRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollBlockIdRef = useRef<string | null>(null);
   const isDragging = props.dropPoint !== undefined;
   const isEditable = props.readOnly !== true && onSelectInsertionPoint !== undefined;
   // A picture of a program (no callbacks) always shows everything.
@@ -593,15 +594,26 @@ export function BlockTreeView(props: BlockTreeViewProps) {
     // `isEditable` decides whether the mark is drawn at all.
   }, [doc, foldedIds, insertionPoint, isDragging, isEditable, onMarkVisibilityChange]);
 
-  // Spotlight auto-unfold & auto-scroll when stepping or playing through the program (#151)
-  useEffect(() => {
+  // A new active step opens its script again and schedules a one-shot scroll into view (#151).
+  useLayoutEffect(() => {
     const activeId = props.activeBlockId;
     if (activeId == null) {
+      pendingScrollBlockIdRef.current = null;
       return;
     }
     const path = findBlockPath(doc, activeId);
-    if (path !== null && foldedIds.includes(path.fiberId)) {
-      setFoldedIds((ids) => ids.filter((id) => id !== path.fiberId));
+    pendingScrollBlockIdRef.current = path !== null ? activeId : null;
+    if (path !== null) {
+      setFoldedIds((ids) =>
+        ids.includes(path.fiberId) ? ids.filter((id) => id !== path.fiberId) : ids,
+      );
+    }
+  }, [doc, props.activeBlockId]);
+
+  // Fulfils the one-shot scroll once the active block's row is in the DOM (e.g. after unfolding).
+  useEffect(() => {
+    const activeId = pendingScrollBlockIdRef.current;
+    if (activeId == null) {
       return;
     }
     const treeEl = treeRef.current;
@@ -613,10 +625,13 @@ export function BlockTreeView(props: BlockTreeViewProps) {
         ? CSS.escape(activeId)
         : activeId.replaceAll('"', '\\"');
     const row = treeEl.querySelector(`[data-block-id="${escaped}"] > .oide-blk-row`);
-    if (row !== null && typeof row.scrollIntoView === "function") {
-      row.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (row !== null) {
+      pendingScrollBlockIdRef.current = null;
+      if (typeof row.scrollIntoView === "function") {
+        row.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     }
-  }, [doc, foldedIds, props.activeBlockId]);
+  });
 
   const tree: TreeProps = { ...props, openElseIds };
   return (

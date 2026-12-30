@@ -45,12 +45,25 @@ class FakeNode {
     this.attributes.delete(name);
   }
   readonly listeners = new Map<string, (event: unknown) => void>();
+  scrollCalls = 0;
   addEventListener(type: string, listener: (event: unknown) => void): void {
     this.listeners.set(type.toLowerCase(), listener.bind(this));
   }
   removeEventListener(): void {}
-  /** Knows only the one selector the tree uses: the active insertion mark. */
-  querySelector(): FakeNode | null {
+  scrollIntoView(): void {
+    this.scrollCalls += 1;
+  }
+  /** Knows the selectors the tree uses: active insertion mark and spotlight block row. */
+  querySelector(selector = ""): FakeNode | null {
+    const blockMatch = selector.match(/\[data-block-id="([^"]+)"\]/);
+    if (blockMatch !== null) {
+      const id = blockMatch[1]!;
+      const blockEl = this.descendants.find((node) => node.attributes.get("data-block-id") === id);
+      if (blockEl === undefined) return null;
+      return selector.includes(".oide-blk-row")
+        ? (blockEl.descendants.find((node) => node.attributes.get("class") === "oide-blk-row") ?? null)
+        : blockEl;
+    }
     return this.descendants.find((node) => node.attributes.get("data-active") === "true") ?? null;
   }
   get descendants(): readonly FakeNode[] {
@@ -98,6 +111,45 @@ describe("BlockTreeView", () => {
     const nodes = draw({ doc: twoScripts, onSelectBlock: () => {} });
     const folds = nodes.filter((node) => node.attributes.has("aria-expanded"));
     expect(folds).toHaveLength(2);
+  });
+
+  it("allows folding the active script manually without snapping open or re-scrolling, and unfolds again when activeBlockId changes (#151)", async () => {
+    const root = new FakeNode("root");
+    const show = (activeBlockId: string | null) =>
+      act(() => {
+        render(
+          h(BlockTreeView, {
+            doc: twoScripts,
+            activeBlockId,
+            onSelectBlock: () => {},
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    await show("hex-fwd");
+    const getFolds = () => root.descendants.filter((node) => node.attributes.has("aria-expanded"));
+    const [mainFold, signalFold] = getFolds();
+    expect(mainFold?.attributes.get("aria-expanded")).toBe("true");
+    expect(signalFold?.attributes.get("aria-expanded")).toBe("true");
+
+    const fwdRow = root.querySelector('[data-block-id="hex-fwd"] > .oide-blk-row')!;
+    expect(fwdRow.scrollCalls).toBe(1);
+
+    // Folding the OTHER script must NOT trigger an unexpected scrollIntoView on hex-fwd
+    await act(() => signalFold!.listeners.get("click")!({ type: "click" }));
+    expect(getFolds()[1]?.attributes.get("aria-expanded")).toBe("false");
+    expect(fwdRow.scrollCalls).toBe(1);
+
+    // Folding the script that contains activeBlockId must stay folded (`aria-expanded="false"`)
+    await act(() => getFolds()[0]!.listeners.get("click")!({ type: "click" }));
+    expect(getFolds()[0]?.attributes.get("aria-expanded")).toBe("false");
+
+    // Moving activeBlockId to another block inside the folded script unfolds it and scrolls
+    await show("hex-left");
+    expect(getFolds()[0]?.attributes.get("aria-expanded")).toBe("true");
+    const leftRow = root.querySelector('[data-block-id="hex-left"] > .oide-blk-row')!;
+    expect(leftRow.scrollCalls).toBe(1);
   });
 
   it("shows a paused block as paused, for eyes and screen readers", () => {

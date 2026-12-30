@@ -651,4 +651,83 @@ describe("BlocksWorkspaceView unified O(1) timeline, PRIMM mode, live badges & E
     expect(detective?.textContent).not.toContain("0 Hinweise");
     expect(detective?.textContent).toContain("Zeichenkettenlänge");
   });
+
+  it("switches from Sofort ansehen to Untersuchen (showGhostPath=false) on edit + Step Forward, updates pinned HUD to Geändert while stale, keeps HUD toggle fixed in one place, and clears back-jump banner on Play resume (#151)", async () => {
+    const spiralDoc = getBlocksPreset("spiral").document;
+    await mount(serializeBlockProgram(spiralDoc));
+
+    // HUD toggle stays in `.oide-blk-timeline-modes` both before and after first variable is set
+    const hudButtonsBefore = root.descendants.filter(
+      (n) => n.localName === "button" && n.textContent.trim() === "HUD anpinnen",
+    );
+    expect(hudButtonsBefore).toHaveLength(1);
+    expect(hudButtonsBefore[0]!.parentNode?.attributes.get("class")).toBe("oide-blk-timeline-modes");
+
+    // Pin HUD and jump to "Sofort ansehen" (variables present, mode = instant, showGhostPath = true)
+    await act(async () => {
+      hudButtonsBefore[0]!.dispatch("click");
+      findButton(root, "Sofort ansehen")!.dispatch("click");
+    });
+    const hudButtonsAfterVar = root.descendants.filter(
+      (n) => n.localName === "button" && n.textContent.trim() === "HUD lösen",
+    );
+    expect(hudButtonsAfterVar).toHaveLength(1);
+    expect(hudButtonsAfterVar[0]!.parentNode?.attributes.get("class")).toBe("oide-blk-timeline-modes");
+    expect(findButton(root, "Sofort ansehen")?.attributes.get("aria-pressed")).toBe("true");
+    expect(findButton(root, "Geisterpfad")?.attributes.get("aria-pressed")).toBe("true");
+
+    // Edit source -> stale HUD must show "Geändert" + "Noch nicht neu ausgeführt" (never "Start" / "Noch keine Variablen")
+    const editedSpiral: BlockProgramDocument = {
+      ...spiralDoc,
+      fibers: [
+        {
+          ...spiralDoc.fibers[0]!,
+          blocks: [
+            ...spiralDoc.fibers[0]!.blocks,
+            { id: "sp-done", kind: "say", text: { kind: "string", value: "Fertig" } },
+          ],
+        },
+      ],
+    };
+    await mount(serializeBlockProgram(editedSpiral));
+    const staleHud = root.descendants.find(
+      (n) => n.attributes.get("aria-label") === "Live-Werte auf der Bühne",
+    );
+    expect(staleHud?.textContent).toContain("Geändert");
+    expect(staleHud?.textContent).toContain("Noch nicht neu ausgeführt");
+    expect(staleHud?.textContent).not.toContain("Noch keine Variablen");
+
+    // Step Forward ("Vor") from stale Sofort ansehen -> switches cleanly to Untersuchen + Geisterpfad OFF
+    await act(async () => {
+      findButton(root, "Einen Block-Schritt vor")!.dispatch("click");
+    });
+    expect(findButton(root, "Untersuchen")?.attributes.get("aria-pressed")).toBe("true");
+    expect(findButton(root, "Geisterpfad")?.attributes.get("aria-pressed")).toBe("false");
+    const counter = root.descendants.find((n) => n.attributes.has("data-timeline-counter"));
+    expect(counter?.textContent).toMatch(/^1 \/ \d+/);
+
+    // Trigger stage back-jump in Abspielen mode, then resume via Play toggle -> back-jump banner disappears
+    await act(async () => {
+      findButton(root, "Abspielen")!.dispatch("click");
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(6000); // finish drawing spiral segments so segment 1 is clickable
+    });
+    const canvas = root.descendants.find((n) => n.localName === "canvas")!;
+    // Segment 1 of spiral goes from (0,0) to (20,0) -> screen (310, 230)
+    await act(async () => {
+      canvas.dispatch("click", { clientX: 310, clientY: 230 });
+    });
+    expect(
+      root.descendants.some((n) => n.textContent.includes("Bühnen-Rücksprung:")),
+    ).toBe(true);
+
+    // Click Play ("Abspielen starten") -> back-jump banner must be cleared
+    await act(async () => {
+      findButton(root, "Abspielen starten")!.dispatch("click");
+    });
+    expect(
+      root.descendants.some((n) => n.textContent.includes("Bühnen-Rücksprung:")),
+    ).toBe(false);
+  });
 });

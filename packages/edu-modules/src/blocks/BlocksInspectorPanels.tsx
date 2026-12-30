@@ -27,6 +27,7 @@ export interface StageHudOverlayProps {
   readonly cursor: number;
   readonly stepCount: number;
   readonly hasRun: boolean;
+  readonly isStale: boolean;
   readonly activeFrame: BlocksTraceFrame | null;
   readonly varDiffs: readonly BlocksVarDiff[];
 }
@@ -35,16 +36,23 @@ export function StageHudOverlay({
   cursor,
   stepCount,
   hasRun,
+  isStale,
   activeFrame,
   varDiffs,
 }: StageHudOverlayProps) {
-  const loop = activeFrame?.loopProgress;
-  const branch = activeFrame?.branchTaken;
+  const loop = isStale ? undefined : activeFrame?.loopProgress;
+  const branch = isStale ? undefined : activeFrame?.branchTaken;
   return (
     <aside class="oide-blk-hud" aria-label="Live-Werte auf der Bühne">
       <div class="oide-blk-hud-head">
         <span class="oide-code">
-          {!hasRun ? "Start" : cursor === 0 ? `Start (0 / ${stepCount})` : `Schritt ${cursor} / ${stepCount}`}
+          {isStale
+            ? "Geändert"
+            : !hasRun
+              ? "Start"
+              : cursor === 0
+                ? `Start (0 / ${stepCount})`
+                : `Schritt ${cursor} / ${stepCount}`}
         </span>
         {loop !== undefined ? (
           <span class="oide-blk-hud-pill oide-blk-hud-pill--loop">
@@ -59,7 +67,9 @@ export function StageHudOverlay({
           </span>
         ) : null}
       </div>
-      {varDiffs.length > 0 ? (
+      {isStale ? (
+        <div class="oide-blk-hud-empty">Noch nicht neu ausgeführt</div>
+      ) : varDiffs.length > 0 ? (
         <div class="oide-blk-hud-vars">
           {varDiffs.map((v) => (
             <span
@@ -234,14 +244,6 @@ export function TimeTravelBar({
               </span>
             ))}
           </div>
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${pinStageHud ? " oide-btn--primary" : ""}`}
-            aria-pressed={pinStageHud}
-            onClick={onTogglePinStageHud}
-          >
-            {pinStageHud ? "HUD lösen" : "HUD anpinnen"}
-          </button>
         </div>
       ) : null}
 
@@ -277,17 +279,15 @@ export function TimeTravelBar({
           </div>
         ) : null}
 
-        {varDiffs.length === 0 ? (
-          <button
-            type="button"
-            class={`oide-btn oide-btn--compact${pinStageHud ? " oide-btn--primary" : ""}`}
-            aria-pressed={pinStageHud}
-            style={{ marginLeft: "auto" }}
-            onClick={onTogglePinStageHud}
-          >
-            {pinStageHud ? "HUD lösen" : "HUD anpinnen"}
-          </button>
-        ) : null}
+        <button
+          type="button"
+          class={`oide-btn oide-btn--compact${pinStageHud ? " oide-btn--primary" : ""}`}
+          aria-pressed={pinStageHud}
+          style={{ marginLeft: "auto" }}
+          onClick={onTogglePinStageHud}
+        >
+          {pinStageHud ? "HUD lösen" : "HUD anpinnen"}
+        </button>
       </div>
 
       <div

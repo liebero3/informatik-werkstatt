@@ -7,7 +7,7 @@ import { MAX_STEPS, type BlocksDiagnosticCode, type BlocksRunResult } from "./vm
  * 100% isomorphic (runs in plain Node / grader worker): zero DOM, zero CSS, zero Preact.
  */
 
-export type BlocksDiagnosticSeverity = "error" | "warning" | "hint";
+export type BlocksDiagnosticSeverity = "error" | "warning";
 
 export interface BlocksDiagnosticItem {
   readonly id: string;
@@ -24,7 +24,6 @@ export interface BlocksDiagnosticItem {
 const SEVERITY_ORDER: Readonly<Record<BlocksDiagnosticSeverity, number>> = {
   error: 0,
   warning: 1,
-  hint: 2,
 };
 
 function collectEmptyLoopBlockIds(blocks: readonly BlockNode[], out: string[]): void {
