@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   WORKSHOP_MODULE_KINDS,
+  createServerlessTaskHashController,
   formatIdeRoute,
   hasAuthHandoffQuery,
   hasServerlessTaskHash,
@@ -9,6 +10,7 @@ import {
   parseFocusMode,
   parseIdeRoute,
   preserveAuthHandoffQuery,
+  resolvePopStateAction,
   sanitizeAppReturnPath,
   shouldPushIdeHistory,
   stripFocusFromLocation,
@@ -217,5 +219,82 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
     expect(
       shouldPushIdeHistory({ kind: "workshop", moduleKind: "sql" }, { kind: "home" }, "#/werkstatt/sql"),
     ).toBe(true);
+  });
+
+  it("consumes initial ?focus=1#s=v1... strictly once so exiting focus preserves student edits (#164)", () => {
+    const controller = createServerlessTaskHashController();
+    const initialUrl = new URL("https://host/index.html?focus=1#s=v1.abc");
+
+    // Mount decodes initial task once and loads template into editor
+    let editorSource = "DEFAULT";
+    if (controller.consumeInitial(initialUrl.hash)) {
+      editorSource = "SELECT 1; -- template";
+    }
+    expect(editorSource).toBe("SELECT 1; -- template");
+
+    // Student edits code, then clicks "Fokus beenden" (strips ?focus=1, keeps #s=v1.abc)
+    editorSource = "SELECT * FROM users; -- student edit";
+    const afterExitFocus = stripFocusFromLocation(
+      initialUrl.pathname,
+      initialUrl.search,
+      initialUrl.hash,
+    );
+    expect(afterExitFocus).toBe("/index.html#s=v1.abc");
+
+    // Subsequent re-render / effect check must NEVER re-consume initial #s=v1.abc
+    if (controller.consumeInitial("#s=v1.abc")) {
+      editorSource = "OVERWRITTEN";
+    }
+    expect(editorSource).toBe("SELECT * FROM users; -- student edit");
+  });
+
+  it("preserves #s=v1... and forward history on browser Back popstate without calling pushState (#164)", () => {
+    const controller = createServerlessTaskHashController();
+    const taskHash = "#s=v1.eyJtIjoic3FsIiwiZiI6W3sicCI6InF1ZXJ5LnNxbCIsImMiOiJTRUxFQ1QgMTsifV19";
+    const historyStack: string[] = [`/index.html${taskHash}`];
+    let historyIdx = 0;
+    let pushCalls = 0;
+
+    // 1. Initial load on #s=v1...
+    expect(controller.consumeInitial(taskHash)).toBe(true);
+
+    // 2. User clicks "Startseite" -> pushes cleaned #/ onto history stack (index 1)
+    const homeRoute: IdeRoute = { kind: "home" };
+    if (shouldPushIdeHistory(parseIdeRoute("/index.html", "", { hash: taskHash }), homeRoute, taskHash)) {
+      pushCalls += 1;
+      historyStack.splice(historyIdx + 1, historyStack.length, "/index.html#/");
+      historyIdx = 1;
+    }
+    expect(pushCalls).toBe(1);
+    expect(historyStack).toEqual([`/index.html${taskHash}`, "/index.html#/"]);
+
+    // 3. User clicks Browser Back -> location becomes index 0 (#s=v1...), popstate fires BEFORE hashchange
+    historyIdx = 0;
+    const backUrl = new URL(historyStack[historyIdx]!, "https://host");
+    const popAction = resolvePopStateAction(backUrl.pathname, backUrl.search, backUrl.hash, {
+      basePath: "./",
+      staticMode: true,
+    });
+    expect(popAction).toEqual({ kind: "task-hash", hash: taskHash });
+    expect(controller.handlePopStateTaskHash(backUrl.hash, 1_000)).toBe(true);
+    // Neither pushState nor forward history truncation happened during popstate
+    expect(pushCalls).toBe(1);
+    expect(historyStack).toHaveLength(2);
+
+    // 4. Follow-up hashchange fired right after popstate is deduplicated
+    expect(controller.shouldHandleHashChangeTaskHash(backUrl.hash, 1_005)).toBe(false);
+
+    // 5. User clicks Browser Forward -> popstate resolves regular Home route cleanly
+    historyIdx = 1;
+    const fwdUrl = new URL(historyStack[historyIdx]!, "https://host");
+    expect(
+      resolvePopStateAction(fwdUrl.pathname, fwdUrl.search, fwdUrl.hash, {
+        basePath: "./",
+        staticMode: true,
+      }),
+    ).toEqual({ kind: "route", route: { kind: "home" } });
+
+    // 6. Later explicit hash paste triggers decode cleanly
+    expect(controller.shouldHandleHashChangeTaskHash("#s=v1.another", 2_000)).toBe(true);
   });
 });

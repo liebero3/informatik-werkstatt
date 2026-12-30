@@ -253,6 +253,80 @@ export function shouldPushIdeHistory(
   return !ideRoutesEqual(currentRoute, nextRoute) || hasServerlessTaskHash(currentHash);
 }
 
+export type PopStateAction =
+  | { readonly kind: "task-hash"; readonly hash: string }
+  | { readonly kind: "route"; readonly route: IdeRoute };
+
+/**
+ * Classifies a browser `popstate` navigation so Back/Forward onto a `#s=v1...` task link
+ * NEVER triggers `pushState` (which would wipe `#s=v1...` and forward history) and hands
+ * off cleanly to the serverless task-hash decoder.
+ */
+export function resolvePopStateAction(
+  pathname: string,
+  search: string,
+  hash: string,
+  options?: { readonly basePath?: string; readonly staticMode?: boolean },
+): PopStateAction {
+  if (hasServerlessTaskHash(hash)) {
+    return { kind: "task-hash", hash };
+  }
+  return {
+    kind: "route",
+    route: parseIdeRoute(pathname, search, {
+      ...(options?.basePath !== undefined ? { basePath: options.basePath } : {}),
+      ...(options?.staticMode ? { hash } : {}),
+    }),
+  };
+}
+
+export interface ServerlessTaskHashController {
+  /** Returns `true` strictly once for the initial boot `#s=v1...` hash. */
+  consumeInitial(hash: string): boolean;
+  /** Records a `#s=v1...` hash handled during `popstate` so the subsequent `hashchange` is deduplicated. */
+  handlePopStateTaskHash(hash: string, nowMs?: number): boolean;
+  /** Returns `true` when `hashchange` should decode `hash` (skipping immediate `popstate` duplicates). */
+  shouldHandleHashChangeTaskHash(hash: string, nowMs?: number): boolean;
+}
+
+const POPSTATE_HASHCHANGE_DEDUP_MS = 100;
+
+export function createServerlessTaskHashController(): ServerlessTaskHashController {
+  let initialConsumed = false;
+  let lastPopState: { readonly hash: string; readonly ts: number } | null = null;
+
+  return {
+    consumeInitial(hash: string): boolean {
+      if (initialConsumed || !hasServerlessTaskHash(hash)) {
+        return false;
+      }
+      initialConsumed = true;
+      return true;
+    },
+    handlePopStateTaskHash(hash: string, nowMs = Date.now()): boolean {
+      if (!hasServerlessTaskHash(hash)) {
+        return false;
+      }
+      lastPopState = { hash, ts: nowMs };
+      return true;
+    },
+    shouldHandleHashChangeTaskHash(hash: string, nowMs = Date.now()): boolean {
+      if (!hasServerlessTaskHash(hash)) {
+        return false;
+      }
+      if (
+        lastPopState !== null &&
+        lastPopState.hash === hash &&
+        nowMs - lastPopState.ts <= POPSTATE_HASHCHANGE_DEDUP_MS
+      ) {
+        lastPopState = null;
+        return false;
+      }
+      return true;
+    },
+  };
+}
+
 /**
  * Removes the `focus` query parameter from both `search` AND any query part inside `hash`
  * (e.g. `?focus=1#s=v1...` or `#/werkstatt/sql?focus=1&s=v1...`), preserving all other

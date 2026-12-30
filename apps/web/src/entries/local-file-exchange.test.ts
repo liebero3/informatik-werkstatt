@@ -197,6 +197,46 @@ describe("local-file-exchange — single & multi-file export/import (0 browser s
     }
   });
 
+  it("round-trips single-file Struktogramm exports into moduleKind 'struktogramm' even with 'java' fallback (#164)", () => {
+    const struktogrammJson = JSON.stringify(
+      {
+        version: 1,
+        model: { type: "InputNode", text: "Zahl n", followElement: null },
+        settings: { lang: "de", fontSize: "14", colorMode: "color", scale: "1", codeMode: "pseudocode" },
+      },
+      null,
+      2,
+    );
+
+    const exported = buildSingleFileExport(
+      { path: "struktogramm.json", content: struktogrammJson },
+      "struktogramm",
+    );
+    expect(exported.filename).toBe("struktogramm.json");
+
+    // Re-importing from HomeStartView (where fallback moduleKind defaults to "java")
+    const importedByName = parseImportedFiles(
+      [{ filename: exported.filename, content: exported.content }],
+      "java",
+    );
+    expect(importedByName.ok).toBe(true);
+    if (importedByName.ok) {
+      expect(importedByName.kind).toBe("files");
+      expect(importedByName.moduleKind).toBe("struktogramm");
+      expect(importedByName.activeFilePath).toBe("struktogramm.json");
+    }
+
+    // Also recognizes renamed StruktoLab JSON files (including optional `// nicht zeigen` header)
+    const importedRenamed = parseImportedFiles(
+      [{ filename: "schleife.json", content: `// nicht zeigen\n${struktogrammJson}` }],
+      "java",
+    );
+    expect(importedRenamed.ok).toBe(true);
+    if (importedRenamed.ok) {
+      expect(importedRenamed.moduleKind).toBe("struktogramm");
+    }
+  });
+
   it("excludes hidden grading tests (hiddenFromStudents / isHiddenTest) from shareable & exported files (#164)", () => {
     const workspaceShareable = collectShareableLocalProjectFiles({
       moduleKind: "java",

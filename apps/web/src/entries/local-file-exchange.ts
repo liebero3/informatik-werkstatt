@@ -308,6 +308,9 @@ function inferModuleKindFromFilename(
   if (lower.endsWith(".py")) return "python";
   if (lower.endsWith(".sql")) return "sql";
   if (lower.endsWith(".blocks.json")) return "blocks";
+  if (lower === "struktogramm.json" || lower.endsWith(".struktogramm.json")) {
+    return "struktogramm";
+  }
   if (
     lower.endsWith(".web.json") ||
     lower.endsWith(".html") ||
@@ -318,12 +321,25 @@ function inferModuleKindFromFilename(
     return "web";
   }
   if (lower.endsWith(".json")) {
+    const trimmed = content.trimStart();
+    // Struktogramm exports may start with a line-1 `// nicht zeigen` Beamer opt-out comment.
+    const jsonBody = trimmed.startsWith("//")
+      ? trimmed.slice(trimmed.indexOf("\n") + 1).trimStart()
+      : trimmed;
     try {
-      const parsed = JSON.parse(content) as Record<string, unknown> | null;
-      if (parsed !== null && typeof parsed === "object") {
+      const parsed = JSON.parse(jsonBody) as Record<string, unknown> | null;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
         if (parsed["schema"] === "oide.blocks.v1") return "blocks";
         if (parsed["schema"] === "oide.web.v1") return "web";
         if (parsed["schema"] === "oide.automata.v1") return "automata";
+        if (
+          (typeof parsed["version"] === "number" || typeof parsed["version"] === "string") &&
+          "model" in parsed &&
+          typeof parsed["settings"] === "object" &&
+          parsed["settings"] !== null
+        ) {
+          return "struktogramm";
+        }
       }
     } catch {
       // Keep fallback

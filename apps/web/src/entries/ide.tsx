@@ -148,6 +148,7 @@ import type {
 } from "./home-start-helpers.js";
 import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
+  createServerlessTaskHashController,
   formatIdeRoute,
   hasAuthHandoffQuery,
   hasServerlessTaskHash,
@@ -155,6 +156,7 @@ import {
   parseFocusMode,
   parseIdeRoute,
   preserveAuthHandoffQuery,
+  resolvePopStateAction,
   sanitizeAppReturnPath,
   shouldPushIdeHistory,
   stripFocusFromLocation,
@@ -800,6 +802,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [taskLinkChunkError, setTaskLinkChunkError] = useState<string | null>(null);
   const [taskLinkChunkRetryTick, setTaskLinkChunkRetryTick] = useState<number>(0);
   const fileImportInputRef = useRef<HTMLInputElement | null>(null);
+  const taskHashControllerRef = useRef(createServerlessTaskHashController());
+  const decodeAndApplyTaskHashRef = useRef<
+    (hash: string, isCancelled?: () => boolean) => Promise<void>
+  >(async () => {});
 
   useEffect(() => {
     if (!ramCheckpointsModalOpen || RamCheckpointsModalComp !== null) {
@@ -2226,48 +2232,50 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
   const showRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace") => {
-      const targetRouteUrl = capabilities.staticMode
-        ? formatIdeRoute(nextRoute, {
-            useHashRouting,
-            basePath: staticBasePath,
-          })
-        : formatIdeRoute(nextRoute);
+    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync") => {
+      if (mode !== "sync") {
+        const targetRouteUrl = capabilities.staticMode
+          ? formatIdeRoute(nextRoute, {
+              useHashRouting,
+              basePath: staticBasePath,
+            })
+          : formatIdeRoute(nextRoute);
 
-      const currentUrl = new URL(window.location.href);
-      const nextSearchParams = new URLSearchParams();
-      if (focusMode) {
-        nextSearchParams.set("focus", "1");
-      }
+        const currentUrl = new URL(window.location.href);
+        const nextSearchParams = new URLSearchParams();
+        if (focusMode) {
+          nextSearchParams.set("focus", "1");
+        }
 
-      let nextUrl: string;
-      if (useHashRouting) {
-        const searchStr = nextSearchParams.toString();
-        const searchPart = searchStr.length > 0 ? `?${searchStr}` : "";
-        nextUrl = `${currentUrl.pathname}${searchPart}${targetRouteUrl}`;
-      } else {
-        const withAuth = hasAuthHandoffQuery(window.location.search)
-          ? preserveAuthHandoffQuery(targetRouteUrl, window.location.search)
-          : targetRouteUrl;
-        if (focusMode && !withAuth.includes("focus=")) {
-          nextUrl = withAuth.includes("?") ? `${withAuth}&focus=1` : `${withAuth}?focus=1`;
+        let nextUrl: string;
+        if (useHashRouting) {
+          const searchStr = nextSearchParams.toString();
+          const searchPart = searchStr.length > 0 ? `?${searchStr}` : "";
+          nextUrl = `${currentUrl.pathname}${searchPart}${targetRouteUrl}`;
         } else {
-          nextUrl = withAuth;
+          const withAuth = hasAuthHandoffQuery(window.location.search)
+            ? preserveAuthHandoffQuery(targetRouteUrl, window.location.search)
+            : targetRouteUrl;
+          if (focusMode && !withAuth.includes("focus=")) {
+            nextUrl = withAuth.includes("?") ? `${withAuth}&focus=1` : `${withAuth}?focus=1`;
+          } else {
+            nextUrl = withAuth;
+          }
         }
-      }
 
-      const currentRoute = readLocationRoute({
-        basePath: staticBasePath,
-        staticMode: capabilities.staticMode,
-      });
-      if (mode === "push") {
-        // After Back and Forward the address is already the new one, unless a `#s=v1...` task
-        // hash is still in the address bar and must be cleared on return to Home.
-        if (shouldPushIdeHistory(currentRoute, nextRoute, window.location.hash)) {
-          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+        const currentRoute = readLocationRoute({
+          basePath: staticBasePath,
+          staticMode: capabilities.staticMode,
+        });
+        if (mode === "push") {
+          // After Back and Forward the address is already the new one, unless a `#s=v1...` task
+          // hash is still in the address bar and must be cleared on return to Home.
+          if (shouldPushIdeHistory(currentRoute, nextRoute, window.location.hash)) {
+            window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+          }
+        } else if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
+          window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
         }
-      } else if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
-        window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
       }
       routeRef.current = nextRoute;
       setRoute(nextRoute);
@@ -2353,7 +2361,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Decides for every change of route, also by the browser's buttons, whether the task is left. */
   const navigateToRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
+    (nextRoute: IdeRoute, mode: "push" | "replace" | "sync" = "push") => {
       if (ideRoutesEqual(routeRef.current, nextRoute)) {
         // Staying also calls off a leave that is still waiting for its save.
         leaveSeqRef.current += 1;
@@ -2371,18 +2379,43 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
   // sees the exam can no longer leave it, and no step back gets lost while the page starts.
   useLayoutEffect(() => {
-    const handlePopState = () =>
-      navigateToRoute(
-        readLocationRoute({
+    const handlePopState = () => {
+      const action = resolvePopStateAction(
+        window.location.pathname,
+        window.location.search,
+        window.location.hash,
+        {
           basePath: staticBasePath,
           staticMode: capabilities.staticMode,
-        }),
+        },
       );
+      if (action.kind === "task-hash") {
+        if (isNavigationLocked || isExamMode) {
+          restoreAddress();
+          return;
+        }
+        if (parseFocusMode(window.location.search, action.hash)) {
+          setFocusMode(true);
+        }
+        if (taskHashControllerRef.current.handlePopStateTaskHash(action.hash)) {
+          void decodeAndApplyTaskHashRef.current(action.hash);
+        }
+        return;
+      }
+      navigateToRoute(action.route, "sync");
+    };
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [capabilities.staticMode, navigateToRoute, staticBasePath]);
+  }, [
+    capabilities.staticMode,
+    isExamMode,
+    isNavigationLocked,
+    navigateToRoute,
+    restoreAddress,
+    staticBasePath,
+  ]);
 
   // Saving, restoring, deleting or refetching files can settle what the question was about. No
   // dependencies: the engine is no state, but each of these changes renders again.
@@ -5043,42 +5076,48 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     [closeActiveWorkspace, isExamMode, isNavigationLocked, leaveWorkspace, showRoute],
   );
 
-  // Lazy-decode initial `#s=v1...` serverless task link on mount (keeps task-hash-link.ts out of eager bundle).
+  decodeAndApplyTaskHashRef.current = async (hash: string, isCancelled?: () => boolean) => {
+    const mod = await import("./task-hash-link.js");
+    if (isCancelled?.() === true) {
+      return;
+    }
+    const decodedTask = mod.decodeServerlessTaskHash(hash);
+    if (decodedTask !== null) {
+      applyLocalProjectState({
+        moduleKind: decodedTask.moduleKind,
+        files: decodedTask.files,
+        activeFilePath: decodedTask.activeFilePath ?? decodedTask.files[0]!.path,
+        ...(decodedTask.title !== undefined ? { title: decodedTask.title } : {}),
+        ...(decodedTask.instructionsMarkdown !== undefined
+          ? { instructionsMarkdown: decodedTask.instructionsMarkdown }
+          : {}),
+        ...(decodedTask.seedSql !== undefined ? { seedSql: decodedTask.seedSql } : {}),
+        statusMessage: `Aufgaben-Link „${decodedTask.title ?? WORKSHOP_TITLES_DE[decodedTask.moduleKind]}“ geladen.`,
+        historyMode: "none",
+      });
+    }
+  };
+
+  // Lazy-decode initial `#s=v1...` serverless task link strictly ONCE on mount
+  // (must NOT re-run when focusMode or auth state updates, otherwise student edits are overwritten).
   useEffect(() => {
     if (!hasInitialServerlessTaskHash) {
       return;
     }
+    const initialHash = window.location.hash;
+    if (!taskHashControllerRef.current.consumeInitial(initialHash)) {
+      return;
+    }
     let cancelled = false;
-    void import("./task-hash-link.js")
-      .then((mod) => {
-        if (cancelled) {
-          return;
-        }
-        const decodedTask = mod.decodeServerlessTaskHash(window.location.hash);
-        if (decodedTask !== null) {
-          applyLocalProjectState({
-            moduleKind: decodedTask.moduleKind,
-            files: decodedTask.files,
-            activeFilePath: decodedTask.activeFilePath ?? decodedTask.files[0]!.path,
-            ...(decodedTask.title !== undefined ? { title: decodedTask.title } : {}),
-            ...(decodedTask.instructionsMarkdown !== undefined
-              ? { instructionsMarkdown: decodedTask.instructionsMarkdown }
-              : {}),
-            ...(decodedTask.seedSql !== undefined ? { seedSql: decodedTask.seedSql } : {}),
-            statusMessage: `Aufgaben-Link „${decodedTask.title ?? WORKSHOP_TITLES_DE[decodedTask.moduleKind]}“ geladen.`,
-            historyMode: "none",
-          });
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setInitialTaskHashLoading(false);
-        }
-      });
+    void decodeAndApplyTaskHashRef.current(initialHash, () => cancelled).finally(() => {
+      if (!cancelled) {
+        setInitialTaskHashLoading(false);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [applyLocalProjectState, hasInitialServerlessTaskHash]);
+  }, [hasInitialServerlessTaskHash]);
 
   // Listen for hash changes in static mode (hash routing `#/werkstatt/...` or pasted `#s=v1...` task links).
   useEffect(() => {
@@ -5091,23 +5130,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       }
       const currentHash = window.location.hash;
       if (hasServerlessTaskHash(currentHash)) {
-        void import("./task-hash-link.js").then((mod) => {
-          const decodedTask = mod.decodeServerlessTaskHash(currentHash);
-          if (decodedTask !== null) {
-            applyLocalProjectState({
-              moduleKind: decodedTask.moduleKind,
-              files: decodedTask.files,
-              activeFilePath: decodedTask.activeFilePath ?? decodedTask.files[0]!.path,
-              ...(decodedTask.title !== undefined ? { title: decodedTask.title } : {}),
-              ...(decodedTask.instructionsMarkdown !== undefined
-                ? { instructionsMarkdown: decodedTask.instructionsMarkdown }
-                : {}),
-              ...(decodedTask.seedSql !== undefined ? { seedSql: decodedTask.seedSql } : {}),
-              statusMessage: `Aufgaben-Link „${decodedTask.title ?? WORKSHOP_TITLES_DE[decodedTask.moduleKind]}“ geladen.`,
-              historyMode: "none",
-            });
-          }
-        });
+        if (taskHashControllerRef.current.shouldHandleHashChangeTaskHash(currentHash)) {
+          void decodeAndApplyTaskHashRef.current(currentHash);
+        }
         return;
       }
       if (capabilities.staticMode && currentHash.startsWith("#/")) {
@@ -5116,7 +5141,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           staticMode: true,
         });
         if (!ideRoutesEqual(routeRef.current, next)) {
-          navigateToRoute(next, "replace");
+          navigateToRoute(next, "sync");
         }
       }
     };
@@ -5125,7 +5150,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       window.removeEventListener("hashchange", handleHashChange);
     };
   }, [
-    applyLocalProjectState,
     capabilities.staticMode,
     isExamMode,
     isNavigationLocked,

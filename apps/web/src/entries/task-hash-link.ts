@@ -10,37 +10,12 @@
  */
 
 import type { ModuleKind } from "@oide/contracts";
-import { packageWebFilesAsProjectDoc } from "./local-file-exchange.js";
+import { isWorkshopModuleKind } from "./ide-router.js";
+import {
+  isValidLocalProjectPath,
+  packageWebFilesAsProjectDoc,
+} from "./local-file-exchange.js";
 import type { LocalProjectFile } from "./shareable-files.js";
-
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-
-function isValidLocalProjectPath(rawPath: string): boolean {
-  const trimmed = rawPath.trim();
-  if (trimmed.length === 0 || trimmed.length > 180 || trimmed !== rawPath) {
-    return false;
-  }
-  if (
-    CONTROL_CHAR_RE.test(trimmed) ||
-    trimmed.includes("\\") ||
-    trimmed.startsWith("/") ||
-    trimmed.endsWith("/")
-  ) {
-    return false;
-  }
-  return trimmed.split("/").every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
-}
-
-const VALID_MODULE_KINDS: ReadonlySet<string> = new Set<ModuleKind>([
-  "java",
-  "python",
-  "sql",
-  "blocks",
-  "web",
-  "automata",
-  "struktogramm",
-]);
 
 export const MAX_TASK_HASH_B64_LENGTH = 64_000;
 export const MAX_TASK_HASH_FILES = 32;
@@ -96,7 +71,7 @@ function decodeBase64UrlToUtf8(b64url: string): string | null {
 export function encodeServerlessTaskHash(
   payload: ServerlessTaskPayload,
 ): EncodeServerlessTaskOutcome {
-  if (!VALID_MODULE_KINDS.has(payload.moduleKind)) {
+  if (!isWorkshopModuleKind(payload.moduleKind)) {
     return { ok: false, errorDe: "Unbekannte Werkstatt-Art für Aufgaben-Link." };
   }
   const validFiles = payload.files.filter((f) => isValidLocalProjectPath(f.path));
@@ -198,10 +173,10 @@ export function decodeServerlessTaskHash(hash: string): ServerlessTaskPayload | 
 
   const obj = parsed as Record<string, unknown>;
   const rawModule = typeof obj["m"] === "string" ? obj["m"].trim().toLowerCase() : "";
-  if (!VALID_MODULE_KINDS.has(rawModule)) {
+  if (!isWorkshopModuleKind(rawModule)) {
     return null;
   }
-  const moduleKind = rawModule as ModuleKind;
+  const moduleKind: ModuleKind = rawModule;
 
   const rawFiles = obj["f"];
   if (!Array.isArray(rawFiles) || rawFiles.length === 0 || rawFiles.length > MAX_TASK_HASH_FILES) {
