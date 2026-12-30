@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import { setModuleOptOut } from "../meta/index.js";
 import {
   BLOCKS_SCHEMA_VERSION,
+  BLOCKS_SCHEMA_VERSION_V2,
   MAX_DEPTH,
   MAX_NODES,
+  MAX_PROCEDURES,
   parseBlockProgram,
   serializeBlockProgram,
   setBlocksOptOut,
+  validateBlockProgram,
   type BlockNode,
   type BlockProgramDocument,
 } from "./ast.js";
@@ -67,6 +70,29 @@ describe("openBlockProgram", () => {
     const opened = openBlockProgram(serializeBlockProgram({ ...hexagon, fibers: [] }));
     expect(opened.doc.fibers).toHaveLength(1);
     expect(opened.doc.meta).toEqual(hexagon.meta);
+  });
+
+  it("picks a collision-free start fiber id when fibers is empty and a procedure uses id 'main'", () => {
+    const source = serializeBlockProgram({
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [],
+      procedures: [{ id: "main", name: "StartHelfer", params: [], body: [] }],
+    });
+    const opened = openBlockProgram(source);
+    expect(opened.status).toBe("ready");
+    expect(opened.doc.fibers).toHaveLength(1);
+    expect(opened.doc.fibers[0]!.id).not.toBe("main");
+    expect(validateBlockProgram(opened.doc).valid).toBe(true);
+
+    const next = insertAt(
+      opened.doc,
+      { fiberId: opened.doc.fibers[0]!.id, branch: "blocks", index: 0 },
+      { id: "step-1", kind: "turtle_forward", steps: { kind: "number", value: 20 } },
+    );
+    const saved = prepareBlockEdit(opened, next);
+    expect(saved.status).toBe("saved");
+    expect(saved.status === "saved" && validateBlockProgram(saved.source).valid).toBe(true);
   });
 
   it("gives blocks with a shared id their own id before editing", () => {
@@ -215,6 +241,24 @@ describe("prepareBlockEdit", () => {
     }
     expect(refused).toContain("tief");
     expect(openBlockProgram(serializeBlockProgram(deep)).status).toBe("ready");
+  });
+
+  it("refuses programs exceeding MAX_PROCEDURES with a clear German message", () => {
+    const tooManyProcs: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      procedures: Array.from({ length: MAX_PROCEDURES + 1 }, (_, i) => ({
+        id: `proc-${i + 1}`,
+        name: `Block${i + 1}`,
+        params: [],
+        body: [],
+      })),
+    };
+    expect(prepareBlockEdit(opened, tooManyProcs)).toMatchObject({
+      status: "refused",
+      reasonDe: expect.stringContaining(String(MAX_PROCEDURES)) as string,
+    });
   });
 
   it("keeps the beamer opt-out on every edit, even when a template is loaded", () => {

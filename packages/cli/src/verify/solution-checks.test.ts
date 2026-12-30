@@ -165,6 +165,62 @@ describe("oide verify on damaged copies of the sample curriculum", SLOW, () => {
     expect(diagnostics[0]?.message).toContain("6 Blöcke");
   });
 
+  it("counts blocks inside oide.blocks.v2 procedure bodies toward maxBlocks", () => {
+    edit(`${BLOCKS}/oide.yaml`, "maxBlocks: 12", "maxBlocks: 4");
+    write(
+      `${BLOCKS}/solution/program.blocks.json`,
+      JSON.stringify(
+        {
+          schema: "oide.blocks.v2",
+          mode: "turtle",
+          procedures: [
+            {
+              id: "proc-seite",
+              name: "Seite",
+              params: [{ id: "p-len", name: "len", type: "number" }],
+              body: [
+                {
+                  id: "p-fwd",
+                  kind: "turtle_forward",
+                  steps: { kind: "param_ref", paramId: "p-len" },
+                },
+                { id: "p-left", kind: "turtle_turn_left", deg: { kind: "number", value: 60 } },
+              ],
+            },
+          ],
+          fibers: [
+            {
+              id: "main",
+              trigger: "on_start",
+              blocks: [
+                {
+                  id: "rep",
+                  kind: "repeat",
+                  times: { kind: "number", value: 6 },
+                  body: [
+                    {
+                      id: "call-seite",
+                      kind: "call_procedure",
+                      procedureId: "proc-seite",
+                      args: { "p-len": { kind: "number", value: 80 } },
+                    },
+                  ],
+                },
+                { id: "done", kind: "say", text: { kind: "string", value: "Sechseck fertig!" } },
+              ],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    const { diagnostics } = verifyTask(BLOCKS);
+    // 3 blocks in fibers (repeat, call_procedure, say) + 2 blocks in procedure body = 5 > 4
+    expect(codes(diagnostics)).toEqual(["MAX_BLOCKS_EXCEEDED"]);
+    expect(diagnostics[0]?.message).toContain("5 Blöcke");
+  });
+
   it("runs the JUnit tests against the Java solution", () => {
     const solution = `${JAVA}/solution/DruckerWarteschlange.java`;
     edit(solution, "this.auftraege.dequeue();", "");

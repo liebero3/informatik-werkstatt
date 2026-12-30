@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { BlockNode } from "./ast.js";
+import type { BlockNode, ProcedureDefinition } from "./ast.js";
 import {
   describeBlock,
   describeInsertionPointDe,
   formatExprDe,
   getBlockTextDe,
   getFiberTextDe,
+  getProcedureTextDe,
   formatNumberDe,
   parseNumberDe,
   stepNumber,
@@ -131,5 +132,29 @@ describe("block registry", () => {
     expect(
       getFiberTextDe({ id: "s", trigger: "on_broadcast", eventName: "los", blocks: [] }),
     ).toBe("Wenn Signal „los“ kommt");
+  });
+
+  it("describes custom procedure definitions, calls, parameters, and palette items", () => {
+    const poly = getBlocksPreset("polygon").document;
+    const proc: ProcedureDefinition = poly.procedures![0]!;
+    expect(getProcedureTextDe(proc)).toBe("Definiere Vieleck (seiten, laenge)");
+    expect(getProcedureTextDe({ ...proc, params: [] })).toBe("Definiere Vieleck");
+
+    const call = findBlockPath(poly, "poly-call-6")!.block;
+    expect(describeBlock(call, poly.procedures).category).toBe("procedures");
+    expect(getBlockTextDe(call, poly)).toBe("Vieleck seiten: 6 laenge: 70");
+
+    const fwd = findBlockPath(poly, "poly-fwd")!.block;
+    expect(getBlockTextDe(fwd, poly)).toBe("Gehe laenge vor");
+    expect(formatExprDe({ kind: "param_ref", paramId: "p-seiten" }, proc.params)).toBe("seiten");
+    expect(
+      describeInsertionPointDe(poly, { fiberId: proc.id, branch: "blocks", index: 0 }),
+    ).toBe("am Anfang von „Definiere Vieleck“");
+
+    const palette = getPaletteItems("turtle", poly.procedures);
+    const procItem = palette.find((item) => item.procedureId === proc.id)!;
+    expect(procItem.category).toBe("procedures");
+    expect(procItem.labelDe).toBe("Vieleck (seiten, laenge)");
+    expect(describeBlock(procItem.block, poly.procedures).parts[0]?.type).toBe("text");
   });
 });

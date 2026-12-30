@@ -3,6 +3,7 @@ import {
   BlockProgramValidationError,
   MAX_DEPTH,
   MAX_NODES,
+  MAX_PROCEDURES,
   parseBlockProgram,
   serializeBlockProgram,
   validateBlockProgram,
@@ -14,6 +15,9 @@ import { ensureUniqueBlockIds } from "./operations.js";
  * Bridge between the saved file and the editor. Everything that decides whether a pupil's file
  * may be overwritten lives here, free of UI, so it can be tested directly.
  */
+
+/** User-facing German notice when the procedure cap (`MAX_PROCEDURES`) is reached. */
+export const MAX_PROCEDURES_NOTICE_DE = `Du kannst höchstens ${MAX_PROCEDURES} eigene Bausteine anlegen. Lösche zuerst einen Baustein, den du nicht mehr brauchst.`;
 
 export type OpenedBlockProgram =
   | { readonly status: "ready"; readonly doc: BlockProgramDocument }
@@ -30,9 +34,24 @@ export type OpenedBlockProgram =
 export function openBlockProgram(source: string): OpenedBlockProgram {
   try {
     const doc = ensureUniqueBlockIds(parseBlockProgram(completeBlankDocument("blocks", source)));
+    if (doc.fibers.length > 0) {
+      return { status: "ready", doc };
+    }
+    const usedProcIds = new Set((doc.procedures ?? []).map((proc) => proc.id));
+    let fiberId = EMPTY_BLOCK_PROGRAM.fibers[0]!.id;
+    if (usedProcIds.has(fiberId)) {
+      let n = 1;
+      while (usedProcIds.has(`main-${n}`)) {
+        n += 1;
+      }
+      fiberId = `main-${n}`;
+    }
     return {
       status: "ready",
-      doc: doc.fibers.length > 0 ? doc : { ...doc, fibers: EMPTY_BLOCK_PROGRAM.fibers },
+      doc: {
+        ...doc,
+        fibers: [{ id: fiberId, trigger: "on_start", blocks: [] }],
+      },
     };
   } catch (err) {
     const issue = err instanceof BlockProgramValidationError ? err.issues[0] : undefined;
@@ -100,11 +119,13 @@ export function prepareBlockEdit(
     return {
       status: "refused",
       reasonDe:
-        maxDepth > MAX_DEPTH
-          ? "So tief lassen sich Bausteine nicht ineinander stecken."
-          : nodeCount >= MAX_NODES
-            ? "Dein Programm ist voll. Lösche zuerst Bausteine, die du nicht mehr brauchst."
-            : "Diese Änderung ist nicht möglich. Dein Programm bleibt, wie es war.",
+        (next.procedures?.length ?? 0) > MAX_PROCEDURES
+          ? MAX_PROCEDURES_NOTICE_DE
+          : maxDepth > MAX_DEPTH
+            ? "So tief lassen sich Bausteine nicht ineinander stecken."
+            : nodeCount >= MAX_NODES
+              ? "Dein Programm ist voll. Lösche zuerst Bausteine, die du nicht mehr brauchst."
+              : "Diese Änderung ist nicht möglich. Dein Programm bleibt, wie es war.",
     };
   }
   return { status: "saved", source: serializeBlockProgram(preserved) };

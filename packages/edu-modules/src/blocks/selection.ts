@@ -1,8 +1,8 @@
-import type { BlockNode, BlockProgramDocument } from "./ast.js";
+import type { BlockNode, BlockProgramDocument, ProcedureDefinition } from "./ast.js";
 
 /**
- * Read-only structure helpers for `oide.blocks.v1`: which lists a block contains, where blocks
- * can be inserted, and in which order everything appears on screen.
+ * Read-only structure helpers for `oide.blocks.v1` / `oide.blocks.v2`: which lists a block
+ * contains, where blocks can be inserted, and in which order everything appears on screen.
  * 100% isomorphic: zero DOM, zero Preact, zero `node:*` imports.
  */
 
@@ -42,10 +42,11 @@ export interface BlockPath {
   readonly block: BlockNode;
 }
 
-/** Top-level stack of blocks with its own hat. */
+/** Top-level stack of blocks with its own hat (either a fiber or a procedure definition). */
 export interface BlockStack {
   readonly id: string;
   readonly blocks: readonly BlockNode[];
+  readonly procedureId?: string;
 }
 
 /**
@@ -53,7 +54,46 @@ export interface BlockStack {
  * `mapStacks` in `operations.ts` is its writing counterpart.
  */
 export function getBlockStacks(doc: BlockProgramDocument): readonly BlockStack[] {
-  return doc.fibers;
+  const procedures = doc.procedures ?? [];
+  if (procedures.length === 0) {
+    return doc.fibers;
+  }
+  return [
+    ...doc.fibers,
+    ...procedures.map(
+      (proc): BlockStack => ({
+        id: proc.id,
+        blocks: proc.body,
+        procedureId: proc.id,
+      }),
+    ),
+  ];
+}
+
+function hasBlockInList(blocks: readonly BlockNode[], blockId: string): boolean {
+  for (const block of blocks) {
+    if (block.id === blockId) {
+      return true;
+    }
+    for (const { blocks: nested } of getBlockBranches(block)) {
+      if (hasBlockInList(nested, blockId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Returns the procedure definition that encloses `blockId`, or `null` if it is in a fiber. */
+export function findEnclosingProcedure(
+  doc: Pick<BlockProgramDocument, "procedures">,
+  blockId: string,
+): ProcedureDefinition | null {
+  const procedures = doc.procedures;
+  if (procedures === undefined || procedures.length === 0) {
+    return null;
+  }
+  return procedures.find((proc) => hasBlockInList(proc.body, blockId)) ?? null;
 }
 
 /** Fails to compile when a union member is not handled; throws if it still happens at runtime. */
@@ -91,6 +131,7 @@ export function getBlockBranches(block: BlockNode): readonly BlockBranchContent[
     case "grid_put_down":
     case "grid_mark":
     case "grid_unmark":
+    case "call_procedure":
       return [];
     default:
       return assertNever(block);

@@ -39,7 +39,7 @@ describe("blocks.css colours", () => {
   it.each(THEMES)("$id: text on blocks and block outlines are easy to see", ({ id, minText }) => {
     const colors = readThemeColors(css, id);
     const surface = readThemeColors(tokens, id).get("--oide-surface")!;
-    for (const category of ["motion", "pen_world", "control", "vars"]) {
+    for (const category of ["motion", "pen_world", "control", "vars", "procedures"]) {
       const ink = colors.get(`--blk-${category}-ink`)!;
       const fills = [`--blk-${category}`, `--blk-${category}-alt`].flatMap(
         (name) => colors.get(name) ?? [],

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { BinaryOp, ExprNode } from "./ast.js";
+import type { BinaryOp, ExprNode, ProcedureParam } from "./ast.js";
 import { getTypeHintDe, inferExprType } from "./expr-types.js";
 
 const five: ExprNode = { kind: "number", value: 5 };
@@ -59,5 +59,32 @@ describe("getTypeHintDe", () => {
       expect(getTypeHintDe(expr, "string")).toBeNull();
       expect(getTypeHintDe(expr, "any")).toBeNull();
     }
+  });
+
+  it("checks typed param_ref expressions against enclosing procedure scope", () => {
+    const scopeParams: readonly ProcedureParam[] = [
+      { id: "p-num", name: "laenge", type: "number" },
+      { id: "p-str", name: "text", type: "string" },
+      { id: "p-bool", name: "aktiv", type: "boolean" },
+    ];
+    const numParam: ExprNode = { kind: "param_ref", paramId: "p-num" };
+    const strParam: ExprNode = { kind: "param_ref", paramId: "p-str" };
+    const boolParam: ExprNode = { kind: "param_ref", paramId: "p-bool" };
+    const foreignParam: ExprNode = { kind: "param_ref", paramId: "p-other" };
+    const typeMap = new Map(scopeParams.map((p) => [p.id, p.type]));
+
+    expect(inferExprType(numParam, typeMap)).toBe("number");
+    expect(inferExprType(strParam, typeMap)).toBe("string");
+    expect(inferExprType(boolParam, typeMap)).toBe("boolean");
+    expect(inferExprType(foreignParam, typeMap)).toBe("unknown");
+
+    expect(getTypeHintDe(numParam, "number", scopeParams)).toBeNull();
+    expect(getTypeHintDe(boolParam, "boolean", scopeParams)).toBeNull();
+    expect(getTypeHintDe(strParam, "string", scopeParams)).toBeNull();
+    expect(getTypeHintDe(numParam, "boolean", scopeParams)).toBe(question);
+    expect(getTypeHintDe(boolParam, "number", scopeParams)).toBe(number);
+    expect(getTypeHintDe(strParam, "number", scopeParams)).toBe(number);
+    expect(getTypeHintDe(foreignParam, "number", scopeParams)).toContain("gehört nicht");
+    expect(getTypeHintDe(numParam, "number", [])).toContain("gehört nicht");
   });
 });

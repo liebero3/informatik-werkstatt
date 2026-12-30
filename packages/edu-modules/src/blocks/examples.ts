@@ -1,11 +1,12 @@
 import { OKABE_ITO_PALETTE, parseGridWorldV1 } from "@oide/stage/core";
 import {
   BLOCKS_SCHEMA_VERSION,
+  BLOCKS_SCHEMA_VERSION_V2,
   serializeBlockProgram,
   type BlockProgramDocument,
 } from "./ast.js";
 
-export type BlocksPresetId = "hexagon" | "spiral" | "maze";
+export type BlocksPresetId = "hexagon" | "spiral" | "maze" | "polygon";
 
 export interface BlocksPreset {
   readonly id: BlocksPresetId;
@@ -146,6 +147,86 @@ const MAZE_DOC: BlockProgramDocument = {
   ],
 };
 
+const POLYGON_DOC: BlockProgramDocument = {
+  schema: BLOCKS_SCHEMA_VERSION_V2,
+  mode: "turtle",
+  meta: {
+    title: "Vielecke mit eigenem Baustein",
+  },
+  procedures: [
+    {
+      id: "proc-vieleck",
+      name: "Vieleck",
+      params: [
+        { id: "p-seiten", name: "seiten", type: "number" },
+        { id: "p-laenge", name: "laenge", type: "number" },
+      ],
+      body: [
+        {
+          id: "poly-repeat",
+          kind: "repeat",
+          times: { kind: "param_ref", paramId: "p-seiten" },
+          body: [
+            {
+              id: "poly-fwd",
+              kind: "turtle_forward",
+              steps: { kind: "param_ref", paramId: "p-laenge" },
+            },
+            {
+              id: "poly-turn",
+              kind: "turtle_turn_left",
+              deg: {
+                kind: "binary",
+                op: "/",
+                left: { kind: "number", value: 360 },
+                right: { kind: "param_ref", paramId: "p-seiten" },
+              },
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  fibers: [
+    {
+      id: "main",
+      trigger: "on_start",
+      blocks: [
+        { id: "poly-c1", kind: "turtle_color", color: OKABE_ITO_PALETTE.BLUE },
+        {
+          id: "poly-call-3",
+          kind: "call_procedure",
+          procedureId: "proc-vieleck",
+          args: {
+            "p-seiten": { kind: "number", value: 3 },
+            "p-laenge": { kind: "number", value: 70 },
+          },
+        },
+        { id: "poly-c2", kind: "turtle_color", color: OKABE_ITO_PALETTE.VERMILION },
+        {
+          id: "poly-call-4",
+          kind: "call_procedure",
+          procedureId: "proc-vieleck",
+          args: {
+            "p-seiten": { kind: "number", value: 4 },
+            "p-laenge": { kind: "number", value: 70 },
+          },
+        },
+        { id: "poly-c3", kind: "turtle_color", color: OKABE_ITO_PALETTE.BLUISH_GREEN },
+        {
+          id: "poly-call-6",
+          kind: "call_procedure",
+          procedureId: "proc-vieleck",
+          args: {
+            "p-seiten": { kind: "number", value: 6 },
+            "p-laenge": { kind: "number", value: 70 },
+          },
+        },
+      ],
+    },
+  ],
+};
+
 export const BLOCKS_PRESETS: readonly BlocksPreset[] = [
   {
     id: "hexagon",
@@ -164,6 +245,13 @@ export const BLOCKS_PRESETS: readonly BlocksPreset[] = [
     labelDe: "Labyrinth-Roboter (GridWorld)",
     descriptionDe: "Steuert den Roboter mit Sensoren (vor frei?, Gegenstand?, Ziel?) durch das Labyrinth.",
     document: MAZE_DOC,
+  },
+  {
+    id: "polygon",
+    labelDe: "Vielecke mit eigenem Baustein (Turtle)",
+    descriptionDe:
+      "Definiert den eigenen Baustein „Vieleck(seiten, laenge)“ und zeichnet Dreieck, Quadrat und Sechseck.",
+    document: POLYGON_DOC,
   },
 ];
 

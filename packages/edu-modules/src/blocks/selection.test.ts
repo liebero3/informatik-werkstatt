@@ -3,8 +3,10 @@ import { getBlocksPreset } from "./examples.js";
 import { insertAt } from "./operations.js";
 import {
   findBlockPath,
+  findEnclosingProcedure,
   flattenBlockIds,
   getBlockRange,
+  getBlockStacks,
   getBlocksAt,
   getFiberEndPoint,
   getNextInsertionPoint,
@@ -133,6 +135,19 @@ describe("getBlockRange", () => {
   it("is empty for blocks of different scripts and unknown blocks", () => {
     expect(range("maze-say", "other")).toEqual([]);
     expect(range("maze-say", "missing")).toEqual([]);
+    expect(range("missing", "maze-say")).toBeDefined();
     expect(range("missing", "maze-say")).toEqual([]);
+  });
+
+  it("traverses procedure stacks and resolves enclosing procedure scope", () => {
+    const poly = getBlocksPreset("polygon").document;
+    expect(getBlockStacks(poly).map((s) => s.id)).toEqual(["main", "proc-vieleck"]);
+    expect(findEnclosingProcedure(poly, "poly-fwd")?.id).toBe("proc-vieleck");
+    expect(findEnclosingProcedure(poly, "poly-call-3")).toBeNull();
+    expect(getBlockRange(poly, "poly-fwd", "poly-turn")).toEqual(["poly-fwd", "poly-turn"]);
+    expect(getBlockRange(poly, "poly-call-3", "poly-fwd")).toEqual([]);
+    expect(
+      isValidInsertionPoint(poly, { fiberId: "proc-vieleck", branch: "blocks", index: 1 }),
+    ).toBe(true);
   });
 });

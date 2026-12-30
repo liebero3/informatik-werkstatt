@@ -1,5 +1,12 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { BlockNode, BlockProgramDocument, BlockProgramMode } from "./ast.js";
+import {
+  MAX_PROCEDURES,
+  type BlockNode,
+  type BlockProgramDocument,
+  type BlockProgramMode,
+  type ProcedureDefinition,
+  type ProcedureParam,
+} from "./ast.js";
 import type { BlockAction } from "./BlockActionBar.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
 import type { DropTarget } from "./drag-controller.js";
@@ -12,16 +19,20 @@ import {
   type HistoryDirection,
 } from "./history.js";
 import {
+  addProcedure,
+  createProcedureDefinition,
   duplicateBlock,
   insertAt,
   moveBlock,
   removeById,
+  removeProcedure,
   toggleDisabled,
   updateBlock,
+  updateProcedure,
   wrapRange,
 } from "./operations.js";
-import { getPaletteItems, type PaletteItem } from "./palette-items.js";
-import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
+import { createProcedurePaletteItem, getPaletteItems, type PaletteItem } from "./palette-items.js";
+import { MAX_PROCEDURES_NOTICE_DE, openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
   flattenBlockIds,
@@ -40,7 +51,7 @@ import {
 } from "./selection.js";
 
 const ACTIVE_SEAM = ".oide-blk-seam[data-active=true]";
-const FIRST_PALETTE_ITEM = ".oide-blk-palette .oide-blocks-palette-btn";
+const FIRST_PALETTE_ITEM = ".oide-blk-palette .oide-blocks-palette-btn:not(:disabled)";
 const SLOT = ".oide-blk-slot";
 const FIRST_WRAP_BUTTON = ".oide-blk-card button";
 
@@ -96,6 +107,8 @@ export interface UseBlockEditorOptions {
   readonly onInteract: () => void;
   /** The keyboard asks for the palette, which may be closed. */
   readonly onOpenPalette: () => void;
+  /** Suppresses global undo shortcuts while an external modal dialog is open. */
+  readonly hasExternalDialogOpen?: boolean;
 }
 
 /**
@@ -108,6 +121,7 @@ export function useBlockEditor({
   onChange,
   onInteract,
   onOpenPalette,
+  hasExternalDialogOpen = false,
 }: UseBlockEditorOptions) {
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [mark, setMark] = useState<InsertionPoint | null>(null);
@@ -147,7 +161,19 @@ export function useBlockEditor({
 
   const opened = useMemo(() => openBlockProgram(source), [source]);
   const { doc } = opened;
-  const recentItems = recent.mode === doc.mode ? recent.items : [];
+  const recentItems = useMemo(() => {
+    if (recent.mode !== doc.mode) {
+      return [];
+    }
+    const procsById = new Map((doc.procedures ?? []).map((p) => [p.id, p]));
+    return recent.items.flatMap((item): readonly PaletteItem[] => {
+      if (item.procedureId === undefined) {
+        return [item];
+      }
+      const liveProc = procsById.get(item.procedureId);
+      return liveProc === undefined ? [] : [createProcedurePaletteItem(liveProc)];
+    });
+  }, [doc.mode, doc.procedures, recent]);
   const selectedBlock =
     selectedBlockId === null ? null : (findBlockPath(doc, selectedBlockId)?.block ?? null);
   const insertionPoint = useMemo(
@@ -356,7 +382,8 @@ export function useBlockEditor({
       }
       selectIn(nextDoc, inserted.id);
       // Known items keep their place, so a second tap on the same spot repeats the block.
-      if (!recentItems.some(({ labelDe }) => labelDe === item.labelDe)) {
+      const itemKey = item.procedureId ?? item.labelDe;
+      if (!recentItems.some((candidate) => (candidate.procedureId ?? candidate.labelDe) === itemKey)) {
         setRecent({ mode: doc.mode, items: [item, ...recentItems].slice(0, 2) });
       }
       setAnnouncement(`${item.labelDe} eingefügt ${describeInsertionPointDe(doc, insertionPoint)}.`);
@@ -378,6 +405,11 @@ export function useBlockEditor({
     returnsToProgramRef.current = false;
     returnToProgram(selectedBlock?.id ?? null);
   }, [returnToProgram, selectedBlock]);
+
+  /** Cancels pending keyboard focus return to the tree (e.g. when a modal dialog opens). */
+  const cancelPaletteReturnFocus = useCallback(() => {
+    returnsToProgramRef.current = false;
+  }, []);
 
   const replaceBlock = useCallback(
     (block: BlockNode, isValue: boolean) => {
@@ -403,10 +435,10 @@ export function useBlockEditor({
 
   const cancelTemplate = useCallback(() => setPendingTemplate(null), []);
 
-  /** Loads a template; asks first when that would delete blocks. */
+  /** Loads a template; asks first when that would delete blocks or custom procedures. */
   const requestTemplate = useCallback(
     (template: BlockTemplate) => {
-      if (flattenBlockIds(doc).length === 0) {
+      if (flattenBlockIds(doc).length === 0 && (doc.procedures?.length ?? 0) === 0) {
         replaceProgram(template);
       } else {
         setPendingTemplate(template);
@@ -425,7 +457,7 @@ export function useBlockEditor({
         requestFocus(`${ACTIVE_SEAM} button`);
         const inside = flattenBlockIds(doc).length - flattenBlockIds(nextDoc).length - 1;
         const contentDe = inside > 0 ? ` samt Inhalt (${countBlocksDe(inside)})` : "";
-        const textDe = `„${getBlockTextDe(block)}“${contentDe} gelöscht.`;
+        const textDe = `„${getBlockTextDe(block, doc)}“${contentDe} gelöscht.`;
         setDeletedTextDe(textDe);
         setAnnouncement(textDe);
         scrollIntoView(ACTIVE_SEAM);
@@ -441,7 +473,7 @@ export function useBlockEditor({
       const copy = point === null ? undefined : getBlocksAt(nextDoc, point)?.[point.index];
       if (copy !== undefined && commit(nextDoc)) {
         selectIn(nextDoc, copy.id);
-        setAnnouncement(`${getBlockTextDe(block)} verdoppelt.`);
+        setAnnouncement(`${getBlockTextDe(block, doc)} verdoppelt.`);
         scrollIntoView(rowSelector(copy.id));
       }
     },
@@ -457,7 +489,7 @@ export function useBlockEditor({
           requestFocus(nameSelector(block.id));
         }
         setAnnouncement(
-          `${getBlockTextDe(block)} verschoben ${describeInsertionPointDe(doc, target)}.`,
+          `${getBlockTextDe(block, doc)} verschoben ${describeInsertionPointDe(doc, target)}.`,
         );
         scrollIntoView(rowSelector(block.id));
       }
@@ -485,12 +517,74 @@ export function useBlockEditor({
       if (commit(toggleDisabled(doc, block.id))) {
         setAnnouncement(
           block.disabled === true
-            ? `${getBlockTextDe(block)} läuft wieder mit.`
-            : `${getBlockTextDe(block)} pausiert. Das Programm überspringt den Block.`,
+            ? `${getBlockTextDe(block, doc)} läuft wieder mit.`
+            : `${getBlockTextDe(block, doc)} pausiert. Das Programm überspringt den Block.`,
         );
       }
     },
     [commit, doc],
+  );
+
+  const createProcedure = useCallback(
+    (name: string, params: readonly ProcedureParam[]): ProcedureDefinition | null => {
+      if ((doc.procedures?.length ?? 0) >= MAX_PROCEDURES) {
+        setNotice(MAX_PROCEDURES_NOTICE_DE);
+        setAnnouncement(MAX_PROCEDURES_NOTICE_DE);
+        return null;
+      }
+      const definition = createProcedureDefinition(doc, name, params);
+      if (definition === null) {
+        return null;
+      }
+      const nextDoc = addProcedure(doc, definition);
+      if (nextDoc === doc || !commit(nextDoc)) {
+        return null;
+      }
+      setSelectedBlockId(null);
+      setMark({ fiberId: definition.id, branch: "blocks", index: 0 });
+      setAnnouncement(`Eigener Baustein „${definition.name}“ erstellt.`);
+      scrollIntoView(`[data-procedure-id="${CSS.escape(definition.id)}"]`, ACTIVE_SEAM);
+      requestFocus(`${ACTIVE_SEAM} button`);
+      return definition;
+    },
+    [commit, doc, requestFocus, scrollIntoView],
+  );
+
+  const editProcedure = useCallback(
+    (
+      procedureId: string,
+      next: { readonly name: string; readonly params: readonly ProcedureParam[] },
+    ): boolean => {
+      const nextDoc = updateProcedure(doc, procedureId, next);
+      if (nextDoc === doc || !commit(nextDoc)) {
+        return false;
+      }
+      setAnnouncement(`Baustein „${next.name.trim()}“ gespeichert.`);
+      return true;
+    },
+    [commit, doc],
+  );
+
+  const deleteProcedure = useCallback(
+    (procedureId: string): boolean => {
+      const proc = doc.procedures?.find((candidate) => candidate.id === procedureId);
+      if (proc === undefined) {
+        return false;
+      }
+      const nextDoc = removeProcedure(doc, procedureId);
+      if (nextDoc === doc || !commit(nextDoc)) {
+        return false;
+      }
+      setSelectedBlockId(null);
+      setMark(getFiberEndPoint(nextDoc.fibers[0]!));
+      requestFocus(`${ACTIVE_SEAM} button`);
+      const textDe = `Baustein „${proc.name}“ gelöscht.`;
+      setDeletedTextDe(textDe);
+      setAnnouncement(textDe);
+      scrollIntoView(ACTIVE_SEAM);
+      return true;
+    },
+    [commit, doc, requestFocus, scrollIntoView],
   );
 
   /** Leaves the choice of blocks without a new bracket. */
@@ -513,7 +607,9 @@ export function useBlockEditor({
       if (bracket !== undefined && commit(nextDoc)) {
         selectIn(nextDoc, bracket.id);
         requestFocus(nameSelector(bracket.id));
-        setAnnouncement(`${countBlocksDe(wrapIds.length)} umschlossen mit ${getBlockTextDe(bracket)}.`);
+        setAnnouncement(
+          `${countBlocksDe(wrapIds.length)} umschlossen mit ${getBlockTextDe(bracket, nextDoc)}.`,
+        );
         scrollIntoView(rowSelector(bracket.id));
       }
     },
@@ -578,7 +674,7 @@ export function useBlockEditor({
 
   // On the document, because the focus is nowhere after some taps and clicks.
   // Attached before the next key can arrive: an undo must know what the last key has changed.
-  const isDialogOpen = pendingTemplate !== null;
+  const isDialogOpen = pendingTemplate !== null || hasExternalDialogOpen;
   useLayoutEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const direction = getHistoryShortcut(event);
@@ -588,8 +684,8 @@ export function useBlockEditor({
         direction === null ||
         isDialogOpen ||
         (target !== document.body && pane?.contains(target) !== true) ||
-        // Text fields undo what was typed in them. Numbers also change without typing.
-        target.matches("input:not([data-slot-trigger])")
+        // Text fields undo what was typed in them. Number spinbuttons also change without typing.
+        target.matches('input:not([role="spinbutton"]), textarea')
       ) {
         return;
       }
@@ -719,6 +815,7 @@ export function useBlockEditor({
     handleInsertionKeyDown,
     dropBlock,
     leavePalette,
+    cancelPaletteReturnFocus,
     endTyping,
     revision,
     travelHistory,
@@ -728,5 +825,8 @@ export function useBlockEditor({
     wrapIds,
     wrapBlocks,
     cancelWrap,
+    createProcedure,
+    editProcedure,
+    deleteProcedure,
   };
 }

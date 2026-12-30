@@ -25,15 +25,22 @@ import { HeadlessStage } from "@oide/stage/headless";
 import { STAGE_API_SPEC_V1 } from "@oide/stage/spec";
 import {
   BLOCKS_SCHEMA_VERSION,
+  BLOCKS_SCHEMA_VERSION_V2,
   type BinaryOp,
   type BlockFiber,
   type BlockNode,
   type BlockProgramDocument,
   type ExprNode,
+  type ProcedureDefinition,
   type SensorKind,
 } from "../blocks/ast.js";
 import { BLOCKS_PRESETS } from "../blocks/examples.js";
-import { runBlocksProgram, type BlockValue, type BlocksRunResult } from "../blocks/vm.js";
+import {
+  MAX_CALL_DEPTH,
+  runBlocksProgram,
+  type BlockValue,
+  type BlocksRunResult,
+} from "../blocks/vm.js";
 import {
   createLevelFiles,
   emitBlocksToPython,
@@ -725,6 +732,7 @@ const num = (value: number): ExprNode => ({ kind: "number", value });
 const text = (value: string): ExprNode => ({ kind: "string", value });
 const bool = (value: boolean): ExprNode => ({ kind: "boolean", value });
 const ref = (name: string): ExprNode => ({ kind: "var", name });
+const paramRef = (paramId: string): ExprNode => ({ kind: "param_ref", paramId });
 const sensor = (name: SensorKind): ExprNode => ({ kind: "sensor", sensor: name });
 const not = (arg: ExprNode): ExprNode => ({ kind: "unary", op: "not", arg });
 const neg = (arg: ExprNode): ExprNode => ({ kind: "unary", op: "-", arg });
@@ -750,6 +758,10 @@ const broadcast = (eventName: string): BlockNode => block({ kind: "broadcast", e
 const forward = (steps: ExprNode): BlockNode => block({ kind: "turtle_forward", steps });
 const repeat = (times: ExprNode, body: readonly BlockNode[]): BlockNode =>
   block({ kind: "repeat", times, body });
+const callProc = (
+  procedureId: string,
+  args: Readonly<Record<string, ExprNode>> = {},
+): BlockNode => block({ kind: "call_procedure", procedureId, args });
 
 const onStart = (blocks: readonly BlockNode[], id = "main"): BlockFiber => ({
   id,
@@ -767,11 +779,16 @@ function program(
   mode: "turtle" | "grid",
   fibers: readonly BlockFiber[],
   gridMap?: GridWorldDocument,
+  procedures?: readonly ProcedureDefinition[],
 ): BlockProgramDocument {
   return {
-    schema: BLOCKS_SCHEMA_VERSION,
+    schema:
+      procedures !== undefined && procedures.length > 0
+        ? BLOCKS_SCHEMA_VERSION_V2
+        : BLOCKS_SCHEMA_VERSION,
     mode,
     ...(gridMap !== undefined ? { gridMap } : {}),
+    ...(procedures !== undefined ? { procedures } : {}),
     fibers,
   };
 }
@@ -899,6 +916,7 @@ const ALL_BLOCK_KINDS: Readonly<Record<BlockNode["kind"], true>> = {
   grid_put_down: true,
   grid_mark: true,
   grid_unmark: true,
+  call_procedure: true,
 };
 
 const ALL_SENSORS: Readonly<Record<SensorKind, true>> = {
@@ -992,7 +1010,32 @@ class ProgramGenerator {
       fibers.push({ id: "taste", trigger: "on_key_pressed", key: "ArrowUp", blocks: this.blocks(1) });
     }
     fibers.splice(this.rng.nextInt(0, fibers.length), 0, onStart(main));
-    return program(this.mode, fibers, this.rng.nextBool(0.8) ? TEST_LEVEL : undefined);
+    const procedures: ProcedureDefinition[] = [];
+    if (this.rng.nextBool(0.35)) {
+      const hasParam = this.rng.nextBool();
+      const procId = "proc-gen";
+      const paramId = "p-gen";
+      procedures.push({
+        id: procId,
+        name: hasParam ? "Schritt" : "Baustein",
+        params: hasParam ? [{ id: paramId, name: "n", type: "number" }] : [],
+        body: [
+          ...(hasParam ? [say(paramRef(paramId))] : []),
+          ...(this.mode === "turtle"
+            ? [forward(hasParam ? paramRef(paramId) : num(10))]
+            : [block({ kind: "grid_mark" })]),
+        ],
+      });
+      const callNode = callProc(procId, hasParam ? { [paramId]: num(this.rng.nextInt(1, 5)) } : {});
+      // Insert before any trailing broadcast so the broadcast stays the final step of `main`.
+      main.unshift(this.rng.nextBool(0.2) ? { ...callNode, disabled: true } : callNode);
+    }
+    return program(
+      this.mode,
+      fibers,
+      this.rng.nextBool(0.8) ? TEST_LEVEL : undefined,
+      procedures.length > 0 ? procedures : undefined,
+    );
   }
 
   expression(): ExprNode {
@@ -1342,7 +1385,7 @@ describe("Blocks → Python equivalence", () => {
     for (let seed = 1; seed <= 400; seed += 1) {
       const doc = new ProgramGenerator(seed).generate();
       const { emission } = expectEquivalent(doc, `seed ${seed}`);
-      collectFeatures(doc.fibers, found);
+      collectFeatures({ fibers: doc.fibers, procedures: doc.procedures }, found);
       for (const [, name] of emission.code.matchAll(/\b(add|is_true|str|to_number)\(/g)) conversions.add(name!);
       for (const [, object, name] of emission.code.matchAll(/\b(t|bot)\.(\w+)/g)) {
         usedNames[object as keyof typeof usedNames].add(name!);
@@ -1369,7 +1412,7 @@ describe("Blocks → Python equivalence", () => {
     expect([...found].filter((name) => !name.startsWith("disabled ")).sort()).toEqual(
       [
         ...Object.keys(ALL_BLOCK_KINDS),
-        ...["number", "string", "boolean", "var", "sensor", "unary", "binary"],
+        ...["number", "string", "boolean", "var", "param_ref", "sensor", "unary", "binary"],
         ...["op:not", "op:-"],
         ...Object.keys(ALL_BINARY_OPS).filter((op) => op !== "-").map((op) => `op:${op}`),
         ...Object.keys(ALL_SENSORS).map((name) => `sensor:${name}`),
@@ -1832,6 +1875,217 @@ describe("Blocks → Python equivalence", () => {
       expect(python.stdout).toBe("1\n");
       expect(python.finalLocals).toMatchObject({ t_var: "1", laenge: "2", laenge_2: "3", print_var: "4" });
     });
+
+    describe("custom procedures (`oide.blocks.v2`, #154 & #169)", () => {
+      it("runs parameterless procedures (Haus / Häuserstraße) identically in Blocks and Python", () => {
+        const hausProc: ProcedureDefinition = {
+          id: "proc-haus",
+          name: "Haus",
+          params: [],
+          body: [
+            repeat(num(4), [forward(num(40)), block({ kind: "turtle_turn_left", deg: num(90) })]),
+            block({ kind: "turtle_turn_left", deg: num(90) }),
+            forward(num(40)),
+            block({ kind: "turtle_turn_right", deg: num(30) }),
+            forward(num(40)),
+            block({ kind: "turtle_turn_right", deg: num(120) }),
+            forward(num(40)),
+            block({ kind: "turtle_turn_right", deg: num(30) }),
+            forward(num(40)),
+            block({ kind: "turtle_turn_left", deg: num(90) }),
+          ],
+        };
+        const strasseProc: ProcedureDefinition = {
+          id: "proc-strasse",
+          name: "Häuserstraße",
+          params: [],
+          body: [
+            repeat(num(3), [
+              callProc("proc-haus"),
+              block({ kind: "turtle_pen", down: false }),
+              forward(num(55)),
+              block({ kind: "turtle_pen", down: true }),
+            ]),
+          ],
+        };
+        const doc = program(
+          "turtle",
+          [onStart([callProc("proc-strasse"), say(text("Straße fertig!"))])],
+          undefined,
+          [hausProc, strasseProc],
+        );
+        const { emission } = expectEquivalent(doc, "Häuserstraße");
+        expect(emission.code).toContain("def Haus():");
+        expect(emission.code).toContain("def Haeuserstrasse():");
+        expect(emission.code.indexOf("def Haus():")).toBeLessThan(
+          emission.code.indexOf("Haeuserstrasse()"),
+        );
+      });
+
+      it("runs parameterized Turtle Vieleck(seiten, laenge) identically in Blocks and Python", () => {
+        const vieleckProc: ProcedureDefinition = {
+          id: "proc-vieleck",
+          name: "Vieleck",
+          params: [
+            { id: "p-seiten", name: "seiten", type: "number" },
+            { id: "p-laenge", name: "laenge", type: "number" },
+          ],
+          body: [
+            repeat(paramRef("p-seiten"), [
+              forward(paramRef("p-laenge")),
+              block({
+                kind: "turtle_turn_left",
+                deg: bin(num(360), "/", paramRef("p-seiten")),
+              }),
+            ]),
+          ],
+        };
+        const doc = program(
+          "turtle",
+          [
+            onStart([
+              callProc("proc-vieleck", { "p-seiten": num(3), "p-laenge": num(60) }),
+              callProc("proc-vieleck", { "p-seiten": num(4), "p-laenge": num(50) }),
+              callProc("proc-vieleck", { "p-seiten": num(6), "p-laenge": num(40) }),
+            ]),
+          ],
+          undefined,
+          [vieleckProc],
+        );
+        const { emission } = expectEquivalent(doc, "Vieleck(seiten, laenge)");
+        expect(emission.code).toContain("def Vieleck(seiten, laenge):");
+        expect(emission.code).toContain("    for _ in range(seiten):");
+        expect(emission.code).toContain("Vieleck(6, 40)");
+      });
+
+      it("runs parameterized GridWorld procedures with number & boolean params identically", () => {
+        const schrittFolgeProc: ProcedureDefinition = {
+          id: "proc-folge",
+          name: "SchrittFolge",
+          params: [
+            { id: "p-anzahl", name: "anzahl", type: "number" },
+            { id: "p-markieren", name: "markieren", type: "boolean" },
+          ],
+          body: [
+            repeat(paramRef("p-anzahl"), [
+              block({
+                kind: "if_else",
+                cond: paramRef("p-markieren"),
+                thenBody: [block({ kind: "grid_mark" })],
+                elseBody: [],
+              }),
+              block({
+                kind: "if_else",
+                cond: sensor("grid_front_clear"),
+                thenBody: [block({ kind: "grid_move" })],
+                elseBody: [block({ kind: "grid_turn_right" })],
+              }),
+            ]),
+          ],
+        };
+        const doc = program(
+          "grid",
+          [
+            onStart([
+              callProc("proc-folge", { "p-anzahl": num(2), "p-markieren": bool(true) }),
+              callProc("proc-folge", { "p-anzahl": num(1), "p-markieren": bool(false) }),
+              say(sensor("grid_is_marked")),
+            ]),
+          ],
+          TEST_LEVEL,
+          [schrittFolgeProc],
+        );
+        const { emission } = expectEquivalent(doc, "GridWorld SchrittFolge");
+        expect(emission.code).toContain("def SchrittFolge(anzahl, markieren):");
+        expect(emission.code).toContain("SchrittFolge(2, True)");
+        expect(emission.code).toContain("SchrittFolge(1, False)");
+      });
+
+      it("keeps local parameter scope, recursion, global mutations, and empty bodies equivalent", () => {
+        const emptyProc: ProcedureDefinition = {
+          id: "proc-leer",
+          name: "Leer",
+          params: [],
+          body: [],
+        };
+        const recProc: ProcedureDefinition = {
+          id: "proc-rec",
+          name: "Countdown",
+          params: [
+            { id: "p-n", name: "n", type: "number" },
+            { id: "p-t", name: "t", type: "string" },
+          ],
+          body: [
+            change("n", num(1)), // mutates global `n` even though parameter is also named `n`!
+            say(bin(paramRef("p-t"), "+", paramRef("p-n"))),
+            forward(bin(paramRef("p-n"), "*", num(10))),
+            block({
+              kind: "if_else",
+              cond: bin(paramRef("p-n"), ">", num(1)),
+              thenBody: [
+                callProc("proc-rec", {
+                  "p-n": bin(paramRef("p-n"), "-", num(1)),
+                  "p-t": paramRef("p-t"),
+                }),
+              ],
+              elseBody: [],
+            }),
+            say(paramRef("p-n")),
+          ],
+        };
+        const doc = program(
+          "turtle",
+          [
+            onStart([
+              set("n", num(10)),
+              callProc("proc-leer"),
+              callProc("proc-rec", { "p-n": num(3), "p-t": text("Tiefe: ") }),
+              say(ref("n")),
+            ]),
+          ],
+          undefined,
+          [emptyProc, recProc],
+        );
+        const { emission, blocks } = expectEquivalent(doc, "recursion + shadowing + empty");
+        expect(blocks.stdout).toEqual(["Tiefe: 3", "Tiefe: 2", "Tiefe: 1", "1", "2", "3", "13"]);
+        expect(emission.code).toContain("def Leer():\n    pass");
+        // Parameter `n` and `t` are disambiguated so neither clashes with `global n` or Turtle `t`!
+        expect(emission.code).toContain("def Countdown(n_param, t_param):");
+        expect(emission.code).toContain("    global n");
+      });
+
+      it("keeps colon-containing procedure and parameter ids isolated in Python scope analysis", () => {
+        // Without nested maps, `${proc.id}:${param.id}` would collide on "a:b:c"!
+        const procA: ProcedureDefinition = {
+          id: "a",
+          name: "Erste",
+          params: [{ id: "b:c", name: "zahl", type: "number" }],
+          body: [forward(paramRef("b:c")), say(bin(paramRef("b:c"), "+", num(1)))],
+        };
+        const procAB: ProcedureDefinition = {
+          id: "a:b",
+          name: "Zweite",
+          params: [{ id: "c", name: "wort", type: "string" }],
+          body: [say(bin(paramRef("c"), "+", num(2)))],
+        };
+        const doc = program(
+          "turtle",
+          [
+            onStart([
+              callProc("a", { "b:c": num(15) }),
+              callProc("a:b", { c: text("Nr ") }),
+            ]),
+          ],
+          undefined,
+          [procA, procAB],
+        );
+        const { emission } = expectEquivalent(doc, "colon ids");
+        expect(emission.code).toContain("def Erste(zahl):");
+        expect(emission.code).toContain("    print(zahl + 1)");
+        expect(emission.code).toContain("def Zweite(wort):");
+        expect(emission.code).toContain("    print(wort + str(2))");
+      });
+    });
   });
 
   // These are the documented differences. If one of them disappears, update the contract on
@@ -1917,6 +2171,26 @@ describe("Blocks → Python equivalence", () => {
         ]),
       );
       expect(emission.code).toContain("def on_key_ArrowUp():\n    global n\n    n += 1\n");
+    });
+
+    it("stops Blocks recursion cleanly at MAX_CALL_DEPTH = 32 while Python uses its own recursion limit", () => {
+      const doc = program(
+        "turtle",
+        [onStart([callProc("proc-inf")])],
+        undefined,
+        [
+          {
+            id: "proc-inf",
+            name: "Endlos",
+            params: [],
+            body: [callProc("proc-inf")],
+          },
+        ],
+      );
+      const { blocks, python } = runBoth(doc);
+      expect(blocks.terminatedReason).toBe("error");
+      expect(blocks.error).toContain(String(MAX_CALL_DEPTH));
+      expect(python.exitStatus).toBe("call_depth_exceeded");
     });
   });
 });

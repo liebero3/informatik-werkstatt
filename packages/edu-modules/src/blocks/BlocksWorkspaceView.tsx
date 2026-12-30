@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "preact/hooks";
 import { isProgramFile, type ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
@@ -10,6 +10,11 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
+import {
+  MAX_PROCEDURES,
+  hasProcedureFeatures,
+  type ProcedureDefinition,
+} from "./ast.js";
 import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
@@ -20,13 +25,21 @@ import {
   XRayPanel,
 } from "./BlocksInspectorPanels.js";
 import { BlockPicture, BlockTreeView, type MarkVisibility } from "./BlockTreeView.js";
-import { BLOCKS_PRESETS } from "./examples.js";
+import { BLOCKS_PRESETS, type BlocksPreset } from "./examples.js";
+import { countProcedureCalls, createUnusedParamId } from "./operations.js";
 import { getPaletteItems } from "./palette-items.js";
+import {
+  DeleteProcedureDialog,
+  ProcedureDialog,
+  type ProcedureMode,
+} from "./ProcedureDialog.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
 import { useBlockDrag } from "./use-block-drag.js";
 import { useBlockEditor, type WrapperKind } from "./use-block-editor.js";
 import { runBlocksProgram } from "./vm.js";
 import { emitBlocksToJava, emitBlocksToPython } from "./xray.js";
+
+export type { ProcedureMode } from "./ProcedureDialog.js";
 
 export interface BlocksWorkspaceViewProps {
   readonly source: string;
@@ -34,6 +47,13 @@ export interface BlocksWorkspaceViewProps {
   readonly filePath?: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
+  /**
+   * Staged disclosure for custom procedures (#154 / #169, compatible with #152 policy):
+   * - `"none"`: hide "Eigene Blöcke" & creation (existing procedures in files stay readable)
+   * - `"simple"` (Kl. 6): parameterless custom blocks (`params: []`)
+   * - `"params"` (Kl. 7/8, default): optional typed parameters (`number | string | boolean`)
+   */
+  readonly allowProcedures?: ProcedureMode;
   readonly onChange?: (nextSource: string) => void;
   /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
@@ -46,6 +66,19 @@ const PALETTE_ID = "oide-blocks-palette-drawer";
 /** Returns true when viewport height is tight (e.g. phone/tablet landscape <= 520px, Issue #104). */
 export function isShortViewportHeight(heightPx: number): boolean {
   return heightPx > 0 && heightPx <= 520;
+}
+
+/** Filters built-in templates to match the active `allowProcedures` disclosure level. */
+export function getVisibleBlocksPresets(allowProcedures: ProcedureMode): readonly BlocksPreset[] {
+  if (allowProcedures === "params") {
+    return BLOCKS_PRESETS;
+  }
+  if (allowProcedures === "simple") {
+    return BLOCKS_PRESETS.filter((preset) =>
+      (preset.document.procedures ?? []).every((proc) => proc.params.length === 0),
+    );
+  }
+  return BLOCKS_PRESETS.filter((preset) => !hasProcedureFeatures(preset.document));
 }
 
 /** Palette starts closed on short screens and closes when rotating into one (#104). */
@@ -170,6 +203,7 @@ export function BlocksWorkspaceView(props: BlocksWorkspaceViewProps) {
 function BlocksEditor({
   source,
   readOnly = false,
+  allowProcedures = "params",
   onChange,
   onSecondarySlotChange,
 }: BlocksWorkspaceViewProps) {
@@ -178,19 +212,49 @@ function BlocksEditor({
   const [scrubStep, setScrubStep] = useState<number | null>(null);
   const [markVisibility, setMarkVisibility] = useState<MarkVisibility>("visible");
   const [paletteOpen, setPaletteOpen] = usePaletteOpen();
+  const [procedureDialog, setProcedureDialog] = useState<
+    | null
+    | { readonly kind: "create" }
+    | { readonly kind: "edit"; readonly procedure: ProcedureDefinition }
+  >(null);
+  const [pendingDeleteProc, setPendingDeleteProc] = useState<ProcedureDefinition | null>(null);
   const [focusTabRequest, setFocusTabRequest] = useState<WorkbenchSecondaryTabFocusRequest | null>(
     null,
   );
   const leaveTimeTravel = useCallback(() => setScrubStep(null), []);
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
+  const proceduresAllowed = allowProcedures !== "none";
   const editor = useBlockEditor({
     source,
     readOnly,
     onChange,
     onInteract: leaveTimeTravel,
     onOpenPalette: openPalette,
+    hasExternalDialogOpen:
+      !readOnly && proceduresAllowed && (procedureDialog !== null || pendingDeleteProc !== null),
   });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
+  const liveProcedures = doc.procedures ?? [];
+  const activeProcedureDialog =
+    !canEdit || !proceduresAllowed || procedureDialog === null
+      ? null
+      : procedureDialog.kind === "create"
+        ? procedureDialog
+        : liveProcedures.some((proc) => proc.id === procedureDialog.procedure.id)
+          ? procedureDialog
+          : null;
+  const activePendingDeleteProc =
+    !canEdit || !proceduresAllowed || pendingDeleteProc === null
+      ? null
+      : (liveProcedures.find((proc) => proc.id === pendingDeleteProc.id) ?? null);
+  useLayoutEffect(() => {
+    if (procedureDialog !== null && activeProcedureDialog === null) {
+      setProcedureDialog(null);
+    }
+    if (pendingDeleteProc !== null && activePendingDeleteProc === null) {
+      setPendingDeleteProc(null);
+    }
+  }, [activePendingDeleteProc, activeProcedureDialog, pendingDeleteProc, procedureDialog]);
   const { drag, pictureRef, startDrag } = useBlockDrag({
     paneRef: editor.paneRef,
     source,
@@ -199,7 +263,28 @@ function BlocksEditor({
   });
   const isOverBin = (bin: "button" | "palette"): boolean | null =>
     drag === null ? null : drag.target?.kind === "bin" && drag.target.bin === bin;
-  const paletteItems = useMemo(() => getPaletteItems(doc.mode), [doc.mode]);
+  const paletteItems = useMemo(
+    () => getPaletteItems(doc.mode, proceduresAllowed ? doc.procedures : undefined),
+    [doc.mode, doc.procedures, proceduresAllowed],
+  );
+  const visibleRecentItems = useMemo(
+    () =>
+      proceduresAllowed
+        ? editor.recentItems
+        : editor.recentItems.filter((item) => item.category !== "procedures"),
+    [editor.recentItems, proceduresAllowed],
+  );
+  const requestDeleteProcedure = useCallback(
+    (procedure: ProcedureDefinition) => {
+      editor.cancelPaletteReturnFocus();
+      if (countProcedureCalls(doc, procedure.id) > 0) {
+        setPendingDeleteProc(procedure);
+      } else {
+        editor.deleteProcedure(procedure.id);
+      }
+    },
+    [doc, editor],
+  );
 
   const fullRun = useMemo(() => runBlocksProgram(doc), [doc]);
   const stepCount = fullRun.trace.length;
@@ -289,7 +374,12 @@ function BlocksEditor({
 
   const paletteToggleDe = paletteOpen ? "Bausteine ausblenden" : "+ Bausteine einfügen";
   const markPlaceDe = describeInsertionPointDe(doc, editor.insertionPoint);
-  const presetId = BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
+  const availablePresets = useMemo(
+    () => getVisibleBlocksPresets(allowProcedures),
+    [allowProcedures],
+  );
+  const presetId =
+    availablePresets.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
   const isSplitSlot = onSecondarySlotChange !== undefined;
   const editorPane = (
     <div
@@ -322,7 +412,7 @@ function BlocksEditor({
           disabled={!canEdit}
           value={presetId}
           onChange={(e) => {
-            const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
+            const preset = availablePresets.find(({ id }) => id === e.currentTarget.value);
             e.currentTarget.value = presetId; // names the loaded template, not the wish
             if (preset !== undefined) {
               editor.requestTemplate(preset);
@@ -330,7 +420,7 @@ function BlocksEditor({
           }}
         >
           <option value="">Vorlage laden…</option>
-          {BLOCKS_PRESETS.map((preset) => (
+          {availablePresets.map((preset) => (
             <option key={preset.id} value={preset.id}>
               {preset.labelDe}
             </option>
@@ -362,7 +452,7 @@ function BlocksEditor({
             <span class="oide-blk-toggle-text">{paletteToggleDe}</span>
           </button>
           <BlockActionBar
-            selectedTextDe={selectedBlock === null ? null : getBlockTextDe(selectedBlock)}
+            selectedTextDe={selectedBlock === null ? null : getBlockTextDe(selectedBlock, doc)}
             isEnabled={editor.canApplyAction}
             pressedActions={[
               ...(selectedBlock?.disabled === true ? (["pause"] as const) : []),
@@ -373,10 +463,14 @@ function BlocksEditor({
               selectedBlock !== null && editor.applyAction(action, selectedBlock.id)
             }
           />
-          {!paletteOpen && editor.recentItems.length > 0 ? (
+          {!paletteOpen && visibleRecentItems.length > 0 ? (
             <div class="oide-blk-recent" role="group" aria-label="Zuletzt benutzte Bausteine">
-              {editor.recentItems.map((item) => (
-                <PaletteButton key={item.labelDe} item={item} onInsert={editor.insertItem} />
+              {visibleRecentItems.map((item) => (
+                <PaletteButton
+                  key={item.procedureId ?? item.labelDe}
+                  item={item}
+                  onInsert={editor.insertItem}
+                />
               ))}
             </div>
           ) : null}
@@ -402,6 +496,15 @@ function BlocksEditor({
               onInsert={editor.insertItem}
               onLeave={editor.leavePalette}
               isOverBin={isOverBin("palette")}
+              {...(proceduresAllowed
+                ? {
+                    onCreateProcedure: () => {
+                      editor.cancelPaletteReturnFocus();
+                      setProcedureDialog({ kind: "create" });
+                    },
+                    canCreateProcedure: (doc.procedures?.length ?? 0) < MAX_PROCEDURES,
+                  }
+                : {})}
             />
           ) : null}
           <div class="oide-blk-viewport">
@@ -423,6 +526,15 @@ function BlocksEditor({
                     onBlockKeyDown: editor.handleBlockKeyDown,
                     onInsertionKeyDown: editor.handleInsertionKeyDown,
                     onGripPointerDown: startDrag,
+                  }
+                : {})}
+              {...(canEdit && proceduresAllowed
+                ? {
+                    onEditProcedure: (procedure: ProcedureDefinition) => {
+                      editor.cancelPaletteReturnFocus();
+                      setProcedureDialog({ kind: "edit", procedure });
+                    },
+                    onDeleteProcedure: requestDeleteProcedure,
                   }
                 : {})}
               {...(drag !== null
@@ -483,6 +595,43 @@ function BlocksEditor({
             if (editor.pendingTemplate !== null) {
               editor.replaceProgram(editor.pendingTemplate);
             }
+          }}
+        />
+      ) : null}
+      {activeProcedureDialog !== null && allowProcedures !== "none" ? (
+        <ProcedureDialog
+          mode={allowProcedures}
+          existingNames={(doc.procedures ?? [])
+            .filter(
+              (proc) =>
+                activeProcedureDialog.kind === "create" ||
+                proc.id !== activeProcedureDialog.procedure.id,
+            )
+            .map((proc) => proc.name)}
+          createParamId={(extraUsed) => createUnusedParamId(doc, extraUsed)}
+          onCancel={() => setProcedureDialog(null)}
+          onSave={({ name, params }) => {
+            setProcedureDialog(null);
+            if (activeProcedureDialog.kind === "create") {
+              editor.createProcedure(name, params);
+            } else {
+              editor.editProcedure(activeProcedureDialog.procedure.id, { name, params });
+            }
+          }}
+          {...(activeProcedureDialog.kind === "edit"
+            ? { initial: activeProcedureDialog.procedure }
+            : {})}
+        />
+      ) : null}
+      {activePendingDeleteProc !== null ? (
+        <DeleteProcedureDialog
+          procedureName={activePendingDeleteProc.name}
+          callCount={countProcedureCalls(doc, activePendingDeleteProc.id)}
+          onCancel={() => setPendingDeleteProc(null)}
+          onConfirm={() => {
+            const target = activePendingDeleteProc;
+            setPendingDeleteProc(null);
+            editor.deleteProcedure(target.id);
           }}
         />
       ) : null}

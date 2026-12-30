@@ -172,10 +172,66 @@ export interface VariablesPanelProps {
 
 export function VariablesPanel({ run, frame, stepIndex, footer }: VariablesPanelProps) {
   const variables = Object.entries(frame?.vars ?? {});
+  const callStack = frame?.callStack ?? [];
+  const activeLocals = Object.entries(frame?.activeFrameLocals ?? {});
   const stdout = frame?.stdout ?? run.stdout;
   return (
     <div class="oide-workspace-pane">
       <div class="oide-stack" style={{ flex: "1 1 auto", overflow: "auto" }}>
+        {callStack.length > 0 ? (
+          <section aria-label="Aktiver Aufruf-Stapel">
+            <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
+              Aufruf-Stapel ({callStack.length})
+            </h4>
+            <ol class="oide-blk-callstack">
+              {callStack.map((entry, idx) => {
+                const isActive = idx === callStack.length - 1;
+                const localEntries = Object.entries(entry.locals);
+                return (
+                  <li
+                    key={`${entry.callBlockId}-${idx}`}
+                    class="oide-blk-callstack-frame"
+                    data-active={isActive}
+                  >
+                    <strong>{entry.procedureName}</strong>
+                    {localEntries.length > 0 ? (
+                      <span class="oide-code">
+                        ({localEntries.map(([k, v]) => `${k} = ${String(v)}`).join(", ")})
+                      </span>
+                    ) : (
+                      <span class="oide-code">()</span>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          </section>
+        ) : null}
+        {activeLocals.length > 0 ? (
+          <section aria-label="Lokale Parameter">
+            <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
+              Lokale Parameter ({callStack[callStack.length - 1]?.procedureName ?? "Baustein"})
+            </h4>
+            <div class="oide-table-wrap">
+              <table class="oide-table">
+                <thead>
+                  <tr>
+                    <th>Parameter</th>
+                    <th>Wert</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeLocals.map(([name, value]) => (
+                    <tr key={name}>
+                      <td class="oide-code">{name}</td>
+                      <td class="oide-code">{String(value)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ) : null}
         <section>
           <h4 style={{ margin: "0 0 6px 0", fontSize: "13px" }}>
             Variablen (Schritt {stepIndex + 1})
@@ -211,6 +267,11 @@ export function VariablesPanel({ run, frame, stepIndex, footer }: VariablesPanel
             {stdout.length > 0 ? stdout.join("\n") : "(Keine Ausgabe)"}
           </pre>
         </section>
+        {run.terminatedReason === "error" && run.error !== undefined ? (
+          <p role="alert" class="oide-card oide-card--error" style={{ margin: 0 }}>
+            {run.error}
+          </p>
+        ) : null}
         {run.terminatedReason === "max_steps" ? (
           <p role="status" class="oide-card oide-card--warning" style={{ margin: 0 }}>
             Hinweis: Maximale Schrittzahl (2000) erreicht — Programm sicher angehalten.

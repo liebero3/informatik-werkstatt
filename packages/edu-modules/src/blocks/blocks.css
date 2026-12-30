@@ -23,6 +23,9 @@
     --blk-vars: #cc79a7;
     --blk-vars-ink: #1d0b15;
     --blk-vars-edge: #8a3f68;
+    --blk-procedures: #c2410c;
+    --blk-procedures-ink: #ffffff;
+    --blk-procedures-edge: #7c2d12;
   }
 
   [data-theme="dark"] {
@@ -39,6 +42,9 @@
     --blk-vars: #a14f79;
     --blk-vars-ink: #ffffff;
     --blk-vars-edge: #eda9cc;
+    --blk-procedures: #b84214;
+    --blk-procedures-ink: #ffffff;
+    --blk-procedures-edge: #fb923c;
   }
 
   [data-theme="hc-light"] {
@@ -55,6 +61,9 @@
     --blk-vars: #6b1d4c;
     --blk-vars-ink: #ffffff;
     --blk-vars-edge: #000000;
+    --blk-procedures: #8a2000;
+    --blk-procedures-ink: #ffffff;
+    --blk-procedures-edge: #000000;
   }
 
   [data-theme="hc-dark"] {
@@ -71,6 +80,9 @@
     --blk-vars: #f5b0d3;
     --blk-vars-ink: #000000;
     --blk-vars-edge: #ffffff;
+    --blk-procedures: #ffab80;
+    --blk-procedures-ink: #000000;
+    --blk-procedures-edge: #ffffff;
   }
 
   /* Finger-sized targets in every profile, not only "explorer". */
@@ -112,6 +124,15 @@
     --fill: var(--blk-vars);
     --ink: var(--blk-vars-ink);
     --edge: var(--blk-vars-edge);
+  }
+
+  .oide-blk-editor [data-category="procedures"],
+  .oide-blk-tree [data-category="procedures"],
+  .oide-blk-dialog [data-category="procedures"],
+  .oide-blk-hat--procedure {
+    --fill: var(--blk-procedures);
+    --ink: var(--blk-procedures-ink);
+    --edge: var(--blk-procedures-edge);
   }
 
   /* A paused block and everything inside it lose their colour; the badge says why. */
@@ -358,6 +379,44 @@
     border-radius: 0.3em 1em 1em 0.3em;
   }
 
+  [data-category="procedures"] > .oide-blk-icon,
+  [data-category="procedures"] > .oide-blk-row .oide-blk-icon,
+  .oide-blk-hat--procedure > .oide-blk-icon {
+    border-radius: 1em 0.3em 1em 0.3em;
+  }
+
+  /* Custom procedure definition hat (#154 / #169). */
+  .oide-blk-hat--procedure {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .oide-blk-proc-name {
+    font-weight: 800;
+  }
+
+  .oide-blk-param-chip {
+    font-size: 0.92em;
+  }
+
+  .oide-blk-hat-btn {
+    min-width: var(--blk-target);
+    min-height: var(--blk-target);
+    padding: 0 0.7em;
+    border: 2px solid currentColor;
+    border-radius: 0.45em;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 0.85em;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .oide-blk-hat-btn:hover {
+    background: rgb(255 255 255 / 0.16);
+  }
+
   /* Opening of a C or E bracket: covers the right border, leaves the spine on the left. */
   .oide-blk-mouth {
     position: relative;
@@ -465,6 +524,17 @@
     padding: 0.2em 0.7em;
     border-radius: 1.2em;
     overflow-wrap: anywhere;
+  }
+
+  /* Parameter pill stands out visually with the custom-procedure accent outline. */
+  .oide-blk-value[data-expr-kind="param_ref"]:not([data-shape="hexagon"]) {
+    border-color: var(--blk-procedures);
+    background: var(--oide-surface-raised);
+    color: var(--oide-fg);
+  }
+
+  .oide-blk-value[data-shape="hexagon"][data-expr-kind="param_ref"] {
+    background: var(--blk-procedures);
   }
 
   /* Hexagon = yes/no question. Two layers, because clip-path would cut off a normal border. */
@@ -645,6 +715,58 @@
   .oide-blk-conditions [aria-pressed="true"] .oide-blk-value > span {
     background: var(--fill);
     color: var(--ink);
+  }
+
+  .oide-blk-param-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--oide-border-strong);
+  }
+
+  .oide-blk-param-picker-label {
+    margin: 0;
+    font-size: 13px;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-blk-param-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .oide-blk-param-pills [aria-pressed="true"] .oide-blk-value {
+    background: var(--blk-procedures);
+    color: var(--blk-procedures-ink);
+  }
+
+  /* Call stack in the Variables / Debugger inspector (#154 / #169). */
+  .oide-blk-callstack {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .oide-blk-callstack-frame {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px;
+    padding: 4px 8px;
+    border: 1px solid var(--oide-border);
+    border-radius: var(--oide-radius-sm);
+    background: var(--oide-surface-raised);
+    font-size: 13px;
+  }
+
+  .oide-blk-callstack-frame[data-active="true"] {
+    border-color: var(--oide-accent);
+    background: var(--oide-accent-soft);
   }
 
   .oide-blk-dial {
@@ -1179,6 +1301,16 @@
     filter: brightness(0.88);
   }
 
+  .oide-blocks-palette-btn--create {
+    border-style: dashed;
+  }
+
+  .oide-blocks-palette-btn--create > .oide-blk-plus {
+    border-color: currentColor;
+    background: transparent;
+    color: inherit;
+  }
+
   .oide-blk-notice {
     flex: none;
     margin: 6px 8px;
@@ -1246,6 +1378,77 @@
 
   .oide-blk-dialog .oide-btn {
     min-height: var(--blk-target);
+  }
+
+  .oide-blk-proc-dialog {
+    width: min(520px, calc(100vw - 24px));
+  }
+
+  .oide-blk-proc-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .oide-blk-proc-preview {
+    padding: 1.2em 0.5em 0.4em;
+    overflow-x: auto;
+  }
+
+  .oide-blk-proc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .oide-blk-proc-field > .oide-input,
+  .oide-blk-proc-param-row > .oide-input,
+  .oide-blk-proc-param-row > .oide-select {
+    min-height: var(--blk-target);
+  }
+
+  .oide-blk-proc-params {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0;
+    padding: 10px;
+    border: 1px solid var(--oide-border-strong);
+    border-radius: var(--oide-radius-sm);
+  }
+
+  .oide-blk-proc-params > legend {
+    padding: 0 6px;
+    font-weight: 700;
+  }
+
+  .oide-blk-proc-hint {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--oide-fg-muted);
+  }
+
+  .oide-blk-proc-param-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .oide-blk-proc-param-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .oide-blk-proc-param-row > .oide-input {
+    flex: 1 1 10em;
+    min-width: 8em;
+  }
+
+  .oide-blk-proc-param-row > .oide-select {
+    flex: 0 1 9em;
   }
 
   /* ---------- Narrow panes ---------- */

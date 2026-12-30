@@ -57,6 +57,10 @@ function getIconShapes(kind: BlockNode["kind"]): ComponentChildren {
       return <path d="M4 5h16v11h-8l-5 4v-4H4z" />;
     case "broadcast":
       return <path d="M4 10v4h3l6 4V6L7 10zM16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11" />;
+    case "call_procedure":
+      return (
+        <path d="M4 9h4a2 2 0 1 1 4 0h8v11H4V9zM9 4h6v5" />
+      );
     default:
       return assertNever(kind);
   }

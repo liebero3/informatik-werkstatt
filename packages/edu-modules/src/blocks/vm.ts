@@ -9,16 +9,18 @@ import {
   type TurtleSnapshot,
 } from "@oide/stage/core";
 import {
+  defaultExprForParamType,
   parseBlockProgram,
   type BlockFiber,
   type BlockNode,
   type BlockProgramDocument,
   type ExprNode,
+  type ProcedureDefinition,
 } from "./ast.js";
 import { withoutDisabledBlocks } from "./operations.js";
 
 /**
- * 100% isomorphic multi-fiber cooperative AST-VM for Kl. 6 Blocks (`oide.blocks.v1`).
+ * 100% isomorphic multi-fiber cooperative AST-VM for Blocks (`oide.blocks.v1` / `oide.blocks.v2`).
  * Zero DOM, zero Preact, zero `eval`, zero `node:*`.
  */
 
@@ -26,6 +28,7 @@ export const MAX_ACTIVE_FIBERS = 32;
 export const MAX_STEPS = 2000;
 export const MAX_LOOPS_PER_BLOCK = 2000;
 export const MAX_STRING_LENGTH = 8192;
+export const MAX_CALL_DEPTH = 32;
 
 class BlocksRuntimeLimitError extends Error {
   constructor(message: string) {
@@ -39,12 +42,21 @@ export const BLOCKS_TURTLE_START = { width: 600, height: 460, penWidth: 3 } as c
 
 export type BlockValue = number | string | boolean;
 
+export interface BlocksCallStackEntry {
+  readonly procedureId: string;
+  readonly procedureName: string;
+  readonly callBlockId: string;
+  readonly locals: Readonly<Record<string, BlockValue>>;
+}
+
 export interface BlocksTraceFrame {
   readonly stepIndex: number;
   readonly fiberId: string;
   readonly blockId: string;
   readonly stageSeq: number;
   readonly vars: Readonly<Record<string, BlockValue>>;
+  readonly callStack: readonly BlocksCallStackEntry[];
+  readonly activeFrameLocals: Readonly<Record<string, BlockValue>>;
   readonly stdout: readonly string[];
   readonly error?: string;
 }
@@ -104,6 +116,14 @@ type FiberFrame =
       readonly kind: "fill_end";
       readonly blockId: string;
       readonly prevColor: number;
+    }
+  | {
+      readonly kind: "call";
+      readonly callBlockId: string;
+      readonly procedureId: string;
+      readonly procedureName: string;
+      readonly locals: ReadonlyMap<string, BlockValue>;
+      readonly localsByDisplayName: Readonly<Record<string, BlockValue>>;
     };
 
 interface ActiveFiber {
@@ -174,8 +194,55 @@ function snapshotVars(vars: Map<string, BlockValue>): Readonly<Record<string, Bl
   return out;
 }
 
+const EMPTY_LOCALS: Readonly<Record<string, BlockValue>> = Object.freeze(
+  Object.create(null) as Record<string, BlockValue>,
+);
+
+function getActiveCallFrame(
+  stack: readonly FiberFrame[],
+): Extract<FiberFrame, { readonly kind: "call" }> | null {
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    const frame = stack[i]!;
+    if (frame.kind === "call") {
+      return frame;
+    }
+  }
+  return null;
+}
+
+function countCallDepth(stack: readonly FiberFrame[]): number {
+  let depth = 0;
+  for (const frame of stack) {
+    if (frame.kind === "call") {
+      depth += 1;
+    }
+  }
+  return depth;
+}
+
+function snapshotCallStack(stack: readonly FiberFrame[]): {
+  readonly callStack: readonly BlocksCallStackEntry[];
+  readonly activeFrameLocals: Readonly<Record<string, BlockValue>>;
+} {
+  const callStack: BlocksCallStackEntry[] = [];
+  for (const frame of stack) {
+    if (frame.kind === "call") {
+      callStack.push({
+        procedureId: frame.procedureId,
+        procedureName: frame.procedureName,
+        callBlockId: frame.callBlockId,
+        locals: frame.localsByDisplayName,
+      });
+    }
+  }
+  return {
+    callStack,
+    activeFrameLocals: callStack.length > 0 ? callStack[callStack.length - 1]!.locals : EMPTY_LOCALS,
+  };
+}
+
 /**
- * Deterministic Multi-Fiber AST-VM for `oide.blocks.v1`.
+ * Deterministic Multi-Fiber AST-VM for `oide.blocks.v1` and `oide.blocks.v2`.
  */
 export class BlocksVm {
   run(input: BlockProgramDocument | string, options: BlocksVmOptions = {}): BlocksRunResult {
@@ -212,6 +279,9 @@ export class BlocksVm {
     }
 
     const vars = new Map<string, BlockValue>();
+    const proceduresById = new Map<string, ProcedureDefinition>(
+      (doc.procedures ?? []).map((proc) => [proc.id, proc]),
+    );
     const stdout: string[] = [];
     const trace: BlocksTraceFrame[] = [];
     const activeFibers: ActiveFiber[] = [];
@@ -254,7 +324,7 @@ export class BlocksVm {
       grid?.setSourceAnchor(anchor);
     };
 
-    const evalExpr = (expr: ExprNode): BlockValue => {
+    const evalExpr = (expr: ExprNode, fiberStack: readonly FiberFrame[]): BlockValue => {
       switch (expr.kind) {
         case "number":
           return expr.value;
@@ -269,8 +339,22 @@ export class BlocksVm {
           return expr.value;
         case "var":
           return vars.get(expr.name) ?? 0;
+        case "param_ref": {
+          const activeCall = getActiveCallFrame(fiberStack);
+          if (activeCall === null) {
+            throw new BlocksRuntimeLimitError(
+              "Parameter kann nur innerhalb eines eigenen Bausteins verwendet werden.",
+            );
+          }
+          if (!activeCall.locals.has(expr.paramId)) {
+            throw new BlocksRuntimeLimitError(
+              `Parameter „${expr.paramId}“ gehört nicht zum Baustein „${activeCall.procedureName}“.`,
+            );
+          }
+          return activeCall.locals.get(expr.paramId)!;
+        }
         case "unary": {
-          const val = evalExpr(expr.arg);
+          const val = evalExpr(expr.arg, fiberStack);
           if (expr.op === "-") {
             return -toNumber(val);
           }
@@ -278,13 +362,19 @@ export class BlocksVm {
         }
         case "binary": {
           if (expr.op === "and") {
-            return toBoolean(evalExpr(expr.left)) && toBoolean(evalExpr(expr.right));
+            return (
+              toBoolean(evalExpr(expr.left, fiberStack)) &&
+              toBoolean(evalExpr(expr.right, fiberStack))
+            );
           }
           if (expr.op === "or") {
-            return toBoolean(evalExpr(expr.left)) || toBoolean(evalExpr(expr.right));
+            return (
+              toBoolean(evalExpr(expr.left, fiberStack)) ||
+              toBoolean(evalExpr(expr.right, fiberStack))
+            );
           }
-          const left = evalExpr(expr.left);
-          const right = evalExpr(expr.right);
+          const left = evalExpr(expr.left, fiberStack);
+          const right = evalExpr(expr.right, fiberStack);
           switch (expr.op) {
             case "+":
               if (typeof left === "string" || typeof right === "string") {
@@ -380,6 +470,11 @@ export class BlocksVm {
       while (fiber.stack.length > 0 && executedBlockId === null) {
         const top = fiber.stack[fiber.stack.length - 1]!;
 
+        if (top.kind === "call") {
+          fiber.stack.pop();
+          continue;
+        }
+
         if (top.kind === "fill_end") {
           fiber.stack.pop();
           if (turtle !== null) {
@@ -411,7 +506,7 @@ export class BlocksVm {
           }
           let condVal: boolean;
           try {
-            condVal = toBoolean(evalExpr(top.cond));
+            condVal = toBoolean(evalExpr(top.cond, fiber.stack));
           } catch (err) {
             fiber.stack.pop();
             stepError = err instanceof Error ? err.message : String(err);
@@ -443,7 +538,7 @@ export class BlocksVm {
         try {
         switch (node.kind) {
           case "repeat": {
-            const rawTimes = Math.floor(toNumber(evalExpr(node.times)));
+            const rawTimes = Math.floor(toNumber(evalExpr(node.times, fiber.stack)));
             const clamped = Math.max(0, Math.min(MAX_LOOPS_PER_BLOCK, rawTimes));
             if (clamped > 0 && node.body.length > 0) {
               fiber.stack.push({
@@ -456,7 +551,7 @@ export class BlocksVm {
             break;
           }
           case "if_else": {
-            const cond = toBoolean(evalExpr(node.cond));
+            const cond = toBoolean(evalExpr(node.cond, fiber.stack));
             const branch = cond ? node.thenBody : node.elseBody;
             if (branch.length > 0) {
               fiber.stack.push({ kind: "seq", blocks: branch, index: 0 });
@@ -474,17 +569,17 @@ export class BlocksVm {
             break;
           }
           case "set_var": {
-            vars.set(node.name, evalExpr(node.value));
+            vars.set(node.name, evalExpr(node.value, fiber.stack));
             break;
           }
           case "change_var": {
             const prev = toNumber(vars.get(node.name) ?? 0);
-            const delta = toNumber(evalExpr(node.delta));
+            const delta = toNumber(evalExpr(node.delta, fiber.stack));
             vars.set(node.name, prev + delta);
             break;
           }
           case "say": {
-            const text = toDisplayString(evalExpr(node.text));
+            const text = toDisplayString(evalExpr(node.text, fiber.stack));
             stdout.push(text);
             break;
           }
@@ -499,30 +594,68 @@ export class BlocksVm {
             }
             break;
           }
+          case "call_procedure": {
+            const proc = proceduresById.get(node.procedureId);
+            if (proc === undefined) {
+              throw new BlocksRuntimeLimitError(
+                `Eigener Baustein „${node.procedureId}“ wurde nicht gefunden.`,
+              );
+            }
+            if (countCallDepth(fiber.stack) >= MAX_CALL_DEPTH) {
+              throw new BlocksRuntimeLimitError(
+                `Maximale Aufruftiefe (${MAX_CALL_DEPTH}) erreicht — prüfe auf Endlosrekursion in „${proc.name}“.`,
+              );
+            }
+            const locals = new Map<string, BlockValue>();
+            const localsByDisplayName = Object.create(null) as Record<string, BlockValue>;
+            for (const param of proc.params) {
+              const argExpr = Object.hasOwn(node.args, param.id)
+                ? node.args[param.id]!
+                : defaultExprForParamType(param.type);
+              const val = evalExpr(argExpr, fiber.stack);
+              locals.set(param.id, val);
+              const displayKey = Object.hasOwn(localsByDisplayName, param.name)
+                ? `${param.name} (${param.id})`
+                : param.name;
+              localsByDisplayName[displayKey] = val;
+            }
+            fiber.stack.push({
+              kind: "call",
+              callBlockId: node.id,
+              procedureId: proc.id,
+              procedureName: proc.name,
+              locals,
+              localsByDisplayName,
+            });
+            if (proc.body.length > 0) {
+              fiber.stack.push({ kind: "seq", blocks: proc.body, index: 0 });
+            }
+            break;
+          }
           case "turtle_forward": {
             if (turtle !== null) {
-              turtle.forward(toNumber(evalExpr(node.steps)));
+              turtle.forward(toNumber(evalExpr(node.steps, fiber.stack)));
               stageSeq += 1;
             }
             break;
           }
           case "turtle_backward": {
             if (turtle !== null) {
-              turtle.backward(toNumber(evalExpr(node.steps)));
+              turtle.backward(toNumber(evalExpr(node.steps, fiber.stack)));
               stageSeq += 1;
             }
             break;
           }
           case "turtle_turn_right": {
             if (turtle !== null) {
-              turtle.right(toNumber(evalExpr(node.deg)));
+              turtle.right(toNumber(evalExpr(node.deg, fiber.stack)));
               stageSeq += 1;
             }
             break;
           }
           case "turtle_turn_left": {
             if (turtle !== null) {
-              turtle.left(toNumber(evalExpr(node.deg)));
+              turtle.left(toNumber(evalExpr(node.deg, fiber.stack)));
               stageSeq += 1;
             }
             break;
@@ -542,7 +675,7 @@ export class BlocksVm {
             break;
           }
           case "turtle_width": {
-            turtle?.setWidth(toNumber(evalExpr(node.width)));
+            turtle?.setWidth(toNumber(evalExpr(node.width, fiber.stack)));
             break;
           }
           case "turtle_fill": {
@@ -621,12 +754,15 @@ export class BlocksVm {
       }
 
       if (executedBlockId !== null) {
+        const { callStack, activeFrameLocals } = snapshotCallStack(fiber.stack);
         trace.push({
           stepIndex: stepsExecuted,
           fiberId: fiber.id,
           blockId: executedBlockId,
           stageSeq,
           vars: snapshotVars(vars),
+          callStack,
+          activeFrameLocals,
           stdout: stdout.slice(),
           ...(stepError !== undefined ? { error: stepError } : {}),
         });
