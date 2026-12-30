@@ -1,14 +1,22 @@
 import { Fragment } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ChevronDownIcon, PlayIcon } from "@oide/ui";
-import type { BlockFiber, BlockNode, BlockProgramDocument } from "./ast.js";
+import type {
+  BlockFiber,
+  BlockNode,
+  BlockProgramDocument,
+  ProcedureDefinition,
+  ProcedureParam,
+} from "./ast.js";
 import { BlockIcon, LoopBackIcon } from "./block-icons.js";
 import {
+  buildParamLookup,
   describeBlock,
   describeBranchDe,
   describePlaceDe,
   getBlockTextDe,
   getFiberTextDe,
+  getProcedureTextDe,
   type BlockPart,
 } from "./block-registry.js";
 import { ExprSlot } from "./ExprSlot.js";
@@ -46,6 +54,9 @@ export interface BlockTreeViewProps {
   /** Changes in a row to one value count as one step, until `onValueLeft`. */
   readonly onUpdateBlock?: (block: BlockNode, isValue: boolean) => void;
   readonly onValueLeft?: () => void;
+  /** Optional callbacks to edit or delete a custom procedure definition hat. */
+  readonly onEditProcedure?: (procedure: ProcedureDefinition) => void;
+  readonly onDeleteProcedure?: (procedure: ProcedureDefinition) => void;
   /** Goes up whenever the program changes other than by an edit: drops what is typed or open. */
   readonly revision?: number;
   readonly onBlockKeyDown?: (blockId: string, event: KeyboardEvent) => void;
@@ -63,13 +74,18 @@ export interface BlockTreeViewProps {
 interface TreeProps extends BlockTreeViewProps {
   /** Conditions whose empty "Sonst" was opened; it stays open when the mark moves on. */
   readonly openElseIds: readonly string[];
+  readonly allParamsById: ReadonlyMap<string, ProcedureParam> | undefined;
 }
+
+const EMPTY_PARAMS: readonly ProcedureParam[] = [];
 
 function PartView({
   part,
+  scopeParams,
   tree,
 }: {
   readonly part: BlockPart;
+  readonly scopeParams: readonly ProcedureParam[];
   readonly tree: TreeProps;
 }) {
   const { onUpdateBlock } = tree;
@@ -89,6 +105,8 @@ function PartView({
           slot={part}
           mode={tree.doc.mode}
           readOnly={readOnly}
+          availableParams={scopeParams}
+          allParamsById={tree.allParamsById}
           revision={tree.revision ?? 0}
           onChange={(expr) => onUpdateBlock?.(part.apply(expr), true)}
           onLeft={tree.onValueLeft}
@@ -128,13 +146,15 @@ function PartView({
 /** Head row of a block. Tapping it selects the block, except for its fields: they only edit. */
 function BlockRow({
   block,
+  scopeParams,
   tree,
 }: {
   readonly block: BlockNode;
+  readonly scopeParams: readonly ProcedureParam[];
   readonly tree: TreeProps;
 }) {
   const { onSelectBlock, onBlockKeyDown, onGripPointerDown } = tree;
-  const [first, ...rest] = describeBlock(block).parts;
+  const [first, ...rest] = describeBlock(block, tree.doc.procedures).parts;
   const isPaused = block.disabled === true;
   const name = (
     <>
@@ -168,7 +188,7 @@ function BlockRow({
         <button
           type="button"
           class="oide-blk-name"
-          aria-label={`${getBlockTextDe(block)}${isPaused ? ", pausiert" : ""}`}
+          aria-label={`${getBlockTextDe(block, tree.doc)}${isPaused ? ", pausiert" : ""}`}
           aria-pressed={tree.selectedBlockId === block.id}
           onKeyDown={(e) => onBlockKeyDown?.(block.id, e)}
         >
@@ -178,7 +198,7 @@ function BlockRow({
         <span class="oide-blk-name">{name}</span>
       )}
       {rest.map((part, index) => (
-        <PartView key={index} part={part} tree={tree} />
+        <PartView key={index} part={part} scopeParams={scopeParams} tree={tree} />
       ))}
       {isPaused ? <span class="oide-blk-badge">Pausiert</span> : null}
     </div>
@@ -235,14 +255,20 @@ function InsertionSlot({
 
 function BlockList({
   blocks,
+  stackId,
   fiber,
+  procedure,
+  scopeParams,
   container,
   branch,
   depth,
   tree,
 }: {
   readonly blocks: readonly BlockNode[];
-  readonly fiber: BlockFiber;
+  readonly stackId: string;
+  readonly fiber?: BlockFiber;
+  readonly procedure?: ProcedureDefinition;
+  readonly scopeParams: readonly ProcedureParam[];
   readonly container?: BlockNode;
   readonly branch: InsertionBranch;
   readonly depth: number;
@@ -251,12 +277,19 @@ function BlockList({
   const renderSlot = (index: number) => (
     <InsertionSlot
       point={{
-        fiberId: fiber.id,
+        fiberId: stackId,
         ...(container !== undefined ? { containerBlockId: container.id } : {}),
         branch,
         index,
       }}
-      placeDe={describePlaceDe({ fiber, previous: blocks[index - 1], container, branch })}
+      placeDe={describePlaceDe({
+        fiber,
+        procedure,
+        previous: blocks[index - 1],
+        container,
+        branch,
+        doc: tree.doc,
+      })}
       isEmptyList={blocks.length === 0}
       isOpen={blocks.length === 0 || (container === undefined && index === blocks.length)}
       tree={tree}
@@ -267,7 +300,15 @@ function BlockList({
       {renderSlot(0)}
       {blocks.map((block, index) => (
         <Fragment key={block.id}>
-          <BlockView block={block} fiber={fiber} depth={depth} tree={tree} />
+          <BlockView
+            block={block}
+            stackId={stackId}
+            scopeParams={scopeParams}
+            depth={depth}
+            tree={tree}
+            {...(fiber !== undefined ? { fiber } : {})}
+            {...(procedure !== undefined ? { procedure } : {})}
+          />
           {renderSlot(index + 1)}
         </Fragment>
       ))}
@@ -277,12 +318,18 @@ function BlockList({
 
 function BlockView({
   block,
+  stackId,
   fiber,
+  procedure,
+  scopeParams,
   depth,
   tree,
 }: {
   readonly block: BlockNode;
-  readonly fiber: BlockFiber;
+  readonly stackId: string;
+  readonly fiber?: BlockFiber;
+  readonly procedure?: ProcedureDefinition;
+  readonly scopeParams: readonly ProcedureParam[];
   /** Number of enclosing brackets. */
   readonly depth: number;
   readonly tree: TreeProps;
@@ -291,7 +338,7 @@ function BlockView({
   const { insertionPoint, onSelectBlock, onSelectInsertionPoint } = tree;
   const canInsert = tree.readOnly !== true && onSelectInsertionPoint !== undefined;
   const elseStart: InsertionPoint = {
-    fiberId: fiber.id,
+    fiberId: stackId,
     containerBlockId: block.id,
     branch: "elseBody",
     index: 0,
@@ -309,7 +356,7 @@ function BlockView({
     <div
       class="oide-blk"
       data-block-id={block.id}
-      data-category={describeBlock(block).category}
+      data-category={describeBlock(block, tree.doc.procedures).category}
       data-bracket={branches.length > 0}
       data-level={depth % 2 === 0 ? "even" : "odd"}
       data-selected={tree.selectedBlockId === block.id}
@@ -324,7 +371,7 @@ function BlockView({
         }
       }}
     >
-      <BlockRow block={block} tree={tree} />
+      <BlockRow block={block} scopeParams={scopeParams} tree={tree} />
       {branches
         .filter(({ branch }) => branch !== "elseBody" || !isElseFolded)
         .map(({ branch, blocks }) => (
@@ -337,14 +384,21 @@ function BlockView({
                 Sonst
               </div>
             ) : null}
-            <div class="oide-blk-mouth" role="group" aria-label={describeBranchDe(block, branch)}>
+            <div
+              class="oide-blk-mouth"
+              role="group"
+              aria-label={describeBranchDe(block, branch, tree.doc)}
+            >
               <BlockList
                 blocks={blocks}
-                fiber={fiber}
+                stackId={stackId}
+                scopeParams={scopeParams}
                 container={block}
                 branch={branch}
                 depth={depth + 1}
                 tree={tree}
+                {...(fiber !== undefined ? { fiber } : {})}
+                {...(procedure !== undefined ? { procedure } : {})}
               />
             </div>
           </Fragment>
@@ -359,7 +413,7 @@ function BlockView({
             <button
               type="button"
               class="oide-blk-add-else"
-              aria-label={`+ Sonst-Teil öffnen bei „${getBlockTextDe(block)}“`}
+              aria-label={`+ Sonst-Teil öffnen bei „${getBlockTextDe(block, tree.doc)}“`}
               data-drop-point={JSON.stringify(elseStart)}
               data-drop-active={isSameInsertionPoint(tree.dropPoint ?? null, elseStart)}
               onClick={(e) => {
@@ -413,7 +467,101 @@ function FiberView({
         ) : null}
       </div>
       {isFolded ? null : (
-        <BlockList blocks={fiber.blocks} fiber={fiber} branch="blocks" depth={0} tree={tree} />
+        <BlockList
+          blocks={fiber.blocks}
+          stackId={fiber.id}
+          fiber={fiber}
+          scopeParams={EMPTY_PARAMS}
+          branch="blocks"
+          depth={0}
+          tree={tree}
+        />
+      )}
+    </section>
+  );
+}
+
+function ProcedureView({
+  procedure,
+  isFolded,
+  onToggle,
+  tree,
+}: {
+  readonly procedure: ProcedureDefinition;
+  readonly isFolded: boolean;
+  readonly onToggle: (() => void) | undefined;
+  readonly tree: TreeProps;
+}) {
+  const label = getProcedureTextDe(procedure);
+  const start: InsertionPoint = { fiberId: procedure.id, branch: "blocks", index: 0 };
+  const canManage = tree.readOnly !== true;
+  return (
+    <section
+      class="oide-blk-script oide-blk-script--procedure"
+      data-procedure-id={procedure.id}
+      aria-label={label}
+    >
+      <div
+        class="oide-blk-hat oide-blk-hat--procedure"
+        data-category="procedures"
+        {...(isFolded ? { "data-drop-point": JSON.stringify(start) } : {})}
+        data-drop-active={isFolded && isSameInsertionPoint(tree.dropPoint ?? null, start)}
+      >
+        <BlockIcon kind="call_procedure" />
+        <span>Definiere</span>
+        <span class="oide-blk-proc-name">{procedure.name}</span>
+        {procedure.params.map((param) => (
+          <span
+            key={param.id}
+            class="oide-blk-value oide-blk-param-chip"
+            data-shape={param.type === "boolean" ? "hexagon" : "pill"}
+            data-expr-kind="param_ref"
+          >
+            <span>{param.name}</span>
+          </span>
+        ))}
+        {canManage && tree.onEditProcedure !== undefined ? (
+          <button
+            type="button"
+            class="oide-blk-hat-btn"
+            aria-label={`Baustein „${procedure.name}“ bearbeiten`}
+            onClick={() => tree.onEditProcedure!(procedure)}
+          >
+            Bearbeiten
+          </button>
+        ) : null}
+        {canManage && tree.onDeleteProcedure !== undefined ? (
+          <button
+            type="button"
+            class="oide-blk-hat-btn"
+            aria-label={`Baustein „${procedure.name}“ löschen`}
+            onClick={() => tree.onDeleteProcedure!(procedure)}
+          >
+            Löschen
+          </button>
+        ) : null}
+        {onToggle !== undefined ? (
+          <button
+            type="button"
+            class="oide-blk-fold"
+            aria-expanded={!isFolded}
+            aria-label={`Bausteine von „${label}“ ${isFolded ? "zeigen" : "einklappen"}`}
+            onClick={onToggle}
+          >
+            <ChevronDownIcon size={20} />
+          </button>
+        ) : null}
+      </div>
+      {isFolded ? null : (
+        <BlockList
+          blocks={procedure.body}
+          stackId={procedure.id}
+          procedure={procedure}
+          scopeParams={procedure.params}
+          branch="blocks"
+          depth={0}
+          tree={tree}
+        />
       )}
     </section>
   );
@@ -428,14 +576,25 @@ export function BlockPicture({
   readonly blockId: string;
 }) {
   const path = findBlockPath(doc, blockId);
-  const fiber = doc.fibers.find(({ id }) => id === path?.fiberId);
-  return path === null || fiber === undefined ? null : (
+  if (path === null) {
+    return null;
+  }
+  const fiber = doc.fibers.find(({ id }) => id === path.fiberId);
+  const procedure = doc.procedures?.find(({ id }) => id === path.fiberId);
+  if (fiber === undefined && procedure === undefined) {
+    return null;
+  }
+  const allParamsById = buildParamLookup(doc.procedures);
+  return (
     <div class="oide-blk-tree oide-blk-picture">
       <BlockView
         block={path.block}
-        fiber={fiber}
+        stackId={path.fiberId}
+        scopeParams={procedure?.params ?? EMPTY_PARAMS}
         depth={path.ancestors.length}
-        tree={{ doc, openElseIds: [] }}
+        tree={{ doc, openElseIds: [], allParamsById }}
+        {...(fiber !== undefined ? { fiber } : {})}
+        {...(procedure !== undefined ? { procedure } : {})}
       />
     </div>
   );
@@ -459,9 +618,12 @@ export function BlockTreeView(props: BlockTreeViewProps) {
   const treeRef = useRef<HTMLDivElement | null>(null);
   const isDragging = props.dropPoint !== undefined;
   const isEditable = props.readOnly !== true && onSelectInsertionPoint !== undefined;
+  const procedures = doc.procedures ?? [];
   // A picture of a program (no callbacks) always shows everything.
   const canFold =
-    doc.fibers.length > 1 && (onSelectBlock !== undefined || onSelectInsertionPoint !== undefined);
+    doc.fibers.length + procedures.length > 1 &&
+    (onSelectBlock !== undefined || onSelectInsertionPoint !== undefined);
+  const allParamsById = useMemo(() => buildParamLookup(doc.procedures), [doc.procedures]);
 
   // A new mark opens its script again, so inserted blocks never land out of sight.
   useLayoutEffect(() => {
@@ -499,7 +661,12 @@ export function BlockTreeView(props: BlockTreeViewProps) {
     // `isEditable` decides whether the mark is drawn at all.
   }, [doc, foldedIds, insertionPoint, isDragging, isEditable, onMarkVisibilityChange]);
 
-  const tree: TreeProps = { ...props, openElseIds };
+  const toggleFold = (stackId: string) =>
+    setFoldedIds((ids) =>
+      ids.includes(stackId) ? ids.filter((id) => id !== stackId) : [...ids, stackId],
+    );
+
+  const tree: TreeProps = { ...props, openElseIds, allParamsById };
   return (
     <div
       ref={treeRef}
@@ -521,16 +688,16 @@ export function BlockTreeView(props: BlockTreeViewProps) {
           key={fiber.id}
           fiber={fiber}
           isFolded={canFold && foldedIds.includes(fiber.id)}
-          onToggle={
-            canFold
-              ? () =>
-                  setFoldedIds((ids) =>
-                    ids.includes(fiber.id)
-                      ? ids.filter((id) => id !== fiber.id)
-                      : [...ids, fiber.id],
-                  )
-              : undefined
-          }
+          onToggle={canFold ? () => toggleFold(fiber.id) : undefined}
+          tree={tree}
+        />
+      ))}
+      {procedures.map((procedure) => (
+        <ProcedureView
+          key={procedure.id}
+          procedure={procedure}
+          isFolded={canFold && foldedIds.includes(procedure.id)}
+          onToggle={canFold ? () => toggleFold(procedure.id) : undefined}
           tree={tree}
         />
       ))}

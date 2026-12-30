@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   BLOCKS_SCHEMA_VERSION,
+  BLOCKS_SCHEMA_VERSION_V2,
   BlockProgramValidationError,
   MAX_DEPTH,
   MAX_FIBERS,
   MAX_NODES,
+  MAX_PROCEDURES,
+  MAX_PROCEDURE_PARAMS,
   hasBlocksOptOut,
   parseBlockProgram,
   serializeBlockProgram,
@@ -15,7 +18,13 @@ import {
   type ExprNode,
 } from "./ast.js";
 import { BLOCKS_PRESETS, getBlocksPreset } from "./examples.js";
-import { BlocksVm, MAX_STEPS, MAX_STRING_LENGTH, runBlocksProgram } from "./vm.js";
+import {
+  BlocksVm,
+  MAX_CALL_DEPTH,
+  MAX_STEPS,
+  MAX_STRING_LENGTH,
+  runBlocksProgram,
+} from "./vm.js";
 import {
   emitBlocksToJava,
   emitBlocksToPython,
@@ -499,5 +508,316 @@ describe("paused blocks (`disabled`)", () => {
       "        t.forward(10);",
     ]);
     expect([1, 2, 3].map((n) => lineToBlockId[first + n])).toEqual(["loop", "s", "d"]);
+  });
+});
+
+describe("custom procedures (`oide.blocks.v2`, #154 & #169)", () => {
+  it("serializes pure v1 documents as v1 and upgrades to v2 when procedures or calls appear", () => {
+    const v1 = getBlocksPreset("hexagon").document;
+    expect(JSON.parse(serializeBlockProgram(v1)).schema).toBe(BLOCKS_SCHEMA_VERSION);
+
+    const v2 = getBlocksPreset("polygon").document;
+    const serialized = serializeBlockProgram(v2);
+    expect(JSON.parse(serialized).schema).toBe(BLOCKS_SCHEMA_VERSION_V2);
+    expect(parseBlockProgram(serialized)).toEqual(v2);
+
+    // A document declared with v1 schema that already contains procedures upgrades to v2 on serialize
+    const upgraded = serializeBlockProgram({ ...v2, schema: BLOCKS_SCHEMA_VERSION });
+    expect(JSON.parse(upgraded).schema).toBe(BLOCKS_SCHEMA_VERSION_V2);
+  });
+
+  it("rejects adversarial procedure payloads (DoS caps, duplicate ids, bad types, prototype keys)", () => {
+    // > MAX_PROCEDURES
+    const tooManyProcs = Array.from({ length: MAX_PROCEDURES + 1 }, (_, i) => ({
+      id: `p-${i}`,
+      name: `Proc${i}`,
+      params: [],
+      body: [],
+    }));
+    expect(
+      validateBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION_V2,
+        mode: "turtle",
+        procedures: tooManyProcs,
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      }).valid,
+    ).toBe(false);
+
+    // > MAX_PROCEDURE_PARAMS
+    const tooManyParams = Array.from({ length: MAX_PROCEDURE_PARAMS + 1 }, (_, i) => ({
+      id: `arg-${i}`,
+      name: `a${i}`,
+      type: "number",
+    }));
+    expect(
+      validateBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION_V2,
+        mode: "turtle",
+        procedures: [{ id: "p1", name: "Viele", params: tooManyParams, body: [] }],
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      }).valid,
+    ).toBe(false);
+
+    // Duplicate procedure id and collision with fiber id
+    expect(
+      validateBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION_V2,
+        mode: "turtle",
+        procedures: [
+          { id: "dup", name: "A", params: [], body: [] },
+          { id: "dup", name: "B", params: [], body: [] },
+        ],
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION_V2,
+        mode: "turtle",
+        procedures: [{ id: "main", name: "Main", params: [], body: [] }],
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      }).valid,
+    ).toBe(false);
+
+    // Invalid param type
+    expect(
+      validateBlockProgram({
+        schema: BLOCKS_SCHEMA_VERSION_V2,
+        mode: "turtle",
+        procedures: [
+          { id: "p1", name: "Test", params: [{ id: "a", name: "x", type: "object" }], body: [] },
+        ],
+        fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      }).valid,
+    ).toBe(false);
+
+    // Prototype pollution keys via JSON string in procedure id, param id, args, param_ref
+    for (const badJson of [
+      '{"schema":"oide.blocks.v2","mode":"turtle","procedures":[{"id":"__proto__","name":"A","params":[],"body":[]}],"fibers":[{"id":"main","trigger":"on_start","blocks":[]}]}',
+      '{"schema":"oide.blocks.v2","mode":"turtle","procedures":[{"id":"p1","name":"A","params":[{"id":"constructor","name":"x","type":"number"}],"body":[]}],"fibers":[{"id":"main","trigger":"on_start","blocks":[]}]}',
+      '{"schema":"oide.blocks.v2","mode":"turtle","fibers":[{"id":"main","trigger":"on_start","blocks":[{"id":"c1","kind":"call_procedure","procedureId":"p1","args":{"__proto__":{"kind":"number","value":1}}}]}]}',
+      '{"schema":"oide.blocks.v2","mode":"turtle","fibers":[{"id":"main","trigger":"on_start","blocks":[{"id":"s1","kind":"say","text":{"kind":"param_ref","paramId":"prototype"}}]}]}',
+    ]) {
+      expect(() => parseBlockProgram(badJson), badJson).toThrow(BlockProgramValidationError);
+    }
+  });
+
+  it("executes the polygon procedure preset and exposes callStack & activeFrameLocals in trace", () => {
+    const preset = getBlocksPreset("polygon");
+    const result = runBlocksProgram(preset.document);
+
+    expect(result.terminatedReason).toBe("completed");
+    // Triangle (3) + Square (4) + Hexagon (6) = 13 segments
+    expect(result.turtleSnapshot!.segments).toHaveLength(13);
+
+    const insideFrame = result.trace.find((frame) => frame.blockId === "poly-fwd");
+    expect(insideFrame).toBeDefined();
+    expect(insideFrame!.callStack).toHaveLength(1);
+    expect(insideFrame!.callStack[0]!.procedureName).toBe("Vieleck");
+    expect(insideFrame!.activeFrameLocals).toEqual({ seiten: 3, laenge: 70 });
+
+    const topFrame = result.trace.find((frame) => frame.blockId === "poly-c2");
+    expect(topFrame!.callStack).toEqual([]);
+    expect(topFrame!.activeFrameLocals).toEqual({});
+  });
+
+  it("isolates local parameters across recursion and preserves shadowed global variables", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-count",
+          name: "Countdown",
+          params: [{ id: "p-n", name: "n", type: "number" }],
+          body: [
+            { id: "say-pre", kind: "say", text: { kind: "param_ref", paramId: "p-n" } },
+            {
+              id: "if-pos",
+              kind: "if_else",
+              cond: {
+                kind: "binary",
+                op: ">",
+                left: { kind: "param_ref", paramId: "p-n" },
+                right: { kind: "number", value: 1 },
+              },
+              thenBody: [
+                {
+                  id: "rec-call",
+                  kind: "call_procedure",
+                  procedureId: "proc-count",
+                  args: {
+                    "p-n": {
+                      kind: "binary",
+                      op: "-",
+                      left: { kind: "param_ref", paramId: "p-n" },
+                      right: { kind: "number", value: 1 },
+                    },
+                  },
+                },
+              ],
+              elseBody: [],
+            },
+            { id: "say-post", kind: "say", text: { kind: "param_ref", paramId: "p-n" } },
+          ],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "set-global", kind: "set_var", name: "n", value: { kind: "number", value: 99 } },
+            {
+              id: "start-call",
+              kind: "call_procedure",
+              procedureId: "proc-count",
+              args: { "p-n": { kind: "number", value: 3 } },
+            },
+            { id: "say-global", kind: "say", text: { kind: "var", name: "n" } },
+          ],
+        },
+      ],
+    };
+
+    const result = runBlocksProgram(doc);
+    expect(result.terminatedReason).toBe("completed");
+    expect(result.stdout).toEqual(["3", "2", "1", "1", "2", "3", "99"]);
+    expect(result.finalVars["n"]).toBe(99);
+
+    const deepest = result.trace.find(
+      (frame) => frame.blockId === "say-pre" && frame.activeFrameLocals["n"] === 1,
+    );
+    expect(deepest!.callStack.map((c) => c.locals["n"])).toEqual([3, 2, 1]);
+  });
+
+  it("enforces MAX_CALL_DEPTH = 32 with a clear German error and handles invalid param_ref / missing proc", () => {
+    const recursiveDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-inf",
+          name: "Endlos",
+          params: [],
+          body: [{ id: "self", kind: "call_procedure", procedureId: "proc-inf", args: {} }],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [{ id: "go", kind: "call_procedure", procedureId: "proc-inf", args: {} }],
+        },
+      ],
+    };
+    const overflow = runBlocksProgram(recursiveDoc);
+    expect(overflow.terminatedReason).toBe("error");
+    expect(overflow.error).toContain(String(MAX_CALL_DEPTH));
+    expect(overflow.error).toContain("Endlos");
+
+    // Depth exactly MAX_CALL_DEPTH succeeds cleanly
+    const boundedDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-depth",
+          name: "Tiefe",
+          params: [{ id: "p-d", name: "d", type: "number" }],
+          body: [
+            {
+              id: "if-more",
+              kind: "if_else",
+              cond: {
+                kind: "binary",
+                op: ">",
+                left: { kind: "param_ref", paramId: "p-d" },
+                right: { kind: "number", value: 1 },
+              },
+              thenBody: [
+                {
+                  id: "next-d",
+                  kind: "call_procedure",
+                  procedureId: "proc-depth",
+                  args: {
+                    "p-d": {
+                      kind: "binary",
+                      op: "-",
+                      left: { kind: "param_ref", paramId: "p-d" },
+                      right: { kind: "number", value: 1 },
+                    },
+                  },
+                },
+              ],
+              elseBody: [{ id: "done", kind: "say", text: { kind: "string", value: "ok" } }],
+            },
+          ],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "call-32",
+              kind: "call_procedure",
+              procedureId: "proc-depth",
+              args: { "p-d": { kind: "number", value: MAX_CALL_DEPTH } },
+            },
+          ],
+        },
+      ],
+    };
+    const ok32 = runBlocksProgram(boundedDoc);
+    expect(ok32.terminatedReason).toBe("completed");
+    expect(ok32.stdout).toEqual(["ok"]);
+
+    // param_ref outside any procedure fails with clear German error
+    const badParamRef = runBlocksProgram({
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [{ id: "bad-say", kind: "say", text: { kind: "param_ref", paramId: "p-1" } }],
+        },
+      ],
+    });
+    expect(badParamRef.terminatedReason).toBe("error");
+    expect(badParamRef.error).toContain("Parameter");
+
+    // call_procedure to missing procedure fails with clear German error
+    const missingProc = runBlocksProgram({
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            { id: "bad-call", kind: "call_procedure", procedureId: "gibts-nicht", args: {} },
+          ],
+        },
+      ],
+    });
+    expect(missingProc.terminatedReason).toBe("error");
+    expect(missingProc.error).toContain("gibts-nicht");
+  });
+
+  it("emits Python and Java X-Ray code for procedures with clean definitions and lineToBlockId", () => {
+    const poly = getBlocksPreset("polygon").document;
+    const py = emitBlocksToPython(poly);
+    expect(py.code).toContain("def Vieleck(seiten, laenge):");
+    expect(py.code).toContain("Vieleck(6, 70)");
+    expect(py.code.indexOf("def Vieleck")).toBeLessThan(py.code.indexOf("Vieleck(3, 70)"));
+    expect(Object.values(py.lineToBlockId)).toContain("poly-fwd");
+    expect(Object.values(py.lineToBlockId)).toContain("poly-call-6");
+
+    const java = emitBlocksToJava(poly);
+    expect(java.code).toContain("private static void Vieleck(Turtle t, double seiten, double laenge)");
+    expect(java.code).toContain("Vieleck(t, 6, 70);");
   });
 });

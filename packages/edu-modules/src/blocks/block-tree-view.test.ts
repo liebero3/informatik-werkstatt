@@ -1,11 +1,15 @@
 import { h, render, type ComponentChild } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BlockProgramDocument } from "./ast.js";
+import { BLOCKS_SCHEMA_VERSION_V2, type BlockProgramDocument, type ProcedureParam } from "./ast.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
 import { BlockPalette } from "./BlockPalette.js";
+import { VariablesPanel } from "./BlocksInspectorPanels.js";
+import { ExprSlot } from "./ExprSlot.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
+import { ProcedureDialog } from "./ProcedureDialog.js";
+import { runBlocksProgram } from "./vm.js";
 
 /** The few DOM parts Preact needs to draw and update a tree; there is no DOM library in this repo. */
 class FakeNode {
@@ -45,6 +49,26 @@ class FakeNode {
     this.attributes.delete(name);
   }
   readonly listeners = new Map<string, (event: unknown) => void>();
+  open = false;
+  showModal(): void {
+    this.open = true;
+  }
+  close(): void {
+    this.open = false;
+  }
+  togglePopover(): void {}
+  getBoundingClientRect() {
+    return { left: 100, top: 100, right: 180, bottom: 148, width: 80, height: 48 };
+  }
+  offsetWidth = 220;
+  offsetHeight = 160;
+  focus(): void {}
+  contains(): boolean {
+    return false;
+  }
+  matches(): boolean {
+    return false;
+  }
   addEventListener(type: string, listener: (event: unknown) => void): void {
     this.listeners.set(type.toLowerCase(), listener.bind(this));
   }
@@ -273,5 +297,209 @@ describe("BlockPalette", () => {
     const motion = all.filter((item) => item.category === "motion");
     await show(motion);
     expect(buttons()).toHaveLength(motion.length);
+  });
+
+  it("shows 'Eigene Blöcke' category and create button when onCreateProcedure is provided", () => {
+    const poly = getBlocksPreset("polygon").document;
+    const items = getPaletteItems("turtle", poly.procedures);
+    const root = new FakeNode("root");
+    const onCreate = vi.fn();
+    render(
+      h(BlockPalette, {
+        id: "p",
+        items,
+        onInsert: () => {},
+        onCreateProcedure: onCreate,
+        onLeave: () => {},
+        isOverBin: null,
+      }) as ComponentChild,
+      root as unknown as Element,
+    );
+    const texts = root.descendants.filter((n) => n.localName === "#text").map((n) => n.data);
+    expect(texts).toContain("Eigene Blöcke");
+    expect(texts).toContain("Neuen Block erstellen…");
+    expect(texts).toContain("Vieleck (seiten, laenge)");
+  });
+});
+
+describe("Procedures UI (BlockTreeView, ProcedureDialog, VariablesPanel)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", data),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("renders procedure hats with parameter chips, and shows edit/delete controls only when editable", () => {
+    const poly = getBlocksPreset("polygon").document;
+    const pictureNodes = draw({ doc: poly });
+    const pictureTexts = pictureNodes.filter((n) => n.localName === "#text").map((n) => n.data);
+    expect(pictureTexts).toContain("Definiere");
+    expect(pictureTexts).toContain("Vieleck");
+    expect(pictureTexts).toContain("seiten");
+    expect(pictureTexts).toContain("laenge");
+    expect([...names(pictureNodes)].filter((n) => /button|input|select/.test(n))).toEqual([]);
+
+    const editableNodes = draw({
+      doc: poly,
+      onSelectBlock: () => {},
+      onEditProcedure: () => {},
+      onDeleteProcedure: () => {},
+    });
+    const labels = editableNodes.flatMap((n) => n.attributes.get("aria-label") ?? []);
+    expect(labels).toContain("Baustein „Vieleck“ bearbeiten");
+    expect(labels).toContain("Baustein „Vieleck“ löschen");
+  });
+
+  it("renders ProcedureDialog without parameter controls in 'simple' mode and with them in 'params' mode", () => {
+    const renderDialog = (mode: "simple" | "params") => {
+      const root = new FakeNode("root");
+      render(
+        h(ProcedureDialog, {
+          mode,
+          existingNames: [],
+          createParamId: () => "param-1",
+          onCancel: () => {},
+          onSave: () => {},
+        }) as ComponentChild,
+        root as unknown as Element,
+      );
+      return root.descendants.filter((n) => n.localName === "#text").map((n) => n.data);
+    };
+
+    const simpleTexts = renderDialog("simple");
+    expect(simpleTexts).toContain("Neuen Baustein erstellen");
+    expect(simpleTexts).not.toContain("+ Parameter hinzufügen");
+
+    const paramsTexts = renderDialog("params");
+    expect(paramsTexts).toContain("+ Parameter hinzufügen");
+  });
+
+  it("renders call stack, local parameters, and recursion errors in VariablesPanel", () => {
+    const poly = getBlocksPreset("polygon").document;
+    const run = runBlocksProgram(poly);
+    const frame = run.trace.find((f) => f.blockId === "poly-fwd")!;
+    const root = new FakeNode("root");
+    render(
+      h(VariablesPanel, { run, frame, stepIndex: frame.stepIndex, footer: null }) as ComponentChild,
+      root as unknown as Element,
+    );
+    const texts = root.descendants.filter((n) => n.localName === "#text").map((n) => n.data);
+    expect(texts).toContain("Vieleck");
+    expect(texts).toContain("seiten");
+    expect(texts).toContain("laenge");
+
+    // Recursion error alert
+    const overflowRun = runBlocksProgram({
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-inf",
+          name: "Endlos",
+          params: [],
+          body: [{ id: "self", kind: "call_procedure", procedureId: "proc-inf", args: {} }],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [{ id: "go", kind: "call_procedure", procedureId: "proc-inf", args: {} }],
+        },
+      ],
+    });
+    const errRoot = new FakeNode("root");
+    render(
+      h(VariablesPanel, {
+        run: overflowRun,
+        frame: overflowRun.trace.at(-1) ?? null,
+        stepIndex: Math.max(0, overflowRun.trace.length - 1),
+        footer: null,
+      }) as ComponentChild,
+      errRoot as unknown as Element,
+    );
+    const errTexts = errRoot.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(errTexts.some((t) => t.includes("32") && t.includes("Endlos"))).toBe(true);
+  });
+
+  it("offers only type-compatible param_ref pills in ExprSlot popover when inside a procedure", async () => {
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    const scopeParams: readonly ProcedureParam[] = [
+      { id: "p-num", name: "laenge", type: "number" },
+      { id: "p-str", name: "titel", type: "string" },
+      { id: "p-bool", name: "aktiv", type: "boolean" },
+    ];
+    const allParamsById = new Map(scopeParams.map((p) => [p.id, p]));
+
+    const openNumberPopover = async (availableParams: readonly ProcedureParam[]) => {
+      const root = new FakeNode("root");
+      const chosen: unknown[] = [];
+      render(
+        h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Schritte",
+            expected: "number",
+            expr: { kind: "number", value: 40 },
+            apply: () => ({ id: "x", kind: "grid_move" as const }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          availableParams,
+          allParamsById,
+          revision: 0,
+          onChange: (expr) => chosen.push(expr),
+        }) as ComponentChild,
+        root as unknown as Element,
+      );
+      const input = root.descendants.find((n) => n.localName === "input")!;
+      await act(() => {
+        input.listeners.get("click")!({ currentTarget: { select: () => {} } });
+      });
+      return {
+        texts: root.descendants.filter((n) => n.localName === "#text").map((n) => String(n.data)),
+        root,
+        chosen,
+      };
+    };
+
+    // Inside procedure: only number param "laenge" is offered in number slot (not "titel" or "aktiv")
+    const inside = await openNumberPopover(scopeParams);
+    expect(inside.texts).toContain("laenge");
+    expect(inside.texts).not.toContain("titel");
+    expect(inside.texts).not.toContain("aktiv");
+
+    // Clicking the "laenge" pill emits { kind: "param_ref", paramId: "p-num" }
+    const laengeBtn = inside.root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => d.localName === "#text" && d.data === "laenge"),
+    )!;
+    await act(() => {
+      laengeBtn.listeners.get("click")!({ type: "click" });
+    });
+    expect(inside.chosen).toContainEqual({ kind: "param_ref", paramId: "p-num" });
+
+    // Outside procedure: no parameter picker is offered
+    const outside = await openNumberPopover([]);
+    expect(outside.texts).not.toContain("Parameter:");
+    expect(outside.texts).not.toContain("laenge");
   });
 });

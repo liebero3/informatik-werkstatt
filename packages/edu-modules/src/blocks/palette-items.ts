@@ -1,6 +1,7 @@
 import { OKABE_ITO_PALETTE } from "@oide/stage/core";
-import type { BlockNode, BlockProgramMode } from "./ast.js";
+import type { BlockNode, BlockProgramMode, ProcedureDefinition } from "./ast.js";
 import type { BlockCategory } from "./block-registry.js";
+import { createProcedureCallBlock } from "./operations.js";
 
 /**
  * Building blocks offered in the palette. Ids are placeholders: `insertAt` replaces them as soon
@@ -10,6 +11,8 @@ export interface PaletteItem {
   readonly labelDe: string;
   readonly category: BlockCategory;
   readonly block: BlockNode;
+  /** Stable key when the item calls a custom procedure. */
+  readonly procedureId?: string;
 }
 
 const TURTLE_ITEMS: readonly PaletteItem[] = [
@@ -162,10 +165,23 @@ function getControlItems(mode: BlockProgramMode): readonly PaletteItem[] {
   ];
 }
 
-export function getPaletteItems(mode: BlockProgramMode): readonly PaletteItem[] {
+export function getPaletteItems(
+  mode: BlockProgramMode,
+  procedures?: readonly ProcedureDefinition[],
+): readonly PaletteItem[] {
+  const procedureItems: readonly PaletteItem[] = (procedures ?? []).map((proc) => ({
+    labelDe:
+      proc.params.length === 0
+        ? proc.name
+        : `${proc.name} (${proc.params.map((p) => p.name).join(", ")})`,
+    category: "procedures",
+    block: createProcedureCallBlock(proc),
+    procedureId: proc.id,
+  }));
   return [
     ...(mode === "turtle" ? TURTLE_ITEMS : GRID_ITEMS),
     ...getControlItems(mode),
     ...VARIABLE_ITEMS,
+    ...procedureItems,
   ];
 }

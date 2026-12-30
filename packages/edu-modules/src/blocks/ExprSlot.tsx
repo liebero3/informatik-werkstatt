@@ -1,7 +1,7 @@
 import { ChevronDownIcon } from "@oide/ui";
 import { useId, useRef } from "preact/hooks";
 import { AngleDial } from "./AngleDial.js";
-import type { BlockProgramMode, ExprNode, SensorKind } from "./ast.js";
+import type { BlockProgramMode, ExprNode, ProcedureParam, SensorKind } from "./ast.js";
 import {
   formatExprDe,
   formatNumberDe,
@@ -20,6 +20,8 @@ interface EditableSlotProps {
   /** Set if the value does not fit: id of the text that explains it. */
   readonly hintId: string | undefined;
   readonly revision: number;
+  readonly matchingParams: readonly ProcedureParam[];
+  readonly allParamsById: ReadonlyMap<string, ProcedureParam> | undefined;
   readonly onChange: (expr: ExprNode) => void;
   readonly onLeft: (() => void) | undefined;
 }
@@ -28,16 +30,18 @@ interface EditableSlotProps {
 function ExprText({
   expr,
   shape,
+  allParamsById,
   isTrigger = false,
 }: {
   readonly expr: ExprNode;
   readonly shape: "hexagon" | "pill";
+  readonly allParamsById?: ReadonlyMap<string, ProcedureParam> | undefined;
   readonly isTrigger?: boolean;
 }) {
   return (
-    <span class="oide-blk-value" data-shape={shape}>
+    <span class="oide-blk-value" data-shape={shape} data-expr-kind={expr.kind}>
       <span>
-        {formatExprDe(expr)}
+        {formatExprDe(expr, allParamsById)}
         {isTrigger ? <ChevronDownIcon size={16} /> : null}
       </span>
     </span>
@@ -46,15 +50,54 @@ function ExprText({
 
 function RestoreButton({
   expr,
+  allParamsById,
   onRestore,
 }: {
   readonly expr: ExprNode | null;
+  readonly allParamsById?: ReadonlyMap<string, ProcedureParam> | undefined;
   readonly onRestore: (expr: ExprNode) => void;
 }) {
   return expr === null ? null : (
     <button type="button" class="oide-btn oide-blk-popover-wide" onClick={() => onRestore(expr)}>
-      Wieder „{formatExprDe(expr)}“ einsetzen
+      Wieder „{formatExprDe(expr, allParamsById)}“ einsetzen
     </button>
+  );
+}
+
+/** Parameter pills offered inside the slot popover when editing inside a parameterized procedure. */
+function ParamPills({
+  params,
+  selectedParamId,
+  shape,
+  onSelect,
+}: {
+  readonly params: readonly ProcedureParam[];
+  readonly selectedParamId: string | null;
+  readonly shape: "hexagon" | "pill";
+  readonly onSelect: (param: ProcedureParam) => void;
+}) {
+  if (params.length === 0) {
+    return null;
+  }
+  return (
+    <div class="oide-blk-param-picker" role="group" aria-label="Parameter einsetzen">
+      <p class="oide-blk-param-picker-label">Parameter:</p>
+      <div class="oide-blk-param-pills">
+        {params.map((param) => (
+          <button
+            key={param.id}
+            type="button"
+            class="oide-blk-slot-btn"
+            aria-pressed={selectedParamId === param.id}
+            onClick={() => onSelect(param)}
+          >
+            <span class="oide-blk-value" data-shape={shape} data-expr-kind="param_ref">
+              <span>{param.name}</span>
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -109,13 +152,23 @@ function NumberPad({
   );
 }
 
-const isNumberLiteral = (expr: ExprNode): boolean => expr.kind === "number";
+const isNumberOrParam = (matchingParams: readonly ProcedureParam[]) => (expr: ExprNode): boolean =>
+  expr.kind === "number" ||
+  (expr.kind === "param_ref" && matchingParams.some((p) => p.id === expr.paramId));
 
 /**
  * Shows exactly what is typed until the slot is left. Saving waits while the text is no number or
  * too small ("0" on the way to "0,5"); the block itself decides how to round the value.
  */
-function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotProps) {
+function NumberSlot({
+  slot,
+  hintId,
+  revision,
+  matchingParams,
+  allParamsById,
+  onChange,
+  onLeft,
+}: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
   const canBeNegative = min === undefined || min < 0;
@@ -131,7 +184,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
     expr,
     revision,
     isRightKind: hintId === undefined,
-    isSimple: isNumberLiteral,
+    isSimple: isNumberOrParam(matchingParams),
     isSaved: (text) => value !== null && parse(text) === value,
     complete: (text) => {
       const typed = parse(text);
@@ -169,6 +222,7 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
 
   const isField = value !== null || draft !== null;
   const shown = draft ?? (value === null ? "" : formatNumberDe(value));
+  const selectedParamId = expr.kind === "param_ref" ? expr.paramId : null;
   return (
     <span {...visit.slotProps}>
       {isField ? (
@@ -221,13 +275,13 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
           type="button"
           data-slot-trigger
           class="oide-blk-slot-btn"
-          aria-label={`${labelDe}: ${formatExprDe(expr)}`}
+          aria-label={`${labelDe}: ${formatExprDe(expr, allParamsById)}`}
           aria-haspopup="dialog"
           aria-expanded={visit.isOpen}
           aria-describedby={hintId}
           onClick={() => (visit.isOpen ? visit.close() : visit.open())}
         >
-          <ExprText expr={expr} shape="pill" isTrigger />
+          <ExprText expr={expr} shape="pill" allParamsById={allParamsById} isTrigger />
         </button>
       )}
       {isField ? (
@@ -259,16 +313,29 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
                   onDone={() => visit.close()}
                 />
               </div>
+              <ParamPills
+                params={matchingParams}
+                selectedParamId={selectedParamId}
+                shape="pill"
+                onSelect={(param) => visit.close({ kind: "param_ref", paramId: param.id })}
+              />
               <RestoreButton
                 expr={visit.restorable}
+                allParamsById={allParamsById}
                 onRestore={visit.close}
               />
             </>
           ) : (
             <>
               <p class="oide-blk-popover-title">
-                Hier steht „{formatExprDe(expr)}“.
+                Hier steht „{formatExprDe(expr, allParamsById)}“.
               </p>
+              <ParamPills
+                params={matchingParams}
+                selectedParamId={selectedParamId}
+                shape="pill"
+                onSelect={(param) => visit.close({ kind: "param_ref", paramId: param.id })}
+              />
               <button
                 type="button"
                 autofocus
@@ -282,6 +349,113 @@ function NumberSlot({ slot, hintId, revision, onChange, onLeft }: EditableSlotPr
               </button>
             </>
           )}
+        </SlotPopover>
+      ) : null}
+    </span>
+  );
+}
+
+/** Text slot with parameter pill support when editing inside a parameterized procedure. */
+function StringSlot({
+  slot,
+  hintId,
+  revision,
+  matchingParams,
+  allParamsById,
+  onChange,
+  onLeft,
+}: EditableSlotProps) {
+  const { expr, labelDe } = slot;
+  const isLiteral = expr.kind === "string";
+  const selectedParamId = expr.kind === "param_ref" ? expr.paramId : null;
+  const visit = useSlotVisit({
+    expr,
+    revision,
+    isRightKind: hintId === undefined,
+    isSimple: (candidate) =>
+      candidate.kind === "string" ||
+      (candidate.kind === "param_ref" && matchingParams.some((p) => p.id === candidate.paramId)),
+    onChange,
+    onLeft,
+  });
+
+  // When no parameters are in scope and the slot holds plain text, keep a bare inline input.
+  if (isLiteral && matchingParams.length === 0) {
+    return (
+      <input
+        type="text"
+        class="oide-blk-field oide-blk-field--text"
+        aria-label={labelDe}
+        maxLength={512}
+        value={expr.value}
+        onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
+        onBlur={onLeft}
+      />
+    );
+  }
+
+  return (
+    <span {...visit.slotProps}>
+      {isLiteral ? (
+        <input
+          data-slot-trigger
+          type="text"
+          class="oide-blk-field oide-blk-field--text"
+          aria-label={labelDe}
+          aria-describedby={hintId}
+          maxLength={512}
+          value={expr.value}
+          onInput={(e) => visit.change({ kind: "string", value: e.currentTarget.value })}
+          onClick={() => {
+            if (!visit.isOpen) {
+              visit.open();
+            }
+          }}
+          onFocus={() => {
+            if (!visit.isOpen) {
+              visit.open();
+            }
+          }}
+        />
+      ) : (
+        <button
+          type="button"
+          data-slot-trigger
+          class="oide-blk-slot-btn"
+          aria-label={`${labelDe}: ${formatExprDe(expr, allParamsById)}`}
+          aria-haspopup="dialog"
+          aria-expanded={visit.isOpen}
+          aria-describedby={hintId}
+          onClick={() => (visit.isOpen ? visit.close() : visit.open())}
+        >
+          <ExprText expr={expr} shape="pill" allParamsById={allParamsById} isTrigger />
+        </button>
+      )}
+      {visit.isOpen ? (
+        <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
+          <p class="oide-blk-popover-title">
+            {labelDe}: <strong>{formatExprDe(expr, allParamsById)}</strong>
+          </p>
+          <ParamPills
+            params={matchingParams}
+            selectedParamId={selectedParamId}
+            shape="pill"
+            onSelect={(param) => visit.close({ kind: "param_ref", paramId: param.id })}
+          />
+          {!isLiteral ? (
+            <button
+              type="button"
+              class="oide-btn oide-blk-popover-wide"
+              onClick={() => visit.close({ kind: "string", value: "" })}
+            >
+              Stattdessen einen Text eingeben
+            </button>
+          ) : null}
+          <RestoreButton
+            expr={visit.restorable}
+            allParamsById={allParamsById}
+            onRestore={visit.close}
+          />
         </SlotPopover>
       ) : null}
     </span>
@@ -317,9 +491,13 @@ function splitNegation(expr: ExprNode): { readonly isNegated: boolean; readonly 
 }
 
 function isSameCondition(a: ExprNode, b: ExprNode): boolean {
-  return a.kind === "sensor"
-    ? b.kind === "sensor" && a.sensor === b.sensor
-    : a.kind === "boolean" && b.kind === "boolean" && a.value === b.value;
+  if (a.kind === "sensor") {
+    return b.kind === "sensor" && a.sensor === b.sensor;
+  }
+  if (a.kind === "param_ref") {
+    return b.kind === "param_ref" && a.paramId === b.paramId;
+  }
+  return a.kind === "boolean" && b.kind === "boolean" && a.value === b.value;
 }
 
 function ConditionSlot({
@@ -327,12 +505,17 @@ function ConditionSlot({
   hintId,
   mode,
   revision,
+  matchingParams,
+  allParamsById,
   onChange,
   onLeft,
 }: EditableSlotProps & { readonly mode: BlockProgramMode }) {
   const { expr, labelDe } = slot;
   const { isNegated, question } = splitNegation(expr);
-  const conditions = getConditions(mode);
+  const conditions: readonly ExprNode[] = [
+    ...matchingParams.map((param): ExprNode => ({ kind: "param_ref", paramId: param.id })),
+    ...getConditions(mode),
+  ];
   const findCondition = (wanted: ExprNode) =>
     conditions.findIndex((condition) => isSameCondition(condition, wanted));
   const current = findCondition(question);
@@ -350,18 +533,18 @@ function ConditionSlot({
         type="button"
         data-slot-trigger
         class="oide-blk-slot-btn"
-        aria-label={`${labelDe}: ${formatExprDe(expr)}`}
+        aria-label={`${labelDe}: ${formatExprDe(expr, allParamsById)}`}
         aria-haspopup="dialog"
         aria-expanded={visit.isOpen}
         aria-describedby={hintId}
         onClick={() => (visit.isOpen ? visit.close() : visit.open())}
       >
-        <ExprText expr={expr} shape="hexagon" isTrigger />
+        <ExprText expr={expr} shape="hexagon" allParamsById={allParamsById} isTrigger />
       </button>
       {visit.isOpen ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           <p class="oide-blk-popover-title">
-            {labelDe}: <strong>{formatExprDe(expr)}</strong>
+            {labelDe}: <strong>{formatExprDe(expr, allParamsById)}</strong>
           </p>
           <button
             type="button"
@@ -386,12 +569,13 @@ function ConditionSlot({
                   )
                 }
               >
-                <ExprText expr={condition} shape="hexagon" />
+                <ExprText expr={condition} shape="hexagon" allParamsById={allParamsById} />
               </button>
             ))}
           </div>
           <RestoreButton
             expr={visit.restorable}
+            allParamsById={allParamsById}
             onRestore={visit.close}
           />
         </SlotPopover>
@@ -404,6 +588,10 @@ export interface ExprSlotProps {
   readonly slot: SlotPart;
   readonly mode: BlockProgramMode;
   readonly readOnly: boolean;
+  /** Typed parameters in scope for this block (empty when outside a procedure). */
+  readonly availableParams?: readonly ProcedureParam[];
+  /** Lookup table of all procedure parameters in the document for formatting `param_ref`. */
+  readonly allParamsById?: ReadonlyMap<string, ProcedureParam> | undefined;
   /** Typed text and an open box only last as long as this stays the same. */
   readonly revision: number;
   readonly onChange: (expr: ExprNode) => void;
@@ -415,32 +603,49 @@ export interface ExprSlotProps {
  * A value inside a block. Its shape tells what belongs there, and the box that opens on a tap only
  * offers what fits. Values that do not fit can only come from a file; they get an explanation.
  */
-export function ExprSlot({ slot, mode, readOnly, revision, onChange, onLeft }: ExprSlotProps) {
-  const { expr, expected, labelDe } = slot;
+export function ExprSlot({
+  slot,
+  mode,
+  readOnly,
+  availableParams = [],
+  allParamsById,
+  revision,
+  onChange,
+  onLeft,
+}: ExprSlotProps) {
+  const { expr, expected } = slot;
   const id = useId();
-  const hint = getTypeHintDe(expr, expected);
+  const hint = getTypeHintDe(expr, expected, availableParams);
   const hintId = hint === null ? undefined : id;
+  const scopeParamTypes =
+    availableParams.length > 0
+      ? new Map(availableParams.map((param) => [param.id, param.type]))
+      : undefined;
+  const exprType = inferExprType(expr, scopeParamTypes);
   const isCondition =
-    expected === "boolean" || (expected !== "number" && inferExprType(expr) === "boolean");
-  const editable = { slot, hintId, revision, onChange, onLeft };
+    expected === "boolean" || (expected !== "number" && expected !== "string" && exprType === "boolean");
+  const matchingParams = availableParams.filter(
+    (param) => expected === "any" || param.type === expected,
+  );
+  const editable: EditableSlotProps = {
+    slot,
+    hintId,
+    revision,
+    matchingParams,
+    allParamsById,
+    onChange,
+    onLeft,
+  };
   return (
     <>
       {!readOnly && isCondition ? (
         <ConditionSlot {...editable} mode={mode} />
-      ) : !readOnly && expr.kind === "string" && expected !== "number" ? (
-        <input
-          type="text"
-          class="oide-blk-field oide-blk-field--text"
-          aria-label={labelDe}
-          maxLength={512}
-          value={expr.value}
-          onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
-          onBlur={onLeft}
-        />
+      ) : !readOnly && (expected === "string" || (expr.kind === "string" && expected !== "number")) ? (
+        <StringSlot {...editable} />
       ) : !readOnly && (expr.kind === "number" || expected !== "string") ? (
         <NumberSlot {...editable} />
       ) : (
-        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} />
+        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} allParamsById={allParamsById} />
       )}
       {hint !== null ? (
         <span id={hintId} class="oide-blk-hint">

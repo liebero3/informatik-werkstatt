@@ -1,5 +1,14 @@
 import { OKABE_ITO_PALETTE } from "@oide/stage/core";
-import type { BinaryOp, BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast.js";
+import {
+  defaultExprForParamType,
+  type BinaryOp,
+  type BlockFiber,
+  type BlockNode,
+  type BlockProgramDocument,
+  type ExprNode,
+  type ProcedureDefinition,
+  type ProcedureParam,
+} from "./ast.js";
 import {
   assertNever,
   findBlockPath,
@@ -15,7 +24,7 @@ import {
  * 100% isomorphic: zero DOM, zero Preact, zero `node:*` imports.
  */
 
-export type BlockCategory = "motion" | "pen_world" | "control" | "vars";
+export type BlockCategory = "motion" | "pen_world" | "control" | "vars" | "procedures";
 
 /** Value a slot expects; decides its shape (hexagon for yes/no, pill for everything else). */
 export type SlotType = "number" | "boolean" | "string" | "any";
@@ -102,7 +111,10 @@ function clampNumber(expr: ExprNode, clamp: (value: number) => number): ExprNode
   return expr.kind === "number" ? { kind: "number", value: clamp(expr.value) } : expr;
 }
 
-export function describeBlock(block: BlockNode): BlockDescription {
+export function describeBlock(
+  block: BlockNode,
+  procedures?: readonly ProcedureDefinition[],
+): BlockDescription {
   switch (block.kind) {
     case "repeat":
       return {
@@ -269,6 +281,35 @@ export function describeBlock(block: BlockNode): BlockDescription {
       return { category: "pen_world", parts: [text("Feld markieren")] };
     case "grid_unmark":
       return { category: "pen_world", parts: [text("Markierung entfernen")] };
+    case "call_procedure": {
+      const proc = procedures?.find((candidate) => candidate.id === block.procedureId);
+      if (proc === undefined) {
+        return {
+          category: "procedures",
+          parts: [text(`Eigener Baustein (${block.procedureId})`)],
+        };
+      }
+      const parts: BlockPart[] = [text(proc.name)];
+      for (const param of proc.params) {
+        const argExpr = Object.hasOwn(block.args, param.id)
+          ? block.args[param.id]!
+          : defaultExprForParamType(param.type);
+        parts.push(
+          text(`${param.name}:`),
+          slot(param.name, param.type, argExpr, (expr) => {
+            const nextArgs: Record<string, ExprNode> = { ...block.args };
+            Object.defineProperty(nextArgs, param.id, {
+              value: expr,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+            return { ...block, args: nextArgs };
+          }),
+        );
+      }
+      return { category: "procedures", parts };
+    }
     default:
       return assertNever(block);
   }
@@ -307,10 +348,26 @@ export function stepNumber(value: number, delta: 1 | -1): number {
   return Number((value + delta).toFixed(decimals));
 }
 
+function resolveParamName(
+  paramId: string,
+  params?: ReadonlyMap<string, ProcedureParam> | readonly ProcedureParam[],
+): string {
+  if (params === undefined) {
+    return paramId;
+  }
+  if (params instanceof Map) {
+    return params.get(paramId)?.name ?? paramId;
+  }
+  return (params as readonly ProcedureParam[]).find((p) => p.id === paramId)?.name ?? paramId;
+}
+
 /** Readable German text for any expression, however deeply nested. */
-export function formatExprDe(expr: ExprNode): string {
+export function formatExprDe(
+  expr: ExprNode,
+  params?: ReadonlyMap<string, ProcedureParam> | readonly ProcedureParam[],
+): string {
   const nested = (child: ExprNode): string =>
-    child.kind === "binary" ? `(${formatExprDe(child)})` : formatExprDe(child);
+    child.kind === "binary" ? `(${formatExprDe(child, params)})` : formatExprDe(child, params);
   switch (expr.kind) {
     case "number":
       return formatNumberDe(expr.value);
@@ -320,6 +377,8 @@ export function formatExprDe(expr: ExprNode): string {
       return expr.value ? "wahr" : "falsch";
     case "var":
       return expr.name;
+    case "param_ref":
+      return resolveParamName(expr.paramId, params);
     case "unary":
       return expr.op === "not" ? `nicht ${nested(expr.arg)}` : `−${nested(expr.arg)}`;
     case "binary":
@@ -348,21 +407,52 @@ export function formatExprDe(expr: ExprNode): string {
   }
 }
 
-function getPartTextDe(part: BlockPart): string {
+function getPartTextDe(
+  part: BlockPart,
+  params?: ReadonlyMap<string, ProcedureParam>,
+): string {
   switch (part.type) {
     case "text":
     case "name":
       return part.text;
     case "slot":
-      return formatExprDe(part.expr);
+      return formatExprDe(part.expr, params);
     case "choice":
       return part.options.find((option) => option.value === part.value)?.labelDe ?? part.value;
   }
 }
 
+export function buildParamLookup(
+  procedures?: readonly ProcedureDefinition[],
+): ReadonlyMap<string, ProcedureParam> | undefined {
+  if (procedures === undefined || procedures.length === 0) {
+    return undefined;
+  }
+  const map = new Map<string, ProcedureParam>();
+  for (const proc of procedures) {
+    for (const param of proc.params) {
+      map.set(param.id, param);
+    }
+  }
+  return map;
+}
+
 /** The whole block as one readable sentence, e.g. "Drehe 60° links". */
-export function getBlockTextDe(block: BlockNode): string {
-  return describeBlock(block).parts.map(getPartTextDe).join(" ").replaceAll(" °", "°");
+export function getBlockTextDe(
+  block: BlockNode,
+  doc?: Pick<BlockProgramDocument, "procedures">,
+): string {
+  const params = buildParamLookup(doc?.procedures);
+  return describeBlock(block, doc?.procedures)
+    .parts.map((part) => getPartTextDe(part, params))
+    .join(" ")
+    .replaceAll(" °", "°");
+}
+
+export function getProcedureTextDe(proc: ProcedureDefinition): string {
+  return proc.params.length === 0
+    ? `Definiere ${proc.name}`
+    : `Definiere ${proc.name} (${proc.params.map((p) => p.name).join(", ")})`;
 }
 
 export function getFiberTextDe(fiber: BlockFiber): string {
@@ -388,26 +478,39 @@ const BRANCH_PREFIX_DE: Readonly<Record<Exclude<InsertionBranch, "blocks">, stri
 export function describeBranchDe(
   container: BlockNode,
   branch: Exclude<InsertionBranch, "blocks">,
+  doc?: Pick<BlockProgramDocument, "procedures">,
 ): string {
-  return `${BRANCH_PREFIX_DE[branch]} „${getBlockTextDe(container)}“`;
+  return `${BRANCH_PREFIX_DE[branch]} „${getBlockTextDe(container, doc)}“`;
 }
 
 /** Surroundings of an insertion point, as known while the tree is drawn. */
 export interface InsertionPlace {
   readonly fiber: BlockFiber | undefined;
+  readonly procedure?: ProcedureDefinition | undefined;
   /** Block directly in front of the point. */
   readonly previous: BlockNode | undefined;
   readonly container: BlockNode | undefined;
   readonly branch: InsertionBranch;
+  readonly doc?: Pick<BlockProgramDocument, "procedures"> | undefined;
 }
 
 /** Tells in plain words where a block will land. */
-export function describePlaceDe({ fiber, previous, container, branch }: InsertionPlace): string {
+export function describePlaceDe({
+  fiber,
+  procedure,
+  previous,
+  container,
+  branch,
+  doc,
+}: InsertionPlace): string {
   if (previous !== undefined) {
-    return `nach „${getBlockTextDe(previous)}“`;
+    return `nach „${getBlockTextDe(previous, doc)}“`;
   }
   if (container !== undefined && branch !== "blocks") {
-    return `${describeBranchDe(container, branch)} ganz oben`;
+    return `${describeBranchDe(container, branch, doc)} ganz oben`;
+  }
+  if (procedure !== undefined) {
+    return `am Anfang von „Definiere ${procedure.name}“`;
   }
   return fiber === undefined || fiber.trigger === "on_start"
     ? "am Anfang des Programms"
@@ -420,11 +523,13 @@ export function describeInsertionPointDe(
 ): string {
   return describePlaceDe({
     fiber: doc.fibers.find((candidate) => candidate.id === point.fiberId),
+    procedure: doc.procedures?.find((candidate) => candidate.id === point.fiberId),
     previous: getBlocksAt(doc, point)?.[point.index - 1],
     container:
       point.containerBlockId === undefined
         ? undefined
         : findBlockPath(doc, point.containerBlockId)?.block,
     branch: point.branch,
+    doc,
   });
 }

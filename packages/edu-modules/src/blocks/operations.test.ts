@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BLOCKS_SCHEMA_VERSION,
+  BLOCKS_SCHEMA_VERSION_V2,
   parseBlockProgram,
   serializeBlockProgram,
   type BlockNode,
@@ -8,13 +9,24 @@ import {
 } from "./ast.js";
 import { BLOCKS_PRESETS } from "./examples.js";
 import {
+  addProcedure,
+  addProcedureParam,
+  changeProcedureParamType,
+  countProcedureCalls,
+  createProcedureCallBlock,
+  createProcedureDefinition,
   duplicateBlock,
   ensureUniqueBlockIds,
   insertAt,
   moveBlock,
   removeById,
+  removeProcedure,
+  removeProcedureParam,
+  renameProcedure,
+  renameProcedureParam,
   toggleDisabled,
   updateBlock,
+  updateProcedure,
   withoutDisabledBlocks,
   wrapRange,
 } from "./operations.js";
@@ -383,5 +395,114 @@ describe("paused blocks", () => {
   it("cost nothing if there are none", () => {
     const doc = program([say("a"), repeat("r", [say("b")])]);
     expect(withoutDisabledBlocks(doc)).toBe(doc);
+  });
+});
+
+describe("custom procedure operations (#154 / #169)", () => {
+  it("creates, renames, edits parameters, edits bodies, and deletes procedures immutably", () => {
+    const base = program([say("a")]);
+    const procDef = createProcedureDefinition(base, "Haus");
+    expect(procDef).not.toBeNull();
+    let doc = addProcedure(base, procDef!);
+    expect(doc.schema).toBe(BLOCKS_SCHEMA_VERSION_V2);
+    expect(doc.procedures).toHaveLength(1);
+    const procId = doc.procedures![0]!.id;
+
+    // Insert blocks inside procedure body and call from main
+    doc = insertAt(doc, { fiberId: procId, branch: "blocks", index: 0 }, say("in-proc"));
+    doc = insertAt(doc, top(1), createProcedureCallBlock(doc.procedures![0]!, "call-haus"));
+    expect(countProcedureCalls(doc, procId)).toBe(1);
+    expect(doc.procedures![0]!.body.map((b) => b.id)).toEqual(["in-proc"]);
+
+    // Move, duplicate, pause, wrap inside procedure body
+    doc = duplicateBlock(doc, "in-proc");
+    expect(doc.procedures![0]!.body).toHaveLength(2);
+    doc = wrapRange(doc, doc.procedures![0]!.body.map((b) => b.id), repeat("wrap-proc"));
+    expect(doc.procedures![0]!.body[0]!.kind).toBe("repeat");
+    doc = toggleDisabled(doc, "wrap-proc");
+    expect(withoutDisabledBlocks(doc).procedures![0]!.body).toEqual([]);
+    doc = toggleDisabled(doc, "wrap-proc");
+
+    // Rename procedure -> call_procedure keeps stable procedureId
+    const renamed = renameProcedure(doc, procId, "Doppelhaus");
+    expect(renamed.procedures![0]!.name).toBe("Doppelhaus");
+    const callAfterRename = findBlockPath(renamed, "call-haus")!.block;
+    expect(callAfterRename.kind === "call_procedure" && callAfterRename.procedureId).toBe(procId);
+
+    // Add typed params -> call_procedure gets default args automatically
+    let withParams = addProcedureParam(renamed, procId, { id: "p-len", name: "laenge", type: "number" });
+    withParams = addProcedureParam(withParams, procId, { id: "p-flag", name: "malen", type: "boolean" });
+    const callWithArgs = findBlockPath(withParams, "call-haus")!.block;
+    expect(callWithArgs.kind === "call_procedure" && callWithArgs.args).toEqual({
+      "p-len": { kind: "number", value: 0 },
+      "p-flag": { kind: "boolean", value: false },
+    });
+
+    // Use param_ref inside procedure body & set custom call arg
+    withParams = updateBlock(withParams, "in-proc", () => ({
+      id: "in-proc",
+      kind: "say",
+      text: { kind: "param_ref", paramId: "p-len" },
+    }));
+    withParams = updateBlock(withParams, "call-haus", (block) =>
+      block.kind === "call_procedure"
+        ? { ...block, args: { ...block.args, "p-len": { kind: "number", value: 75 } } }
+        : block,
+    );
+
+    // Rename param -> param_ref & args keep stable paramId and value 75!
+    const paramRenamed = renameProcedureParam(withParams, procId, "p-len", "breite");
+    expect(paramRenamed.procedures![0]!.params[0]!.name).toBe("breite");
+    const callAfterParamRename = findBlockPath(paramRenamed, "call-haus")!.block;
+    expect(
+      callAfterParamRename.kind === "call_procedure" && callAfterParamRename.args["p-len"],
+    ).toEqual({ kind: "number", value: 75 });
+
+    // Change param type number -> string resets incompatible literal arg to ""
+    const retyped = changeProcedureParamType(paramRenamed, procId, "p-len", "string");
+    const callRetyped = findBlockPath(retyped, "call-haus")!.block;
+    expect(callRetyped.kind === "call_procedure" && callRetyped.args["p-len"]).toEqual({
+      kind: "string",
+      value: "",
+    });
+
+    // Remove param -> strips arg from call AND replaces dangling param_ref with default literal
+    const paramRemoved = removeProcedureParam(retyped, procId, "p-len");
+    const callParamRemoved = findBlockPath(paramRemoved, "call-haus")!.block;
+    expect(callParamRemoved.kind === "call_procedure" && Object.keys(callParamRemoved.args)).toEqual([
+      "p-flag",
+    ]);
+    const sayAfterRemove = findBlockPath(paramRemoved, "in-proc")!.block;
+    expect(sayAfterRemove.kind === "say" && sayAfterRemove.text).toEqual({
+      kind: "string",
+      value: "",
+    });
+
+    // updateProcedure is a no-op (same identity) when nothing changed
+    expect(
+      updateProcedure(paramRemoved, procId, {
+        name: paramRemoved.procedures![0]!.name,
+        params: paramRemoved.procedures![0]!.params,
+      }),
+    ).toBe(paramRemoved);
+
+    // Remove procedure -> removes definition, calls, and returns pure v1 doc
+    const removed = removeProcedure(paramRemoved, procId);
+    expect(removed.procedures).toBeUndefined();
+    expect(removed.schema).toBe(BLOCKS_SCHEMA_VERSION);
+    expect(countProcedureCalls(removed, procId)).toBe(0);
+    expect(removed.fibers[0]!.blocks.map((b) => b.id)).toEqual(["a"]);
+    expect(parseBlockProgram(serializeBlockProgram(removed))).toEqual(removed);
+  });
+
+  it("repairs duplicate block ids across fibers and procedure bodies", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [say("dup")] }],
+      procedures: [{ id: "proc-1", name: "Test", params: [], body: [say("dup")] }],
+    };
+    const fixed = ensureUniqueBlockIds(doc);
+    expect(flattenBlockIds(fixed)).toEqual(["dup", "say-1"]);
   });
 });

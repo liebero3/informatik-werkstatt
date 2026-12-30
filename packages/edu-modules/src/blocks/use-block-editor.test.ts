@@ -522,6 +522,7 @@ describe("an edit that leaves the program as it is", () => {
     grid_put_down: {},
     grid_mark: {},
     grid_unmark: {},
+    call_procedure: { procedureId: "proc-1", args: {} },
   };
   const TYPED = [
     "6", "06", " 6 ", "6.0", "6,", "6,5", "6,999", "5,5", "−6", "-3", "0", "−0", "00", "0,4", "1", "360",
@@ -649,5 +650,74 @@ describe("an edit that leaves the program as it is", () => {
     await view.do((editor) => editor.replaceBlock(slot!.apply({ kind: "number", value: 2.5 }), true));
     expect(view.source).toBe(before);
     expect(view.writes).toBe(0);
+  });
+});
+
+describe("custom procedures in useBlockEditor", () => {
+  it("creates, edits, calls, deletes, and undoes custom procedures cleanly", async () => {
+    const view = await openWith(go("a"));
+    let createdId = "";
+    await view.do((editor) => {
+      const created = editor.createProcedure("Vieleck", [
+        { id: "p-1", name: "seiten", type: "number" },
+      ]);
+      createdId = created!.id;
+    });
+    expect(view.editor.doc.schema).toBe("oide.blocks.v2");
+    expect(view.editor.doc.procedures).toHaveLength(1);
+    expect(view.editor.insertionPoint).toEqual({
+      fiberId: createdId,
+      branch: "blocks",
+      index: 0,
+    });
+
+    // Insert a block into the new procedure body and a call into main
+    await view.do((editor) =>
+      editor.insertItem({ labelDe: "Gehe", category: "motion", block: go("body-step") }),
+    );
+    expect(view.editor.doc.procedures![0]!.body).toHaveLength(1);
+
+    await view.do((editor) =>
+      editor.selectInsertionPoint({ fiberId: "main", branch: "blocks", index: 1 }),
+    );
+    const procItem = {
+      labelDe: "Vieleck (seiten)",
+      category: "procedures" as const,
+      procedureId: createdId,
+      block: {
+        id: "call-1",
+        kind: "call_procedure" as const,
+        procedureId: createdId,
+        args: { "p-1": { kind: "number" as const, value: 6 } },
+      },
+    };
+    await view.do((editor) => editor.insertItem(procItem));
+    expect(view.editor.recentItems.some((item) => item.procedureId === createdId)).toBe(true);
+
+    // Renaming updates recentItems label and keeps call_procedure linked by stable id
+    await view.do((editor) =>
+      editor.editProcedure(createdId, {
+        name: "Polygon",
+        params: [
+          { id: "p-1", name: "ecken", type: "number" },
+          { id: "p-2", name: "groesse", type: "number" },
+        ],
+      }),
+    );
+    expect(view.editor.doc.procedures![0]!.name).toBe("Polygon");
+    expect(view.editor.recentItems.find((i) => i.procedureId === createdId)?.labelDe).toBe(
+      "Polygon (ecken, groesse)",
+    );
+
+    // Deleting removes procedure, calls, and recent item; undo restores everything
+    await view.do((editor) => editor.deleteProcedure(createdId));
+    expect(view.editor.doc.procedures).toBeUndefined();
+    expect(view.editor.doc.fibers[0]!.blocks).toHaveLength(1);
+    expect(view.editor.recentItems.some((i) => i.procedureId === createdId)).toBe(false);
+
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.editor.doc.procedures).toHaveLength(1);
+    expect(view.editor.doc.procedures![0]!.name).toBe("Polygon");
+    expect(view.editor.doc.fibers[0]!.blocks).toHaveLength(2);
   });
 });
