@@ -434,7 +434,10 @@ function StringSlot({
           aria-describedby={hintId}
           maxLength={512}
           value={expr.value}
-          onInput={(e) => visit.change({ kind: "string", value: e.currentTarget.value })}
+          onInput={(e) => {
+            visit.touch();
+            visit.change({ kind: "string", value: e.currentTarget.value });
+          }}
           onClick={() => {
             if (!visit.isOpen) {
               visit.open();

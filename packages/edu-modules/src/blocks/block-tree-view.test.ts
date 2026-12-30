@@ -7,7 +7,7 @@ import {
   type ExprNode,
   type ProcedureParam,
 } from "./ast.js";
-import { getBlockTextDe } from "./block-registry.js";
+import { describeBlock, getBlockTextDe } from "./block-registry.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
 import { BlockPalette } from "./BlockPalette.js";
 import { VariablesPanel } from "./BlocksInspectorPanels.js";
@@ -820,5 +820,133 @@ describe("Procedures UI (BlockTreeView, ProcedureDialog, VariablesPanel)", () =>
     expect(getVisibleBlocksPresets("none").map((p) => p.id)).not.toContain("polygon");
     expect(getVisibleBlocksPresets("simple").map((p) => p.id)).not.toContain("polygon");
     expect(getVisibleBlocksPresets("params").map((p) => p.id)).toContain("polygon");
+  });
+
+  it("fires onLeft exactly once after direct typing in StringSlot without opening the popover", async () => {
+    const pointerListeners: ((event: unknown) => void)[] = [];
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: null,
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (type === "pointerdown") pointerListeners.push(fn);
+      },
+      removeEventListener: () => {},
+    });
+
+    const scopeParams: readonly ProcedureParam[] = [{ id: "p-str", name: "titel", type: "string" }];
+    const allParamsById = new Map(scopeParams.map((p) => [p.id, p]));
+    const root = new FakeNode("root");
+    let expr: ExprNode = { kind: "string", value: "" };
+    const onLeft = vi.fn();
+    const show = () =>
+      act(() => {
+        render(
+          h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: "Ausgabetext",
+              expected: "string",
+              expr,
+              apply: () => ({ id: "s", kind: "grid_move" as const }),
+            },
+            mode: "turtle",
+            readOnly: false,
+            availableParams: scopeParams,
+            allParamsById,
+            revision: 0,
+            onChange: (next) => {
+              expr = next;
+            },
+            onLeft,
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    await show();
+    // Direct typing without opening popover (e.g. after Tab focus or switching from param_ref)
+    const input = root.descendants.find((n) => n.localName === "input")!;
+    await act(() => {
+      input.listeners.get("input")!({ currentTarget: { value: "Hallo" } });
+    });
+    await show();
+    expect(expr).toEqual({ kind: "string", value: "Hallo" });
+    expect(root.descendants.some((n) => n.attributes.has("popover"))).toBe(false);
+
+    // Leaving via pointerdown + focusout back-to-back calls onLeft exactly once
+    const slotSpan = root.descendants.find((n) => n.attributes.get("class") === "oide-blk-slot")!;
+    await act(() => {
+      for (const fn of pointerListeners) fn({ target: new FakeNode("outside") });
+      slotSpan.listeners.get("focusout")!({ relatedTarget: null });
+    });
+    expect(onLeft).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers number, boolean, and string procedure parameters inside a 'Sage' block slot", async () => {
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    const scopeParams: readonly ProcedureParam[] = [
+      { id: "p-num", name: "seiten", type: "number" },
+      { id: "p-bool", name: "aktiv", type: "boolean" },
+      { id: "p-str", name: "text", type: "string" },
+    ];
+    const allParamsById = new Map(scopeParams.map((p) => [p.id, p]));
+    const saySlot = describeBlock({
+      id: "say-1",
+      kind: "say",
+      text: { kind: "string", value: "Hallo!" },
+    }).parts.find((part) => part.type === "slot")!;
+    expect(saySlot.type === "slot" && saySlot.expected).toBe("any");
+
+    const root = new FakeNode("root");
+    const chosen: ExprNode[] = [];
+    render(
+      h(ExprSlot, {
+        slot: saySlot,
+        mode: "turtle",
+        readOnly: false,
+        availableParams: scopeParams,
+        allParamsById,
+        revision: 0,
+        onChange: (next) => chosen.push(next),
+      }) as ComponentChild,
+      root as unknown as Element,
+    );
+
+    const input = root.descendants.find((n) => n.localName === "input")!;
+    await act(() => input.listeners.get("click")!({ type: "click" }));
+    const texts = root.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(texts).toContain("seiten");
+    expect(texts).toContain("aktiv");
+    expect(texts).toContain("text");
+
+    const seitenBtn = root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => d.localName === "#text" && d.data === "seiten"),
+    )!;
+    await act(() => seitenBtn.listeners.get("click")!({ type: "click" }));
+    expect(chosen).toContainEqual({ kind: "param_ref", paramId: "p-num" });
   });
 });

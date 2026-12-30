@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { compileAndRunJavaWithStdlib } from "@oide/java-engine";
+import { TurtleEngine } from "@oide/stage/core";
 import {
   BLOCKS_SCHEMA_VERSION,
   BLOCKS_SCHEMA_VERSION_V2,
@@ -819,5 +821,77 @@ describe("custom procedures (`oide.blocks.v2`, #154 & #169)", () => {
     const java = emitBlocksToJava(poly);
     expect(java.code).toContain("private static void Vieleck(Turtle t, double seiten, double laenge)");
     expect(java.code).toContain("Vieleck(t, 6, 70);");
+  });
+
+  it("emits compilable Java X-Ray when procedure parameters collide with loop counters or body variables", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-quadrat",
+          name: "Quadrat",
+          params: [{ id: "p-i", name: "i", type: "number" }],
+          body: [
+            {
+              id: "rep-q",
+              kind: "repeat",
+              times: { kind: "number", value: 4 },
+              body: [
+                { id: "fwd-q", kind: "turtle_forward", steps: { kind: "param_ref", paramId: "p-i" } },
+                { id: "turn-q", kind: "turtle_turn_left", deg: { kind: "number", value: 90 } },
+              ],
+            },
+          ],
+        },
+        {
+          id: "proc-demo",
+          name: "Demo",
+          params: [{ id: "p-x", name: "x", type: "number" }],
+          body: [
+            { id: "set-x", kind: "set_var", name: "x", value: { kind: "string", value: "hi" } },
+            { id: "say-param", kind: "say", text: { kind: "param_ref", paramId: "p-x" } },
+            { id: "say-var", kind: "say", text: { kind: "var", name: "x" } },
+          ],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "call-q",
+              kind: "call_procedure",
+              procedureId: "proc-quadrat",
+              args: { "p-i": { kind: "number", value: 50 } },
+            },
+            {
+              id: "call-d",
+              kind: "call_procedure",
+              procedureId: "proc-demo",
+              args: { "p-x": { kind: "number", value: 42 } },
+            },
+          ],
+        },
+      ],
+    };
+
+    const java = emitBlocksToJava(doc);
+    // Quadrat(i) avoids re-declaring loop counter `i`
+    expect(java.code).toContain("private static void Quadrat(Turtle t, double i)");
+    expect(java.code).not.toContain("for (int i = 0;");
+    // Demo(x) disambiguates parameter `x` against body variable `x` (`String x = "hi";`)
+    expect(java.code).toContain("private static void Demo(Turtle t, double xParam)");
+    expect(java.code).toContain('String x = "hi";');
+    expect(java.code).toContain("System.out.println(xParam);");
+
+    // Verify with the actual Java compiler & VM on a live TurtleEngine!
+    const turtle = new TurtleEngine();
+    const compiled = compileAndRunJavaWithStdlib(java.code, { turtlePort: turtle });
+    expect(compiled.compiled, JSON.stringify(compiled.diagnostics)).toBe(true);
+    expect(compiled.exitStatus, compiled.trap?.message).toBe("ok");
+    expect(turtle.snapshot().segments).toHaveLength(4);
+    expect(compiled.stdout.trim().split("\n")).toEqual(["42.0", "hi"]);
   });
 });

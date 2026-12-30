@@ -685,8 +685,8 @@ export function useBlockEditor({
         direction === null ||
         isDialogOpen ||
         (target !== document.body && pane?.contains(target) !== true) ||
-        // Text fields undo what was typed in them. Numbers also change without typing.
-        target.matches("input:not([data-slot-trigger])")
+        // Text fields undo what was typed in them. Number spinbuttons also change without typing.
+        target.matches('input:not([role="spinbutton"]), textarea')
       ) {
         return;
       }

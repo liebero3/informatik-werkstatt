@@ -52,10 +52,15 @@ export function useSlotVisit({
   const { visit, replaced } = state.revision === revision ? state : fresh;
   const slotRef = useRef<HTMLSpanElement | null>(null);
   const wantsFocus = useRef(false);
+  /** Tracks whether a visit is currently active, even before state flushes or across back-to-back events. */
+  const activeVisitRef = useRef(false);
 
   // The program changed under the visit: the focused part may go, but the focus stays here.
-  if (state.revision !== revision && slotRef.current?.contains(document.activeElement) === true) {
-    wantsFocus.current = true;
+  if (state.revision !== revision) {
+    activeVisitRef.current = false;
+    if (slotRef.current?.contains(document.activeElement) === true) {
+      wantsFocus.current = true;
+    }
   }
 
   // After the render the slot can be another element, e.g. a field instead of an expression.
@@ -73,10 +78,12 @@ export function useSlotVisit({
       const current = latest.revision === revision ? latest : fresh;
       return { ...current, ...change(current) };
     });
-  const continueVisit = (change: Partial<SlotVisit>) =>
+  const continueVisit = (change: Partial<SlotVisit>) => {
+    activeVisitRef.current = true;
     update((current) => ({
       visit: { ...(current.visit ?? { isOpen: false, draft: null, start: expr }), ...change },
     }));
+  };
 
   const change = (next: ExprNode) => {
     if (!isSimple(expr) && isSimple(next)) {
@@ -87,10 +94,11 @@ export function useSlotVisit({
 
   /** Ends the visit and writes at most once: `last`, or else what the typed text becomes. */
   const leave = (last: ExprNode | null = null) => {
-    if (visit === null) {
+    if (!activeVisitRef.current) {
       return;
     }
-    const completed = last ?? (visit.draft === null ? null : (complete?.(visit.draft) ?? null));
+    activeVisitRef.current = false;
+    const completed = last ?? (visit?.draft == null ? null : (complete?.(visit.draft) ?? null));
     update(() => ({ visit: null }));
     if (completed !== null) {
       change(completed);
@@ -154,6 +162,7 @@ export function useSlotVisit({
         close();
       } else if (getHistoryShortcut(event) === "undo" && hasOnlyDraft()) {
         event.preventDefault(); // nothing else is undone: the text was the last thing that happened
+        activeVisitRef.current = false;
         focusSlot();
         update(() => ({ visit: null }));
       }
@@ -165,6 +174,8 @@ export function useSlotVisit({
     isOpen: visit?.isOpen === true,
     draft: visit?.draft ?? null,
     open: () => continueVisit({ isOpen: true }),
+    /** Marks a direct edit without opening the popover, so leaving still fires `onLeft` once. */
+    touch: () => continueVisit({}),
     setDraft: (draft: string | null) => continueVisit({ draft }),
     change,
     close,

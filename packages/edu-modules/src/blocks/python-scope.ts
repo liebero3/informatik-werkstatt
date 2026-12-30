@@ -99,7 +99,7 @@ export function analyzePythonScope(
 
   // Per-procedure local parameter names: avoid reserved names, other parameters in the same
   // procedure, and any global variable or function referenced inside this procedure's body.
-  const paramNames = new Map<string, string>();
+  const paramNames = new Map<string, Map<string, string>>();
   for (const proc of procedures) {
     const localUsed = new Set<string>(reservedNames);
     visitBlocks(proc.body, doc.mode, (block) => {
@@ -120,13 +120,15 @@ export function analyzePythonScope(
         });
       }
     });
+    const procParamMap = new Map<string, string>();
     for (const param of proc.params) {
       const base = sanitize(param.name);
       let name = localUsed.has(base) ? `${base}_param` : base;
       for (let n = 2; localUsed.has(name); n += 1) name = `${base}_param_${n}`;
       localUsed.add(name);
-      paramNames.set(`${proc.id}:${param.id}`, name);
+      procParamMap.set(param.id, name);
     }
+    paramNames.set(proc.id, procParamMap);
   }
 
   return {
@@ -134,7 +136,7 @@ export function analyzePythonScope(
     functionNameOf: (fiber) => functionNames.get(fiber) ?? sanitize(fiber.id),
     procedureNameOf: (procedureId) => procedureNames.get(procedureId) ?? sanitize(procedureId),
     paramNameOf: (procedureId, paramId) =>
-      paramNames.get(`${procedureId}:${paramId}`) ?? sanitize(paramId),
+      paramNames.get(procedureId)?.get(paramId) ?? sanitize(paramId),
     procedureById: (procedureId) => proceduresById.get(procedureId),
     isText: (place) => kindsOf(place) === TEXT,
     mayBeText: (place) => (kindsOf(place) & TEXT) !== 0,
@@ -316,7 +318,17 @@ function analyzeValues(
   const atLoop = new Map<BlockNode, Variables>();
   const atCall = new Map<CallableTarget, Variables>();
   const atReturn = new Map<CallableTarget, Variables>();
-  const procParamKinds = new Map<string, Kinds>();
+  const procParamKinds = new Map<string, Map<string, Kinds>>();
+  const getParamKinds = (procId: string, paramId: string): Kinds =>
+    procParamKinds.get(procId)?.get(paramId) ?? 0;
+  const setParamKinds = (procId: string, paramId: string, value: Kinds): void => {
+    let map = procParamKinds.get(procId);
+    if (map === undefined) {
+      map = new Map<string, Kinds>();
+      procParamKinds.set(procId, map);
+    }
+    map.set(paramId, value);
+  };
   const changedBy = new Map<CallableTarget, ReadonlySet<string>>([
     ...doc.fibers.map(
       (fiber): readonly [CallableTarget, ReadonlySet<string>] => [
@@ -379,9 +391,8 @@ function analyzeValues(
         return readVariable(expr.name, state);
       case "param_ref": {
         if (currentProc === null) return INT;
-        const key = `${currentProc.id}:${expr.paramId}`;
-        const known = procParamKinds.get(key);
-        if (known !== undefined && known !== 0) return known;
+        const known = getParamKinds(currentProc.id, expr.paramId);
+        if (known !== 0) return known;
         const param = currentProc.params.find((p) => p.id === expr.paramId);
         return param === undefined ? INT : defaultKindsForParamType(param.type);
       }
@@ -491,11 +502,10 @@ function analyzeValues(
               ? block.args[param.id]!
               : defaultExprForParamType(param.type);
             const argKinds = read(argExpr, state, currentProc);
-            const key = `${proc.id}:${param.id}`;
-            const prev = procParamKinds.get(key) ?? 0;
+            const prev = getParamKinds(proc.id, param.id);
             const next = prev | argKinds;
             if (next !== prev) {
-              procParamKinds.set(key, next);
+              setParamKinds(proc.id, param.id, next);
               changed = true;
             }
           }
@@ -546,9 +556,8 @@ function analyzeValues(
   for (const proc of procedures) {
     if (!atCall.has(proc)) {
       for (const param of proc.params) {
-        const key = `${proc.id}:${param.id}`;
-        if ((procParamKinds.get(key) ?? 0) === 0) {
-          procParamKinds.set(key, defaultKindsForParamType(param.type));
+        if (getParamKinds(proc.id, param.id) === 0) {
+          setParamKinds(proc.id, param.id, defaultKindsForParamType(param.type));
         }
       }
     }

@@ -741,4 +741,109 @@ describe("custom procedures in useBlockEditor", () => {
     expect(view.editor.pendingTemplate?.labelDe).toBe("Vorlage");
     expect(view.editor.doc.procedures).toHaveLength(1);
   });
+
+  it("keeps two argument edits on one call_procedure as two undo steps after endTyping, and lets Ctrl+Z pass through text slot inputs", async () => {
+    const docWithCall: BlockProgramDocument = {
+      schema: "oide.blocks.v2",
+      mode: "turtle",
+      procedures: [
+        {
+          id: "proc-msg",
+          name: "Gruss",
+          params: [
+            { id: "p-a", name: "eins", type: "string" },
+            { id: "p-b", name: "zwei", type: "string" },
+          ],
+          body: [],
+        },
+      ],
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "call-1",
+              kind: "call_procedure",
+              procedureId: "proc-msg",
+              args: {
+                "p-a": { kind: "string", value: "A" },
+                "p-b": { kind: "string", value: "B" },
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const view = open(serializeBlockProgram(docWithCall));
+    await view.outside({});
+
+    const withArgs = (a: string, b: string): BlockNode => ({
+      id: "call-1",
+      kind: "call_procedure",
+      procedureId: "proc-msg",
+      args: {
+        "p-a": { kind: "string", value: a },
+        "p-b": { kind: "string", value: b },
+      },
+    });
+    await view.do((editor) => editor.replaceBlock(withArgs("Hallo", "B"), true));
+    await view.do((editor) => editor.endTyping());
+    await view.do((editor) => editor.replaceBlock(withArgs("Hallo", "Welt"), true));
+    await view.do((editor) => editor.endTyping());
+
+    // First undo reverts only the second argument edit ("Welt" -> "B")
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.editor.doc.fibers[0]!.blocks[0]).toEqual(withArgs("Hallo", "B"));
+    // Second undo reverts the first argument edit ("Hallo" -> "A")
+    await view.do((editor) => editor.travelHistory("undo", false));
+    expect(view.editor.doc.fibers[0]!.blocks[0]).toEqual(withArgs("A", "B"));
+
+    // Ctrl+Z inside a text slot input (even with data-slot-trigger, no role="spinbutton") must NOT trigger block undo!
+    await view.do((editor) => editor.replaceBlock(withArgs("Neu", "B"), true));
+    await view.do((editor) => editor.endTyping());
+    const savedBeforeCtrlZ = view.source;
+    const prevContains = pane.contains;
+    pane.contains = () => true;
+    try {
+      const textInputTarget = {
+        matches: (selector: string) => selector.includes('input:not([role="spinbutton"])'),
+        closest: () => null,
+      };
+      const textUndo = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "z",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
+      });
+      Object.defineProperty(textUndo, "target", { value: textInputTarget });
+      await act(() => {
+        document.dispatchEvent(textUndo);
+      });
+      expect(textUndo.defaultPrevented).toBe(false);
+      expect(view.source).toBe(savedBeforeCtrlZ);
+
+      // Spinbutton (number slot) STILL triggers block undo on Ctrl+Z
+      const spinTarget = {
+        matches: () => false,
+        closest: () => null,
+      };
+      const spinUndo = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "z",
+        ctrlKey: true,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
+      });
+      Object.defineProperty(spinUndo, "target", { value: spinTarget });
+      await act(() => {
+        document.dispatchEvent(spinUndo);
+      });
+      expect(spinUndo.defaultPrevented).toBe(true);
+      expect(view.source).not.toBe(savedBeforeCtrlZ);
+    } finally {
+      pane.contains = prevContains;
+    }
+  });
 });

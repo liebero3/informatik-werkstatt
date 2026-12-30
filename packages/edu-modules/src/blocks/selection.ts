@@ -70,20 +70,30 @@ export function getBlockStacks(doc: BlockProgramDocument): readonly BlockStack[]
   ];
 }
 
+function hasBlockInList(blocks: readonly BlockNode[], blockId: string): boolean {
+  for (const block of blocks) {
+    if (block.id === blockId) {
+      return true;
+    }
+    for (const { blocks: nested } of getBlockBranches(block)) {
+      if (hasBlockInList(nested, blockId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Returns the procedure definition that encloses `blockId`, or `null` if it is in a fiber. */
 export function findEnclosingProcedure(
-  doc: BlockProgramDocument,
+  doc: Pick<BlockProgramDocument, "procedures">,
   blockId: string,
 ): ProcedureDefinition | null {
   const procedures = doc.procedures;
   if (procedures === undefined || procedures.length === 0) {
     return null;
   }
-  const path = findBlockPath(doc, blockId);
-  if (path === null) {
-    return null;
-  }
-  return procedures.find((proc) => proc.id === path.fiberId) ?? null;
+  return procedures.find((proc) => hasBlockInList(proc.body, blockId)) ?? null;
 }
 
 /** Fails to compile when a union member is not handled; throws if it still happens at runtime. */

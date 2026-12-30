@@ -726,6 +726,78 @@ function inferJavaType(
   return type === "string" ? "String" : type === "boolean" ? "boolean" : "double";
 }
 
+function collectJavaVariablesInExpr(expr: ExprNode, out: Set<string>): void {
+  switch (expr.kind) {
+    case "var":
+      out.add(sanitizeJavaIdentifier(expr.name));
+      return;
+    case "unary":
+      collectJavaVariablesInExpr(expr.arg, out);
+      return;
+    case "binary":
+      collectJavaVariablesInExpr(expr.left, out);
+      collectJavaVariablesInExpr(expr.right, out);
+      return;
+    default:
+      return;
+  }
+}
+
+function collectJavaVariablesInBlocks(blocks: readonly BlockNode[], out: Set<string>): void {
+  for (const block of blocks) {
+    if (block.disabled === true) {
+      continue;
+    }
+    switch (block.kind) {
+      case "repeat":
+        collectJavaVariablesInExpr(block.times, out);
+        collectJavaVariablesInBlocks(block.body, out);
+        break;
+      case "if_else":
+        collectJavaVariablesInExpr(block.cond, out);
+        collectJavaVariablesInBlocks(block.thenBody, out);
+        collectJavaVariablesInBlocks(block.elseBody, out);
+        break;
+      case "while_do":
+        collectJavaVariablesInExpr(block.cond, out);
+        collectJavaVariablesInBlocks(block.body, out);
+        break;
+      case "set_var":
+        out.add(sanitizeJavaIdentifier(block.name));
+        collectJavaVariablesInExpr(block.value, out);
+        break;
+      case "change_var":
+        out.add(sanitizeJavaIdentifier(block.name));
+        collectJavaVariablesInExpr(block.delta, out);
+        break;
+      case "say":
+        collectJavaVariablesInExpr(block.text, out);
+        break;
+      case "turtle_forward":
+      case "turtle_backward":
+        collectJavaVariablesInExpr(block.steps, out);
+        break;
+      case "turtle_turn_right":
+      case "turtle_turn_left":
+        collectJavaVariablesInExpr(block.deg, out);
+        break;
+      case "turtle_width":
+        collectJavaVariablesInExpr(block.width, out);
+        break;
+      case "turtle_fill":
+        collectJavaVariablesInBlocks(block.body, out);
+        break;
+      case "call_procedure":
+        for (const expr of Object.values(block.args)) {
+          collectJavaVariablesInExpr(expr, out);
+        }
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 /**
  * Emits clean Sek II Java (`Turtle t = new Turtle();` / `GridWorld` style)
  * with proper braces, 4-space indentation, valid identifiers, and 1-based `lineToBlockId`.
@@ -748,8 +820,13 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
   }
   const javaParamNamesByProc = new Map<string, ReadonlyMap<string, string>>();
   const javaParamTypesByProc = new Map<string, ReadonlyMap<string, ProcedureParamType>>();
+  const javaBodyVarsByProc = new Map<string, ReadonlySet<string>>();
+  const stageVarName = doc.mode === "turtle" ? "t" : "bot";
   for (const proc of procedures) {
-    const usedLocal = new Set<string>([doc.mode === "turtle" ? "t" : "bot"]);
+    const bodyVars = new Set<string>();
+    collectJavaVariablesInBlocks(proc.body, bodyVars);
+    javaBodyVarsByProc.set(proc.id, bodyVars);
+    const usedLocal = new Set<string>([stageVarName, ...bodyVars, ...usedJavaMethods]);
     const names = new Map<string, string>();
     const types = new Map<string, ProcedureParamType>();
     for (const param of proc.params) {
@@ -764,6 +841,16 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
     javaParamTypesByProc.set(proc.id, types);
   }
   const emptyParamNames: ReadonlyMap<string, string> = new Map();
+
+  const nextLoopVar = (reserved: ReadonlySet<string>): string => {
+    for (;;) {
+      loopCounter += 1;
+      const candidate = loopCounter === 1 ? "i" : `i${loopCounter}`;
+      if (!reserved.has(candidate)) {
+        return candidate;
+      }
+    }
+  };
 
   const pushLine = (text: string, blockId?: string): void => {
     lines.push(text);
@@ -786,6 +873,7 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
     indent: number,
     declaredVars: Set<string>,
     paramNames: ReadonlyMap<string, string>,
+    methodVars: ReadonlySet<string>,
     paramTypes?: ReadonlyMap<string, ProcedureParamType>,
   ): void => {
     const pad = "    ".repeat(indent);
@@ -798,28 +886,35 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
       }
       switch (block.kind) {
         case "repeat": {
-          loopCounter += 1;
-          const idxVar = loopCounter === 1 ? "i" : `i${loopCounter}`;
+          const reservedForLoop = new Set<string>([
+            stageVarName,
+            ...declaredVars,
+            ...paramNames.values(),
+            ...methodVars,
+          ]);
+          const idxVar = nextLoopVar(reservedForLoop);
           pushLine(
             `${pad}for (int ${idxVar} = 0; ${idxVar} < (int) (${emitJavaExpr(block.times, paramNames)}); ${idxVar}++) {`,
             block.id,
           );
-          emitBlocks(block.body, indent + 1, new Set(declaredVars), paramNames, paramTypes);
+          const innerDeclared = new Set(declaredVars);
+          innerDeclared.add(idxVar);
+          emitBlocks(block.body, indent + 1, innerDeclared, paramNames, methodVars, paramTypes);
           pushLine(`${pad}}`);
           break;
         }
         case "if_else":
           pushLine(`${pad}if (${emitJavaExpr(block.cond, paramNames)}) {`, block.id);
-          emitBlocks(block.thenBody, indent + 1, new Set(declaredVars), paramNames, paramTypes);
+          emitBlocks(block.thenBody, indent + 1, new Set(declaredVars), paramNames, methodVars, paramTypes);
           if (block.elseBody.length > 0) {
             pushLine(`${pad}} else {`, block.id);
-            emitBlocks(block.elseBody, indent + 1, new Set(declaredVars), paramNames, paramTypes);
+            emitBlocks(block.elseBody, indent + 1, new Set(declaredVars), paramNames, methodVars, paramTypes);
           }
           pushLine(`${pad}}`);
           break;
         case "while_do":
           pushLine(`${pad}while (${emitJavaExpr(block.cond, paramNames)}) {`, block.id);
-          emitBlocks(block.body, indent + 1, new Set(declaredVars), paramNames, paramTypes);
+          emitBlocks(block.body, indent + 1, new Set(declaredVars), paramNames, methodVars, paramTypes);
           pushLine(`${pad}}`);
           break;
         case "set_var": {
@@ -897,7 +992,7 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
         case "turtle_fill":
           pushLine(`${pad}t.setColor("${escapeQuotedString(block.color)}");`, block.id);
           pushLine(`${pad}t.beginFill();`, block.id);
-          emitBlocks(block.body, indent, declaredVars, paramNames, paramTypes);
+          emitBlocks(block.body, indent, declaredVars, paramNames, methodVars, paramTypes);
           pushLine(`${pad}t.endFill();`, block.id);
           break;
         case "grid_move":
@@ -937,8 +1032,12 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
   const eventFibers = doc.fibers.filter((f) => f.trigger !== "on_start");
 
   const mainDeclared = new Set<string>();
+  const mainBodyVars = new Set<string>();
   for (const fiber of startFibers) {
-    emitBlocks(fiber.blocks, 2, mainDeclared, emptyParamNames);
+    collectJavaVariablesInBlocks(fiber.blocks, mainBodyVars);
+  }
+  for (const fiber of startFibers) {
+    emitBlocks(fiber.blocks, 2, mainDeclared, emptyParamNames, mainBodyVars);
   }
   pushLine("    }");
 
@@ -947,6 +1046,7 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
     pushLine("");
     const paramNames = javaParamNamesByProc.get(proc.id) ?? emptyParamNames;
     const paramTypes = javaParamTypesByProc.get(proc.id);
+    const bodyVars = javaBodyVarsByProc.get(proc.id) ?? new Set<string>();
     const paramList = [
       stageParam,
       ...proc.params.map(
@@ -954,7 +1054,7 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
       ),
     ];
     pushLine(`    private static void ${javaProcNames.get(proc.id)}(${paramList.join(", ")}) {`);
-    emitBlocks(proc.body, 2, new Set(paramNames.values()), paramNames, paramTypes);
+    emitBlocks(proc.body, 2, new Set(paramNames.values()), paramNames, bodyVars, paramTypes);
     pushLine("    }");
   }
 
@@ -964,8 +1064,10 @@ export function emitBlocksToJava(doc: BlockProgramDocument): XRayEmissionResult 
       fiber.trigger === "on_broadcast"
         ? `onEvent_${sanitizeJavaIdentifier(fiber.eventName ?? fiber.id)}`
         : `onKey_${sanitizeJavaIdentifier(fiber.key ?? fiber.id)}`;
+    const fiberVars = new Set<string>();
+    collectJavaVariablesInBlocks(fiber.blocks, fiberVars);
     pushLine(`    private static void ${methodName}(${stageParam}) {`);
-    emitBlocks(fiber.blocks, 2, new Set<string>(), emptyParamNames);
+    emitBlocks(fiber.blocks, 2, new Set<string>(), emptyParamNames, fiberVars);
     pushLine("    }");
   }
 

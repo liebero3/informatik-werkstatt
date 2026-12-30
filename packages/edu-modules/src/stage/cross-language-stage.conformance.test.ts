@@ -2053,6 +2053,38 @@ describe("Blocks → Python equivalence", () => {
         expect(emission.code).toContain("def Countdown(n_param, t_param):");
         expect(emission.code).toContain("    global n");
       });
+
+      it("keeps colon-containing procedure and parameter ids isolated in Python scope analysis", () => {
+        // Without nested maps, `${proc.id}:${param.id}` would collide on "a:b:c"!
+        const procA: ProcedureDefinition = {
+          id: "a",
+          name: "Erste",
+          params: [{ id: "b:c", name: "zahl", type: "number" }],
+          body: [forward(paramRef("b:c")), say(bin(paramRef("b:c"), "+", num(1)))],
+        };
+        const procAB: ProcedureDefinition = {
+          id: "a:b",
+          name: "Zweite",
+          params: [{ id: "c", name: "wort", type: "string" }],
+          body: [say(bin(paramRef("c"), "+", num(2)))],
+        };
+        const doc = program(
+          "turtle",
+          [
+            onStart([
+              callProc("a", { "b:c": num(15) }),
+              callProc("a:b", { c: text("Nr ") }),
+            ]),
+          ],
+          undefined,
+          [procA, procAB],
+        );
+        const { emission } = expectEquivalent(doc, "colon ids");
+        expect(emission.code).toContain("def Erste(zahl):");
+        expect(emission.code).toContain("    print(zahl + 1)");
+        expect(emission.code).toContain("def Zweite(wort):");
+        expect(emission.code).toContain("    print(wort + str(2))");
+      });
     });
   });
 

@@ -12,7 +12,7 @@ import {
 import {
   assertNever,
   findBlockPath,
-  getBlockBranches,
+  findEnclosingProcedure,
   getBlocksAt,
   type InsertionBranch,
   type InsertionPoint,
@@ -182,7 +182,7 @@ export function describeBlock(
         category: "vars",
         parts: [
           text("Sage"),
-          slot("Ausgabetext", "string", block.text, (next) => ({ ...block, text: next })),
+          slot("Ausgabetext", "any", block.text, (next) => ({ ...block, text: next })),
         ],
       };
     case "turtle_forward":
@@ -455,20 +455,6 @@ export function buildScopedParamLookup(
   return map;
 }
 
-function containsBlockId(blocks: readonly BlockNode[], blockId: string): boolean {
-  for (const block of blocks) {
-    if (block.id === blockId) {
-      return true;
-    }
-    for (const { blocks: nested } of getBlockBranches(block)) {
-      if (containsBlockId(nested, blockId)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 /** The whole block as one readable sentence, e.g. "Drehe 60° links". */
 export function getBlockTextDe(
   block: BlockNode,
@@ -476,7 +462,7 @@ export function getBlockTextDe(
   scopeParams?: readonly ProcedureParam[],
 ): string {
   const resolvedScope =
-    scopeParams ?? doc?.procedures?.find((proc) => containsBlockId(proc.body, block.id))?.params;
+    scopeParams ?? (doc === undefined ? undefined : findEnclosingProcedure(doc, block.id)?.params);
   const params = buildScopedParamLookup(resolvedScope, buildParamLookup(doc?.procedures));
   return describeBlock(block, doc?.procedures)
     .parts.map((part) => getPartTextDe(part, params))
