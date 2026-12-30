@@ -1,3 +1,4 @@
+import { useCallback, useState } from "preact/hooks";
 import {
   hasModuleOptOut,
   parseWebProjectDocument,
@@ -48,6 +49,61 @@ export function resolveWorkspaceJavaRunLimits(
     return undefined;
   }
   return normalizeJavaRunLimits(workspace.javaRunLimits);
+}
+
+/**
+ * Updates live Java browser run limits from a refreshed `WorkspaceDetail` (#185).
+ * Keeps the previous object reference when the normalized limits did not change so
+ * unchanged refreshes do not force unnecessary re-renders.
+ */
+export function mergeWorkspaceJavaRunLimits(
+  previous: JavaRunLimits | undefined,
+  refreshed: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined,
+): JavaRunLimits | undefined {
+  const next = resolveWorkspaceJavaRunLimits(refreshed);
+  if (
+    previous?.timeLimitMs === next?.timeLimitMs &&
+    previous?.stepBudget === next?.stepBudget
+  ) {
+    return previous;
+  }
+  return next;
+}
+
+/**
+ * Selects the live Java browser run limits forwarded to `JavaWorkspaceView` (#185).
+ * Ensures free workshops and non-Java modules never inherit stale assignment limits.
+ */
+export function selectActiveJavaRunLimits(
+  activeWorkspace: Pick<WorkspaceDetail, "moduleKind"> | null | undefined,
+  liveLimits: JavaRunLimits | undefined,
+): JavaRunLimits | undefined {
+  return activeWorkspace?.moduleKind === "java" ? liveLimits : undefined;
+}
+
+/**
+ * Manages live per-task Java browser run limits independently of `activeWorkspace` object
+ * identity so background `refreshTaskFiles` updates take effect without re-running unrelated
+ * workspace-open effects (#185).
+ */
+export function useWorkspaceJavaRunLimits() {
+  const [limits, setLimits] = useState<JavaRunLimits | undefined>(undefined);
+  const loadFromWorkspace = useCallback(
+    (workspace: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined) => {
+      setLimits(resolveWorkspaceJavaRunLimits(workspace));
+    },
+    [],
+  );
+  const syncFromRefresh = useCallback(
+    (detail: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined) => {
+      setLimits((prev) => mergeWorkspaceJavaRunLimits(prev, detail));
+    },
+    [],
+  );
+  const clear = useCallback(() => {
+    setLimits(undefined);
+  }, []);
+  return { limits, loadFromWorkspace, syncFromRefresh, clear };
 }
 
 /**

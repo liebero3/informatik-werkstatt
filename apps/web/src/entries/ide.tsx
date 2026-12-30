@@ -187,7 +187,8 @@ import {
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
-  resolveWorkspaceJavaRunLimits,
+  selectActiveJavaRunLimits,
+  useWorkspaceJavaRunLimits,
 } from "./ide-integration-helpers.js";
 import { useUnloadQuestion } from "./leave-guard.js";
 import {
@@ -662,6 +663,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceDetail | null>(null);
   /** Changes while the workspace stays open (#188), so it is not part of `activeWorkspace`. */
   const [workspaceHelp, setWorkspaceHelp] = useState<WorkspaceHelp>({});
+  /** Changes while the workspace stays open (#185), so it is not part of `activeWorkspace`. */
+  const {
+    limits: workspaceJavaRunLimits,
+    loadFromWorkspace: loadWorkspaceJavaRunLimits,
+    syncFromRefresh: syncWorkspaceJavaRunLimits,
+    clear: clearWorkspaceJavaRunLimits,
+  } = useWorkspaceJavaRunLimits();
   const [workspaceFiles, setWorkspaceFiles] = useState<readonly WorkspaceFile[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [guestJavaFiles, setGuestJavaFiles] = useState<readonly JavaProjectFile[]>(() => [
@@ -1346,6 +1354,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         setUnusableLink(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
+        clearWorkspaceJavaRunLimits();
         changeWorkspaceFiles(() => []);
         setActiveFileId(null);
         resetHistoryState();
@@ -1439,6 +1448,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     applyHydratedPreferences,
     authClient,
     clearAllFreeDrafts,
+    clearWorkspaceJavaRunLimits,
     nativeHost,
     resetGradeState,
     resetMissingAssignment,
@@ -1817,6 +1827,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setTaskFileNotice(describeUnsavedText(unsaved, ws.frozen));
       setActiveWorkspace(ws);
       setWorkspaceHelp(pickWorkspaceHelp(ws));
+      loadWorkspaceJavaRunLimits(ws);
       changeWorkspaceFiles(() => ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
@@ -1856,7 +1867,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         setConsoleOutput(statusMessage);
       }
     },
-    [changeWorkspaceFiles, resetHistoryState, saveEngine, showFile, startSaveConflicts],
+    [
+      changeWorkspaceFiles,
+      loadWorkspaceJavaRunLimits,
+      resetHistoryState,
+      saveEngine,
+      showFile,
+      startSaveConflicts,
+    ],
   );
 
   /** Shows new versions of the open files; `adopted` are those whose text now comes from the server. */
@@ -1945,6 +1963,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return;
     }
     setWorkspaceHelp(pickWorkspaceHelp(detail));
+    syncWorkspaceJavaRunLimits(detail);
     if (detail.frozen) {
       return;
     }
@@ -1973,6 +1992,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     saveEngine,
     shareFiles,
     showWorkspaceFiles,
+    syncWorkspaceJavaRunLimits,
   ]);
   const refreshTaskFilesLatestRef = useRef(refreshTaskFiles);
   refreshTaskFilesLatestRef.current = refreshTaskFiles;
@@ -1995,6 +2015,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       resetGradeState();
       setPinnedTaskStepId(null);
       setActiveWorkspace(null);
+      clearWorkspaceJavaRunLimits();
       changeWorkspaceFiles(() => []);
       setActiveFileId(null);
       setSaveState("idle");
@@ -2024,7 +2045,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         setGuestJavaFiles([{ id: 1, path: spec.filePath, content: spec.source }]);
       }
     },
-    [resetGradeState, resetHistoryState, saveEngine],
+    [clearWorkspaceJavaRunLimits, resetGradeState, resetHistoryState, saveEngine],
   );
 
   const handleResetFreeWorkshopDraft = useCallback(
@@ -2196,13 +2217,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       });
     activeWorkspaceIdRef.current = null;
     setActiveWorkspace(null);
+    clearWorkspaceJavaRunLimits();
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
     resetGradeState();
     resetHistoryState();
     setProjectSearchOpen(false);
     setPinnedTaskStepId(null);
-  }, [resetGradeState, resetHistoryState, saveEngine]);
+  }, [clearWorkspaceJavaRunLimits, resetGradeState, resetHistoryState, saveEngine]);
 
   // Every address starts with a first look of its own. Must run before the effect below.
   useEffect(() => {
@@ -2817,6 +2839,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         await client.destroy();
         return false;
       }
+      syncWorkspaceJavaRunLimits(detail);
 
       // Until here every file was saved alone, so a failed attempt has changed nothing. From here
       // on the session keeps what is typed and merges it with the text of the others.
@@ -4092,6 +4115,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       .finally(() => void nativeHost.wipeSharedDevice());
     nativeHost.setAuthToken(null);
     setActiveWorkspace(null);
+    clearWorkspaceJavaRunLimits();
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
@@ -4118,6 +4142,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [
     authClient,
     clearAllFreeDrafts,
+    clearWorkspaceJavaRunLimits,
     nativeHost,
     resetGradeState,
     resetHistoryState,
@@ -4164,6 +4189,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     resetGradeState();
     resetUiPreferences();
     setActiveWorkspace(null);
+    clearWorkspaceJavaRunLimits();
     changeWorkspaceFiles(() => []);
     setActiveFileId(null);
     setGuestJavaFiles([{ id: 1, path: "Main.java", content: DEFAULT_JAVA_SOURCE }]);
@@ -4193,6 +4219,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   }, [
     authClient,
     clearAllFreeDrafts,
+    clearWorkspaceJavaRunLimits,
     handleSharedWipe,
     isSharedApp,
     nativeHost,
@@ -4866,6 +4893,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           activeWorkspaceIdRef.current = null;
           saveEngine.resetFiles(wsIdToFlush);
           setActiveWorkspace(null);
+          clearWorkspaceJavaRunLimits();
           changeWorkspaceFiles(() => []);
           setActiveFileId(null);
           resetGradeState();
@@ -4901,6 +4929,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     },
     [
       activeWorkspace,
+      clearWorkspaceJavaRunLimits,
       isPracticeHidden,
       navigateToRoute,
       resetGradeState,
@@ -5756,7 +5785,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     }
 
     const JavaView = readyExports.JavaWorkspaceView;
-    const javaRunLimits = resolveWorkspaceJavaRunLimits(activeWorkspace);
+    const javaRunLimits = selectActiveJavaRunLimits(activeWorkspace, workspaceJavaRunLimits);
     return {
       id: "workbench-java",
       kind: "java",
@@ -5799,9 +5828,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     activeFile?.readOnly,
     activeFilePath,
     activeWorkspace?.frozen,
-    activeWorkspace?.javaRunLimits,
     activeWorkspace?.moduleKind,
     canChangeFiles,
+    workspaceJavaRunLimits,
     activeWorkspace?.title,
     config.showVmMetrics,
     consoleOutput,
