@@ -88,17 +88,9 @@ function getVarTypeCompatibilityHint(
   return null;
 }
 
-function isArithmeticOp(op: BinaryOp): boolean {
-  return ARITHMETIC_OPERATORS.includes(op);
-}
-
-function isComparisonOp(op: BinaryOp): boolean {
-  return COMPARISON_OPERATORS.includes(op);
-}
-
-function isLogicOp(op: BinaryOp): boolean {
-  return LOGIC_OPERATORS.includes(op);
-}
+const isArithmeticOp = (op: BinaryOp): boolean => ARITHMETIC_OPERATORS.includes(op);
+const isComparisonOp = (op: BinaryOp): boolean => COMPARISON_OPERATORS.includes(op);
+const isLogicOp = (op: BinaryOp): boolean => LOGIC_OPERATORS.includes(op);
 
 function isCompatibleVariable(
   name: string,
@@ -201,11 +193,35 @@ type OperandKind =
   | "sensor"
   | "arith"
   | "compare"
+  | "logic"
   | "not"
   | "concat"
   | "custom";
 
-function classifyOperand(expr: ExprNode, expected: SlotType, canNest: boolean): OperandKind {
+interface OperatorCapabilities {
+  readonly arithOps: readonly BinaryOp[];
+  readonly compOps: readonly BinaryOp[];
+  readonly logicOps: readonly BinaryOp[];
+  readonly allowNot: boolean;
+  readonly allowConcat: boolean;
+}
+
+function getOperatorCapabilities(allowedOperators?: readonly string[]): OperatorCapabilities {
+  return {
+    arithOps: filterAllowedOperators(ARITHMETIC_OPERATORS, allowedOperators),
+    compOps: filterAllowedOperators(COMPARISON_OPERATORS, allowedOperators),
+    logicOps: filterAllowedOperators(LOGIC_OPERATORS, allowedOperators),
+    allowNot: isOperatorAllowed("not", allowedOperators),
+    allowConcat: isOperatorAllowed("+", allowedOperators),
+  };
+}
+
+function classifyOperand(
+  expr: ExprNode,
+  expected: SlotType,
+  canNest: boolean,
+  caps: OperatorCapabilities,
+): OperandKind {
   switch (expr.kind) {
     case "number":
       return expected === "boolean" ? "custom" : "number";
@@ -218,35 +234,104 @@ function classifyOperand(expr: ExprNode, expected: SlotType, canNest: boolean): 
     case "sensor":
       return "sensor";
     case "unary":
-      return canNest && expr.op === "not" && (expected === "boolean" || expected === "any")
+      return canNest &&
+        caps.allowNot &&
+        expr.op === "not" &&
+        (expected === "boolean" || expected === "any")
         ? "not"
         : "custom";
     case "binary":
       if (!canNest) {
         return "custom";
       }
-      if (expected === "string" && expr.op === "+") {
+      if (expected === "string" && expr.op === "+" && caps.allowConcat) {
         return "concat";
       }
-      if (isArithmeticOp(expr.op) && (expected === "number" || expected === "any")) {
+      if (isArithmeticOp(expr.op) && (expected === "number" || expected === "any") && caps.arithOps.length > 0) {
         return "arith";
       }
-      if (isComparisonOp(expr.op) && (expected === "boolean" || expected === "any")) {
+      if (isComparisonOp(expr.op) && (expected === "boolean" || expected === "any") && caps.compOps.length > 0) {
         return "compare";
+      }
+      if (isLogicOp(expr.op) && (expected === "boolean" || expected === "any") && caps.logicOps.length > 0) {
+        return "logic";
       }
       return "custom";
   }
 }
 
-interface OperandEditorProps {
-  readonly labelDe: string;
-  readonly expr: ExprNode;
-  readonly expected: SlotType;
+interface OperandSharedProps {
   readonly mode: BlockProgramMode;
   readonly variables: readonly string[];
   readonly variableTypes?: Readonly<Record<string, ExprType>> | undefined;
   readonly allowVariables: boolean;
   readonly allowedOperators?: readonly string[] | undefined;
+}
+
+interface BinaryOperandsProps extends OperandSharedProps {
+  readonly expr: Extract<ExprNode, { readonly kind: "binary" }>;
+  readonly operators?: readonly BinaryOp[];
+  readonly operatorLabelDe?: string;
+  readonly operandExpected: SlotType;
+  readonly canNest: boolean;
+  readonly onChange: (next: ExprNode) => void;
+}
+
+function BinaryOperands({
+  expr,
+  operators,
+  operatorLabelDe,
+  operandExpected,
+  mode,
+  variables,
+  variableTypes,
+  allowVariables,
+  allowedOperators,
+  canNest,
+  onChange,
+}: BinaryOperandsProps) {
+  return (
+    <>
+      {operators !== undefined && operatorLabelDe !== undefined ? (
+        <OperatorButtons
+          labelDe={operatorLabelDe}
+          operators={operators}
+          current={expr.op}
+          onSelect={(op) => onChange({ ...expr, op })}
+        />
+      ) : null}
+      <OperandEditor
+        labelDe="Links"
+        expr={expr.left}
+        expected={operandExpected}
+        mode={mode}
+        variables={variables}
+        variableTypes={variableTypes}
+        allowVariables={allowVariables}
+        allowedOperators={allowedOperators}
+        canNest={canNest}
+        onChange={(left) => onChange({ ...expr, left })}
+      />
+      <OperandEditor
+        labelDe="Rechts"
+        expr={expr.right}
+        expected={operandExpected}
+        mode={mode}
+        variables={variables}
+        variableTypes={variableTypes}
+        allowVariables={allowVariables}
+        allowedOperators={allowedOperators}
+        canNest={canNest}
+        onChange={(right) => onChange({ ...expr, right })}
+      />
+    </>
+  );
+}
+
+interface OperandEditorProps extends OperandSharedProps {
+  readonly labelDe: string;
+  readonly expr: ExprNode;
+  readonly expected: SlotType;
   /** `true` at level 1 (allows one more level); `false` at level 2 (atomic leaves only). */
   readonly canNest: boolean;
   readonly onChange: (next: ExprNode) => void;
@@ -265,11 +350,19 @@ function OperandEditor({
   onChange,
 }: OperandEditorProps) {
   const sensors = getSensorsForSlot(mode, expected);
-  const arithOps = filterAllowedOperators(ARITHMETIC_OPERATORS, allowedOperators);
-  const compOps = filterAllowedOperators(COMPARISON_OPERATORS, allowedOperators);
-  const allowNot = isOperatorAllowed("not", allowedOperators);
-  const allowConcat = isOperatorAllowed("+", allowedOperators);
-  const kind = classifyOperand(expr, expected, canNest);
+  const caps = getOperatorCapabilities(allowedOperators);
+  const { arithOps, compOps, logicOps, allowNot, allowConcat } = caps;
+  const compatibleVariables = variables.filter((v) =>
+    isCompatibleVariable(v, expected, variableTypes),
+  );
+  const kind = classifyOperand(expr, expected, canNest, caps);
+  const shared: OperandSharedProps = {
+    mode,
+    variables,
+    variableTypes,
+    allowVariables,
+    allowedOperators,
+  };
 
   const kindOptions: { readonly value: OperandKind; readonly labelDe: string }[] = [];
   if (kind === "custom") {
@@ -284,7 +377,7 @@ function OperandEditor({
   if (expected === "boolean" || expected === "any") {
     kindOptions.push({ value: "boolean", labelDe: "Ja / Nein" });
   }
-  if ((allowVariables && variables.length > 0) || kind === "var") {
+  if ((allowVariables && compatibleVariables.length > 0) || kind === "var") {
     kindOptions.push({ value: "var", labelDe: "Variable" });
   }
   if (sensors.length > 0 || kind === "sensor") {
@@ -298,6 +391,9 @@ function OperandEditor({
   }
   if (canNest && (expected === "boolean" || expected === "any") && compOps.length > 0) {
     kindOptions.push({ value: "compare", labelDe: "Vergleich (Ebene 2)" });
+  }
+  if (canNest && (expected === "boolean" || expected === "any") && logicOps.length > 0) {
+    kindOptions.push({ value: "logic", labelDe: "und / oder (Ebene 2)" });
   }
   if (canNest && (expected === "boolean" || expected === "any") && allowNot) {
     kindOptions.push({ value: "not", labelDe: "nicht …" });
@@ -318,8 +414,7 @@ function OperandEditor({
         onChange({ kind: "boolean", value: true });
         return;
       case "var": {
-        const compatible = variables.find((v) => isCompatibleVariable(v, expected, variableTypes));
-        const picked = compatible ?? variables[0];
+        const picked = compatibleVariables[0];
         if (picked !== undefined) {
           onChange({ kind: "var", name: picked });
         }
@@ -337,8 +432,9 @@ function OperandEditor({
         if (op === undefined) {
           return;
         }
+        const exprType = inferExprType(expr, { variableTypes });
         const left: ExprNode =
-          getExprNestingDepth(expr) === 0 && inferExprType(expr, { variableTypes }) !== "boolean"
+          getExprNestingDepth(expr) === 0 && (exprType === "number" || exprType === "unknown")
             ? expr
             : defaultLeafFor("number", mode, variables, allowVariables, variableTypes);
         onChange({ kind: "binary", op, left, right: { kind: "number", value: 1 } });
@@ -368,10 +464,24 @@ function OperandEditor({
         });
         return;
       }
+      case "logic": {
+        const op = logicOps[0];
+        if (op === undefined) {
+          return;
+        }
+        const exprType = inferExprType(expr, { variableTypes });
+        const left: ExprNode =
+          getExprNestingDepth(expr) === 0 && (exprType === "boolean" || exprType === "unknown")
+            ? expr
+            : defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes);
+        const right = defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes);
+        onChange({ kind: "binary", op, left, right });
+        return;
+      }
       case "not": {
+        const exprType = inferExprType(expr, { variableTypes });
         const inner: ExprNode =
-          getExprNestingDepth(expr) === 0 &&
-          (expr.kind === "boolean" || expr.kind === "sensor" || expr.kind === "var")
+          getExprNestingDepth(expr) === 0 && (exprType === "boolean" || exprType === "unknown")
             ? expr
             : defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes);
         onChange({ kind: "unary", op: "not", arg: inner });
@@ -460,108 +570,57 @@ function OperandEditor({
         </select>
       ) : kind === "arith" && expr.kind === "binary" ? (
         <div class="oide-blk-operand--nested">
-          <OperatorButtons
-            labelDe={`${labelDe}: Rechenzeichen`}
+          <BinaryOperands
+            {...shared}
+            expr={expr}
             operators={arithOps}
-            current={expr.op}
-            onSelect={(op) => onChange({ ...expr, op })}
-          />
-          <OperandEditor
-            labelDe="Links"
-            expr={expr.left}
-            expected="number"
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
+            operatorLabelDe={`${labelDe}: Rechenzeichen`}
+            operandExpected="number"
             canNest={false}
-            onChange={(left) => onChange({ ...expr, left })}
-          />
-          <OperandEditor
-            labelDe="Rechts"
-            expr={expr.right}
-            expected="number"
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
-            canNest={false}
-            onChange={(right) => onChange({ ...expr, right })}
+            onChange={onChange}
           />
         </div>
       ) : kind === "concat" && expr.kind === "binary" ? (
         <div class="oide-blk-operand--nested">
-          <OperandEditor
-            labelDe="Links"
-            expr={expr.left}
-            expected="any"
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
+          <BinaryOperands
+            {...shared}
+            expr={expr}
+            operandExpected="any"
             canNest={false}
-            onChange={(left) => onChange({ ...expr, left })}
-          />
-          <OperandEditor
-            labelDe="Rechts"
-            expr={expr.right}
-            expected="any"
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
-            canNest={false}
-            onChange={(right) => onChange({ ...expr, right })}
+            onChange={onChange}
           />
         </div>
       ) : kind === "compare" && expr.kind === "binary" ? (
         <div class="oide-blk-operand--nested">
-          <OperatorButtons
-            labelDe={`${labelDe}: Vergleichszeichen`}
+          <BinaryOperands
+            {...shared}
+            expr={expr}
             operators={compOps}
-            current={expr.op}
-            onSelect={(op) => onChange({ ...expr, op })}
-          />
-          <OperandEditor
-            labelDe="Links"
-            expr={expr.left}
-            expected={expr.op === "==" || expr.op === "!=" ? "any" : "number"}
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
+            operatorLabelDe={`${labelDe}: Vergleichszeichen`}
+            operandExpected={expr.op === "==" || expr.op === "!=" ? "any" : "number"}
             canNest={false}
-            onChange={(left) => onChange({ ...expr, left })}
+            onChange={onChange}
           />
-          <OperandEditor
-            labelDe="Rechts"
-            expr={expr.right}
-            expected={expr.op === "==" || expr.op === "!=" ? "any" : "number"}
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
+        </div>
+      ) : kind === "logic" && expr.kind === "binary" ? (
+        <div class="oide-blk-operand--nested">
+          <BinaryOperands
+            {...shared}
+            expr={expr}
+            operators={logicOps}
+            operatorLabelDe={`${labelDe}: Verknüpfung`}
+            operandExpected="boolean"
             canNest={false}
-            onChange={(right) => onChange({ ...expr, right })}
+            onChange={onChange}
           />
         </div>
       ) : kind === "not" && expr.kind === "unary" ? (
         <div class="oide-blk-operand--nested">
           <OperandEditor
+            {...shared}
             labelDe="nicht"
             expr={expr.arg}
             expected="boolean"
-            mode={mode}
-            variables={variables}
-            variableTypes={variableTypes}
-            allowVariables={allowVariables}
-            allowedOperators={allowedOperators}
             canNest={false}
             onChange={(arg) => onChange({ kind: "unary", op: "not", arg })}
           />
@@ -584,52 +643,34 @@ function getAvailableModes(
   allowVariables: boolean,
   allowedOperators?: readonly string[],
 ): readonly ModeOption[] {
-  const arithOps = filterAllowedOperators(ARITHMETIC_OPERATORS, allowedOperators);
-  const compOps = filterAllowedOperators(COMPARISON_OPERATORS, allowedOperators);
-  const logicOps = filterAllowedOperators(LOGIC_OPERATORS, allowedOperators);
+  const { arithOps, compOps, logicOps, allowConcat } = getOperatorCapabilities(allowedOperators);
   const sensors = getSensorsForSlot(mode, expected);
-  const allowConcat = isOperatorAllowed("+", allowedOperators);
   const modes: ModeOption[] = [];
 
   if (expected === "boolean") {
-    if (compOps.length > 0) {
-      modes.push({ id: "compare", labelDe: "Vergleich" });
-    }
-    if (logicOps.length > 0) {
-      modes.push({ id: "logic", labelDe: "und / oder" });
-    }
-    if (allowVariables) {
-      modes.push({ id: "var", labelDe: "Variable" });
-    }
+    if (compOps.length > 0) modes.push({ id: "compare", labelDe: "Vergleich" });
+    if (logicOps.length > 0) modes.push({ id: "logic", labelDe: "und / oder" });
+    if (allowVariables) modes.push({ id: "var", labelDe: "Variable" });
     return modes;
   }
-  if (expected === "any") {
-    modes.push({ id: "literal", labelDe: "Wert" });
-  }
-  if (allowVariables) {
-    modes.push({ id: "var", labelDe: "Variable" });
-  }
-  if (sensors.length > 0) {
-    modes.push({ id: "sensor", labelDe: "Sensor" });
-  }
+  if (expected === "any") modes.push({ id: "literal", labelDe: "Wert" });
+  if (allowVariables) modes.push({ id: "var", labelDe: "Variable" });
+  if (sensors.length > 0) modes.push({ id: "sensor", labelDe: "Sensor" });
   if ((expected === "number" || expected === "any") && arithOps.length > 0) {
     modes.push({ id: "arith", labelDe: "Rechnung" });
   }
-  if (expected === "string" && allowConcat) {
-    modes.push({ id: "concat", labelDe: "Text + Wert" });
-  }
-  if (expected === "any" && compOps.length > 0) {
-    modes.push({ id: "compare", labelDe: "Vergleich" });
-  }
-  if (expected === "any" && logicOps.length > 0) {
-    modes.push({ id: "logic", labelDe: "und / oder" });
-  }
+  if (expected === "string" && allowConcat) modes.push({ id: "concat", labelDe: "Text + Wert" });
+  if (expected === "any" && compOps.length > 0) modes.push({ id: "compare", labelDe: "Vergleich" });
+  if (expected === "any" && logicOps.length > 0) modes.push({ id: "logic", labelDe: "und / oder" });
   return modes;
 }
 
 function detectInitialMode(expr: ExprNode, expected: SlotType, modes: readonly ModeOption[]): BuilderMode | null {
   const has = (id: BuilderMode) => modes.some((m) => m.id === id);
-  const inner = expected === "boolean" && expr.kind === "unary" && expr.op === "not" ? expr.arg : expr;
+  const inner =
+    (expected === "boolean" || expected === "any") && expr.kind === "unary" && expr.op === "not"
+      ? expr.arg
+      : expr;
   if (inner.kind === "binary") {
     if (expected === "string" && inner.op === "+" && has("concat")) return "concat";
     if (isArithmeticOp(inner.op) && has("arith")) return "arith";
@@ -687,16 +728,25 @@ export function ExprBuilder({
   const [newVarName, setNewVarName] = useState("");
   const [newVarError, setNewVarError] = useState<string | null>(null);
 
-  const arithOps = filterAllowedOperators(ARITHMETIC_OPERATORS, allowedOperators);
-  const compOps = filterAllowedOperators(COMPARISON_OPERATORS, allowedOperators);
-  const logicOps = filterAllowedOperators(LOGIC_OPERATORS, allowedOperators);
-  const allowNot = isOperatorAllowed("not", allowedOperators);
+  const { arithOps, compOps, logicOps, allowNot } = getOperatorCapabilities(allowedOperators);
   const sensors = getSensorsForSlot(mode, expected);
+  const shared: OperandSharedProps = {
+    mode,
+    variables,
+    variableTypes,
+    allowVariables,
+    allowedOperators,
+  };
 
-  const isNegated = expected === "boolean" && expr.kind === "unary" && expr.op === "not";
+  const canUnwrapNot = expected === "boolean" || expected === "any";
+  const isNegated = canUnwrapNot && expr.kind === "unary" && expr.op === "not";
   const effective = isNegated ? expr.arg : expr;
-  const wrapBoolean = (next: ExprNode): ExprNode =>
+  const wrapNegation = (next: ExprNode): ExprNode =>
     isNegated ? { kind: "unary", op: "not", arg: next } : next;
+  const inferred = inferExprType(expr, { variableTypes });
+  const showNotToggle =
+    (allowNot || isNegated) &&
+    (expected === "boolean" || (expected === "any" && (isNegated || inferred === "boolean")));
 
   const depth = getExprNestingDepth(effective);
   const validation = validateExprForSlot(expr, expected, {
@@ -752,12 +802,12 @@ export function ExprBuilder({
 
   const handleSelectMode = (nextMode: BuilderMode) => {
     setActiveMode(nextMode);
+    const effectiveType = inferExprType(effective, { variableTypes });
     if (nextMode === "arith" && arithOps.length > 0) {
       if (!(effective.kind === "binary" && isArithmeticOp(effective.op))) {
         const left: ExprNode =
           getExprNestingDepth(effective) <= 1 &&
-          inferExprType(effective, { variableTypes }) !== "boolean" &&
-          inferExprType(effective, { variableTypes }) !== "string"
+          (effectiveType === "number" || effectiveType === "unknown")
             ? effective
             : defaultLeafFor("number", mode, variables, allowVariables, variableTypes);
         onChange({ kind: "binary", op: arithOps[0]!, left, right: { kind: "number", value: 1 } });
@@ -776,17 +826,17 @@ export function ExprBuilder({
     } else if (nextMode === "compare" && compOps.length > 0) {
       if (!(effective.kind === "binary" && isComparisonOp(effective.op))) {
         const left = defaultLeafFor("number", mode, variables, allowVariables, variableTypes);
-        onChange(wrapBoolean({ kind: "binary", op: compOps[0]!, left, right: { kind: "number", value: 0 } }));
+        onChange(wrapNegation({ kind: "binary", op: compOps[0]!, left, right: { kind: "number", value: 0 } }));
       }
     } else if (nextMode === "logic" && logicOps.length > 0) {
       if (!(effective.kind === "binary" && isLogicOp(effective.op))) {
         const left: ExprNode =
           getExprNestingDepth(effective) <= 1 &&
-          (inferExprType(effective, { variableTypes }) === "boolean" || effective.kind === "var")
+          (effectiveType === "boolean" || effectiveType === "unknown")
             ? effective
             : defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes);
         const right = defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes);
-        onChange(wrapBoolean({ kind: "binary", op: logicOps[0]!, left, right }));
+        onChange(wrapNegation({ kind: "binary", op: logicOps[0]!, left, right }));
       }
     }
   };
@@ -804,7 +854,7 @@ export function ExprBuilder({
     const created = newVarName.trim();
     setNewVarName("");
     setNewVarError(null);
-    onChange(wrapBoolean({ kind: "var", name: created }));
+    onChange(expected === "boolean" ? wrapNegation({ kind: "var", name: created }) : { kind: "var", name: created });
   };
 
   return (
@@ -825,7 +875,7 @@ export function ExprBuilder({
         </div>
       ) : null}
 
-      {expected === "boolean" && (allowNot || isNegated) ? (
+      {showNotToggle ? (
         <button
           type="button"
           class="oide-btn oide-blk-popover-wide"
@@ -888,7 +938,7 @@ export function ExprBuilder({
                 type="button"
                 class="oide-btn"
                 aria-pressed={effective.value === true}
-                onClick={() => onChange({ kind: "boolean", value: true })}
+                onClick={() => onChange(wrapNegation({ kind: "boolean", value: true }))}
               >
                 wahr
               </button>
@@ -896,7 +946,7 @@ export function ExprBuilder({
                 type="button"
                 class="oide-btn"
                 aria-pressed={effective.value === false}
-                onClick={() => onChange({ kind: "boolean", value: false })}
+                onClick={() => onChange(wrapNegation({ kind: "boolean", value: false }))}
               >
                 falsch
               </button>
@@ -925,7 +975,11 @@ export function ExprBuilder({
                     disabled={incompat !== null}
                     title={incompat ?? undefined}
                     onClick={() => {
-                      onChange(wrapBoolean({ kind: "var", name }));
+                      onChange(
+                        expected === "boolean"
+                          ? wrapNegation({ kind: "var", name })
+                          : { kind: "var", name },
+                      );
                       onDone?.();
                     }}
                   >
@@ -992,48 +1046,25 @@ export function ExprBuilder({
       {currentMode === "arith" && arithOps.length > 0 ? (
         <div class="oide-blk-expr-section">
           {effective.kind === "binary" && isArithmeticOp(effective.op) ? (
-            <>
-              <OperatorButtons
-                labelDe="Rechenzeichen"
-                operators={arithOps}
-                current={effective.op}
-                onSelect={(op) => onChange({ ...effective, op })}
-              />
-              <OperandEditor
-                labelDe="Links"
-                expr={effective.left}
-                expected="number"
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(left) => onChange({ ...effective, left })}
-              />
-              <OperandEditor
-                labelDe="Rechts"
-                expr={effective.right}
-                expected="number"
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(right) => onChange({ ...effective, right })}
-              />
-            </>
+            <BinaryOperands
+              {...shared}
+              expr={effective}
+              operators={arithOps}
+              operatorLabelDe="Rechenzeichen"
+              operandExpected="number"
+              canNest
+              onChange={onChange}
+            />
           ) : (
             <OperatorButtons
               labelDe="Rechenzeichen wählen"
               operators={arithOps}
               current={arithOps[0]!}
               onSelect={(op) => {
+                const effectiveType = inferExprType(effective, { variableTypes });
                 const left: ExprNode =
                   getExprNestingDepth(effective) <= 1 &&
-                  inferExprType(effective, { variableTypes }) !== "boolean" &&
-                  inferExprType(effective, { variableTypes }) !== "string"
+                  (effectiveType === "number" || effectiveType === "unknown")
                     ? effective
                     : defaultLeafFor("number", mode, variables, allowVariables, variableTypes);
                 onChange({ kind: "binary", op, left, right: { kind: "number", value: 1 } });
@@ -1046,32 +1077,13 @@ export function ExprBuilder({
       {currentMode === "concat" ? (
         <div class="oide-blk-expr-section">
           {effective.kind === "binary" && effective.op === "+" ? (
-            <>
-              <OperandEditor
-                labelDe="Links"
-                expr={effective.left}
-                expected="any"
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(left) => onChange({ ...effective, left })}
-              />
-              <OperandEditor
-                labelDe="Rechts"
-                expr={effective.right}
-                expected="any"
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(right) => onChange({ ...effective, right })}
-              />
-            </>
+            <BinaryOperands
+              {...shared}
+              expr={effective}
+              operandExpected="any"
+              canNest
+              onChange={onChange}
+            />
           ) : (
             <button
               type="button"
@@ -1087,38 +1099,15 @@ export function ExprBuilder({
       {currentMode === "compare" && compOps.length > 0 ? (
         <div class="oide-blk-expr-section">
           {effective.kind === "binary" && isComparisonOp(effective.op) ? (
-            <>
-              <OperatorButtons
-                labelDe="Vergleichszeichen"
-                operators={compOps}
-                current={effective.op}
-                onSelect={(op) => onChange(wrapBoolean({ ...effective, op }))}
-              />
-              <OperandEditor
-                labelDe="Links"
-                expr={effective.left}
-                expected={effective.op === "==" || effective.op === "!=" ? "any" : "number"}
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(left) => onChange(wrapBoolean({ ...effective, left }))}
-              />
-              <OperandEditor
-                labelDe="Rechts"
-                expr={effective.right}
-                expected={effective.op === "==" || effective.op === "!=" ? "any" : "number"}
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(right) => onChange(wrapBoolean({ ...effective, right }))}
-              />
-            </>
+            <BinaryOperands
+              {...shared}
+              expr={effective}
+              operators={compOps}
+              operatorLabelDe="Vergleichszeichen"
+              operandExpected={effective.op === "==" || effective.op === "!=" ? "any" : "number"}
+              canNest
+              onChange={(next) => onChange(wrapNegation(next))}
+            />
           ) : (
             <OperatorButtons
               labelDe="Vergleich wählen"
@@ -1126,7 +1115,7 @@ export function ExprBuilder({
               current={compOps[0]!}
               onSelect={(op) =>
                 onChange(
-                  wrapBoolean({
+                  wrapNegation({
                     kind: "binary",
                     op,
                     left: defaultLeafFor("number", mode, variables, allowVariables, variableTypes),
@@ -1142,38 +1131,15 @@ export function ExprBuilder({
       {currentMode === "logic" && logicOps.length > 0 ? (
         <div class="oide-blk-expr-section">
           {effective.kind === "binary" && isLogicOp(effective.op) ? (
-            <>
-              <OperatorButtons
-                labelDe="Verknüpfung"
-                operators={logicOps}
-                current={effective.op}
-                onSelect={(op) => onChange(wrapBoolean({ ...effective, op }))}
-              />
-              <OperandEditor
-                labelDe="Links"
-                expr={effective.left}
-                expected="boolean"
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(left) => onChange(wrapBoolean({ ...effective, left }))}
-              />
-              <OperandEditor
-                labelDe="Rechts"
-                expr={effective.right}
-                expected="boolean"
-                mode={mode}
-                variables={variables}
-                variableTypes={variableTypes}
-                allowVariables={allowVariables}
-                allowedOperators={allowedOperators}
-                canNest
-                onChange={(right) => onChange(wrapBoolean({ ...effective, right }))}
-              />
-            </>
+            <BinaryOperands
+              {...shared}
+              expr={effective}
+              operators={logicOps}
+              operatorLabelDe="Verknüpfung"
+              operandExpected="boolean"
+              canNest
+              onChange={(next) => onChange(wrapNegation(next))}
+            />
           ) : (
             <OperatorButtons
               labelDe="Verknüpfung wählen"
@@ -1181,7 +1147,7 @@ export function ExprBuilder({
               current={logicOps[0]!}
               onSelect={(op) =>
                 onChange(
-                  wrapBoolean({
+                  wrapNegation({
                     kind: "binary",
                     op,
                     left: defaultLeafFor("boolean", mode, variables, allowVariables, variableTypes),

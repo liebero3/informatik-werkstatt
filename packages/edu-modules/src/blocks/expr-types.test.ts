@@ -78,8 +78,20 @@ describe("getTypeHintDe", () => {
     expect(getTypeHintDe(bin(word, "<", five), "boolean")).toMatch(/Zahlen/);
     expect(getTypeHintDe(bin(five, "and", yes), "boolean")).toMatch(/Ja\/Nein-Fragen/);
     expect(getTypeHintDe(bin(five, "+", yes), "number")).toMatch(/Ja\/Nein-Frage/);
+    expect(getTypeHintDe(bin(variable, "+", yes), "any")).toMatch(/Ja\/Nein-Frage/);
     expect(getTypeHintDe(bin(word, "==", five), "boolean")).toMatch(/Werttyp/);
     expect(getTypeHintDe({ kind: "unary", op: "-", arg: yes }, "number")).toBe(number);
+  });
+
+  it("allows string + boolean concatenation (matching vm.ts) while rejecting it in number slots", () => {
+    const strPlusBool = bin(word, "+", isOnGoal);
+    const boolPlusStr = bin(yes, "+", word);
+    expect(inferExprType(strPlusBool)).toBe("string");
+    expect(inferExprType(boolPlusStr)).toBe("string");
+    expect(getTypeHintDe(strPlusBool, "string")).toBeNull();
+    expect(getTypeHintDe(strPlusBool, "any")).toBeNull();
+    expect(getTypeHintDe(boolPlusStr, "string")).toBeNull();
+    expect(getTypeHintDe(strPlusBool, "number")).toBe(number);
   });
 });
 
@@ -124,6 +136,63 @@ describe("inferProgramVariableTypes & validateExprForSlot (#168)", () => {
     expect(inferExprType({ kind: "var", name: "__proto__" }, { variableTypes: types })).toBe(
       "unknown",
     );
+  });
+
+  it("converges monotonically on self-referential updates and is order-independent", () => {
+    const mkDoc = (blocks: BlockProgramDocument["fibers"][0]["blocks"]): BlockProgramDocument => ({
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks }],
+    });
+
+    // (a) set punkte = 0; set punkte = punkte + 1 -> "number"
+    const counterDoc = mkDoc([
+      { id: "p1", kind: "set_var", name: "punkte", value: { kind: "number", value: 0 } },
+      {
+        id: "p2",
+        kind: "set_var",
+        name: "punkte",
+        value: bin({ kind: "var", name: "punkte" }, "+", { kind: "number", value: 1 }),
+      },
+    ]);
+    expect(inferProgramVariableTypes(counterDoc)["punkte"]).toBe("number");
+
+    // (b) set text = "P: "; set text = text + 1 -> "string" (and rejected in a number slot)
+    const textAccumDoc = mkDoc([
+      { id: "t1", kind: "set_var", name: "text", value: { kind: "string", value: "P: " } },
+      {
+        id: "t2",
+        kind: "set_var",
+        name: "text",
+        value: bin({ kind: "var", name: "text" }, "+", { kind: "number", value: 1 }),
+      },
+    ]);
+    const textTypes = inferProgramVariableTypes(textAccumDoc);
+    expect(textTypes["text"]).toBe("string");
+    expect(
+      validateExprForSlot({ kind: "var", name: "text" }, "number", { variableTypes: textTypes })
+        .valid,
+    ).toBe(false);
+
+    // (c) Order independence with unassigned variable `u`
+    const orderA = mkDoc([
+      { id: "x1", kind: "set_var", name: "x", value: { kind: "var", name: "u" } },
+      { id: "x2", kind: "set_var", name: "x", value: { kind: "number", value: 5 } },
+    ]);
+    const orderB = mkDoc([
+      { id: "x1", kind: "set_var", name: "x", value: { kind: "number", value: 5 } },
+      { id: "x2", kind: "set_var", name: "x", value: { kind: "var", name: "u" } },
+    ]);
+    expect(inferProgramVariableTypes(orderA)["x"]).toBe("unknown");
+    expect(inferProgramVariableTypes(orderB)["x"]).toBe("unknown");
+
+    // Reverse assignment chain converges regardless of statement order
+    const reverseChain = mkDoc([
+      { id: "b1", kind: "set_var", name: "b", value: { kind: "var", name: "a" } },
+      { id: "a1", kind: "set_var", name: "a", value: { kind: "number", value: 5 } },
+    ]);
+    expect(inferProgramVariableTypes(reverseChain)["a"]).toBe("number");
+    expect(inferProgramVariableTypes(reverseChain)["b"]).toBe("number");
   });
 
   it("validates expressions with inferred variable types and contextual German hints", () => {

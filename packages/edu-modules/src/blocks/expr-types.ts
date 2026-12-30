@@ -5,7 +5,7 @@ import type {
   ExprNode,
   UnaryOp,
 } from "./ast.js";
-import type { SlotType } from "./block-registry.js";
+import { BINARY_OP_DE, type SlotType } from "./block-registry.js";
 import { assertNever, getBlockBranches } from "./selection.js";
 
 /**
@@ -163,9 +163,91 @@ export function inferExprType(expr: ExprNode, context?: ExprTypeContext): ExprTy
   }
 }
 
+const TYPE_BIT_NUM = 1;
+const TYPE_BIT_STR = 2;
+const TYPE_BIT_BOOL = 4;
+const TYPE_BIT_TOP = 8;
+
+function evalExprTypeBits(
+  expr: ExprNode,
+  table: Readonly<Record<string, number>>,
+  assignedVars: ReadonlySet<string>,
+): number {
+  switch (expr.kind) {
+    case "number":
+      return TYPE_BIT_NUM;
+    case "string":
+      return TYPE_BIT_STR;
+    case "boolean":
+      return TYPE_BIT_BOOL;
+    case "var":
+      if (!assignedVars.has(expr.name)) {
+        return TYPE_BIT_TOP;
+      }
+      return Object.hasOwn(table, expr.name) ? (table[expr.name] ?? 0) : 0;
+    case "sensor":
+      return inferExprType(expr) === "boolean" ? TYPE_BIT_BOOL : TYPE_BIT_NUM;
+    case "unary":
+      return expr.op === "not" ? TYPE_BIT_BOOL : TYPE_BIT_NUM;
+    case "binary": {
+      const { op } = expr;
+      switch (op) {
+        case "+": {
+          const left = evalExprTypeBits(expr.left, table, assignedVars);
+          const right = evalExprTypeBits(expr.right, table, assignedVars);
+          if (left === TYPE_BIT_STR || right === TYPE_BIT_STR) {
+            return TYPE_BIT_STR;
+          }
+          if (left === 0 || right === 0) {
+            return (left | right) & TYPE_BIT_STR;
+          }
+          let out = (left | right) & TYPE_BIT_STR;
+          if ((left & ~TYPE_BIT_STR) !== 0 && (right & ~TYPE_BIT_STR) !== 0) {
+            out |= ((left | right) & TYPE_BIT_TOP) !== 0 ? TYPE_BIT_TOP : TYPE_BIT_NUM;
+          }
+          return out;
+        }
+        case "-":
+        case "*":
+        case "/":
+        case "%":
+          return TYPE_BIT_NUM;
+        case "==":
+        case "!=":
+        case "<":
+        case "<=":
+        case ">":
+        case ">=":
+        case "and":
+        case "or":
+          return TYPE_BIT_BOOL;
+        default:
+          return assertNever(op);
+      }
+    }
+    default:
+      return assertNever(expr);
+  }
+}
+
+function bitsToExprType(bits: number): ExprType {
+  switch (bits) {
+    case TYPE_BIT_NUM:
+      return "number";
+    case TYPE_BIT_STR:
+      return "string";
+    case TYPE_BIT_BOOL:
+      return "boolean";
+    default:
+      return "unknown";
+  }
+}
+
 /**
- * Infers static variable types from `set_var` and `change_var` blocks across a program.
- * Conflicting assignments widen cleanly to `"unknown"`. Prototype-safe via `Object.create(null)`.
+ * Infers static variable types from `set_var` and `change_var` blocks across a program using a
+ * monotone, order-independent lattice fixed-point (`bottom < {number|string|boolean} < unknown`).
+ * Self-referential updates like `set punkte = 0; set punkte = punkte + 1` converge cleanly to
+ * `"number"`, while conflicting or unassigned inputs widen to `"unknown"`. Prototype-safe.
  */
 export function inferProgramVariableTypes(
   doc: BlockProgramDocument,
@@ -174,6 +256,7 @@ export function inferProgramVariableTypes(
     | { readonly kind: "set"; readonly name: string; readonly value: ExprNode }
     | { readonly kind: "change"; readonly name: string }
   > = [];
+  const assignedVars = new Set<string>();
 
   const collect = (blocks: readonly BlockNode[]): void => {
     for (const block of blocks) {
@@ -181,8 +264,10 @@ export function inferProgramVariableTypes(
         continue;
       }
       if (block.kind === "set_var") {
+        assignedVars.add(block.name);
         assignments.push({ kind: "set", name: block.name, value: block.value });
       } else if (block.kind === "change_var") {
+        assignedVars.add(block.name);
         assignments.push({ kind: "change", name: block.name });
       }
       for (const { blocks: nested } of getBlockBranches(block)) {
@@ -194,39 +279,21 @@ export function inferProgramVariableTypes(
     collect(fiber.blocks);
   }
 
-  let table = Object.create(null) as Record<string, ExprType>;
-  // Bounded fixed-point iteration resolves chains such as `set b = a; set a = 5`.
-  for (let pass = 0; pass < 4; pass += 1) {
-    const next = Object.create(null) as Record<string, ExprType>;
-    const seen = Object.create(null) as Record<string, boolean>;
-    let changed = false;
-
-    const merge = (name: string, candidate: ExprType): void => {
-      if (candidate === "unknown") {
-        if (seen[name] === true && next[name] !== "unknown") {
-          next[name] = "unknown";
-        }
-        return;
-      }
-      if (!seen[name]) {
-        seen[name] = true;
-        next[name] = candidate;
-      } else if (next[name] !== candidate) {
-        next[name] = "unknown";
-      }
-    };
-
+  let table = Object.create(null) as Record<string, number>;
+  const maxPasses = Math.min(assignedVars.size + 2, 64);
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const next = Object.create(null) as Record<string, number>;
     for (const entry of assignments) {
-      if (entry.kind === "change") {
-        merge(entry.name, "number");
-      } else {
-        merge(entry.name, inferExprType(entry.value, { variableTypes: table }));
-      }
+      const contribution =
+        entry.kind === "change"
+          ? TYPE_BIT_NUM
+          : evalExprTypeBits(entry.value, table, assignedVars);
+      next[entry.name] = (next[entry.name] ?? 0) | contribution;
     }
 
-    const keys = new Set([...Object.keys(table), ...Object.keys(next)]);
-    for (const key of keys) {
-      if (table[key] !== next[key]) {
+    let changed = false;
+    for (const name of assignedVars) {
+      if ((table[name] ?? 0) !== (next[name] ?? 0)) {
         changed = true;
         break;
       }
@@ -237,24 +304,12 @@ export function inferProgramVariableTypes(
     }
   }
 
-  return table;
+  const resolved = Object.create(null) as Record<string, ExprType>;
+  for (const name of assignedVars) {
+    resolved[name] = bitsToExprType(table[name] ?? 0);
+  }
+  return resolved;
 }
-
-const OP_LABEL_DE: Readonly<Record<BinaryOp, string>> = {
-  "+": "+",
-  "-": "−",
-  "*": "×",
-  "/": "÷",
-  "%": "Rest bei ÷",
-  "==": "=",
-  "!=": "≠",
-  "<": "<",
-  "<=": "≤",
-  ">": ">",
-  ">=": "≥",
-  and: "und",
-  or: "oder",
-};
 
 function getInnerTypeHintDe(expr: ExprNode, context?: ExprTypeContext): string | null {
   switch (expr.kind) {
@@ -264,7 +319,7 @@ function getInnerTypeHintDe(expr: ExprNode, context?: ExprTypeContext): string |
         : getTypeHintDe(expr.arg, "number", context);
     case "binary": {
       const { op } = expr;
-      const opLabel = OP_LABEL_DE[op];
+      const opLabel = BINARY_OP_DE[op];
       switch (op) {
         case "and":
         case "or": {
@@ -307,7 +362,12 @@ function getInnerTypeHintDe(expr: ExprNode, context?: ExprTypeContext): string |
         case "+": {
           const leftType = inferExprType(expr.left, context);
           const rightType = inferExprType(expr.right, context);
-          if (leftType === "boolean" || rightType === "boolean") {
+          // Matches `vm.ts`: string + anything joins via `toDisplayString`; reject boolean only for non-string `+`.
+          if (
+            leftType !== "string" &&
+            rightType !== "string" &&
+            (leftType === "boolean" || rightType === "boolean")
+          ) {
             return "Für „+“ kannst du keine Ja/Nein-Frage verwenden.";
           }
           return (

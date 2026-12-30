@@ -1,4 +1,5 @@
 import { h, render, type ComponentChild } from "preact";
+import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BLOCKS_SCHEMA_VERSION, type BlockProgramDocument, type ExprNode } from "./ast.js";
@@ -384,6 +385,181 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       expect(varBtn("fertig").disabled).toBe(true);
       expect(view.root.text).toContain("gesperrt");
     });
+
+    it("hides Variable in OperandEditor when all variables are type-incompatible", async () => {
+      const changes: ExprNode[] = [];
+      const view = mount(ExprBuilder, {
+        expr: { kind: "binary", op: "+", left: { kind: "number", value: 1 }, right: { kind: "number", value: 2 } },
+        expected: "number",
+        mode: "turtle",
+        variables: ["name", "fertig"],
+        variableTypes: { name: "string", fertig: "boolean" },
+        allowVariables: true,
+        onChange: (next) => changes.push(next),
+      });
+      await view.rerender();
+
+      const leftKindSelect = view.selects()[0]!;
+      expect(leftKindSelect.text).not.toContain("Variable");
+      // Even a programmatic switchKind("var") must never inject an incompatible variable
+      await act(() => leftKindSelect.listeners.get("change")!({ currentTarget: { value: "var" } }));
+      expect(changes).toEqual([]);
+    });
+
+    it("falls back to read-only 'custom' in OperandEditor when a nested operator group is disallowed", async () => {
+      // (a + 1) < 5 under allowedOperators: ["<", ">"] (arithmetic disallowed)
+      const cmpWithArith: ExprNode = {
+        kind: "binary",
+        op: "<",
+        left: { kind: "binary", op: "+", left: { kind: "var", name: "a" }, right: { kind: "number", value: 1 } },
+        right: { kind: "number", value: 5 },
+      };
+      const viewArith = mount(ExprBuilder, {
+        expr: cmpWithArith,
+        expected: "boolean",
+        mode: "turtle",
+        variables: ["a"],
+        allowVariables: true,
+        allowedOperators: ["<", ">"],
+        onChange: () => {},
+      });
+      await viewArith.rerender();
+
+      const leftSelect = viewArith.selects()[0]!;
+      expect(leftSelect.value).toBe("custom");
+      expect(leftSelect.text).toContain("Aktuell: a + 1");
+      expect(
+        viewArith.nodes().some(
+          (n) => n.attributes.get("class") === "oide-blk-expr-ops" && n.childNodes.length === 0,
+        ),
+      ).toBe(false);
+
+      // (not x) and y under allowedOperators: ["and"] (not disallowed)
+      const logicWithNot: ExprNode = {
+        kind: "binary",
+        op: "and",
+        left: { kind: "unary", op: "not", arg: { kind: "var", name: "x" } },
+        right: { kind: "var", name: "y" },
+      };
+      const viewNot = mount(ExprBuilder, {
+        expr: logicWithNot,
+        expected: "boolean",
+        mode: "grid",
+        variables: ["x", "y"],
+        allowVariables: true,
+        allowedOperators: ["and"],
+        onChange: () => {},
+      });
+      await viewNot.rerender();
+      const notLeftSelect = viewNot.selects()[0]!;
+      expect(notLeftSelect.value).toBe("custom");
+      expect(notLeftSelect.text).toContain("Aktuell: nicht x");
+      expect(viewNot.nodes().some((n) => n.attributes.get("class") === "oide-blk-operand--nested")).toBe(
+        false,
+      );
+    });
+
+    it("supports 2-level und/oder nesting and guards against wrapping incompatible variables", async () => {
+      const changes: ExprNode[] = [];
+      const nestedLogic: ExprNode = {
+        kind: "binary",
+        op: "or",
+        left: {
+          kind: "binary",
+          op: "and",
+          left: { kind: "var", name: "a" },
+          right: { kind: "var", name: "b" },
+        },
+        right: { kind: "var", name: "c" },
+      };
+      const view = mount(ExprBuilder, {
+        expr: nestedLogic,
+        expected: "boolean",
+        mode: "grid",
+        variables: ["a", "b", "c"],
+        allowVariables: true,
+        onChange: (next) => changes.push(next),
+      });
+      await view.rerender();
+
+      const leftKindSelect = view.selects()[0]!;
+      expect(leftKindSelect.value).toBe("logic");
+      expect(leftKindSelect.text).toContain("und / oder (Ebene 2)");
+
+      // Inner nested logic card switches 'and' -> 'or' and caps children to leaves only
+      const nestedCard = view
+        .nodes()
+        .find((n) => n.attributes.get("class") === "oide-blk-operand--nested")!;
+      expect(nestedCard.text).not.toContain("Ebene 2");
+      const innerOrBtn = nestedCard.descendants.find(
+        (n) => n.localName === "button" && n.attributes.get("aria-label") === "Oder",
+      )!;
+      await act(() => innerOrBtn.listeners.get("click")!({}));
+      expect(changes.at(-1)).toEqual({
+        ...nestedLogic,
+        left: { kind: "binary", op: "or", left: { kind: "var", name: "a" }, right: { kind: "var", name: "b" } },
+      });
+
+      // Switching to 'und / oder' on a numeric variable must NOT wrap that numeric variable
+      const logicGuardChanges: ExprNode[] = [];
+      const numVarLogic = mount(ExprBuilder, {
+        expr: { kind: "var", name: "laenge" },
+        expected: "boolean",
+        mode: "turtle",
+        variables: ["laenge"],
+        variableTypes: { laenge: "number" },
+        allowVariables: true,
+        onChange: (next) => logicGuardChanges.push(next),
+      });
+      await numVarLogic.rerender();
+      const logicModeBtn = numVarLogic.buttons().find((b) => b.text === "und / oder")!;
+      await act(() => logicModeBtn.listeners.get("click")!({}));
+      expect(logicGuardChanges.at(-1)).toEqual({
+        kind: "binary",
+        op: "and",
+        left: { kind: "boolean", value: true },
+        right: { kind: "boolean", value: true },
+      });
+
+      // Switching a string operand in 'any' to 'Rechnung (Ebene 2)' must NOT wrap the string
+      const arithGuardChanges: ExprNode[] = [];
+      const strOperand = mount(ExprBuilder, {
+        expr: { kind: "binary", op: "==", left: { kind: "string", value: "hi" }, right: { kind: "number", value: 0 } },
+        expected: "any",
+        mode: "turtle",
+        variables: [],
+        allowVariables: true,
+        onChange: (next) => arithGuardChanges.push(next),
+      });
+      await strOperand.rerender();
+      await act(() =>
+        strOperand.selects()[0]!.listeners.get("change")!({ currentTarget: { value: "arith" } }),
+      );
+      expect(arithGuardChanges.at(-1)).toEqual({
+        kind: "binary",
+        op: "==",
+        left: { kind: "binary", op: "+", left: { kind: "number", value: 0 }, right: { kind: "number", value: 1 } },
+        right: { kind: "number", value: 0 },
+      });
+    });
+
+    it("accepts Text + boolean sensor in concat without a spurious type error", async () => {
+      const view = mount(ExprBuilder, {
+        expr: {
+          kind: "binary",
+          op: "+",
+          left: { kind: "string", value: "Ziel: " },
+          right: { kind: "sensor", sensor: "grid_on_goal" },
+        },
+        expected: "string",
+        mode: "grid",
+        variables: [],
+        allowVariables: true,
+        onChange: () => {},
+      });
+      await view.rerender();
+      expect(view.nodes().some((n) => n.attributes.get("role") === "status")).toBe(false);
+    });
   });
 
   describe("BlockTreeView variable selector & allowVariables policy", () => {
@@ -524,6 +700,98 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
         left: { kind: "var", name: "x" },
         right: { kind: "number", value: 0 },
       });
+    });
+
+    it("keeps set_var (expected='any') popover open across Zahl -> Text -> Rechnung -> Vergleich -> wahr -> nicht wahr and fires onLeft only on close", async () => {
+      let currentExpr: ExprNode = { kind: "number", value: 20 };
+      let leftCount = 0;
+
+      function StatefulAnyHost({ initial }: { readonly initial: ExprNode }) {
+        const [expr, setExpr] = useState<ExprNode>(initial);
+        currentExpr = expr;
+        return h(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Wert für x",
+            expected: "any",
+            expr,
+            apply: (value) => ({ id: "s1", kind: "set_var", name: "x", value }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["x"],
+          allowVariables: true,
+          onChange: (next) => setExpr(next),
+          onLeft: () => {
+            leftCount += 1;
+          },
+        });
+      }
+
+      const view = mount(StatefulAnyHost, { initial: { kind: "number", value: 20 } });
+      await view.rerender();
+      const dialog = () => view.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+      // Open number popover -> switch to builder
+      await act(() =>
+        view.inputs()[0]!.listeners.get("click")!({ currentTarget: { select: () => {} } }),
+      );
+      expect(dialog()).toBeDefined();
+      const toggle = view
+        .buttons()
+        .find((b) => b.attributes.get("aria-label") === "Variable, Text, Sensor oder Rechnung wählen")!;
+      await act(() => toggle.listeners.get("click")!({}));
+      expect(dialog()).toBeDefined();
+      expect(leftCount).toBe(0);
+
+      // 1. Zahl -> Text
+      await act(() => view.buttons().find((b) => b.text === "Text")!.listeners.get("click")!({}));
+      expect(currentExpr).toEqual({ kind: "string", value: "" });
+      expect(dialog()).toBeDefined();
+      expect(leftCount).toBe(0);
+
+      // 2. Text -> Rechnung
+      await act(() => view.buttons().find((b) => b.text === "Rechnung")!.listeners.get("click")!({}));
+      expect(currentExpr.kind).toBe("binary");
+      expect(dialog()).toBeDefined();
+      expect(leftCount).toBe(0);
+
+      // 3. Rechnung -> Vergleich
+      await act(() => view.buttons().find((b) => b.text === "Vergleich")!.listeners.get("click")!({}));
+      expect(currentExpr).toMatchObject({ kind: "binary", op: "==" });
+      expect(dialog()).toBeDefined();
+      expect(leftCount).toBe(0);
+
+      // 4. Vergleich -> Wert -> Ja / Nein (wahr)
+      await act(() => view.buttons().find((b) => b.text === "Wert")!.listeners.get("click")!({}));
+      await act(() => view.buttons().find((b) => b.text === "Ja / Nein")!.listeners.get("click")!({}));
+      expect(currentExpr).toEqual({ kind: "boolean", value: true });
+      expect(dialog()).toBeDefined();
+      expect(leftCount).toBe(0);
+
+      // 5. wahr -> nicht wahr
+      await act(() =>
+        view.buttons().find((b) => b.text === "nicht (umkehren)")!.listeners.get("click")!({}),
+      );
+      expect(currentExpr).toEqual({ kind: "unary", op: "not", arg: { kind: "boolean", value: true } });
+      expect(dialog()).toBeDefined();
+      expect(leftCount).toBe(0);
+      // Trigger renders hexagon shape for `not true`
+      const shapeNode = view.nodes().find((n) => n.attributes.get("class") === "oide-blk-value");
+      expect(shapeNode?.attributes.get("data-shape")).toBe("hexagon");
+
+      // Closing via Fertig fires onLeft exactly once
+      await act(() => view.buttons().find((b) => b.text === "Fertig")!.listeners.get("click")!({}));
+      expect(dialog()).toBeUndefined();
+      expect(leftCount).toBe(1);
+
+      // Re-opening `not true` opens directly in AnySlot with `nicht (umkehren)` pressed
+      const triggerBtn = view.buttons().find((b) => b.attributes.has("data-slot-trigger"))!;
+      await act(() => triggerBtn.listeners.get("click")!({}));
+      expect(dialog()).toBeDefined();
+      const notToggle = view.buttons().find((b) => b.text === "nicht (umkehren)")!;
+      expect(notToggle.attributes.get("aria-pressed")).toBe("true");
     });
   });
 });
