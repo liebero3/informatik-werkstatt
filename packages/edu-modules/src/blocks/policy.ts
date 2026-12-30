@@ -245,7 +245,7 @@ const VALID_PROCEDURE_MODES: ReadonlySet<string> = new Set(["none", "simple", "p
 const MAX_POLICY_BLOCKS = 512;
 
 export function getBlockKindLabelDe(kind: string): string {
-  return BLOCK_KIND_LABELS_DE[kind] ?? kind;
+  return Object.hasOwn(BLOCK_KIND_LABELS_DE, kind) ? BLOCK_KIND_LABELS_DE[kind]! : kind;
 }
 
 export function isKnownToolboxProfile(value: unknown): value is BlocksToolboxProfile {
@@ -515,7 +515,14 @@ export function isBlocksPolicyActive(policy?: BlocksPolicyConfig | null): boolea
     isKnownToolboxProfile(policy.toolboxProfile) &&
     policy.toolboxProfile !== "full";
   const hasQuotas =
-    policy.blockQuotas !== undefined && Object.keys(policy.blockQuotas).length > 0;
+    policy.blockQuotas !== undefined &&
+    Object.entries(policy.blockQuotas).some(
+      ([kind, limit]) =>
+        isKnownBlockKind(kind) &&
+        typeof limit === "number" &&
+        Number.isInteger(limit) &&
+        limit >= 0,
+    );
   return (
     hasRestrictedProfile ||
     policy.maxBlocks !== undefined ||
@@ -554,10 +561,15 @@ export function resolveBlocksPolicy(policy?: BlocksPolicyConfig | null): Resolve
     policy?.allowedOperators !== undefined ? policy.allowedOperators : base.allowedOperators,
   );
 
-  const blockQuotas: Record<string, number> = {};
+  const blockQuotas: Record<string, number> = Object.create(null) as Record<string, number>;
   if (policy?.blockQuotas !== undefined) {
     for (const [kind, limit] of Object.entries(policy.blockQuotas)) {
-      if (typeof limit === "number" && Number.isInteger(limit) && limit >= 0) {
+      if (
+        isKnownBlockKind(kind) &&
+        typeof limit === "number" &&
+        Number.isInteger(limit) &&
+        limit >= 0
+      ) {
         blockQuotas[kind] = limit;
       }
     }
@@ -605,7 +617,7 @@ function getPolicyChildLists(block: BlockNode): readonly (readonly BlockNode[])[
 
 function collectSubtreeCounts(block: BlockNode, counts: Record<string, number>): number {
   let total = 1;
-  counts[block.kind] = (counts[block.kind] ?? 0) + 1;
+  counts[block.kind] = (Object.hasOwn(counts, block.kind) ? counts[block.kind]! : 0) + 1;
   for (const blocks of getPolicyChildLists(block)) {
     for (const child of blocks) {
       total += collectSubtreeCounts(child, counts);
@@ -616,7 +628,7 @@ function collectSubtreeCounts(block: BlockNode, counts: Record<string, number>):
 
 /** Counts every block in the document (including nested branches across all fibers). */
 export function countBlocksInDoc(doc: BlockProgramDocument): BlockCounts {
-  const byKind: Record<string, number> = {};
+  const byKind: Record<string, number> = Object.create(null) as Record<string, number>;
   let total = 0;
   for (const stack of getBlockStacks(doc)) {
     for (const block of stack.blocks) {
@@ -710,7 +722,9 @@ function checkExprPolicy(
       return;
     case "unary":
       if (!resolved.allowedOperators.has(expr.op)) {
-        const label = OPERATOR_LABELS_DE[expr.op] ?? expr.op;
+        const label = Object.hasOwn(OPERATOR_LABELS_DE, expr.op)
+          ? OPERATOR_LABELS_DE[expr.op]!
+          : expr.op;
         violations.push({
           code: "disallowed_operator",
           blockId,
@@ -722,7 +736,9 @@ function checkExprPolicy(
       return;
     case "binary":
       if (!resolved.allowedOperators.has(expr.op)) {
-        const label = OPERATOR_LABELS_DE[expr.op] ?? expr.op;
+        const label = Object.hasOwn(OPERATOR_LABELS_DE, expr.op)
+          ? OPERATOR_LABELS_DE[expr.op]!
+          : expr.op;
         violations.push({
           code: "disallowed_operator",
           blockId,
@@ -818,7 +834,10 @@ export function evaluateBlocksPolicy(
 
   const remainingQuotas: Record<string, number> = {};
   for (const [kind, limit] of Object.entries(resolved.blockQuotas)) {
-    const used = countsByKind[kind] ?? 0;
+    if (!isKnownBlockKind(kind)) {
+      continue;
+    }
+    const used = Object.hasOwn(countsByKind, kind) ? countsByKind[kind]! : 0;
     remainingQuotas[kind] = Math.max(0, limit - used);
     if (used > limit) {
       violations.push({
@@ -929,7 +948,7 @@ export function filterPaletteItemsByPolicy(
       continue;
     }
 
-    const used = byKind[kind] ?? 0;
+    const used = Object.hasOwn(byKind, kind) ? byKind[kind]! : 0;
     const remainingQuota =
       !unlockActive && quotaLimit !== null ? Math.max(0, quotaLimit - used) : null;
     const isQuotaExhausted = remainingQuota !== null && remainingQuota <= 0;
@@ -978,7 +997,7 @@ export function canInsertBlockUnderPolicy(
   }
 
   const current = countBlocksInDoc(doc);
-  const addedCounts: Record<string, number> = {};
+  const addedCounts: Record<string, number> = Object.create(null) as Record<string, number>;
   const addedTotal = collectSubtreeCounts(block, addedCounts);
 
   if (resolved.maxBlocks !== null && current.total + addedTotal > resolved.maxBlocks) {
@@ -1000,7 +1019,7 @@ export function canInsertBlockUnderPolicy(
   for (const [kind, added] of Object.entries(addedCounts)) {
     if (Object.hasOwn(resolved.blockQuotas, kind)) {
       const limit = resolved.blockQuotas[kind]!;
-      const nextCount = (current.byKind[kind] ?? 0) + added;
+      const nextCount = (Object.hasOwn(current.byKind, kind) ? current.byKind[kind]! : 0) + added;
       if (nextCount > limit) {
         return {
           allowed: false,

@@ -817,6 +817,10 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
   }
 
   const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+  // Never expose stdout when running against a server-side hidden gridMap:
+  // otherwise `say(grid_front_clear)` / `say(grid_on_goal)` would leak the hidden layout.
+  const stdoutField =
+    hidden && request.gridMap !== undefined ? {} : { stdout: run.stdout.join("\n") };
   if (rawTests.length === 1) {
     return {
       ...resultWithoutTests("blocks", {
@@ -824,7 +828,7 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
         diagnostics: execPassed ? [] : [{ severity: "error", message: execMessage }],
         durationMs,
       }),
-      stdout: run.stdout.join("\n"),
+      ...stdoutField,
     };
   }
 
@@ -842,7 +846,7 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     passedTests,
     failedTests,
     tests,
-    stdout: run.stdout.join("\n"),
+    ...stdoutField,
     durationMs,
   };
 }

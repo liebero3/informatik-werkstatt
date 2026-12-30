@@ -851,7 +851,8 @@ while name != "Uhu0":
     expect(hiddenTests).toHaveLength(2);
     expect(hiddenTests.some((t) => !t.passed)).toBe(true);
     expect(JSON.stringify(hiddenFail)).not.toContain("Kontingent");
-    expect(JSON.stringify(hiddenFail)).not.toContain("Gehe vorwärts");
+    expect(JSON.stringify(hiddenFail)).not.toContain("Gehe vor");
+    expect(JSON.stringify(hiddenFail)).not.toContain("turtle_forward");
 
     // 2. Looser hiddenBlocksPolicy never weakens stricter visible blocksPolicy
     const visibleFail = await grader.grade({
@@ -1345,6 +1346,58 @@ describe("3. HTTP Grading Route (POST /api/v2/workspaces/:wsId/grade)", () => {
       payload: {},
     });
     expect(validCsrf.statusCode).toBe(200);
+  });
+
+  it("returns 400 when POST /workspaces/:wsId/grade receives an invalid blocksPolicy (unknown kinds or prototype keys)", async () => {
+    const { backend, dir } = createTestBackend();
+    cleanupDirs.push(dir);
+    openApps.push(backend);
+    await backend.app.ready();
+
+    const student = await devLogin(backend, "bad-policy-student", "student");
+    const wsRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/workspaces",
+      headers: {
+        host: "ide.school.test",
+        authorization: `Bearer ${student.accessToken}`,
+      },
+      payload: {
+        title: "Bad Policy Test",
+        moduleKind: "blocks",
+        files: [
+          {
+            path: "program.blocks.json",
+            content: JSON.stringify({
+              schema: "oide.blocks.v1",
+              mode: "turtle",
+              fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+            }),
+          },
+        ],
+      },
+    });
+    expect(wsRes.statusCode).toBe(201);
+    const wsId = (wsRes.json() as { id: string }).id;
+
+    for (const invalidPolicy of [
+      { blockQuotas: { toString: 0 } },
+      { blockQuotas: { constructor: 1 } },
+      { allowedBlocks: ["turtle_fly"] },
+      { allowedOperators: ["xor"] },
+      { toolboxProfile: "turtel-basic" },
+    ]) {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${wsId}/grade`,
+        headers: {
+          host: "ide.school.test",
+          authorization: `Bearer ${student.accessToken}`,
+        },
+        payload: { blocksPolicy: invalidPolicy },
+      });
+      expect(res.statusCode, JSON.stringify(invalidPolicy)).toBe(400);
+    }
   });
 
   it("returns 503 with Retry-After: 1 when all worker slots and the queue are full", async () => {

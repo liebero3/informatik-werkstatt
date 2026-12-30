@@ -13,6 +13,7 @@ import {
   canInsertBlockUnderPolicy,
   evaluateBlocksPolicy,
   filterPaletteItemsByPolicy,
+  getBlockKindLabelDe,
   isBlocksPolicyActive,
   isKnownToolboxProfile,
   isNotOperatorAllowed,
@@ -315,6 +316,26 @@ describe("Kl. 6 Blocks isomorphic policy engine (#152)", () => {
     ).toEqual({ maxBlocks: 6 });
     expect(normalizeBlocksPolicy({ allowedBlocks: [] })).toEqual({ allowedBlocks: [] });
     expect(normalizeBlocksPolicy({ allowedOperators: [] })).toEqual({ allowedOperators: [] });
+  });
+
+  it("handles prototype property names (toString, constructor) safely without NaN or function labels", () => {
+    expect(getBlockKindLabelDe("toString")).toBe("toString");
+    expect(getBlockKindLabelDe("constructor")).toBe("constructor");
+    expect(validateBlocksPolicyConfig({ blockQuotas: { toString: 0 } }).ok).toBe(false);
+    expect(validateBlocksPolicyConfig({ blockQuotas: { constructor: 1 } }).ok).toBe(false);
+    expect(isBlocksPolicyActive({ blockQuotas: { toString: 0 } })).toBe(false);
+
+    const doc = docOf("turtle", [
+      { id: "f1", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+    ]);
+    const evalRes = evaluateBlocksPolicy(doc, {
+      blockQuotas: { toString: 0, constructor: 0, turtle_forward: 2 },
+    });
+    expect(evalRes.passed).toBe(true);
+    expect(evalRes.remainingQuotas).toEqual({ turtle_forward: 1 });
+    expect(Object.hasOwn(evalRes.remainingQuotas, "toString")).toBe(false);
+    expect(Object.hasOwn(evalRes.remainingQuotas, "constructor")).toBe(false);
+    expect(Object.getPrototypeOf(evalRes.countsByKind)).toBeNull();
   });
 
   it("strictly validates blocksPolicy fail-closed (rejecting typos, bad types, unknown blocks/ops, no-op policies)", () => {

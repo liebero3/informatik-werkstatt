@@ -11,7 +11,10 @@ import {
   type Principal,
 } from "@oide/contracts";
 import type { AutomatonDocument } from "@oide/edu-modules/automata";
-import { isBlocksPolicyActive } from "@oide/edu-modules/blocks/core";
+import {
+  isBlocksPolicyActive,
+  validateBlocksPolicyConfig,
+} from "@oide/edu-modules/blocks/core";
 import { parseGridWorldV1 } from "@oide/stage/core";
 import {
   fileModeOf,
@@ -710,7 +713,17 @@ export function registerGraderRoutes(
 
       // Learners must not hold a worker slot longer than the server allows by default.
       const { timeoutMs: _timeoutMs, maxSteps: _maxSteps, ...learnerBody } = request.body ?? {};
-      const body = access.isStaff ? (request.body ?? {}) : learnerBody;
+      let body = access.isStaff ? (request.body ?? {}) : learnerBody;
+      if (body.blocksPolicy !== undefined) {
+        const validatedPolicy = validateBlocksPolicyConfig(body.blocksPolicy);
+        if (!validatedPolicy.ok) {
+          return reply.code(400).send({
+            code: "invalid_blocks_policy",
+            message: validatedPolicy.reasonDe,
+          });
+        }
+        body = { ...body, blocksPolicy: validatedPolicy.policy };
+      }
       const built = buildGradeRequest(ws.kind, files, body, assignmentBlocksPolicy);
       if (!built.ok) {
         return built.problem === "hidden_tests_invalid"

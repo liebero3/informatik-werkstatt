@@ -1662,7 +1662,45 @@ describe("Read-only files and hidden tests of assignments (#186)", () => {
       expect(hiddenTests).toHaveLength(2);
       expect(hiddenTests.filter((t) => !t.passed)).toHaveLength(1);
       expect(JSON.stringify(res)).not.toContain("Kontingent");
-      expect(JSON.stringify(res)).not.toContain("Gehe vorwärts");
+      expect(JSON.stringify(res)).not.toContain("Gehe vor");
+      expect(JSON.stringify(res)).not.toContain("turtle_forward");
+    });
+
+    it("omits stdout when grading against a hidden server gridMap so sensors cannot probe the layout", async () => {
+      const probingProgram = JSON.stringify({
+        schema: "oide.blocks.v1",
+        mode: "grid",
+        gridMap: maze(1),
+        fibers: [
+          {
+            id: "main",
+            trigger: "on_start",
+            blocks: [
+              { id: "s1", kind: "say", text: { kind: "sensor", sensor: "grid_front_clear" } },
+              { id: "m1", kind: "grid_move" },
+              { id: "s2", kind: "say", text: { kind: "sensor", sensor: "grid_on_goal" } },
+            ],
+          },
+        ],
+      });
+
+      const id = await create(
+        [
+          { path: "p.blocks.json", content: probingProgram },
+          {
+            path: "hidden-map.json",
+            content: JSON.stringify({ gridMap: maze(2), gridGoalRequired: true }),
+            mode: "hidden",
+          },
+        ],
+        { moduleKind: "blocks", slug: "kl6-blocks/grid-no-stdout-leak" },
+      );
+
+      const ws = await open(student, id);
+      const res = await grade(student, ws.id);
+      expect(res.passed).toBe(false);
+      expect(res).not.toHaveProperty("stdout");
+      expect(JSON.stringify(res)).not.toContain('"stdout"');
     });
 
     it.each([
