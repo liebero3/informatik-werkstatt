@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import type { ThemeId, UiProfileId } from "@oide/contracts";
 import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import type { SourceLocation } from "@oide/java-engine/bytecode";
+import type { JavaDatabasePort } from "@oide/java-engine/compiler";
 import type { Diagnostic, QuickFix } from "@oide/java-engine/contracts";
 import type { PointerIncident } from "@oide/java-engine/inspector";
 import { applyQuickFixToSource } from "@oide/java-engine/lsp";
@@ -72,6 +73,7 @@ import { JavaDatabasePanel } from "./JavaDatabasePanel.js";
 import {
   buildDefaultTestSqlForSchema,
   extractDatabaseFromProjectFiles,
+  JavaDbInspectScheduler,
   resolveEffectiveJavaDatabase,
   shouldShowJavaDatabaseTab,
   toWorkerJavaDatabaseConfig,
@@ -80,6 +82,7 @@ import {
 import {
   buildJavaWatchTimeline,
   continueJavaDebugSession,
+  disposeJavaDebugSession,
   extractSourcePreviewLines,
   formatJavaFileName,
   getJavaDebugStagePackets,
@@ -654,6 +657,10 @@ export function JavaWorkspaceView({
           }`,
     [effectiveDatabase],
   );
+  const effectiveDatabaseSeedKeyRef = useRef(effectiveDatabaseSeedKey);
+  effectiveDatabaseSeedKeyRef.current = effectiveDatabaseSeedKey;
+  const effectiveDefaultTestSqlRef = useRef(effectiveDatabase?.defaultTestSql);
+  effectiveDefaultTestSqlRef.current = effectiveDatabase?.defaultTestSql;
   const showFileTabs =
     (projectFiles !== undefined && projectFiles.length > 0) || onCreateFile !== undefined;
   const fileBarActions = useMemo(
@@ -948,6 +955,7 @@ export function JavaWorkspaceView({
   }, [awaitingInput, isRunning, readOnly]);
 
   const clearDebugSession = useCallback(() => {
+    disposeJavaDebugSession(debugSessionRef.current);
     debugSessionRef.current = null;
     setDebugStep(null);
     setDebugStepRev((r) => r + 1);
@@ -966,6 +974,48 @@ export function JavaWorkspaceView({
       setDebugNotice(PROGRAM_CHANGED_NOTICE_DE);
     }
   }, [activeFileUri, clearDebugSession, extraFiles, value]);
+
+  const dbInspectSchedulerRef = useRef<JavaDbInspectScheduler | null>(null);
+  if (dbInspectSchedulerRef.current === null) {
+    dbInspectSchedulerRef.current = new JavaDbInspectScheduler({
+      onInspect: (_seedKey, dbCfg) => {
+        const client = execClientRef.current;
+        if (!client) {
+          return;
+        }
+        const reqSeq = ++dbRequestSeqRef.current;
+        const defaultSql = effectiveDefaultTestSqlRef.current;
+        setDbBusy(true);
+        setDbError(null);
+        setDbStatements([]);
+        setDbQueryResult(null);
+        if (defaultSql !== undefined) {
+          setDbTestSql(defaultSql);
+        }
+
+        void client.inspectDatabase(dbCfg).then((outcome) => {
+          if (dbRequestSeqRef.current !== reqSeq) {
+            return;
+          }
+          setDbBusy(false);
+          if (outcome.status === "cancelled") {
+            dbInspectSchedulerRef.current?.invalidate();
+            return;
+          }
+          if (outcome.status === "error") {
+            setDbError(outcome.message);
+            return;
+          }
+          setDbSnapshot(outcome.value);
+          setDbTestSql((cur) =>
+            cur.trim().length > 0
+              ? cur
+              : (defaultSql ?? buildDefaultTestSqlForSchema(outcome.value.schema)),
+          );
+        });
+      },
+    });
+  }
 
   // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
   const projectFileIds = useMemo(
@@ -1000,6 +1050,7 @@ export function JavaWorkspaceView({
     setStageCompareMode("current");
     setLastRunStdin("");
     dbRequestSeqRef.current += 1;
+    dbInspectSchedulerRef.current?.reset();
     setSqlModeEnabled(false);
     setActiveExampleDatabase(null);
     setDbSnapshot(null);
@@ -1011,9 +1062,13 @@ export function JavaWorkspaceView({
   }, [clearDebugSession, projectFileIds, sessionKey]);
 
   // Lazily inspect/load the live worker SQLite database whenever a Java + SQL DB becomes active (#163).
+  // Debounced while editing `.sql` files and paused while a Java run is active so typing never
+  // kills the worker per keystroke or interrupts an active execution.
   useEffect(() => {
+    const scheduler = dbInspectSchedulerRef.current;
     if (effectiveDatabaseSeedKey === null || workerDatabaseConfig === undefined) {
       dbRequestSeqRef.current += 1;
+      scheduler?.reset();
       setDbSnapshot(null);
       setDbStatements([]);
       setDbQueryResult(null);
@@ -1023,46 +1078,19 @@ export function JavaWorkspaceView({
       return;
     }
 
-    const client = execClientRef.current;
-    if (!client) {
-      return;
-    }
-    const reqSeq = ++dbRequestSeqRef.current;
-    const defaultSql = effectiveDatabase?.defaultTestSql;
-    setDbBusy(true);
-    setDbError(null);
-    setDbStatements([]);
-    setDbQueryResult(null);
-    if (defaultSql !== undefined) {
-      setDbTestSql(defaultSql);
-    }
-
-    void client.inspectDatabase(workerDatabaseConfig).then((outcome) => {
-      if (dbRequestSeqRef.current !== reqSeq) {
-        return;
-      }
-      setDbBusy(false);
-      if (outcome.status === "cancelled") {
-        return;
-      }
-      if (outcome.status === "error") {
-        setDbError(outcome.message);
-        return;
-      }
-      setDbSnapshot(outcome.value);
-      setDbTestSql((cur) =>
-        cur.trim().length > 0
-          ? cur
-          : (defaultSql ?? buildDefaultTestSqlForSchema(outcome.value.schema)),
-      );
-    });
-  }, [effectiveDatabase?.defaultTestSql, effectiveDatabaseSeedKey, workerDatabaseConfig]);
+    scheduler?.sync(effectiveDatabaseSeedKey, workerDatabaseConfig, isRunning);
+    return () => {
+      scheduler?.cancelPending();
+    };
+  }, [effectiveDatabaseSeedKey, isRunning, workerDatabaseConfig]);
 
   useEffect(() => {
     return () => {
       activeRunTokenRef.current += 1;
+      dbInspectSchedulerRef.current?.reset();
       execClientRef.current?.dispose();
       lspClientRef.current?.dispose();
+      disposeJavaDebugSession(debugSessionRef.current);
       debugSessionRef.current = null;
     };
   }, []);
@@ -1079,7 +1107,11 @@ export function JavaWorkspaceView({
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus("cancelled");
     const dbCfg = workerDatabaseConfigRef.current;
+    const stopSeedKey = effectiveDatabaseSeedKeyRef.current;
     if (dbCfg !== undefined && execClientRef.current !== null) {
+      if (stopSeedKey !== null) {
+        dbInspectSchedulerRef.current?.markSynced(stopSeedKey);
+      }
       const reqSeq = ++dbRequestSeqRef.current;
       setDbStatements([]);
       setDbQueryResult(null);
@@ -1091,6 +1123,8 @@ export function JavaWorkspaceView({
         setDbBusy(false);
         if (outcome.status === "ok") {
           setDbSnapshot(outcome.value);
+        } else if (outcome.status === "cancelled") {
+          dbInspectSchedulerRef.current?.invalidate();
         }
       });
     }
@@ -1146,8 +1180,10 @@ export function JavaWorkspaceView({
 
       if (mode === "debug") {
         // Cancel any background worker run before starting interactive source-line debug session.
-        activeRunTokenRef.current += 1;
+        const debugToken = ++activeRunTokenRef.current;
         execClientRef.current?.cancel();
+        disposeJavaDebugSession(debugSessionRef.current);
+        debugSessionRef.current = null;
         setIsRunning(false);
         setAwaitingInput(false);
         setInputPrompt("");
@@ -1156,45 +1192,92 @@ export function JavaWorkspaceView({
 
         const prefillLines = parseStdinPrefillLines(stdinPrefillText);
         setLastRunStdin(prefillLines.join("\n"));
-        const started = startJavaDebugSession({
-          source: sourceToRun,
-          uri: currentUri,
-          ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
-          compilationMode,
-          ...(prefillLines.length > 0 ? { stdinLines: prefillLines } : {}),
-          showVmDetails: showVmDetailsRef.current,
-          breakpoints: breakpointsRef.current,
-        });
 
-        setDiagnostics(started.diagnostics);
-        setDiagnosticsSource(sourceToRun);
-        setStdout(started.stdout);
-        setStderr(started.stderr);
-        setTrap(started.trap);
-        setTrapLocation(started.session?.steps[0]?.trapLocation ?? null);
-        setExitStatus(started.exitStatus);
-        setLastSteps(started.session?.steps[0]?.vmStepIndex ?? 0);
+        const applyStartedDebugSession = (
+          databasePort?: JavaDatabasePort,
+          onDispose?: () => void,
+        ) => {
+          const started = startJavaDebugSession({
+            source: sourceToRun,
+            uri: currentUri,
+            ...(currentExtras.length > 0 ? { extraFiles: currentExtras } : {}),
+            compilationMode,
+            ...(prefillLines.length > 0 ? { stdinLines: prefillLines } : {}),
+            showVmDetails: showVmDetailsRef.current,
+            breakpoints: breakpointsRef.current,
+            ...(databasePort !== undefined ? { databasePort } : {}),
+            ...(onDispose !== undefined ? { onDispose } : {}),
+          });
 
-        setStagePackets(started.hasStageOutput ? started.stagePackets : []);
-        setHasStageOutput(started.hasStageOutput);
+          setDiagnostics(started.diagnostics);
+          setDiagnosticsSource(sourceToRun);
+          setStdout(started.stdout);
+          setStderr(started.stderr);
+          setTrap(started.trap);
+          setTrapLocation(started.session?.steps[0]?.trapLocation ?? null);
+          setExitStatus(started.exitStatus);
+          setLastSteps(started.session?.steps[0]?.vmStepIndex ?? 0);
 
-        if (started.ok && started.session !== null) {
-          debugSessionRef.current = started.session;
-          const resolved = resolveJavaBreakpoints(started.session, breakpointsRef.current);
-          setBreakpoints(resolved.breakpoints);
-          const unreachable = resolved.unreachable[0];
-          setDebugNotice(
-            unreachable !== undefined ? unreachableBreakpointNoticeDe(unreachable) : null,
-          );
-          const initialStep = started.session.steps[0] ?? null;
-          setDebugStep(initialStep);
-          setDebugStepRev((r) => r + 1);
-          showDebugFile(initialStep);
-          requestPanelTab("timetravel");
-        } else {
-          clearDebugSession();
-          requestPanelTab("console");
+          setStagePackets(started.hasStageOutput ? started.stagePackets : []);
+          setHasStageOutput(started.hasStageOutput);
+
+          if (started.ok && started.session !== null) {
+            debugSessionRef.current = started.session;
+            const resolved = resolveJavaBreakpoints(started.session, breakpointsRef.current);
+            setBreakpoints(resolved.breakpoints);
+            const unreachable = resolved.unreachable[0];
+            setDebugNotice(
+              unreachable !== undefined ? unreachableBreakpointNoticeDe(unreachable) : null,
+            );
+            const initialStep = started.session.steps[0] ?? null;
+            setDebugStep(initialStep);
+            setDebugStepRev((r) => r + 1);
+            showDebugFile(initialStep);
+            requestPanelTab("timetravel");
+          } else {
+            clearDebugSession();
+            requestPanelTab("console");
+          }
+        };
+
+        const dbCfg = workerDatabaseConfigRef.current;
+        if (dbCfg === undefined) {
+          applyStartedDebugSession();
+          return;
         }
+
+        // Lazily load an isolated BrowserSqliteSession copy ONLY when stepping through a
+        // Java+SQL program so `ide.html` and the main Java chunk stay below bundle budgets.
+        setDbBusy(true);
+        void import("../workers/browser-sqlite.js")
+          .then(({ BrowserSqliteSession }) =>
+            BrowserSqliteSession.create({
+              ...(dbCfg.schemaSql !== undefined ? { schemaSql: dbCfg.schemaSql } : {}),
+              seedSql: dbCfg.seedSql,
+              ...(dbCfg.readOnly !== undefined ? { readOnlyAfterSeed: dbCfg.readOnly } : {}),
+            }),
+          )
+          .then((debugDbSession) => {
+            setDbBusy(false);
+            if (activeRunTokenRef.current !== debugToken || latestValueRef.current !== sourceToRun) {
+              debugDbSession.dispose();
+              return;
+            }
+            applyStartedDebugSession(
+              debugDbSession.createJavaDatabasePort({ closeUnderlyingOnPortClose: false }),
+              () => debugDbSession.dispose(),
+            );
+          })
+          .catch((err: unknown) => {
+            setDbBusy(false);
+            if (activeRunTokenRef.current !== debugToken) {
+              return;
+            }
+            setStderr(err instanceof Error ? err.message : String(err));
+            setExitStatus("trap");
+            clearDebugSession();
+            requestPanelTab("console");
+          });
         return;
       }
 
@@ -1207,9 +1290,10 @@ export function JavaWorkspaceView({
           : parseStdinPrefillLines(stdinPrefillText);
       const effectiveInteractive =
         stdinOptions !== undefined ? stdinOptions.interactiveInput : true;
+      const isStdinReplay = stdinOptions !== undefined;
       setLastRunStdin(effectiveStdinLines.join("\n"));
 
-      if (stdinOptions === undefined) {
+      if (!isStdinReplay) {
         setStdinHistoryLines(effectiveStdinLines);
         setStdinPrefillCount(effectiveStdinLines.length);
         setStdinCheckpoints([]);
@@ -1220,8 +1304,10 @@ export function JavaWorkspaceView({
       setInputPrompt("");
 
       const runToken = ++activeRunTokenRef.current;
+      dbInspectSchedulerRef.current?.cancelPending();
       setIsRunning(true);
       const dbCfg = workerDatabaseConfigRef.current;
+      const runSeedKey = effectiveDatabaseSeedKeyRef.current;
 
       void client
         .run({
@@ -1231,6 +1317,7 @@ export function JavaWorkspaceView({
           compilationMode,
           stdinLines: effectiveStdinLines,
           interactiveInput: effectiveInteractive,
+          ...(isStdinReplay ? { stdinReplay: true } : {}),
           ...(runLimitsRef.current !== undefined ? { limits: runLimitsRef.current } : {}),
           ...(dbCfg !== undefined ? { database: dbCfg } : {}),
         })
@@ -1277,6 +1364,9 @@ export function JavaWorkspaceView({
           setStagePackets(res.hasStageOutput ? res.stagePackets : []);
           setHasStageOutput(res.hasStageOutput);
           if (res.databaseSnapshot !== undefined) {
+            if (runSeedKey !== null) {
+              dbInspectSchedulerRef.current?.markSynced(runSeedKey);
+            }
             setDbSnapshot(res.databaseSnapshot);
             setDbError(null);
           }
@@ -1331,6 +1421,7 @@ export function JavaWorkspaceView({
     const compilationMode =
       currentExtras.length > 0 ? "standard" : detectJavaCompilationMode(sourceToRun);
     const runToken = ++activeRunTokenRef.current;
+    dbInspectSchedulerRef.current?.cancelPending();
     setIsRunning(true);
     setAwaitingInput(false);
     setInputPrompt("");

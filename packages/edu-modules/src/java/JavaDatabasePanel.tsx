@@ -507,6 +507,11 @@ export function JavaDatabasePanel({
                     {queryResult.truncated
                       ? ` (erste ${queryResult.rows.length} angezeigt)`
                       : ""}
+                    {queryResult.changes !== undefined && queryResult.dml === true
+                      ? ` · ${queryResult.changes} ${
+                          queryResult.changes === 1 ? "Zeile" : "Zeilen"
+                        } geändert`
+                      : ""}
                   </div>
                   {queryResult.rows.length === 0 ? (
                     <div

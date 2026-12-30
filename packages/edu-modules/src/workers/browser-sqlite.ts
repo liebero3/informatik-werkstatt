@@ -61,18 +61,32 @@ const READ_ONLY_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
   "WITH",
 ]);
 
-const DML_KEYWORDS: ReadonlySet<string> = new Set([
+const PURE_DML_KEYWORDS: ReadonlySet<string> = new Set([
   "INSERT",
   "UPDATE",
   "DELETE",
   "REPLACE",
-  "WITH",
 ]);
 
 const DDL_KEYWORDS: ReadonlySet<string> = new Set([
   "CREATE",
   "ALTER",
   "DROP",
+]);
+
+const READ_ONLY_FORBIDDEN_KEYWORDS: ReadonlySet<string> = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "REPLACE",
+  "CREATE",
+  "ALTER",
+  "DROP",
+  "ATTACH",
+  "DETACH",
+  "PRAGMA",
+  "VACUUM",
+  "REINDEX",
 ]);
 
 const BLOCKED_SQLITE_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -169,7 +183,14 @@ function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): 
 export function validateBrowserSqlStatement(
   sql: string,
   readOnly: boolean,
-): { readonly ok: true; readonly leading: string | null } | { readonly ok: false; readonly errorMessage: string } {
+):
+  | {
+      readonly ok: true;
+      readonly leading: string | null;
+      readonly hasDml: boolean;
+      readonly hasDdl: boolean;
+    }
+  | { readonly ok: false; readonly errorMessage: string } {
   if (sql.length > MAX_SQL_LENGTH_BYTES) {
     return {
       ok: false,
@@ -187,16 +208,23 @@ export function validateBrowserSqlStatement(
     };
   }
 
-  // Block recursive CTEs (WITH RECURSIVE) to prevent browser infinite loops.
-  if (
-    leading === "WITH" &&
-    tokens.some((tok) => tok.kind === "word" && tok.upper === "RECURSIVE")
-  ) {
-    return {
-      ok: false,
-      errorMessage:
-        "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: RECURSIVE-Abfragen sind gesperrt.",
-    };
+  // Block recursive CTEs (`WITH RECURSIVE`) anywhere in the statement (including subqueries)
+  // to prevent infinite loops inside the worker.
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    const cur = tokens[i]!;
+    const next = tokens[i + 1]!;
+    if (
+      cur.kind === "word" &&
+      cur.upper === "WITH" &&
+      next.kind === "word" &&
+      next.upper === "RECURSIVE"
+    ) {
+      return {
+        ok: false,
+        errorMessage:
+          "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: RECURSIVE-Abfragen sind gesperrt.",
+      };
+    }
   }
 
   // Block dangerous SQLite built-in functions anywhere in the statement.
@@ -215,7 +243,11 @@ export function validateBrowserSqlStatement(
   }
 
   if (readOnly) {
-    if (leading === null || !READ_ONLY_LEADING_KEYWORDS.has(leading)) {
+    if (
+      leading === null ||
+      !READ_ONLY_LEADING_KEYWORDS.has(leading) ||
+      tokens.some((tok) => tok.kind === "word" && READ_ONLY_FORBIDDEN_KEYWORDS.has(tok.upper))
+    ) {
       return {
         ok: false,
         errorMessage:
@@ -224,7 +256,12 @@ export function validateBrowserSqlStatement(
     }
   }
 
-  return { ok: true, leading };
+  const hasDdl = leading !== null && DDL_KEYWORDS.has(leading);
+  const hasDml = tokens.some(
+    (tok) => tok.kind === "word" && PURE_DML_KEYWORDS.has(tok.upper),
+  );
+
+  return { ok: true, leading, hasDml, hasDdl };
 }
 
 function createSqlJsExecutor(db: SqlJsDatabase): SqlQueryExecutor {
@@ -276,6 +313,11 @@ export interface BrowserSqliteOptions {
   readonly seedSql?: string;
   readonly readOnlyAfterSeed?: boolean;
   readonly maxRows?: number;
+}
+
+export interface BrowserSqliteCheckpoint {
+  readonly bytes: Uint8Array;
+  readonly mutated: boolean;
 }
 
 export interface BrowserJavaPortOptions {
@@ -384,6 +426,33 @@ export class BrowserSqliteSession {
     this.mutated = false;
   }
 
+  /**
+   * Captures a lightweight in-memory checkpoint of the current live database state
+   * (used before interactive stdin replay runs so mutations before `nextLine()` are
+   * never duplicated when replaying from `main()`).
+   */
+  exportCheckpoint(): BrowserSqliteCheckpoint | null {
+    if (this.disposed || this.db === null || this.seedErrorMessage !== undefined) {
+      return null;
+    }
+    return {
+      bytes: this.db.export(),
+      mutated: this.mutated,
+    };
+  }
+
+  /** Restores a previously exported in-memory checkpoint onto this live session. */
+  restoreCheckpoint(checkpoint: BrowserSqliteCheckpoint): void {
+    if (this.disposed || this.seedErrorMessage !== undefined) {
+      return;
+    }
+    if (this.db !== null) {
+      this.db.close();
+    }
+    this.db = new this.SQL.Database(checkpoint.bytes);
+    this.mutated = checkpoint.mutated;
+  }
+
   /** Creates a fresh isolated session from the initial seed bytes (for JUnit PER_METHOD). */
   cloneInitial(): BrowserSqliteSession {
     if (this.initialSeedBytes === null) {
@@ -476,10 +545,7 @@ export class BrowserSqliteSession {
           if (columnNames.length === 0) {
             stmt.step();
             const changes = this.db.getRowsModified();
-            if (
-              (validation.leading !== null && DDL_KEYWORDS.has(validation.leading)) ||
-              (validation.leading !== null && DML_KEYWORDS.has(validation.leading) && changes > 0)
-            ) {
+            if (validation.hasDdl || (validation.hasDml && changes > 0)) {
               this.mutated = true;
             }
             record({ sql: singleSql, ok: true, rowCount: 0 });
@@ -505,6 +571,10 @@ export class BrowserSqliteSession {
               formattedRow[c] = formatCellValue(rawCell);
             }
             data.push(formattedRow);
+          }
+
+          if (validation.hasDml && (this.db.getRowsModified() > 0 || data.length > 0)) {
+            this.mutated = true;
           }
 
           const columnTypes = rawColumns.map((colVals) => inferColumnType(colVals));
@@ -624,15 +694,21 @@ export class BrowserSqliteSession {
         const columnNames = stmt.getColumnNames();
         if (columnNames.length === 0) {
           stmt.step();
+          // Clear any earlier SELECT result so e.g. `SELECT ...; INSERT ...;` reports the
+          // final DML/DDL confirmation instead of a stale pre-mutation table.
+          lastColumns = [];
+          lastRows = [];
+          lastRowCount = 0;
+          lastTruncated = false;
           hasNonQuery = true;
           const changes = this.db.getRowsModified();
-          if (validation.leading !== null && DML_KEYWORDS.has(validation.leading)) {
+          if (validation.hasDml) {
             hasDml = true;
             totalChanges += changes;
             if (changes > 0) {
               this.mutated = true;
             }
-          } else if (validation.leading !== null && DDL_KEYWORDS.has(validation.leading)) {
+          } else if (validation.hasDdl) {
             this.mutated = true;
           }
         } else {
@@ -647,6 +723,15 @@ export class BrowserSqliteSession {
                 formatted[c] = formatCellValue(rawRow[c] ?? null);
               }
               rows.push(formatted);
+            }
+          }
+          if (validation.hasDml) {
+            const changes = this.db.getRowsModified();
+            hasNonQuery = true;
+            hasDml = true;
+            totalChanges += changes > 0 ? changes : totalSeen;
+            if (changes > 0 || totalSeen > 0) {
+              this.mutated = true;
             }
           }
           lastColumns = columnNames;
@@ -765,35 +850,4 @@ export class BrowserSqliteSession {
       this.db = null;
     }
   }
-}
-
-/**
- * Convenience factory creating a standalone browser SQLite `JavaDatabasePort`
- * with full authorizer/safety checks and lifecycle `close()`.
- */
-export async function createBrowserSqliteJavaDatabasePort(
-  options: BrowserSqliteOptions = {},
-): Promise<JavaDatabasePort & {
-  readonly session: BrowserSqliteSession;
-  readonly captureSnapshot: () => JavaDatabaseSnapshot;
-  readonly executeInteractiveSql: (sql: string) => JavaDbQueryResult;
-  readonly reset: () => void;
-}> {
-  const session = await BrowserSqliteSession.create(options);
-  const port = session.createJavaDatabasePort({
-    ...(options.readOnlyAfterSeed !== undefined
-      ? { readOnlyAfterSeed: options.readOnlyAfterSeed }
-      : {}),
-    ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
-    closeUnderlyingOnPortClose: true,
-  });
-
-  return {
-    executeStatement: (sql) => port.executeStatement(sql),
-    close: () => port.close?.(),
-    session,
-    captureSnapshot: () => session.captureSnapshot(),
-    executeInteractiveSql: (sql) => session.executeInteractiveSql(sql),
-    reset: () => session.reset(),
-  };
 }

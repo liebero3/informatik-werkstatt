@@ -16,9 +16,9 @@ function asNonEmptyString(value: unknown): string | undefined {
 }
 
 /**
- * Reads optional database seed/schema configuration from an assignment's `config_json`.
- * Supports both top-level (`databaseSchemaSql` / `databaseSeedSql` / `databaseReadOnly`)
- * and nested `runtime.sql.{schemaSql, seedSql, readOnly}` conventions.
+ * Reads optional database seed/schema configuration from an assignment's `config_json`
+ * using the canonical top-level keys (`databaseSchemaSql`, `databaseSeedSql`,
+ * `databaseReadOnly`).
  */
 export function readAssignmentDatabaseConfig(
   configJson: string | null | undefined,
@@ -27,32 +27,13 @@ export function readAssignmentDatabaseConfig(
     return null;
   }
   const config = parseAssignmentConfig(configJson);
-  const runtime =
-    typeof config["runtime"] === "object" &&
-    config["runtime"] !== null &&
-    !Array.isArray(config["runtime"])
-      ? (config["runtime"] as Record<string, unknown>)
-      : undefined;
-  const runtimeSql =
-    runtime !== undefined &&
-    typeof runtime["sql"] === "object" &&
-    runtime["sql"] !== null &&
-    !Array.isArray(runtime["sql"])
-      ? (runtime["sql"] as Record<string, unknown>)
-      : undefined;
 
-  const schemaSql =
-    asNonEmptyString(config["databaseSchemaSql"]) ??
-    asNonEmptyString(runtimeSql?.["schemaSql"]);
-  const seedSql =
-    asNonEmptyString(config["databaseSeedSql"]) ??
-    asNonEmptyString(runtimeSql?.["seedSql"]);
+  const schemaSql = asNonEmptyString(config["databaseSchemaSql"]);
+  const seedSql = asNonEmptyString(config["databaseSeedSql"]);
   const readOnly =
     typeof config["databaseReadOnly"] === "boolean"
       ? config["databaseReadOnly"]
-      : typeof runtimeSql?.["readOnly"] === "boolean"
-        ? runtimeSql["readOnly"]
-        : undefined;
+      : undefined;
 
   if (schemaSql === undefined && seedSql === undefined) {
     return null;
@@ -71,19 +52,37 @@ function fileBasenameLower(filePath: string): string {
   return slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
 }
 
+export interface ExtractJavaDatabaseSqlOptions {
+  /**
+   * When `true` (assignments with hidden tests or locked/protected files), only
+   * teacher-locked (`is_locked === 1`) `.sql` files are trusted so learner-editable
+   * `.sql` files can never tamper with the grading DB or trigger the SQLite worker.
+   */
+  readonly lockedOnly?: boolean;
+}
+
 /**
  * Extracts visible `.sql` files (`schema.sql`, `seed.sql`, or other `*.sql`) from a
- * Java workspace for live `DatabaseConnector` grading. Strictly skips hidden test files.
+ * Java workspace for live `DatabaseConnector` grading. Strictly skips hidden test files
+ * and, when `lockedOnly` is set, strictly skips learner-editable files.
  */
 export function extractJavaDatabaseSqlFromFiles(
   files: readonly {
     readonly path: string;
     readonly content_text: string;
     readonly is_hidden_test: number;
+    readonly is_locked?: number;
   }[],
+  options: ExtractJavaDatabaseSqlOptions = {},
 ): { readonly schemaSql?: string; readonly seedSql?: string } | null {
+  const lockedOnly = options.lockedOnly === true;
   const sqlFiles = files
-    .filter((f) => f.is_hidden_test === 0 && f.path.toLowerCase().endsWith(".sql"))
+    .filter(
+      (f) =>
+        f.is_hidden_test === 0 &&
+        (!lockedOnly || f.is_locked === 1) &&
+        f.path.toLowerCase().endsWith(".sql"),
+    )
     .sort((a, b) => a.path.localeCompare(b.path));
 
   if (sqlFiles.length === 0) {

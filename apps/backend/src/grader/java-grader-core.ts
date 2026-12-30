@@ -31,6 +31,12 @@ const RESERVED_JAVA_HARNESS_TYPES: ReadonlySet<string> = new Set([
   JUNIT_RUNNER_CLASS_NAME,
 ]);
 
+/** NRW database stdlib types that protected Java+SQL tests rely on. */
+const RESERVED_JAVA_DATABASE_TYPES: ReadonlySet<string> = new Set([
+  "DatabaseConnector",
+  "QueryResult",
+]);
+
 /** `Assertions` works with these; a class of the same name would decide what counts as equal. */
 const JAVA_TYPES_BEHIND_ASSERTIONS: ReadonlySet<string> = new Set([
   "Object",
@@ -121,6 +127,7 @@ export function gradeJavaCore(
       );
     }
   }
+  const hasDatabasePort = coreOptions.createDatabasePort !== undefined;
   const ownClassNames = extractDeclaredTypeNames(ownFiles);
   if (hiddenFiles.length > 0 || lockedFiles.length > 0) {
     for (const declared of ownClassNames) {
@@ -128,6 +135,13 @@ export function gradeJavaCore(
         return javaRejection(
           `Die Klasse '${declared}' gehört zu Java.`,
           `Die Klasse '${declared}' gibt es in Java schon, und die Tests brauchen sie. Gib deiner Klasse einen anderen Namen.`,
+          startedAt,
+        );
+      }
+      if (hasDatabasePort && RESERVED_JAVA_DATABASE_TYPES.has(declared)) {
+        return javaRejection(
+          `Unzulässige Klassendeklaration: '${declared}' gehört zur Datenbank-Bibliothek.`,
+          `Die Klasse '${declared}' wird für die Datenbanktests bereitgestellt und darf im Schülercode nicht neu deklariert werden.`,
           startedAt,
         );
       }
@@ -155,7 +169,6 @@ export function gradeJavaCore(
     }
   }
 
-  const hasDatabasePort = coreOptions.createDatabasePort !== undefined;
   const options: RunJUnitOptions = {
     ...(request.maxSteps !== undefined ? { stepBudget: request.maxSteps } : {}),
     ...(request.includeNrwStdlib !== undefined

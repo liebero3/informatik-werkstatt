@@ -1,12 +1,16 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   JAVA_STARTER_EXAMPLES,
   NRW_SCHULBIBLIOTHEK_SEED_SQL,
 } from "../java/examples.js";
 import {
-  BrowserSqliteSession,
-  createBrowserSqliteJavaDatabasePort,
-} from "./browser-sqlite.js";
+  continueJavaDebugSession,
+  disposeJavaDebugSession,
+  getJavaDebugStdout,
+  startJavaDebugSession,
+  stepJavaDebugBack,
+} from "../java/java-debugger.js";
+import { BrowserSqliteSession, type BrowserSqliteOptions } from "./browser-sqlite.js";
 import {
   disposeWorkerDatabaseSession,
   executeJavaRequestAsync,
@@ -19,6 +23,18 @@ import {
   type WorkerLike,
 } from "./protocol.js";
 import { JavaExecWorkerClient } from "./worker-client.js";
+
+async function openTestSession(options: BrowserSqliteOptions = {}) {
+  const session = await BrowserSqliteSession.create(options);
+  const port = session.createJavaDatabasePort({
+    ...(options.readOnlyAfterSeed !== undefined
+      ? { readOnlyAfterSeed: options.readOnlyAfterSeed }
+      : {}),
+    ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+    closeUnderlyingOnPortClose: true,
+  });
+  return { session, port };
+}
 
 const SCHOOL_SCHEMA_SQL = `
 CREATE TABLE users (
@@ -54,7 +70,7 @@ afterEach(() => {
 
 describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", () => {
   it("executes SELECT with JOIN, GROUP BY, preserves NULL cells, and infers column types", async () => {
-    const port = await createBrowserSqliteJavaDatabasePort({
+    const { port } = await openTestSession({
       schemaSql: SCHOOL_SCHEMA_SQL,
       seedSql: SCHOOL_SEED_SQL,
     });
@@ -82,14 +98,14 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
     }
   });
 
-  it("supports INSERT/UPDATE/DELETE mutations, reflects them in live snapshot, and resets cleanly", async () => {
-    const port = await createBrowserSqliteJavaDatabasePort({
+  it("supports INSERT/UPDATE/DELETE mutations, RETURNING clauses, live snapshots, and resets cleanly", async () => {
+    const { session, port } = await openTestSession({
       schemaSql: SCHOOL_SCHEMA_SQL,
       seedSql: SCHOOL_SEED_SQL,
     });
 
     try {
-      const initialSnap = port.captureSnapshot();
+      const initialSnap = session.captureSnapshot();
       expect(initialSnap.mutated).toBe(false);
       expect(initialSnap.schema.tables.map((t) => t.name)).toEqual(["posts", "users"]);
       expect(initialSnap.tables.find((t) => t.name === "users")?.totalRowCount).toBe(3);
@@ -100,7 +116,7 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       expect(ins.ok).toBe(true);
       expect(ins.data).toEqual([]);
 
-      const afterInsertSnap = port.captureSnapshot();
+      const afterInsertSnap = session.captureSnapshot();
       expect(afterInsertSnap.mutated).toBe(true);
       expect(afterInsertSnap.tables.find((t) => t.name === "users")?.totalRowCount).toBe(4);
 
@@ -108,17 +124,64 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       expect(check.ok).toBe(true);
       expect(check.data).toEqual([["konrad_z", null]]);
 
-      port.reset();
-      const resetSnap = port.captureSnapshot();
+      session.reset();
+      const resetSnap = session.captureSnapshot();
       expect(resetSnap.mutated).toBe(false);
       expect(resetSnap.tables.find((t) => t.name === "users")?.totalRowCount).toBe(3);
+
+      // Regression (#163): INSERT ... RETURNING * MUST set session.isMutated === true!
+      const retPort = port.executeStatement(
+        "INSERT INTO users (id, username, nickname, grade) VALUES (5, 'margaret_h', 'Margaret', 12) RETURNING id, username",
+      );
+      expect(retPort.ok).toBe(true);
+      expect(retPort.columnNames).toEqual(["id", "username"]);
+      expect(retPort.data).toEqual([["5", "margaret_h"]]);
+      expect(session.isMutated).toBe(true);
+      expect(session.captureSnapshot().mutated).toBe(true);
+
+      session.reset();
+      expect(session.isMutated).toBe(false);
+
+      // Also verify RETURNING * via interactive SQL marks mutated + reports changes
+      const retInteractive = session.executeInteractiveSql(
+        "INSERT INTO users (id, username, nickname, grade) VALUES (6, 'barbara_l', 'Barbara', 12) RETURNING id, username;",
+      );
+      expect(retInteractive.ok).toBe(true);
+      expect(retInteractive.columns).toEqual(["id", "username"]);
+      expect(retInteractive.rows).toEqual([["6", "barbara_l"]]);
+      expect(retInteractive.dml).toBe(true);
+      expect(retInteractive.changes).toBeGreaterThanOrEqual(1);
+      expect(retInteractive.snapshot.mutated).toBe(true);
     } finally {
       port.close?.();
     }
   });
 
-  it("blocks dangerous SQLite statements, functions, recursive CTEs, and multi-statements", async () => {
-    const port = await createBrowserSqliteJavaDatabasePort({
+  it("clears prior SELECT table in interactive SQL when followed by a DML statement (#163)", async () => {
+    const session = await BrowserSqliteSession.create({
+      schemaSql: SCHOOL_SCHEMA_SQL,
+      seedSql: SCHOOL_SEED_SQL,
+    });
+    try {
+      const res = session.executeInteractiveSql(`
+        SELECT * FROM users;
+        INSERT INTO users (id, username, nickname, grade) VALUES (7, 'niklaus_w', 'Niklaus', 12);
+      `);
+      expect(res.ok).toBe(true);
+      expect(res.columns).toEqual([]);
+      expect(res.rows).toEqual([]);
+      expect(res.rowCount).toBe(0);
+      expect(res.dml).toBe(true);
+      expect(res.changes).toBe(1);
+      expect(res.snapshot.mutated).toBe(true);
+      expect(res.snapshot.tables.find((t) => t.name === "users")?.totalRowCount).toBe(4);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("blocks dangerous SQLite statements, functions, subquery WITH RECURSIVE, and multi-statements", async () => {
+    const { session, port } = await openTestSession({
       schemaSql: SCHOOL_SCHEMA_SQL,
       seedSql: SCHOOL_SEED_SQL,
     });
@@ -131,6 +194,9 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "PRAGMA writable_schema = ON",
         "VACUUM INTO '/tmp/escape.db'",
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT * FROM c",
+        // Regression (#163): WITH RECURSIVE nested in a subquery must also be blocked!
+        "SELECT * FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
+        "SELECT * FROM (WITH /* comment */ RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
         "SELECT load_extension('evil.so')",
         "SELECT sqlite_compileoption_get(0)",
         "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
@@ -138,8 +204,14 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "SELECT fts3_tokenizer('simple')",
       ]) {
         const res = port.executeStatement(badSql);
-        expect(res.ok, `SQL must be blocked: ${badSql}`).toBe(false);
+        expect(res.ok, `SQL must be blocked in executeStatement: ${badSql}`).toBe(false);
         expect(res.errorMessage).toMatch(/Sicherheitsgründen/i);
+
+        const interactiveRes = session.executeInteractiveSql(badSql);
+        expect(interactiveRes.ok, `SQL must be blocked in executeInteractiveSql: ${badSql}`).toBe(
+          false,
+        );
+        expect(interactiveRes.error).toMatch(/Sicherheitsgründen/i);
       }
 
       const multi = port.executeStatement("SELECT 1; DROP TABLE users;");
@@ -165,8 +237,8 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
     }
   });
 
-  it("enforces readOnlyAfterSeed, maxRows truncation, and close() lifecycle cleanly", async () => {
-    const port = await createBrowserSqliteJavaDatabasePort({
+  it("enforces readOnlyAfterSeed (including WITH-CTE DML bypass prevention), maxRows truncation, and close() lifecycle", async () => {
+    const { session, port } = await openTestSession({
       schemaSql: "CREATE TABLE nums (n INTEGER PRIMARY KEY);",
       seedSql: Array.from({ length: 20 }, (_, i) => `INSERT INTO nums VALUES (${i + 1});`).join("\n"),
       readOnlyAfterSeed: true,
@@ -177,13 +249,37 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
     expect(selectRes.ok).toBe(true);
     expect(selectRes.data).toEqual([["1"], ["2"], ["3"], ["4"]]);
 
-    const insertBlocked = port.executeStatement("INSERT INTO nums VALUES (99)");
-    expect(insertBlocked.ok).toBe(false);
-    expect(insertBlocked.errorMessage).toMatch(/schreibgeschützt/i);
+    // Valid non-recursive read-only CTE remains allowed
+    const validCte = port.executeStatement(
+      "WITH top2 AS (SELECT n FROM nums ORDER BY n ASC LIMIT 2) SELECT n FROM top2",
+    );
+    expect(validCte.ok).toBe(true);
+    expect(validCte.data).toEqual([["1"], ["2"]]);
 
-    const dropBlocked = port.executeStatement("DROP TABLE nums");
-    expect(dropBlocked.ok).toBe(false);
-    expect(dropBlocked.errorMessage).toMatch(/schreibgeschützt/i);
+    // Direct writes AND WITH-CTE DML bypasses MUST all be blocked in both executeStatement & interactive SQL!
+    for (const writeSql of [
+      "INSERT INTO nums VALUES (99)",
+      "DROP TABLE nums",
+      "WITH cte AS (SELECT 1) DELETE FROM nums",
+      "WITH cte AS (SELECT 99 AS n) INSERT INTO nums SELECT n FROM cte",
+      "WITH cte AS (SELECT 1) UPDATE nums SET n = n + 100 WHERE n = 1",
+      "WITH cte AS (SELECT 1) REPLACE INTO nums VALUES (1)",
+    ]) {
+      const portRes = port.executeStatement(writeSql);
+      expect(portRes.ok, `readOnly must block executeStatement: ${writeSql}`).toBe(false);
+      expect(portRes.errorMessage).toMatch(/schreibgeschützt/i);
+
+      const interactiveRes = session.executeInteractiveSql(writeSql);
+      expect(interactiveRes.ok, `readOnly must block executeInteractiveSql: ${writeSql}`).toBe(
+        false,
+      );
+      expect(interactiveRes.error).toMatch(/schreibgeschützt/i);
+    }
+
+    // All 20 rows remain untouched
+    const verifyCount = port.executeStatement("SELECT COUNT(*) FROM nums");
+    expect(verifyCount.ok).toBe(true);
+    expect(verifyCount.data).toEqual([["20"]]);
 
     port.close?.();
     const afterClose = port.executeStatement("SELECT COUNT(*) FROM nums");
@@ -418,5 +514,146 @@ describe("Java Exec Worker Live SQLite Integration, JUnit Isolation & NRW-KLP St
     } finally {
       client.dispose();
     }
+  });
+
+  it("restores pre-run DB checkpoint during interactive Scanner stdin replay so pre-nextLine() INSERTs never duplicate (#163)", async () => {
+    const interactiveDbConfig: JavaDatabaseConfig = {
+      schemaSql: `
+        CREATE TABLE log_entries (
+          id INTEGER PRIMARY KEY,
+          label TEXT NOT NULL
+        );
+      `,
+      seedSql: "INSERT INTO log_entries (id, label) VALUES (1, 'seed');",
+    };
+
+    // First, perform a completed run before the interactive run to confirm prior live DB
+    // mutations are preserved (not reset back to seed!) across the checkpoint restore.
+    const priorRun = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 20,
+      database: interactiveDbConfig,
+      source: `
+        public class Main {
+          public static void main(String[] args) {
+            DatabaseConnector db = new DatabaseConnector("", 0, "log", "", "");
+            db.executeStatement("INSERT INTO log_entries (id, label) VALUES (2, 'prior-run')");
+            db.close();
+          }
+        }
+      `,
+    });
+    expect(priorRun.kind).toBe("java:run:result");
+
+    // Interactive program inserts a fixed PRIMARY KEY (id = 10) BEFORE Scanner.nextLine(),
+    // then inserts id = 11 using the entered name AFTER Scanner.nextLine().
+    // Without checkpoint restoration, replaying from main() would throw a UNIQUE/PK error
+    // on id = 10 or duplicate rows!
+    const scannerSource = `
+      import java.util.Scanner;
+
+      public class Main {
+        public static void main(String[] args) {
+          DatabaseConnector db = new DatabaseConnector("", 0, "log", "", "");
+          db.executeStatement("INSERT INTO log_entries (id, label) VALUES (10, 'before-input')");
+          if (db.getErrorMessage() != null) {
+            System.out.println("PRE-ERR=" + db.getErrorMessage());
+          }
+          Scanner sc = new Scanner(System.in);
+          System.out.print("Name: ");
+          String name = sc.nextLine();
+          db.executeStatement("INSERT INTO log_entries (id, label) VALUES (11, '" + name + "')");
+          if (db.getErrorMessage() != null) {
+            System.out.println("POST-ERR=" + db.getErrorMessage());
+          }
+          db.executeStatement("SELECT COUNT(*) FROM log_entries");
+          System.out.println("TOTAL=" + db.getCurrentQueryResult().getData()[0][0]);
+          db.close();
+        }
+      }
+    `;
+
+    // Step 1: initial run pauses at Scanner.nextLine()
+    const firstPass = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 21,
+      database: interactiveDbConfig,
+      source: scannerSource,
+      stdinLines: [],
+      interactiveInput: true,
+    });
+    expect(firstPass.kind).toBe("java:run:result");
+    if (firstPass.kind !== "java:run:result") return;
+    expect(firstPass.result.exitStatus).toBe("awaiting_input");
+    expect(firstPass.result.stdout).not.toContain("PRE-ERR=");
+
+    // Step 2: continuation replay with stdinReplay: true restores pre-run checkpoint cleanly
+    const secondPass = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 22,
+      database: interactiveDbConfig,
+      source: scannerSource,
+      stdinLines: ["Ada"],
+      interactiveInput: true,
+      stdinReplay: true,
+    });
+    expect(secondPass.kind).toBe("java:run:result");
+    if (secondPass.kind !== "java:run:result") return;
+    expect(secondPass.result.exitStatus).toBe("ok");
+    expect(secondPass.result.stdout).not.toContain("PRE-ERR=");
+    expect(secondPass.result.stdout).not.toContain("POST-ERR=");
+    // 4 rows total: 1 ('seed') + 2 ('prior-run') + 10 ('before-input') + 11 ('Ada')
+    expect(secondPass.result.stdout).toContain("TOTAL=4");
+    const logTable = secondPass.result.databaseSnapshot?.tables.find(
+      (t) => t.name === "log_entries",
+    );
+    expect(logTable?.rows).toEqual([
+      ["1", "seed"],
+      ["2", "prior-run"],
+      ["10", "before-input"],
+      ["11", "Ada"],
+    ]);
+  });
+
+  it("runs the NRW-KLP Schulbibliothek starter example cleanly inside the Time-Travel Debugger with an isolated SQLite session (#163)", async () => {
+    const example = JAVA_STARTER_EXAMPLES.find((e) => e.id === "nrw-schulbibliothek-db")!;
+    const debugDbSession = await BrowserSqliteSession.create({
+      seedSql: NRW_SCHULBIBLIOTHEK_SEED_SQL,
+    });
+    const disposeSpy = vi.fn(() => debugDbSession.dispose());
+
+    const started = startJavaDebugSession({
+      source: example.source,
+      uri: "ws:///Main.java",
+      databasePort: debugDbSession.createJavaDatabasePort({
+        closeUnderlyingOnPortClose: false,
+      }),
+      onDispose: disposeSpy,
+    });
+    expect(started.ok).toBe(true);
+    expect(started.session).not.toBeNull();
+
+    const session = started.session!;
+    const continued = continueJavaDebugSession(session);
+    expect(continued.paused).toBe(false);
+    expect(continued.step.halted).toBe(true);
+    expect(continued.step.trap).toBeNull();
+
+    const finalStdout = getJavaDebugStdout(session, continued.step);
+    expect(finalStdout).not.toContain("Keine Datenbankverbindung konfiguriert.");
+    expect(finalStdout).toContain("Treffer: 4");
+    expect(finalStdout).toContain("Ausleihen gesamt nach INSERT: 3");
+
+    // Time-travel stepping back works without re-executing SQL
+    const prevStep = stepJavaDebugBack(session);
+    expect(prevStep).not.toBeNull();
+
+    // Disposing the debug session releases the isolated SQLite instance exactly once
+    disposeJavaDebugSession(session);
+    disposeJavaDebugSession(session);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
   });
 });

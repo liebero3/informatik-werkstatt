@@ -34,6 +34,7 @@ import {
 } from "@oide/java-engine/bytecode";
 import type {
   CompiledJavaArtifact,
+  JavaDatabasePort,
   JavaExecutionExitStatus,
   JavaHostRuntime,
 } from "@oide/java-engine/compiler";
@@ -366,6 +367,16 @@ export interface JavaDebugSession {
   readonly codeLines: ReadonlyMap<string, ReadonlySet<number>>;
   readonly steps: DebugStepRecord[];
   currentIndex: number;
+  /** Optional cleanup hook (e.g. disposes an isolated SQLite session bound to this debug session). */
+  readonly onDispose?: () => void;
+}
+
+/** Releases any external resources (such as an isolated SQLite debug database) held by a session. */
+export function disposeJavaDebugSession(session: JavaDebugSession | null): void {
+  if (session === null) {
+    return;
+  }
+  session.onDispose?.();
 }
 
 export interface StartJavaDebugResult {
@@ -705,95 +716,114 @@ export function startJavaDebugSession(options: {
   readonly stdinLines?: readonly string[];
   readonly showVmDetails?: boolean;
   readonly breakpoints?: JavaBreakpoints;
+  readonly databasePort?: JavaDatabasePort;
+  readonly onDispose?: () => void;
 }): StartJavaDebugResult {
-  const compilationMode =
-    options.compilationMode ??
-    ((options.extraFiles?.length ?? 0) > 0 ? "standard" : detectJavaCompilationMode(options.source));
-  const turtleEngine = new TurtleEngine();
-  // Always pass the URI: lines, breakpoints and editor tabs are matched by it.
-  const debugInputs: readonly SourceFileInput[] = [
-    { uri: options.uri, source: options.source },
-    ...(options.extraFiles ?? []),
-  ];
-
-  // stepBudget: 0 initializes RegisterVm at step 0 without running to $entry end!
-  const res = compileAndRunJavaWithStdlib(debugInputs, {
-    compilationMode,
-    debug: true,
-    stepBudget: 0,
-    ...(options.stdinLines && options.stdinLines.length > 0
-      ? { stdinLines: options.stdinLines }
-      : {}),
-    turtlePort: turtleEngine,
-  });
-
-  if (!res.compiled || !res.vm || !res.artifact) {
-    return {
-      ok: false,
-      diagnostics: res.diagnostics,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      exitStatus: res.exitStatus,
-      trap: res.trap ?? null,
-      stagePackets: [],
-      hasStageOutput: false,
-      session: null,
-    };
-  }
-
-  const artifact = res.artifact;
-  const lines = new LineEntryTracker(res.vm, artifact);
-  const codeLines = new Map<string, Set<number>>();
-  for (const { uri, line } of lines.listLocations()) {
-    codeLines.set(uri, (codeLines.get(uri) ?? new Set()).add(line));
-  }
-  const session: JavaDebugSession = {
-    vm: res.vm,
-    lines,
-    codeLines,
-    variables: new LocalVariableTracker(res.vm, artifact),
-    artifact,
-    readString: res.readString,
-    runtime: res.runtime,
-    turtleEngine,
-    sources: new Map(debugInputs.map((f) => [f.uri, splitLines(f.source)])),
-    stepPoints: artifact.lineTable.functions.map((fn) => new Map(fn.steps.map((s) => [s.pc, s]))),
-    steps: [],
-    currentIndex: -1,
-  };
-
-  const showVmDetails = options.showVmDetails ?? false;
-  let hit: SourceLocation | undefined;
-  if (!showVmDetails) {
-    const { vm, stepPoints } = session;
-    const mainId = artifact.program.functions.findIndex((f) => f.name === artifact.mainMethodId);
-    const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
-    const atFirstStop = (): boolean => {
-      if (vm.currentFunctionId === mainId && stepPoints[mainId]!.has(vm.currentPc)) return true;
-      hit = lines.entered.find((where) => hasBreakpoint(breakpoints, where));
-      return hit !== undefined;
-    };
-    for (
-      let guard = 0;
-      guard < MAX_VM_STEPS_PER_SOURCE_STEP && !vm.isHalted && !atFirstStop();
-      guard += 1
-    ) {
-      runInstruction(session);
+  let disposed = false;
+  const safeDispose = (): void => {
+    if (disposed) {
+      return;
     }
-  }
-  const first = recordStep(session, { minCallDepth: 0, returned: false, showVmDetails, hit });
-
-  return {
-    ok: true,
-    diagnostics: res.diagnostics,
-    stdout: getJavaDebugStdout(session, first),
-    stderr: session.runtime?.getStderr() ?? "",
-    exitStatus: session.vm.trap !== null ? "trap" : "ok",
-    trap: session.vm.trap,
-    stagePackets: getJavaDebugStagePackets(session, first),
-    hasStageOutput: first.hasStageOutput,
-    session,
+    disposed = true;
+    options.onDispose?.();
   };
+
+  try {
+    const compilationMode =
+      options.compilationMode ??
+      ((options.extraFiles?.length ?? 0) > 0 ? "standard" : detectJavaCompilationMode(options.source));
+    const turtleEngine = new TurtleEngine();
+    // Always pass the URI: lines, breakpoints and editor tabs are matched by it.
+    const debugInputs: readonly SourceFileInput[] = [
+      { uri: options.uri, source: options.source },
+      ...(options.extraFiles ?? []),
+    ];
+
+    // stepBudget: 0 initializes RegisterVm at step 0 without running to $entry end!
+    const res = compileAndRunJavaWithStdlib(debugInputs, {
+      compilationMode,
+      debug: true,
+      stepBudget: 0,
+      ...(options.stdinLines && options.stdinLines.length > 0
+        ? { stdinLines: options.stdinLines }
+        : {}),
+      turtlePort: turtleEngine,
+      ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),
+    });
+
+    if (!res.compiled || !res.vm || !res.artifact) {
+      safeDispose();
+      return {
+        ok: false,
+        diagnostics: res.diagnostics,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        exitStatus: res.exitStatus,
+        trap: res.trap ?? null,
+        stagePackets: [],
+        hasStageOutput: false,
+        session: null,
+      };
+    }
+
+    const artifact = res.artifact;
+    const lines = new LineEntryTracker(res.vm, artifact);
+    const codeLines = new Map<string, Set<number>>();
+    for (const { uri, line } of lines.listLocations()) {
+      codeLines.set(uri, (codeLines.get(uri) ?? new Set()).add(line));
+    }
+    const session: JavaDebugSession = {
+      vm: res.vm,
+      lines,
+      codeLines,
+      variables: new LocalVariableTracker(res.vm, artifact),
+      artifact,
+      readString: res.readString,
+      runtime: res.runtime,
+      turtleEngine,
+      sources: new Map(debugInputs.map((f) => [f.uri, splitLines(f.source)])),
+      stepPoints: artifact.lineTable.functions.map((fn) => new Map(fn.steps.map((s) => [s.pc, s]))),
+      steps: [],
+      currentIndex: -1,
+      ...(options.onDispose !== undefined ? { onDispose: safeDispose } : {}),
+    };
+
+    const showVmDetails = options.showVmDetails ?? false;
+    let hit: SourceLocation | undefined;
+    if (!showVmDetails) {
+      const { vm, stepPoints } = session;
+      const mainId = artifact.program.functions.findIndex((f) => f.name === artifact.mainMethodId);
+      const { breakpoints } = resolveJavaBreakpoints(session, options.breakpoints ?? new Map());
+      const atFirstStop = (): boolean => {
+        if (vm.currentFunctionId === mainId && stepPoints[mainId]!.has(vm.currentPc)) return true;
+        hit = lines.entered.find((where) => hasBreakpoint(breakpoints, where));
+        return hit !== undefined;
+      };
+      for (
+        let guard = 0;
+        guard < MAX_VM_STEPS_PER_SOURCE_STEP && !vm.isHalted && !atFirstStop();
+        guard += 1
+      ) {
+        runInstruction(session);
+      }
+    }
+    const first = recordStep(session, { minCallDepth: 0, returned: false, showVmDetails, hit });
+
+    return {
+      ok: true,
+      diagnostics: res.diagnostics,
+      stdout: getJavaDebugStdout(session, first),
+      stderr: session.runtime?.getStderr() ?? "",
+      exitStatus: session.vm.trap !== null ? "trap" : "ok",
+      trap: session.vm.trap,
+      stagePackets: getJavaDebugStagePackets(session, first),
+      hasStageOutput: first.hasStageOutput,
+      session,
+    };
+  } catch (err) {
+    safeDispose();
+    throw err;
+  }
 }
 
 /**

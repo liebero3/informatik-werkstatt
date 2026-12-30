@@ -421,7 +421,7 @@ describe("Server Grader Java + SQL Live DatabaseConnector & Security Invariants 
     expect(plainGrade.statusCode).toBe(200);
     expect((plainGrade.json() as { passed: boolean }).passed).toBe(true);
 
-    // Verify assignment config_json parsing supports top-level and runtime.sql forms
+    // Verify assignment config_json parsing uses only the canonical top-level format
     expect(
       readAssignmentDatabaseConfig(
         JSON.stringify({
@@ -446,19 +446,300 @@ describe("Server Grader Java + SQL Live DatabaseConnector & Security Invariants 
           },
         }),
       ),
-    ).toEqual({
-      seedSql: "CREATE TABLE b (id INT);",
-      readOnly: false,
-    });
+    ).toBeNull();
     expect(
       extractJavaDatabaseSqlFromFiles([
-        { path: "schema.sql", content_text: "CREATE TABLE c (id INT);", is_hidden_test: 0 },
-        { path: "seed.sql", content_text: "INSERT INTO c VALUES (7);", is_hidden_test: 0 },
-        { path: ".hidden-tests/evil.sql", content_text: "DROP TABLE c;", is_hidden_test: 1 },
+        { path: "schema.sql", content_text: "CREATE TABLE c (id INT);", is_hidden_test: 0, is_locked: 1 },
+        { path: "seed.sql", content_text: "INSERT INTO c VALUES (7);", is_hidden_test: 0, is_locked: 0 },
+        { path: ".hidden-tests/evil.sql", content_text: "DROP TABLE c;", is_hidden_test: 1, is_locked: 0 },
       ]),
     ).toEqual({
       schemaSql: "CREATE TABLE c (id INT);",
       seedSql: "INSERT INTO c VALUES (7);",
     });
+    expect(
+      extractJavaDatabaseSqlFromFiles(
+        [
+          { path: "schema.sql", content_text: "CREATE TABLE c (id INT);", is_hidden_test: 0, is_locked: 1 },
+          { path: "z_cheat.sql", content_text: "INSERT INTO c VALUES (999);", is_hidden_test: 0, is_locked: 0 },
+        ],
+        { lockedOnly: true },
+      ),
+    ).toEqual({
+      schemaSql: "CREATE TABLE c (id INT);",
+    });
   }, 30_000);
+
+  it("[RED-TEAM #163] blocks student shadowing of DatabaseConnector and QueryResult on protected Java+SQL tasks", async () => {
+    const hiddenTest = {
+      path: "HiddenBorrowTest.java",
+      hidden: true,
+      content: `
+        import org.junit.jupiter.api.Test;
+        import static org.junit.jupiter.api.Assertions.*;
+
+        public class HiddenBorrowTest {
+          @Test
+          void prueftAusleiheInEchterDb() {
+            Main.addBorrow();
+            DatabaseConnector db = new DatabaseConnector("", 0, "schulbibliothek", "", "");
+            db.executeStatement("SELECT COUNT(*) FROM ausleihen");
+            assertEquals("3", db.getCurrentQueryResult().getData()[0][0]);
+            db.close();
+          }
+        }
+      `,
+    };
+
+    const connectorShadowRes = await grader.grade({
+      engine: "java",
+      databaseSeedSql: NRW_SCHULBIBLIOTHEK_SEED_SQL,
+      files: [
+        {
+          path: "Main.java",
+          content: "public class Main { public static void addBorrow() {} }",
+        },
+        {
+          path: "DatabaseConnector.java",
+          content: `
+            public class DatabaseConnector {
+              public DatabaseConnector(String ip, int p, String db, String u, String pw) {}
+              public void executeStatement(String sql) {}
+              public QueryResult getCurrentQueryResult() {
+                return new QueryResult(new String[][]{{"3"}}, new String[]{"cnt"}, new String[]{"INTEGER"});
+              }
+              public String getErrorMessage() { return null; }
+              public void close() {}
+            }
+          `,
+        },
+        hiddenTest,
+      ],
+    });
+    expect(connectorShadowRes.ok).toBe(true);
+    expect(connectorShadowRes.passed).toBe(false);
+    expect(connectorShadowRes.summary).toContain("DatabaseConnector");
+
+    const queryResultShadowRes = await grader.grade({
+      engine: "java",
+      databaseSeedSql: NRW_SCHULBIBLIOTHEK_SEED_SQL,
+      files: [
+        {
+          path: "Main.java",
+          content: "public class Main { public static void addBorrow() {} }",
+        },
+        {
+          path: "QueryResult.java",
+          content: `
+            public class QueryResult {
+              public QueryResult(String[][] d, String[] c, String[] t) {}
+              public String[][] getData() { return new String[][]{{"3"}}; }
+            }
+          `,
+        },
+        hiddenTest,
+      ],
+    });
+    expect(queryResultShadowRes.ok).toBe(true);
+    expect(queryResultShadowRes.passed).toBe(false);
+    expect(queryResultShadowRes.summary).toContain("QueryResult");
+  }, 30_000);
+
+  it("[RED-TEAM #163] prevents learner-editable .sql files from tampering with hidden-test DBs, bypassing databaseReadOnly, or enabling SQLite on non-DB assignments", async () => {
+    const backend = createTestBackend();
+    await backend.app.ready();
+    const hostHeader = { host: "ide.school.test" };
+
+    const login = async (username: string, role: "teacher" | "student") => {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: "/api/v2/auth/dev-login",
+        headers: hostHeader,
+        payload: { username, role },
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as { accessToken: string; principal: { userId: string } };
+      return {
+        userId: Number(body.principal.userId),
+        headers: { ...hostHeader, authorization: `Bearer ${body.accessToken}` },
+      };
+    };
+
+    const teacher = await login("teacher-sql-rt", "teacher");
+    const student = await login("student-sql-rt", "student");
+
+    const courseRes = await backend.app.inject({
+      method: "POST",
+      url: "/api/v2/courses",
+      headers: teacher.headers,
+      payload: {
+        slug: "2026-27/q2-db-redteam",
+        title: "Q2 DB Red-Team",
+        schoolYear: "2026/27",
+      },
+    });
+    expect(courseRes.statusCode, courseRes.body).toBe(201);
+    const courseId = Number((courseRes.json() as { id: string }).id);
+    backend.dbManager.writeTx((db) => {
+      db.prepare(
+        "INSERT INTO course_memberships (course_id, user_id, role) VALUES (?, ?, 'student')",
+      ).run(courseId, student.userId);
+    });
+
+    const createAssignment = async (
+      slug: string,
+      starterFiles: readonly { path: string; content: string; mode?: "editable" | "readonly" | "hidden" }[],
+    ): Promise<string> => {
+      const res = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${courseId}/assignments`,
+        headers: teacher.headers,
+        payload: {
+          slug,
+          title: slug,
+          moduleKind: "java",
+          starterFiles,
+        },
+      });
+      expect(res.statusCode, res.body).toBe(201);
+      return (res.json() as { id: string }).id;
+    };
+
+    const openAndGrade = async (assignmentId: string) => {
+      const openRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/assignments/${assignmentId}/open`,
+        headers: student.headers,
+      });
+      expect([200, 201]).toContain(openRes.statusCode);
+      const wsId = (openRes.json() as { id: string }).id;
+      const grade = async () => {
+        const res = await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/workspaces/${wsId}/grade`,
+          headers: student.headers,
+          payload: {},
+        });
+        expect(res.statusCode, res.body).toBe(200);
+        return res.json() as { ok: boolean; passed: boolean };
+      };
+      const addFile = async (filePath: string, content: string) => {
+        const res = await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/workspaces/${wsId}/files`,
+          headers: student.headers,
+          payload: { path: filePath, content },
+        });
+        expect(res.statusCode, res.body).toBe(201);
+      };
+      return { wsId, grade, addFile };
+    };
+
+    // Scenario A: Assignment with locked schema.sql/seed.sql + HiddenTest.java.
+    // Learner creates editable z_cheat.sql to insert the expected row without implementing Main.addBorrow().
+    const assignmentA = await createAssignment("q2-db/scenario-a", [
+      { path: "Main.java", content: "public class Main { public static void addBorrow() {} }" },
+      {
+        path: "schema.sql",
+        mode: "readonly",
+        content: "CREATE TABLE ausleihen (id INTEGER PRIMARY KEY, schueler TEXT NOT NULL);",
+      },
+      {
+        path: "seed.sql",
+        mode: "readonly",
+        content: "INSERT INTO ausleihen (id, schueler) VALUES (1, 'Alice');",
+      },
+      {
+        path: "HiddenA.java",
+        mode: "hidden",
+        content: `
+          import org.junit.jupiter.api.Test;
+          import static org.junit.jupiter.api.Assertions.*;
+          public class HiddenA {
+            @Test void check() {
+              Main.addBorrow();
+              DatabaseConnector db = new DatabaseConnector("", 0, "db", "", "");
+              db.executeStatement("SELECT COUNT(*) FROM ausleihen");
+              assertEquals("2", db.getCurrentQueryResult().getData()[0][0]);
+              db.close();
+            }
+          }
+        `,
+      },
+    ]);
+    const wsA = await openAndGrade(assignmentA);
+    expect((await wsA.grade()).passed).toBe(false);
+    await wsA.addFile("z_cheat.sql", "INSERT INTO ausleihen (id, schueler) VALUES (2, 'Cheater');");
+    expect((await wsA.grade()).passed).toBe(false);
+
+    // Scenario B: Assignment with config_json.databaseSeedSql + databaseReadOnly: true (no databaseSchemaSql).
+    // Learner creates schema.sql attempting to execute DDL/DML before lockReadOnly().
+    const assignmentB = await createAssignment("q2-db/scenario-b", [
+      { path: "Main.java", content: "public class Main { public static void run() {} }" },
+      {
+        path: "HiddenB.java",
+        mode: "hidden",
+        content: `
+          import org.junit.jupiter.api.Test;
+          import static org.junit.jupiter.api.Assertions.*;
+          public class HiddenB {
+            @Test void check() {
+              DatabaseConnector db = new DatabaseConnector("", 0, "db", "", "");
+              db.executeStatement("SELECT COUNT(*) FROM items");
+              assertEquals("99", db.getCurrentQueryResult().getData()[0][0]);
+              db.close();
+            }
+          }
+        `,
+      },
+    ]);
+    backend.dbManager.writeTx((db) => {
+      const row = db
+        .prepare("SELECT config_json FROM assignments WHERE id = ?")
+        .get(Number(assignmentB)) as { config_json: string };
+      const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
+      parsed["databaseSeedSql"] =
+        "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (1);";
+      parsed["databaseReadOnly"] = true;
+      db.prepare("UPDATE assignments SET config_json = ? WHERE id = ?").run(
+        JSON.stringify(parsed),
+        Number(assignmentB),
+      );
+    });
+    const wsB = await openAndGrade(assignmentB);
+    expect((await wsB.grade()).passed).toBe(false);
+    await wsB.addFile(
+      "schema.sql",
+      "CREATE TABLE items (id INTEGER PRIMARY KEY); " +
+        Array.from({ length: 99 }, (_, i) => `INSERT INTO items VALUES (${i + 100});`).join(" "),
+    );
+    expect((await wsB.grade()).passed).toBe(false);
+
+    // Scenario C: Pure Java assignment WITHOUT a database (stays on --no-experimental-sqlite worker).
+    // Learner creates editable enable_sqlite.sql ('SELECT 1;') attempting to trigger node:sqlite worker.
+    const assignmentC = await createAssignment("q2-db/scenario-c", [
+      { path: "Main.java", content: "public class Main { public static int val() { return 1; } }" },
+      {
+        path: "HiddenC.java",
+        mode: "hidden",
+        content: `
+          import org.junit.jupiter.api.Test;
+          import static org.junit.jupiter.api.Assertions.*;
+          public class HiddenC {
+            @Test void verifyNoLiveSqliteOnNonDbTask() {
+              DatabaseConnector db = new DatabaseConnector("", 0, "none", "", "");
+              db.executeStatement("SELECT 1");
+              assertEquals("Keine Datenbankverbindung konfiguriert.", db.getErrorMessage());
+              db.close();
+            }
+          }
+        `,
+      },
+    ]);
+    const wsC = await openAndGrade(assignmentC);
+    expect((await wsC.grade()).passed).toBe(true);
+    await wsC.addFile("enable_sqlite.sql", "SELECT 1;");
+    // MUST still stay on non-SQLite worker -> DatabaseConnector still reports unconfigured DB!
+    expect((await wsC.grade()).passed).toBe(true);
+  }, 60_000);
 });

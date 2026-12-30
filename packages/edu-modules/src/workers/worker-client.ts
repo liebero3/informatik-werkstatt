@@ -342,6 +342,7 @@ export class JavaExecWorkerClient {
     readonly limits?: JavaRunLimits;
     readonly stdinLines?: readonly string[];
     readonly interactiveInput?: boolean;
+    readonly stdinReplay?: boolean;
     readonly database?: JavaDatabaseConfig;
   }): Promise<WorkerCallResult<JavaExecRunPayload>> {
     const res = await this.client.send((requestId) => ({
@@ -367,6 +368,9 @@ export class JavaExecWorkerClient {
         : {}),
       ...(options.interactiveInput !== undefined
         ? { interactiveInput: options.interactiveInput }
+        : {}),
+      ...(options.stdinReplay !== undefined
+        ? { stdinReplay: options.stdinReplay }
         : {}),
       ...(options.database !== undefined ? { database: options.database } : {}),
     }));

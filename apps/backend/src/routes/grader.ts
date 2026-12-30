@@ -378,20 +378,33 @@ function buildGradeRequest(
         return HIDDEN_TESTS_INVALID;
       }
       const hasHidden = hiddenFiles.length > 0;
-      const fromSqlFiles = extractJavaDatabaseSqlFromFiles(files);
-      const hasServerDatabase = assignmentDatabase !== null || fromSqlFiles !== null;
-      const databaseSchemaSql =
-        assignmentDatabase?.schemaSql ?? fromSqlFiles?.schemaSql;
-      const databaseSeedSql =
-        assignmentDatabase?.seedSql ??
-        fromSqlFiles?.seedSql ??
-        (!hasHidden &&
-        !hasServerDatabase &&
-        body.seedSql !== undefined &&
-        body.seedSql.trim().length > 0
-          ? body.seedSql
-          : undefined);
-      const databaseReadOnly = assignmentDatabase?.readOnly;
+      const hasLockedFiles = files.some((f) => f.is_locked === 1);
+      // SECURITY INVARIANT:
+      // 1. When assignment config_json defines a database, NEVER mix workspace `.sql` files
+      //    (prevents learner-created schema.sql from running before lockReadOnly()).
+      // 2. When hidden tests or locked/protected files exist, ONLY teacher-locked `.sql` files
+      //    are trusted so learner-editable `.sql` files can never tamper with the grading DB
+      //    or force the node:sqlite worker on a non-DB assignment.
+      let databaseSchemaSql: string | undefined;
+      let databaseSeedSql: string | undefined;
+      let databaseReadOnly: boolean | undefined;
+      if (assignmentDatabase !== null) {
+        databaseSchemaSql = assignmentDatabase.schemaSql;
+        databaseSeedSql = assignmentDatabase.seedSql;
+        databaseReadOnly = assignmentDatabase.readOnly;
+      } else {
+        const lockedOnly = hasHidden || hasLockedFiles;
+        const fromSqlFiles = extractJavaDatabaseSqlFromFiles(files, { lockedOnly });
+        databaseSchemaSql = fromSqlFiles?.schemaSql;
+        databaseSeedSql =
+          fromSqlFiles?.seedSql ??
+          (!lockedOnly &&
+          fromSqlFiles === null &&
+          body.seedSql !== undefined &&
+          body.seedSql.trim().length > 0
+            ? body.seedSql
+            : undefined);
+      }
       return {
         ok: true,
         request: {

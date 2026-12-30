@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   JAVA_STARTER_EXAMPLES,
   NRW_SCHULBIBLIOTHEK_DEFAULT_TEST_SQL,
@@ -8,10 +8,23 @@ import {
   buildDefaultTestSqlForSchema,
   extractDatabaseFromProjectFiles,
   formatJavaDatabaseStatusDe,
+  JavaDbInspectScheduler,
   resolveEffectiveJavaDatabase,
   shouldShowJavaDatabaseTab,
+  SQL_SEED_EDIT_DEBOUNCE_MS,
   toWorkerJavaDatabaseConfig,
 } from "./java-sql-helpers.js";
+import {
+  WORKER_PROTOCOL_VERSION,
+  type JavaExecRequest,
+  type JavaExecResponse,
+  type WorkerLike,
+} from "../workers/protocol.js";
+import { JavaExecWorkerClient } from "../workers/worker-client.js";
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
   it("extracts schema.sql and seed.sql deterministically while ignoring hidden files", () => {
@@ -161,5 +174,135 @@ describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
     expect(example!.source).toContain("getData()");
     expect(example!.source).toContain("getErrorMessage()");
     expect(example!.source).toContain("INSERT INTO ausleihen");
+  });
+
+  it("debounces seed.sql edits and never interrupts an active Java run or spawns a worker per keystroke (#163)", async () => {
+    vi.useFakeTimers();
+
+    const listeners = new Set<(event: MessageEvent<unknown>) => void>();
+    const posted: JavaExecRequest[] = [];
+    let terminateCount = 0;
+    let pendingRunResolve: (() => void) | null = null;
+
+    const createMockWorker = (): WorkerLike => ({
+      postMessage(msg) {
+        const req = msg as JavaExecRequest;
+        posted.push(req);
+        if (req.kind === "java:db:inspect") {
+          const response: JavaExecResponse = {
+            version: WORKER_PROTOCOL_VERSION,
+            kind: "java:db:snapshot",
+            requestId: req.requestId,
+            snapshot: { schema: { tables: [] }, tables: [], mutated: false },
+          };
+          for (const listener of listeners) {
+            listener({ data: response } as MessageEvent<unknown>);
+          }
+          return;
+        }
+        if (req.kind === "java:run") {
+          pendingRunResolve = () => {
+            const response: JavaExecResponse = {
+              version: WORKER_PROTOCOL_VERSION,
+              kind: "java:run:result",
+              requestId: req.requestId,
+              result: {
+                compiled: true,
+                diagnostics: [],
+                stdout: "ok\n",
+                stderr: "",
+                exitStatus: "ok",
+                stepsExecuted: 5,
+                stagePackets: [],
+                hasStageOutput: false,
+                databaseSnapshot: { schema: { tables: [] }, tables: [], mutated: false },
+                databaseStatements: [],
+              },
+            };
+            for (const listener of listeners) {
+              listener({ data: response } as MessageEvent<unknown>);
+            }
+          };
+        }
+      },
+      terminate() {
+        terminateCount += 1;
+      },
+      addEventListener(type, listener) {
+        if (type === "message") {
+          listeners.add(listener as (event: MessageEvent<unknown>) => void);
+        }
+      },
+      removeEventListener(type, listener) {
+        if (type === "message") {
+          listeners.delete(listener as (event: MessageEvent<unknown>) => void);
+        }
+      },
+    });
+
+    const client = new JavaExecWorkerClient({ workerFactory: createMockWorker });
+    const inspectedKeys: string[] = [];
+    const scheduler = new JavaDbInspectScheduler({
+      onInspect: (seedKey, cfg) => {
+        inspectedKeys.push(seedKey);
+        void client.inspectDatabase(cfg);
+      },
+    });
+
+    try {
+      // 1. Initial activation (null -> active) fires immediately once
+      scheduler.sync("seed-v1", { seedSql: "CREATE TABLE t (id INT);" }, false);
+      expect(inspectedKeys).toEqual(["seed-v1"]);
+      expect(client.workerSpawnCount).toBe(1);
+      expect(terminateCount).toBe(0);
+
+      // 2. Rapid typing in seed.sql (5 edits, 50ms apart) must NOT spawn per keystroke!
+      for (let i = 2; i <= 6; i += 1) {
+        scheduler.sync(
+          `seed-v${i}`,
+          { seedSql: `CREATE TABLE t (id INT); -- edit ${i}` },
+          false,
+        );
+        vi.advanceTimersByTime(50);
+      }
+      expect(inspectedKeys).toEqual(["seed-v1"]);
+      expect(client.workerSpawnCount).toBe(1);
+      expect(terminateCount).toBe(0);
+
+      // After debounce interval elapses, ONLY the final version is inspected
+      vi.advanceTimersByTime(SQL_SEED_EDIT_DEBOUNCE_MS);
+      expect(inspectedKeys).toEqual(["seed-v1", "seed-v6"]);
+      expect(client.workerSpawnCount).toBe(1);
+      expect(terminateCount).toBe(0);
+
+      // 3. While a Java run is active (isRunning === true), typing in seed.sql MUST NOT
+      //    call inspectDatabase or terminate the running worker!
+      const runPromise = client.run({
+        source: "public class Main { public static void main(String[] a) {} }",
+        database: { seedSql: "CREATE TABLE t (id INT); -- edit 6" },
+      });
+      scheduler.sync("seed-v7", { seedSql: "CREATE TABLE t (id INT); -- edit 7" }, true);
+      vi.advanceTimersByTime(SQL_SEED_EDIT_DEBOUNCE_MS * 3);
+      expect(inspectedKeys).toEqual(["seed-v1", "seed-v6"]);
+      expect(terminateCount).toBe(0);
+
+      // Finish the in-flight Java run cleanly (never cancelled!)
+      pendingRunResolve!();
+      const runOutcome = await runPromise;
+      expect(runOutcome.status).toBe("ok");
+      scheduler.markSynced("seed-v6");
+
+      // 4. Once idle (isRunning === false), the deferred edit seed-v7 syncs after debounce
+      scheduler.sync("seed-v7", { seedSql: "CREATE TABLE t (id INT); -- edit 7" }, false);
+      expect(inspectedKeys).toEqual(["seed-v1", "seed-v6"]);
+      vi.advanceTimersByTime(SQL_SEED_EDIT_DEBOUNCE_MS);
+      expect(inspectedKeys).toEqual(["seed-v1", "seed-v6", "seed-v7"]);
+      expect(terminateCount).toBe(0);
+      expect(client.workerSpawnCount).toBe(1);
+      expect(posted.filter((m) => m.kind === "java:db:inspect")).toHaveLength(3);
+    } finally {
+      scheduler.reset();
+      client.dispose();
+    }
   });
 });

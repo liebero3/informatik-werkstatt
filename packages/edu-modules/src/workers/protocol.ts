@@ -68,7 +68,6 @@ export interface JavaDatabaseConfig {
   readonly schemaSql?: string;
   readonly seedSql: string;
   readonly readOnly?: boolean;
-  readonly resetBeforeRun?: boolean;
 }
 
 export interface JavaDatabaseTableSnapshot {
@@ -114,6 +113,12 @@ export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly compilationMode?: CompilationUnitMode;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
+  /**
+   * `true` when continuing a paused `awaiting_input` run by replaying from `main()`
+   * with additional stdin lines. Restores the worker's pre-run SQLite checkpoint so
+   * DML statements before `nextLine()` are never executed twice.
+   */
+  readonly stdinReplay?: boolean;
   readonly database?: JavaDatabaseConfig;
 }
 

@@ -55,12 +55,16 @@ import {
   type JavaExecSyncRequest,
   type WorkerSourceFile,
 } from "./protocol.js";
-import type { BrowserSqliteSession } from "./browser-sqlite.js";
+import type {
+  BrowserSqliteCheckpoint,
+  BrowserSqliteSession,
+} from "./browser-sqlite.js";
 
 const MAX_LOGGED_DB_STATEMENTS = 200;
 
 let liveDbSession: BrowserSqliteSession | null = null;
 let liveDbSeedKey: string | null = null;
+let liveDbPreRunCheckpoint: BrowserSqliteCheckpoint | null = null;
 
 function computeDatabaseSeedKey(config: JavaDatabaseConfig): string {
   return `${config.schemaSql ?? ""}\u0000${config.seedSql}\u0000${config.readOnly === true ? "1" : "0"}`;
@@ -72,12 +76,14 @@ async function ensureLiveDatabaseSession(
 ): Promise<BrowserSqliteSession> {
   const key = computeDatabaseSeedKey(config);
   if (liveDbSession !== null && liveDbSeedKey === key) {
-    if (forceReset || config.resetBeforeRun === true) {
+    if (forceReset) {
+      liveDbPreRunCheckpoint = null;
       liveDbSession.reset();
     }
     return liveDbSession;
   }
 
+  liveDbPreRunCheckpoint = null;
   if (liveDbSession !== null) {
     liveDbSession.dispose();
     liveDbSession = null;
@@ -97,6 +103,7 @@ async function ensureLiveDatabaseSession(
 
 /** Disposes the worker-scoped in-memory SQLite database session (primarily for test isolation). */
 export function disposeWorkerDatabaseSession(): void {
+  liveDbPreRunCheckpoint = null;
   if (liveDbSession !== null) {
     liveDbSession.dispose();
     liveDbSession = null;
@@ -431,6 +438,7 @@ export async function executeJavaRequestAsync(
 
     if (req.kind === "java:db:query") {
       const session = await ensureLiveDatabaseSession(req.database, false);
+      liveDbPreRunCheckpoint = null;
       const result = session.executeInteractiveSql(
         req.sql,
         req.maxRows !== undefined ? { maxRows: req.maxRows } : {},
@@ -463,6 +471,19 @@ export async function executeJavaRequestAsync(
       });
     }
 
+    // Zero-SAB interactive stdin replay: restore the exact pre-run database checkpoint
+    // on continuation replays so INSERT/UPDATE/DELETE statements before `nextLine()`
+    // are executed exactly once rather than duplicated on every input line.
+    if (req.stdinReplay === true) {
+      if (liveDbPreRunCheckpoint !== null) {
+        session.restoreCheckpoint(liveDbPreRunCheckpoint);
+      }
+    } else if (req.interactiveInput === true) {
+      liveDbPreRunCheckpoint = session.exportCheckpoint();
+    } else {
+      liveDbPreRunCheckpoint = null;
+    }
+
     const statements: JavaDbStatementLogEntry[] = [];
     const databasePort = session.createJavaDatabasePort({
       closeUnderlyingOnPortClose: false,
@@ -473,11 +494,21 @@ export async function executeJavaRequestAsync(
       },
     });
 
-    return executeJavaSyncInternal(req, {
+    const response = executeJavaSyncInternal(req, {
       databasePort,
       getSnapshot: () => session.captureSnapshot(),
       getStatements: () => statements,
     });
+
+    if (
+      response.kind !== "java:run:result" ||
+      (response.result.exitStatus !== "awaiting_input" &&
+        response.result.awaitingInput !== true)
+    ) {
+      liveDbPreRunCheckpoint = null;
+    }
+
+    return response;
   } catch (err: unknown) {
     return {
       version: WORKER_PROTOCOL_VERSION,

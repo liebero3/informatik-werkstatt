@@ -176,3 +176,98 @@ export function buildDefaultTestSqlForSchema(schema: ErSchemaModel): string {
   const quoted = `"${firstTable.name.replace(/"/g, '""')}"`;
   return `SELECT * FROM ${quoted} LIMIT 20;`;
 }
+
+/** Debounce interval (ms) when editing workspace `.sql` seed/schema files. */
+export const SQL_SEED_EDIT_DEBOUNCE_MS = 380;
+
+export interface JavaDbInspectSchedulerDeps {
+  readonly onInspect: (seedKey: string, config: JavaDatabaseConfig) => void;
+  readonly debounceMs?: number;
+}
+
+/**
+ * Coordinates automatic `inspectDatabase` synchronization when a workspace's
+ * `.sql` seed changes:
+ * - Fires immediately on initial `null -> active` DB activation (when idle).
+ * - Debounces subsequent edits to `.sql` files (`SQL_SEED_EDIT_DEBOUNCE_MS`) so
+ *   fast typing never terminates the worker per keystroke.
+ * - Pauses automatic inspection while a Java run/JUnit run is active (`isRunning`)
+ *   and catches up once idle if the seed still differs from the last synced key.
+ */
+export class JavaDbInspectScheduler {
+  private lastSyncedSeedKey: string | null = null;
+  private prevActiveSeedKey: string | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private readonly debounceMs: number;
+  private readonly onInspect: (seedKey: string, config: JavaDatabaseConfig) => void;
+
+  constructor(deps: JavaDbInspectSchedulerDeps) {
+    this.onInspect = deps.onInspect;
+    this.debounceMs = deps.debounceMs ?? SQL_SEED_EDIT_DEBOUNCE_MS;
+  }
+
+  /** Marks a seed key as already synchronized (e.g. from a completed Java run snapshot). */
+  markSynced(seedKey: string): void {
+    this.cancelPending();
+    this.prevActiveSeedKey = seedKey;
+    this.lastSyncedSeedKey = seedKey;
+  }
+
+  /** Clears sync tracking without losing initial-activation state (e.g. after cancellation). */
+  invalidate(): void {
+    this.cancelPending();
+    this.lastSyncedSeedKey = null;
+  }
+
+  /** Full reset when database becomes inactive or workspace/session switches. */
+  reset(): void {
+    this.cancelPending();
+    this.lastSyncedSeedKey = null;
+    this.prevActiveSeedKey = null;
+  }
+
+  /** Cancels any pending debounce timer without clearing sync state. */
+  cancelPending(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Reconciles the current `(seedKey, config, isRunning)` state. */
+  sync(
+    seedKey: string | null,
+    config: JavaDatabaseConfig | undefined,
+    isRunning: boolean,
+  ): void {
+    this.cancelPending();
+
+    if (seedKey === null || config === undefined) {
+      this.lastSyncedSeedKey = null;
+      this.prevActiveSeedKey = null;
+      return;
+    }
+
+    if (isRunning) {
+      return;
+    }
+
+    if (this.lastSyncedSeedKey === seedKey) {
+      return;
+    }
+
+    const delayMs = this.prevActiveSeedKey === null ? 0 : this.debounceMs;
+    const trigger = (): void => {
+      this.timer = null;
+      this.prevActiveSeedKey = seedKey;
+      this.lastSyncedSeedKey = seedKey;
+      this.onInspect(seedKey, config);
+    };
+
+    if (delayMs <= 0) {
+      trigger();
+    } else {
+      this.timer = setTimeout(trigger, delayMs);
+    }
+  }
+}
