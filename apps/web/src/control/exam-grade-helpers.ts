@@ -88,41 +88,68 @@ export interface ExamLtiSummary {
   readonly ungradedCount: number;
 }
 
+export const EMPTY_EXAM_LTI_SUMMARY: ExamLtiSummary = {
+  hasGradedLtiBindings: false,
+  readyToReleaseCount: 0,
+  pendingCount: 0,
+  sentCount: 0,
+  retryableCount: 0,
+  failedCount: 0,
+  ungradedCount: 0,
+};
+
 export interface ExamDetailResponse extends ExamListItem {
   readonly canManage?: boolean;
   readonly attempts: readonly ExamAttemptDetail[];
   readonly ltiSummary?: ExamLtiSummary;
 }
 
-export interface ExamOutboxEntry {
-  readonly outboxId: string;
-  readonly attemptId: string | null;
-  readonly userId: string;
-  readonly username: string;
-  readonly displayName: string;
-  readonly protocol: "lti11_outcomes" | "lti13_ags" | "unknown";
-  readonly platformName: string;
-  readonly scoreGiven: number | null;
-  readonly scoreMaximum: number | null;
-  readonly status: OutboxDeliveryStatus;
-  readonly attempts: number;
-  readonly nextRetryAt: string;
-  readonly lastError: string | null;
-  readonly sentAt: string | null;
-  readonly createdAt: string;
+export interface ScoreDraft {
+  readonly points: string;
+  readonly pointsMax: string;
+  readonly message: string;
 }
 
-export interface ExamOutboxResponse {
-  readonly examId: string;
-  readonly summary: {
-    readonly total: number;
-    readonly pending: number;
-    readonly sending: number;
-    readonly sent: number;
-    readonly failedRetryable: number;
-    readonly failedPermanent: number;
+export function initialScoreDraftForAttempt(
+  attempt: ExamAttemptDetail,
+  defaultMax: string,
+): ScoreDraft {
+  return {
+    points:
+      attempt.resultPoints !== undefined ? String(attempt.resultPoints) : "",
+    pointsMax:
+      attempt.resultPointsMax !== undefined
+        ? String(attempt.resultPointsMax)
+        : defaultMax,
+    message: attempt.resultMessage ?? "",
   };
-  readonly items: readonly ExamOutboxEntry[];
+}
+
+/**
+ * Merges freshly loaded attempts into the current draft map without wiping unsaved
+ * edits on other rows. Only attempts with no existing draft (or explicitly listed in
+ * `refreshAttemptIds`, e.g. the row just saved) are re-initialized from server data.
+ */
+export function reconcileScoreDrafts(
+  prevDrafts: Readonly<Record<string, ScoreDraft>>,
+  attempts: readonly ExamAttemptDetail[],
+  defaultMax: string,
+  refreshAttemptIds?: ReadonlySet<string>,
+): Record<string, ScoreDraft> {
+  const next: Record<string, ScoreDraft> = {};
+  for (const attempt of attempts) {
+    const existing = prevDrafts[attempt.attemptId];
+    if (
+      existing !== undefined &&
+      (refreshAttemptIds === undefined ||
+        !refreshAttemptIds.has(attempt.attemptId))
+    ) {
+      next[attempt.attemptId] = existing;
+    } else {
+      next[attempt.attemptId] = initialScoreDraftForAttempt(attempt, defaultMax);
+    }
+  }
+  return next;
 }
 
 export type GradeStatusTone =
@@ -343,61 +370,6 @@ export function describeAttemptGradeStatusDe(
         canRetry: false,
       };
   }
-}
-
-export interface ExamPassbackRollup {
-  readonly total: number;
-  readonly graded: number;
-  readonly readyToRelease: number;
-  readonly sent: number;
-  readonly pending: number;
-  readonly retrying: number;
-  readonly failed: number;
-  readonly notArrivedCount: number;
-}
-
-export function summarizeExamPassback(
-  attempts: readonly ExamAttemptDetail[],
-): ExamPassbackRollup {
-  let graded = 0;
-  let readyToRelease = 0;
-  let sent = 0;
-  let pending = 0;
-  let retrying = 0;
-  let failed = 0;
-
-  for (const attempt of attempts) {
-    if (
-      attempt.resultPoints !== undefined &&
-      attempt.resultPointsMax !== undefined
-    ) {
-      graded += 1;
-      if (attempt.releasedAt === undefined) {
-        readyToRelease += 1;
-      }
-    }
-    const status = attempt.lmsPassback?.outboxStatus;
-    if (status === "sent") {
-      sent += 1;
-    } else if (status === "pending" || status === "sending") {
-      pending += 1;
-    } else if (status === "failed_retryable") {
-      retrying += 1;
-    } else if (status === "failed_permanent") {
-      failed += 1;
-    }
-  }
-
-  return {
-    total: attempts.length,
-    graded,
-    readyToRelease,
-    sent,
-    pending,
-    retrying,
-    failed,
-    notArrivedCount: pending + retrying + failed,
-  };
 }
 
 export function describeExamAttemptStateDe(state: string): string {

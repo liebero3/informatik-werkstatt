@@ -8,6 +8,7 @@ import {
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
+  resolveLearnerExamEntryView,
 } from "./exam-entry-helpers.js";
 import {
   formatExamScoreDe,
@@ -20,7 +21,7 @@ export interface ExamEntryPanelProps {
   readonly examId: string;
   readonly mode: "entry" | "control";
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
-  readonly onEnteredExam: (examId: string, workspaceId: string) => void;
+  readonly onEnteredExam: (examId: string, workspaceId: string) => Promise<void> | void;
   readonly onOpenWorkspace: (workspaceId: string) => void;
   readonly onGoHome: () => void;
 }
@@ -45,15 +46,6 @@ const NEXT_STATE_ACTIONS: Readonly<
   closed: [],
   archived: [],
 };
-
-const SUBMITTED_STATES: ReadonlySet<string> = new Set([
-  "submitted",
-  "frozen",
-  "checking",
-  "checked",
-  "sent",
-  "error",
-]);
 
 /**
  * Exam entry screen (for learners launching an exam from Moodle -> start code only)
@@ -138,7 +130,7 @@ export function ExamEntryPanel({
         attemptId: string;
         workspaceId: string;
       };
-      onEnteredExam(exam.id, entered.workspaceId);
+      await onEnteredExam(exam.id, entered.workspaceId);
     } catch {
       setEnterError(
         "Verbindung fehlgeschlagen. Bitte prüfe dein Netz und versuche es erneut.",
@@ -410,12 +402,7 @@ export function ExamEntryPanel({
 
   // Learner exam entry / start-code screen.
   const ownAttempt = exam.attempts[0];
-  const isWriting =
-    ownAttempt !== undefined &&
-    ownAttempt.state === "writing" &&
-    ownAttempt.workspaceId !== undefined;
-  const isSubmitted =
-    ownAttempt !== undefined && SUBMITTED_STATES.has(ownAttempt.state);
+  const learnerView = resolveLearnerExamEntryView(exam.state, ownAttempt);
 
   return (
     <section
@@ -458,7 +445,7 @@ export function ExamEntryPanel({
         </h2>
       </div>
 
-      {isSubmitted && ownAttempt !== undefined ? (
+      {learnerView === "submitted" && ownAttempt !== undefined ? (
         <div
           style={{
             display: "flex",
@@ -514,7 +501,7 @@ export function ExamEntryPanel({
             </div>
           ) : null}
         </div>
-      ) : isWriting && ownAttempt !== undefined ? (
+      ) : learnerView === "resume_writing" && ownAttempt !== undefined ? (
         <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
           <p style={{ margin: 0, fontSize: "14.5px" }}>
             Deine Prüfung läuft bereits. Du kannst direkt weiterarbeiten.
@@ -535,7 +522,40 @@ export function ExamEntryPanel({
             </button>
           </div>
         </div>
-      ) : exam.state === "preparing" ? (
+      ) : learnerView === "ended_writing" ? (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "12px",
+            padding: "14px",
+            borderRadius: "var(--oide-radius-md)",
+            border: "1px solid var(--oide-border-strong)",
+            background: "var(--oide-surface)",
+          }}
+        >
+          <strong>
+            {exam.state === "collecting"
+              ? "Die Bearbeitungszeit ist abgelaufen."
+              : "Die Prüfung ist beendet."}
+          </strong>
+          <p style={{ margin: 0, fontSize: "14.5px", color: "var(--oide-fg-muted)" }}>
+            {exam.state === "collecting"
+              ? "Deine gespeicherte Arbeit wird gerade von deiner Lehrkraft eingesammelt. Eine weitere Bearbeitung ist nicht mehr möglich."
+              : "Deine gespeicherte Arbeit liegt deiner Lehrkraft vor. Eine weitere Bearbeitung ist nicht mehr möglich."}
+          </p>
+          <div>
+            <button
+              type="button"
+              class="oide-btn"
+              disabled={loading}
+              onClick={() => void loadExam()}
+            >
+              {loading ? "Wird geprüft…" : "Status aktualisieren"}
+            </button>
+          </div>
+        </div>
+      ) : learnerView === "preparing" ? (
         <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
           <p style={{ margin: 0, fontSize: "14.5px" }}>
             Die Prüfung wurde noch nicht freigegeben. Sobald deine Lehrkraft sie
@@ -552,7 +572,7 @@ export function ExamEntryPanel({
             </button>
           </div>
         </div>
-      ) : exam.state === "running" ? (
+      ) : learnerView === "enter_start_code" ? (
         <form
           onSubmit={(e) => {
             e.preventDefault();

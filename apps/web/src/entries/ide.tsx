@@ -2536,7 +2536,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setSaveState("exam_frozen");
       const submittedExamId = effectiveActiveExamId;
       setActiveExamId(null);
-      await authClient.fetchMe().catch(() => {});
+      await authClient.refreshMe().catch(() => {});
       showRoute({ kind: "exam", examId: submittedExamId, mode: "entry" }, "replace");
     } catch (err: unknown) {
       setExamSubmitError(
@@ -7016,10 +7016,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             examId={route.examId}
             mode={route.mode}
             apiFetch={apiFetch}
-            onEnteredExam={(enteredExamId, workspaceId) => {
+            onEnteredExam={async (enteredExamId, workspaceId) => {
               setActiveExamId(enteredExamId);
               setExamSubmitError(null);
-              void authClient.fetchMe().catch(() => {});
+              await authClient.refreshMe().catch(() => {});
               showRoute({ kind: "workspace", workspaceId }, "push");
             }}
             onOpenWorkspace={(workspaceId) =>

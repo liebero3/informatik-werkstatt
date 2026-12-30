@@ -4,6 +4,7 @@ import {
   describeExamEnterErrorDe,
   describeExamStateDe,
   parseMissingExamLink,
+  resolveLearnerExamEntryView,
 } from "./exam-entry-helpers.js";
 
 describe("exam-entry-helpers", () => {
@@ -44,5 +45,38 @@ describe("exam-entry-helpers", () => {
     expect(canSubmitStartCode("   ", "running", false)).toBe(false);
     expect(canSubmitStartCode("4821", "preparing", false)).toBe(false);
     expect(canSubmitStartCode("4821", "running", true)).toBe(false);
+  });
+
+  it("allows resuming a writing attempt ONLY while exam is running, showing an ended notice in collecting/closed/archived", () => {
+    const writing = { state: "writing", workspaceId: "42" };
+    expect(resolveLearnerExamEntryView("running", writing)).toBe("resume_writing");
+    expect(resolveLearnerExamEntryView("collecting", writing)).toBe("ended_writing");
+    expect(resolveLearnerExamEntryView("closed", writing)).toBe("ended_writing");
+    expect(resolveLearnerExamEntryView("archived", writing)).toBe("ended_writing");
+
+    for (const submittedState of [
+      "submitted",
+      "frozen",
+      "checking",
+      "checked",
+      "sent",
+      "error",
+    ]) {
+      expect(
+        resolveLearnerExamEntryView("closed", {
+          state: submittedState,
+          workspaceId: "42",
+        }),
+      ).toBe("submitted");
+    }
+
+    expect(resolveLearnerExamEntryView("preparing", undefined)).toBe("preparing");
+    expect(resolveLearnerExamEntryView("running", undefined)).toBe("enter_start_code");
+    expect(resolveLearnerExamEntryView("collecting", undefined)).toBe(
+      "ended_without_attempt",
+    );
+    expect(resolveLearnerExamEntryView("closed", undefined)).toBe(
+      "ended_without_attempt",
+    );
   });
 });

@@ -1464,5 +1464,776 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
       ).toEqual({ processed: 1, sent: 1, retryable: 0, permanent: 0 });
       expect(sentScores).toEqual(["0.5", "0.95"]);
     });
+
+    it("discards stale failed_permanent and unsent outbox entries on re-grade and blocks retrying or draining stale/unreleased generations", async () => {
+      let respond401 = true;
+      const sentScores: string[] = [];
+
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        if (respond401) {
+          return new Response("Unauthorized", { status: 401 });
+        }
+        const body = typeof init?.body === "string" ? init.body : "";
+        const match = /<textString>([^<]+)<\/textString>/.exec(body);
+        if (match?.[1] !== undefined) {
+          sentScores.push(match[1]);
+        }
+        return new Response(poxResponseXml("success"), { status: 200 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-stale",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Stale Outbox Schutz",
+          examSlug: "q1/stale-check",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 30,
+          startCode: "2468",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const student = await launchLti11({
+        user: "stu-stale",
+        role: "Learner",
+        resourceLinkId: "rl-stale-1",
+        custom: { exam_slug: "q1/stale-check" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-stale-1",
+      });
+
+      const enter = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "2468" },
+      });
+      const attemptId = enter.json<{ attemptId: string }>().attemptId;
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+
+      // Gen 1: grade 10/20 -> release -> permanent 401 failure.
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 10, pointsMax: 20 },
+      });
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 1_000)),
+      ).toEqual({ processed: 1, sent: 0, retryable: 0, permanent: 1 });
+
+      // Gen 2: teacher re-grades to 15/20 (unreleased). The failed_permanent gen-1 row MUST be deleted!
+      respond401 = false;
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 15, pointsMax: 20 },
+      });
+
+      const retryFailedAfterRegrade = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/outbox/retry-failed`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(retryFailedAfterRegrade.statusCode).toBe(200);
+      expect(retryFailedAfterRegrade.json<{ retriedCount: number }>().retriedCount).toBe(0);
+
+      const detailGen2 = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/exams/${examId}`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+      });
+      const detailGen2Body = detailGen2.json<{
+        attempts: Array<{ lmsPassback?: { outboxStatus?: string } }>;
+        ltiSummary: { readyToReleaseCount: number; failedCount: number; sentCount: number };
+      }>();
+      expect(detailGen2Body.attempts[0]?.lmsPassback?.outboxStatus).toBeUndefined();
+      expect(detailGen2Body.ltiSummary).toMatchObject({
+        readyToReleaseCount: 1,
+        failedCount: 0,
+        sentCount: 0,
+      });
+
+      // Drain sends nothing while gen 2 is unreleased.
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 5_000)),
+      ).toEqual({ processed: 0, sent: 0, retryable: 0, permanent: 0 });
+      expect(sentScores).toEqual([]);
+
+      // Release gen 2 (15/20) -> succeeds (0.75).
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 10_000)),
+      ).toEqual({ processed: 1, sent: 1, retryable: 0, permanent: 0 });
+      expect(sentScores).toEqual(["0.75"]);
+
+      // Gen 3: teacher re-grades to 18/20 (unreleased).
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 18, pointsMax: 20 },
+      });
+
+      // Old gen-2 `sent` row must NOT masquerade as current gen-3 delivery status!
+      const detailGen3 = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/exams/${examId}`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+      });
+      const detailGen3Body = detailGen3.json<{
+        attempts: Array<{ lmsPassback?: { outboxStatus?: string } }>;
+        ltiSummary: { readyToReleaseCount: number; sentCount: number };
+      }>();
+      expect(detailGen3Body.attempts[0]?.lmsPassback?.outboxStatus).toBeUndefined();
+      expect(detailGen3Body.ltiSummary).toMatchObject({
+        readyToReleaseCount: 1,
+        sentCount: 0,
+      });
+
+      // Simulate stale leftover rows (e.g. from an in-flight worker race) for old gen 2:
+      const { staleFailedId } = backend.dbManager.writeTx((db) => {
+        const sentRow = db
+          .prepare(
+            "SELECT binding_id, user_id, payload_json FROM lms_grade_outbox WHERE exam_attempt_id = ? LIMIT 1",
+          )
+          .get(Number(attemptId)) as {
+          binding_id: number;
+          user_id: number;
+          payload_json: string;
+        };
+        const nowIso = new Date().toISOString();
+        const insFailed = db
+          .prepare(
+            `INSERT INTO lms_grade_outbox
+               (binding_id, user_id, exam_attempt_id, idempotency_key, payload_json,
+                status, attempts, next_retry_at, last_error, created_at)
+             VALUES (?, ?, ?, ?, ?, 'failed_permanent', 1, ?, 'old error', ?)`,
+          )
+          .run(
+            sentRow.binding_id,
+            sentRow.user_id,
+            Number(attemptId),
+            `exam:${examId}:attempt:${attemptId}:gen:2:stale-failed`,
+            sentRow.payload_json,
+            nowIso,
+            nowIso,
+          );
+        db.prepare(
+          `INSERT INTO lms_grade_outbox
+             (binding_id, user_id, exam_attempt_id, idempotency_key, payload_json,
+              status, attempts, next_retry_at, created_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)`,
+        ).run(
+          sentRow.binding_id,
+          sentRow.user_id,
+          Number(attemptId),
+          `exam:${examId}:attempt:${attemptId}:gen:2:stale-pending`,
+          sentRow.payload_json,
+          nowIso,
+          nowIso,
+        );
+        return { staleFailedId: String(insFailed.lastInsertRowid) };
+      }, "test:insert-stale-outbox");
+
+      // Single retry rejects stale row with 409; bulk retry-failed skips it; worker purges stale pending without sending!
+      const singleRetry = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/outbox/${staleFailedId}/retry`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(singleRetry.statusCode).toBe(409);
+      expect(singleRetry.json<{ code: string }>().code).toBe("outbox_entry_stale");
+
+      const bulkRetry = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/outbox/retry-failed`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(bulkRetry.json<{ retriedCount: number }>().retriedCount).toBe(0);
+
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 20_000)),
+      ).toEqual({ processed: 0, sent: 0, retryable: 0, permanent: 0 });
+      expect(sentScores).toEqual(["0.75"]);
+
+      // Releasing gen 3 sends ONLY the new 18/20 (0.9) and discards the stale failed_permanent row.
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 30_000)),
+      ).toEqual({ processed: 1, sent: 1, retryable: 0, permanent: 0 });
+      expect(sentScores).toEqual(["0.75", "0.9"]);
+    });
+
+    it("freezes writing workspace, clears session lock on grading, and keeps workspace non-writable (423) even after permanent outbox error", async () => {
+      const fakeFetch: typeof fetch = async () =>
+        new Response("Unauthorized", { status: 401 });
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-freeze",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Freeze Error Test",
+          examSlug: "q1/freeze-err",
+          moduleKind: "python",
+          examMode: "klausur",
+          durationMinutes: 45,
+          startCode: "3579",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const student = await launchLti11({
+        user: "stu-freeze",
+        role: "Learner",
+        resourceLinkId: "rl-freeze-1",
+        custom: { exam_slug: "q1/freeze-err" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-freeze-1",
+      });
+
+      const enter = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "3579" },
+      });
+      expect(enter.statusCode).toBe(200);
+      const { attemptId, workspaceId } = enter.json<{
+        attemptId: string;
+        workspaceId: string;
+      }>();
+
+      // Session is locked while writing.
+      const meLocked = await backend.app.inject({
+        method: "GET",
+        url: "/api/v2/auth/me",
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(
+        meLocked.json<{ principal: { examLockAttemptId?: string } }>().principal
+          .examLockAttemptId,
+      ).toBe(attemptId);
+
+      // Fetch file ID & verify writable while running.
+      const wsBefore = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/workspaces/${workspaceId}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      const file = wsBefore.json<{
+        files: Array<{ id: string; version: number }>;
+      }>().files[0]!;
+      const saveOk = await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/workspaces/${workspaceId}/files/${file.id}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: {
+          content: "print('draft')\n",
+          expectedVersion: file.version,
+          clientSessionId: "stu-freeze-sess",
+          clientSeq: 1,
+        },
+      });
+      expect(saveOk.statusCode).toBe(200);
+      const nextVersion = saveOk.json<{ version: number }>().version;
+
+      // Teacher closes exam directly while attempt is still in `writing`, then grades it.
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "closed" },
+      });
+      const gradeRes = await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 12, pointsMax: 20 },
+      });
+      expect(gradeRes.statusCode).toBe(200);
+
+      // Workspace MUST now be marked is_readonly = 1 and student session lock cleared.
+      const wsRo = backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT is_readonly FROM workspaces WHERE id = ?")
+          .get(Number(workspaceId)) as { is_readonly: number },
+      );
+      expect(wsRo.is_readonly).toBe(1);
+
+      const meUnlocked = await backend.app.inject({
+        method: "GET",
+        url: "/api/v2/auth/me",
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(
+        meUnlocked.json<{ principal: { examLockAttemptId?: string } }>()
+          .principal.examLockAttemptId,
+      ).toBeUndefined();
+
+      // Release -> permanent 401 -> exam_attempts.state becomes 'error'.
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 1_000)),
+      ).toEqual({ processed: 1, sent: 0, retryable: 0, permanent: 1 });
+
+      const attemptState = backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT state FROM exam_attempts WHERE id = ?")
+          .get(Number(attemptId)) as { state: string },
+      );
+      expect(attemptState.state).toBe("error");
+
+      // Saving a file MUST fail with 423 (both via is_readonly=1 AND via 'error' in FROZEN_EXAM_STATES).
+      const saveAfterError = await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/workspaces/${workspaceId}/files/${file.id}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: {
+          content: "print('cheat')\n",
+          expectedVersion: nextVersion,
+          clientSessionId: "stu-freeze-sess",
+          clientSeq: 2,
+        },
+      });
+      expect(saveAfterError.statusCode).toBe(423);
+
+      // Even if is_readonly were cleared in DB, 'error' state alone still blocks writes with 423!
+      backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE workspaces SET is_readonly = 0 WHERE id = ?").run(
+          Number(workspaceId),
+        );
+      }, "test:clear-readonly-to-verify-error-freeze");
+
+      const wsErrorState = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/workspaces/${workspaceId}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(wsErrorState.json<{ frozen: boolean }>().frozen).toBe(true);
+
+      const saveErrorOnly = await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/workspaces/${workspaceId}/files/${file.id}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: {
+          content: "print('cheat2')\n",
+          expectedVersion: nextVersion,
+          clientSessionId: "stu-freeze-sess",
+          clientSeq: 3,
+        },
+      });
+      expect(saveErrorOnly.statusCode).toBe(423);
+    });
+
+    it("clears stale examId and examSlug from dock_bindings metadata when a Moodle activity is reconfigured to a non-exam assignment", async () => {
+      let fetchCalls = 0;
+      const fakeFetch: typeof fetch = async () => {
+        fetchCalls += 1;
+        return new Response(poxResponseXml("success"), { status: 200 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-rebind",
+        role: "Instructor",
+      });
+
+      const examRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Alte Klausur",
+          examSlug: "q1/klausur-alt",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 30,
+          startCode: "1357",
+        },
+      });
+      const examId = examRes.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const normalAssign = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/assignments`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          slug: "q1/uebung-normal",
+          title: "Normale Übung",
+          moduleKind: "python",
+          preset: "practice",
+        },
+      });
+      const normalAssignmentId = normalAssign.json<{ id: string }>().id;
+
+      // 1. Learner launches rl-rebind pointing at exam q1/klausur-alt.
+      const stuExamLaunch = await launchLti11({
+        user: "stu-rebind",
+        role: "Learner",
+        resourceLinkId: "rl-rebind",
+        custom: { exam_slug: "q1/klausur-alt" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-rebind-1",
+      });
+      expect(stuExamLaunch.examId).toBe(examId);
+
+      const enter = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${stuExamLaunch.accessToken}` },
+        payload: { startCode: "1357" },
+      });
+      const attemptId = enter.json<{ attemptId: string }>().attemptId;
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${stuExamLaunch.accessToken}` },
+      });
+
+      // 2. Teacher reconfigures the SAME Moodle activity rl-rebind to point at a normal non-exam assignment.
+      const stuNormalLaunch = await launchLti11({
+        user: "stu-rebind",
+        role: "Learner",
+        resourceLinkId: "rl-rebind",
+        custom: { assignment_slug: "q1/uebung-normal" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-rebind-1",
+      });
+      expect(stuNormalLaunch.examId).toBeNull();
+
+      // Verify dock_bindings metadata no longer carries stale examId / examSlug!
+      const binding = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT target_type, target_id, metadata_json FROM dock_bindings WHERE external_resource = 'rl-rebind'",
+          )
+          .get() as {
+          target_type: string;
+          target_id: number;
+          metadata_json: string;
+        },
+      );
+      expect(binding.target_type).toBe("assignment");
+      expect(String(binding.target_id)).toBe(normalAssignmentId);
+      const parsedMeta = JSON.parse(binding.metadata_json) as Record<string, unknown>;
+      expect(parsedMeta["examId"]).toBeUndefined();
+      expect(parsedMeta["examSlug"]).toBeUndefined();
+
+      // 3. Grading & releasing the old exam MUST NOT enqueue or send grades to the reconfigured activity!
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 17, pointsMax: 20 },
+      });
+      const rel = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(rel.statusCode).toBe(200);
+      expect(rel.json<{ enqueuedCount: number }>()).toMatchObject({
+        enqueuedCount: 0,
+      });
+
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 1_000)),
+      ).toEqual({ processed: 0, sent: 0, retryable: 0, permanent: 0 });
+      expect(fetchCalls).toBe(0);
+    });
+
+    it("restricts automated grader exam score recording to course managers and gradable attempt states", async () => {
+      const { backend, launchLti11 } = await createHarness();
+
+      const teacher = await launchLti11({
+        user: "teacher-grader",
+        role: "Instructor",
+      });
+
+      const assignRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/assignments`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          slug: "q1/auto-check-exam",
+          title: "Auto Check Exam",
+          moduleKind: "python",
+          preset: "exam",
+          starterFiles: [
+            { path: "main.py", content: "print(42)\n" },
+            {
+              path: "hidden_tests/check.json",
+              content: JSON.stringify({ expectedStdout: "42\n" }),
+              mode: "hidden",
+            },
+          ],
+        },
+      });
+      expect(assignRes.statusCode).toBe(201);
+      const assignmentId = assignRes.json<{ id: string }>().id;
+
+      const examRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Auto Check Exam",
+          assignmentId,
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 30,
+          startCode: "8642",
+        },
+      });
+      const examId = examRes.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      // Provision a learner + a tutor (teaching assistant) in the same course.
+      const student1 = await launchLti11({
+        user: "stu-grader-1",
+        role: "Learner",
+        resourceLinkId: "rl-grader",
+        custom: { assignment_slug: "q1/auto-check-exam" },
+      });
+      const student2 = await launchLti11({
+        user: "stu-grader-2",
+        role: "Learner",
+        resourceLinkId: "rl-grader",
+        custom: { assignment_slug: "q1/auto-check-exam" },
+      });
+      const tutorLaunch = await launchLti11({
+        user: "tutor-grader-1",
+        role: "Learner",
+      });
+      // Promote tutorLaunch user to course role 'tutor' (staff, but NOT canManageCourse).
+      const tutorMe = await backend.app.inject({
+        method: "GET",
+        url: "/api/v2/auth/me",
+        headers: { host: HOST, authorization: `Bearer ${tutorLaunch.accessToken}` },
+      });
+      const tutorUserId = Number(
+        tutorMe.json<{ principal: { userId: string } }>().principal.userId,
+      );
+      backend.dbManager.writeTx((db) => {
+        db.prepare(
+          "UPDATE course_memberships SET role = 'tutor' WHERE course_id = ? AND user_id = ?",
+        ).run(Number(teacher.courseId), tutorUserId);
+      }, "test:set-tutor-role");
+
+      // Both students enter and submit.
+      const enter1 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student1.accessToken}` },
+        payload: { startCode: "8642" },
+      });
+      const { attemptId: attempt1Id, workspaceId: ws1Id } = enter1.json<{
+        attemptId: string;
+        workspaceId: string;
+      }>();
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${student1.accessToken}` },
+      });
+
+      const enter2 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student2.accessToken}` },
+        payload: { startCode: "8642" },
+      });
+      const { attemptId: attempt2Id, workspaceId: ws2Id } = enter2.json<{
+        attemptId: string;
+        workspaceId: string;
+      }>();
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${student2.accessToken}` },
+      });
+
+      // Archive student2's attempt to verify non-gradable states are excluded.
+      backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE exam_attempts SET state = 'archived' WHERE id = ?").run(
+          Number(attempt2Id),
+        );
+      }, "test:archive-attempt2");
+
+      // 1. Tutor runs grader on student1's submitted workspace -> 200 OK, MUST NOT write exam_attempts!
+      const tutorGrade = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws1Id}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${tutorLaunch.accessToken}` },
+        payload: {},
+      });
+      expect(tutorGrade.statusCode).toBe(200);
+      const tutorGradeBody = tutorGrade.json<{
+        passedTests: number;
+        totalTests: number;
+      }>();
+      expect(tutorGradeBody.totalTests).toBeGreaterThan(0);
+      expect(tutorGradeBody.passedTests).toBe(tutorGradeBody.totalTests);
+
+      const attempt1AfterTutor = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT state, result_passed, result_overall, result_points, result_points_max FROM exam_attempts WHERE id = ?",
+          )
+          .get(Number(attempt1Id)) as {
+          state: string;
+          result_passed: number | null;
+          result_overall: number | null;
+          result_points: number | null;
+          result_points_max: number | null;
+        },
+      );
+      expect(attempt1AfterTutor).toEqual({
+        state: "frozen",
+        result_passed: null,
+        result_overall: null,
+        result_points: null,
+        result_points_max: null,
+      });
+
+      // 2. Teacher (canManageCourse) runs grader on student1 -> records preliminary points without releasing!
+      const teacherGrade1 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws1Id}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(teacherGrade1.statusCode).toBe(200);
+
+      const attempt1AfterTeacher = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT state, result_passed, result_overall, result_points, result_points_max, released_at FROM exam_attempts WHERE id = ?",
+          )
+          .get(Number(attempt1Id)) as {
+          state: string;
+          result_passed: number | null;
+          result_overall: number | null;
+          result_points: number | null;
+          result_points_max: number | null;
+          released_at: string | null;
+        },
+      );
+      expect(attempt1AfterTeacher).toEqual({
+        state: "checked",
+        result_passed: tutorGradeBody.passedTests,
+        result_overall: tutorGradeBody.totalTests,
+        result_points: tutorGradeBody.passedTests,
+        result_points_max: tutorGradeBody.totalTests,
+        released_at: null,
+      });
+
+      // 3. Teacher runs grader on student2's ARCHIVED attempt -> MUST NOT touch exam_attempts!
+      const teacherGrade2 = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/workspaces/${ws2Id}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      expect(teacherGrade2.statusCode).toBe(200);
+
+      const attempt2AfterTeacher = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT state, result_points, result_points_max FROM exam_attempts WHERE id = ?",
+          )
+          .get(Number(attempt2Id)) as {
+          state: string;
+          result_points: number | null;
+          result_points_max: number | null;
+        },
+      );
+      expect(attempt2AfterTeacher).toEqual({
+        state: "archived",
+        result_points: null,
+        result_points_max: null,
+      });
+    });
   });
 });

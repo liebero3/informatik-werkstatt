@@ -72,3 +72,55 @@ export function canSubmitStartCode(
 ): boolean {
   return !busy && examState === "running" && rawCode.trim().length > 0;
 }
+
+export const SUBMITTED_EXAM_ATTEMPT_STATES: ReadonlySet<string> = new Set([
+  "submitted",
+  "frozen",
+  "checking",
+  "checked",
+  "sent",
+  "error",
+]);
+
+export type LearnerExamEntryView =
+  | "submitted"
+  | "resume_writing"
+  | "ended_writing"
+  | "preparing"
+  | "enter_start_code"
+  | "ended_without_attempt";
+
+/**
+ * Determines which learner screen `ExamEntryPanel` should show for a given exam lifecycle
+ * state and optional own attempt. Importantly, an unsubmitted `writing` attempt may only
+ * resume via `POST /enter` while `examState === "running"` — once the exam moves to
+ * `collecting`, `closed`, or `archived`, learners see a status notice instead of triggering
+ * a 409 `exam_not_running` error.
+ */
+export function resolveLearnerExamEntryView(
+  examState: ExamLifecycleState,
+  attempt: { readonly state: string; readonly workspaceId?: string } | undefined,
+): LearnerExamEntryView {
+  if (attempt !== undefined && SUBMITTED_EXAM_ATTEMPT_STATES.has(attempt.state)) {
+    return "submitted";
+  }
+  if (attempt !== undefined && attempt.state === "writing") {
+    if (examState === "running" && attempt.workspaceId !== undefined) {
+      return "resume_writing";
+    }
+    if (
+      examState === "collecting" ||
+      examState === "closed" ||
+      examState === "archived"
+    ) {
+      return "ended_writing";
+    }
+  }
+  if (examState === "preparing") {
+    return "preparing";
+  }
+  if (examState === "running") {
+    return "enter_start_code";
+  }
+  return "ended_without_attempt";
+}

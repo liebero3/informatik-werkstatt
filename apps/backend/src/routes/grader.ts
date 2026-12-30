@@ -25,6 +25,7 @@ import {
   isGraderProblem,
   readWorkspaceHelp,
 } from "../courses/assignment-hints.js";
+import { canManageCourse } from "../courses/assignment-access.js";
 import { getAssignment } from "../courses/assignment-store.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
@@ -155,6 +156,8 @@ interface WorkspaceGradeAuthRow extends WorkspaceSyncState {
   exam_attempt_state: string | null;
   exam_state: string | null;
   exam_check_allowed: number | null;
+  exam_course_id: number | null;
+  exam_school_id: number | null;
 }
 
 interface WorkspaceGradeFileRow {
@@ -603,7 +606,9 @@ export function registerGraderRoutes(
                     COALESCE(cm.role, u.school_role) = 'student' AS is_learner,
                     ea.state AS exam_attempt_state,
                     e.state AS exam_state,
-                    e.check_allowed AS exam_check_allowed
+                    e.check_allowed AS exam_check_allowed,
+                    e.course_id AS exam_course_id,
+                    e.school_id AS exam_school_id
                FROM workspaces w
                JOIN users u ON u.id = w.owner_id
                LEFT JOIN course_memberships cm
@@ -745,12 +750,24 @@ export function registerGraderRoutes(
             userId: Number.parseInt(principal.userId, 10),
             result,
           });
-          // When staff grades a submitted/frozen exam workspace, record automated test counts
-          // as preliminary points without ever releasing or pushing to Moodle behind their back.
+          // When a course manager grades a submitted/frozen exam workspace, record automated test
+          // counts as preliminary points without ever releasing or pushing to Moodle.
+          const autoGradableExamStates = new Set([
+            "submitted",
+            "frozen",
+            "checking",
+            "checked",
+            "sent",
+            "error",
+          ]);
+          const examCourseId = ws.exam_course_id ?? ws.course_id;
+          const examSchoolId = ws.exam_school_id ?? ws.owner_school_id;
           if (
-            access.isStaff &&
             ws.exam_attempt_id !== null &&
-            ws.exam_attempt_state !== "writing" &&
+            examCourseId !== null &&
+            ws.exam_attempt_state !== null &&
+            autoGradableExamStates.has(ws.exam_attempt_state) &&
+            canManageCourse(dbManager, principal, examCourseId, examSchoolId) &&
             result.totalTests > 0
           ) {
             const checkedNowIso = new Date().toISOString();
@@ -767,7 +784,8 @@ export function registerGraderRoutes(
                           ELSE state
                         END,
                         updated_at = ?
-                  WHERE id = ?`,
+                  WHERE id = ?
+                    AND state IN ('submitted', 'frozen', 'checking', 'checked', 'sent', 'error')`,
               ).run(
                 result.passedTests,
                 result.totalTests,

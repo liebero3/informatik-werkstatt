@@ -424,6 +424,7 @@ function upsertDockBindingPreservingMetadata(
     readonly externalContext: string;
     readonly externalResource: string;
     readonly fields: Readonly<Record<string, unknown>>;
+    readonly removeKeys?: readonly string[];
     readonly userOutcome?: {
       readonly userId: number;
       readonly grading: LtiLaunchGrading;
@@ -449,6 +450,9 @@ function upsertDockBindingPreservingMetadata(
 
   const mergedMetadataJson = mergeDockBindingMetadata(existing?.metadata_json, {
     fields: params.fields,
+    ...(params.removeKeys !== undefined
+      ? { removeKeys: params.removeKeys }
+      : {}),
     ...(params.userOutcome !== undefined
       ? { userOutcome: params.userOutcome }
       : {}),
@@ -808,6 +812,15 @@ export function resolveLtiLaunchIdentityAndBindings(
                 ? { assignmentSlug: matchedExam.linked_assignment_slug }
                 : {}),
             },
+            ...(matchedExam.assignment_id === null
+              ? {
+                  removeKeys: [
+                    "assignmentSlug",
+                    "templateSlug",
+                    "continueFromSlug",
+                  ],
+                }
+              : {}),
             ...(userOutcomeUpdate !== undefined
               ? { userOutcome: userOutcomeUpdate }
               : {}),
@@ -839,7 +852,10 @@ export function resolveLtiLaunchIdentityAndBindings(
           ? undefined
           : (db
               .prepare(
-                `SELECT b.target_id, json_extract(b.metadata_json, '$.assignmentSlug') AS bound_slug
+                `SELECT b.target_id,
+                        json_extract(b.metadata_json, '$.assignmentSlug') AS bound_slug,
+                        json_extract(b.metadata_json, '$.examId') AS bound_exam_id,
+                        json_extract(b.metadata_json, '$.examSlug') AS bound_exam_slug
                    FROM dock_bindings b
                    JOIN assignments a ON a.id = b.target_id AND a.course_id = ?
                   WHERE b.school_id = ? AND b.dock_kind = ? AND b.platform_id = ?
@@ -852,7 +868,14 @@ export function resolveLtiLaunchIdentityAndBindings(
                 input.platform.id,
                 input.contextId,
                 resourceLinkId,
-              ) as { target_id: number; bound_slug: string | null } | undefined);
+              ) as
+              | {
+                  target_id: number;
+                  bound_slug: string | null;
+                  bound_exam_id: number | null;
+                  bound_exam_slug: string | null;
+                }
+              | undefined);
 
       // Slug resolution is resilient to LMS backup/restore ID drift.
       const found =
@@ -904,10 +927,15 @@ export function resolveLtiLaunchIdentityAndBindings(
           examId = linkedExam.id;
         }
 
+        const hasStaleExamMetadata =
+          examId === null &&
+          (binding?.bound_exam_id !== null && binding?.bound_exam_id !== undefined ||
+            binding?.bound_exam_slug !== null && binding?.bound_exam_slug !== undefined);
         const bindingOutdated =
           binding === undefined ||
           binding.target_id !== assignmentId ||
-          (hasAssignmentSlug && binding.bound_slug !== canonicalAssignmentSlug);
+          (hasAssignmentSlug && binding.bound_slug !== canonicalAssignmentSlug) ||
+          hasStaleExamMetadata;
         const shouldPersistBinding =
           (resourceLinkId.length > 0 &&
             (bindingOutdated || examId !== null || userOutcomeUpdate !== undefined)) ||
@@ -930,6 +958,8 @@ export function resolveLtiLaunchIdentityAndBindings(
               continueFromSlug: canonicalContinueFromSlug,
               ...(examId !== null ? { examId } : {}),
             },
+            // Clear stale exam linkage when an LMS activity is reconfigured to a regular assignment.
+            ...(examId === null ? { removeKeys: ["examId", "examSlug"] } : {}),
             ...(userOutcomeUpdate !== undefined
               ? { userOutcome: userOutcomeUpdate }
               : {}),

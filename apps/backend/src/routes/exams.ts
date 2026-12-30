@@ -33,7 +33,9 @@ import {
   type ExamArchiveAttemptInput,
 } from "../exams/archive-builder.js";
 import {
+  countOutboxStatuses,
   listExamOutboxEntries,
+  purgeUnsentAttemptOutboxEntries,
   readLatestOutboxByAttempt,
   releaseExamAttemptGrades,
   resolveAttemptLmsPassback,
@@ -696,29 +698,15 @@ export function registerExamRoutes(
 
           if (isStaff) {
             const latestOutbox = readLatestOutboxByAttempt(db, exam.id);
-            let outboxPending = 0;
-            let outboxSent = 0;
-            let outboxRetrying = 0;
-            let outboxFailed = 0;
-            for (const entry of latestOutbox.values()) {
-              if (entry.status === "pending" || entry.status === "sending") {
-                outboxPending += 1;
-              } else if (entry.status === "sent") {
-                outboxSent += 1;
-              } else if (entry.status === "failed_retryable") {
-                outboxRetrying += 1;
-              } else if (entry.status === "failed_permanent") {
-                outboxFailed += 1;
-              }
-            }
+            const counts = countOutboxStatuses(latestOutbox.values());
             gradeSummary = {
               graded: stats.graded ?? 0,
               readyToRelease: stats.ready_to_release ?? 0,
               released: stats.released ?? 0,
-              outboxPending,
-              outboxSent,
-              outboxRetrying,
-              outboxFailed,
+              outboxPending: counts.pending,
+              outboxSent: counts.sent,
+              outboxRetrying: counts.retrying,
+              outboxFailed: counts.failed,
             };
           }
 
@@ -905,11 +893,8 @@ export function registerExamRoutes(
         }
 
         const latestOutbox = readLatestOutboxByAttempt(db, examId);
+        const outboxCounts = countOutboxStatuses(latestOutbox.values());
         let readyToReleaseCount = 0;
-        let pendingCount = 0;
-        let sentCount = 0;
-        let retryableCount = 0;
-        let failedCount = 0;
         let ungradedCount = 0;
         let hasGradedLtiBindings = false;
 
@@ -934,18 +919,6 @@ export function registerExamRoutes(
             a.released_at === null
           ) {
             readyToReleaseCount += 1;
-          }
-
-          if (outbox !== undefined) {
-            if (outbox.status === "pending" || outbox.status === "sending") {
-              pendingCount += 1;
-            } else if (outbox.status === "sent") {
-              sentCount += 1;
-            } else if (outbox.status === "failed_retryable") {
-              retryableCount += 1;
-            } else if (outbox.status === "failed_permanent") {
-              failedCount += 1;
-            }
           }
 
           return {
@@ -1014,10 +987,10 @@ export function registerExamRoutes(
           ltiSummary: {
             hasGradedLtiBindings,
             readyToReleaseCount,
-            pendingCount,
-            sentCount,
-            retryableCount,
-            failedCount,
+            pendingCount: outboxCounts.pending,
+            sentCount: outboxCounts.sent,
+            retryableCount: outboxCounts.retrying,
+            failedCount: outboxCounts.failed,
             ungradedCount,
           },
         };
@@ -1940,12 +1913,17 @@ export function registerExamRoutes(
       const txResult = dbManager.writeTx((db) => {
         const attempt = db
           .prepare(
-            `SELECT id, state, result_message
+            `SELECT id, state, workspace_id, result_message
                FROM exam_attempts
               WHERE id = ? AND exam_id = ?`,
           )
           .get(attemptId, examId) as
-          | { id: number; state: string; result_message: string | null }
+          | {
+              id: number;
+              state: string;
+              workspace_id: number | null;
+              result_message: string | null;
+            }
           | undefined;
 
         if (attempt === undefined) {
@@ -1979,6 +1957,22 @@ export function registerExamRoutes(
           attemptId,
           examId,
         );
+
+        // Freeze the exam workspace and lift any session lock when grading an unsubmitted writing attempt.
+        if (attempt.state === "writing") {
+          if (attempt.workspace_id !== null) {
+            db.prepare(
+              "UPDATE workspaces SET is_readonly = 1, updated_at = ? WHERE id = ?",
+            ).run(nowIso, attempt.workspace_id);
+          }
+          db.prepare(
+            "UPDATE sessions SET exam_lock_attempt_id = NULL WHERE exam_lock_attempt_id = ?",
+          ).run(attempt.id);
+        }
+
+        // Discard any unsent or failed outbox rows from previous grading revisions so they can
+        // never be retried or transmitted over this new, unreleased score.
+        purgeUnsentAttemptOutboxEntries(db, attempt.id);
 
         return {
           kind: "ok" as const,
@@ -2201,6 +2195,13 @@ export function registerExamRoutes(
         return reply.code(409).send({
           code: "outbox_in_progress",
           message: "Grade delivery is currently in progress",
+        });
+      }
+      if (result.kind === "stale") {
+        return reply.code(409).send({
+          code: "outbox_entry_stale",
+          message:
+            "This outbox entry belongs to an older or unreleased grading revision and cannot be retried",
         });
       }
 

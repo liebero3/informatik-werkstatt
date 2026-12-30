@@ -72,6 +72,7 @@ const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
   "checking",
   "checked",
   "sent",
+  "error",
   "archived",
 ]);
 

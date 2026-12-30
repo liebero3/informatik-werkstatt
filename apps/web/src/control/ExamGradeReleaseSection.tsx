@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { OIDE_API_PREFIX } from "@oide/contracts";
 import {
+  EMPTY_EXAM_LTI_SUMMARY,
   describeAttemptGradeStatusDe,
   describeExamAttemptStateDe,
   formatExamScoreDe,
+  initialScoreDraftForAttempt,
   isAttemptGradable,
   parseExamScoreInputs,
-  summarizeExamPassback,
+  reconcileScoreDrafts,
   type ExamAttemptDetail,
   type ExamDetailResponse,
   type GradeStatusTone,
+  type ScoreDraft,
 } from "./exam-grade-helpers.js";
 
 export interface ExamGradeReleaseSectionProps {
@@ -18,12 +21,6 @@ export interface ExamGradeReleaseSectionProps {
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
   readonly onChanged?: () => void;
-}
-
-interface ScoreDraft {
-  readonly points: string;
-  readonly pointsMax: string;
-  readonly message: string;
 }
 
 function badgeClassForTone(tone: GradeStatusTone): string {
@@ -52,21 +49,6 @@ function badgeStyleForTone(tone: GradeStatusTone): Record<string, string> | unde
   return undefined;
 }
 
-function initialDraftForAttempt(
-  attempt: ExamAttemptDetail,
-  defaultMax: string,
-): ScoreDraft {
-  return {
-    points:
-      attempt.resultPoints !== undefined ? String(attempt.resultPoints) : "",
-    pointsMax:
-      attempt.resultPointsMax !== undefined
-        ? String(attempt.resultPointsMax)
-        : defaultMax,
-    message: attempt.resultMessage ?? "",
-  };
-}
-
 /**
  * Teacher view for entering exam attempt points, explicitly releasing grades to Moodle
  * (LTI 1.1 Outcomes / LTI 1.3 AGS), and monitoring / retrying `lms_grade_outbox` deliveries.
@@ -82,52 +64,67 @@ export function ExamGradeReleaseSection({
   const [detail, setDetail] = useState<ExamDetailResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [defaultMaxPoints, setDefaultMaxPoints] = useState<string>("20");
   const [drafts, setDrafts] = useState<Readonly<Record<string, ScoreDraft>>>({});
+  const defaultMaxPointsRef = useRef<string>("20");
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const loadSeqRef = useRef<number>(0);
 
-  const loadDetail = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/exams/${encodeURIComponent(examId)}`,
-      );
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as {
-          message?: string;
-        };
-        throw new Error(
-          errBody.message ?? `Prüfungsdetails konnten nicht geladen werden (HTTP ${res.status})`,
+  const loadDetail = useCallback(
+    async (refreshAttemptIds?: ReadonlySet<string>) => {
+      const seq = ++loadSeqRef.current;
+      setLoading(true);
+      try {
+        const res = await apiFetch(
+          `${OIDE_API_PREFIX}/exams/${encodeURIComponent(examId)}`,
         );
-      }
-      const next = (await res.json()) as ExamDetailResponse;
-      setDetail(next);
-      setDrafts((prev) => {
-        const updated: Record<string, ScoreDraft> = { ...prev };
-        for (const attempt of next.attempts) {
-          if (updated[attempt.attemptId] === undefined) {
-            updated[attempt.attemptId] = initialDraftForAttempt(
-              attempt,
-              defaultMaxPoints,
-            );
-          }
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as {
+            message?: string;
+          };
+          throw new Error(
+            errBody.message ?? `Prüfungsdetails konnten nicht geladen werden (HTTP ${res.status})`,
+          );
         }
-        return updated;
-      });
-    } catch (err: unknown) {
-      onError(
-        err instanceof Error
-          ? err.message
-          : "Prüfungsdetails konnten nicht geladen werden.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [apiFetch, defaultMaxPoints, examId, onError]);
+        const next = (await res.json()) as ExamDetailResponse;
+        if (seq !== loadSeqRef.current) {
+          return;
+        }
+        setDetail(next);
+        setDrafts((prev) =>
+          reconcileScoreDrafts(
+            prev,
+            next.attempts,
+            defaultMaxPointsRef.current,
+            refreshAttemptIds,
+          ),
+        );
+      } catch (err: unknown) {
+        if (seq === loadSeqRef.current) {
+          onErrorRef.current(
+            err instanceof Error
+              ? err.message
+              : "Prüfungsdetails konnten nicht geladen werden.",
+          );
+        }
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [apiFetch, examId],
+  );
 
   useEffect(() => {
+    defaultMaxPointsRef.current = "20";
     setDrafts({});
+    setDetail(null);
+  }, [examId]);
+
+  useEffect(() => {
     void loadDetail();
-  }, [examId, loadDetail]);
+  }, [loadDetail]);
 
   const updateDraft = (
     attempt: ExamAttemptDetail,
@@ -136,7 +133,7 @@ export function ExamGradeReleaseSection({
     setDrafts((prev) => {
       const current =
         prev[attempt.attemptId] ??
-        initialDraftForAttempt(attempt, defaultMaxPoints);
+        initialScoreDraftForAttempt(attempt, defaultMaxPointsRef.current);
       return {
         ...prev,
         [attempt.attemptId]: { ...current, ...patch },
@@ -149,7 +146,7 @@ export function ExamGradeReleaseSection({
     onNotice(null);
     const draft =
       drafts[attempt.attemptId] ??
-      initialDraftForAttempt(attempt, defaultMaxPoints);
+      initialScoreDraftForAttempt(attempt, defaultMaxPointsRef.current);
     const parsed = parseExamScoreInputs(draft.points, draft.pointsMax);
     if (!parsed.ok) {
       onError(parsed.errorDe);
@@ -179,8 +176,8 @@ export function ExamGradeReleaseSection({
           errBody.message ?? `Punkte konnten nicht gespeichert werden (HTTP ${res.status})`,
         );
       }
-      setDefaultMaxPoints(String(parsed.pointsMax));
-      await loadDetail();
+      defaultMaxPointsRef.current = String(parsed.pointsMax);
+      await loadDetail(new Set([attempt.attemptId]));
       onChanged?.();
       onNotice(
         `Bewertung für ${attempt.displayName} gespeichert (${formatExamScoreDe(parsed.points, parsed.pointsMax)}). Punkte werden erst nach Freigabe übermittelt.`,
@@ -299,9 +296,10 @@ export function ExamGradeReleaseSection({
     return null;
   }
 
-  const rollup = summarizeExamPassback(detail.attempts);
+  const summary = detail.ltiSummary ?? EMPTY_EXAM_LTI_SUMMARY;
   const canManage = detail.canManage !== false;
-  const hasFailedOrRetrying = rollup.retrying > 0 || rollup.failed > 0;
+  const hasFailedOrRetrying =
+    summary.retryableCount > 0 || summary.failedCount > 0;
 
   return (
     <div
@@ -322,38 +320,38 @@ export function ExamGradeReleaseSection({
           <strong style={{ fontSize: "13.5px" }}>
             Abgaben, Punkte &amp; Moodle-Rückgabe
           </strong>
-          {rollup.readyToRelease > 0 ? (
+          {summary.readyToReleaseCount > 0 ? (
             <span class="oide-ctrl-badge oide-ctrl-badge--accent">
-              {rollup.readyToRelease} bereit zur Freigabe
+              {summary.readyToReleaseCount} bereit zur Freigabe
             </span>
           ) : null}
-          {rollup.sent > 0 ? (
+          {summary.sentCount > 0 ? (
             <span class="oide-ctrl-badge oide-ctrl-badge--success">
-              {rollup.sent} in Moodle angekommen
+              {summary.sentCount} in Moodle angekommen
             </span>
           ) : null}
-          {rollup.pending > 0 ? (
+          {summary.pendingCount > 0 ? (
             <span class="oide-ctrl-badge oide-ctrl-badge--accent">
-              {rollup.pending} wird gesendet
+              {summary.pendingCount} wird gesendet
             </span>
           ) : null}
-          {rollup.retrying > 0 ? (
+          {summary.retryableCount > 0 ? (
             <span class="oide-ctrl-badge oide-ctrl-badge--warning">
-              {rollup.retrying} noch nicht angekommen (Wiederholung)
+              {summary.retryableCount} noch nicht angekommen (Wiederholung)
             </span>
           ) : null}
-          {rollup.failed > 0 ? (
+          {summary.failedCount > 0 ? (
             <span
               class="oide-ctrl-badge"
               style={badgeStyleForTone("danger")}
             >
-              {rollup.failed} fehlgeschlagen
+              {summary.failedCount} fehlgeschlagen
             </span>
           ) : null}
         </div>
 
         <div class="oide-ctrl-toolbar">
-          {canManage && rollup.readyToRelease > 0 ? (
+          {canManage && summary.readyToReleaseCount > 0 ? (
             <button
               type="button"
               class="oide-btn oide-btn--primary"
@@ -362,7 +360,7 @@ export function ExamGradeReleaseSection({
             >
               {busyKey === "release-all"
                 ? "Wird freigegeben…"
-                : `Alle bewerteten Punkte freigeben (${rollup.readyToRelease})`}
+                : `Alle bewerteten Punkte freigeben (${summary.readyToReleaseCount})`}
             </button>
           ) : null}
           {canManage && hasFailedOrRetrying ? (
@@ -398,7 +396,7 @@ export function ExamGradeReleaseSection({
               canManage && isAttemptGradable(attempt.state, detail.state);
             const draft =
               drafts[attempt.attemptId] ??
-              initialDraftForAttempt(attempt, defaultMaxPoints);
+              initialScoreDraftForAttempt(attempt, defaultMaxPointsRef.current);
 
             return (
               <div

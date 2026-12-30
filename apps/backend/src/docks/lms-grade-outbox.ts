@@ -200,14 +200,81 @@ export function toStoredUserLtiOutcome(
   };
 }
 
+export function examGradeIdempotencyKey(
+  examId: number,
+  attemptId: number,
+  checkGeneration: number,
+): string {
+  return `exam-grade:${examId}:attempt:${attemptId}:gen:${checkGeneration}`;
+}
+
+/**
+ * Deletes all unsent outbox rows (`pending`, `failed_retryable`, `failed_permanent`) for an
+ * exam attempt. Called whenever a teacher saves a new score so stale or failed rows from an
+ * earlier grading revision can never be retried or delivered after a score edit.
+ */
+export function purgeUnsentAttemptOutboxEntries(
+  db: DatabaseSync,
+  attemptId: number,
+  excludeIdempotencyKey?: string,
+): void {
+  if (excludeIdempotencyKey !== undefined) {
+    db.prepare(
+      `DELETE FROM lms_grade_outbox
+        WHERE exam_attempt_id = ?
+          AND idempotency_key != ?
+          AND status IN ('pending', 'failed_retryable', 'failed_permanent')`,
+    ).run(attemptId, excludeIdempotencyKey);
+    return;
+  }
+  db.prepare(
+    `DELETE FROM lms_grade_outbox
+      WHERE exam_attempt_id = ?
+        AND status IN ('pending', 'failed_retryable', 'failed_permanent')`,
+  ).run(attemptId);
+}
+
+export interface OutboxStatusCounts {
+  readonly pending: number;
+  readonly sent: number;
+  readonly retrying: number;
+  readonly failed: number;
+}
+
+/**
+ * Aggregates current outbox delivery statuses across attempts in one shared place.
+ */
+export function countOutboxStatuses(
+  entries: Iterable<{ readonly status: OutboxStatus }>,
+): OutboxStatusCounts {
+  let pending = 0;
+  let sent = 0;
+  let retrying = 0;
+  let failed = 0;
+  for (const entry of entries) {
+    if (entry.status === "pending" || entry.status === "sending") {
+      pending += 1;
+    } else if (entry.status === "sent") {
+      sent += 1;
+    } else if (entry.status === "failed_retryable") {
+      retrying += 1;
+    } else if (entry.status === "failed_permanent") {
+      failed += 1;
+    }
+  }
+  return { pending, sent, retrying, failed };
+}
+
 /**
  * Merges new metadata fields and an optional per-user LTI outcome entry into an existing
  * `dock_bindings.metadata_json` payload without losing existing fields or other learners' outcomes.
+ * Keys listed in `removeKeys` are explicitly deleted before applying `fields`.
  */
 export function mergeDockBindingMetadata(
   existingJson: string | null | undefined,
   updates: {
     readonly fields?: Readonly<Record<string, unknown>>;
+    readonly removeKeys?: readonly string[];
     readonly userOutcome?: {
       readonly userId: number;
       readonly grading: LtiLaunchGrading;
@@ -216,6 +283,11 @@ export function mergeDockBindingMetadata(
   },
 ): string {
   const base = parseBindingMetadata(existingJson);
+  if (updates.removeKeys !== undefined) {
+    for (const key of updates.removeKeys) {
+      delete base[key];
+    }
+  }
   if (updates.fields !== undefined) {
     for (const [k, v] of Object.entries(updates.fields)) {
       if (v !== undefined) {
@@ -362,7 +434,8 @@ export function resolveAttemptLmsPassback(
 }
 
 /**
- * Reads the latest `lms_grade_outbox` status per `exam_attempt_id` for an exam.
+ * Reads the latest `lms_grade_outbox` status per `exam_attempt_id` for the attempt's
+ * current released grading generation (`released_at IS NOT NULL` + matching `check_generation`).
  */
 export function readLatestOutboxByAttempt(
   db: DatabaseSync,
@@ -370,27 +443,39 @@ export function readLatestOutboxByAttempt(
 ): Map<number, AttemptLatestOutboxSummary> {
   const rows = db
     .prepare(
-      `SELECT o.id, o.exam_attempt_id, o.status, o.attempts, o.next_retry_at,
-              o.last_error, o.sent_at, o.created_at
+      `SELECT o.id, o.exam_attempt_id, o.idempotency_key, o.status, o.attempts,
+              o.next_retry_at, o.last_error, o.sent_at, o.created_at,
+              ea.exam_id, ea.check_generation, ea.released_at
          FROM lms_grade_outbox o
          JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
         WHERE ea.exam_id = ?
+          AND ea.released_at IS NOT NULL
         ORDER BY o.id DESC`,
     )
     .all(examId) as Array<{
     id: number;
     exam_attempt_id: number;
+    idempotency_key: string;
     status: OutboxStatus;
     attempts: number;
     next_retry_at: string;
     last_error: string | null;
     sent_at: string | null;
     created_at: string;
+    exam_id: number;
+    check_generation: number;
+    released_at: string | null;
   }>;
 
   const map = new Map<number, AttemptLatestOutboxSummary>();
   for (const row of rows) {
     if (map.has(row.exam_attempt_id)) {
+      continue;
+    }
+    if (
+      row.idempotency_key !==
+      examGradeIdempotencyKey(row.exam_id, row.exam_attempt_id, row.check_generation)
+    ) {
       continue;
     }
     map.set(row.exam_attempt_id, {
@@ -517,7 +602,11 @@ export function releaseExamAttemptGrades(
         continue;
       }
 
-      const idempotencyKey = `exam-grade:${exam.id}:attempt:${attempt.id}:gen:${attempt.check_generation}`;
+      const idempotencyKey = examGradeIdempotencyKey(
+        exam.id,
+        attempt.id,
+        attempt.check_generation,
+      );
       let payload: LmsGradeOutboxPayload;
 
       if (
@@ -564,14 +653,9 @@ export function releaseExamAttemptGrades(
         continue;
       }
 
-      // Drop any stale unsent retries from an earlier grading revision of the same attempt
-      // so an older score can never overwrite a newly released score in the LMS.
-      db.prepare(
-        `DELETE FROM lms_grade_outbox
-          WHERE exam_attempt_id = ?
-            AND idempotency_key != ?
-            AND status IN ('pending', 'failed_retryable')`,
-      ).run(attempt.id, idempotencyKey);
+      // Drop any stale unsent/failed rows from earlier grading revisions of the same attempt
+      // so an older score can never overwrite or be retried over a newly released score.
+      purgeUnsentAttemptOutboxEntries(db, attempt.id, idempotencyKey);
 
       const ins = db
         .prepare(
@@ -743,7 +827,8 @@ export type RetryOutboxResult =
   | { readonly kind: "retried"; readonly outboxId: string }
   | { readonly kind: "not_found" }
   | { readonly kind: "already_sent" }
-  | { readonly kind: "in_progress" };
+  | { readonly kind: "in_progress" }
+  | { readonly kind: "stale" };
 
 export function retryExamOutboxEntry(
   dbManager: DatabaseManager,
@@ -754,13 +839,22 @@ export function retryExamOutboxEntry(
   return dbManager.writeTx((db) => {
     const row = db
       .prepare(
-        `SELECT o.id, o.status, o.exam_attempt_id
+        `SELECT o.id, o.status, o.exam_attempt_id, o.idempotency_key,
+                ea.exam_id, ea.check_generation, ea.released_at
            FROM lms_grade_outbox o
            JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
           WHERE o.id = ? AND ea.exam_id = ?`,
       )
       .get(outboxId, examId) as
-      | { id: number; status: OutboxStatus; exam_attempt_id: number | null }
+      | {
+          id: number;
+          status: OutboxStatus;
+          exam_attempt_id: number | null;
+          idempotency_key: string;
+          exam_id: number;
+          check_generation: number;
+          released_at: string | null;
+        }
       | undefined;
 
     if (row === undefined) {
@@ -771,6 +865,18 @@ export function retryExamOutboxEntry(
     }
     if (row.status === "sending") {
       return { kind: "in_progress" as const };
+    }
+    if (
+      row.exam_attempt_id !== null &&
+      (row.released_at === null ||
+        row.idempotency_key !==
+          examGradeIdempotencyKey(
+            row.exam_id,
+            row.exam_attempt_id,
+            row.check_generation,
+          ))
+    ) {
+      return { kind: "stale" as const };
     }
 
     db.prepare(
@@ -804,17 +910,37 @@ export function retryFailedExamOutboxEntries(
   return dbManager.writeTx((db) => {
     const rows = db
       .prepare(
-        `SELECT o.id, o.exam_attempt_id
+        `SELECT o.id, o.exam_attempt_id, o.idempotency_key,
+                ea.exam_id, ea.check_generation, ea.released_at
            FROM lms_grade_outbox o
            JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
           WHERE ea.exam_id = ?
+            AND ea.released_at IS NOT NULL
             AND o.status IN ('failed_retryable', 'failed_permanent')
           ORDER BY o.id ASC`,
       )
-      .all(examId) as Array<{ id: number; exam_attempt_id: number | null }>;
+      .all(examId) as Array<{
+      id: number;
+      exam_attempt_id: number | null;
+      idempotency_key: string;
+      exam_id: number;
+      check_generation: number;
+      released_at: string | null;
+    }>;
 
     const retriedIds: string[] = [];
     for (const row of rows) {
+      if (
+        row.exam_attempt_id !== null &&
+        row.idempotency_key !==
+          examGradeIdempotencyKey(
+            row.exam_id,
+            row.exam_attempt_id,
+            row.check_generation,
+          )
+      ) {
+        continue;
+      }
       db.prepare(
         `UPDATE lms_grade_outbox
             SET status = 'pending',
@@ -843,6 +969,7 @@ interface ClaimedOutboxRow {
   readonly id: number;
   readonly bindingId: number;
   readonly examAttemptId: number | null;
+  readonly expectedCheckGeneration: number | null;
   readonly attempts: number;
   readonly payloadJson: string;
   readonly platform: LtiPlatformRow | undefined;
@@ -988,10 +1115,15 @@ export class LmsGradeOutboxWorker {
     return this.dbManager.writeTx((db) => {
       const due = db
         .prepare(
-          `SELECT o.id, o.binding_id, o.exam_attempt_id, o.attempts, o.payload_json,
-                  dbind.platform_id
+          `SELECT o.id, o.binding_id, o.exam_attempt_id, o.idempotency_key,
+                  o.attempts, o.payload_json,
+                  dbind.platform_id,
+                  ea.exam_id AS attempt_exam_id,
+                  ea.check_generation AS attempt_check_generation,
+                  ea.released_at AS attempt_released_at
              FROM lms_grade_outbox o
              JOIN dock_bindings dbind ON dbind.id = o.binding_id
+             LEFT JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
             WHERE (o.status IN ('pending', 'failed_retryable') AND o.next_retry_at <= ?)
                OR (o.status = 'sending' AND o.next_retry_at <= ?)
             ORDER BY o.next_retry_at ASC, o.id ASC
@@ -1001,13 +1133,35 @@ export class LmsGradeOutboxWorker {
         id: number;
         binding_id: number;
         exam_attempt_id: number | null;
+        idempotency_key: string;
         attempts: number;
         payload_json: string;
         platform_id: number;
+        attempt_exam_id: number | null;
+        attempt_check_generation: number | null;
+        attempt_released_at: string | null;
       }>;
 
       const claimed: ClaimedOutboxRow[] = [];
       for (const row of due) {
+        if (row.exam_attempt_id !== null) {
+          const isCurrentReleasedGeneration =
+            row.attempt_exam_id !== null &&
+            row.attempt_check_generation !== null &&
+            row.attempt_released_at !== null &&
+            row.idempotency_key ===
+              examGradeIdempotencyKey(
+                row.attempt_exam_id,
+                row.exam_attempt_id,
+                row.attempt_check_generation,
+              );
+          if (!isCurrentReleasedGeneration) {
+            // Obsolete or unreleased grading revision: purge instead of transmitting old points.
+            db.prepare("DELETE FROM lms_grade_outbox WHERE id = ?").run(row.id);
+            continue;
+          }
+        }
+
         const upd = db
           .prepare(
             `UPDATE lms_grade_outbox
@@ -1031,6 +1185,7 @@ export class LmsGradeOutboxWorker {
           id: row.id,
           bindingId: row.binding_id,
           examAttemptId: row.exam_attempt_id,
+          expectedCheckGeneration: row.attempt_check_generation,
           attempts: row.attempts + 1,
           payloadJson: row.payload_json,
           platform,
@@ -1165,7 +1320,10 @@ export class LmsGradeOutboxWorker {
               WHERE id = ?`,
           ).run(doneIso, claimed.id);
 
-          if (claimed.examAttemptId !== null) {
+          if (
+            claimed.examAttemptId !== null &&
+            claimed.expectedCheckGeneration !== null
+          ) {
             db.prepare(
               `UPDATE exam_attempts
                   SET state = 'sent',
@@ -1174,8 +1332,16 @@ export class LmsGradeOutboxWorker {
                       error_text = NULL,
                       updated_at = ?
                 WHERE id = ?
+                  AND released_at IS NOT NULL
+                  AND check_generation = ?
                   AND state IN ('submitted', 'frozen', 'checking', 'checked', 'error', 'sent')`,
-            ).run(doneIso, sentScore, doneIso, claimed.examAttemptId);
+            ).run(
+              doneIso,
+              sentScore,
+              doneIso,
+              claimed.examAttemptId,
+              claimed.expectedCheckGeneration,
+            );
           }
         }, "outbox:mark-sent");
         sent += 1;
@@ -1183,6 +1349,29 @@ export class LmsGradeOutboxWorker {
         const backoffMs = this.computeBackoffMs(claimed.attempts);
         const nextRetryIso = new Date(nowMs + backoffMs).toISOString();
         this.dbManager.writeTx((db) => {
+          if (
+            claimed.examAttemptId !== null &&
+            claimed.expectedCheckGeneration !== null
+          ) {
+            const currentAttempt = db
+              .prepare(
+                "SELECT check_generation, released_at FROM exam_attempts WHERE id = ?",
+              )
+              .get(claimed.examAttemptId) as
+              | { check_generation: number; released_at: string | null }
+              | undefined;
+            if (
+              currentAttempt === undefined ||
+              currentAttempt.released_at === null ||
+              currentAttempt.check_generation !== claimed.expectedCheckGeneration
+            ) {
+              db.prepare("DELETE FROM lms_grade_outbox WHERE id = ?").run(
+                claimed.id,
+              );
+              return;
+            }
+          }
+
           db.prepare(
             `UPDATE lms_grade_outbox
                 SET status = 'failed_retryable',
@@ -1191,18 +1380,51 @@ export class LmsGradeOutboxWorker {
               WHERE id = ?`,
           ).run(nextRetryIso, result.error, claimed.id);
 
-          if (claimed.examAttemptId !== null) {
+          if (
+            claimed.examAttemptId !== null &&
+            claimed.expectedCheckGeneration !== null
+          ) {
             db.prepare(
               `UPDATE exam_attempts
                   SET error_text = ?,
                       updated_at = ?
-                WHERE id = ?`,
-            ).run(result.error, doneIso, claimed.examAttemptId);
+                WHERE id = ?
+                  AND released_at IS NOT NULL
+                  AND check_generation = ?`,
+            ).run(
+              result.error,
+              doneIso,
+              claimed.examAttemptId,
+              claimed.expectedCheckGeneration,
+            );
           }
         }, "outbox:mark-retryable");
         retryable += 1;
       } else {
         this.dbManager.writeTx((db) => {
+          if (
+            claimed.examAttemptId !== null &&
+            claimed.expectedCheckGeneration !== null
+          ) {
+            const currentAttempt = db
+              .prepare(
+                "SELECT check_generation, released_at FROM exam_attempts WHERE id = ?",
+              )
+              .get(claimed.examAttemptId) as
+              | { check_generation: number; released_at: string | null }
+              | undefined;
+            if (
+              currentAttempt === undefined ||
+              currentAttempt.released_at === null ||
+              currentAttempt.check_generation !== claimed.expectedCheckGeneration
+            ) {
+              db.prepare("DELETE FROM lms_grade_outbox WHERE id = ?").run(
+                claimed.id,
+              );
+              return;
+            }
+          }
+
           db.prepare(
             `UPDATE lms_grade_outbox
                 SET status = 'failed_permanent',
@@ -1210,15 +1432,25 @@ export class LmsGradeOutboxWorker {
               WHERE id = ?`,
           ).run(result.error, claimed.id);
 
-          if (claimed.examAttemptId !== null) {
+          if (
+            claimed.examAttemptId !== null &&
+            claimed.expectedCheckGeneration !== null
+          ) {
             db.prepare(
               `UPDATE exam_attempts
                   SET state = 'error',
                       error_text = ?,
                       updated_at = ?
                 WHERE id = ?
+                  AND released_at IS NOT NULL
+                  AND check_generation = ?
                   AND state IN ('submitted', 'frozen', 'checking', 'checked', 'error', 'sent')`,
-            ).run(result.error, doneIso, claimed.examAttemptId);
+            ).run(
+              result.error,
+              doneIso,
+              claimed.examAttemptId,
+              claimed.expectedCheckGeneration,
+            );
           }
         }, "outbox:mark-permanent");
         permanent += 1;

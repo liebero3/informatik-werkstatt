@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  EMPTY_EXAM_LTI_SUMMARY,
   describeAttemptGradeStatusDe,
   describeExamAttemptStateDe,
   formatExamScoreDe,
   formatMoodleExamParam,
+  initialScoreDraftForAttempt,
   isAttemptGradable,
   parseExamScoreInputs,
-  summarizeExamPassback,
+  reconcileScoreDrafts,
   type ExamAttemptDetail,
+  type ScoreDraft,
 } from "./exam-grade-helpers.js";
 
 function makeAttempt(
@@ -150,41 +153,68 @@ describe("exam-grade-helpers", () => {
     expect(permanent.detailDe).toContain("401");
   });
 
-  it("summarizes exam passback counts and gradable states accurately", () => {
-    const rollup = summarizeExamPassback([
-      makeAttempt({ attemptId: "1", resultPoints: 18, resultPointsMax: 20 }),
-      makeAttempt({
-        attemptId: "2",
-        resultPoints: 15,
-        resultPointsMax: 20,
-        releasedAt: "2026-12-29T12:00:00.000Z",
-        lmsPassback: { mode: "lti13", outboxStatus: "sent" },
-      }),
-      makeAttempt({
-        attemptId: "3",
-        resultPoints: 10,
-        resultPointsMax: 20,
-        releasedAt: "2026-12-29T12:00:00.000Z",
-        lmsPassback: { mode: "lti11", outboxStatus: "failed_retryable" },
-      }),
-      makeAttempt({
-        attemptId: "4",
-        resultPoints: 12,
-        resultPointsMax: 20,
-        releasedAt: "2026-12-29T12:00:00.000Z",
-        lmsPassback: { mode: "lti13", outboxStatus: "failed_permanent" },
-      }),
-    ]);
+  it("reconciles score drafts without discarding unsaved edits on other rows when saving with pointsMax !== 20", () => {
+    const anna = makeAttempt({ attemptId: "1", displayName: "Anna" });
+    const ben = makeAttempt({ attemptId: "2", displayName: "Ben" });
 
-    expect(rollup).toEqual({
-      total: 4,
-      graded: 4,
-      readyToRelease: 1,
-      sent: 1,
-      pending: 0,
-      retrying: 1,
-      failed: 1,
-      notArrivedCount: 2,
+    // Initial load with defaultMax = "20".
+    let drafts: Record<string, ScoreDraft> = reconcileScoreDrafts(
+      {},
+      [anna, ben],
+      "20",
+    );
+    expect(drafts).toEqual({
+      "1": { points: "", pointsMax: "20", message: "" },
+      "2": { points: "", pointsMax: "20", message: "" },
+    });
+
+    // Teacher enters scores for both rows with pointsMax = 30 (!== 20), then saves ONLY Anna.
+    drafts = {
+      "1": { points: "27,5", pointsMax: "30", message: "Sehr gut" },
+      "2": { points: "19", pointsMax: "30", message: "Noch nicht gespeichert" },
+    };
+
+    const annaSaved = makeAttempt({
+      attemptId: "1",
+      displayName: "Anna",
+      resultPoints: 27.5,
+      resultPointsMax: 30,
+      resultMessage: "Sehr gut",
+    });
+    const claraNew = makeAttempt({ attemptId: "3", displayName: "Clara" });
+
+    // After saving Anna (pointsMax=30), reload refreshes Anna, preserves Ben's unsaved draft,
+    // and initializes newly arrived Clara with the updated defaultMax ("30").
+    const afterSave = reconcileScoreDrafts(
+      drafts,
+      [annaSaved, ben, claraNew],
+      "30",
+      new Set(["1"]),
+    );
+    expect(afterSave).toEqual({
+      "1": { points: "27.5", pointsMax: "30", message: "Sehr gut" },
+      "2": { points: "19", pointsMax: "30", message: "Noch nicht gespeichert" },
+      "3": { points: "", pointsMax: "30", message: "" },
+    });
+
+    // Switching to another exam resets drafts and defaultMax back to "20".
+    const otherExamAttempt = makeAttempt({ attemptId: "99", displayName: "Dana" });
+    expect(initialScoreDraftForAttempt(otherExamAttempt, "20")).toEqual({
+      points: "",
+      pointsMax: "20",
+      message: "",
+    });
+  });
+
+  it("exposes empty LTI summary fallback and classifies gradable states accurately", () => {
+    expect(EMPTY_EXAM_LTI_SUMMARY).toEqual({
+      hasGradedLtiBindings: false,
+      readyToReleaseCount: 0,
+      pendingCount: 0,
+      sentCount: 0,
+      retryableCount: 0,
+      failedCount: 0,
+      ungradedCount: 0,
     });
 
     expect(isAttemptGradable("frozen", "running")).toBe(true);
