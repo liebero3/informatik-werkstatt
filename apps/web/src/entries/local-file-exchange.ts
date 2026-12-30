@@ -1,0 +1,517 @@
+/**
+ * Client-side File Export & Import helpers for single source files and multi-file
+ * `.oide-project.json` bundles.
+ *
+ * Security & privacy invariants:
+ * - Strictly 0 bytes written to `localStorage`, `sessionStorage`, `IndexedDB`, or cookies
+ *   (fully compliant with `auth.sharedDevice === true`).
+ * - Validates file paths against traversal (`..`, backslashes, leading slashes, control chars)
+ *   and enforces deterministic byte/file-count caps.
+ */
+
+import type { ModuleKind } from "@oide/contracts";
+import {
+  parseWebProjectDocument,
+  serializeWebProjectDocument,
+} from "@oide/edu-modules/meta";
+
+export const OIDE_PROJECT_BUNDLE_SCHEMA = "oide.project.v1" as const;
+export const MAX_IMPORT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_IMPORT_BUNDLE_FILES = 64;
+
+const VALID_MODULE_KINDS: ReadonlySet<string> = new Set<ModuleKind>([
+  "java",
+  "python",
+  "sql",
+  "blocks",
+  "web",
+  "automata",
+  "struktogramm",
+]);
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export interface LocalProjectFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+export interface OideProjectBundleV1 {
+  readonly schema: typeof OIDE_PROJECT_BUNDLE_SCHEMA;
+  readonly moduleKind: ModuleKind;
+  readonly title?: string;
+  readonly activeFilePath?: string;
+  readonly instructionsMarkdown?: string;
+  readonly seedSql?: string;
+  readonly files: readonly LocalProjectFile[];
+  readonly exportedAt?: string;
+}
+
+export interface ExportPayload {
+  readonly filename: string;
+  readonly mimeType: string;
+  readonly content: string;
+}
+
+export type ParsedImportResult =
+  | {
+      readonly ok: true;
+      readonly kind: "bundle" | "files";
+      readonly moduleKind: ModuleKind;
+      readonly title?: string;
+      readonly activeFilePath: string;
+      readonly instructionsMarkdown?: string;
+      readonly seedSql?: string;
+      readonly files: readonly LocalProjectFile[];
+    }
+  | {
+      readonly ok: false;
+      readonly errorDe: string;
+    };
+
+export function defaultExtensionForModule(moduleKind: ModuleKind): string {
+  switch (moduleKind) {
+    case "java":
+      return ".java";
+    case "python":
+      return ".py";
+    case "sql":
+      return ".sql";
+    case "web":
+      return ".web.json";
+    case "blocks":
+      return ".blocks.json";
+    case "automata":
+    case "struktogramm":
+      return ".json";
+  }
+}
+
+export function isValidLocalProjectPath(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || trimmed.length > 180) {
+    return false;
+  }
+  if (trimmed !== rawPath) {
+    return false;
+  }
+  if (
+    CONTROL_CHAR_RE.test(trimmed) ||
+    trimmed.includes("\\") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/")
+  ) {
+    return false;
+  }
+  const segments = trimmed.split("/");
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === "..") {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function sanitizeDownloadFilename(rawName: string, fallback: string): string {
+  const base = rawName.split(/[\\/]/).pop()?.trim() ?? "";
+  const cleaned = base
+    .replace(/[\x00-\x1f\x7f<>:"|?*]/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 120);
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+function mimeTypeForFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".json")) {
+    return "application/json;charset=utf-8";
+  }
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return "text/html;charset=utf-8";
+  }
+  if (lower.endsWith(".css")) {
+    return "text/css;charset=utf-8";
+  }
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
+    return "text/javascript;charset=utf-8";
+  }
+  return "text/plain;charset=utf-8";
+}
+
+/**
+ * Builds a download payload for a single source file (`.java`, `.py`, `.sql`, `.json`, etc.).
+ */
+export function buildSingleFileExport(
+  file: LocalProjectFile,
+  moduleKind: ModuleKind,
+): ExportPayload {
+  const fallback = `projekt${defaultExtensionForModule(moduleKind)}`;
+  const filename = sanitizeDownloadFilename(file.path, fallback);
+  return {
+    filename,
+    mimeType: mimeTypeForFilename(filename),
+    content: file.content,
+  };
+}
+
+/**
+ * Builds a multi-file `.oide-project.json` bundle preserving module kind, all project files,
+ * active file path, and optional task instructions / SQL seed script.
+ */
+export function buildProjectBundleExport(options: {
+  readonly moduleKind: ModuleKind;
+  readonly title?: string;
+  readonly activeFilePath?: string;
+  readonly instructionsMarkdown?: string;
+  readonly seedSql?: string;
+  readonly files: readonly LocalProjectFile[];
+  readonly exportedAt?: string;
+}): ExportPayload {
+  const safeFiles = options.files.filter((f) => isValidLocalProjectPath(f.path));
+  const bundle: OideProjectBundleV1 = {
+    schema: OIDE_PROJECT_BUNDLE_SCHEMA,
+    moduleKind: options.moduleKind,
+    ...(options.title !== undefined && options.title.trim().length > 0
+      ? { title: options.title.trim().slice(0, 160) }
+      : {}),
+    ...(options.activeFilePath !== undefined && isValidLocalProjectPath(options.activeFilePath)
+      ? { activeFilePath: options.activeFilePath }
+      : safeFiles[0] !== undefined
+        ? { activeFilePath: safeFiles[0].path }
+        : {}),
+    ...(options.instructionsMarkdown !== undefined && options.instructionsMarkdown.trim().length > 0
+      ? { instructionsMarkdown: options.instructionsMarkdown }
+      : {}),
+    ...(options.seedSql !== undefined && options.seedSql.trim().length > 0
+      ? { seedSql: options.seedSql }
+      : {}),
+    files: safeFiles.map((f) => ({ path: f.path, content: f.content })),
+    exportedAt: options.exportedAt ?? new Date().toISOString(),
+  };
+
+  const slugStem = (options.title ?? options.moduleKind)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  const filename = `${slugStem.length > 0 ? slugStem : options.moduleKind}.oide-project.json`;
+  return {
+    filename,
+    mimeType: "application/json;charset=utf-8",
+    content: `${JSON.stringify(bundle, null, 2)}\n`,
+  };
+}
+
+function parseOideProjectBundle(parsed: Record<string, unknown>): ParsedImportResult {
+  const rawKind = typeof parsed["moduleKind"] === "string" ? parsed["moduleKind"].trim().toLowerCase() : "";
+  if (!VALID_MODULE_KINDS.has(rawKind)) {
+    return {
+      ok: false,
+      errorDe: "Projektdatei enthält eine unbekannte Werkstatt-Art.",
+    };
+  }
+  const moduleKind = rawKind as ModuleKind;
+
+  const rawFiles = parsed["files"];
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    return {
+      ok: false,
+      errorDe: "Projektdatei enthält keine Dateien.",
+    };
+  }
+  if (rawFiles.length > MAX_IMPORT_BUNDLE_FILES) {
+    return {
+      ok: false,
+      errorDe: `Projektdatei enthält zu viele Dateien (maximal ${MAX_IMPORT_BUNDLE_FILES}).`,
+    };
+  }
+
+  const files: LocalProjectFile[] = [];
+  const seenPaths = new Set<string>();
+  for (const entry of rawFiles) {
+    if (typeof entry !== "object" || entry === null) {
+      return { ok: false, errorDe: "Ungültiger Dateieintrag in der Projektdatei." };
+    }
+    const rec = entry as Record<string, unknown>;
+    const path = typeof rec["path"] === "string" ? rec["path"].trim() : "";
+    const content = rec["content"];
+    if (!isValidLocalProjectPath(path) || typeof content !== "string") {
+      return {
+        ok: false,
+        errorDe: `Ungültiger Dateipfad oder Dateiinhalt in der Projektdatei („${path || "leer"}“).`,
+      };
+    }
+    if (seenPaths.has(path)) {
+      continue;
+    }
+    seenPaths.add(path);
+    files.push({ path, content });
+  }
+
+  const rawActive =
+    typeof parsed["activeFilePath"] === "string" ? parsed["activeFilePath"].trim() : "";
+  const activeFilePath =
+    rawActive.length > 0 && seenPaths.has(rawActive) ? rawActive : files[0]!.path;
+
+  const title =
+    typeof parsed["title"] === "string" && parsed["title"].trim().length > 0
+      ? parsed["title"].trim().slice(0, 160)
+      : undefined;
+  const instructionsMarkdown =
+    typeof parsed["instructionsMarkdown"] === "string" &&
+    parsed["instructionsMarkdown"].trim().length > 0
+      ? parsed["instructionsMarkdown"]
+      : undefined;
+  const seedSql =
+    typeof parsed["seedSql"] === "string" && parsed["seedSql"].trim().length > 0
+      ? parsed["seedSql"]
+      : undefined;
+
+  return {
+    ok: true,
+    kind: "bundle",
+    moduleKind,
+    ...(title !== undefined ? { title } : {}),
+    activeFilePath,
+    ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
+    ...(seedSql !== undefined ? { seedSql } : {}),
+    files,
+  };
+}
+
+function inferModuleKindFromFilename(
+  filename: string,
+  content: string,
+  fallback: ModuleKind,
+): ModuleKind {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".blocks.json")) return "blocks";
+  if (lower.endsWith(".web.json") || lower.endsWith(".html") || lower.endsWith(".css") || lower.endsWith(".js")) {
+    return "web";
+  }
+  if (lower.endsWith(".json")) {
+    try {
+      const parsed = JSON.parse(content) as Record<string, unknown> | null;
+      if (parsed !== null && typeof parsed === "object") {
+        if (parsed["schema"] === "oide.blocks.v1") return "blocks";
+        if (parsed["schema"] === "oide.web.v1") return "web";
+        if (parsed["schema"] === "oide.automata.v1") return "automata";
+      }
+    } catch {
+      // Keep fallback
+    }
+  }
+  return fallback;
+}
+
+function webMimeTypeForPath(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html;charset=utf-8";
+  if (lower.endsWith(".css")) return "text/css;charset=utf-8";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript;charset=utf-8";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".json")) return "application/json;charset=utf-8";
+  return "text/plain;charset=utf-8";
+}
+
+/**
+ * Parses one or more imported files (`.oide-project.json` bundle, single source file,
+ * multi-file `.java` selection, or HTML/CSS/JS web files) into a validated workshop import.
+ */
+export function parseImportedFiles(
+  inputs: readonly { readonly filename: string; readonly content: string }[],
+  currentModuleKind: ModuleKind,
+): ParsedImportResult {
+  if (inputs.length === 0) {
+    return { ok: false, errorDe: "Keine Datei zum Importieren ausgewählt." };
+  }
+  if (inputs.length > MAX_IMPORT_BUNDLE_FILES) {
+    return {
+      ok: false,
+      errorDe: `Zu viele Dateien auf einmal ausgewählt (maximal ${MAX_IMPORT_BUNDLE_FILES}).`,
+    };
+  }
+
+  let totalBytes = 0;
+  for (const item of inputs) {
+    totalBytes += new TextEncoder().encode(item.content).byteLength;
+    if (totalBytes > MAX_IMPORT_FILE_BYTES) {
+      return {
+        ok: false,
+        errorDe: "Die ausgewählten Dateien überschreiten das Größenlimit von 2 MiB.",
+      };
+    }
+  }
+
+  // Single JSON file: check for `.oide-project.json` bundle first.
+  if (inputs.length === 1) {
+    const first = inputs[0]!;
+    const cleanName = sanitizeDownloadFilename(first.filename, "datei.txt");
+    if (cleanName.toLowerCase().endsWith(".json")) {
+      let parsed: unknown = null;
+      let parseOk = false;
+      try {
+        parsed = JSON.parse(first.content);
+        parseOk = true;
+      } catch {
+        parseOk = false;
+      }
+
+      if (cleanName.toLowerCase().endsWith(".oide-project.json")) {
+        if (!parseOk || typeof parsed !== "object" || parsed === null) {
+          return {
+            ok: false,
+            errorDe: "Die Projektdatei (.oide-project.json) enthält kein gültiges JSON.",
+          };
+        }
+        const rec = parsed as Record<string, unknown>;
+        if (rec["schema"] !== OIDE_PROJECT_BUNDLE_SCHEMA) {
+          return {
+            ok: false,
+            errorDe: "Unbekanntes Projektdatei-Format (erwartet: oide.project.v1).",
+          };
+        }
+        return parseOideProjectBundle(rec);
+      }
+
+      if (
+        parseOk &&
+        typeof parsed === "object" &&
+        parsed !== null &&
+        (parsed as Record<string, unknown>)["schema"] === OIDE_PROJECT_BUNDLE_SCHEMA
+      ) {
+        return parseOideProjectBundle(parsed as Record<string, unknown>);
+      }
+    }
+
+    const inferredKind = inferModuleKindFromFilename(cleanName, first.content, currentModuleKind);
+
+    // Raw HTML/CSS/JS imported directly into Web workshop -> wrap into an oide.web.v1 document.
+    if (
+      inferredKind === "web" &&
+      !cleanName.toLowerCase().endsWith(".json")
+    ) {
+      const entryHtml = cleanName.toLowerCase().endsWith(".html") ? cleanName : "index.html";
+      const webFiles =
+        entryHtml === cleanName
+          ? [{ path: cleanName, mimeType: webMimeTypeForPath(cleanName), content: first.content }]
+          : [
+              {
+                path: "index.html",
+                mimeType: "text/html;charset=utf-8",
+                content:
+                  cleanName.toLowerCase().endsWith(".css")
+                    ? `<!doctype html>\n<html lang="de">\n<head>\n  <meta charset="utf-8" />\n  <link rel="stylesheet" href="${cleanName}" />\n</head>\n<body>\n  <h1>Importiertes Web-Projekt</h1>\n</body>\n</html>\n`
+                    : `<!doctype html>\n<html lang="de">\n<head>\n  <meta charset="utf-8" />\n</head>\n<body>\n  <h1>Importiertes Web-Projekt</h1>\n  <script type="module" src="${cleanName}"></script>\n</body>\n</html>\n`,
+              },
+              { path: cleanName, mimeType: webMimeTypeForPath(cleanName), content: first.content },
+            ];
+      const doc = parseWebProjectDocument(
+        JSON.stringify({
+          schema: "oide.web.v1",
+          entryHtml,
+          files: webFiles,
+        }),
+      );
+      return {
+        ok: true,
+        kind: "files",
+        moduleKind: "web",
+        activeFilePath: "project.web.json",
+        files: [{ path: "project.web.json", content: serializeWebProjectDocument(doc) }],
+      };
+    }
+
+    return {
+      ok: true,
+      kind: "files",
+      moduleKind: inferredKind,
+      activeFilePath: cleanName,
+      files: [{ path: cleanName, content: first.content }],
+    };
+  }
+
+  // Multiple files selected at once: support multi-file Java or Web projects.
+  const sanitized = inputs.map((item, idx) => ({
+    path: sanitizeDownloadFilename(item.filename, `Datei${idx + 1}.txt`),
+    content: item.content,
+  }));
+
+  const allJava = sanitized.every((f) => f.path.toLowerCase().endsWith(".java"));
+  if (allJava) {
+    const deduped: LocalProjectFile[] = [];
+    const seen = new Set<string>();
+    for (const f of sanitized) {
+      if (!seen.has(f.path)) {
+        seen.add(f.path);
+        deduped.push(f);
+      }
+    }
+    const mainFile = deduped.find((f) => f.path === "Main.java") ?? deduped[0]!;
+    return {
+      ok: true,
+      kind: "files",
+      moduleKind: "java",
+      activeFilePath: mainFile.path,
+      files: deduped,
+    };
+  }
+
+  const allWeb = sanitized.every((f) => /\.(?:html?|css|m?js|svg|json)$/i.test(f.path));
+  if (allWeb) {
+    const entry =
+      sanitized.find((f) => f.path.toLowerCase() === "index.html") ??
+      sanitized.find((f) => f.path.toLowerCase().endsWith(".html")) ??
+      sanitized[0]!;
+    const doc = parseWebProjectDocument(
+      JSON.stringify({
+        schema: "oide.web.v1",
+        entryHtml: entry.path,
+        files: sanitized.map((f) => ({
+          path: f.path,
+          mimeType: webMimeTypeForPath(f.path),
+          content: f.content,
+        })),
+      }),
+    );
+    return {
+      ok: true,
+      kind: "files",
+      moduleKind: "web",
+      activeFilePath: "project.web.json",
+      files: [{ path: "project.web.json", content: serializeWebProjectDocument(doc) }],
+    };
+  }
+
+  return {
+    ok: false,
+    errorDe:
+      "Mehrfach-Import wird für mehrere .java-Dateien, Web-Dateien (HTML/CSS/JS) oder eine .oide-project.json-Projektdatei unterstützt.",
+  };
+}
+
+/**
+ * Triggers an ephemeral browser file download without writing anything to browser storage.
+ */
+export function triggerBrowserFileDownload(payload: ExportPayload): void {
+  if (typeof document === "undefined" || typeof URL === "undefined") {
+    return;
+  }
+  const blob = new Blob([payload.content], { type: payload.mimeType });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = payload.filename;
+  link.rel = "noopener";
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => {
+    URL.revokeObjectURL(objectUrl);
+  }, 1_000);
+}

@@ -15,6 +15,8 @@ import {
   isEmbedHostToFrameMessage,
   isValidEmbedParentMessageEvent,
 } from "./embed-protocol-guard.js";
+
+const IS_STATIC_EMBED = import.meta.env.VITE_OIDE_STATIC_MODE === "1";
 import {
   EMBED_UNSUPPORTED_RUN_MESSAGE_DE,
   EMBED_UNSUPPORTED_TESTS_MESSAGE_DE,
@@ -263,23 +265,33 @@ function EmbedApp() {
       readonly sql: string;
       readonly profile: "abitur-nrw" | "sqlite-standard";
     }): Promise<SqlExecuteResponse> => {
-      const res = await fetch(`${OIDE_API_PREFIX}/embed/sql/execute`, {
-        method: "POST",
-        credentials: "omit",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
+      let data: SqlExecuteResponse;
+      if (IS_STATIC_EMBED) {
+        const { executeStaticSql } = await import("./static-sql.js");
+        data = await executeStaticSql({
           sql,
           profile,
           dataset: "instahub",
-        }),
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        });
+      } else {
+        const res = await fetch(`${OIDE_API_PREFIX}/embed/sql/execute`, {
+          method: "POST",
+          credentials: "omit",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            sql,
+            profile,
+            dataset: "instahub",
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        data = (await res.json()) as SqlExecuteResponse;
       }
-      const data = (await res.json()) as SqlExecuteResponse;
       postToHost({
         type: "oide:run-complete",
         protocolVersion: EMBED_PROTOCOL_VERSION,
@@ -389,10 +401,16 @@ function EmbedApp() {
   const showCodeView = viewMode === "code" && (notice === null || hasHostFiles);
   const showFrameLabel = viewportHeight > LOW_EMBED_MAX_HEIGHT_PX && (viewMode !== "code" || showCodeView);
 
+  const workbenchHref = IS_STATIC_EMBED
+    ? template !== null
+      ? "./index.html"
+      : `./index.html#/werkstatt/${moduleKind}`
+    : embedWorkbenchHref(template, moduleKind);
+
   const workbenchLink = (
     <a
       class="oide-btn oide-btn--compact"
-      href={embedWorkbenchHref(template, moduleKind)}
+      href={workbenchHref}
       target="_blank"
       rel="noopener"
       style={{ textDecoration: "none" }}

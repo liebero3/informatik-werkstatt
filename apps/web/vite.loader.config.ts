@@ -1,13 +1,15 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
+const isStaticMode = process.env.OIDE_STATIC_MODE === "1";
+
 /**
- * Standalone zero-dependency build for `<oide-embed>` (`apps/web/dist/loader.js`),
- * served on Zone 3 (`GET /loader.js`, cookieless).
+ * Standalone zero-dependency build for `<oide-embed>` (`apps/web/dist/loader.js`
+ * or `apps/web/dist-static/loader.js` in static mode), served on Zone 3 (cookieless).
  */
 export default defineConfig({
   build: {
-    outDir: "dist",
+    outDir: isStaticMode ? "dist-static" : "dist",
     emptyOutDir: false,
     sourcemap: "hidden",
     target: "es2024",

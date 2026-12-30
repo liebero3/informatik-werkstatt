@@ -70,6 +70,10 @@ export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly compilationMode?: CompilationUnitMode;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
+  /** Optional SQL seed script for client-side SQLite-WASM `DatabaseConnector` runs. */
+  readonly databaseSeedSql?: string;
+  /** Optional explicit URL for the lazy `sql.js` `.wasm` asset. */
+  readonly sqlWasmUrl?: string;
 }
 
 export interface JavaExecJUnitRequest extends WorkerMessageBase {

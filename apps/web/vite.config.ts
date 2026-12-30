@@ -1,6 +1,23 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
+const isStaticMode = process.env.OIDE_STATIC_MODE === "1";
+
+function normalizeStaticBase(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (trimmed.length === 0 || trimmed === "." || trimmed === "./") {
+    return "./";
+  }
+  if (trimmed === "/") {
+    return "/";
+  }
+  const withLeading = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return withLeading.endsWith("/") ? withLeading : `${withLeading}/`;
+}
+
+const resolvedBase = isStaticMode ? normalizeStaticBase(process.env.OIDE_STATIC_BASE) : "/";
+const resolvedOutDir = isStaticMode ? "dist-static" : "dist";
+
 /**
  * Pure ESM packages in this monorepo (plus CodeMirror/Lezer) whose JS modules
  * have no import-time side effects. Marking them side-effect-free for Rolldown
@@ -25,10 +42,30 @@ function hasModuleSideEffects(id: string): boolean {
   return true;
 }
 
+const entryInputs: Record<string, string> = isStaticMode
+  ? {
+      ide: resolve(import.meta.dirname, "ide.html"),
+      embed: resolve(import.meta.dirname, "embed.html"),
+      sandbox: resolve(import.meta.dirname, "sandbox.html"),
+    }
+  : {
+      ide: resolve(import.meta.dirname, "ide.html"),
+      control: resolve(import.meta.dirname, "control.html"),
+      embed: resolve(import.meta.dirname, "embed.html"),
+      sandbox: resolve(import.meta.dirname, "sandbox.html"),
+    };
+
 export default defineConfig({
-  base: "/",
+  base: resolvedBase,
+  define: {
+    "import.meta.env.VITE_OIDE_STATIC_MODE": JSON.stringify(isStaticMode ? "1" : "0"),
+    "import.meta.env.VITE_OIDE_STATIC_BASE": JSON.stringify(resolvedBase),
+  },
+  worker: {
+    format: "es",
+  },
   build: {
-    outDir: "dist",
+    outDir: resolvedOutDir,
     emptyOutDir: true,
     sourcemap: "hidden",
     target: "es2024",
@@ -36,12 +73,7 @@ export default defineConfig({
       treeshake: {
         moduleSideEffects: hasModuleSideEffects,
       },
-      input: {
-        ide: resolve(import.meta.dirname, "ide.html"),
-        control: resolve(import.meta.dirname, "control.html"),
-        embed: resolve(import.meta.dirname, "embed.html"),
-        sandbox: resolve(import.meta.dirname, "sandbox.html"),
-      },
+      input: entryInputs,
       output: {
         codeSplitting: {
           groups: [

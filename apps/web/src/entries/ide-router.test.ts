@@ -5,6 +5,7 @@ import {
   hasAuthHandoffQuery,
   ideRoutesEqual,
   isValidRouteSlug,
+  parseFocusMode,
   parseIdeRoute,
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
@@ -154,5 +155,39 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
         { kind: "assignment", courseSlug: "a/b", assignmentSlug: "c/d" },
       ),
     ).toBe(true);
+  });
+
+  it("supports static hash routes, subpath base stripping, index.html, and ?focus=1 parsing", () => {
+    expect(parseIdeRoute("/index.html")).toEqual({ kind: "home" });
+    expect(
+      parseIdeRoute("/informatik-werkstatt/app/werkstatt/sql", "", {
+        basePath: "/informatik-werkstatt/",
+      }),
+    ).toEqual({ kind: "workshop", moduleKind: "sql" });
+
+    expect(
+      parseIdeRoute("/index.html", "", { hash: "#/werkstatt/java" }),
+    ).toEqual({ kind: "workshop", moduleKind: "java" });
+    expect(
+      parseIdeRoute("/index.html", "", { hash: "#/app/werkstatt/python" }),
+    ).toEqual({ kind: "workshop", moduleKind: "python" });
+    expect(parseIdeRoute("/index.html", "", { hash: "#/" })).toEqual({ kind: "home" });
+
+    expect(formatIdeRoute({ kind: "home" }, { useHashRouting: true })).toBe("#/");
+    expect(
+      formatIdeRoute({ kind: "workshop", moduleKind: "sql" }, { useHashRouting: true }),
+    ).toBe("#/werkstatt/sql");
+    expect(
+      formatIdeRoute(
+        { kind: "workshop", moduleKind: "java" },
+        { basePath: "/informatik-werkstatt/" },
+      ),
+    ).toBe("/informatik-werkstatt/app/werkstatt/java");
+
+    expect(parseFocusMode("?focus=1")).toBe(true);
+    expect(parseFocusMode("?focus=true")).toBe(true);
+    expect(parseFocusMode("?focus=0")).toBe(false);
+    expect(parseFocusMode("", "#/werkstatt/sql?focus=1")).toBe(true);
+    expect(parseFocusMode("", "#s=v1.abc")).toBe(false);
   });
 });

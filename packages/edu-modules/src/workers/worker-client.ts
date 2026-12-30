@@ -313,7 +313,7 @@ export class JavaExecWorkerClient {
         : {}),
       fallbackExecute: async (req) => {
         const mod = await import("./java-exec.worker.js");
-        return mod.executeJavaRequest(req);
+        return mod.executeJavaRequestAsync(req);
       },
       terminateOnSupersede: true,
     });
@@ -339,6 +339,8 @@ export class JavaExecWorkerClient {
     readonly limits?: JavaRunLimits;
     readonly stdinLines?: readonly string[];
     readonly interactiveInput?: boolean;
+    readonly databaseSeedSql?: string;
+    readonly sqlWasmUrl?: string;
   }): Promise<WorkerCallResult<JavaExecRunPayload>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
@@ -364,6 +366,10 @@ export class JavaExecWorkerClient {
       ...(options.interactiveInput !== undefined
         ? { interactiveInput: options.interactiveInput }
         : {}),
+      ...(options.databaseSeedSql !== undefined
+        ? { databaseSeedSql: options.databaseSeedSql }
+        : {}),
+      ...(options.sqlWasmUrl !== undefined ? { sqlWasmUrl: options.sqlWasmUrl } : {}),
     }));
     if (res.status !== "ok") {
       return res;

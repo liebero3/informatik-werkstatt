@@ -1,0 +1,190 @@
+import { describe, expect, it } from "vitest";
+import { compileAndRunJavaWithStdlib } from "@oide/java-engine/stdlib";
+import { executeJavaRequestAsync } from "../workers/java-exec.worker.js";
+import { WORKER_PROTOCOL_VERSION } from "../workers/protocol.js";
+import {
+  INSTAHUB_SEED_SQL,
+  createBrowserJavaDatabasePort,
+  executeBrowserSql,
+} from "./browser-sqlite.js";
+
+describe("browser-sqlite (MIT sql.js WASM adapter)", () => {
+  it("executes Q1 Instahub JOIN/GROUP BY queries with live ER schema and QueryStepper", async () => {
+    const sql = `SELECT u.username, COUNT(l.post_id) AS likes
+FROM users u
+JOIN posts p ON p.user_id = u.id
+LEFT JOIN likes l ON l.post_id = p.id
+WHERE u.grade_level = 'Q1'
+GROUP BY u.username
+ORDER BY likes DESC;`;
+
+    const res = await executeBrowserSql({
+      sql,
+      profile: "abitur-nrw",
+      dataset: "instahub",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.result.error).toBeUndefined();
+    expect(res.result.columns).toEqual(["username", "likes"]);
+    expect(res.result.rowCount).toBe(4);
+    expect(res.result.rows[0]).toEqual({ username: "ada_l", likes: 4 });
+    expect(res.result.rows[3]).toEqual({ username: "katherine_j", likes: 0 });
+
+    // Full Instahub ER schema introspected cleanly (4 tables + 5 FKs)
+    expect(res.schema.tables.map((t) => t.name)).toEqual([
+      "follows",
+      "likes",
+      "posts",
+      "users",
+    ]);
+    const totalFks = res.schema.tables.reduce((sum, t) => sum + t.foreignKeys.length, 0);
+    expect(totalFks).toBe(5);
+
+    // QueryStepper emits clause-by-clause snapshots (FROM/JOIN -> WHERE -> GROUP BY -> SELECT -> ORDER BY)
+    expect(res.steps.map((s) => s.stage)).toEqual([
+      "from_join",
+      "where",
+      "group_by",
+      "select",
+      "order_limit",
+    ]);
+    expect(res.steps[0]!.rowCount).toBeGreaterThan(res.steps[1]!.rowCount);
+    expect(typeof res.durationMs).toBe("number");
+  });
+
+  it("supports custom seedSql, DDL schema refresh, DML change counts, and multi-query scripts", async () => {
+    const seedSql = `
+      CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, pages INTEGER NOT NULL);
+      INSERT INTO books VALUES (1, 'Algorithmen', 320), (2, 'Datenbanken', 240);
+    `;
+
+    const res = await executeBrowserSql({
+      sql: `
+        CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+        INSERT INTO authors VALUES (1, 'Ada'), (2, 'Alan');
+        SELECT title FROM books ORDER BY id;
+        SELECT name FROM authors ORDER BY id;
+      `,
+      seedSql,
+      profile: "sqlite-standard",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.result.error).toBeUndefined();
+    expect(res.result.dml).toBe(true);
+    expect(res.result.changes).toBe(2);
+    expect(res.result.columns).toEqual(["name"]);
+    expect(res.result.rows).toEqual([{ name: "Ada" }, { name: "Alan" }]);
+    expect(res.result.tables).toHaveLength(2);
+    expect(res.result.tables![0]!.rows).toEqual([
+      { title: "Algorithmen" },
+      { title: "Datenbanken" },
+    ]);
+    // Newly created table is reflected in refreshed ER schema
+    expect(res.schema.tables.map((t) => t.name)).toEqual(["authors", "books"]);
+  });
+
+  it("disambiguates duplicate column names cleanly across JOINs", async () => {
+    const res = await executeBrowserSql({
+      sql: "SELECT u.id, p.id FROM users u JOIN posts p ON p.user_id = u.id ORDER BY p.id LIMIT 2;",
+      dataset: "instahub",
+      profile: "sqlite-standard",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.result.error).toBeUndefined();
+    expect(res.result.columns).toEqual(["id (1)", "id (2)"]);
+    expect(res.result.rows[0]).toEqual({ "id (1)": 1, "id (2)": 101 });
+  });
+
+  it("blocks unsafe statements (ATTACH, DETACH, VACUUM, mutating PRAGMA, load_extension)", async () => {
+    for (const dangerousSql of [
+      "ATTACH DATABASE ':memory:' AS other;",
+      "DETACH DATABASE main;",
+      "VACUUM;",
+      "PRAGMA journal_mode = WAL;",
+      "SELECT load_extension('evil');",
+    ]) {
+      const res = await executeBrowserSql({
+        sql: dangerousSql,
+        dataset: "instahub",
+        profile: "sqlite-standard",
+      });
+      expect(res.ok).toBe(true);
+      expect(res.result.error).toMatch(/nicht erlaubt/i);
+    }
+  });
+
+  it("reports accurate errorLine for multi-statement SQL scripts", async () => {
+    const res = await executeBrowserSql({
+      sql: "SELECT 1;\n\nSELECT * FROM nonexistent_table;",
+      dataset: "instahub",
+      profile: "sqlite-standard",
+    });
+    expect(res.result.error).toMatch(/no such table/i);
+    expect(res.result.errorLine).toBe(3);
+  });
+
+  it("exposes a synchronous JavaDatabasePort for NRW Q2 DatabaseConnector + QueryResult", async () => {
+    const dbPort = await createBrowserJavaDatabasePort({
+      seedSql: INSTAHUB_SEED_SQL,
+      readOnlyAfterSeed: true,
+    });
+    try {
+      const javaSource = `
+public class Main {
+  public static void main(String[] args) {
+    DatabaseConnector db = new DatabaseConnector("local", 0, "instahub", "", "");
+    db.executeStatement("SELECT username, grade_level FROM users WHERE grade_level = 'Q2' ORDER BY id");
+    QueryResult qr = db.getCurrentQueryResult();
+    System.out.println("rows=" + qr.getRowCount() + ",cols=" + qr.getColumnCount());
+    System.out.println(qr.getColumnNames()[0] + ":" + qr.getData()[0][0] + "/" + qr.getData()[0][1]);
+    db.executeStatement("DELETE FROM users");
+    System.out.println("ro_err=" + (db.getErrorMessage() != null));
+    db.close();
+  }
+}
+`;
+      const run = compileAndRunJavaWithStdlib(javaSource, {
+        databasePort: dbPort,
+      });
+      expect(run.compiled).toBe(true);
+      expect(run.exitStatus).toBe("ok");
+      expect(run.stdout.trim().split("\n")).toEqual([
+        "rows=1,cols=2",
+        "username:grace_h/Q2",
+        "ro_err=true",
+      ]);
+    } finally {
+      dbPort.close?.();
+    }
+  });
+
+  it("executes Java DatabaseConnector seamlessly through executeJavaRequestAsync without a backend", async () => {
+    const javaSource = `
+public class Main {
+  public static void main(String[] args) {
+    DatabaseConnector conn = new DatabaseConnector("localhost", 0, "instahub", "", "");
+    conn.executeStatement("SELECT COUNT(*) AS n FROM users");
+    QueryResult res = conn.getCurrentQueryResult();
+    System.out.println("users=" + res.getData()[0][0]);
+    conn.close();
+  }
+}
+`;
+    const response = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 1,
+      source: javaSource,
+    });
+
+    expect(response.kind).toBe("java:run:result");
+    if (response.kind === "java:run:result") {
+      expect(response.result.compiled).toBe(true);
+      expect(response.result.exitStatus).toBe("ok");
+      expect(response.result.stdout.trim()).toBe("users=7");
+    }
+  });
+});
