@@ -72,6 +72,7 @@ import { HeapCameraView } from "./HeapCameraView.js";
 import { JavaDatabasePanel } from "./JavaDatabasePanel.js";
 import {
   buildDefaultTestSqlForSchema,
+  cancelJavaWorkerIfBusy,
   extractDatabaseFromProjectFiles,
   JavaDbInspectScheduler,
   resolveEffectiveJavaDatabase,
@@ -949,13 +950,18 @@ export function JavaWorkspaceView({
   useEffect(() => {
     if (readOnly && (isRunning || awaitingInput)) {
       activeRunTokenRef.current += 1;
-      execClientRef.current?.cancel();
+      const terminated = cancelJavaWorkerIfBusy(execClientRef.current);
       setIsRunning(false);
       setAwaitingInput(false);
       setInputPrompt("");
       setPendingInputLine("");
       setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
       setExitStatus("cancelled");
+      if (terminated) {
+        dbInspectSchedulerRef.current?.invalidate();
+        setDbStatements([]);
+        setDbQueryResult(null);
+      }
     }
   }, [awaitingInput, isRunning, readOnly]);
 
@@ -1103,9 +1109,35 @@ export function JavaWorkspaceView({
     };
   }, []);
 
+  const resyncWorkerDatabaseAfterTermination = useCallback(() => {
+    const dbCfg = workerDatabaseConfigRef.current;
+    const seedKey = effectiveDatabaseSeedKeyRef.current;
+    if (dbCfg === undefined || execClientRef.current === null) {
+      return;
+    }
+    if (seedKey !== null) {
+      dbInspectSchedulerRef.current?.markSynced(seedKey);
+    }
+    const reqSeq = ++dbRequestSeqRef.current;
+    setDbStatements([]);
+    setDbQueryResult(null);
+    setDbBusy(true);
+    void execClientRef.current.inspectDatabase(dbCfg).then((outcome) => {
+      if (dbRequestSeqRef.current !== reqSeq) {
+        return;
+      }
+      setDbBusy(false);
+      if (outcome.status === "ok") {
+        setDbSnapshot(outcome.value);
+      } else if (outcome.status === "cancelled") {
+        dbInspectSchedulerRef.current?.invalidate();
+      }
+    });
+  }, []);
+
   const handleStopRun = useCallback(() => {
     activeRunTokenRef.current += 1;
-    execClientRef.current?.cancel();
+    const terminated = cancelJavaWorkerIfBusy(execClientRef.current);
     setIsRunning(false);
     setShowRunningUi(false);
     setElapsedMs(0);
@@ -1114,30 +1146,11 @@ export function JavaWorkspaceView({
     setPendingInputLine("");
     setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
     setExitStatus("cancelled");
-    const dbCfg = workerDatabaseConfigRef.current;
-    const stopSeedKey = effectiveDatabaseSeedKeyRef.current;
-    if (dbCfg !== undefined && execClientRef.current !== null) {
-      if (stopSeedKey !== null) {
-        dbInspectSchedulerRef.current?.markSynced(stopSeedKey);
-      }
-      const reqSeq = ++dbRequestSeqRef.current;
-      setDbStatements([]);
-      setDbQueryResult(null);
-      setDbBusy(true);
-      void execClientRef.current.inspectDatabase(dbCfg).then((outcome) => {
-        if (dbRequestSeqRef.current !== reqSeq) {
-          return;
-        }
-        setDbBusy(false);
-        if (outcome.status === "ok") {
-          setDbSnapshot(outcome.value);
-        } else if (outcome.status === "cancelled") {
-          dbInspectSchedulerRef.current?.invalidate();
-        }
-      });
+    if (terminated) {
+      resyncWorkerDatabaseAfterTermination();
     }
     requestPanelTab("console");
-  }, [requestPanelTab]);
+  }, [requestPanelTab, resyncWorkerDatabaseAfterTermination]);
 
   // Listen for Escape on `window` ONLY while a run is active so blurred/disabled
   // buttons never swallow Escape, while leaving CodeMirror Esc->Tab untouched when idle.
@@ -1187,9 +1200,11 @@ export function JavaWorkspaceView({
         currentExtras.length > 0 ? "standard" : detectJavaCompilationMode(sourceToRun);
 
       if (mode === "debug") {
-        // Cancel any background worker run before starting interactive source-line debug session.
+        // Only terminate the execution worker if a run is actually in flight (`isBusy`);
+        // cancelling an idle worker would silently wipe `liveDbSession` while the UI keeps
+        // a stale `dbSnapshot`. The debugger itself runs on an isolated SQLite copy.
         const debugToken = ++activeRunTokenRef.current;
-        execClientRef.current?.cancel();
+        const terminatedWorker = cancelJavaWorkerIfBusy(execClientRef.current);
         disposeJavaDebugSession(debugSessionRef.current);
         debugSessionRef.current = null;
         setIsRunning(false);
@@ -1197,6 +1212,9 @@ export function JavaWorkspaceView({
         setInputPrompt("");
         setPendingInputLine("");
         setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+        if (terminatedWorker) {
+          resyncWorkerDatabaseAfterTermination();
+        }
 
         const prefillLines = parseStdinPrefillLines(stdinPrefillText);
         setLastRunStdin(prefillLines.join("\n"));
@@ -1393,7 +1411,13 @@ export function JavaWorkspaceView({
           }
         });
     },
-    [clearDebugSession, requestPanelTab, showDebugFile, stdinPrefillText],
+    [
+      clearDebugSession,
+      requestPanelTab,
+      resyncWorkerDatabaseAfterTermination,
+      showDebugFile,
+      stdinPrefillText,
+    ],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -1625,9 +1649,10 @@ export function JavaWorkspaceView({
     (exampleId: string, nextSource: string) => {
       setSelectedExample(exampleId);
       setPendingExampleConfirm(null);
-      // Cancel any in-flight worker run before replacing the editor source.
+      // Only cancel the execution worker if a run is actually in flight so switching to a
+      // non-DB example while `sqlModeEnabled`/`taskDatabase` is active preserves live DB state.
       activeRunTokenRef.current += 1;
-      execClientRef.current?.cancel();
+      const terminatedWorker = cancelJavaWorkerIfBusy(execClientRef.current);
       setIsRunning(false);
       setShowRunningUi(false);
       setElapsedMs(0);
@@ -1658,12 +1683,15 @@ export function JavaWorkspaceView({
         setDbTestSql(matchedStarter.defaultTestSql ?? "");
       } else {
         setActiveExampleDatabase(null);
+        if (terminatedWorker) {
+          resyncWorkerDatabaseAfterTermination();
+        }
       }
       baselineSourceByUriRef.current.set(activeFileUriRef.current, nextSource);
       immediateNextLspRef.current = true;
       onChange?.(nextSource);
     },
-    [clearDebugSession, onChange],
+    [clearDebugSession, onChange, resyncWorkerDatabaseAfterTermination],
   );
 
   const handleExecuteTestSql = useCallback((sqlText: string) => {
@@ -1672,6 +1700,8 @@ export function JavaWorkspaceView({
     if (!client || dbCfg === undefined || isRunning) {
       return;
     }
+    const querySeedKey = effectiveDatabaseSeedKeyRef.current;
+    dbInspectSchedulerRef.current?.cancelPending();
     const reqSeq = ++dbRequestSeqRef.current;
     setDbBusy(true);
     setDbError(null);
@@ -1686,11 +1716,15 @@ export function JavaWorkspaceView({
         }
         setDbBusy(false);
         if (outcome.status === "cancelled") {
+          dbInspectSchedulerRef.current?.invalidate();
           return;
         }
         if (outcome.status === "error") {
           setDbError(outcome.message);
           return;
+        }
+        if (querySeedKey !== null) {
+          dbInspectSchedulerRef.current?.markSynced(querySeedKey);
         }
         setDbQueryResult(outcome.value);
         setDbSnapshot(outcome.value.snapshot);
@@ -1703,6 +1737,8 @@ export function JavaWorkspaceView({
     if (!client || dbCfg === undefined || isRunning) {
       return;
     }
+    const resetSeedKey = effectiveDatabaseSeedKeyRef.current;
+    dbInspectSchedulerRef.current?.cancelPending();
     const reqSeq = ++dbRequestSeqRef.current;
     setDbBusy(true);
     setDbError(null);
@@ -1714,11 +1750,15 @@ export function JavaWorkspaceView({
       }
       setDbBusy(false);
       if (outcome.status === "cancelled") {
+        dbInspectSchedulerRef.current?.invalidate();
         return;
       }
       if (outcome.status === "error") {
         setDbError(outcome.message);
         return;
+      }
+      if (resetSeedKey !== null) {
+        dbInspectSchedulerRef.current?.markSynced(resetSeedKey);
       }
       setDbSnapshot(outcome.value);
     });

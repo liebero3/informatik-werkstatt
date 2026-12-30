@@ -273,3 +273,24 @@ export class JavaDbInspectScheduler {
     }
   }
 }
+
+export interface CancellableJavaWorkerClient {
+  readonly isBusy: boolean;
+  cancel(): void;
+}
+
+/**
+ * Cancels the Java execution worker ONLY when a request is actually in flight
+ * (`client.isBusy === true`). Calling `cancel()` on an idle worker would unnecessarily
+ * terminate the worker and silently wipe its live in-memory SQLite session.
+ * Returns `true` iff the worker was actually cancelled/terminated.
+ */
+export function cancelJavaWorkerIfBusy(
+  client: CancellableJavaWorkerClient | null | undefined,
+): boolean {
+  if (client === null || client === undefined || !client.isBusy) {
+    return false;
+  }
+  client.cancel();
+  return true;
+}

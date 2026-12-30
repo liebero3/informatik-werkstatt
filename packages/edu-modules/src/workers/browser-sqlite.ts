@@ -278,6 +278,217 @@ function resolveTopLevelSqlVerb(tokens: readonly SqlToken[]): string | null {
   return verbTok !== undefined && verbTok.kind === "word" ? verbTok.upper : null;
 }
 
+const FROM_CLAUSE_END_KEYWORDS: ReadonlySet<string> = new Set([
+  "WHERE",
+  "GROUP",
+  "HAVING",
+  "WINDOW",
+  "ORDER",
+  "LIMIT",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "VALUES",
+  "SELECT",
+  "SET",
+  "INTO",
+  "RETURNING",
+]);
+
+/**
+ * Collects all table/CTE names referenced in `FROM` / `JOIN` / comma-join table positions
+ * inside a SQL token slice (ignoring column names in `SELECT`/`WHERE` expressions).
+ */
+function collectReferencedTableNames(tokens: readonly SqlToken[]): ReadonlySet<string> {
+  const refs = new Set<string>();
+  const fromStack: boolean[] = [false];
+  let expectTable = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.kind === "lparen") {
+      fromStack.push(false);
+      expectTable = false;
+      continue;
+    }
+    if (tok.kind === "rparen") {
+      if (fromStack.length > 1) {
+        fromStack.pop();
+      }
+      expectTable = false;
+      continue;
+    }
+    if (tok.kind === "comma") {
+      if (fromStack[fromStack.length - 1] === true) {
+        expectTable = true;
+      }
+      continue;
+    }
+    if (tok.kind === "word") {
+      const upper = tok.upper;
+      if (upper === "FROM" || upper === "JOIN") {
+        fromStack[fromStack.length - 1] = true;
+        expectTable = true;
+        continue;
+      }
+      if (upper === "ON" || upper === "USING") {
+        expectTable = false;
+        continue;
+      }
+      if (FROM_CLAUSE_END_KEYWORDS.has(upper)) {
+        fromStack[fromStack.length - 1] = false;
+        expectTable = false;
+        continue;
+      }
+      if (expectTable) {
+        if (upper === "LATERAL") {
+          continue;
+        }
+        // Handle optional schema qualification (`schema.table`): only unqualified names can reference CTEs.
+        if (tokens[i + 1]?.kind === "dot") {
+          expectTable = false;
+          continue;
+        }
+        refs.add(tok.value.toLowerCase());
+        expectTable = false;
+      }
+      continue;
+    }
+    if (tok.kind === "identifier" && expectTable) {
+      if (tokens[i + 1]?.kind === "dot") {
+        expectTable = false;
+        continue;
+      }
+      const unquoted = unquoteSqlIdentifier(tok);
+      if (unquoted !== null) {
+        refs.add(unquoted.toLowerCase());
+      }
+      expectTable = false;
+    }
+  }
+
+  return refs;
+}
+
+/**
+ * Checks whether any `WITH` CTE clause anywhere in `tokens` (top-level or inside
+ * subqueries, with or without SQLite's optional `RECURSIVE` keyword) defines a
+ * self-recursive or mutually recursive CTE.
+ */
+function hasRecursiveCte(tokens: readonly SqlToken[]): boolean {
+  for (let start = 0; start < tokens.length; start += 1) {
+    const tok = tokens[start]!;
+    if (tok.kind !== "word" || tok.upper !== "WITH") {
+      continue;
+    }
+
+    let i = start + 1;
+    if (tokens[i]?.kind === "word" && tokens[i]!.upper === "RECURSIVE") {
+      return true;
+    }
+
+    const cteBodies = new Map<string, readonly SqlToken[]>();
+    let parsedAny = false;
+    let malformed = false;
+
+    while (i < tokens.length) {
+      const nameTok = tokens[i];
+      const cteName = nameTok !== undefined ? unquoteSqlIdentifier(nameTok) : null;
+      if (cteName === null) {
+        malformed = true;
+        break;
+      }
+      i += 1;
+
+      if (tokens[i]?.kind === "lparen") {
+        i = skipBalancedParens(tokens, i);
+        if (i < 0) {
+          malformed = true;
+          break;
+        }
+      }
+
+      if (tokens[i]?.kind !== "word" || tokens[i]!.upper !== "AS") {
+        malformed = true;
+        break;
+      }
+      i += 1;
+
+      if (tokens[i]?.kind === "word" && tokens[i]!.upper === "NOT") {
+        i += 1;
+      }
+      if (tokens[i]?.kind === "word" && tokens[i]!.upper === "MATERIALIZED") {
+        i += 1;
+      }
+
+      const bodyOpenIdx = i;
+      const bodyEndIdx = skipBalancedParens(tokens, bodyOpenIdx);
+      if (bodyEndIdx < 0) {
+        malformed = true;
+        break;
+      }
+
+      const normalizedName = cteName.toLowerCase();
+      const bodySlice = tokens.slice(bodyOpenIdx + 1, bodyEndIdx - 1);
+      // Duplicate CTE names or direct self-reference immediately fail closed.
+      if (cteBodies.has(normalizedName)) {
+        return true;
+      }
+      cteBodies.set(normalizedName, bodySlice);
+      parsedAny = true;
+      i = bodyEndIdx;
+
+      if (tokens[i]?.kind === "comma") {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+
+    if (malformed || !parsedAny) {
+      continue;
+    }
+
+    // Build dependency graph among CTEs in this WITH block and detect any cycle (self or mutual).
+    const deps = new Map<string, readonly string[]>();
+    for (const [name, bodyTokens] of cteBodies) {
+      const referenced = collectReferencedTableNames(bodyTokens);
+      const localDeps: string[] = [];
+      for (const ref of referenced) {
+        if (cteBodies.has(ref)) {
+          localDeps.push(ref);
+        }
+      }
+      deps.set(name, localDeps);
+    }
+
+    // 0 = unvisited, 1 = visiting (on active stack), 2 = visited (acyclic)
+    const state = new Map<string, 0 | 1 | 2>();
+    const hasCycleFrom = (node: string): boolean => {
+      state.set(node, 1);
+      for (const next of deps.get(node) ?? []) {
+        const nextState = state.get(next) ?? 0;
+        if (nextState === 1) {
+          return true;
+        }
+        if (nextState === 0 && hasCycleFrom(next)) {
+          return true;
+        }
+      }
+      state.set(node, 2);
+      return false;
+    };
+
+    for (const name of cteBodies.keys()) {
+      if ((state.get(name) ?? 0) === 0 && hasCycleFrom(name)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Validates a single SQL statement against the clean-room security policy
  * (mirrors `createSqliteJavaDatabasePort`'s `setAuthorizer` restrictions).
@@ -311,38 +522,40 @@ export function validateBrowserSqlStatement(
     };
   }
 
-  // Block recursive CTEs (`WITH RECURSIVE`) anywhere in the statement (including subqueries)
-  // to prevent infinite loops inside the worker.
-  for (let i = 0; i < tokens.length - 1; i += 1) {
-    const cur = tokens[i]!;
-    const next = tokens[i + 1]!;
-    if (
-      cur.kind === "word" &&
-      cur.upper === "WITH" &&
-      next.kind === "word" &&
-      next.upper === "RECURSIVE"
-    ) {
-      return {
-        ok: false,
-        errorMessage:
-          "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: RECURSIVE-Abfragen sind gesperrt.",
-      };
-    }
+  // Block recursive CTEs anywhere in the statement (with or without SQLite's optional
+  // `RECURSIVE` keyword, top-level or inside subqueries, self- or mutually recursive)
+  // to match node:sqlite's SQLITE_RECURSIVE authorizer block and prevent infinite loops.
+  if (hasRecursiveCte(tokens)) {
+    return {
+      ok: false,
+      errorMessage:
+        "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: RECURSIVE-Abfragen sind gesperrt.",
+    };
   }
 
-  // Block dangerous SQLite built-in functions anywhere in the statement (both unquoted
-  // word tokens and double-quoted / backtick / bracket identifier tokens before `(`).
+  // Block dangerous SQLite built-in functions and `pragma_*` eponymous table-valued
+  // functions anywhere in the statement (both unquoted word tokens and quoted/backtick/
+  // bracket identifier tokens).
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
-    const fnName = unquoteSqlIdentifier(tok);
+    const ident = unquoteSqlIdentifier(tok);
+    if (ident === null) {
+      continue;
+    }
+    const lower = ident.toLowerCase();
+    if (lower.startsWith("pragma_")) {
+      return {
+        ok: false,
+        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${ident} ist gesperrt.`,
+      };
+    }
     if (
-      fnName !== null &&
-      BLOCKED_SQLITE_FUNCTIONS.has(fnName.toLowerCase()) &&
+      BLOCKED_SQLITE_FUNCTIONS.has(lower) &&
       tokens[i + 1]?.kind === "lparen"
     ) {
       return {
         ok: false,
-        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Funktion ${fnName}() ist gesperrt.`,
+        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Funktion ${ident}() ist gesperrt.`,
       };
     }
   }

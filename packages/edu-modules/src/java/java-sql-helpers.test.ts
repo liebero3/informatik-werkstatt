@@ -6,6 +6,7 @@ import {
 } from "./examples.js";
 import {
   buildDefaultTestSqlForSchema,
+  cancelJavaWorkerIfBusy,
   extractDatabaseFromProjectFiles,
   formatJavaDatabaseStatusDe,
   JavaDbInspectScheduler,
@@ -304,8 +305,123 @@ describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
       expect(terminateCount).toBe(0);
       expect(client.workerSpawnCount).toBe(1);
       expect(posted.filter((m) => m.kind === "java:db:inspect")).toHaveLength(3);
+
+      // 5. Executing Test-SQL or Reset within the debounce window cancels pending onInspect
+      //    and marks the seed synced so no stale onInspect wipes the query result or kills the worker (#163)
+      scheduler.sync("seed-v8", { seedSql: "CREATE TABLE t (id INT); -- edit 8" }, false);
+      vi.advanceTimersByTime(100);
+      scheduler.cancelPending();
+      scheduler.markSynced("seed-v8");
+      vi.advanceTimersByTime(SQL_SEED_EDIT_DEBOUNCE_MS * 3);
+      expect(inspectedKeys).toEqual(["seed-v1", "seed-v6", "seed-v7"]);
+      expect(terminateCount).toBe(0);
+      expect(client.workerSpawnCount).toBe(1);
     } finally {
       scheduler.reset();
+      client.dispose();
+    }
+  });
+
+  it("cancelJavaWorkerIfBusy preserves idle worker live DB state (e.g. debugger start) and only cancels in-flight runs (#163)", async () => {
+    const listeners = new Set<(event: MessageEvent<unknown>) => void>();
+    let terminateCount = 0;
+    let resolveInFlight: (() => void) | null = null;
+
+    const createMockWorker = (): WorkerLike => ({
+      postMessage(msg) {
+        const req = msg as JavaExecRequest;
+        if (req.kind === "java:db:inspect") {
+          const response: JavaExecResponse = {
+            version: WORKER_PROTOCOL_VERSION,
+            kind: "java:db:snapshot",
+            requestId: req.requestId,
+            snapshot: { schema: { tables: [] }, tables: [], mutated: false },
+          };
+          for (const listener of listeners) {
+            listener({ data: response } as MessageEvent<unknown>);
+          }
+          return;
+        }
+        if (req.kind === "java:run") {
+          resolveInFlight = () => {
+            const response: JavaExecResponse = {
+              version: WORKER_PROTOCOL_VERSION,
+              kind: "java:run:result",
+              requestId: req.requestId,
+              result: {
+                compiled: true,
+                diagnostics: [],
+                stdout: "ok\n",
+                stderr: "",
+                exitStatus: "ok",
+                stepsExecuted: 3,
+                stagePackets: [],
+                hasStageOutput: false,
+                databaseSnapshot: { schema: { tables: [] }, tables: [], mutated: true },
+                databaseStatements: [],
+              },
+            };
+            for (const listener of listeners) {
+              listener({ data: response } as MessageEvent<unknown>);
+            }
+          };
+        }
+      },
+      terminate() {
+        terminateCount += 1;
+      },
+      addEventListener(type, listener) {
+        if (type === "message") {
+          listeners.add(listener as (event: MessageEvent<unknown>) => void);
+        }
+      },
+      removeEventListener(type, listener) {
+        if (type === "message") {
+          listeners.delete(listener as (event: MessageEvent<unknown>) => void);
+        }
+      },
+    });
+
+    const client = new JavaExecWorkerClient({ workerFactory: createMockWorker });
+    try {
+      // Complete a mutating run -> worker is active (`hasActiveWorker === true`) and idle (`isBusy === false`)
+      const run1 = client.run({
+        source: "public class Main { public static void main(String[] a) {} }",
+        database: { seedSql: "CREATE TABLE t (id INT);" },
+      });
+      expect(client.isBusy).toBe(true);
+      resolveInFlight!();
+      const res1 = await run1;
+      expect(res1.status).toBe("ok");
+      expect(client.isBusy).toBe(false);
+      expect(client.hasActiveWorker).toBe(true);
+
+      // Starting debugger or loading an example while idle MUST NOT terminate the worker or wipe live DB!
+      expect(cancelJavaWorkerIfBusy(client)).toBe(false);
+      expect(terminateCount).toBe(0);
+      expect(client.hasActiveWorker).toBe(true);
+      expect(client.workerSpawnCount).toBe(1);
+
+      // If a run IS actually in flight (`isBusy === true`), cancelling MUST terminate and signal resync!
+      const run2 = client.run({
+        source: "public class Main { public static void main(String[] a) { while(true){} } }",
+        database: { seedSql: "CREATE TABLE t (id INT);" },
+      });
+      expect(client.isBusy).toBe(true);
+      expect(cancelJavaWorkerIfBusy(client)).toBe(true);
+      expect(terminateCount).toBe(1);
+      expect(client.hasActiveWorker).toBe(false);
+      const res2 = await run2;
+      expect(res2.status).toBe("cancelled");
+
+      // Subsequent snapshot resync transparently spawns a fresh worker from seed
+      const resync = await client.inspectDatabase({ seedSql: "CREATE TABLE t (id INT);" });
+      expect(resync.status).toBe("ok");
+      if (resync.status === "ok") {
+        expect(resync.value.mutated).toBe(false);
+      }
+      expect(client.workerSpawnCount).toBe(2);
+    } finally {
       client.dispose();
     }
   });

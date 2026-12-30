@@ -197,6 +197,20 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         // Regression (#163): WITH RECURSIVE nested in a subquery must also be blocked!
         "SELECT * FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
         "SELECT * FROM (WITH /* comment */ RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
+        // Regression (#163): recursive CTEs WITHOUT SQLite's optional RECURSIVE keyword
+        // (self-recursive, subquery, quoted, comma-join, and mutually recursive) must ALL be blocked!
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT x FROM c",
+        "SELECT * FROM (WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT x FROM c)",
+        'WITH "c"(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM "c" WHERE x < 5) SELECT x FROM "c"',
+        "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM users, c WHERE x < 3) SELECT x FROM c",
+        "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b WHERE x < 3), b(x) AS (SELECT x FROM a) SELECT x FROM a",
+        // Regression (#163): SQLite pragma_* eponymous table-valued functions (unquoted & quoted)
+        "SELECT * FROM pragma_compile_options LIMIT 3",
+        "SELECT * FROM pragma_table_info('users')",
+        "SELECT * FROM pragma_database_list",
+        'SELECT * FROM "pragma_compile_options" LIMIT 3',
+        "SELECT * FROM `pragma_table_info`('users')",
+        "SELECT * FROM [pragma_database_list]",
         "SELECT load_extension('evil.so')",
         "SELECT sqlite_compileoption_get(0)",
         "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
@@ -238,6 +252,25 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       const count = port.executeStatement("SELECT COUNT(*) FROM users");
       expect(count.ok).toBe(true);
       expect(count.data).toEqual([["3"]]);
+
+      // Valid non-recursive chained CTEs and column-name-matching CTEs remain allowed!
+      const chainedCte = port.executeStatement(`
+        WITH active_users AS (SELECT id, username FROM users WHERE grade >= 11),
+             user_posts AS (SELECT u.username, p.title FROM active_users u JOIN posts p ON p.user_id = u.id)
+        SELECT username, title FROM user_posts ORDER BY title ASC
+      `);
+      expect(chainedCte.ok).toBe(true);
+      expect(chainedCte.data).toEqual([
+        ["ada_l", "Queue in Java"],
+        ["ada_l", "SQL Joins"],
+        ["alan_t", "Turingmaschinen"],
+      ]);
+
+      const sameColCte = session.executeInteractiveSql(
+        "WITH username AS (SELECT username FROM users WHERE id = 1) SELECT username FROM username;",
+      );
+      expect(sameColCte.ok).toBe(true);
+      expect(sameColCte.rows).toEqual([["ada_l"]]);
     } finally {
       port.close?.();
     }
@@ -296,6 +329,23 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         false,
       );
       expect(interactiveRes.error).toMatch(/schreibgeschützt/i);
+    }
+
+    // pragma_* table functions must also remain blocked under readOnlyAfterSeed: true
+    for (const pragmaSql of [
+      "SELECT * FROM pragma_compile_options LIMIT 3",
+      "SELECT * FROM pragma_table_info('nums')",
+      'SELECT * FROM "pragma_database_list"',
+    ]) {
+      const portRes = port.executeStatement(pragmaSql);
+      expect(portRes.ok, `readOnly must block pragma_*: ${pragmaSql}`).toBe(false);
+      expect(portRes.errorMessage).toMatch(/Sicherheitsgründen/i);
+
+      const interactiveRes = session.executeInteractiveSql(pragmaSql);
+      expect(interactiveRes.ok, `readOnly must block pragma_* in interactive SQL: ${pragmaSql}`).toBe(
+        false,
+      );
+      expect(interactiveRes.error).toMatch(/Sicherheitsgründen/i);
     }
 
     // All 20 rows remain untouched
