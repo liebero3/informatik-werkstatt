@@ -51,6 +51,7 @@ const MAX_SQL_LENGTH_BYTES = 100_000;
 const BLOCKED_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
   "ATTACH",
   "DETACH",
+  "EXPLAIN",
   "PRAGMA",
   "VACUUM",
 ]);
@@ -368,6 +369,13 @@ function collectReferencedTableNames(
       }
       if (upper === "ON" || upper === "USING") {
         expectTable = false;
+        continue;
+      }
+      if (upper === "IN") {
+        // SQLite supports `expr IN [schema.]table_name` when not followed by `(`.
+        if (tokens[i + 1]?.kind !== "lparen") {
+          expectTable = true;
+        }
         continue;
       }
       if (FROM_CLAUSE_END_KEYWORDS.has(upper)) {

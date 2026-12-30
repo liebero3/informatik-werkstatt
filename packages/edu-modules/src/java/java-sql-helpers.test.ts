@@ -495,4 +495,43 @@ describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
       scheduler.reset();
     }
   });
+
+  it("JavaDbInspectScheduler.markSynced skips redundant inspect when seed unchanged after run, but still syncs if seed changed mid-run (#163)", () => {
+    vi.useFakeTimers();
+    const inspected: string[] = [];
+    const scheduler = new JavaDbInspectScheduler({
+      onInspect: (seedKey) => {
+        inspected.push(seedKey);
+      },
+    });
+
+    try {
+      const cfgV1 = { seedSql: "CREATE TABLE t (id INT); INSERT INTO t VALUES (1);" };
+      const cfgV2 = { seedSql: "CREATE TABLE t (id INT); INSERT INTO t VALUES (1), (2);" };
+
+      // Initial inspect
+      scheduler.sync("ws-A::0::v1", cfgV1, false);
+      expect(inspected).toEqual(["ws-A::0::v1"]);
+
+      // Run starts on v1; learner edits Java source mid-run (seed unchanged).
+      // Run completes and applies its mutated databaseSnapshot + markSynced("ws-A::0::v1").
+      scheduler.sync("ws-A::0::v1", cfgV1, true);
+      scheduler.markSynced("ws-A::0::v1");
+      scheduler.sync("ws-A::0::v1", cfgV1, false);
+      vi.advanceTimersByTime(SQL_SEED_EDIT_DEBOUNCE_MS * 2);
+      // No redundant inspectDatabase needed!
+      expect(inspected).toEqual(["ws-A::0::v1"]);
+
+      // Now run starts on v1, AND learner edits seed.sql to v2 while run is active.
+      // Run finishes and calls markSynced("ws-A::0::v1"), then transitions to idle on v2.
+      scheduler.sync("ws-A::0::v2", cfgV2, true);
+      scheduler.markSynced("ws-A::0::v1");
+      scheduler.sync("ws-A::0::v2", cfgV2, false);
+      vi.advanceTimersByTime(SQL_SEED_EDIT_DEBOUNCE_MS);
+      // Deferred v2 seed MUST still be inspected!
+      expect(inspected).toEqual(["ws-A::0::v1", "ws-A::0::v2"]);
+    } finally {
+      scheduler.reset();
+    }
+  });
 });

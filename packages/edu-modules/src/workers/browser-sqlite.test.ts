@@ -192,6 +192,12 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "PRAGMA table_info('users')",
         "PRAGMA writable_schema = ON",
         "VACUUM INTO '/tmp/escape.db'",
+        // Regression (#163): EXPLAIN / EXPLAIN QUERY PLAN must never bypass PRAGMA/ATTACH/VACUUM blocks!
+        "EXPLAIN PRAGMA writable_schema = ON",
+        "EXPLAIN PRAGMA compile_options",
+        "EXPLAIN QUERY PLAN PRAGMA compile_options",
+        "EXPLAIN ATTACH DATABASE ':memory:' AS extra",
+        "EXPLAIN VACUUM INTO '/tmp/escape.db'",
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT * FROM c",
         // Regression (#163): WITH RECURSIVE nested in a subquery must also be blocked!
         "SELECT * FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) SELECT * FROM c)",
@@ -226,6 +232,11 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "SELECT * FROM main.pragma_compile_options LIMIT 3",
         "SELECT * FROM main.'pragma_compile_options' LIMIT 3",
         "SELECT * FROM (users, 'pragma_database_list')",
+        // Regression (#163): SQLite `expr IN [schema.]table_name` syntax for pragma_*
+        "SELECT 1 WHERE 'ATOMIC_INTRINSICS=1' IN pragma_compile_options",
+        "SELECT 1 WHERE 'ATOMIC_INTRINSICS=1' IN main.pragma_compile_options",
+        'SELECT 1 WHERE \'ATOMIC_INTRINSICS=1\' IN "pragma_compile_options"',
+        "SELECT 1 WHERE 'ATOMIC_INTRINSICS=1' IN 'pragma_compile_options'",
         "SELECT load_extension('evil.so')",
         "SELECT sqlite_compileoption_get(0)",
         "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
@@ -299,6 +310,13 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       );
       expect(pragmaLiteralInteractive.ok).toBe(true);
       expect(pragmaLiteralInteractive.rows).toEqual([["pragma_handbuch"]]);
+
+      // Parenthesized `IN (...)` value list with 'pragma_*' literals remains allowed!
+      const pragmaInList = port.executeStatement(
+        "SELECT username FROM users WHERE username IN ('pragma_a', 'ada_l')",
+      );
+      expect(pragmaInList.ok).toBe(true);
+      expect(pragmaInList.data).toEqual([["ada_l"]]);
     } finally {
       session.dispose();
     }
@@ -373,6 +391,12 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
       "SELECT * FROM 'pragma_compile_options' LIMIT 3",
       "SELECT * FROM 'pragma_table_info'('nums')",
       "SELECT * FROM 'pragma_database_list'",
+      "SELECT 1 WHERE 'ATOMIC_INTRINSICS=1' IN pragma_compile_options",
+      "SELECT 1 WHERE 'ATOMIC_INTRINSICS=1' IN main.pragma_compile_options",
+      'SELECT 1 WHERE \'ATOMIC_INTRINSICS=1\' IN "pragma_compile_options"',
+      "SELECT 1 WHERE 'ATOMIC_INTRINSICS=1' IN 'pragma_compile_options'",
+      "EXPLAIN PRAGMA compile_options",
+      "EXPLAIN QUERY PLAN SELECT * FROM nums",
       "WITH 'cte' AS (SELECT 99 AS n) INSERT INTO nums SELECT n FROM 'cte'",
     ]) {
       const portRes = port.executeStatement(blockedReadOnlySql);

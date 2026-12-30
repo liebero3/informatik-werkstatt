@@ -1397,12 +1397,29 @@ export function JavaWorkspaceView({
           }
           setIsRunning(false);
 
-          if (outcome.status === "cancelled" || latestValueRef.current !== sourceToRun) {
-            if (outcome.status === "cancelled") {
-              setAwaitingInput(false);
-              setInputPrompt("");
-              setExitStatus("cancelled");
+          if (outcome.status === "cancelled") {
+            setAwaitingInput(false);
+            setInputPrompt("");
+            setExitStatus("cancelled");
+            return;
+          }
+
+          // Even if the learner edited Java source while the run was in flight, the worker
+          // has already executed and mutated `liveDbSession` for this active session (`runToken`).
+          // Apply the returned live DB snapshot/statements immediately so the DB tab never lags
+          // behind the worker's actual state.
+          if (outcome.status === "ok" && outcome.value.databaseSnapshot !== undefined) {
+            if (runSeedKey !== null) {
+              dbInspectSchedulerRef.current?.markSynced(runSeedKey);
             }
+            setDbSnapshot(outcome.value.databaseSnapshot);
+            setDbError(null);
+            if (outcome.value.databaseStatements !== undefined) {
+              setDbStatements(outcome.value.databaseStatements);
+            }
+          }
+
+          if (latestValueRef.current !== sourceToRun) {
             return;
           }
           if (outcome.status === "error") {
@@ -1433,16 +1450,6 @@ export function JavaWorkspaceView({
 
           setStagePackets(res.hasStageOutput ? res.stagePackets : []);
           setHasStageOutput(res.hasStageOutput);
-          if (res.databaseSnapshot !== undefined) {
-            if (runSeedKey !== null) {
-              dbInspectSchedulerRef.current?.markSynced(runSeedKey);
-            }
-            setDbSnapshot(res.databaseSnapshot);
-            setDbError(null);
-          }
-          if (res.databaseStatements !== undefined) {
-            setDbStatements(res.databaseStatements);
-          }
 
           clearDebugSession();
 
