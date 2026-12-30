@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   WORKSHOP_MODULE_KINDS,
+  createPostWipeNavigationState,
   createServerlessTaskHashController,
   formatIdeRoute,
   hasAuthHandoffQuery,
@@ -348,5 +349,27 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
         staticMode: true,
       }),
     ).toEqual({ kind: "task-hash", hash: taskHash, focus: false });
+  });
+
+  it("resets focusMode to false on shared-device wipe/logout so the next user starts unfocused (#164)", () => {
+    // Person A starts in focus mode (`?focus=1#s=v1...`)
+    let focusMode = parseFocusMode("?focus=1", "#s=v1.abc");
+    expect(focusMode).toBe(true);
+
+    // Person A wipes shared device / logs out -> route returns to Home and focusMode clears
+    const afterWipe = createPostWipeNavigationState();
+    focusMode = afterWipe.focusMode;
+    expect(afterWipe.route).toEqual({ kind: "home" });
+    expect(focusMode).toBe(false);
+
+    // Person B opens SQL workshop afterwards -> URL has NO ?focus=1
+    const nextRouteUrl = formatIdeRoute(
+      { kind: "workshop", moduleKind: "sql" },
+      { useHashRouting: true },
+    );
+    const search = focusMode ? "?focus=1" : "";
+    const personBUrl = new URL(`/${search}${nextRouteUrl}`, "https://host");
+    expect(personBUrl.searchParams.has("focus")).toBe(false);
+    expect(parseFocusMode(personBUrl.search, personBUrl.hash)).toBe(false);
   });
 });

@@ -531,6 +531,20 @@ export interface FormatIdeRouteOptions {
 }
 
 /**
+ * Canonical navigation state after a shared-device wipe or logout so a previous user's
+ * `?focus=1` lock never leaks into the next learner's session on a shared iPad/PC.
+ */
+export function createPostWipeNavigationState(): {
+  readonly route: IdeRoute;
+  readonly focusMode: false;
+} {
+  return {
+    route: { kind: "home" },
+    focusMode: false,
+  };
+}
+
+/**
  * Pure zero-dependency URL formatter for Zone-1 IDE routes.
  */
 export function formatIdeRoute(route: IdeRoute, options?: FormatIdeRouteOptions): string {

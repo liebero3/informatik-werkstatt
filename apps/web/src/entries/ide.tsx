@@ -148,6 +148,7 @@ import type {
 } from "./home-start-helpers.js";
 import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
+  createPostWipeNavigationState,
   createServerlessTaskHashController,
   formatIdeRoute,
   hasAuthHandoffQuery,
@@ -4403,9 +4404,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           currentOrigin: window.location.origin,
         })
       : "/app";
+    const resetNav = createPostWipeNavigationState();
     window.history.replaceState(null, "", homeUrl);
-    routeRef.current = { kind: "home" };
-    setRoute({ kind: "home" });
+    routeRef.current = resetNav.route;
+    setRoute(resetNav.route);
+    setFocusMode(resetNav.focusMode);
   }, [
     authClient,
     capabilities.schoolAuth,
@@ -4493,9 +4496,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           currentOrigin: window.location.origin,
         })
       : "/app";
+    const resetNav = createPostWipeNavigationState();
     window.history.replaceState(null, "", homeUrl);
-    routeRef.current = { kind: "home" };
-    setRoute({ kind: "home" });
+    routeRef.current = resetNav.route;
+    setRoute(resetNav.route);
+    setFocusMode(resetNav.focusMode);
   }, [
     authClient,
     capabilities.schoolAuth,

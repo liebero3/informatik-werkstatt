@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { Script } from "node:vm";
+import { Script, createContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
   STATIC_SANDBOX_CSP_META,
@@ -154,10 +154,40 @@ describe("finalize-static-dist & Static Mode build artifacts", () => {
       expect(inlineBody).toContain("$&crossorigin ");
       expect(inlineBody).not.toContain("</body>crossorigin");
 
-      // loader.js in static dist points at embed.html?module=... instead of server-only /e/<mod>
+      // Execute emitted dist-static/loader.js in node:vm and verify its default buildEmbedIframeUrl
+      // (without explicit staticMode flag) targets <base>/embed.html?module=<mod> instead of /e/<mod>
       const staticLoader = readFileSync(join(STATIC_DIST_DIR, "loader.js"), "utf8");
-      expect(staticLoader).toContain("embed.html");
-      expect(staticLoader).not.toContain('"/e/"');
+      const loaderContext = createContext({
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        btoa,
+        atob,
+      }) as {
+        OideEmbedLoader?: {
+          buildEmbedIframeUrl: (options: {
+            readonly origin: string;
+            readonly moduleKind: string;
+            readonly parentOrigin: string;
+          }) => string;
+        };
+      };
+      new Script(staticLoader).runInContext(loaderContext);
+      expect(loaderContext.OideEmbedLoader?.buildEmbedIframeUrl).toBeTypeOf("function");
+      const builtStaticEmbedUrl = new URL(
+        loaderContext.OideEmbedLoader!.buildEmbedIframeUrl({
+          origin: "https://org.github.io/repo/",
+          moduleKind: "sql",
+          parentOrigin: "https://moodle.schule.de",
+        }),
+      );
+      expect(builtStaticEmbedUrl.origin).toBe("https://org.github.io");
+      expect(builtStaticEmbedUrl.pathname).toBe("/repo/embed.html");
+      expect(builtStaticEmbedUrl.pathname).not.toContain("/e/");
+      expect(builtStaticEmbedUrl.searchParams.get("module")).toBe("sql");
+      expect(builtStaticEmbedUrl.searchParams.get("parentOrigin")).toBe(
+        "https://moodle.schule.de",
+      );
 
       // Emitted sql-wasm JS glue has zero eval/SharedArrayBuffer
       const sqlWasmJs = assets.filter(

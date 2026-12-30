@@ -54,8 +54,6 @@ export type { BuiltInSqlDatasetId };
 export interface SqlJsLoadOptions {
   /** Optional explicit URL of the `.wasm` asset (e.g. Vite `?url` import). */
   readonly wasmUrl?: string;
-  /** Optional pre-fetched WASM binary (useful in tests or custom loaders). */
-  readonly wasmBinary?: ArrayBuffer | Uint8Array;
 }
 
 export interface BrowserSqlExecuteRequest extends SqlJsLoadOptions {
@@ -129,12 +127,6 @@ function unwrapInitSqlJs(mod: unknown): InitSqlJsFn {
 }
 
 async function loadSqlJs(options: SqlJsLoadOptions = {}): Promise<SqlJsStatic> {
-  if (options.wasmBinary !== undefined) {
-    const mod = await import("sql.js");
-    const initSqlJs = unwrapInitSqlJs(mod);
-    return initSqlJs({ wasmBinary: options.wasmBinary });
-  }
-
   const cacheKey = options.wasmUrl ?? "__default__";
   const cached = sqlJsCache.get(cacheKey);
   if (cached !== undefined) {
