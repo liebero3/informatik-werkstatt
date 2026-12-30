@@ -69,16 +69,11 @@ export function readStarterFiles(
   return Array.isArray(files) ? (files as AssignmentStarterFile[]) : [];
 }
 
-/** Canonicalizes a `runtime.blocks` policy so identical policies always hash identically. */
-export function normalizeBlocksPolicyConfig(raw: unknown): BlocksRuntimeConfig | undefined {
-  return normalizeBlocksPolicy(raw);
-}
-
 /** Blocks toolbox/quota/maxBlocks policy synced from `oide.yaml` (`runtime.blocks`), if any. */
 export function readAssignmentBlocksPolicy(
   row: Pick<AssignmentFilesRow, "config_json">,
 ): BlocksRuntimeConfig | undefined {
-  return normalizeBlocksPolicyConfig(parseAssignmentConfig(row.config_json)["blocksPolicy"]);
+  return normalizeBlocksPolicy(parseAssignmentConfig(row.config_json)["blocksPolicy"]);
 }
 
 const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {

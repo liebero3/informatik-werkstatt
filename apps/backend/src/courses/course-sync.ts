@@ -14,13 +14,15 @@ import {
   type CourseSyncResponse,
   type CourseSyncTask,
 } from "@oide/contracts";
-import { validateBlocksPolicyConfig } from "@oide/edu-modules/blocks/core";
+import {
+  normalizeBlocksPolicy,
+  validateBlocksPolicyConfig,
+} from "@oide/edu-modules/blocks/core";
 import type { AgentKeyContext } from "../agent/agent-auth.js";
 import { sha256Hex } from "../auth/session-service.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import { canManageCourse, hasUnarchivedExam, isCourseStaffRole } from "./assignment-access.js";
 import {
-  normalizeBlocksPolicyConfig,
   parseAssignmentConfig,
   readAssignmentBlocksPolicy,
   readStarterFiles,
@@ -140,7 +142,7 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
         : undefined,
     blocksPolicy:
       manifest.runtime?.blocks !== undefined
-        ? (normalizeBlocksPolicyConfig(manifest.runtime.blocks) ?? null)
+        ? (normalizeBlocksPolicy(manifest.runtime.blocks) ?? null)
         : synced?.blocksPolicy !== undefined
           ? null
           : undefined,

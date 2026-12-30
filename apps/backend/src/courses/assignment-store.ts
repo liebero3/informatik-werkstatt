@@ -11,6 +11,7 @@ import {
   type PedagogicalPreset,
   type TaskHint,
 } from "@oide/contracts";
+import { normalizeBlocksPolicy } from "@oide/edu-modules/blocks/core";
 import { readHiddenTests } from "../grader/hidden-spec.js";
 import { isGraderEngine } from "../grader/types.js";
 import {
@@ -20,7 +21,6 @@ import {
 import { hasRunningExam } from "./assignment-access.js";
 import {
   fileModeOf,
-  normalizeBlocksPolicyConfig,
   parseAssignmentConfig,
   readAssignmentBlocksPolicy,
   readFileOwner,
@@ -208,7 +208,7 @@ function withBlocksPolicy(
   if (policy === undefined) {
     return configJson;
   }
-  const next = policy === null ? undefined : normalizeBlocksPolicyConfig(policy);
+  const next = policy === null ? undefined : normalizeBlocksPolicy(policy);
   const previous = readAssignmentBlocksPolicy({ config_json: configJson });
   if (JSON.stringify(next ?? null) === JSON.stringify(previous ?? null)) {
     return configJson;

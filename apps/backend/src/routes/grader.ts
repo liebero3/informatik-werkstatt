@@ -11,6 +11,7 @@ import {
   type Principal,
 } from "@oide/contracts";
 import type { AutomatonDocument } from "@oide/edu-modules/automata";
+import { isBlocksPolicyActive } from "@oide/edu-modules/blocks/core";
 import { parseGridWorldV1 } from "@oide/stage/core";
 import {
   fileModeOf,
@@ -439,6 +440,9 @@ function buildGradeRequest(
       if (hidden?.ok === false) {
         return HIDDEN_TESTS_INVALID;
       }
+      const activeAssignmentBlocksPolicy = isBlocksPolicyActive(assignmentBlocksPolicy)
+        ? assignmentBlocksPolicy
+        : undefined;
       if (hidden !== undefined) {
         return {
           ok: true,
@@ -449,13 +453,16 @@ function buildGradeRequest(
             ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
             ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...hidden.tests,
-            ...(assignmentBlocksPolicy !== undefined
-              ? { blocksPolicy: assignmentBlocksPolicy }
+            ...(activeAssignmentBlocksPolicy !== undefined
+              ? { blocksPolicy: activeAssignmentBlocksPolicy }
               : {}),
           },
         };
       }
-      const effectiveBlocksPolicy = assignmentBlocksPolicy ?? body.blocksPolicy;
+      const candidateBlocksPolicy = assignmentBlocksPolicy ?? body.blocksPolicy;
+      const effectiveBlocksPolicy = isBlocksPolicyActive(candidateBlocksPolicy)
+        ? candidateBlocksPolicy
+        : undefined;
       return {
         ok: true,
         request: {

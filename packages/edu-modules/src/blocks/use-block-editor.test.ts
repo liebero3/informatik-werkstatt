@@ -833,7 +833,7 @@ describe("an edit that leaves the program as it is", () => {
 
   it("disables wrap action and refuses wrap mode when neither repeat nor if_else is allowed by policy", async () => {
     const view = open(programOf(go("a")), {
-      policy: { allowedBlocks: ["turtle_forward", "turtle_turn"] },
+      policy: { allowedBlocks: ["turtle_forward", "turtle_turn_right"] },
     });
     await view.outside({});
     await view.do((editor) => editor.selectBlock("a"));

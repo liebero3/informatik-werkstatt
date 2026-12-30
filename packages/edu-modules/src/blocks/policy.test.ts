@@ -13,9 +13,9 @@ import {
   canInsertBlockUnderPolicy,
   evaluateBlocksPolicy,
   filterPaletteItemsByPolicy,
-  getAllowedConditionOperators,
   isBlocksPolicyActive,
   isKnownToolboxProfile,
+  isNotOperatorAllowed,
   normalizeBlocksPolicy,
   resolveBlocksPolicy,
   validateBlocksPolicyConfig,
@@ -247,23 +247,23 @@ describe("Kl. 6 Blocks isomorphic policy engine (#152)", () => {
     expect(setVarEntry?.disabled).toBe(false);
   });
 
-  it("filters SlotPopover condition operators based on allowedOperators and allowVariables", () => {
-    expect(getAllowedConditionOperators({ toolboxProfile: "grid-basic" })).toEqual({
-      allowNot: false,
-      allowVariables: false,
-    });
-    expect(getAllowedConditionOperators({ toolboxProfile: "grid-sensors" })).toEqual({
-      allowNot: true,
-      allowVariables: false,
-    });
-    expect(getAllowedConditionOperators({ toolboxProfile: "turtle-vars" })).toEqual({
-      allowNot: true,
-      allowVariables: true,
-    });
-    expect(getAllowedConditionOperators(undefined)).toEqual({
-      allowNot: true,
-      allowVariables: true,
-    });
+  it("checks whether unary 'not' is allowed under policy and optional differentiation toggle", () => {
+    expect(isNotOperatorAllowed({ toolboxProfile: "grid-basic" })).toBe(false);
+    expect(isNotOperatorAllowed({ toolboxProfile: "grid-sensors" })).toBe(true);
+    expect(isNotOperatorAllowed({ toolboxProfile: "turtle-vars" })).toBe(true);
+    expect(isNotOperatorAllowed(undefined)).toBe(true);
+    expect(
+      isNotOperatorAllowed(
+        { toolboxProfile: "grid-basic", allowExtraBlocksToggle: false },
+        { extraBlocksUnlocked: true },
+      ),
+    ).toBe(false);
+    expect(
+      isNotOperatorAllowed(
+        { toolboxProfile: "grid-basic", allowExtraBlocksToggle: true },
+        { extraBlocksUnlocked: true },
+      ),
+    ).toBe(true);
   });
 
   it("normalizes untrusted policy configs deterministically and detects active policies", () => {
@@ -289,6 +289,21 @@ describe("Kl. 6 Blocks isomorphic policy engine (#152)", () => {
       allowVariables: false,
       allowProcedures: "simple",
       blockQuotas: { grid_move: 3, repeat: 1 },
+    });
+
+    // Order-independent canonicalization matches validateBlocksPolicyConfig (no sync hash drift)
+    const unsorted = {
+      allowedBlocks: ["turtle_turn_right", "repeat", "turtle_forward"],
+      allowedOperators: ["not", "+", "and"],
+    };
+    const sorted = {
+      allowedBlocks: ["repeat", "turtle_forward", "turtle_turn_right"],
+      allowedOperators: ["+", "and", "not"],
+    };
+    expect(normalizeBlocksPolicy(unsorted)).toEqual(normalizeBlocksPolicy(sorted));
+    expect(validateBlocksPolicyConfig(unsorted)).toEqual({
+      ok: true,
+      policy: normalizeBlocksPolicy(unsorted),
     });
   });
 

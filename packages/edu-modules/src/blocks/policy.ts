@@ -482,7 +482,7 @@ export function normalizeBlocksPolicy(raw: unknown): BlocksPolicyConfig | undefi
           .map((entry) => entry.trim())
           .filter(isKnownBlockKind),
       ),
-    ];
+    ].sort();
     out.allowedBlocks = cleaned;
   }
   if (Array.isArray(raw["allowedOperators"])) {
@@ -493,7 +493,7 @@ export function normalizeBlocksPolicy(raw: unknown): BlocksPolicyConfig | undefi
           .map((entry) => entry.trim())
           .filter(isKnownBlockOperator),
       ),
-    ];
+    ].sort();
     out.allowedOperators = cleaned;
   }
   if (typeof raw["allowVariables"] === "boolean") {
@@ -1050,25 +1050,17 @@ export function canInsertBlockUnderPolicy(
   return { allowed: true };
 }
 
-export interface AllowedConditionOperators {
-  readonly allowNot: boolean;
-  readonly allowVariables: boolean;
-}
-
-/** Pure SlotPopover / ExprSlot helper for condition & operator filtering. */
-export function getAllowedConditionOperators(
+/** Pure SlotPopover / ExprSlot helper: true when unary `not` is permitted under `policy`. */
+export function isNotOperatorAllowed(
   policy?: BlocksPolicyConfig | null,
   options: PolicyFilterOptions = {},
-): AllowedConditionOperators {
+): boolean {
   if (!isBlocksPolicyActive(policy)) {
-    return { allowNot: true, allowVariables: true };
+    return true;
   }
   const resolved = resolveBlocksPolicy(policy);
   if (options.extraBlocksUnlocked === true && resolved.allowExtraBlocksToggle === true) {
-    return { allowNot: true, allowVariables: true };
+    return true;
   }
-  return {
-    allowNot: resolved.allowedOperators.has("not"),
-    allowVariables: resolved.allowVariables,
-  };
+  return resolved.allowedOperators.has("not");
 }

@@ -32,8 +32,8 @@ import { getPaletteItems } from "./palette-items.js";
 import {
   evaluateBlocksPolicy,
   filterPaletteItemsByPolicy,
-  getAllowedConditionOperators,
   isBlocksPolicyActive,
+  isNotOperatorAllowed,
   type BlocksPolicyConfig,
 } from "./policy.js";
 import { ReplaceProgramDialog } from "./ReplaceProgramDialog.js";
@@ -331,9 +331,9 @@ function BlocksEditor({
       }),
     [activePolicy, basePaletteItems, doc, extraUnlockedActive],
   );
-  const allowedConditionOps = useMemo(
+  const allowNotOperator = useMemo(
     () =>
-      getAllowedConditionOperators(activePolicy, {
+      isNotOperatorAllowed(activePolicy, {
         extraBlocksUnlocked: extraUnlockedActive,
       }),
     [activePolicy, extraUnlockedActive],
@@ -678,7 +678,7 @@ function BlocksEditor({
               activeBlockId={activeBlockId}
               insertionPoint={editor.insertionPoint}
               markedBlockIds={editor.wrapIds}
-              allowNotOperator={allowedConditionOps.allowNot}
+              allowNotOperator={allowNotOperator}
               onSelectBlock={editor.selectBlock}
               onSelectInsertionPoint={editor.selectInsertionPoint}
               onMarkVisibilityChange={setMarkVisibility}

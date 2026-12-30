@@ -868,6 +868,26 @@ while name != "Uhu0":
     );
   });
 
+  it("Blocks AST-VM: treats inactive no-op blocksPolicy as unchecked instead of passing an empty program", async () => {
+    const emptyDoc = JSON.stringify({
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+    });
+
+    for (const noOpPolicy of [{ toolboxProfile: "full" as const }, { allowExtraBlocksToggle: true }]) {
+      const res = await grader.grade({
+        engine: "blocks",
+        document: emptyDoc,
+        blocksPolicy: noOpPolicy,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.unchecked).toBe(true);
+      expect(res.passed).toBe(false);
+      expect(res.totalTests).toBe(0);
+    }
+  });
+
   it("Automata: passes equivalent DFA, returns shortest counterexample for wrong DFA, and redacts hidden word tests", async () => {
     const preset = getAutomataPreset("even-ones-dfa");
 

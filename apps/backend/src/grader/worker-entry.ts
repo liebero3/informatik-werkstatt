@@ -24,6 +24,7 @@ import {
 import {
   evaluateBlocksPolicy,
   evaluateGridVariants,
+  isBlocksPolicyActive,
   openBlockProgram,
   runBlocksProgram,
 } from "@oide/edu-modules/blocks/core";
@@ -718,7 +719,7 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
 
   const hidden = request.hiddenExpectations === true;
 
-  if (request.blocksPolicy !== undefined) {
+  if (isBlocksPolicyActive(request.blocksPolicy)) {
     const policyEval = evaluateBlocksPolicy(document, request.blocksPolicy);
     rawTests.push({
       name: "Aufgaben-Werkzeugkasten (Baustein-Regeln)",
@@ -729,7 +730,7 @@ function gradeBlocks(request: BlocksGradeRequest, startedAt: number): UnifiedGra
     });
   }
 
-  if (request.hiddenBlocksPolicy !== undefined) {
+  if (isBlocksPolicyActive(request.hiddenBlocksPolicy)) {
     const hiddenPolicyEval = evaluateBlocksPolicy(document, request.hiddenBlocksPolicy);
     rawTests.push({
       name: "Versteckter Werkzeugkasten-Test",
