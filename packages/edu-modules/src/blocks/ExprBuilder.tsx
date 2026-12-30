@@ -230,7 +230,7 @@ function OperatorButtons({
 }: {
   readonly labelDe: string;
   readonly operators: readonly BinaryOp[];
-  readonly current: BinaryOp;
+  readonly current: BinaryOp | null;
   readonly onSelect: (op: BinaryOp) => void;
 }) {
   return (
@@ -969,7 +969,7 @@ export function ExprBuilder({
           type="button"
           class="oide-btn oide-blk-popover-wide"
           aria-pressed={isNegated}
-          disabled={!allowNot && !isNegated}
+          disabled={!isNegated && (!allowNot || !canBeBoolean(expr, { variableTypes }))}
           onClick={() => {
             onBeforeViewChange?.();
             onChange(isNegated ? effective : { kind: "unary", op: "not", arg: expr });
@@ -1158,7 +1158,7 @@ export function ExprBuilder({
             <OperatorButtons
               labelDe="Rechenzeichen wählen"
               operators={arithOps}
-              current={arithOps[0]!}
+              current={null}
               onSelect={(op) => {
                 onBeforeViewChange?.();
                 onChange(buildBinarySeed("arith", op, effective, 1, mode, variables, allowVariables, variableTypes));
@@ -1206,7 +1206,7 @@ export function ExprBuilder({
             <OperatorButtons
               labelDe="Vergleich wählen"
               operators={compOps}
-              current={compOps[0]!}
+              current={null}
               onSelect={(op) => {
                 onBeforeViewChange?.();
                 onChange(
@@ -1236,7 +1236,7 @@ export function ExprBuilder({
             <OperatorButtons
               labelDe="Verknüpfung wählen"
               operators={logicOps}
-              current={logicOps[0]!}
+              current={null}
               onSelect={(op) => {
                 onBeforeViewChange?.();
                 onChange(

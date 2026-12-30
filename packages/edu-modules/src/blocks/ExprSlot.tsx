@@ -11,7 +11,13 @@ import {
   type BlockPart,
 } from "./block-registry.js";
 import { ExprBuilder, hasExpressionOptions } from "./ExprBuilder.js";
-import { getTypeHintDe, inferExprType, isOperatorAllowed, type ExprType } from "./expr-types.js";
+import {
+  canBeBoolean,
+  getTypeHintDe,
+  inferExprType,
+  isOperatorAllowed,
+  type ExprType,
+} from "./expr-types.js";
 import { SlotPopover } from "./SlotPopover.js";
 import { useSlotVisit } from "./use-slot-visit.js";
 
@@ -742,9 +748,22 @@ function ConditionSlot({
                   type="button"
                   class="oide-btn"
                   aria-pressed={isNegated}
-                  disabled={hintId !== undefined || (!allowNot && !isNegated)}
+                  disabled={
+                    !isNegated &&
+                    (hintId !== undefined ||
+                      !allowNot ||
+                      !canBeBoolean(expr, variableTypes !== undefined ? { variableTypes } : undefined))
+                  }
                   onClick={() => {
-                    if (!allowNot && isNegated) {
+                    if (
+                      isNegated &&
+                      (!allowNot ||
+                        hintId !== undefined ||
+                        !canBeBoolean(
+                          question,
+                          variableTypes !== undefined ? { variableTypes } : undefined,
+                        ))
+                    ) {
                       visit.focusPopover();
                     }
                     visit.change(isNegated ? question : negate(expr));

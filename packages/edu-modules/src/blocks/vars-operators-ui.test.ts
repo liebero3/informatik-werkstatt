@@ -18,6 +18,7 @@ class FakeNode {
   parentNode: FakeNode | null = null;
   value = "";
   disabled = false;
+  private popoverOpen = false;
   constructor(
     readonly localName: string,
     readonly data = "",
@@ -82,7 +83,10 @@ class FakeNode {
     return this.descendants.find((node) => node.attributes.get("data-active") === "true") ?? null;
   }
   togglePopover(force?: boolean): void {
-    if (force !== false) {
+    const nextOpen = force ?? !this.popoverOpen;
+    const wasOpen = this.popoverOpen;
+    this.popoverOpen = nextOpen;
+    if (nextOpen && !wasOpen) {
       const auto = this.descendants.find((node) => node.attributes.has("autofocus"));
       if (auto !== undefined) {
         auto.focus();
@@ -1449,6 +1453,148 @@ describe("VariableManager & ExprBuilder UI (#168)", () => {
       expect(notDialog()).toBeDefined();
       expect(fakeActiveElement).toBe(notDialog());
       expect(notView.buttons().some((b) => b.text === "nicht (umkehren)")).toBe(false);
+    });
+
+    it("disables negating non-boolean values in both ConditionSlot and ExprBuilder, while allowing removal of existing outer 'not'", async () => {
+      // (a) Non-boolean literal / numeric variable in expected="boolean": 'nicht' is disabled in both views
+      for (const nonBool of [
+        { kind: "number", value: 5 } as ExprNode,
+        { kind: "var", name: "laenge" } as ExprNode,
+      ]) {
+        const view = mount(ExprSlot, {
+          slot: {
+            type: "slot",
+            labelDe: "Bedingung",
+            expected: "boolean",
+            expr: nonBool,
+            apply: (cond) => ({ id: "if1", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+          },
+          mode: "turtle",
+          readOnly: false,
+          revision: 0,
+          variables: ["laenge"],
+          variableTypes: { laenge: "number" },
+          allowVariables: true,
+          onChange: () => {},
+        });
+        await view.rerender();
+        await act(() => view.buttons()[0]!.listeners.get("click")!({}));
+        expect(view.buttons().find((b) => b.text === "nicht")!.disabled).toBe(true);
+
+        await act(() =>
+          view.buttons().find((b) => b.text === "Vergleich / und / oder")!.listeners.get("click")!({}),
+        );
+        expect(view.buttons().find((b) => b.text === "nicht (umkehren)")!.disabled).toBe(true);
+      }
+
+      // (b) Existing `not(laenge)` (with laenge: "number") CAN be unwrapped in both ConditionSlot and ExprBuilder
+      for (const useBuilder of [false, true]) {
+        let current: ExprNode = { kind: "unary", op: "not", arg: { kind: "var", name: "laenge" } };
+        function Host() {
+          const [expr, setExpr] = useState<ExprNode>(current);
+          current = expr;
+          return h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: "Bedingung",
+              expected: "boolean",
+              expr,
+              apply: (cond) => ({ id: "if2", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+            },
+            mode: "turtle",
+            readOnly: false,
+            revision: 0,
+            variables: ["laenge"],
+            variableTypes: { laenge: "number" },
+            allowVariables: true,
+            onChange: setExpr,
+          });
+        }
+        const view = mount(Host, {});
+        await view.rerender();
+        const dlg = () => view.nodes().find((n) => n.attributes.get("role") === "dialog");
+
+        await act(() => view.buttons()[0]!.listeners.get("click")!({}));
+        if (useBuilder) {
+          await act(() =>
+            view.buttons().find((b) => b.text === "Vergleich / und / oder")!.listeners.get("click")!({}),
+          );
+        }
+        const btn = view
+          .buttons()
+          .find((b) => b.text === (useBuilder ? "nicht (umkehren)" : "nicht"))!;
+        expect(btn.disabled).toBe(false);
+        btn.focus();
+        await act(() => btn.listeners.get("click")!({}));
+        expect(current).toEqual({ kind: "var", name: "laenge" });
+        expect(dlg()).toBeDefined();
+        expect(fakeActiveElement).toBe(dlg());
+      }
+    });
+
+    it("does not highlight any operator button as aria-pressed='true' in fallback pickers before an operator is chosen", async () => {
+      // ConditionSlot: wahr -> Vergleich / und / oder -> fallback Vergleich picker has 0 pressed ops
+      const condView = mount(ExprSlot, {
+        slot: {
+          type: "slot",
+          labelDe: "Bedingung",
+          expected: "boolean",
+          expr: { kind: "boolean", value: true },
+          apply: (cond) => ({ id: "if1", kind: "if_else", cond, thenBody: [], elseBody: [] }),
+        },
+        mode: "turtle",
+        readOnly: false,
+        revision: 0,
+        variables: ["x"],
+        allowVariables: true,
+        onChange: () => {},
+      });
+      await condView.rerender();
+      await act(() => condView.buttons()[0]!.listeners.get("click")!({}));
+      await act(() =>
+        condView.buttons().find((b) => b.text === "Vergleich / und / oder")!.listeners.get("click")!({}),
+      );
+      const cmpGroup = condView
+        .nodes()
+        .find((n) => n.attributes.get("aria-label") === "Vergleich wählen")!;
+      const cmpButtons = cmpGroup.descendants.filter((n) => n.localName === "button");
+      expect(cmpButtons.length).toBeGreaterThan(0);
+      expect(cmpButtons.every((b) => b.attributes.get("aria-pressed") === "false")).toBe(true);
+
+      // ExprBuilder fallback arith picker (e.g. number 5 under allowVariables=false, grid mode)
+      const arithView = mount(ExprBuilder, {
+        expr: { kind: "number", value: 5 },
+        expected: "number",
+        mode: "grid",
+        variables: [],
+        allowVariables: false,
+        onChange: () => {},
+      });
+      await arithView.rerender();
+      const arithGroup = arithView
+        .nodes()
+        .find((n) => n.attributes.get("aria-label") === "Rechenzeichen wählen")!;
+      const arithButtons = arithGroup.descendants.filter((n) => n.localName === "button");
+      expect(arithButtons.length).toBeGreaterThan(0);
+      expect(arithButtons.every((b) => b.attributes.get("aria-pressed") === "false")).toBe(true);
+
+      // ExprBuilder fallback logic picker (boolean true under allowedOperators=["and", "or"])
+      const logicView = mount(ExprBuilder, {
+        expr: { kind: "boolean", value: true },
+        expected: "boolean",
+        mode: "turtle",
+        variables: [],
+        allowVariables: false,
+        allowedOperators: ["and", "or"],
+        onChange: () => {},
+      });
+      await logicView.rerender();
+      const logicGroup = logicView
+        .nodes()
+        .find((n) => n.attributes.get("aria-label") === "Verknüpfung wählen")!;
+      const logicButtons = logicGroup.descendants.filter((n) => n.localName === "button");
+      expect(logicButtons.length).toBe(2);
+      expect(logicButtons.every((b) => b.attributes.get("aria-pressed") === "false")).toBe(true);
     });
   });
 });
