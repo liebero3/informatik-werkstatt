@@ -861,7 +861,8 @@ describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceV
     expect(root.textContent).toContain("Als Code-Puzzle üben");
     expect(root.textContent).toContain("In Python weiterbearbeiten");
 
-    // Workshop profile with exam guard (canHandoffToPython=false) hides the handoff button
+    // Workshop profile with exam guard (canPracticeParsons=false, canHandoffToPython=false)
+    // hides BOTH Auto-Parsons and Python handoff (R2-1)
     const onHandoff = vi.fn();
     const examRoot = new FakeNode("root");
     await act(() => {
@@ -869,6 +870,7 @@ describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceV
         h(BlocksWorkspaceView, {
           source,
           profile: "workshop",
+          canPracticeParsons: false,
           canHandoffToPython: false,
           onHandoffToPython: onHandoff,
           onSecondarySlotChange: (payload) => {
@@ -879,8 +881,47 @@ describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceV
       );
     });
     expect(reportedTabs).toEqual(["stage", "xray", "vars"]);
-    expect(examRoot.textContent).toContain("Als Code-Puzzle üben");
+    expect(examRoot.textContent).not.toContain("Als Code-Puzzle üben");
     expect(examRoot.textContent).not.toContain("In Python weiterbearbeiten");
+
+    // Switching canPracticeParsons from true -> false closes an already-open BlocksParsonsDialog (R2-1)
+    const liveExamRoot = new FakeNode("root");
+    await act(() => {
+      render(
+        h(BlocksWorkspaceView, {
+          source,
+          profile: "workshop",
+          canPracticeParsons: true,
+          canHandoffToPython: true,
+          onHandoffToPython: onHandoff,
+          onSecondarySlotChange: () => {},
+        }) as ComponentChild,
+        liveExamRoot as unknown as Element,
+      );
+    });
+    const openParsonsBtn = liveExamRoot.descendants.find(
+      (n) => n.localName === "button" && n.textContent === "Als Code-Puzzle üben",
+    )!;
+    await act(() => {
+      openParsonsBtn.listeners.get("click")?.({});
+    });
+    expect(liveExamRoot.descendants.some((n) => n.localName === "dialog")).toBe(true);
+
+    await act(() => {
+      render(
+        h(BlocksWorkspaceView, {
+          source,
+          profile: "workshop",
+          canPracticeParsons: false,
+          canHandoffToPython: false,
+          onHandoffToPython: onHandoff,
+          onSecondarySlotChange: () => {},
+        }) as ComponentChild,
+        liveExamRoot as unknown as Element,
+      );
+    });
+    expect(liveExamRoot.descendants.some((n) => n.localName === "dialog")).toBe(false);
+    expect(liveExamRoot.textContent).not.toContain("Als Code-Puzzle üben");
 
     // Opening and confirming the handoff dialog passes main.py + level.grid.json
     const handoffRoot = new FakeNode("root");
@@ -915,6 +956,7 @@ describe("#160 + #161 UI integration (BlockTreeView, XRayPanel, BlocksWorkspaceV
     await act(() => {
       render(null, root as unknown as Element);
       render(null, examRoot as unknown as Element);
+      render(null, liveExamRoot as unknown as Element);
       render(null, handoffRoot as unknown as Element);
     });
   });

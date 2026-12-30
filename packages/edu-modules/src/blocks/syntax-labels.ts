@@ -221,6 +221,23 @@ export function describeBlockForSyntaxMode(
   }
 }
 
+function formatPythonPart(part: BlockPart): string {
+  switch (part.type) {
+    case "text":
+    case "name":
+      return part.text;
+    case "slot":
+      return formatExprPython(part.expr);
+    case "choice":
+      if (part.value.startsWith("#")) {
+        return `"${escapePythonString(part.value)}"`;
+      }
+      return part.options.find((option) => option.value === part.value)?.labelDe ?? part.value;
+    default:
+      return assertNever(part);
+  }
+}
+
 /** Formats a single block's header as one clean line in German or Python syntax. */
 export function formatBlockHeader(
   block: BlockNode,
@@ -229,54 +246,24 @@ export function formatBlockHeader(
   if (syntaxMode === "de") {
     return getBlockTextDe(block);
   }
-  switch (block.kind) {
-    case "repeat":
-      return `for _ in range(${formatExprPython(block.times)}):`;
-    case "if_else":
-      return `if ${formatExprPython(block.cond)}:`;
-    case "while_do":
-      return `while ${formatExprPython(block.cond)}:`;
-    case "broadcast":
-      return `${sanitizePythonIdentifier(`on_event_${block.eventName}`)}()`;
-    case "set_var":
-      return `${sanitizePythonIdentifier(block.name)} = ${formatExprPython(block.value)}`;
-    case "change_var":
-      return `${sanitizePythonIdentifier(block.name)} += ${formatExprPython(block.delta)}`;
-    case "say":
-      return `print(${formatExprPython(block.text)})`;
-    case "turtle_forward":
-      return `t.forward(${formatExprPython(block.steps)})`;
-    case "turtle_backward":
-      return `t.backward(${formatExprPython(block.steps)})`;
-    case "turtle_turn_right":
-      return `t.right(${formatExprPython(block.deg)})`;
-    case "turtle_turn_left":
-      return `t.left(${formatExprPython(block.deg)})`;
-    case "turtle_pen":
-      return block.down ? "t.pen_down()" : "t.pen_up()";
-    case "turtle_color":
-      return `t.set_color("${escapePythonString(block.color)}")`;
-    case "turtle_width":
-      return `t.set_width(${formatExprPython(block.width)})`;
-    case "turtle_fill":
-      return `with t.fill("${escapePythonString(block.color)}"):`;
-    case "grid_move":
-      return "bot.move()";
-    case "grid_turn_left":
-      return "bot.turn_left()";
-    case "grid_turn_right":
-      return "bot.turn_right()";
-    case "grid_pick_up":
-      return "bot.pick_up()";
-    case "grid_put_down":
-      return "bot.put_down()";
-    case "grid_mark":
-      return "bot.mark()";
-    case "grid_unmark":
-      return "bot.unmark()";
-    default:
-      return assertNever(block);
+  const tokens = describeBlockForSyntaxMode(block, "python").parts.map(formatPythonPart);
+  let out = "";
+  for (const token of tokens) {
+    if (token.length === 0) {
+      continue;
+    }
+    if (
+      out.length > 0 &&
+      !out.endsWith("(") &&
+      !out.endsWith(".") &&
+      !token.startsWith(")") &&
+      !token.startsWith(":")
+    ) {
+      out += " ";
+    }
+    out += token;
   }
+  return out;
 }
 
 export function formatElseLabel(syntaxMode: BlockSyntaxMode): string {

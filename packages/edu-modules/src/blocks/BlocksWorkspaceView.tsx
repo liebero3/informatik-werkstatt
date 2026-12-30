@@ -43,7 +43,9 @@ export interface BlocksWorkspaceViewProps {
   /** Age profile (`explorer` hides the code bridge by default; only `sek2` shows Java X-Ray). */
   readonly profile?: UiProfileId;
   readonly readOnly?: boolean;
-  /** Controls visibility of the one-way "In Python weiterbearbeiten" handoff (false in exams or topic focus). */
+  /** Controls visibility of the Auto-Parsons code puzzle practice button (false in exams or when help is disabled). */
+  readonly canPracticeParsons?: boolean;
+  /** Controls visibility of the one-way "In Python weiterbearbeiten" handoff (false in exams, watching mode, or topic focus). */
   readonly canHandoffToPython?: boolean;
   /** Optional title of a matching `continueFromSlug` Python follow-up assignment. */
   readonly pythonFollowUpTitleDe?: string;
@@ -214,6 +216,7 @@ function BlocksEditor({
   source,
   profile = "workshop",
   readOnly = false,
+  canPracticeParsons = true,
   canHandoffToPython = false,
   pythonFollowUpTitleDe,
   onHandoffToPython,
@@ -254,6 +257,7 @@ function BlocksEditor({
     isExternalDialogOpen: parsonsResult !== null || pendingHandoff !== null,
   });
   const { opened, doc, canEdit, selectedBlock, revealBlock } = editor;
+  const showParsonsPractice = canPracticeParsons === true && opened.status !== "unreadable";
   const showPythonHandoff =
     canHandoffToPython === true &&
     onHandoffToPython !== undefined &&
@@ -264,6 +268,12 @@ function BlocksEditor({
       setInspectorTab("stage");
     }
   }, [bridgePolicy.showXrayTab, inspectorTab]);
+
+  useEffect(() => {
+    if (!showParsonsPractice && parsonsResult !== null) {
+      setParsonsResult(null);
+    }
+  }, [parsonsResult, showParsonsPractice]);
 
   useEffect(() => {
     if (!showPythonHandoff && pendingHandoff !== null) {
@@ -346,8 +356,11 @@ function BlocksEditor({
   );
 
   const openParsonsDialog = useCallback(() => {
+    if (!showParsonsPractice) {
+      return;
+    }
     setParsonsResult(blocksToParsons(doc));
-  }, [doc]);
+  }, [doc, showParsonsPractice]);
 
   const openPythonHandoffPreview = useCallback(() => {
     if (!showPythonHandoff) {
@@ -526,11 +539,10 @@ function BlocksEditor({
             </button>
           </div>
         ) : null}
-        {bridgePolicy.showXrayTab ? (
+        {bridgePolicy.showXrayTab && showParsonsPractice ? (
           <button
             type="button"
             class="oide-btn oide-btn--compact"
-            disabled={opened.status === "unreadable"}
             onClick={openParsonsDialog}
           >
             Als Code-Puzzle üben
@@ -691,7 +703,7 @@ function BlocksEditor({
           }}
         />
       ) : null}
-      {parsonsResult !== null ? (
+      {parsonsResult !== null && showParsonsPractice ? (
         <BlocksParsonsDialog
           result={parsonsResult}
           {...(showPythonHandoff ? { onOpenInPython: openPythonHandoffPreview } : {})}
