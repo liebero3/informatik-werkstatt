@@ -8,15 +8,21 @@ import type {
 import { getDefaultWorkshopSpec } from "@oide/edu-modules/meta";
 import {
   executeBlocksFollowUpHandoff,
+  filterRemainingFollowUpUnsaved,
   findEditablePythonEntryFile,
   findPythonContinueFromAssignment,
+  formatBlocksFollowUpFallbackWarningDe,
+  isFollowUpEntryFileAlreadyEdited,
   isFreeWorkshopDraftDirty,
   prepareBlocksPythonDraft,
   prepareParsonsJavaDraft,
   resolveNonCollidingJavaFileName,
   resolvePendingBlocksPythonHandoffAction,
+  shouldShowBlocksReturnBanner,
+  type BlocksReturnContext,
   type FreeWorkshopDraft,
 } from "./ide.js";
+import type { UnsavedText } from "./unsaved-text.js";
 
 describe("ide free-workshop drafts (#96)", () => {
   it("detects clean vs dirty state for Java single-file and multi-file drafts", () => {
@@ -488,9 +494,9 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
     expect(createSpy).not.toHaveBeenCalled();
     expect(writeSpy).not.toHaveBeenCalled();
 
-    // Case B: createLevelFile fails -> surfaces a clear warning instead of failing silently
+    // Case B: createLevelFile fails -> attaches warning directly to BlocksReturnContext (survives route change, R3-1)
     const editablePy: WorkspaceFile = { ...readOnlyPy, id: "f-py", readOnly: false };
-    const warnCreateSpy = vi.fn();
+    const returnCtxCreateSpy = vi.fn();
     const failedCreateRes = await executeBlocksFollowUpHandoff({
       bundle,
       followUp,
@@ -513,19 +519,23 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
       createLevelFile: vi.fn(async () => undefined),
       onAppliedRouteKey: vi.fn(),
       onLoadedWorkspace: vi.fn(),
-      onSetReturnContext: vi.fn(),
+      onSetReturnContext: returnCtxCreateSpy,
       onWriteTransferredFiles: vi.fn(),
       onFlushWorkspace: vi.fn(async () => ({ ok: true })),
       onShowRoute: vi.fn(),
-      onWarning: warnCreateSpy,
     });
     expect(failedCreateRes.ok).toBe(true);
     if (failedCreateRes.ok) {
       expect(failedCreateRes.warningDe).toContain("level.grid.json");
     }
-    expect(warnCreateSpy).toHaveBeenCalledTimes(1);
+    expect(returnCtxCreateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetWorkspaceId: "ws-fail-level",
+        warningDe: expect.stringContaining("level.grid.json"),
+      }),
+    );
 
-    // Case C: Read-only differing level.grid.json -> kept untouched and learner is warned
+    // Case C: Read-only differing level.grid.json -> kept untouched and warning attached to BlocksReturnContext
     const lockedLevel: WorkspaceFile = {
       id: "f-ro-level",
       path: "level.grid.json",
@@ -535,7 +545,7 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
       updatedAt: "2026-12-30T07:00:00.000Z",
       readOnly: true,
     };
-    const warnReadOnlySpy = vi.fn();
+    const returnCtxRoSpy = vi.fn();
     const writeRoSpy = vi.fn();
     const roLevelRes = await executeBlocksFollowUpHandoff({
       bundle,
@@ -559,17 +569,170 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
       createLevelFile: vi.fn(async () => undefined),
       onAppliedRouteKey: vi.fn(),
       onLoadedWorkspace: vi.fn(),
-      onSetReturnContext: vi.fn(),
+      onSetReturnContext: returnCtxRoSpy,
       onWriteTransferredFiles: writeRoSpy,
       onFlushWorkspace: vi.fn(async () => ({ ok: true })),
       onShowRoute: vi.fn(),
-      onWarning: warnReadOnlySpy,
     });
     expect(roLevelRes.ok).toBe(true);
     if (roLevelRes.ok) {
       expect(roLevelRes.warningDe).toContain("schreibgeschützte");
     }
-    expect(warnReadOnlySpy).toHaveBeenCalledTimes(1);
+    expect(returnCtxRoSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetWorkspaceId: "ws-ro-level",
+        warningDe: expect.stringContaining("schreibgeschützte"),
+      }),
+    );
     expect(writeRoSpy).toHaveBeenCalledWith("ws-ro-level", editablePy, undefined, bundle.mainPy, levelJson);
+  });
+
+  it("formats honest fallback warnings for all follow-up failure reasons (R3-1)", () => {
+    for (const reason of [
+      "open_failed",
+      "frozen",
+      "network_error",
+      "no_editable_python_file",
+    ] as const) {
+      const msg = formatBlocksFollowUpFallbackWarningDe("Labyrinth (Python)", reason);
+      expect(msg).toContain("Labyrinth (Python)");
+      expect(msg).toContain("freier Python-Entwurf");
+    }
+  });
+
+  it("detects offline dirtyJournal edits at version 1 and preserves unrelated unsaved files in follow-up handoff (R3-2)", async () => {
+    const entryPy: WorkspaceFile = {
+      id: "f-py",
+      path: "main.py",
+      content: "# starter\n",
+      version: 1,
+      contentSha256: "a".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    const helperPy: WorkspaceFile = {
+      id: "f-helper",
+      path: "helper.py",
+      content: "def hi():\n    pass\n",
+      version: 1,
+      contentSha256: "b".repeat(64),
+      updatedAt: "2026-12-30T07:00:00.000Z",
+    };
+    const makeUnsaved = (fileId: string, path: string, content: string): UnsavedText => ({
+      fileId,
+      path,
+      content,
+      expectedVersion: 1,
+      savedContent: "# starter\n",
+      formerOrigins: [],
+      typedAt: 1_700_000_000_000,
+      isAnnounced: true,
+    });
+
+    const unsavedMain = makeUnsaved("f-py", "main.py", "print('meine lokale Arbeit')\n");
+    const unsavedHelper = makeUnsaved("f-helper", "helper.py", "def hi():\n    return 42\n");
+    const nextMainPy = "from werkstatt import Turtle\nt = Turtle()\n";
+
+    // Even when server version === 1, an offline dirtyJournal entry for main.py flags alreadyEdited
+    expect(isFollowUpEntryFileAlreadyEdited(entryPy, nextMainPy, [])).toBe(false);
+    expect(isFollowUpEntryFileAlreadyEdited(entryPy, nextMainPy, [unsavedHelper])).toBe(false);
+    expect(isFollowUpEntryFileAlreadyEdited(entryPy, nextMainPy, [unsavedMain])).toBe(true);
+    expect(
+      isFollowUpEntryFileAlreadyEdited(entryPy, "print('meine lokale Arbeit')\n", [unsavedMain]),
+    ).toBe(false);
+
+    // Filter drops overwritten entry file while preserving unsaved helper.py
+    expect(
+      filterRemainingFollowUpUnsaved([unsavedMain, unsavedHelper], new Set(["f-py"])),
+    ).toEqual([unsavedHelper]);
+
+    const onLoadedWorkspace = vi.fn();
+    const res = await executeBlocksFollowUpHandoff({
+      bundle: {
+        entryFilePath: "main.py",
+        mainPy: nextMainPy,
+        dataFiles: {},
+        files: [{ path: "main.py", content: nextMainPy }],
+        titleDe: "Turtle",
+        mode: "turtle",
+        isExact: true,
+        warnings: [],
+      },
+      followUp: {
+        id: "a-py",
+        courseId: "c-1",
+        slug: "kl7-bridge/turtle-python",
+        title: "Turtle (Python)",
+        moduleKind: "python",
+        preset: "practice",
+        continueFromSlug: "kl7-bridge/turtle-bloecke",
+        visibility: "visible",
+      },
+      course: {
+        id: "c-1",
+        slug: "kl7-inf",
+        title: "Informatik 7",
+        schoolYear: "2026/27",
+        role: "student",
+        archived: false,
+        updatedAt: "2026-12-30T07:00:00.000Z",
+      },
+      openedWorkspace: {
+        id: "ws-py",
+        courseId: "c-1",
+        assignmentId: "a-py",
+        title: "Turtle (Python)",
+        moduleKind: "python",
+        preset: "practice",
+        frozen: false,
+        showcaseOptOut: false,
+        updatedAt: "2026-12-30T07:00:00.000Z",
+        files: [entryPy, helperPy],
+      },
+      unsaved: [unsavedMain, unsavedHelper],
+      returnRoute: { kind: "assignment", courseSlug: "kl7-inf", assignmentSlug: "kl7-bridge/turtle-bloecke" },
+      returnTitle: "Turtle (Blöcke)",
+      isStillCurrent: () => true,
+      createLevelFile: vi.fn(async () => undefined),
+      onAppliedRouteKey: vi.fn(),
+      onLoadedWorkspace,
+      onSetReturnContext: vi.fn(),
+      onWriteTransferredFiles: vi.fn(),
+      onFlushWorkspace: vi.fn(async () => ({ ok: true })),
+      onShowRoute: vi.fn(),
+    });
+    expect(res).toEqual({ ok: true });
+    expect(onLoadedWorkspace.mock.calls[0]![3]).toEqual([unsavedHelper]);
+  });
+
+  it("scopes the Blocks return banner strictly to its target workspace and handoff guard (R3-3)", () => {
+    const courseCtx: BlocksReturnContext = {
+      route: { kind: "assignment", courseSlug: "kl7-inf", assignmentSlug: "kl7-bridge/labyrinth-bloecke" },
+      title: "Labyrinth (Blöcke)",
+      isCourseAssignment: true,
+      targetWorkspaceId: "ws-py-followup",
+    };
+    const freeDraftCtx: BlocksReturnContext = {
+      route: { kind: "workshop", moduleKind: "blocks" },
+      title: "Buntes Sechseck",
+      isCourseAssignment: false,
+      targetWorkspaceId: null,
+      warningDe: "Hinweis bleibt erhalten",
+    };
+
+    // Course follow-up banner shows ONLY inside its target Python workspace
+    expect(shouldShowBlocksReturnBanner(courseCtx, "ws-py-followup", "python", true)).toBe(true);
+    // Navigating to free Python workshop (activeWorkspaceId=null) must NOT leak the course banner
+    expect(shouldShowBlocksReturnBanner(courseCtx, null, "python", true)).toBe(false);
+    // Different workspace or different module must NOT show the banner
+    expect(shouldShowBlocksReturnBanner(courseCtx, "ws-other", "python", true)).toBe(false);
+    expect(shouldShowBlocksReturnBanner(courseCtx, "ws-py-followup", "blocks", true)).toBe(false);
+    // Exam/watching guard hides both banner and hasTopBannerContent
+    expect(shouldShowBlocksReturnBanner(courseCtx, "ws-py-followup", "python", false)).toBe(false);
+
+    // Free draft handoff banner shows in free Python workshop (activeWorkspaceId=null) and stays hidden elsewhere
+    expect(shouldShowBlocksReturnBanner(freeDraftCtx, null, "python", true)).toBe(true);
+    expect(shouldShowBlocksReturnBanner(freeDraftCtx, "ws-py-followup", "python", true)).toBe(false);
+    expect(shouldShowBlocksReturnBanner(freeDraftCtx, null, "python", false)).toBe(false);
+    expect(shouldShowBlocksReturnBanner(null, null, "python", true)).toBe(false);
   });
 });

@@ -429,6 +429,84 @@ export function findEditablePythonEntryFile(
   return pickMainProgram("python", editable);
 }
 
+export interface BlocksReturnContext {
+  readonly route: IdeRoute;
+  readonly title: string;
+  readonly isCourseAssignment: boolean;
+  /** Target workspace id (`null` for free Python draft, workspace id for follow-up assignment). */
+  readonly targetWorkspaceId: string | null;
+  /** Optional honest German warning/fallback notice that survives the target route transition. */
+  readonly warningDe?: string;
+}
+
+/**
+ * Single source of truth for whether the Blocks-to-Python return banner should be shown
+ * (used identically by `hasTopBannerContent` and the banner JSX).
+ */
+export function shouldShowBlocksReturnBanner(
+  context: BlocksReturnContext | null,
+  activeWorkspaceId: string | null,
+  moduleKind: ModuleKind,
+  canHandoffToPython: boolean,
+): boolean {
+  return (
+    context !== null &&
+    moduleKind === "python" &&
+    canHandoffToPython &&
+    context.targetWorkspaceId === activeWorkspaceId
+  );
+}
+
+export type BlocksFollowUpFallbackReason =
+  | "open_failed"
+  | "frozen"
+  | "network_error"
+  | "no_editable_python_file";
+
+/** Honest German notice when a planned `continueFromSlug` follow-up falls back to a free Python draft. */
+export function formatBlocksFollowUpFallbackWarningDe(
+  followUpTitle: string,
+  reason: BlocksFollowUpFallbackReason,
+): string {
+  switch (reason) {
+    case "frozen":
+      return `Die Folgeaufgabe „${followUpTitle}“ ist gesperrt — dein Programm wurde stattdessen als freier Python-Entwurf geöffnet.`;
+    case "no_editable_python_file":
+      return `Die Folgeaufgabe „${followUpTitle}“ enthält keine bearbeitbare Python-Datei — dein Programm wurde stattdessen als freier Python-Entwurf geöffnet.`;
+    case "network_error":
+      return `Die Folgeaufgabe „${followUpTitle}“ konnte wegen fehlender Verbindung nicht geöffnet werden — dein Programm wurde stattdessen als freier Python-Entwurf geöffnet.`;
+    case "open_failed":
+      return `Die Folgeaufgabe „${followUpTitle}“ konnte nicht geöffnet werden — dein Programm wurde stattdessen als freier Python-Entwurf geöffnet.`;
+  }
+}
+
+/**
+ * Returns true if the follow-up Python entry file already has learner edits on the server
+ * (`version > 1`) or locally in the offline `dirtyJournal`, preventing silent overwrite (#161).
+ */
+export function isFollowUpEntryFileAlreadyEdited(
+  entryPyFile: Pick<WorkspaceFile, "id" | "version" | "content">,
+  nextMainPy: string,
+  unsaved: readonly UnsavedText[],
+): boolean {
+  const unsavedEntry = unsaved.find((item) => item.fileId === entryPyFile.id);
+  if (unsavedEntry !== undefined && unsavedEntry.content !== nextMainPy) {
+    return true;
+  }
+  return entryPyFile.version > 1 && entryPyFile.content !== nextMainPy;
+}
+
+/**
+ * Preserves unsaved offline journal entries for files NOT overwritten by the Blocks-to-Python
+ * handoff while dropping entries for the files being replaced right now.
+ */
+export function filterRemainingFollowUpUnsaved(
+  unsaved: readonly UnsavedText[],
+  overwrittenFileIds: ReadonlySet<string>,
+): readonly UnsavedText[] {
+  return unsaved.filter((item) => !overwrittenFileIds.has(item.fileId));
+}
+
 export type ExecuteBlocksFollowUpHandoffResult =
   | { readonly ok: true; readonly warningDe?: string }
   | { readonly ok: false; readonly reason: "stale" | "no_editable_python_file" };
@@ -438,6 +516,8 @@ export interface ExecuteBlocksFollowUpHandoffInput {
   readonly followUp: AssignmentSummary;
   readonly course: CourseSummary;
   readonly openedWorkspace: WorkspaceDetail;
+  /** Unsaved offline edits read from `dirtyJournal` for `openedWorkspace`. */
+  readonly unsaved?: readonly UnsavedText[];
   readonly returnRoute: IdeRoute;
   readonly returnTitle: string;
   /** Returns false if the learner switched away while preparing the follow-up workspace. */
@@ -451,12 +531,9 @@ export interface ExecuteBlocksFollowUpHandoffInput {
     ws: WorkspaceDetail,
     statusMessage: string,
     preferredPath?: string,
+    remainingUnsaved?: readonly UnsavedText[],
   ) => void;
-  readonly onSetReturnContext: (context: {
-    readonly route: IdeRoute;
-    readonly title: string;
-    readonly isCourseAssignment: boolean;
-  }) => void;
+  readonly onSetReturnContext: (context: BlocksReturnContext) => void;
   readonly onWriteTransferredFiles: (
     wsId: string,
     entryPyFile: WorkspaceFile,
@@ -467,15 +544,13 @@ export interface ExecuteBlocksFollowUpHandoffInput {
   readonly onFlushWorkspace: (wsId: string) => Promise<unknown>;
   /** Direct route push (`showRoute`) so the newly loaded Python workspace never triggers a leave guard. */
   readonly onShowRoute: (route: IdeRoute, mode: "push" | "replace") => void;
-  /** Called whenever a level file warning should be surfaced prominently to the learner. */
-  readonly onWarning?: (warningDe: string) => void;
 }
 
 /**
  * Pure orchestration helper for the `continueFromSlug` Blocks-to-Python follow-up handoff (#161).
- * Verifies an editable `.py` file BEFORE creating auxiliary files, reports level-file issues
- * honestly, and switches routes via `onShowRoute` directly so transient save failures never
- * trigger a leave guard that discards the transferred Python code.
+ * Verifies an editable `.py` file BEFORE creating auxiliary files, preserves unsaved edits in
+ * unrelated files, attaches any level-file warning directly to `BlocksReturnContext` so it
+ * survives the route change, and switches routes via `onShowRoute` directly.
  */
 export async function executeBlocksFollowUpHandoff(
   input: ExecuteBlocksFollowUpHandoffInput,
@@ -485,6 +560,7 @@ export async function executeBlocksFollowUpHandoff(
     followUp,
     course,
     openedWorkspace,
+    unsaved = [],
     returnRoute,
     returnTitle,
     isStillCurrent,
@@ -495,7 +571,6 @@ export async function executeBlocksFollowUpHandoff(
     onWriteTransferredFiles,
     onFlushWorkspace,
     onShowRoute,
-    onWarning,
   } = input;
 
   if (!isStillCurrent()) {
@@ -555,21 +630,25 @@ export async function executeBlocksFollowUpHandoff(
     courseSlug: course.slug,
     assignmentSlug: followUp.slug,
   };
+  const overwrittenIds = new Set<string>([
+    entryPyFile.id,
+    ...(editableLevelFile !== undefined ? [editableLevelFile.id] : []),
+  ]);
+  const remainingUnsaved = filterRemainingFollowUpUnsaved(unsaved, overwrittenIds);
+
   onAppliedRouteKey(`assignment:${course.slug}:${followUp.slug}`);
   const statusMessage =
     warningDe !== undefined
       ? `[Blöcke → Python] Folgeaufgabe „${followUp.title}“ vorbereitet — Hinweis: ${warningDe}`
       : `[Blöcke → Python] Folgeaufgabe „${followUp.title}“ aus deinem Blockprogramm vorbereitet (Blockoriginal bleibt unverändert).`;
-  onLoadedWorkspace(hydratedWs, statusMessage, entryPyFile.path);
+  onLoadedWorkspace(hydratedWs, statusMessage, entryPyFile.path, remainingUnsaved);
   onSetReturnContext({
     route: returnRoute,
     title: returnTitle,
     isCourseAssignment: true,
+    targetWorkspaceId: hydratedWs.id,
+    ...(warningDe !== undefined ? { warningDe } : {}),
   });
-
-  if (warningDe !== undefined) {
-    onWarning?.(warningDe);
-  }
 
   if (!hydratedWs.frozen) {
     onWriteTransferredFiles(
@@ -1052,18 +1131,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const parsonsHandoffInFlightRef = useRef<boolean>(false);
 
   // Safe one-way Blocks-to-Python handoff state (#161, strictly ephemeral in RAM)
-  const [blocksReturnContext, setBlocksReturnContext] = useState<{
-    readonly route: IdeRoute;
-    readonly title: string;
-    readonly isCourseAssignment: boolean;
-  } | null>(null);
+  const [blocksReturnContext, setBlocksReturnContext] = useState<BlocksReturnContext | null>(null);
   const [pendingBlocksPythonHandoff, setPendingBlocksPythonHandoff] = useState<{
     readonly bundle: BlocksPythonHandoffBundle;
     readonly reason: "free_draft_dirty" | "followup_modified";
     readonly sourceWorkspaceId: string | null;
+    readonly fallbackWarningDe?: string;
     readonly followUpAssignment?: AssignmentSummary;
     readonly followUpCourse?: CourseSummary;
     readonly followUpWorkspace?: WorkspaceDetail;
+    readonly followUpUnsaved?: readonly UnsavedText[];
   } | null>(null);
   const blocksPythonCancelRef = useRef<HTMLButtonElement | null>(null);
   const blocksPythonHandoffInFlightRef = useRef<boolean>(false);
@@ -2280,6 +2357,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       saveEngine.resetFiles();
       resetGradeState();
       setPinnedTaskStepId(null);
+      setBlocksReturnContext(null);
       setActiveWorkspace(null);
       changeWorkspaceFiles(() => []);
       setActiveFileId(null);
@@ -2495,6 +2573,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     resetHistoryState();
     setProjectSearchOpen(false);
     setPinnedTaskStepId(null);
+    setBlocksReturnContext((prev) => (prev?.targetWorkspaceId !== null ? null : prev));
   }, [resetGradeState, resetHistoryState, saveEngine]);
 
   // Every address starts with a first look of its own. Must run before the effect below.
@@ -5219,7 +5298,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   );
 
   const applyBlocksPythonFreeDraft = useCallback(
-    async (bundle: BlocksPythonHandoffBundle): Promise<void> => {
+    async (bundle: BlocksPythonHandoffBundle, warningDe?: string): Promise<void> => {
       if (!canBlocksHandoffToPython) {
         return;
       }
@@ -5279,6 +5358,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         route: returnRoute,
         title: returnTitle,
         isCourseAssignment: wasCourseAssignment,
+        targetWorkspaceId: null,
+        ...(warningDe !== undefined ? { warningDe } : {}),
       });
       appliedRouteKeyRef.current = "workshop:python";
       setModuleKind("python");
@@ -5289,7 +5370,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       showRoute({ kind: "workshop", moduleKind: "python" }, "push");
       const fileSummary = bundle.files.map((f) => f.path).join(" + ");
       setConsoleOutput(
-        `[Blöcke → Python] Eigenständiger Python-Entwurf (${fileSummary}) geöffnet — dein Blockoriginal bleibt unverändert.`,
+        warningDe !== undefined
+          ? `[Blöcke → Python] ${warningDe} (${fileSummary})`
+          : `[Blöcke → Python] Eigenständiger Python-Entwurf (${fileSummary}) geöffnet — dein Blockoriginal bleibt unverändert.`,
       );
     },
     [
@@ -5311,6 +5394,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       course: CourseSummary,
       openedWorkspace: WorkspaceDetail,
       expectedSourceWorkspaceId: string | null,
+      unsaved: readonly UnsavedText[] = [],
     ): Promise<ExecuteBlocksFollowUpHandoffResult> => {
       if (!canBlocksHandoffToPython) {
         return { ok: false, reason: "stale" };
@@ -5323,6 +5407,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         followUp,
         course,
         openedWorkspace,
+        unsaved,
         returnRoute,
         returnTitle,
         isStillCurrent: () => activeWorkspaceIdRef.current === expectedSourceWorkspaceId,
@@ -5348,8 +5433,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           setPendingBlocksPythonHandoff(null);
           resetGradeState();
         },
-        onLoadedWorkspace: (ws, statusMessage, preferredPath) => {
-          applyLoadedWorkspace(ws, statusMessage, preferredPath);
+        onLoadedWorkspace: (ws, statusMessage, preferredPath, remainingUnsaved) => {
+          applyLoadedWorkspace(ws, statusMessage, preferredPath, remainingUnsaved);
         },
         onSetReturnContext: setBlocksReturnContext,
         onWriteTransferredFiles: (wsId, entryPyFile, editableLevelFile, mainPy, levelJson) => {
@@ -5378,9 +5463,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         },
         onFlushWorkspace: (wsId) => saveEngine.flushAll(wsId),
         onShowRoute: showRoute,
-        onWarning: (warningDe) => {
-          setRouteStatusNotice(warningDe);
-        },
       });
     },
     [
@@ -5421,6 +5503,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           bundle: pending.bundle,
           reason: "free_draft_dirty",
           sourceWorkspaceId: pending.sourceWorkspaceId,
+          ...(pending.fallbackWarningDe !== undefined
+            ? { fallbackWarningDe: pending.fallbackWarningDe }
+            : {}),
         });
         return;
       }
@@ -5428,7 +5513,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       blocksPythonHandoffInFlightRef.current = true;
       try {
         if (resolution.kind === "run_free_draft") {
-          await applyBlocksPythonFreeDraft(pending.bundle);
+          await applyBlocksPythonFreeDraft(pending.bundle, pending.fallbackWarningDe);
           return;
         }
         if (
@@ -5467,21 +5552,24 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             pending.followUpCourse,
             pending.followUpWorkspace,
             pending.sourceWorkspaceId,
+            pending.followUpUnsaved ?? [],
           );
           if (!result.ok && result.reason === "no_editable_python_file") {
-            setPendingBlocksPythonHandoff(null);
-            setRouteStatusNotice(
-              `In der Folgeaufgabe „${pending.followUpAssignment.title}“ gibt es keine bearbeitbare Python-Datei — stattdessen als freien Python-Entwurf öffnen.`,
+            const fallbackWarningDe = formatBlocksFollowUpFallbackWarningDe(
+              pending.followUpAssignment.title,
+              "no_editable_python_file",
             );
+            setPendingBlocksPythonHandoff(null);
             if (freeDraftsRef.current.get("python")?.dirty === true) {
               setPendingBlocksPythonHandoff({
                 bundle: pending.bundle,
                 reason: "free_draft_dirty",
                 sourceWorkspaceId: pending.sourceWorkspaceId,
+                fallbackWarningDe,
               });
               return;
             }
-            await applyBlocksPythonFreeDraft(pending.bundle);
+            await applyBlocksPythonFreeDraft(pending.bundle, fallbackWarningDe);
           }
         }
       } finally {
@@ -5503,6 +5591,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         return;
       }
       blocksPythonHandoffInFlightRef.current = true;
+      let fallbackWarningDe: string | undefined;
       try {
         // Server mode with a matching `continueFromSlug` Python follow-up assignment:
         if (activeWorkspace !== null && pythonFollowUpAssignment !== undefined) {
@@ -5537,20 +5626,38 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               if (activeWorkspaceIdRef.current !== wsIdToFlush) {
                 return;
               }
-              if (openRes.ok) {
+              if (!openRes.ok) {
+                fallbackWarningDe = formatBlocksFollowUpFallbackWarningDe(
+                  pythonFollowUpAssignment.title,
+                  "open_failed",
+                );
+              } else {
                 const followUpWs = (await openRes.json()) as WorkspaceDetail;
                 if (activeWorkspaceIdRef.current !== wsIdToFlush) {
                   return;
                 }
-                if (!followUpWs.frozen) {
+                const unsaved = await readUnsavedText(dirtyJournal, followUpWs);
+                if (activeWorkspaceIdRef.current !== wsIdToFlush) {
+                  return;
+                }
+                if (followUpWs.frozen) {
+                  fallbackWarningDe = formatBlocksFollowUpFallbackWarningDe(
+                    pythonFollowUpAssignment.title,
+                    "frozen",
+                  );
+                } else {
                   const entryPyFile = findEditablePythonEntryFile(followUpWs.files);
                   if (entryPyFile === undefined) {
-                    setRouteStatusNotice(
-                      `Die Folgeaufgabe „${pythonFollowUpAssignment.title}“ enthält keine bearbeitbare Python-Datei — stattdessen wird ein freier Python-Entwurf vorbereitet.`,
+                    fallbackWarningDe = formatBlocksFollowUpFallbackWarningDe(
+                      pythonFollowUpAssignment.title,
+                      "no_editable_python_file",
                     );
                   } else {
-                    const alreadyEdited =
-                      entryPyFile.version > 1 && entryPyFile.content !== bundle.mainPy;
+                    const alreadyEdited = isFollowUpEntryFileAlreadyEdited(
+                      entryPyFile,
+                      bundle.mainPy,
+                      unsaved,
+                    );
                     if (alreadyEdited) {
                       setPendingBlocksPythonHandoff({
                         bundle,
@@ -5559,6 +5666,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                         followUpAssignment: pythonFollowUpAssignment,
                         followUpCourse: course,
                         followUpWorkspace: followUpWs,
+                        followUpUnsaved: unsaved,
                       });
                       return;
                     }
@@ -5568,10 +5676,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                       course,
                       followUpWs,
                       wsIdToFlush,
+                      unsaved,
                     );
                     if (result.ok || result.reason === "stale") {
                       return;
                     }
+                    fallbackWarningDe = formatBlocksFollowUpFallbackWarningDe(
+                      pythonFollowUpAssignment.title,
+                      "no_editable_python_file",
+                    );
                   }
                 }
               }
@@ -5579,7 +5692,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               if (activeWorkspaceIdRef.current !== wsIdToFlush) {
                 return;
               }
-              // Offline or unreachable backend: fall back cleanly to an in-memory Python draft.
+              fallbackWarningDe = formatBlocksFollowUpFallbackWarningDe(
+                pythonFollowUpAssignment.title,
+                "network_error",
+              );
             }
           }
         }
@@ -5591,10 +5707,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             bundle,
             reason: "free_draft_dirty",
             sourceWorkspaceId: activeWorkspaceIdRef.current,
+            ...(fallbackWarningDe !== undefined ? { fallbackWarningDe } : {}),
           });
           return;
         }
-        await applyBlocksPythonFreeDraft(bundle);
+        await applyBlocksPythonFreeDraft(bundle, fallbackWarningDe);
       } finally {
         blocksPythonHandoffInFlightRef.current = false;
       }
@@ -5606,6 +5723,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       applyBlocksPythonToFollowUpWorkspace,
       canBlocksHandoffToPython,
       courses,
+      dirtyJournal,
       pythonFollowUpAssignment,
       saveEngine,
     ],
@@ -7440,13 +7558,19 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     !activeWorkspace.frozen &&
     !isWatching &&
     activeFile?.readOnly === true;
+  const showBlocksReturnBanner = shouldShowBlocksReturnBanner(
+    blocksReturnContext,
+    activeWorkspace?.id ?? null,
+    moduleKind,
+    canBlocksHandoffToPython,
+  );
   const firstOwnFile = findOwnFile(workspaceFiles, moduleKind);
   const hasTopBannerContent =
     isExamMode ||
     accountBanner !== null ||
     isLeaveBlocked ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
-    (blocksReturnContext !== null && moduleKind === "python") ||
+    showBlocksReturnBanner ||
     collabSession !== null ||
     collabNotice !== null ||
     taskFileNotice !== null ||
@@ -7878,7 +8002,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                   </div>
                 </div>
               ) : null}
-              {blocksReturnContext !== null && moduleKind === "python" && canBlocksHandoffToPython ? (
+              {showBlocksReturnBanner && blocksReturnContext !== null ? (
                 <div
                   role="status"
                   aria-label="Rückkehr zum Blockprogramm"
@@ -7890,17 +8014,30 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                     gap: "8px",
                     padding: "6px 12px",
                     borderBottom: "1px solid var(--oide-border)",
-                    borderLeft: "3px solid var(--oide-accent)",
-                    background: "var(--oide-accent-soft)",
+                    borderLeft:
+                      blocksReturnContext.warningDe !== undefined
+                        ? "3px solid var(--oide-warning)"
+                        : "3px solid var(--oide-accent)",
+                    background:
+                      blocksReturnContext.warningDe !== undefined
+                        ? "var(--oide-warning-soft)"
+                        : "var(--oide-accent-soft)",
                     color: "var(--oide-fg)",
                     fontSize: "12.5px",
                   }}
                 >
-                  <span>
-                    {blocksReturnContext.isCourseAssignment
-                      ? `Blockprogramm in Python übernommen — dein Blockoriginal „${blocksReturnContext.title}“ bleibt unverändert.`
-                      : `Blockprogramm als Python-Entwurf geöffnet — dein Blockoriginal „${blocksReturnContext.title}“ bleibt unverändert.`}
-                  </span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "2px", minWidth: 0 }}>
+                    <span>
+                      {blocksReturnContext.isCourseAssignment
+                        ? `Blockprogramm in Python übernommen — dein Blockoriginal „${blocksReturnContext.title}“ bleibt unverändert.`
+                        : `Blockprogramm als Python-Entwurf geöffnet — dein Blockoriginal „${blocksReturnContext.title}“ bleibt unverändert.`}
+                    </span>
+                    {blocksReturnContext.warningDe !== undefined ? (
+                      <span>
+                        <strong>Hinweis:</strong> {blocksReturnContext.warningDe}
+                      </span>
+                    ) : null}
+                  </div>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
                     <button
                       type="button"
