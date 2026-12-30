@@ -1,4 +1,5 @@
 import {
+  DEFAULT_BLOCKS_SOURCE,
   hasModuleOptOut,
   parseWebProjectDocument,
   serializeWebProjectDocument,
@@ -266,6 +267,80 @@ function mapSnapshotKindToRefKind(
   kind: WorkspaceSnapshotSummary["kind"],
 ): SnapshotRefKind {
   return kind === "exam_frozen" ? "exam-frozen" : kind;
+}
+
+export interface ResolveBlocksBoardPredictQuestionInput {
+  readonly source: string;
+  readonly hasActiveWorkspace: boolean;
+  readonly isExamMode: boolean;
+  readonly catalogPredictQuestionDe: string | undefined;
+}
+
+function isJsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, idx) => isJsonEqual(item, b[idx]))
+    );
+  }
+  const entriesA = Object.entries(a as Record<string, unknown>);
+  const recordB = b as Record<string, unknown>;
+  return (
+    entriesA.length === Object.keys(recordB).length &&
+    entriesA.every(([key, val]) => Object.hasOwn(recordB, key) && isJsonEqual(val, recordB[key]))
+  );
+}
+
+const DEFAULT_BLOCKS_STARTER_SIGNATURE = (() => {
+  const parsed = JSON.parse(DEFAULT_BLOCKS_SOURCE) as Record<string, unknown>;
+  return { mode: parsed["mode"], fibers: parsed["fibers"] };
+})();
+
+/**
+ * Returns the hexagon-specific PRIMM prediction question from `practice-catalog.ts` ONLY
+ * in the free workshop (no active course workspace, no exam mode) while the active block
+ * program still matches the "Buntes Sechseck" starter (ignoring `meta` such as `showcaseOptOut`
+ * and JSON formatting). Course assignments, exams, edited programs, and other templates
+ * (e.g. Labyrinth-Roboter or Regenbogen-Spirale) return `undefined` so `BlocksWorkspaceView`
+ * falls back to the generic `DEFAULT_PREDICT_QUESTION_DE` (#158).
+ */
+export function resolveBlocksBoardPredictQuestionDe({
+  source,
+  hasActiveWorkspace,
+  isExamMode,
+  catalogPredictQuestionDe,
+}: ResolveBlocksBoardPredictQuestionInput): string | undefined {
+  if (
+    hasActiveWorkspace ||
+    isExamMode ||
+    catalogPredictQuestionDe === undefined ||
+    catalogPredictQuestionDe.trim().length === 0
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(source) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const rec = parsed as Record<string, unknown>;
+    return isJsonEqual(
+      { mode: rec["mode"], fibers: rec["fibers"] },
+      DEFAULT_BLOCKS_STARTER_SIGNATURE,
+    )
+      ? catalogPredictQuestionDe
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

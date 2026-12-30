@@ -68,19 +68,33 @@ const STAGE_ENGINE_MARKERS = [
   "GridWorld has no actors defined.",
 ] as const;
 
+/**
+ * Minification-proof markers for the Blocks editor UI and Blocks VM (`vm.ts`).
+ * Zone 2 (`control.html` and ALL its transitive lazy chunks) must never pull these in (#158).
+ */
+const BLOCKS_EDITOR_AND_VM_MARKERS = [
+  "Blöcke-Steuerung",
+  "Block-Vorlage auswählen",
+  "Ziffernblock",
+  "BlocksRuntimeLimitError",
+  "Standard-Gitter",
+] as const;
+
+/** Unique marker of the slim read-only Zone-2 Blocks renderer (`BlocksRenderer.tsx`). */
+const BLOCKS_READONLY_RENDERER_MARKER = "Blockprogramm (schreibgeschützt)";
+
 function extractReferencedAssetPaths(html: string): string[] {
   const matches = [...html.matchAll(/(?:src|href)="\.?\/(assets\/[^"]+)"/g)];
   return [...new Set(matches.map((m) => m[1] ?? "").filter((p) => p.length > 0))];
 }
 
 /**
- * Recursively collects all JS/CSS assets reachable from an HTML entry point,
+ * Recursively collects all JS/CSS assets reachable from the given built asset paths,
  * following both static `import` statements and Vite's `__vite__mapDeps` dynamic
  * import lists so zone isolation checks cover transitive lazy chunks as well.
  */
-function collectTransitiveAssetPaths(entryHtml: string): string[] {
-  const html = readFileSync(join(DIST_DIR, entryHtml), "utf8");
-  const queue = extractReferencedAssetPaths(html);
+function collectTransitiveChunkAssetPaths(startAssetPaths: readonly string[]): string[] {
+  const queue = [...startAssetPaths];
   const visited = new Set<string>();
 
   while (queue.length > 0) {
@@ -116,6 +130,52 @@ function collectTransitiveAssetPaths(entryHtml: string): string[] {
   }
 
   return [...visited];
+}
+
+/**
+ * Recursively collects ONLY statically imported JS/CSS assets reachable from `startAssetPaths`
+ * (ignoring dynamic `import(...)` and Vite's `__vite__mapDeps` lazy preload maps).
+ */
+function collectStaticChunkAssetPaths(startAssetPaths: readonly string[]): string[] {
+  const queue = [...startAssetPaths];
+  const visited = new Set<string>();
+
+  while (queue.length > 0) {
+    const relPath = queue.shift()!;
+    if (visited.has(relPath)) {
+      continue;
+    }
+    const absPath = join(DIST_DIR, relPath);
+    if (!existsSync(absPath)) {
+      continue;
+    }
+    visited.add(relPath);
+
+    if (!relPath.endsWith(".js")) {
+      continue;
+    }
+    const content = readFileSync(absPath, "utf8");
+
+    // Static ES imports/re-exports (`from"./chunk.js"`) and side-effect imports (`import"./chunk.js"`).
+    for (const pattern of [
+      /\bfrom\s*["']\.\/([A-Za-z0-9_.-]+\.(?:js|css))["']/g,
+      /\bimport\s*["']\.\/([A-Za-z0-9_.-]+\.(?:js|css))["']/g,
+    ]) {
+      for (const match of content.matchAll(pattern)) {
+        const next = `assets/${match[1]}`;
+        if (!visited.has(next)) {
+          queue.push(next);
+        }
+      }
+    }
+  }
+
+  return [...visited];
+}
+
+function collectTransitiveAssetPaths(entryHtml: string): string[] {
+  const html = readFileSync(join(DIST_DIR, entryHtml), "utf8");
+  return collectTransitiveChunkAssetPaths(extractReferencedAssetPaths(html));
 }
 
 function measureFileBytes(filePath: string): { rawBytes: number; gzipBytes: number } {
@@ -279,6 +339,9 @@ describe("apps/web 4-zone Vite 8 build output", () => {
     for (const ref of controlRefs) {
       expect(ref.startsWith("assets/struktogramm-")).toBe(false);
       expect(ref.startsWith("assets/StruktogrammRenderer-")).toBe(false);
+      expect(ref.startsWith("assets/blocks-")).toBe(false);
+      expect(ref.startsWith("assets/BlocksRenderer-")).toBe(false);
+      expect(ref.startsWith("assets/renderer-")).toBe(false);
       expect(ref.startsWith("assets/codemirror-")).toBe(false);
     }
 
@@ -309,8 +372,17 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       }
     }
 
-    // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor!
+    // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor,
+    // NEVER pulls the Blocks editor or Blocks VM (`BlocksWorkspaceView` / `runBlocksProgram`),
+    // and NEVER pulls any `@oide/stage` engine — only the slim read-only renderers (#158).
+    for (const marker of BLOCKS_EDITOR_AND_VM_MARKERS) {
+      expect(
+        allJs.some((content) => content.includes(marker)),
+        `blocks editor/VM marker "${marker}" no longer exists in the build; pick a new one`,
+      ).toBe(true);
+    }
     const controlTransitive = collectTransitiveAssetPaths("control.html");
+    let controlHasReadOnlyBlocksRenderer = false;
     for (const ref of controlTransitive) {
       const isStruktogrammEditorChunk =
         ref.startsWith("assets/struktogramm-") && !ref.startsWith("assets/struktogramm-doc-");
@@ -318,14 +390,110 @@ describe("apps/web 4-zone Vite 8 build output", () => {
         isStruktogrammEditorChunk,
         `control.html transitive graph must not pull editor chunk ${ref}`,
       ).toBe(false);
+      expect(
+        ref.startsWith("assets/blocks-") && ref.endsWith(".js"),
+        `control.html transitive graph must not pull full blocks workshop chunk ${ref}`,
+      ).toBe(false);
       if (ref.endsWith(".js")) {
         const content = readFileSync(join(DIST_DIR, ref), "utf8");
         expect(
           content,
           `control.html transitive asset ${ref} must not contain struktolab-editor`,
         ).not.toContain("struktolab-editor");
+        for (const marker of BLOCKS_EDITOR_AND_VM_MARKERS) {
+          expect(
+            content,
+            `control.html transitive asset ${ref} must not contain blocks editor/VM marker "${marker}" (#158)`,
+          ).not.toContain(marker);
+        }
+        for (const marker of STAGE_ENGINE_MARKERS) {
+          expect(
+            content,
+            `control.html transitive asset ${ref} must not contain stage engine marker "${marker}" (#158)`,
+          ).not.toContain(marker);
+        }
+        if (content.includes(BLOCKS_READONLY_RENDERER_MARKER)) {
+          controlHasReadOnlyBlocksRenderer = true;
+          expect(
+            controlRefs.includes(ref),
+            `BlocksReadOnlyRenderer chunk ${ref} must be lazy, never eagerly referenced by control.html`,
+          ).toBe(false);
+        }
       }
     }
+    expect(
+      controlHasReadOnlyBlocksRenderer,
+      "control.html transitive lazy chunks must include the slim BlocksReadOnlyRenderer (#158)",
+    ).toBe(true);
+
+    // Verify the lazy blocks workshop chunk never pulls struktolab/renderer or struktolab/editor
+    // statically — the Struktogramm tab (#170) must keep StruktogrammRenderer strictly dynamic
+    // and must NEVER reach struktolab/editor even transitively.
+    for (const marker of ["struktolab-editor", "struktolab-renderer"] as const) {
+      expect(
+        allJs.some((content) => content.includes(marker)),
+        `struktolab marker "${marker}" no longer exists in the build; pick a new one`,
+      ).toBe(true);
+    }
+
+    const blocksWorkshopChunks = readdirSync(ASSETS_DIR).filter(
+      (f) => f.startsWith("blocks-") && f.endsWith(".js"),
+    );
+    expect(blocksWorkshopChunks.length).toBeGreaterThanOrEqual(1);
+    const blocksStartPaths = blocksWorkshopChunks.map((chunk) => `assets/${chunk}`);
+    const blocksStatic = collectStaticChunkAssetPaths(blocksStartPaths);
+    const blocksStaticSet = new Set(blocksStatic);
+    const blocksTransitive = collectTransitiveChunkAssetPaths(blocksStartPaths);
+
+    for (const ref of blocksStatic) {
+      expect(
+        ref.startsWith("assets/StruktogrammRenderer-") ||
+          ref.startsWith("assets/struktogramm-doc-") ||
+          ref.startsWith("assets/struktogramm-"),
+        `blocks static import graph must not eagerly pull Struktogramm chunk ${ref} (#170)`,
+      ).toBe(false);
+      if (ref.endsWith(".js")) {
+        const content = readFileSync(join(DIST_DIR, ref), "utf8");
+        expect(
+          content,
+          `blocks static asset ${ref} must not contain struktolab-renderer (#170)`,
+        ).not.toContain("struktolab-renderer");
+        expect(
+          content,
+          `blocks static asset ${ref} must not contain struktolab-editor (#170)`,
+        ).not.toContain("struktolab-editor");
+      }
+    }
+
+    let blocksHasDynamicStruktogrammRenderer = false;
+    for (const ref of blocksTransitive) {
+      const isStruktogrammEditorChunk =
+        ref.startsWith("assets/struktogramm-") &&
+        !ref.startsWith("assets/struktogramm-doc-") &&
+        ref.endsWith(".js");
+      expect(
+        isStruktogrammEditorChunk,
+        `blocks transitive graph must never pull struktolab/editor chunk ${ref} (#170)`,
+      ).toBe(false);
+      if (ref.endsWith(".js")) {
+        const content = readFileSync(join(DIST_DIR, ref), "utf8");
+        expect(
+          content,
+          `blocks transitive asset ${ref} must never contain struktolab-editor (#170)`,
+        ).not.toContain("struktolab-editor");
+        if (content.includes("struktolab-renderer")) {
+          blocksHasDynamicStruktogrammRenderer = true;
+          expect(
+            blocksStaticSet.has(ref),
+            `Struktogramm renderer chunk ${ref} must stay dynamically loaded from blocks (#170)`,
+          ).toBe(false);
+        }
+      }
+    }
+    expect(
+      blocksHasDynamicStruktogrammRenderer,
+      "blocks transitive lazy chunks must link the dynamic StruktogrammRenderer chunk (#170)",
+    ).toBe(true);
 
     // Verify embed.html does not eagerly preload sql or stage views
     const embedRefs = extractReferencedAssetPaths(

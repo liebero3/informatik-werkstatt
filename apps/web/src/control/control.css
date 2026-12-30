@@ -1465,8 +1465,18 @@
     background: rgba(180, 83, 9, 0.1);
   }
 
+  .oide-beamer-diagram-frame--blocks {
+    overflow: auto;
+  }
+
   .oide-beamer-diagram-frame--compact {
     min-height: 280px;
+  }
+
+  .oide-ctrl-blocks-preview {
+    max-height: 520px;
+    overflow: auto;
+    background: var(--oide-surface);
   }
 
   .oide-ctrl-beamer-preview {

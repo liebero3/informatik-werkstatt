@@ -1,4 +1,4 @@
-import type { BlockNode, BlockProgramDocument } from "./ast.js";
+import type { BlockNode, BlockProgramDocument } from "./ast-core.js";
 
 /**
  * Read-only structure helpers for `oide.blocks.v1`: which lists a block contains, where blocks

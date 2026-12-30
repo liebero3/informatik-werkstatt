@@ -3,6 +3,10 @@ import { isProgramFile, type ThemeId } from "@oide/contracts";
 import type { SourceAnchor } from "@oide/contracts/stage-protocol";
 import {
   AdaptiveTabBar,
+  CompressIcon,
+  ExpandIcon,
+  EyeIcon,
+  EyeOffIcon,
   PlayIcon,
   StageIcon,
   type AdaptiveTabItem,
@@ -14,6 +18,7 @@ import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
 import {
+  BlocksStruktogrammPanel,
   StagePanel,
   TimeTravelBar,
   VariablesPanel,
@@ -34,12 +39,14 @@ export interface BlocksWorkspaceViewProps {
   readonly filePath?: string;
   readonly theme?: ThemeId;
   readonly readOnly?: boolean;
+  /** Optional lesson-specific PRIMM prediction question shown on the Vorhersage-Stopp curtain (#158). */
+  readonly predictQuestionDe?: string;
   readonly onChange?: (nextSource: string) => void;
-  /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables into Zone D. */
+  /** Optional WorkbenchShell split-slot callback to project Stage/X-Ray/Variables/Struktogramm into Zone D. */
   readonly onSecondarySlotChange?: (payload: WorkbenchSecondarySlotPayload | null) => void;
 }
 
-type InspectorTab = "stage" | "xray" | "vars";
+type InspectorTab = "stage" | "xray" | "vars" | "struktogramm";
 
 const PALETTE_ID = "oide-blocks-palette-drawer";
 
@@ -169,7 +176,9 @@ export function BlocksWorkspaceView(props: BlocksWorkspaceViewProps) {
  */
 function BlocksEditor({
   source,
+  theme = "light",
   readOnly = false,
+  predictQuestionDe,
   onChange,
   onSecondarySlotChange,
 }: BlocksWorkspaceViewProps) {
@@ -178,6 +187,8 @@ function BlocksEditor({
   const [scrubStep, setScrubStep] = useState<number | null>(null);
   const [markVisibility, setMarkVisibility] = useState<MarkVisibility>("visible");
   const [paletteOpen, setPaletteOpen] = usePaletteOpen();
+  const [boardMode, setBoardMode] = useState<boolean>(false);
+  const [stageCovered, setStageCovered] = useState<boolean>(false);
   const [focusTabRequest, setFocusTabRequest] = useState<WorkbenchSecondaryTabFocusRequest | null>(
     null,
   );
@@ -185,7 +196,7 @@ function BlocksEditor({
   const openPalette = useCallback(() => setPaletteOpen(true), [setPaletteOpen]);
   const editor = useBlockEditor({
     source,
-    readOnly,
+    readOnly: readOnly || boardMode,
     onChange,
     onInteract: leaveTimeTravel,
     onOpenPalette: openPalette,
@@ -227,6 +238,12 @@ function BlocksEditor({
     [revealBlock],
   );
 
+  const toggleStageCovered = useCallback(() => {
+    setStageCovered((prev) => !prev);
+  }, []);
+
+  const liveVars = activeFrame?.vars ?? fullRun.finalVars;
+
   const secondaryTabs = useMemo((): readonly WorkbenchInspectorTab[] => {
     const footer = (
       <TimeTravelBar stepIndex={stepIndex} stepCount={stepCount} onSeek={setScrubStep} />
@@ -240,6 +257,11 @@ function BlocksEditor({
           <StagePanel
             packets={stagePackets}
             onSelectSourceAnchor={handleStageAnchor}
+            boardMode={boardMode}
+            stageCovered={stageCovered}
+            predictQuestionDe={predictQuestionDe}
+            liveVars={liveVars}
+            onToggleStageCovered={toggleStageCovered}
             footer={footer}
           />
         ),
@@ -265,16 +287,28 @@ function BlocksEditor({
           <VariablesPanel run={fullRun} frame={activeFrame} stepIndex={stepIndex} footer={footer} />
         ),
       },
+      {
+        id: "struktogramm",
+        labelDe: "Struktogramm",
+        render: () => <BlocksStruktogrammPanel doc={doc} theme={theme} />,
+      },
     ];
   }, [
     activeFrame,
+    boardMode,
+    doc,
     fullRun,
     handleStageAnchor,
     highlightedBlockId,
+    liveVars,
+    predictQuestionDe,
     revealBlock,
+    stageCovered,
     stagePackets,
     stepCount,
     stepIndex,
+    theme,
+    toggleStageCovered,
     xrayEmission,
   ]);
 
@@ -297,6 +331,7 @@ function BlocksEditor({
       class="oide-workspace-pane oide-blk-editor"
       data-standalone={!isSplitSlot}
       data-dragging={drag !== null}
+      data-board-mode={boardMode ? "true" : undefined}
     >
       <div role="toolbar" aria-label="Blöcke-Steuerung" class="oide-toolbar oide-toolbar--bar">
         <button
@@ -316,27 +351,84 @@ function BlocksEditor({
           <PlayIcon size={16} />
           <span>Ausführen</span>
         </button>
-        <select
-          aria-label="Block-Vorlage auswählen"
-          class="oide-select oide-toolbar-select"
-          disabled={!canEdit}
-          value={presetId}
-          onChange={(e) => {
-            const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
-            e.currentTarget.value = presetId; // names the loaded template, not the wish
-            if (preset !== undefined) {
-              editor.requestTemplate(preset);
-            }
+        <button
+          type="button"
+          class={`oide-btn${boardMode ? " oide-btn--primary" : ""}`}
+          aria-pressed={boardMode}
+          aria-label={
+            boardMode
+              ? "Tafelmodus beenden"
+              : "Tafelmodus aktivieren (125 % Präsentationsansicht)"
+          }
+          onClick={() => {
+            setBoardMode((prev) => {
+              const next = !prev;
+              if (!next) {
+                setStageCovered(false);
+              } else {
+                editor.cancelWrap();
+                editor.cancelTemplate();
+                setInspectorTab("stage");
+                setFocusTabRequest((req) => ({
+                  tabId: "stage",
+                  seq: (req?.seq ?? 0) + 1,
+                  revealOnCompact: true,
+                }));
+              }
+              return next;
+            });
           }}
         >
-          <option value="">Vorlage laden…</option>
-          {BLOCKS_PRESETS.map((preset) => (
-            <option key={preset.id} value={preset.id}>
-              {preset.labelDe}
-            </option>
-          ))}
-        </select>
-        {canEdit ? (
+          {boardMode ? <CompressIcon size={16} /> : <ExpandIcon size={16} />}
+          <span>{boardMode ? "Tafelmodus beenden" : "Tafelmodus"}</span>
+        </button>
+        {boardMode ? (
+          <button
+            type="button"
+            class={`oide-btn${stageCovered ? " oide-btn--primary" : ""}`}
+            aria-pressed={stageCovered}
+            aria-label={
+              stageCovered
+                ? "Bühne aufdecken (Vorhersage prüfen)"
+                : "Bühne verdecken (PRIMM Vorhersage-Stopp)"
+            }
+            onClick={() => {
+              setStageCovered((prev) => !prev);
+              setInspectorTab("stage");
+              setFocusTabRequest((req) => ({
+                tabId: "stage",
+                seq: (req?.seq ?? 0) + 1,
+                revealOnCompact: true,
+              }));
+            }}
+          >
+            {stageCovered ? <EyeIcon size={16} /> : <EyeOffIcon size={16} />}
+            <span>{stageCovered ? "Bühne aufdecken" : "Bühne verdecken"}</span>
+          </button>
+        ) : null}
+        {!boardMode ? (
+          <select
+            aria-label="Block-Vorlage auswählen"
+            class="oide-select oide-toolbar-select"
+            disabled={!canEdit}
+            value={presetId}
+            onChange={(e) => {
+              const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
+              e.currentTarget.value = presetId; // names the loaded template, not the wish
+              if (preset !== undefined) {
+                editor.requestTemplate(preset);
+              }
+            }}
+          >
+            <option value="">Vorlage laden…</option>
+            {BLOCKS_PRESETS.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.labelDe}
+              </option>
+            ))}
+          </select>
+        ) : null}
+        {canEdit && !boardMode ? (
           <HistoryButtons
             canUndo={editor.canUndo}
             canRedo={editor.canRedo}
@@ -410,21 +502,21 @@ function BlocksEditor({
               readOnly={!canEdit}
               selectedBlockId={selectedBlock?.id ?? null}
               activeBlockId={activeBlockId}
-              insertionPoint={editor.insertionPoint}
-              markedBlockIds={editor.wrapIds}
+              insertionPoint={canEdit ? editor.insertionPoint : null}
+              markedBlockIds={canEdit ? editor.wrapIds : []}
               onSelectBlock={editor.selectBlock}
-              onSelectInsertionPoint={editor.selectInsertionPoint}
-              onMarkVisibilityChange={setMarkVisibility}
-              onUpdateBlock={editor.replaceBlock}
-              onValueLeft={editor.endTyping}
-              revision={editor.revision}
               {...(canEdit
                 ? {
+                    onSelectInsertionPoint: editor.selectInsertionPoint,
+                    onMarkVisibilityChange: setMarkVisibility,
+                    onUpdateBlock: editor.replaceBlock,
+                    onValueLeft: editor.endTyping,
                     onBlockKeyDown: editor.handleBlockKeyDown,
                     onInsertionKeyDown: editor.handleInsertionKeyDown,
                     onGripPointerDown: startDrag,
                   }
                 : {})}
+              revision={editor.revision}
               {...(drag !== null
                 ? {
                     draggedBlockId: drag.blockId,
@@ -432,13 +524,13 @@ function BlocksEditor({
                   }
                 : {})}
             />
-            {editor.wrapIds.length > 0 ? (
+            {canEdit && editor.wrapIds.length > 0 ? (
               <WrapCard
                 count={editor.wrapIds.length}
                 onWrap={editor.wrapBlocks}
                 onCancel={editor.cancelWrap}
               />
-            ) : editor.deletedTextDe !== null && editor.canUndo ? (
+            ) : canEdit && editor.deletedTextDe !== null && editor.canUndo ? (
               <div class="oide-blk-card">
                 <span>{editor.deletedTextDe}</span>
                 <button
@@ -500,7 +592,10 @@ function BlocksEditor({
     ...(tab.icon !== undefined ? { icon: tab.icon } : {}),
   }));
   return (
-    <div class="oide-workspace-pane--standalone-grid">
+    <div
+      class="oide-workspace-pane--standalone-grid"
+      data-board-mode={boardMode ? "true" : undefined}
+    >
       {editorPane}
       <div class="oide-workspace-pane" style={{ minHeight: 0 }}>
         <div class="oide-tabbar-strip">

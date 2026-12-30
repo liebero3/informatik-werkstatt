@@ -77,4 +77,38 @@ describe("blocks.css touch targets", () => {
     expect(rule).toContain("width: var(--blk-target);");
     expect(rule).toContain("min-height: var(--blk-target);");
   });
+
+  it("keeps the stage viewport full-width and the PRIMM prediction curtain scrollable on short screens (#158)", () => {
+    const readRules = (selector: string): string => {
+      const needle = `  ${selector} {`;
+      const parts: string[] = [];
+      let from = 0;
+      while (true) {
+        const start = css.indexOf(needle, from);
+        if (start === -1) {
+          break;
+        }
+        const end = css.indexOf("}", start);
+        parts.push(css.slice(start, end));
+        from = end + 1;
+      }
+      expect(parts.length, `${selector} rule must exist`).toBeGreaterThan(0);
+      return parts.join("\n");
+    };
+
+    const hostRule = readRules(".oide-blk-stage-viewport-host");
+    expect(hostRule).toContain("flex-direction: column;");
+    expect(hostRule).toContain("width: 100%;");
+
+    const curtainRule = readRules(".oide-blk-predict-curtain");
+    expect(curtainRule).toContain("overflow: auto;");
+    expect(curtainRule).toContain("--blk-target: 48px;");
+
+    const cardRule = readRules(".oide-blk-predict-card");
+    expect(cardRule).toContain("margin: auto;");
+
+    const revealRule = readRules(".oide-blk-predict-reveal");
+    expect(revealRule).toContain("min-height: var(--blk-target, 48px);");
+    expect(revealRule).toContain("padding: 8px 20px;");
+  });
 });

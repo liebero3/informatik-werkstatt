@@ -1,4 +1,4 @@
-import type { ExprNode } from "./ast.js";
+import type { ExprNode } from "./ast-core.js";
 import type { SlotType } from "./block-registry.js";
 
 /**

@@ -187,6 +187,7 @@ import {
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
+  resolveBlocksBoardPredictQuestionDe,
 } from "./ide-integration-helpers.js";
 import { useUnloadQuestion } from "./leave-guard.js";
 import {
@@ -5668,6 +5669,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
     if (readyExports.kind === "blocks") {
       const BlocksView = readyExports.BlocksWorkspaceView;
+      const blocksPredictQuestionDe = resolveBlocksBoardPredictQuestionDe({
+        source,
+        hasActiveWorkspace: activeWorkspace !== null,
+        isExamMode,
+        catalogPredictQuestionDe:
+          practiceCatalog?.getWorkshopPracticeEntry("blocks", profile).predictQuestionDe,
+      });
       return {
         id: "workbench-blocks",
         kind: "blocks",
@@ -5679,6 +5687,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             theme={theme}
             readOnly={activeWorkspace?.frozen === true || activeFile?.readOnly === true}
             filePath={activeFilePath}
+            {...(blocksPredictQuestionDe !== undefined
+              ? { predictQuestionDe: blocksPredictQuestionDe }
+              : {})}
             onChange={handleContentChange}
             {...(ctx.registerSecondarySlot !== undefined
               ? { onSecondarySlotChange: ctx.registerSecondarySlot }
@@ -5820,6 +5831,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     loadedWorkshop,
     moduleInspectorTabs,
     moduleKind,
+    practiceCatalog,
     practiceInspectorTab,
     profile,
     pythonDataFiles,

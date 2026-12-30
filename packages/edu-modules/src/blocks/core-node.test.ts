@@ -59,17 +59,27 @@ describe("@oide/edu-modules/blocks/core", () => {
     expect(new Set(all)).toEqual(new Set(["@oide/edu-modules/blocks/core"]));
   });
 
-  it("loads and runs a program in plain Node without CSS, DOM, Preact or UI code", async () => {
+  it("loads, runs, and converts a program to Struktogramm in plain Node without CSS, DOM, Preact, UI or struktolab", async () => {
     const { loaded, hasDom, result } = await importInNode(
       "@oide/edu-modules/blocks/core",
-      `mod.runBlocksProgram(mod.getBlocksPreset("maze").document).gridState.isOnGoal`,
+      `({
+        isOnGoal: mod.runBlocksProgram(mod.getBlocksPreset("maze").document).gridState.isOnGoal,
+        struktogrammVersion: mod.blocksToStruktogramm(mod.getBlocksPreset("hexagon").document).version,
+        firstNodeType: mod.blocksToStruktogramm(mod.getBlocksPreset("hexagon").document).model?.type ?? null,
+      })`,
     );
     expect(hasDom).toBe(false);
-    expect(result).toBe(true);
+    expect(result).toEqual({
+      isOnGoal: true,
+      struktogrammVersion: 2,
+      firstNodeType: "TaskNode",
+    });
     expect(loaded.some((url) => url.endsWith("/blocks/core.js"))).toBe(true);
     expect(
       loaded.filter((url) =>
-        /\.css$|\/preact|\/packages\/ui\/|\/blocks\/(?:Block|block-icons|use-)/.test(url),
+        /\.css$|\/preact|\/packages\/ui\/|\/struktolab\/|\/blocks\/(?:Block|block-icons|use-)/.test(
+          url,
+        ),
       ),
     ).toEqual([]);
   });

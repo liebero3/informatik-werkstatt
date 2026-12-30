@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import {
   OIDE_API_PREFIX,
+  isProgramFile,
   type AssignmentSummary,
   type CourseSummary,
   type ModuleKind,
@@ -21,6 +22,7 @@ import {
   resolveSpeedGraderKeyAction,
 } from "./speedgrader-helpers.js";
 import { BLANK_FEEDBACK_DRAFT, type FeedbackDraft, type GradingState } from "./grading-drafts.js";
+import { useLazyBlocksRenderer } from "./lazy-diagram-renderers.js";
 import { UnsavedDrafts } from "./UnsavedDrafts.js";
 import { useLoaded } from "./use-loaded.js";
 
@@ -106,6 +108,7 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
   // Nothing was handed in, as opposed to: not loaded.
   const isEmpty = selectedCourseId.length === 0 || data?.length === 0;
   const [selectedFileIndex, setSelectedFileIndex] = useState<number>(0);
+  const [showRawBlocksJson, setShowRawBlocksJson] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
 
   const selectedIndex = Math.max(
@@ -116,10 +119,20 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
   const currentFile =
     current !== null ? (current.files[selectedFileIndex] ?? current.files[0] ?? null) : null;
 
+  const isBlocksProgramFile =
+    current !== null &&
+    current.moduleKind === "blocks" &&
+    currentFile !== null &&
+    isProgramFile("blocks", currentFile.path);
+  const renderBlocksVisually = isBlocksProgramFile && !showRawBlocksJson;
+  const blocksRenderer = useLazyBlocksRenderer(renderBlocksVisually);
+  const BlocksRendererComp = blocksRenderer.Component;
+
   const selectSubmission = (submission: SubmissionItem | undefined) => {
     if (submission !== undefined) {
       desk.select(submission.workspaceId);
       setSelectedFileIndex(0);
+      setShowRawBlocksJson(false);
     }
   };
 
@@ -343,28 +356,72 @@ export function SpeedGraderPanel(props: SpeedGraderPanelProps) {
                       key={f.id}
                       type="button"
                       class={`oide-btn oide-btn--compact${idx === selectedFileIndex ? " oide-btn--primary" : ""}`}
-                      onClick={() => setSelectedFileIndex(idx)}
+                      onClick={() => {
+                        setSelectedFileIndex(idx);
+                        setShowRawBlocksJson(false);
+                      }}
                     >
                       {f.path}
                     </button>
                   ))}
                 </div>
-                {currentFile !== null ? (
-                  <span class="oide-ctrl-subtitle" style={{ margin: 0, fontSize: "12px" }}>
-                    {currentFile.sizeBytes} B
-                  </span>
-                ) : null}
+                <div class="oide-ctrl-toolbar">
+                  {isBlocksProgramFile ? (
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--compact"
+                      aria-pressed={showRawBlocksJson}
+                      onClick={() => setShowRawBlocksJson((prev) => !prev)}
+                    >
+                      {showRawBlocksJson ? "Als Blöcke anzeigen" : "Roh-JSON"}
+                    </button>
+                  ) : null}
+                  {currentFile !== null ? (
+                    <span class="oide-ctrl-subtitle" style={{ margin: 0, fontSize: "12px" }}>
+                      {currentFile.sizeBytes} B
+                    </span>
+                  ) : null}
+                </div>
               </div>
 
               {currentFile !== null ? (
-                <pre class="oide-ctrl-code oide-ctrl-code--flush">
-                  {currentFile.content.split("\n").map((line, i) => (
-                    <div key={i} class="oide-ctrl-code-line">
-                      <span class="oide-ctrl-code-ln">{i + 1}</span>
-                      <span>{line}</span>
-                    </div>
-                  ))}
-                </pre>
+                renderBlocksVisually ? (
+                  <div class="oide-ctrl-blocks-preview">
+                    {BlocksRendererComp !== null ? (
+                      <BlocksRendererComp
+                        value={currentFile.content}
+                        theme="light"
+                        fontScale="sm"
+                        compact
+                        respectOptOut={false}
+                      />
+                    ) : blocksRenderer.error !== null ? (
+                      <div role="alert" style={{ padding: "16px" }}>
+                        <p style={{ margin: "0 0 8px 0" }}>{blocksRenderer.error}</p>
+                        <button
+                          type="button"
+                          class="oide-btn oide-btn--compact"
+                          onClick={blocksRenderer.retry}
+                        >
+                          Erneut versuchen
+                        </button>
+                      </div>
+                    ) : (
+                      <p role="status" aria-busy="true" style={{ padding: "16px", margin: 0 }}>
+                        Block-Ansicht wird geladen…
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <pre class="oide-ctrl-code oide-ctrl-code--flush">
+                    {currentFile.content.split("\n").map((line, i) => (
+                      <div key={i} class="oide-ctrl-code-line">
+                        <span class="oide-ctrl-code-ln">{i + 1}</span>
+                        <span>{line}</span>
+                      </div>
+                    ))}
+                  </pre>
+                )
               ) : (
                 <div style={{ padding: "18px", color: "var(--oide-fg-muted)" }}>
                   Keine Dateien in diesem Workspace.
