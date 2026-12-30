@@ -1,5 +1,4 @@
-import { OKABE_ITO_PALETTE } from "@oide/stage/core";
-import type { BinaryOp, BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast.js";
+import type { BinaryOp, BlockFiber, BlockNode, BlockProgramDocument, ExprNode } from "./ast-core.js";
 import {
   assertNever,
   findBlockPath,
@@ -54,14 +53,19 @@ export interface BlockDescription {
   readonly parts: readonly BlockPart[];
 }
 
+/**
+ * Okabe-Ito colorblind-safe categorical swatches matching `OKABE_ITO_PALETTE` in `@oide/stage/core`.
+ * Kept inline so `block-registry.ts` (and Zone 2 `@oide/edu-modules/blocks/renderer`) stay
+ * strictly free of `@oide/stage` simulation engine imports.
+ */
 export const COLOR_SWATCHES: readonly { readonly value: string; readonly labelDe: string }[] = [
-  { value: OKABE_ITO_PALETTE.BLUE, labelDe: "Blau" },
-  { value: OKABE_ITO_PALETTE.VERMILION, labelDe: "Rot-Orange" },
-  { value: OKABE_ITO_PALETTE.BLUISH_GREEN, labelDe: "Grün" },
-  { value: OKABE_ITO_PALETTE.ORANGE, labelDe: "Orange" },
-  { value: OKABE_ITO_PALETTE.REDDISH_PURPLE, labelDe: "Violett" },
-  { value: OKABE_ITO_PALETTE.SKY_BLUE, labelDe: "Himmelblau" },
-  { value: OKABE_ITO_PALETTE.BLACK, labelDe: "Schwarz" },
+  { value: "#0072B2", labelDe: "Blau" },
+  { value: "#D55E00", labelDe: "Rot-Orange" },
+  { value: "#009E73", labelDe: "Grün" },
+  { value: "#E69F00", labelDe: "Orange" },
+  { value: "#CC79A7", labelDe: "Violett" },
+  { value: "#56B4E9", labelDe: "Himmelblau" },
+  { value: "#000000", labelDe: "Schwarz" },
 ];
 
 const text = (value: string): BlockPart => ({ type: "text", text: value });

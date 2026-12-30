@@ -1,41 +1,20 @@
-import type { ComponentType } from "preact";
-import { useEffect, useMemo, useState } from "preact/hooks";
-import type { BeamerWorkspaceView } from "@oide/contracts";
-import type { StruktogrammRendererProps } from "@oide/edu-modules/struktogramm/renderer";
+import { useMemo } from "preact/hooks";
+import {
+  isProgramFile,
+  pickMainProgram,
+  type BeamerWorkspaceView,
+} from "@oide/contracts";
 import {
   sliceBeamerCodeLines,
   type BeamerFontScale,
   type BeamerPaneOptions,
 } from "./beamer-view-helpers.js";
 import { getModuleKindLabelDe } from "./cockpit-nav-helpers.js";
-
-let cachedStruktogrammRenderer: ComponentType<StruktogrammRendererProps> | null =
-  null;
-let struktogrammRendererPromise: Promise<
-  ComponentType<StruktogrammRendererProps>
-> | null = null;
-
-function loadStruktogrammRenderer(): Promise<
-  ComponentType<StruktogrammRendererProps>
-> {
-  if (cachedStruktogrammRenderer !== null) {
-    return Promise.resolve(cachedStruktogrammRenderer);
-  }
-  if (struktogrammRendererPromise === null) {
-    struktogrammRendererPromise = import(
-      "@oide/edu-modules/struktogramm/renderer"
-    )
-      .then((mod) => {
-        cachedStruktogrammRenderer = mod.StruktogrammRenderer;
-        return mod.StruktogrammRenderer;
-      })
-      .catch((err: unknown) => {
-        struktogrammRendererPromise = null;
-        throw err;
-      });
-  }
-  return struktogrammRendererPromise;
-}
+import {
+  hasInlineBeamerOptOut,
+  useLazyBlocksRenderer,
+  useLazyStruktogrammRenderer,
+} from "./lazy-diagram-renderers.js";
 
 export interface BeamerSolutionViewProps {
   readonly workspace: BeamerWorkspaceView;
@@ -50,7 +29,8 @@ export interface BeamerSolutionViewProps {
 /**
  * Strictly PII-free, read-only classroom solution surface shared between
  * Zone 2 `/beamer` and the Cockpit's anonymous Beamer preview.
- * Zero code execution, zero `innerHTML`, lazy-loaded Struktogramm renderer.
+ * Zero code execution, zero `innerHTML`, lazy-loaded Struktogramm & Blocks renderers,
+ * and defense-in-depth `showcaseOptOut` enforcement.
  */
 export function BeamerSolutionView({
   workspace,
@@ -61,38 +41,36 @@ export function BeamerSolutionView({
   compact = false,
   onLineClick,
 }: BeamerSolutionViewProps) {
-  const [StruktogrammRendererComp, setStruktogrammRendererComp] = useState<
-    ComponentType<StruktogrammRendererProps> | null
-  >(() => cachedStruktogrammRenderer);
-  const [rendererError, setRendererError] = useState<string | null>(null);
+  const primaryFile = useMemo(
+    () => pickMainProgram(workspace.moduleKind, workspace.files) ?? workspace.files[0] ?? null,
+    [workspace.files, workspace.moduleKind],
+  );
 
-  const primaryFile = workspace.files[0] ?? null;
-  const isStruktogramm = workspace.moduleKind === "struktogramm";
+  const isOptedOut = useMemo(
+    () =>
+      primaryFile !== null &&
+      hasInlineBeamerOptOut(workspace.moduleKind, primaryFile.content),
+    [primaryFile, workspace.moduleKind],
+  );
 
-  useEffect(() => {
-    if (!isStruktogramm || StruktogrammRendererComp !== null) {
-      return;
-    }
-    let cancelled = false;
-    setRendererError(null);
-    void loadStruktogrammRenderer()
-      .then((comp) => {
-        if (!cancelled) {
-          setStruktogrammRendererComp(() => comp);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setRendererError("Struktogramm-Ansicht konnte nicht geladen werden.");
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isStruktogramm, StruktogrammRendererComp]);
+  const isStruktogramm =
+    !isOptedOut &&
+    workspace.moduleKind === "struktogramm" &&
+    primaryFile !== null &&
+    !primaryFile.path.toLowerCase().endsWith(".txt") &&
+    !primaryFile.path.toLowerCase().endsWith(".md");
+
+  const isBlocks =
+    !isOptedOut &&
+    workspace.moduleKind === "blocks" &&
+    primaryFile !== null &&
+    isProgramFile("blocks", primaryFile.path);
+
+  const struktogramm = useLazyStruktogrammRenderer(isStruktogramm);
+  const blocks = useLazyBlocksRenderer(isBlocks);
 
   const sliced = useMemo(() => {
-    if (primaryFile === null) {
+    if (primaryFile === null || isOptedOut) {
       return null;
     }
     return sliceBeamerCodeLines(
@@ -102,13 +80,14 @@ export function BeamerSolutionView({
       options.highlightLines,
     );
   }, [
+    isOptedOut,
     primaryFile,
     options.excerptStartLine,
     options.excerptEndLine,
     options.highlightLines,
   ]);
 
-  if (primaryFile === null || sliced === null) {
+  if (primaryFile === null) {
     return (
       <section aria-label={displayLabel} class="oide-beamer-pane">
         <div class="oide-beamer-pane-header">
@@ -116,6 +95,30 @@ export function BeamerSolutionView({
         </div>
         <div class="oide-beamer-empty" style={{ margin: "16px auto" }}>
           <p class="oide-beamer-empty-desc">Keine Datei zum Anzeigen vorhanden.</p>
+        </div>
+      </section>
+    );
+  }
+
+  if (isOptedOut) {
+    return (
+      <section aria-label={displayLabel} class="oide-beamer-pane">
+        <div class="oide-beamer-pane-header">
+          <div class="oide-beamer-pane-heading">
+            <span class="oide-beamer-pill oide-beamer-pill--accent">
+              {displayLabel}
+            </span>
+          </div>
+          <div class="oide-beamer-pane-badges">
+            <span class="oide-beamer-pill">
+              {getModuleKindLabelDe(workspace.moduleKind)}
+            </span>
+          </div>
+        </div>
+        <div role="status" class="oide-beamer-empty" style={{ margin: "16px auto" }}>
+          <p class="oide-beamer-empty-desc">
+            Projektion ausgeblendet (Beamer-Schutz aktiviert).
+          </p>
         </div>
       </section>
     );
@@ -130,6 +133,10 @@ export function BeamerSolutionView({
     .filter((c) => c.length > 0)
     .join(" ");
 
+  const isVisualDiagram = isStruktogramm || isBlocks;
+  const StruktogrammRendererComp = struktogramm.Component;
+  const BlocksRendererComp = blocks.Component;
+
   return (
     <section aria-label={displayLabel} class="oide-beamer-pane">
       <div class="oide-beamer-pane-header">
@@ -140,12 +147,12 @@ export function BeamerSolutionView({
           <span class="oide-beamer-pane-file">{primaryFile.path}</span>
         </div>
         <div class="oide-beamer-pane-badges">
-          {sliced.isExcerpt ? (
+          {!isVisualDiagram && sliced !== null && sliced.isExcerpt ? (
             <span class="oide-beamer-pill">
               Zeilen {sliced.effectiveStart}–{sliced.effectiveEnd}
             </span>
           ) : null}
-          {options.highlightLines.length > 0 ? (
+          {!isVisualDiagram && options.highlightLines.length > 0 ? (
             <span class="oide-beamer-pill oide-beamer-pill--highlight">
               Markiert: {options.highlightLines.length}
             </span>
@@ -165,10 +172,17 @@ export function BeamerSolutionView({
               value={primaryFile.content}
               theme="hc-light"
             />
-          ) : rendererError !== null ? (
-            <p role="alert" style={{ padding: "16px", margin: 0 }}>
-              {rendererError}
-            </p>
+          ) : struktogramm.error !== null ? (
+            <div role="alert" style={{ padding: "16px" }}>
+              <p style={{ margin: "0 0 8px 0" }}>{struktogramm.error}</p>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={struktogramm.retry}
+              >
+                Erneut versuchen
+              </button>
+            </div>
           ) : (
             <p
               role="status"
@@ -179,10 +193,43 @@ export function BeamerSolutionView({
             </p>
           )}
         </div>
+      ) : isBlocks ? (
+        <div
+          class={`oide-beamer-diagram-frame oide-beamer-diagram-frame--blocks${compact ? " oide-beamer-diagram-frame--compact" : ""}`}
+        >
+          {BlocksRendererComp !== null ? (
+            <BlocksRendererComp
+              value={primaryFile.content}
+              theme="hc-light"
+              fontScale={fontScale}
+              compact={compact}
+              respectOptOut={true}
+            />
+          ) : blocks.error !== null ? (
+            <div role="alert" style={{ padding: "16px" }}>
+              <p style={{ margin: "0 0 8px 0" }}>{blocks.error}</p>
+              <button
+                type="button"
+                class="oide-btn oide-btn--compact"
+                onClick={blocks.retry}
+              >
+                Erneut versuchen
+              </button>
+            </div>
+          ) : (
+            <p
+              role="status"
+              aria-busy="true"
+              style={{ padding: "16px", margin: 0 }}
+            >
+              Block-Ansicht wird geladen…
+            </p>
+          )}
+        </div>
       ) : (
         <div class="oide-beamer-code-frame">
           <pre class={codeClasses}>
-            {sliced.lines.map((line) => {
+            {(sliced?.lines ?? []).map((line) => {
               const lineClass = [
                 "oide-beamer-code-line",
                 line.highlighted ? "oide-beamer-code-line--highlighted" : "",

@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import type { BlockNode } from "./ast.js";
+import type { BlockNode } from "./ast-core.js";
 import { assertNever } from "./selection.js";
 
 /** Every kind has its own pictogram, so colour is never the only hint (WCAG 1.4.1). */

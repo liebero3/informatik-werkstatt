@@ -68,6 +68,21 @@ const STAGE_ENGINE_MARKERS = [
   "GridWorld has no actors defined.",
 ] as const;
 
+/**
+ * Minification-proof markers for the Blocks editor UI and Blocks VM (`vm.ts`).
+ * Zone 2 (`control.html` and ALL its transitive lazy chunks) must never pull these in (#158).
+ */
+const BLOCKS_EDITOR_AND_VM_MARKERS = [
+  "Blöcke-Steuerung",
+  "Block-Vorlage auswählen",
+  "Ziffernblock",
+  "BlocksRuntimeLimitError",
+  "Standard-Gitter",
+] as const;
+
+/** Unique marker of the slim read-only Zone-2 Blocks renderer (`BlocksRenderer.tsx`). */
+const BLOCKS_READONLY_RENDERER_MARKER = "Blockprogramm (schreibgeschützt)";
+
 function extractReferencedAssetPaths(html: string): string[] {
   const matches = [...html.matchAll(/(?:src|href)="\.?\/(assets\/[^"]+)"/g)];
   return [...new Set(matches.map((m) => m[1] ?? "").filter((p) => p.length > 0))];
@@ -279,6 +294,9 @@ describe("apps/web 4-zone Vite 8 build output", () => {
     for (const ref of controlRefs) {
       expect(ref.startsWith("assets/struktogramm-")).toBe(false);
       expect(ref.startsWith("assets/StruktogrammRenderer-")).toBe(false);
+      expect(ref.startsWith("assets/blocks-")).toBe(false);
+      expect(ref.startsWith("assets/BlocksRenderer-")).toBe(false);
+      expect(ref.startsWith("assets/renderer-")).toBe(false);
       expect(ref.startsWith("assets/codemirror-")).toBe(false);
     }
 
@@ -309,8 +327,17 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       }
     }
 
-    // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor!
+    // Verify control.html transitive graph NEVER pulls the 775 KB struktolab/editor,
+    // NEVER pulls the Blocks editor or Blocks VM (`BlocksWorkspaceView` / `runBlocksProgram`),
+    // and NEVER pulls any `@oide/stage` engine — only the slim read-only renderers (#158).
+    for (const marker of BLOCKS_EDITOR_AND_VM_MARKERS) {
+      expect(
+        allJs.some((content) => content.includes(marker)),
+        `blocks editor/VM marker "${marker}" no longer exists in the build; pick a new one`,
+      ).toBe(true);
+    }
     const controlTransitive = collectTransitiveAssetPaths("control.html");
+    let controlHasReadOnlyBlocksRenderer = false;
     for (const ref of controlTransitive) {
       const isStruktogrammEditorChunk =
         ref.startsWith("assets/struktogramm-") && !ref.startsWith("assets/struktogramm-doc-");
@@ -318,13 +345,58 @@ describe("apps/web 4-zone Vite 8 build output", () => {
         isStruktogrammEditorChunk,
         `control.html transitive graph must not pull editor chunk ${ref}`,
       ).toBe(false);
+      expect(
+        ref.startsWith("assets/blocks-") && ref.endsWith(".js"),
+        `control.html transitive graph must not pull full blocks workshop chunk ${ref}`,
+      ).toBe(false);
       if (ref.endsWith(".js")) {
         const content = readFileSync(join(DIST_DIR, ref), "utf8");
         expect(
           content,
           `control.html transitive asset ${ref} must not contain struktolab-editor`,
         ).not.toContain("struktolab-editor");
+        for (const marker of BLOCKS_EDITOR_AND_VM_MARKERS) {
+          expect(
+            content,
+            `control.html transitive asset ${ref} must not contain blocks editor/VM marker "${marker}" (#158)`,
+          ).not.toContain(marker);
+        }
+        for (const marker of STAGE_ENGINE_MARKERS) {
+          expect(
+            content,
+            `control.html transitive asset ${ref} must not contain stage engine marker "${marker}" (#158)`,
+          ).not.toContain(marker);
+        }
+        if (content.includes(BLOCKS_READONLY_RENDERER_MARKER)) {
+          controlHasReadOnlyBlocksRenderer = true;
+          expect(
+            controlRefs.includes(ref),
+            `BlocksReadOnlyRenderer chunk ${ref} must be lazy, never eagerly referenced by control.html`,
+          ).toBe(false);
+        }
       }
+    }
+    expect(
+      controlHasReadOnlyBlocksRenderer,
+      "control.html transitive lazy chunks must include the slim BlocksReadOnlyRenderer (#158)",
+    ).toBe(true);
+
+    // Verify the lazy blocks workshop chunk never bundles struktolab/renderer or struktolab/editor
+    // eagerly — the Struktogramm tab (#170) must keep StruktogrammRenderer in its own lazy chunk.
+    const blocksWorkshopChunks = readdirSync(ASSETS_DIR).filter(
+      (f) => f.startsWith("blocks-") && f.endsWith(".js"),
+    );
+    expect(blocksWorkshopChunks.length).toBeGreaterThanOrEqual(1);
+    for (const chunk of blocksWorkshopChunks) {
+      const content = readFileSync(join(ASSETS_DIR, chunk), "utf8");
+      expect(
+        content,
+        `blocks workshop chunk ${chunk} must not eagerly bundle struktolab-editor (#170)`,
+      ).not.toContain("struktolab-editor");
+      expect(
+        content,
+        `blocks workshop chunk ${chunk} must not eagerly bundle struktolab-renderer (#170)`,
+      ).not.toContain("struktolab-renderer");
     }
 
     // Verify embed.html does not eagerly preload sql or stage views
