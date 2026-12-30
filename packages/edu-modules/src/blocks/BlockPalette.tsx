@@ -1,5 +1,6 @@
 import { useMemo, useState } from "preact/hooks";
 import { TrashIcon } from "@oide/ui";
+import { MAX_PROCEDURES } from "./ast.js";
 import { BlockIcon } from "./block-icons.js";
 import type { BlockCategory } from "./block-registry.js";
 import type { PaletteItem } from "./palette-items.js";
@@ -51,6 +52,8 @@ export interface BlockPaletteProps {
   readonly onInsert: (item: PaletteItem) => void;
   /** Optional callback to open the "Neuen Block erstellen…" dialog; absent when procedures are off. */
   readonly onCreateProcedure?: (() => void) | undefined;
+  /** False when the program has reached `MAX_PROCEDURES`. */
+  readonly canCreateProcedure?: boolean;
   /** Escape: back to the program. */
   readonly onLeave: () => void;
   /** `null` while no block is dragged; the palette takes blocks back then. */
@@ -63,6 +66,7 @@ export function BlockPalette({
   items,
   onInsert,
   onCreateProcedure,
+  canCreateProcedure = true,
   onLeave,
   isOverBin,
 }: BlockPaletteProps) {
@@ -124,11 +128,18 @@ export function BlockPalette({
             type="button"
             class="oide-blocks-palette-btn oide-blocks-palette-btn--create"
             data-category="procedures"
+            disabled={!canCreateProcedure}
+            {...(!canCreateProcedure
+              ? { title: `Höchstens ${MAX_PROCEDURES} eigene Bausteine möglich.` }
+              : {})}
             onClick={onCreateProcedure}
           >
             <span class="oide-blk-plus" aria-hidden="true" />
             <span>Neuen Block erstellen…</span>
           </button>
+        ) : null}
+        {showCreateButton && !canCreateProcedure ? (
+          <p class="oide-blk-empty">Höchstens {MAX_PROCEDURES} eigene Bausteine erreicht.</p>
         ) : null}
         {visibleItems.map((item) => (
           <PaletteButton

@@ -87,6 +87,10 @@ class FakeNode {
     return this.childNodes.flatMap((node) => [node, ...node.descendants]);
   }
   focus(): void {
+    const doc = globalThis.document as { activeElement?: unknown } | undefined;
+    if (doc !== undefined && "activeElement" in doc) {
+      doc.activeElement = this;
+    }
     this.listeners.get("focus")?.({ type: "focus", currentTarget: this, target: this });
   }
   contains(node: unknown): boolean {
@@ -948,5 +952,222 @@ describe("Procedures UI (BlockTreeView, ProcedureDialog, VariablesPanel)", () =>
     )!;
     await act(() => seitenBtn.listeners.get("click")!({ type: "click" }));
     expect(chosen).toContainEqual({ kind: "param_ref", paramId: "p-num" });
+  });
+
+  it("preserves trigger focus and RestoreButton across type switches in expected='any' slots", async () => {
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    const fakeDoc = {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: null as FakeNode | null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    vi.stubGlobal("document", fakeDoc);
+
+    const scopeParams: readonly ProcedureParam[] = [
+      { id: "p-num", name: "laenge", type: "number" },
+      { id: "p-str", name: "titel", type: "string" },
+      { id: "p-bool", name: "aktiv", type: "boolean" },
+    ];
+    const allParamsById = new Map(scopeParams.map((p) => [p.id, p]));
+    const originalExpr: ExprNode = {
+      kind: "binary",
+      op: "+",
+      left: { kind: "number", value: 10 },
+      right: { kind: "number", value: 20 },
+    };
+
+    const root = new FakeNode("root");
+    let currentExpr: ExprNode = originalExpr;
+    const show = () =>
+      act(() => {
+        render(
+          h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: "Wert für x",
+              expected: "any",
+              expr: currentExpr,
+              apply: () => ({ id: "v", kind: "grid_move" as const }),
+            },
+            mode: "turtle",
+            readOnly: false,
+            availableParams: scopeParams,
+            allParamsById,
+            revision: 0,
+            onChange: (next) => {
+              currentExpr = next;
+            },
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+
+    const getTrigger = () =>
+      root.descendants.find((n) => n.attributes.has("data-slot-trigger"))!;
+    const clickButtonContaining = async (needle: string) => {
+      const btn = root.descendants.find(
+        (n) =>
+          n.localName === "button" &&
+          n.descendants.some((d) => d.localName === "#text" && String(d.data).includes(needle)),
+      )!;
+      expect(btn, `button containing "${needle}"`).toBeDefined();
+      await act(() => btn.listeners.get("click")!({ type: "click" }));
+    };
+    const openTrigger = async () => {
+      const trigger = getTrigger();
+      await act(() =>
+        trigger.listeners.get("click")!({
+          type: "click",
+          currentTarget: { select: () => {} },
+        }),
+      );
+    };
+    const expectFocusAndRestore = async (expectedLocalName: string) => {
+      const trigger = getTrigger();
+      expect(trigger.localName).toBe(expectedLocalName);
+      expect(fakeDoc.activeElement).toBe(trigger);
+      expect(root.contains(fakeDoc.activeElement)).toBe(true);
+      await openTrigger();
+      const fullText = root.descendants
+        .filter((n) => n.localName === "#text")
+        .map((n) => String(n.data))
+        .join("");
+      expect(fullText).toContain("Wieder „10 + 20“ einsetzen");
+    };
+
+    // Start in NumberSlot (!isField) -> switch to StringSlot ("")
+    await show();
+    await openTrigger();
+    await clickButtonContaining("Stattdessen einen Text eingeben");
+    await show();
+    expect(currentExpr).toEqual({ kind: "string", value: "" });
+    await expectFocusAndRestore("input");
+
+    // StringSlot -> NumberSlot (0)
+    await clickButtonContaining("Stattdessen eine Zahl eingeben");
+    await show();
+    expect(currentExpr).toEqual({ kind: "number", value: 0 });
+    expect(getTrigger().attributes.get("role")).toBe("spinbutton");
+    await expectFocusAndRestore("input");
+
+    // NumberSlot -> ConditionSlot via boolean param pill ("aktiv")
+    await clickButtonContaining("aktiv");
+    await show();
+    expect(currentExpr).toEqual({ kind: "param_ref", paramId: "p-bool" });
+    await expectFocusAndRestore("button");
+
+    // ConditionSlot -> StringSlot via string param pill ("titel")
+    await clickButtonContaining("titel");
+    await show();
+    expect(currentExpr).toEqual({ kind: "param_ref", paramId: "p-str" });
+    await expectFocusAndRestore("button");
+
+    // Restore original binary expression via RestoreButton
+    await clickButtonContaining("Wieder");
+    await show();
+    expect(currentExpr).toEqual(originalExpr);
+    expect(fakeDoc.activeElement).toBe(getTrigger());
+  });
+
+  it("disables the create-procedure button and shows a limit hint when MAX_PROCEDURES is reached", () => {
+    const root = new FakeNode("root");
+    render(
+      h(BlockPalette, {
+        id: "pal",
+        items: getPaletteItems("turtle"),
+        onInsert: () => {},
+        onCreateProcedure: () => {},
+        canCreateProcedure: false,
+        onLeave: () => {},
+        isOverBin: null,
+      }) as ComponentChild,
+      root as unknown as Element,
+    );
+    const createBtn = root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => String(d.data).includes("Neuen Block erstellen")),
+    )!;
+    expect(createBtn.attributes.has("disabled")).toBe(true);
+    const text = root.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data))
+      .join("");
+    expect(text).toContain("32");
+    expect(text).toContain("eigene Bausteine erreicht");
+  });
+
+  it("generates unique default parameter names in ProcedureDialog after removing a parameter", async () => {
+    let seq = 0;
+    const saved: Array<{ readonly name: string; readonly params: readonly ProcedureParam[] }> = [];
+    const root = new FakeNode("root");
+    render(
+      h(ProcedureDialog, {
+        mode: "params",
+        existingNames: [],
+        createParamId: () => `param-${++seq}`,
+        onCancel: () => {},
+        onSave: (result) => saved.push(result),
+      }) as ComponentChild,
+      root as unknown as Element,
+    );
+
+    const nameInput = root.descendants.find(
+      (n) => n.localName === "input" && n.attributes.get("aria-label") === "Name des Bausteins",
+    )!;
+    await act(() => {
+      nameInput.listeners.get("input")!({ currentTarget: { value: "MeinBlock" } });
+    });
+
+    const clickAddParam = async () => {
+      const addBtn = root.descendants.find(
+        (n) =>
+          n.localName === "button" &&
+          n.descendants.some((d) => String(d.data).includes("+ Parameter hinzufügen")),
+      )!;
+      await act(() => addBtn.listeners.get("click")!({ type: "click" }));
+    };
+
+    // Add wert1, wert2 -> remove wert1 -> add another -> must pick a unique name (not duplicate wert2)
+    await clickAddParam();
+    await clickAddParam();
+    const removeFirstBtn = root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.attributes.get("aria-label") === "Parameter wert1 entfernen",
+    )!;
+    await act(() => removeFirstBtn.listeners.get("click")!({ type: "click" }));
+    await clickAddParam();
+
+    // Also ensure case-insensitive uniqueness when an existing param is renamed to "WERT3"
+    const paramInputs = root.descendants.filter(
+      (n) =>
+        n.localName === "input" &&
+        (n.attributes.get("aria-label") ?? "").startsWith("Name für Parameter "),
+    );
+    expect(paramInputs).toHaveLength(2);
+    await act(() => {
+      paramInputs[1]!.listeners.get("input")!({ currentTarget: { value: "WERT1" } });
+    });
+    await clickAddParam();
+
+    const form = root.descendants.find((n) => n.localName === "form")!;
+    await act(() => {
+      form.listeners.get("submit")!({ preventDefault: () => {} });
+    });
+
+    // No duplicate error alert, saved cleanly with 3 distinct parameter names
+    const alerts = root.descendants.filter((n) => n.attributes.get("role") === "alert");
+    expect(alerts).toEqual([]);
+    expect(saved).toHaveLength(1);
+    const lowerNames = saved[0]!.params.map((p) => p.name.toLowerCase());
+    expect(new Set(lowerNames).size).toBe(3);
   });
 });

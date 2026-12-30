@@ -3,6 +3,7 @@ import {
   BlockProgramValidationError,
   MAX_DEPTH,
   MAX_NODES,
+  MAX_PROCEDURES,
   parseBlockProgram,
   serializeBlockProgram,
   validateBlockProgram,
@@ -14,6 +15,9 @@ import { ensureUniqueBlockIds } from "./operations.js";
  * Bridge between the saved file and the editor. Everything that decides whether a pupil's file
  * may be overwritten lives here, free of UI, so it can be tested directly.
  */
+
+/** User-facing German notice when the procedure cap (`MAX_PROCEDURES`) is reached. */
+export const MAX_PROCEDURES_NOTICE_DE = `Du kannst höchstens ${MAX_PROCEDURES} eigene Bausteine anlegen. Lösche zuerst einen Baustein, den du nicht mehr brauchst.`;
 
 export type OpenedBlockProgram =
   | { readonly status: "ready"; readonly doc: BlockProgramDocument }
@@ -115,11 +119,13 @@ export function prepareBlockEdit(
     return {
       status: "refused",
       reasonDe:
-        maxDepth > MAX_DEPTH
-          ? "So tief lassen sich Bausteine nicht ineinander stecken."
-          : nodeCount >= MAX_NODES
-            ? "Dein Programm ist voll. Lösche zuerst Bausteine, die du nicht mehr brauchst."
-            : "Diese Änderung ist nicht möglich. Dein Programm bleibt, wie es war.",
+        (next.procedures?.length ?? 0) > MAX_PROCEDURES
+          ? MAX_PROCEDURES_NOTICE_DE
+          : maxDepth > MAX_DEPTH
+            ? "So tief lassen sich Bausteine nicht ineinander stecken."
+            : nodeCount >= MAX_NODES
+              ? "Dein Programm ist voll. Lösche zuerst Bausteine, die du nicht mehr brauchst."
+              : "Diese Änderung ist nicht möglich. Dein Programm bleibt, wie es war.",
     };
   }
   return { status: "saved", source: serializeBlockProgram(preserved) };

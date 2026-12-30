@@ -10,7 +10,11 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
-import { hasProcedureFeatures, type ProcedureDefinition } from "./ast.js";
+import {
+  MAX_PROCEDURES,
+  hasProcedureFeatures,
+  type ProcedureDefinition,
+} from "./ast.js";
 import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
@@ -470,7 +474,10 @@ function BlocksEditor({
               onLeave={editor.leavePalette}
               isOverBin={isOverBin("palette")}
               {...(proceduresAllowed
-                ? { onCreateProcedure: () => setProcedureDialog({ kind: "create" }) }
+                ? {
+                    onCreateProcedure: () => setProcedureDialog({ kind: "create" }),
+                    canCreateProcedure: (doc.procedures?.length ?? 0) < MAX_PROCEDURES,
+                  }
                 : {})}
             />
           ) : null}

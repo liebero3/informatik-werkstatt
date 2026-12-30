@@ -74,8 +74,12 @@ export function ProcedureDialog({
     }
     const extraUsed = new Set(params.map((p) => p.id));
     const id = createParamId(extraUsed);
-    const defaultName = `wert${params.length + 1}`;
-    setParams([...params, { id, name: defaultName, type: "number" }]);
+    const usedNames = new Set(params.map((p) => p.name.trim().toLowerCase()));
+    let n = 1;
+    while (usedNames.has(`wert${n}`)) {
+      n += 1;
+    }
+    setParams([...params, { id, name: `wert${n}`, type: "number" }]);
     setErrorDe(null);
   };
 

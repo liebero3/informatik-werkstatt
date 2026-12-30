@@ -55,19 +55,27 @@ export function useSlotVisit({
   /** Tracks whether a visit is currently active, even before state flushes or across back-to-back events. */
   const activeVisitRef = useRef(false);
 
+  const hadFocusInSlot = slotRef.current?.contains(document.activeElement) === true;
+
   // The program changed under the visit: the focused part may go, but the focus stays here.
   if (state.revision !== revision) {
     activeVisitRef.current = false;
-    if (slotRef.current?.contains(document.activeElement) === true) {
+    if (hadFocusInSlot) {
       wantsFocus.current = true;
     }
   }
 
-  // After the render the slot can be another element, e.g. a field instead of an expression.
+  // After the render the slot can be another element, e.g. a field instead of an expression
+  // or a different slot kind in `expected === "any"`. If focus was inside the slot and its
+  // element was replaced, restore focus to the new trigger.
   useLayoutEffect(() => {
-    if (wantsFocus.current) {
+    const slot = slotRef.current;
+    if (
+      wantsFocus.current ||
+      (hadFocusInSlot && slot !== null && !slot.contains(document.activeElement))
+    ) {
       wantsFocus.current = false;
-      slotRef.current?.querySelector<HTMLElement>("[data-slot-trigger]")?.focus({
+      slot?.querySelector<HTMLElement>("[data-slot-trigger]")?.focus({
         preventScroll: true,
       });
     }

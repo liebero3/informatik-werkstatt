@@ -2,6 +2,7 @@ import { h, render, type ComponentChild } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  MAX_PROCEDURES,
   parseBlockProgram,
   serializeBlockProgram,
   type BlockNode,
@@ -709,11 +710,13 @@ describe("custom procedures in useBlockEditor", () => {
       "Polygon (ecken, groesse)",
     );
 
-    // Deleting removes procedure, calls, and recent item; undo restores everything
+    // Deleting removes procedure, calls, and recent item; focus returns to the active seam; undo restores everything
+    focused = [];
     await view.do((editor) => editor.deleteProcedure(createdId));
     expect(view.editor.doc.procedures).toBeUndefined();
     expect(view.editor.doc.fibers[0]!.blocks).toHaveLength(1);
     expect(view.editor.recentItems.some((i) => i.procedureId === createdId)).toBe(false);
+    expect(focused.at(-1)).toBe(".oide-blk-seam[data-active=true] button");
 
     await view.do((editor) => editor.travelHistory("undo", false));
     expect(view.editor.doc.procedures).toHaveLength(1);
@@ -845,5 +848,32 @@ describe("custom procedures in useBlockEditor", () => {
     } finally {
       pane.contains = prevContains;
     }
+  });
+
+  it("shows a visible German notice when trying to create more than MAX_PROCEDURES procedures", async () => {
+    const fullDoc: BlockProgramDocument = {
+      schema: "oide.blocks.v2",
+      mode: "turtle",
+      procedures: Array.from({ length: MAX_PROCEDURES }, (_, index) => ({
+        id: `proc-${index + 1}`,
+        name: `Block${index + 1}`,
+        params: [],
+        body: [],
+      })),
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+    };
+    const view = open(serializeBlockProgram(fullDoc));
+    await view.outside({});
+
+    let created: unknown = "unset";
+    await view.do((editor) => {
+      created = editor.createProcedure("ZuViel", []);
+    });
+
+    expect(created).toBeNull();
+    expect(view.editor.doc.procedures).toHaveLength(MAX_PROCEDURES);
+    expect(view.editor.notice).toContain(String(MAX_PROCEDURES));
+    expect(view.editor.notice).toContain("Bausteine");
+    expect(view.editor.announcement).toContain(String(MAX_PROCEDURES));
   });
 });

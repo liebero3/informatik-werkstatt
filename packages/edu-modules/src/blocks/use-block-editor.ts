@@ -1,10 +1,11 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type {
-  BlockNode,
-  BlockProgramDocument,
-  BlockProgramMode,
-  ProcedureDefinition,
-  ProcedureParam,
+import {
+  MAX_PROCEDURES,
+  type BlockNode,
+  type BlockProgramDocument,
+  type BlockProgramMode,
+  type ProcedureDefinition,
+  type ProcedureParam,
 } from "./ast.js";
 import type { BlockAction } from "./BlockActionBar.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
@@ -32,7 +33,7 @@ import {
   wrapRange,
 } from "./operations.js";
 import { getPaletteItems, type PaletteItem } from "./palette-items.js";
-import { openBlockProgram, prepareBlockEdit } from "./program-source.js";
+import { MAX_PROCEDURES_NOTICE_DE, openBlockProgram, prepareBlockEdit } from "./program-source.js";
 import {
   findBlockPath,
   flattenBlockIds,
@@ -535,6 +536,11 @@ export function useBlockEditor({
 
   const createProcedure = useCallback(
     (name: string, params: readonly ProcedureParam[]): ProcedureDefinition | null => {
+      if ((doc.procedures?.length ?? 0) >= MAX_PROCEDURES) {
+        setNotice(MAX_PROCEDURES_NOTICE_DE);
+        setAnnouncement(MAX_PROCEDURES_NOTICE_DE);
+        return null;
+      }
       const definition = createProcedureDefinition(doc, name, params);
       if (definition === null) {
         return null;
@@ -580,12 +586,14 @@ export function useBlockEditor({
       }
       setSelectedBlockId(null);
       setMark(getFiberEndPoint(nextDoc.fibers[0]!));
+      requestFocus(`${ACTIVE_SEAM} button`);
       const textDe = `Baustein „${proc.name}“ gelöscht.`;
       setDeletedTextDe(textDe);
       setAnnouncement(textDe);
+      scrollIntoView(ACTIVE_SEAM);
       return true;
     },
-    [commit, doc],
+    [commit, doc, requestFocus, scrollIntoView],
   );
 
   /** Leaves the choice of blocks without a new bracket. */

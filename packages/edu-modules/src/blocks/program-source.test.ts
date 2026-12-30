@@ -5,6 +5,7 @@ import {
   BLOCKS_SCHEMA_VERSION_V2,
   MAX_DEPTH,
   MAX_NODES,
+  MAX_PROCEDURES,
   parseBlockProgram,
   serializeBlockProgram,
   setBlocksOptOut,
@@ -240,6 +241,24 @@ describe("prepareBlockEdit", () => {
     }
     expect(refused).toContain("tief");
     expect(openBlockProgram(serializeBlockProgram(deep)).status).toBe("ready");
+  });
+
+  it("refuses programs exceeding MAX_PROCEDURES with a clear German message", () => {
+    const tooManyProcs: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      procedures: Array.from({ length: MAX_PROCEDURES + 1 }, (_, i) => ({
+        id: `proc-${i + 1}`,
+        name: `Block${i + 1}`,
+        params: [],
+        body: [],
+      })),
+    };
+    expect(prepareBlockEdit(opened, tooManyProcs)).toMatchObject({
+      status: "refused",
+      reasonDe: expect.stringContaining(String(MAX_PROCEDURES)) as string,
+    });
   });
 
   it("keeps the beamer opt-out on every edit, even when a template is loaded", () => {

@@ -15,16 +15,15 @@ import { SlotPopover } from "./SlotPopover.js";
 import { useSlotVisit } from "./use-slot-visit.js";
 
 type SlotPart = Extract<BlockPart, { readonly type: "slot" }>;
+type SlotVisitHandle = ReturnType<typeof useSlotVisit>;
 
 interface EditableSlotProps {
   readonly slot: SlotPart;
+  readonly visit: SlotVisitHandle;
   /** Set if the value does not fit: id of the text that explains it. */
   readonly hintId: string | undefined;
-  readonly revision: number;
   readonly matchingParams: readonly ProcedureParam[];
   readonly allParamsById: ReadonlyMap<string, ProcedureParam> | undefined;
-  readonly onChange: (expr: ExprNode) => void;
-  readonly onLeft: (() => void) | undefined;
 }
 
 /** Hexagon = yes/no question, pill = every other value. */
@@ -153,9 +152,11 @@ function NumberPad({
   );
 }
 
-const isNumberOrParam = (matchingParams: readonly ProcedureParam[]) => (expr: ExprNode): boolean =>
-  expr.kind === "number" ||
-  (expr.kind === "param_ref" && matchingParams.some((p) => p.id === expr.paramId));
+/** "6,5" times is no number when `whole` is true. Saving 6 would show one number and use another. */
+function parseSlotNumber(text: string, whole: boolean): number | null {
+  const typed = parseNumberDe(text);
+  return typed !== null && whole && !Number.isInteger(typed) ? null : typed;
+}
 
 /**
  * Shows exactly what is typed until the slot is left. Saving waits while the text is no number or
@@ -163,12 +164,10 @@ const isNumberOrParam = (matchingParams: readonly ProcedureParam[]) => (expr: Ex
  */
 function NumberSlot({
   slot,
+  visit,
   hintId,
-  revision,
   matchingParams,
   allParamsById,
-  onChange,
-  onLeft,
 }: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const { min, whole = false, turn } = slot.number ?? {};
@@ -176,26 +175,7 @@ function NumberSlot({
   const helpId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const value = expr.kind === "number" ? expr.value : null;
-  /** "6,5" times is no number here. Saving 6 would show one number and use another. */
-  const parse = (text: string): number | null => {
-    const typed = parseNumberDe(text);
-    return typed !== null && whole && !Number.isInteger(typed) ? null : typed;
-  };
-  const visit = useSlotVisit({
-    expr,
-    revision,
-    isRightKind: hintId === undefined,
-    isSimple: isNumberOrParam(matchingParams),
-    isSaved: (text) => value !== null && parse(text) === value,
-    complete: (text) => {
-      const typed = parse(text);
-      return typed !== null && min !== undefined && typed < min && min !== value
-        ? { kind: "number", value: min }
-        : null;
-    },
-    onChange,
-    onLeft,
-  });
+  const parse = (text: string) => parseSlotNumber(text, whole);
   /** An empty draft over an expression asks for a number; the expression stays until there is one. */
   const { draft } = visit;
 
@@ -225,7 +205,7 @@ function NumberSlot({
   const shown = draft ?? (value === null ? "" : formatNumberDe(value));
   const selectedParamId = expr.kind === "param_ref" ? expr.paramId : null;
   return (
-    <span {...visit.slotProps}>
+    <>
       {isField ? (
         <input
           ref={inputRef}
@@ -375,56 +355,26 @@ function NumberSlot({
           )}
         </SlotPopover>
       ) : null}
-    </span>
+    </>
   );
 }
 
 /** Text slot with parameter pill support when editing inside a parameterized procedure. */
 function StringSlot({
   slot,
+  visit,
   hintId,
-  revision,
   matchingParams,
   allParamsById,
-  onChange,
-  onLeft,
 }: EditableSlotProps) {
   const { expr, labelDe } = slot;
   const isLiteral = expr.kind === "string";
   const selectedParamId = expr.kind === "param_ref" ? expr.paramId : null;
-  const visit = useSlotVisit({
-    expr,
-    revision,
-    isRightKind: hintId === undefined,
-    isSimple: (candidate) =>
-      candidate.kind === "string" ||
-      (candidate.kind === "param_ref" && matchingParams.some((p) => p.id === candidate.paramId)),
-    onChange,
-    onLeft,
-  });
-
-  // When no parameters are in scope, no type switch is offered, and nothing can be restored, keep a bare inline input.
-  if (
-    isLiteral &&
-    matchingParams.length === 0 &&
-    visit.restorable === null &&
-    slot.expected !== "any"
-  ) {
-    return (
-      <input
-        type="text"
-        class="oide-blk-field oide-blk-field--text"
-        aria-label={labelDe}
-        maxLength={512}
-        value={expr.value}
-        onInput={(e) => onChange({ kind: "string", value: e.currentTarget.value })}
-        onBlur={onLeft}
-      />
-    );
-  }
+  const canOpenPopover =
+    !isLiteral || matchingParams.length > 0 || visit.restorable !== null || slot.expected === "any";
 
   return (
-    <span {...visit.slotProps}>
+    <>
       {isLiteral ? (
         <input
           data-slot-trigger
@@ -439,12 +389,12 @@ function StringSlot({
             visit.change({ kind: "string", value: e.currentTarget.value });
           }}
           onClick={() => {
-            if (!visit.isOpen) {
+            if (canOpenPopover && !visit.isOpen) {
               visit.open();
             }
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (canOpenPopover && e.key === "Enter") {
               e.preventDefault();
               if (visit.isOpen) {
                 visit.close();
@@ -468,7 +418,7 @@ function StringSlot({
           <ExprText expr={expr} shape="pill" allParamsById={allParamsById} isTrigger />
         </button>
       )}
-      {visit.isOpen ? (
+      {visit.isOpen && canOpenPopover ? (
         <SlotPopover labelDe={labelDe} slotRef={visit.slotRef}>
           <p class="oide-blk-popover-title">
             {labelDe}: <strong>{formatExprDe(expr, allParamsById)}</strong>
@@ -504,7 +454,7 @@ function StringSlot({
           />
         </SlotPopover>
       ) : null}
-    </span>
+    </>
   );
 }
 
@@ -548,38 +498,20 @@ function isSameCondition(a: ExprNode, b: ExprNode): boolean {
 
 function ConditionSlot({
   slot,
+  visit,
   hintId,
-  mode,
-  revision,
+  conditions,
   matchingParams,
   allParamsById,
-  onChange,
-  onLeft,
-}: EditableSlotProps & { readonly mode: BlockProgramMode }) {
+}: EditableSlotProps & { readonly conditions: readonly ExprNode[] }) {
   const { expr, labelDe } = slot;
   const { isNegated, question } = splitNegation(expr);
-  // Only boolean parameters are valid conditions; non-boolean params in `expected === "any"` are
-  // offered separately so they can never be negated into an invalid condition.
-  const booleanParams = matchingParams.filter((param) => param.type === "boolean");
+  // Non-boolean params in `expected === "any"` are offered separately so they are never negated.
   const otherParams =
     slot.expected === "any" ? matchingParams.filter((param) => param.type !== "boolean") : [];
-  const conditions: readonly ExprNode[] = [
-    ...booleanParams.map((param): ExprNode => ({ kind: "param_ref", paramId: param.id })),
-    ...getConditions(mode),
-  ];
-  const findCondition = (wanted: ExprNode) =>
-    conditions.findIndex((condition) => isSameCondition(condition, wanted));
-  const current = findCondition(question);
-  const visit = useSlotVisit({
-    expr,
-    revision,
-    isRightKind: hintId === undefined,
-    isSimple: (candidate) => findCondition(splitNegation(candidate).question) >= 0,
-    onChange,
-    onLeft,
-  });
+  const current = conditions.findIndex((condition) => isSameCondition(condition, question));
   return (
-    <span {...visit.slotProps}>
+    <>
       <button
         type="button"
         data-slot-trigger
@@ -657,7 +589,7 @@ function ConditionSlot({
           />
         </SlotPopover>
       ) : null}
-    </span>
+    </>
   );
 }
 
@@ -706,26 +638,75 @@ export function ExprSlot({
   const isText =
     expected === "string" ||
     (expected === "any" && (expr.kind === "string" || exprType === "string"));
+  const isNumber = !isCondition && !isText;
   const matchingParams = availableParams.filter(
     (param) => expected === "any" || param.type === expected,
   );
-  const editable: EditableSlotProps = {
-    slot,
-    hintId,
+  const booleanParams = matchingParams.filter((param) => param.type === "boolean");
+  const conditions: readonly ExprNode[] = [
+    ...booleanParams.map((param): ExprNode => ({ kind: "param_ref", paramId: param.id })),
+    ...getConditions(mode),
+  ];
+  const isSimpleCondition = (candidate: ExprNode): boolean =>
+    conditions.some((condition) => isSameCondition(condition, splitNegation(candidate).question));
+  const isMatchingParamRef = (candidate: ExprNode): boolean =>
+    candidate.kind === "param_ref" && matchingParams.some((p) => p.id === candidate.paramId);
+
+  const { min, whole = false } = slot.number ?? {};
+  const numValue = expr.kind === "number" ? expr.value : null;
+
+  // Shared across ConditionSlot / StringSlot / NumberSlot so type switches in `expected === "any"`
+  // keep `slotRef`, focus restoration on `[data-slot-trigger]`, and `restorable` intact.
+  const visit = useSlotVisit({
+    expr,
     revision,
-    matchingParams,
-    allParamsById: paramLookup,
+    isRightKind: hintId === undefined,
+    isSimple: (candidate) => {
+      if (expected === "boolean") return isSimpleCondition(candidate);
+      if (expected === "string") return candidate.kind === "string" || isMatchingParamRef(candidate);
+      if (expected === "number") return candidate.kind === "number" || isMatchingParamRef(candidate);
+      return (
+        candidate.kind === "number" ||
+        candidate.kind === "string" ||
+        isMatchingParamRef(candidate) ||
+        isSimpleCondition(candidate)
+      );
+    },
+    ...(isNumber
+      ? {
+          isSaved: (text: string) => numValue !== null && parseSlotNumber(text, whole) === numValue,
+          complete: (text: string) => {
+            const typed = parseSlotNumber(text, whole);
+            return typed !== null && min !== undefined && typed < min && min !== numValue
+              ? { kind: "number" as const, value: min }
+              : null;
+          },
+        }
+      : {}),
     onChange,
     onLeft,
+  });
+
+  const editable: EditableSlotProps = {
+    slot,
+    visit,
+    hintId,
+    matchingParams,
+    allParamsById: paramLookup,
   };
+
   return (
     <>
-      {!readOnly && isCondition ? (
-        <ConditionSlot {...editable} mode={mode} />
-      ) : !readOnly && isText ? (
-        <StringSlot {...editable} />
-      ) : !readOnly && (expr.kind === "number" || expected !== "string") ? (
-        <NumberSlot {...editable} />
+      {!readOnly && (isCondition || isText || isNumber) ? (
+        <span {...visit.slotProps}>
+          {isCondition ? (
+            <ConditionSlot {...editable} conditions={conditions} />
+          ) : isText ? (
+            <StringSlot {...editable} />
+          ) : (
+            <NumberSlot {...editable} />
+          )}
+        </span>
       ) : (
         <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} allParamsById={paramLookup} />
       )}
