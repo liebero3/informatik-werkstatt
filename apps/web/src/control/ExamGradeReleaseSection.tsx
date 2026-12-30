@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { OIDE_API_PREFIX } from "@oide/contracts";
+import { OIDE_API_PREFIX, type ExamLifecycleState } from "@oide/contracts";
 import {
   EMPTY_EXAM_LTI_SUMMARY,
   describeAttemptGradeStatusDe,
@@ -9,6 +9,7 @@ import {
   isAttemptGradable,
   parseExamScoreInputs,
   reconcileScoreDrafts,
+  resolveEffectiveExamState,
   type ExamAttemptDetail,
   type ExamDetailResponse,
   type GradeStatusTone,
@@ -17,6 +18,12 @@ import {
 
 export interface ExamGradeReleaseSectionProps {
   readonly examId: string;
+  /** Current lifecycle state from the parent; transitions reload details without losing drafts. */
+  readonly examState?: ExamLifecycleState;
+  /** Optional preloaded detail owned by the parent (avoids duplicate GET /exams/:examId). */
+  readonly externalDetail?: ExamDetailResponse;
+  /** Optional parent reload hook used alongside `externalDetail`. */
+  readonly onRefreshDetail?: () => Promise<void>;
   readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
   readonly onNotice: (msg: string | null) => void;
   readonly onError: (msg: string | null) => void;
@@ -56,19 +63,27 @@ function badgeStyleForTone(tone: GradeStatusTone): Record<string, string> | unde
  */
 export function ExamGradeReleaseSection({
   examId,
+  examState,
+  externalDetail,
+  onRefreshDetail,
   apiFetch,
   onNotice,
   onError,
   onChanged,
 }: ExamGradeReleaseSectionProps) {
-  const [detail, setDetail] = useState<ExamDetailResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loadedDetail, setLoadedDetail] = useState<ExamDetailResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(externalDetail === undefined);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Readonly<Record<string, ScoreDraft>>>({});
   const defaultMaxPointsRef = useRef<string>("20");
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const onRefreshDetailRef = useRef(onRefreshDetail);
+  onRefreshDetailRef.current = onRefreshDetail;
+  const pendingRefreshIdsRef = useRef<ReadonlySet<string> | undefined>(undefined);
   const loadSeqRef = useRef<number>(0);
+  const isExternallyControlled = externalDetail !== undefined;
+  const detail = externalDetail ?? loadedDetail;
 
   const loadDetail = useCallback(
     async (refreshAttemptIds?: ReadonlySet<string>) => {
@@ -90,7 +105,7 @@ export function ExamGradeReleaseSection({
         if (seq !== loadSeqRef.current) {
           return;
         }
-        setDetail(next);
+        setLoadedDetail(next);
         setDrafts((prev) =>
           reconcileScoreDrafts(
             prev,
@@ -116,15 +131,47 @@ export function ExamGradeReleaseSection({
     [apiFetch, examId],
   );
 
+  const refreshDetail = useCallback(
+    async (refreshAttemptIds?: ReadonlySet<string>) => {
+      if (onRefreshDetailRef.current !== undefined) {
+        pendingRefreshIdsRef.current = refreshAttemptIds;
+        await onRefreshDetailRef.current();
+        return;
+      }
+      await loadDetail(refreshAttemptIds);
+    },
+    [loadDetail],
+  );
+
   useEffect(() => {
     defaultMaxPointsRef.current = "20";
     setDrafts({});
-    setDetail(null);
+    setLoadedDetail(null);
   }, [examId]);
 
   useEffect(() => {
+    if (externalDetail === undefined) {
+      return;
+    }
+    const refreshIds = pendingRefreshIdsRef.current;
+    pendingRefreshIdsRef.current = undefined;
+    setLoading(false);
+    setDrafts((prev) =>
+      reconcileScoreDrafts(
+        prev,
+        externalDetail.attempts,
+        defaultMaxPointsRef.current,
+        refreshIds,
+      ),
+    );
+  }, [externalDetail]);
+
+  useEffect(() => {
+    if (isExternallyControlled) {
+      return;
+    }
     void loadDetail();
-  }, [loadDetail]);
+  }, [examState, isExternallyControlled, loadDetail]);
 
   const updateDraft = (
     attempt: ExamAttemptDetail,
@@ -177,7 +224,7 @@ export function ExamGradeReleaseSection({
         );
       }
       defaultMaxPointsRef.current = String(parsed.pointsMax);
-      await loadDetail(new Set([attempt.attemptId]));
+      await refreshDetail(new Set([attempt.attemptId]));
       onChanged?.();
       onNotice(
         `Bewertung für ${attempt.displayName} gespeichert (${formatExamScoreDe(parsed.points, parsed.pointsMax)}). Punkte werden erst nach Freigabe übermittelt.`,
@@ -233,7 +280,7 @@ export function ExamGradeReleaseSection({
         releasedAttemptIds: string[];
         enqueuedCount: number;
       };
-      await loadDetail();
+      await refreshDetail();
       onChanged?.();
       if (data.releasedAttemptIds.length === 0) {
         onNotice("Keine neuen bewerteten Abgaben zur Freigabe vorhanden.");
@@ -272,7 +319,7 @@ export function ExamGradeReleaseSection({
           errBody.message ?? `Erneutes Senden fehlgeschlagen (HTTP ${res.status})`,
         );
       }
-      await loadDetail();
+      await refreshDetail();
       onChanged?.();
       onNotice("Übertragung an Moodle erneut angestoßen.");
     } catch (err: unknown) {
@@ -377,7 +424,7 @@ export function ExamGradeReleaseSection({
             type="button"
             class="oide-btn"
             disabled={loading || busyKey !== null}
-            onClick={() => void loadDetail()}
+            onClick={() => void refreshDetail()}
           >
             Status aktualisieren
           </button>
@@ -392,8 +439,12 @@ export function ExamGradeReleaseSection({
         <div class="oide-ctrl-list">
           {detail.attempts.map((attempt) => {
             const statusView = describeAttemptGradeStatusDe(attempt);
+            const effectiveExamState = resolveEffectiveExamState(
+              detail.state,
+              examState,
+            );
             const gradable =
-              canManage && isAttemptGradable(attempt.state, detail.state);
+              canManage && isAttemptGradable(attempt.state, effectiveExamState);
             const draft =
               drafts[attempt.attemptId] ??
               initialScoreDraftForAttempt(attempt, defaultMaxPointsRef.current);

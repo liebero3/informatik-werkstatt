@@ -34,8 +34,8 @@ import {
 } from "../exams/archive-builder.js";
 import {
   countOutboxStatuses,
-  listExamOutboxEntries,
   purgeUnsentAttemptOutboxEntries,
+  purgeUnsentExamOutboxEntries,
   readLatestOutboxByAttempt,
   releaseExamAttemptGrades,
   resolveAttemptLmsPassback,
@@ -131,6 +131,7 @@ const ReleaseExamGradesRequestSchema = Type.Object(
   {
     attemptIds: Type.Optional(
       Type.Array(Type.String({ minLength: 1, maxLength: 32 }), {
+        minItems: 1,
         maxItems: 500,
       }),
     ),
@@ -2086,56 +2087,6 @@ export function registerExamRoutes(
     },
   );
 
-  // GET /api/v2/exams/:examId/grades/outbox — Inspect LMS grade delivery queue & failure reasons.
-  app.get(
-    `${OIDE_API_PREFIX}/exams/:examId/grades/outbox`,
-    {
-      config: {
-        policy: {
-          zones: ["ide", "control"],
-          auth: "user",
-        },
-      },
-    },
-    async (request, reply) => {
-      const params = request.params as { examId: string };
-      const examId = parsePositiveIntId(params.examId);
-      if (examId === null) {
-        return reply.code(400).send({
-          code: "invalid_exam_id",
-          message: "Invalid examId",
-        });
-      }
-
-      const exam = dbManager.read((db) => {
-        return db
-          .prepare("SELECT * FROM exams WHERE id = ?")
-          .get(examId) as unknown as ExamRow | undefined;
-      });
-      if (exam === undefined) {
-        return reply.code(404).send({
-          code: "exam_not_found",
-          message: "Exam not found",
-        });
-      }
-
-      const principal = request.authContext!.principal;
-      if (!canManageCourse(dbManager, principal, exam.course_id, exam.school_id)) {
-        return reply.code(403).send({
-          code: "forbidden",
-          message: "Not authorized to inspect grade passback outbox for this exam",
-        });
-      }
-
-      const outbox = listExamOutboxEntries(dbManager, examId);
-      return reply.code(200).send({
-        examId: String(examId),
-        summary: outbox.summary,
-        items: outbox.items,
-      });
-    },
-  );
-
   // POST /api/v2/exams/:examId/grades/outbox/:outboxId/retry — Requeue one failed outbox item.
   app.post(
     `${OIDE_API_PREFIX}/exams/:examId/grades/outbox/:outboxId/retry`,
@@ -2647,6 +2598,7 @@ export function registerExamRoutes(
 
       try {
         dbManager.writeTx((db) => {
+          purgeUnsentExamOutboxEntries(db, examId);
           db.prepare("DELETE FROM exams WHERE id = ?").run(examId);
         }, "exams:delete");
       } catch (err: unknown) {

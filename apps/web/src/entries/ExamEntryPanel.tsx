@@ -391,10 +391,12 @@ export function ExamEntryPanel({
 
         <ExamGradeReleaseSection
           examId={exam.id}
+          examState={exam.state}
+          externalDetail={exam}
+          onRefreshDetail={loadExam}
           apiFetch={apiFetch}
           onNotice={setStaffNotice}
           onError={setStaffError}
-          onChanged={() => void loadExam()}
         />
       </section>
     );

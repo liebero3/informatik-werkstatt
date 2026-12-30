@@ -96,6 +96,7 @@ import type {
   MissingExamPanelProps,
 } from "./ExamEntryPanel.js";
 import {
+  flushAndSubmitExam,
   parseMissingExamLink,
   type MissingExamLink,
 } from "./exam-entry-helpers.js";
@@ -2519,16 +2520,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setExamSubmitBusy(true);
     setExamSubmitError(null);
     try {
-      await saveEngine.flushAll(ws.id).catch(() => {});
-      const res = await apiFetch(
-        `${OIDE_API_PREFIX}/exams/${encodeURIComponent(effectiveActiveExamId)}/submit`,
-        { method: "POST" },
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(
-          body.message ?? `Abgabe fehlgeschlagen (HTTP ${res.status}).`,
-        );
+      const submitted = await flushAndSubmitExam({
+        examId: effectiveActiveExamId,
+        workspaceId: ws.id,
+        flushAll: (workspaceId) => saveEngine.flushAll(workspaceId),
+        apiFetch,
+        apiPrefix: OIDE_API_PREFIX,
+      });
+      if (!submitted.ok) {
+        setExamSubmitError(submitted.errorDe);
+        return;
       }
       setActiveWorkspace((prev) =>
         prev !== null && prev.id === ws.id ? { ...prev, frozen: true } : prev,
@@ -2538,10 +2539,6 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setActiveExamId(null);
       await authClient.refreshMe().catch(() => {});
       showRoute({ kind: "exam", examId: submittedExamId, mode: "entry" }, "replace");
-    } catch (err: unknown) {
-      setExamSubmitError(
-        err instanceof Error ? err.message : "Prüfung konnte nicht abgegeben werden.",
-      );
     } finally {
       setExamSubmitBusy(false);
     }

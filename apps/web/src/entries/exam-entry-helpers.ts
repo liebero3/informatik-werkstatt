@@ -124,3 +124,77 @@ export function resolveLearnerExamEntryView(
   }
   return "ended_without_attempt";
 }
+
+export interface ExamFlushSummary {
+  readonly ok: boolean;
+  readonly failedFileIds: readonly string[];
+  readonly conflictFileIds: readonly string[];
+  readonly frozenFileIds: readonly string[];
+}
+
+export type SubmitExamResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly errorDe: string };
+
+/**
+ * Flushes all unsaved edits in the active exam workspace BEFORE issuing `POST /exams/:id/submit`.
+ * Because submission permanently freezes the workspace on the server, any save failure, conflict,
+ * or thrown error MUST abort submission and MUST NOT call `/submit`.
+ */
+export async function flushAndSubmitExam(params: {
+  readonly examId: string;
+  readonly workspaceId: string;
+  readonly flushAll: (workspaceId: string) => Promise<ExamFlushSummary>;
+  readonly apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  readonly apiPrefix: string;
+}): Promise<SubmitExamResult> {
+  let flush: ExamFlushSummary;
+  try {
+    flush = await params.flushAll(params.workspaceId);
+  } catch {
+    return {
+      ok: false,
+      errorDe:
+        "Deine letzten Änderungen konnten nicht gespeichert werden. Die Prüfung wurde noch nicht abgegeben — bitte prüfe deine Verbindung und versuche es erneut.",
+    };
+  }
+
+  if (flush.conflictFileIds.length > 0) {
+    return {
+      ok: false,
+      errorDe:
+        "Mindestens eine Datei hat einen Speicherkonflikt. Die Prüfung wurde noch nicht abgegeben — bitte löse den Konflikt zuerst.",
+    };
+  }
+
+  if (flush.failedFileIds.length > 0) {
+    return {
+      ok: false,
+      errorDe:
+        "Deine letzten Änderungen konnten noch nicht gespeichert werden. Die Prüfung wurde noch nicht abgegeben — bitte prüfe deine Verbindung und versuche es erneut.",
+    };
+  }
+
+  try {
+    const res = await params.apiFetch(
+      `${params.apiPrefix}/exams/${encodeURIComponent(params.examId)}/submit`,
+      { method: "POST" },
+    );
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      return {
+        ok: false,
+        errorDe: body.message ?? `Abgabe fehlgeschlagen (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      errorDe:
+        err instanceof Error
+          ? err.message
+          : "Prüfung konnte nicht abgegeben werden.",
+    };
+  }
+}

@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
+  flushAndSubmitExam,
   parseMissingExamLink,
   resolveLearnerExamEntryView,
 } from "./exam-entry-helpers.js";
@@ -78,5 +79,78 @@ describe("exam-entry-helpers", () => {
     expect(resolveLearnerExamEntryView("closed", undefined)).toBe(
       "ended_without_attempt",
     );
+  });
+
+  it("aborts exam submission without calling POST /submit when flushAll reports failed files, conflicts, or throws", async () => {
+    const apiFetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+
+    const failed = await flushAndSubmitExam({
+      examId: "12",
+      workspaceId: "99",
+      flushAll: async () => ({
+        ok: false,
+        failedFileIds: ["file-1"],
+        conflictFileIds: [],
+        frozenFileIds: [],
+      }),
+      apiFetch,
+      apiPrefix: "/api/v2",
+    });
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) {
+      expect(failed.errorDe).toContain("noch nicht abgegeben");
+    }
+    expect(apiFetch).not.toHaveBeenCalled();
+
+    const conflict = await flushAndSubmitExam({
+      examId: "12",
+      workspaceId: "99",
+      flushAll: async () => ({
+        ok: false,
+        failedFileIds: [],
+        conflictFileIds: ["file-2"],
+        frozenFileIds: [],
+      }),
+      apiFetch,
+      apiPrefix: "/api/v2",
+    });
+    expect(conflict.ok).toBe(false);
+    if (!conflict.ok) {
+      expect(conflict.errorDe).toContain("Speicherkonflikt");
+    }
+    expect(apiFetch).not.toHaveBeenCalled();
+
+    const thrown = await flushAndSubmitExam({
+      examId: "12",
+      workspaceId: "99",
+      flushAll: async () => {
+        throw new Error("network offline");
+      },
+      apiFetch,
+      apiPrefix: "/api/v2",
+    });
+    expect(thrown.ok).toBe(false);
+    if (!thrown.ok) {
+      expect(thrown.errorDe).toContain("noch nicht abgegeben");
+    }
+    expect(apiFetch).not.toHaveBeenCalled();
+
+    const ok = await flushAndSubmitExam({
+      examId: "12",
+      workspaceId: "99",
+      flushAll: async () => ({
+        ok: true,
+        failedFileIds: [],
+        conflictFileIds: [],
+        frozenFileIds: [],
+      }),
+      apiFetch,
+      apiPrefix: "/api/v2",
+    });
+    expect(ok).toEqual({ ok: true });
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(apiFetch).toHaveBeenCalledWith("/api/v2/exams/12/submit", {
+      method: "POST",
+    });
   });
 });

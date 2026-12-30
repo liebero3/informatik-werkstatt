@@ -75,33 +75,6 @@ export interface AttemptLatestOutboxSummary {
   readonly createdAt: string;
 }
 
-export interface ExamOutboxListItem {
-  readonly outboxId: string;
-  readonly attemptId: string | null;
-  readonly userId: string;
-  readonly username: string;
-  readonly displayName: string;
-  readonly protocol: "lti11_outcomes" | "lti13_ags" | "unknown";
-  readonly platformName: string;
-  readonly scoreGiven: number | null;
-  readonly scoreMaximum: number | null;
-  readonly status: OutboxStatus;
-  readonly attempts: number;
-  readonly nextRetryAt: string;
-  readonly lastError: string | null;
-  readonly sentAt: string | null;
-  readonly createdAt: string;
-}
-
-export interface ExamOutboxSummaryCounts {
-  readonly total: number;
-  readonly pending: number;
-  readonly sending: number;
-  readonly sent: number;
-  readonly failedRetryable: number;
-  readonly failedPermanent: number;
-}
-
 export interface ReleaseExamGradesResult {
   readonly releasedAttemptIds: readonly string[];
   readonly enqueuedCount: number;
@@ -232,6 +205,23 @@ export function purgeUnsentAttemptOutboxEntries(
       WHERE exam_attempt_id = ?
         AND status IN ('pending', 'failed_retryable', 'failed_permanent')`,
   ).run(attemptId);
+}
+
+/**
+ * Deletes all unsent outbox rows (`pending`, `failed_retryable`, `failed_permanent`)
+ * belonging to attempts of an exam before the exam itself is deleted.
+ */
+export function purgeUnsentExamOutboxEntries(
+  db: DatabaseSync,
+  examId: number,
+): void {
+  db.prepare(
+    `DELETE FROM lms_grade_outbox
+      WHERE exam_attempt_id IN (
+        SELECT id FROM exam_attempts WHERE exam_id = ?
+      )
+        AND status IN ('pending', 'failed_retryable', 'failed_permanent')`,
+  ).run(examId);
 }
 
 export interface OutboxStatusCounts {
@@ -504,6 +494,17 @@ export function releaseExamAttemptGrades(
     readonly nowIso?: string;
   },
 ): ReleaseExamGradesResult {
+  // Explicit empty attemptIds must fail closed (release nothing), never fall through to release all.
+  if (options.attemptIds !== undefined && options.attemptIds.length === 0) {
+    return {
+      releasedAttemptIds: [],
+      enqueuedCount: 0,
+      alreadyEnqueuedCount: 0,
+      skippedUngradedCount: 0,
+      notGradedAttemptIds: [],
+    };
+  }
+
   const nowIso = options.nowIso ?? new Date().toISOString();
 
   return dbManager.writeTx((db) => {
@@ -729,98 +730,6 @@ function parseOutboxPayload(raw: string): LmsGradeOutboxPayload | null {
   } catch {
     return null;
   }
-}
-
-export function listExamOutboxEntries(
-  dbManager: DatabaseManager,
-  examId: number,
-): {
-  readonly items: readonly ExamOutboxListItem[];
-  readonly summary: ExamOutboxSummaryCounts;
-} {
-  return dbManager.read((db) => {
-    const rows = db
-      .prepare(
-        `SELECT o.id, o.exam_attempt_id, o.user_id, o.payload_json, o.status,
-                o.attempts, o.next_retry_at, o.last_error, o.sent_at, o.created_at,
-                u.username, u.display_name,
-                dp.name AS platform_name
-           FROM lms_grade_outbox o
-           JOIN exam_attempts ea ON ea.id = o.exam_attempt_id
-           JOIN users u ON u.id = o.user_id
-           JOIN dock_bindings dbind ON dbind.id = o.binding_id
-           JOIN dock_platforms dp ON dp.id = dbind.platform_id
-          WHERE ea.exam_id = ?
-          ORDER BY o.id DESC`,
-      )
-      .all(examId) as Array<{
-      id: number;
-      exam_attempt_id: number | null;
-      user_id: number;
-      payload_json: string;
-      status: OutboxStatus;
-      attempts: number;
-      next_retry_at: string;
-      last_error: string | null;
-      sent_at: string | null;
-      created_at: string;
-      username: string;
-      display_name: string;
-      platform_name: string;
-    }>;
-
-    const summary = {
-      total: rows.length,
-      pending: 0,
-      sending: 0,
-      sent: 0,
-      failedRetryable: 0,
-      failedPermanent: 0,
-    };
-
-    const items: ExamOutboxListItem[] = rows.map((row) => {
-      switch (row.status) {
-        case "pending":
-          summary.pending += 1;
-          break;
-        case "sending":
-          summary.sending += 1;
-          break;
-        case "sent":
-          summary.sent += 1;
-          break;
-        case "failed_retryable":
-          summary.failedRetryable += 1;
-          break;
-        case "failed_permanent":
-          summary.failedPermanent += 1;
-          break;
-      }
-
-      const payload = parseOutboxPayload(row.payload_json);
-      return {
-        outboxId: String(row.id),
-        attemptId:
-          row.exam_attempt_id !== null ? String(row.exam_attempt_id) : null,
-        userId: String(row.user_id),
-        username: row.username,
-        displayName:
-          row.display_name.length > 0 ? row.display_name : row.username,
-        protocol: payload?.protocol ?? "unknown",
-        platformName: row.platform_name,
-        scoreGiven: payload?.scoreGiven ?? null,
-        scoreMaximum: payload?.scoreMaximum ?? null,
-        status: row.status,
-        attempts: row.attempts,
-        nextRetryAt: row.next_retry_at,
-        lastError: row.last_error,
-        sentAt: row.sent_at,
-        createdAt: row.created_at,
-      };
-    });
-
-    return { items, summary };
-  });
 }
 
 export type RetryOutboxResult =
@@ -1144,6 +1053,15 @@ export class LmsGradeOutboxWorker {
 
       const claimed: ClaimedOutboxRow[] = [];
       for (const row of due) {
+        if (
+          row.exam_attempt_id === null &&
+          row.idempotency_key.startsWith("exam-grade:")
+        ) {
+          // Orphaned exam grade row after exam/attempt deletion (`ON DELETE SET NULL`):
+          // purge instead of delivering a deleted exam's grade to the LMS.
+          db.prepare("DELETE FROM lms_grade_outbox WHERE id = ?").run(row.id);
+          continue;
+        }
         if (row.exam_attempt_id !== null) {
           const isCurrentReleasedGeneration =
             row.attempt_exam_id !== null &&

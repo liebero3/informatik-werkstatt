@@ -269,6 +269,18 @@ export function isAttemptGradable(
   );
 }
 
+/**
+ * Resolves the authoritative exam lifecycle state for grading controls, preferring an
+ * up-to-date parent state (e.g. right after `running -> collecting/closed`) over a stale
+ * cached detail snapshot.
+ */
+export function resolveEffectiveExamState(
+  loadedState: ExamLifecycleState,
+  parentState?: ExamLifecycleState,
+): ExamLifecycleState {
+  return parentState ?? loadedState;
+}
+
 function buildRetryDetailDe(passback: ExamAttemptLmsPassback): string {
   const parts: string[] = [];
   if (passback.attempts !== undefined && passback.attempts > 0) {

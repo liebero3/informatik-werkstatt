@@ -13,6 +13,7 @@ import {
 import { createApp, type BackendApp } from "../app.js";
 import { loadConfigFromEnv } from "../config.js";
 import { encryptDockSecret } from "./dock-secret.js";
+import { releaseExamAttemptGrades } from "./lms-grade-outbox.js";
 import {
   computeOAuth1aSignature,
   verifyOAuth1aSignature,
@@ -592,16 +593,37 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
       expect(s1AttemptBefore.releasedAt).toBeUndefined();
 
       // Outbox is STILL completely empty before teacher releases!
-      const outboxBefore = await backend.app.inject({
+      const detailBeforeRelease = await backend.app.inject({
         method: "GET",
-        url: `/api/v2/exams/${exam.id}/grades/outbox`,
+        url: `/api/v2/exams/${exam.id}`,
         headers: {
           host: HOST,
           authorization: `Bearer ${teacherExamLaunch.accessToken}`,
         },
       });
-      expect(outboxBefore.statusCode).toBe(200);
-      expect(outboxBefore.json<{ items: unknown[] }>().items).toHaveLength(0);
+      expect(detailBeforeRelease.statusCode).toBe(200);
+      const detailBeforeBody = detailBeforeRelease.json<{
+        ltiSummary: {
+          readyToReleaseCount: number;
+          pendingCount: number;
+          sentCount: number;
+          retryableCount: number;
+          failedCount: number;
+        };
+        attempts: Array<{ lmsPassback?: { outboxStatus?: string } }>;
+      }>();
+      expect(detailBeforeBody.ltiSummary).toMatchObject({
+        readyToReleaseCount: 3,
+        pendingCount: 0,
+        sentCount: 0,
+        retryableCount: 0,
+        failedCount: 0,
+      });
+      expect(
+        detailBeforeBody.attempts.every(
+          (a) => a.lmsPassback?.outboxStatus === undefined,
+        ),
+      ).toBe(true);
       expect(requests).toHaveLength(0);
 
       // 6. Teacher explicitly releases all graded attempts!
@@ -1072,8 +1094,51 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         permanent: 0,
       });
 
-      // Verify outbox list endpoint reflects s1=sent, s2=failed_permanent, and ZERO entry for s3!
-      const outboxRes = await backend.app.inject({
+      // Verify single-source exam detail endpoint reflects s1=sent, s2=failed_permanent, and ZERO outbox for s3!
+      const detailAfterAgs = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/exams/${examId}`,
+        headers: {
+          host: HOST,
+          authorization: `Bearer ${teacherLaunch.accessToken}`,
+        },
+      });
+      expect(detailAfterAgs.statusCode).toBe(200);
+      const agsDetail = detailAfterAgs.json<{
+        ltiSummary: {
+          sentCount: number;
+          failedCount: number;
+          pendingCount: number;
+          retryableCount: number;
+          ungradedCount: number;
+        };
+        attempts: Array<{
+          attemptId: string;
+          lmsPassback?: { mode: string; outboxStatus?: string };
+        }>;
+      }>();
+      expect(agsDetail.ltiSummary).toMatchObject({
+        sentCount: 1,
+        failedCount: 1,
+        pendingCount: 0,
+        retryableCount: 0,
+        ungradedCount: 1,
+      });
+      expect(
+        agsDetail.attempts.find((a) => a.attemptId === attemptIds["s1"])
+          ?.lmsPassback,
+      ).toMatchObject({ mode: "lti13", outboxStatus: "sent" });
+      expect(
+        agsDetail.attempts.find((a) => a.attemptId === attemptIds["s2"])
+          ?.lmsPassback,
+      ).toMatchObject({ mode: "lti13", outboxStatus: "failed_permanent" });
+      expect(
+        agsDetail.attempts.find((a) => a.attemptId === attemptIds["s3"])
+          ?.lmsPassback,
+      ).toEqual({ mode: "ungraded" });
+
+      // Unused GET .../grades/outbox endpoint has been removed.
+      const removedOutboxList = await backend.app.inject({
         method: "GET",
         url: `/api/v2/exams/${examId}/grades/outbox`,
         headers: {
@@ -1081,20 +1146,7 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
           authorization: `Bearer ${teacherLaunch.accessToken}`,
         },
       });
-      expect(outboxRes.statusCode).toBe(200);
-      const outbox = outboxRes.json<{
-        summary: { total: number; sent: number; failedPermanent: number };
-        items: Array<{ attemptId: string; status: string; protocol: string }>;
-      }>();
-      expect(outbox.summary).toMatchObject({
-        total: 2,
-        sent: 1,
-        failedPermanent: 1,
-      });
-      expect(outbox.items.every((i) => i.protocol === "lti13_ags")).toBe(true);
-      expect(
-        outbox.items.some((i) => i.attemptId === attemptIds["s3"]),
-      ).toBe(false);
+      expect(removedOutboxList.statusCode).toBe(404);
     });
 
     it("rejects numeric LMS IDs in exam_slug, reports unknown exam_slug without creating an exam, resolves by exam title, blocks SSRF URLs, and stops poller cleanly on close", async () => {
@@ -2234,6 +2286,256 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
         result_points: null,
         result_points_max: null,
       });
+    });
+
+    it("fails closed when releasing grades with an empty attemptIds array (HTTP 400 and service no-op)", async () => {
+      let fetchCalls = 0;
+      const fakeFetch: typeof fetch = async () => {
+        fetchCalls += 1;
+        return new Response(poxResponseXml("success"), { status: 200 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-empty-rel",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Fail-Closed Release Test",
+          examSlug: "q1/fail-closed-rel",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 25,
+          startCode: "1122",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const student = await launchLti11({
+        user: "stu-empty-rel",
+        role: "Learner",
+        resourceLinkId: "rl-empty-rel",
+        custom: { exam_slug: "q1/fail-closed-rel" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-empty-rel",
+      });
+
+      const enter = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "1122" },
+      });
+      const attemptId = enter.json<{ attemptId: string }>().attemptId;
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 16, pointsMax: 20 },
+      });
+
+      // 1. HTTP POST with explicit `{ attemptIds: [] }` MUST be rejected (400), never release all!
+      const httpEmpty = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { attemptIds: [] },
+      });
+      expect(httpEmpty.statusCode).toBe(400);
+
+      // 2. Service-level defense in depth: `releaseExamAttemptGrades` with `attemptIds: []` is a strict no-op!
+      const svcEmpty = releaseExamAttemptGrades(backend.dbManager, {
+        examId: Number(examId),
+        attemptIds: [],
+      });
+      expect(svcEmpty).toEqual({
+        releasedAttemptIds: [],
+        enqueuedCount: 0,
+        alreadyEnqueuedCount: 0,
+        skippedUngradedCount: 0,
+        notGradedAttemptIds: [],
+      });
+
+      // Verify attempt stays unreleased and outbox remains empty.
+      const row = backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT released_at FROM exam_attempts WHERE id = ?")
+          .get(Number(attemptId)) as { released_at: string | null },
+      );
+      expect(row.released_at).toBeNull();
+
+      expect(
+        await backend.gradeOutboxWorker.drainDue(new Date(Date.now() + 1_000)),
+      ).toEqual({ processed: 0, sent: 0, retryable: 0, permanent: 0 });
+      expect(fetchCalls).toBe(0);
+    });
+
+    it("purges unsent outbox rows when deleting a test exam and drops orphaned exam-grade rows in claimDueRows without sending", async () => {
+      let respond503 = true;
+      let fetchCalls = 0;
+      const fakeFetch: typeof fetch = async () => {
+        fetchCalls += 1;
+        if (respond503) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response(poxResponseXml("success"), { status: 200 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-del-exam",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Löschbarer Test",
+          examSlug: "q1/del-test",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 20,
+          startCode: "3344",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const student = await launchLti11({
+        user: "stu-del-exam",
+        role: "Learner",
+        resourceLinkId: "rl-del-exam",
+        custom: { exam_slug: "q1/del-test" },
+        outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+        sourcedId: "src-del-exam",
+      });
+
+      const enter = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "3344" },
+      });
+      const attemptId = enter.json<{ attemptId: string }>().attemptId;
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/submit`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      await backend.app.inject({
+        method: "PUT",
+        url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { points: 14, pointsMax: 20 },
+      });
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+
+      // Capture payload/binding before deletion so we can also test worker orphan protection directly.
+      const savedOutbox = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT binding_id, user_id, payload_json FROM lms_grade_outbox WHERE exam_attempt_id = ? LIMIT 1",
+          )
+          .get(Number(attemptId)) as {
+          binding_id: number;
+          user_id: number;
+          payload_json: string;
+        },
+      );
+
+      // First drain hits transient 503 -> outbox row sits in failed_retryable.
+      const t0 = new Date(Date.now() + 1_000);
+      expect(await backend.gradeOutboxWorker.drainDue(t0)).toEqual({
+        processed: 1,
+        sent: 0,
+        retryable: 1,
+        permanent: 0,
+      });
+      expect(fetchCalls).toBe(1);
+
+      // Teacher deletes the test exam!
+      respond503 = false;
+      const delRes = await backend.app.inject({
+        method: "DELETE",
+        url: `/api/v2/exams/${examId}`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+      });
+      expect(delRes.statusCode).toBe(204);
+
+      // 1. DELETE /exams/:examId already purged the unsent outbox row atomically!
+      const remainingAfterDelete = backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT COUNT(*) AS cnt FROM lms_grade_outbox")
+          .get() as { cnt: number },
+      );
+      expect(remainingAfterDelete.cnt).toBe(0);
+
+      // 2. Worker defense in depth: insert a simulated orphaned `exam-grade:...` row with exam_attempt_id = NULL
+      //    (as produced by ON DELETE SET NULL) and verify claimDueRows purges it with ZERO fetch calls!
+      backend.dbManager.writeTx((db) => {
+        const nowIso = new Date().toISOString();
+        db.prepare(
+          `INSERT INTO lms_grade_outbox
+             (binding_id, user_id, exam_attempt_id, idempotency_key, payload_json,
+              status, attempts, next_retry_at, created_at)
+           VALUES (?, ?, NULL, ?, ?, 'pending', 0, ?, ?)`,
+        ).run(
+          savedOutbox.binding_id,
+          savedOutbox.user_id,
+          `exam-grade:${examId}:attempt:${attemptId}:gen:99`,
+          savedOutbox.payload_json,
+          nowIso,
+          nowIso,
+        );
+      }, "test:insert-orphaned-exam-outbox");
+
+      expect(
+        await backend.gradeOutboxWorker.drainDue(
+          new Date(t0.getTime() + 60_000),
+        ),
+      ).toEqual({ processed: 0, sent: 0, retryable: 0, permanent: 0 });
+      expect(fetchCalls).toBe(1);
+
+      const remainingAfterDrain = backend.dbManager.read((db) =>
+        db
+          .prepare("SELECT COUNT(*) AS cnt FROM lms_grade_outbox")
+          .get() as { cnt: number },
+      );
+      expect(remainingAfterDrain.cnt).toBe(0);
     });
   });
 });

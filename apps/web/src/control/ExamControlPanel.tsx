@@ -536,6 +536,7 @@ export function ExamControlPanel(props: ExamControlPanelProps) {
                 {isExpanded ? (
                   <ExamGradeReleaseSection
                     examId={exam.id}
+                    examState={exam.state}
                     apiFetch={apiFetch}
                     onNotice={onNotice}
                     onError={onError}
