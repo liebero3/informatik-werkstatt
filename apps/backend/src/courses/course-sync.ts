@@ -7,6 +7,7 @@ import {
   isExamTask,
   mapTaskFilesToAssignment,
   mapTaskHintsToAssignment,
+  mapTaskJavaRunLimitsToAssignment,
   Value,
   type CourseSyncField,
   type CourseSyncProblem,
@@ -24,6 +25,7 @@ import {
   type WorkspaceFileChange,
 } from "./assignment-files.js";
 import { readAssignmentHints } from "./assignment-hints.js";
+import { readAssignmentJavaRunLimits } from "./assignment-java-limits.js";
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
@@ -123,6 +125,10 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
       manifest.hints !== undefined || synced?.hints !== undefined
         ? mapTaskHintsToAssignment(manifest)
         : undefined,
+    javaRunLimits:
+      manifest.runtime?.java !== undefined || synced?.javaRunLimits !== undefined
+        ? (mapTaskJavaRunLimitsToAssignment(manifest) ?? null)
+        : undefined,
   };
 }
 
@@ -136,6 +142,7 @@ function valuesOfAssignment(row: AssignmentRow): SyncedValues {
     instructionsMarkdown: row.instructions_md,
     starterFiles: [...normalizeStarterFiles(readStarterFiles(row))].sort(byPath),
     hints: [...readAssignmentHints(row)],
+    javaRunLimits: row.kind === "java" ? (readAssignmentJavaRunLimits(row) ?? null) : null,
   };
 }
 

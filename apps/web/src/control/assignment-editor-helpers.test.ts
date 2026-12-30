@@ -11,9 +11,11 @@ import {
   describeLoadProblem,
   describeRequestProblem,
   describeStarterFiles,
+  formatJavaTimeLimitSecondsInput,
   isRequestTooLarge,
   listUnlockOptions,
   getAssignmentOptionLabel,
+  parseJavaRunLimitsForm,
   rebaseAssignmentForm,
   sortArchivedLast,
   toLocalInputValue,
@@ -333,5 +335,88 @@ describe("Assignment editor helpers (#181)", () => {
     expect(describeDeletion(DETAIL)).not.toMatch(/Plenum/);
     expect(describeDeletion({ ...DETAIL, briefingCount: 1 })).toMatch(/ein Plenums-Entwurf/);
     expect(describeDeletion({ ...DETAIL, briefingCount: 3 })).toMatch(/3 Plenums-Entwürfe/);
+  });
+
+  it("edits, validates, clears, and rebases per-task Java browser run limits (#185)", () => {
+    expect(formatJavaTimeLimitSecondsInput(10_000)).toBe("10");
+    expect(formatJavaTimeLimitSecondsInput(1_500)).toBe("1,5");
+    expect(formatJavaTimeLimitSecondsInput(250)).toBe("0,25");
+    expect(formatJavaTimeLimitSecondsInput(undefined)).toBe("");
+
+    const withLimits: AssignmentDetail = {
+      ...DETAIL,
+      javaRunLimits: { timeLimitMs: 30_000, stepBudget: 2_000_000 },
+    };
+    const form = createAssignmentForm(withLimits);
+    expect(form.javaTimeLimitSeconds).toBe("30");
+    expect(form.javaStepBudget).toBe("2000000");
+    expect(buildAssignmentChanges(withLimits, form)).toEqual({});
+
+    // Accepts both German comma and dot decimal seconds, and resets to null when cleared.
+    expect(
+      buildAssignmentChanges(DETAIL, {
+        ...createAssignmentForm(DETAIL),
+        javaTimeLimitSeconds: "1,5",
+        javaStepBudget: "50000",
+      }),
+    ).toEqual({ javaRunLimits: { timeLimitMs: 1_500, stepBudget: 50_000 } });
+    expect(
+      buildAssignmentChanges(DETAIL, {
+        ...createAssignmentForm(DETAIL),
+        javaTimeLimitSeconds: "1.5",
+      }),
+    ).toEqual({ javaRunLimits: { timeLimitMs: 1_500 } });
+    expect(
+      buildAssignmentChanges(withLimits, {
+        ...form,
+        javaTimeLimitSeconds: "",
+        javaStepBudget: "",
+      }),
+    ).toEqual({ javaRunLimits: null });
+
+    // Invalid inputs still mark the form dirty so clicking Save shows the validation error.
+    for (const bad of [
+      { javaTimeLimitSeconds: "0", javaStepBudget: "" },
+      { javaTimeLimitSeconds: "121", javaStepBudget: "" },
+      { javaTimeLimitSeconds: "abc", javaStepBudget: "" },
+      { javaTimeLimitSeconds: "", javaStepBudget: "0" },
+      { javaTimeLimitSeconds: "", javaStepBudget: "1.5" },
+      { javaTimeLimitSeconds: "", javaStepBudget: "1000000001" },
+    ]) {
+      const invalidForm = { ...createAssignmentForm(DETAIL), ...bad };
+      expect(parseJavaRunLimitsForm(invalidForm).ok).toBe(false);
+      const changes = buildAssignmentChanges(DETAIL, invalidForm);
+      expect(Object.keys(changes)).toContain("javaRunLimits");
+      expect(validateAssignmentChanges(changes, invalidForm)).not.toBeNull();
+    }
+
+    // Conflict display & rebase preserve own Java run limits.
+    const latest: AssignmentDetail = {
+      ...DETAIL,
+      javaRunLimits: { timeLimitMs: 20_000 },
+    };
+    const ownForm = {
+      ...createAssignmentForm(DETAIL),
+      javaTimeLimitSeconds: "45",
+      javaStepBudget: "100000",
+    };
+    expect(describeConflict(DETAIL, latest, ownForm)).toEqual([
+      {
+        label: "Laufzeitgrenzen",
+        current: "Zeitlimit: 20 s",
+        own: "Zeitlimit: 45 s, Schrittlimit: 100.000",
+      },
+    ]);
+    const rebased = rebaseAssignmentForm(DETAIL, latest, ownForm);
+    expect(rebased.javaTimeLimitSeconds).toBe("45");
+    expect(rebased.javaStepBudget).toBe("100000");
+
+    // Backend validation error code for Java run limits passes its German message through.
+    expect(
+      describeRequestProblem(400, {
+        code: "invalid_java_run_limits",
+        message: "Das Zeitlimit muss zwischen 0,1 und 120 Sekunden liegen.",
+      }),
+    ).toBe("Das Zeitlimit muss zwischen 0,1 und 120 Sekunden liegen.");
   });
 });

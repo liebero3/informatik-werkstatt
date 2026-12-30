@@ -12,6 +12,7 @@ import {
   CourseSummarySchema,
   CreateCourseRequestSchema,
   IsoUtcTimestampSchema,
+  JavaRunLimitsSchema,
   MAX_INSTRUCTIONS_LENGTH,
   ModuleKindSchema,
   OIDE_API_PREFIX,
@@ -49,6 +50,7 @@ import {
   restoreEditableFiles,
 } from "../courses/assignment-files.js";
 import { readAssignmentHints } from "../courses/assignment-hints.js";
+import { readAssignmentJavaRunLimits } from "../courses/assignment-java-limits.js";
 import {
   ASSIGNMENT_COLUMNS,
   AssignmentWriteError,
@@ -78,6 +80,7 @@ const CreateCourseAssignmentBodySchema = Type.Object(
     instructionsMarkdown: Type.Optional(Type.String({ maxLength: MAX_INSTRUCTIONS_LENGTH })),
     starterFiles: Type.Optional(AssignmentStarterFilesSchema),
     hints: Type.Optional(TaskHintsSchema),
+    javaRunLimits: Type.Optional(JavaRunLimitsSchema),
   },
   { additionalProperties: false },
 );
@@ -176,11 +179,13 @@ function mapAssignmentSummary(row: AssignmentRow): AssignmentSummary {
 }
 
 function readAssignmentDetail(db: DatabaseSync, row: AssignmentRow): AssignmentDetail {
+  const javaRunLimits = row.kind === "java" ? readAssignmentJavaRunLimits(row) : undefined;
   return {
     ...mapAssignmentSummary(row),
     visibility: row.visibility,
     starterFiles: [...readStarterFiles(row)],
     hints: [...readAssignmentHints(row)],
+    ...(javaRunLimits !== undefined ? { javaRunLimits } : {}),
     workspaceCount: countAssignmentWorkspaces(db, row.id),
     briefingCount: countAssignmentBriefings(db, row.id),
     examLocked: isExamLocked(db, row),

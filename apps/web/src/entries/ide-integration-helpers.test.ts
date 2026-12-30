@@ -1,6 +1,10 @@
+import { h, render, type ComponentChild } from "preact";
+import { act } from "preact/test-utils";
 import { describe, expect, it } from "vitest";
 import type {
   CollabParticipant,
+  JavaRunLimits,
+  WorkspaceDetail,
   WorkspaceFile,
   WorkspaceSnapshotSummary,
 } from "@oide/contracts";
@@ -13,9 +17,13 @@ import {
   collabSyncStatusLabelDe,
   collabSyncStatusTone,
   mapWorkspaceSnapshotSummary,
+  mergeWorkspaceJavaRunLimits,
   offsetToLineColumn,
   replaceBlockedReasonDe,
   resolveActiveDriverName,
+  resolveWorkspaceJavaRunLimits,
+  selectActiveJavaRunLimits,
+  useWorkspaceJavaRunLimits,
 } from "./ide-integration-helpers.js";
 
 describe("beamerOptOutAfterEdit", () => {
@@ -52,6 +60,145 @@ describe("buildPythonDataFiles", () => {
       "level.grid.json": "Inhalt von level.grid.json",
       "offen.json": "Inhalt von offen.json",
     });
+  });
+});
+
+describe("resolveWorkspaceJavaRunLimits (#185)", () => {
+  it("forwards normalized per-task Java run limits only for Java workspaces", () => {
+    expect(resolveWorkspaceJavaRunLimits(null)).toBeUndefined();
+    expect(resolveWorkspaceJavaRunLimits(undefined)).toBeUndefined();
+    expect(resolveWorkspaceJavaRunLimits({ moduleKind: "java" })).toBeUndefined();
+    expect(
+      resolveWorkspaceJavaRunLimits({
+        moduleKind: "python",
+        javaRunLimits: { timeLimitMs: 30_000 },
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveWorkspaceJavaRunLimits({
+        moduleKind: "java",
+        javaRunLimits: { stepBudget: 50_000, timeLimitMs: 25_000 },
+      }),
+    ).toEqual({ timeLimitMs: 25_000, stepBudget: 50_000 });
+    expect(
+      resolveWorkspaceJavaRunLimits({
+        moduleKind: "java",
+        javaRunLimits: {},
+      }),
+    ).toBeUndefined();
+  });
+
+  it("merges refreshed WorkspaceDetail javaRunLimits while preserving reference equality when unchanged", () => {
+    const initial: JavaRunLimits = { timeLimitMs: 10_000, stepBudget: 50_000 };
+    expect(
+      mergeWorkspaceJavaRunLimits(initial, {
+        moduleKind: "java",
+        javaRunLimits: { timeLimitMs: 10_000, stepBudget: 50_000 },
+      }),
+    ).toBe(initial);
+
+    const updated = mergeWorkspaceJavaRunLimits(initial, {
+      moduleKind: "java",
+      javaRunLimits: { timeLimitMs: 30_000, stepBudget: 200_000 },
+    });
+    expect(updated).toEqual({ timeLimitMs: 30_000, stepBudget: 200_000 });
+
+    // Clearing custom limits on the server resets back to defaults (`undefined`).
+    expect(
+      mergeWorkspaceJavaRunLimits(updated, {
+        moduleKind: "java",
+      }),
+    ).toBeUndefined();
+
+    // Non-Java or null details never keep Java limits.
+    expect(
+      mergeWorkspaceJavaRunLimits(updated, {
+        moduleKind: "python",
+        javaRunLimits: { timeLimitMs: 30_000 },
+      }),
+    ).toBeUndefined();
+    expect(mergeWorkspaceJavaRunLimits(updated, null)).toBeUndefined();
+  });
+
+  it("propagates refreshed javaRunLimits to JavaWorkspaceView props without replacing activeWorkspace", () => {
+    const root = { childNodes: [], firstChild: null };
+    const receivedLimits: (JavaRunLimits | undefined)[] = [];
+    let activeWorkspace: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null = {
+      moduleKind: "java",
+      javaRunLimits: { timeLimitMs: 10_000, stepBudget: 50_000 },
+    };
+    const controls = {} as ReturnType<typeof useWorkspaceJavaRunLimits>;
+
+    const JavaViewProbe = ({ runLimits }: { readonly runLimits?: JavaRunLimits }) => {
+      receivedLimits.push(runLimits);
+      return null;
+    };
+
+    const Host = () => {
+      const state = useWorkspaceJavaRunLimits();
+      Object.assign(controls, state);
+      const effectiveLimits = selectActiveJavaRunLimits(activeWorkspace, state.limits);
+      return h(JavaViewProbe, effectiveLimits !== undefined ? { runLimits: effectiveLimits } : {});
+    };
+
+    const show = (tree: ComponentChild) => render(tree, root as unknown as Element);
+
+    try {
+      act(() => {
+        show(h(Host, null));
+      });
+      act(() => {
+        controls.loadFromWorkspace(activeWorkspace);
+      });
+      expect(receivedLimits.at(-1)).toEqual({ timeLimitMs: 10_000, stepBudget: 50_000 });
+      const loadedRef = receivedLimits.at(-1);
+
+      // Unchanged refreshTaskFiles response keeps the exact same object reference.
+      act(() => {
+        controls.syncFromRefresh({
+          moduleKind: "java",
+          javaRunLimits: { timeLimitMs: 10_000, stepBudget: 50_000 },
+        });
+      });
+      expect(receivedLimits.at(-1)).toBe(loadedRef);
+
+      // Teacher raises limits in Cockpit / oide sync -> refreshTaskFiles delivers updated detail.
+      act(() => {
+        controls.syncFromRefresh({
+          moduleKind: "java",
+          javaRunLimits: { timeLimitMs: 45_000, stepBudget: 500_000 },
+        });
+      });
+      expect(receivedLimits.at(-1)).toEqual({ timeLimitMs: 45_000, stepBudget: 500_000 });
+
+      // Teacher resets assignment to default limits -> JavaView stops receiving custom overrides.
+      act(() => {
+        controls.syncFromRefresh({
+          moduleKind: "java",
+        });
+      });
+      expect(receivedLimits.at(-1)).toBeUndefined();
+
+      // Re-apply limits, then leave workspace for free Java workshop -> must clear to undefined.
+      act(() => {
+        controls.syncFromRefresh({
+          moduleKind: "java",
+          javaRunLimits: { timeLimitMs: 25_000 },
+        });
+      });
+      expect(receivedLimits.at(-1)).toEqual({ timeLimitMs: 25_000 });
+
+      activeWorkspace = null;
+      act(() => {
+        controls.clear();
+        show(h(Host, null));
+      });
+      expect(receivedLimits.at(-1)).toBeUndefined();
+    } finally {
+      act(() => {
+        show(null);
+      });
+    }
   });
 });
 

@@ -5,6 +5,7 @@ import {
   UpdateAssignmentRequestSchema,
 } from "./workspace.js";
 import { CanonicalSlugSchema } from "./common.js";
+import { JavaRunLimitsSchema } from "./java-run-limits.js";
 import { GradeBandSchema, OideTaskYamlV1Schema, SingleSegmentSlugSchema } from "./oide-yaml.js";
 
 /**
@@ -32,6 +33,11 @@ export const CourseSyncManifestSchema = Type.Object({
     layer: task.pedagogy.properties.layer,
     preset: task.pedagogy.properties.preset,
   }),
+  runtime: Type.Optional(
+    Type.Object({
+      java: Type.Optional(JavaRunLimitsSchema),
+    }),
+  ),
   files: task.files,
   testing: task.testing,
   /** An empty list removes them; missing hints see `valuesOfTask` in the backend. */
@@ -98,6 +104,7 @@ export const COURSE_SYNC_FIELD_LABELS_DE = {
   instructionsMarkdown: "Auftrag",
   starterFiles: "Dateien",
   hints: "Hilfen",
+  javaRunLimits: "Laufzeitgrenzen",
 } as const;
 export type CourseSyncField = keyof typeof COURSE_SYNC_FIELD_LABELS_DE;
 

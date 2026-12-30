@@ -1,3 +1,4 @@
+import { useCallback, useState } from "preact/hooks";
 import {
   hasModuleOptOut,
   parseWebProjectDocument,
@@ -6,8 +7,11 @@ import {
 import {
   isPythonDataFile,
   isStoredWebProject,
+  normalizeJavaRunLimits,
   type CollabParticipant,
+  type JavaRunLimits,
   type ModuleKind,
+  type WorkspaceDetail,
   type WorkspaceFile,
   type WorkspaceSnapshotSummary,
 } from "@oide/contracts";
@@ -32,6 +36,74 @@ export function buildPythonDataFiles(
       .filter((f) => f.hiddenFromStudents !== true && isPythonDataFile(f.path))
       .map((f) => [f.path, f.content]),
   );
+}
+
+/**
+ * Extracts per-task Java browser run limits from an active workspace for `JavaWorkspaceView` (#185).
+ * Returns `undefined` for free workshops, non-Java modules, or tasks using default limits.
+ */
+export function resolveWorkspaceJavaRunLimits(
+  workspace: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined,
+): JavaRunLimits | undefined {
+  if (workspace === null || workspace === undefined || workspace.moduleKind !== "java") {
+    return undefined;
+  }
+  return normalizeJavaRunLimits(workspace.javaRunLimits);
+}
+
+/**
+ * Updates live Java browser run limits from a refreshed `WorkspaceDetail` (#185).
+ * Keeps the previous object reference when the normalized limits did not change so
+ * unchanged refreshes do not force unnecessary re-renders.
+ */
+export function mergeWorkspaceJavaRunLimits(
+  previous: JavaRunLimits | undefined,
+  refreshed: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined,
+): JavaRunLimits | undefined {
+  const next = resolveWorkspaceJavaRunLimits(refreshed);
+  if (
+    previous?.timeLimitMs === next?.timeLimitMs &&
+    previous?.stepBudget === next?.stepBudget
+  ) {
+    return previous;
+  }
+  return next;
+}
+
+/**
+ * Selects the live Java browser run limits forwarded to `JavaWorkspaceView` (#185).
+ * Ensures free workshops and non-Java modules never inherit stale assignment limits.
+ */
+export function selectActiveJavaRunLimits(
+  activeWorkspace: Pick<WorkspaceDetail, "moduleKind"> | null | undefined,
+  liveLimits: JavaRunLimits | undefined,
+): JavaRunLimits | undefined {
+  return activeWorkspace?.moduleKind === "java" ? liveLimits : undefined;
+}
+
+/**
+ * Manages live per-task Java browser run limits independently of `activeWorkspace` object
+ * identity so background `refreshTaskFiles` updates take effect without re-running unrelated
+ * workspace-open effects (#185).
+ */
+export function useWorkspaceJavaRunLimits() {
+  const [limits, setLimits] = useState<JavaRunLimits | undefined>(undefined);
+  const loadFromWorkspace = useCallback(
+    (workspace: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined) => {
+      setLimits(resolveWorkspaceJavaRunLimits(workspace));
+    },
+    [],
+  );
+  const syncFromRefresh = useCallback(
+    (detail: Pick<WorkspaceDetail, "moduleKind" | "javaRunLimits"> | null | undefined) => {
+      setLimits((prev) => mergeWorkspaceJavaRunLimits(prev, detail));
+    },
+    [],
+  );
+  const clear = useCallback(() => {
+    setLimits(undefined);
+  }, []);
+  return { limits, loadFromWorkspace, syncFromRefresh, clear };
 }
 
 /**

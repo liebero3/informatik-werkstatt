@@ -492,6 +492,44 @@ describe("@oide/cli Course-as-Code sync", () => {
     expect(text).toContain("Nur auf diesem Rechner geprüft");
   });
 
+  it("transfers runtime.java run limits and only flags untransferred runtime settings (#185)", async () => {
+    const course = createValidCourseFixture();
+    extendManifest(course, TASK_1, [
+      "runtime:",
+      "  java:",
+      "    timeLimitMs: 30000",
+      "    stepBudget: 50000000",
+    ]);
+    extendManifest(course, TASK_2, [
+      "runtime:",
+      "  java:",
+      "    profile: nrw-abitur-21",
+      "    mainClass: QueueZaehler",
+      "    timeLimitMs: 20000",
+    ]);
+
+    const planned = planCourseSync(course);
+    expect(planned.ok, JSON.stringify(planned.diagnostics)).toBe(true);
+    expect(planned.tasks![0]!.manifest.runtime).toEqual({
+      java: { timeLimitMs: 30_000, stepBudget: 50_000_000 },
+    });
+    // Non-transferred keys (profile, mainClass) are stripped from the sync manifest.
+    expect(planned.tasks![1]!.manifest.runtime).toEqual({
+      java: { timeLimitMs: 20_000 },
+    });
+
+    // TASK_1 only configures transferred limits -> no untransferred runtime notice.
+    expect(planned.plan!.tasks[0]!.notTransferred).toEqual([]);
+    // TASK_2 still has untransferred runtime.java fields (profile, mainClass).
+    expect(planned.plan!.tasks[1]!.notTransferred).toEqual(["Laufzeit-Einstellungen (runtime)"]);
+
+    const report = formatSyncReport(
+      await executeCourseSync({ courseDir: course, dryRun: true }),
+    ).join("\n");
+    expect(report).toContain("Betrifft q1-lds/b1-zaehlen");
+    expect(report).not.toContain("Betrifft q1-lds/b1-einstieg");
+  });
+
   it("names files that would take each other's place and files the manifest does not mention", async () => {
     const course = createValidCourseFixture();
     put(course, `${TASK_2}/starter/QueueZaehlerTest.java`, "// Gerüst");

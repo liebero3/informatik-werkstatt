@@ -2,6 +2,7 @@ export { Value } from "typebox/value";
 export * from "./common.js";
 export * from "./auth.js";
 export * from "./target-ref.js";
+export * from "./java-run-limits.js";
 export * from "./task-hints.js";
 export * from "./workspace.js";
 export * from "./realtime.js";

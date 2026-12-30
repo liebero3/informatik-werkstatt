@@ -1,15 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ThemeId, UiProfileId } from "@oide/contracts";
-import type { CommandBatchPacket } from "@oide/contracts/stage-protocol";
 import type { SourceLocation } from "@oide/java-engine/bytecode";
 import type { Diagnostic, QuickFix } from "@oide/java-engine/contracts";
 import type { PointerIncident } from "@oide/java-engine/inspector";
 import { applyQuickFixToSource } from "@oide/java-engine/lsp";
-import {
-  detectJavaCompilationMode,
-  type JUnitRunReport,
-} from "@oide/java-engine/stdlib";
-import type { VmTrap } from "@oide/java-engine/vm";
+import { detectJavaCompilationMode } from "@oide/java-engine/stdlib";
 import {
   AdaptiveTabBar,
   CameraIcon,
@@ -42,7 +37,6 @@ import { JAVA_FILE_NAME_RE } from "../meta/java-file-name.js";
 import { StageViewport } from "../stage/StageViewport.js";
 import {
   createJavaLspEditorProvider,
-  resolveJavaRunLimits,
   formatElapsedDe,
   JavaExecWorkerClient,
   JavaLspWorkerClient,
@@ -58,7 +52,6 @@ import {
   createPinnedRunSnapshot,
   pinRunSnapshot,
   removePinnedRunSnapshot,
-  shouldResetWorkspaceSession,
   type PinnedRunSnapshot,
   type StageCompareViewMode,
 } from "../run-compare.js";
@@ -84,6 +77,9 @@ import {
   type JavaDebugSession,
 } from "./java-debugger.js";
 import { hasOtherEditableFile, resolveJavaFileBarActions } from "./java-file-controls.js";
+import { formatJavaRunLimitNoticeDe, useJavaRunLifecycle } from "./java-run-lifecycle.js";
+
+export { formatJavaRunLimitNoticeDe };
 
 const EMPTY_POINTER_INCIDENTS: readonly PointerIncident[] = [];
 const EMPTY_HEAP_DIFFS: readonly HeapObjectDiff[] = [];
@@ -509,25 +505,54 @@ export function JavaWorkspaceView({
     setFocusTabRequest({ tabId: tab, seq: focusSeqRef.current, revealOnCompact });
   }, []);
   const [selectedExample, setSelectedExample] = useState<string>("");
-  const [stdout, setStdout] = useState<string>("");
-  const [stderr, setStderr] = useState<string>("");
-  const [diagnostics, setDiagnostics] = useState<readonly Diagnostic[]>([]);
-  const [diagnosticsSource, setDiagnosticsSource] = useState<string | null>(null);
-  const [trap, setTrap] = useState<VmTrap | null>(null);
-  const [trapLocation, setTrapLocation] = useState<SourceLocation | null>(null);
-  const [exitStatus, setExitStatus] = useState<string>("idle");
-  const [lastSteps, setLastSteps] = useState<number>(0);
-  const runLimitsRef = useRef(runLimits);
-  runLimitsRef.current = runLimits;
-  const { timeLimitMs } = resolveJavaRunLimits(runLimits);
-
-  const [stagePackets, setStagePackets] = useState<readonly CommandBatchPacket[]>([]);
-  const [hasStageOutput, setHasStageOutput] = useState<boolean>(false);
-  const [junitReport, setJunitReport] = useState<JUnitRunReport | null>(null);
-
-  const [isRunning, setIsRunning] = useState<boolean>(false);
-  const [showRunningUi, setShowRunningUi] = useState<boolean>(false);
-  const [elapsedMs, setElapsedMs] = useState<number>(0);
+  const execClientRef = useRef<JavaExecWorkerClient | null>(null);
+  const projectFileIds = useMemo(
+    () => (projectFiles !== undefined ? projectFiles.map((f) => f.id) : undefined),
+    [projectFiles],
+  );
+  const onSessionResetRef = useRef<(() => void) | null>(null);
+  const {
+    stdout,
+    setStdout,
+    stderr,
+    setStderr,
+    diagnostics,
+    setDiagnostics,
+    diagnosticsSource,
+    setDiagnosticsSource,
+    trap,
+    setTrap,
+    trapLocation,
+    setTrapLocation,
+    exitStatus,
+    setExitStatus,
+    lastSteps,
+    setLastSteps,
+    setLastRunLimits,
+    runLimitNotice,
+    sessionResetPending,
+    stagePackets,
+    setStagePackets,
+    hasStageOutput,
+    setHasStageOutput,
+    junitReport,
+    setJunitReport,
+    isRunning,
+    setIsRunning,
+    showRunningUi,
+    setShowRunningUi,
+    elapsedMs,
+    setElapsedMs,
+    activeRunTokenRef,
+    runLimitsRef,
+    beginRun,
+  } = useJavaRunLifecycle({
+    sessionKey,
+    projectFileIds,
+    runLimits,
+    execClientRef,
+    onSessionReset: () => onSessionResetRef.current?.(),
+  });
 
   // Interactive zero-SAB stdin state (Issue #60, #114) — strictly RAM-only (0 localStorage).
   const [stdinHistoryLines, setStdinHistoryLines] = useState<readonly string[]>([]);
@@ -605,9 +630,7 @@ export function JavaWorkspaceView({
     ],
   );
 
-  const execClientRef = useRef<JavaExecWorkerClient | null>(null);
   const lspClientRef = useRef<JavaLspWorkerClient | null>(null);
-  const activeRunTokenRef = useRef<number>(0);
   const latestValueRef = useRef<string>(value);
   latestValueRef.current = value;
   const activeFileUriRef = useRef<string>(activeFileUri);
@@ -862,7 +885,7 @@ export function JavaWorkspaceView({
 
   // Cancel any in-flight execution immediately if the workspace becomes readOnly (e.g. exam freeze).
   useEffect(() => {
-    if (readOnly && (isRunning || awaitingInput)) {
+    if (readOnly && !sessionResetPending && (isRunning || awaitingInput)) {
       activeRunTokenRef.current += 1;
       execClientRef.current?.cancel();
       setIsRunning(false);
@@ -872,7 +895,7 @@ export function JavaWorkspaceView({
       setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
       setExitStatus("cancelled");
     }
-  }, [awaitingInput, isRunning, readOnly]);
+  }, [activeRunTokenRef, awaitingInput, isRunning, readOnly, sessionResetPending, setExitStatus, setIsRunning]);
 
   const clearDebugSession = useCallback(() => {
     debugSessionRef.current = null;
@@ -894,30 +917,8 @@ export function JavaWorkspaceView({
     }
   }, [activeFileUri, clearDebugSession, extraFiles, value]);
 
-  // Automatically clear RAM-only debug & run-comparison state on session/task/workspace switch (#122).
-  const projectFileIds = useMemo(
-    () => (projectFiles !== undefined ? projectFiles.map((f) => f.id) : undefined),
-    [projectFiles],
-  );
-  const prevSessionIdentityRef = useRef<{
-    readonly sessionKey: string | undefined;
-    readonly projectFileIds: readonly number[] | undefined;
-  }>({
-    sessionKey,
-    projectFileIds,
-  });
-  useEffect(() => {
-    const prev = prevSessionIdentityRef.current;
-    const reset = shouldResetWorkspaceSession({
-      prevSessionKey: prev.sessionKey,
-      nextSessionKey: sessionKey,
-      ...(prev.projectFileIds !== undefined ? { prevProjectFileIds: prev.projectFileIds } : {}),
-      ...(projectFileIds !== undefined ? { nextProjectFileIds: projectFileIds } : {}),
-    });
-    prevSessionIdentityRef.current = { sessionKey, projectFileIds };
-    if (!reset) {
-      return;
-    }
+  // Automatically clear RAM-only stdin, debug & run-comparison state on session/task/workspace switch (#122, #185).
+  onSessionResetRef.current = () => {
     clearDebugSession();
     setBreakpoints((cur) => (cur.size === 0 ? cur : new Map()));
     setWatchedVar("");
@@ -926,7 +927,21 @@ export function JavaWorkspaceView({
     setShowCompareSourceDiff(false);
     setStageCompareMode("current");
     setLastRunStdin("");
-  }, [clearDebugSession, projectFileIds, sessionKey]);
+    setAwaitingInput(false);
+    setInputPrompt("");
+    setPendingInputLine("");
+    setStdinHistoryLines((lines) => (lines.length === 0 ? lines : []));
+    setStdinPrefillCount(0);
+    setStdinCheckpoints([]);
+    setStdinEofSent(false);
+    setStdinPrefillOpen(false);
+    setStdinPrefillText("");
+    setPendingExampleConfirm(null);
+    setPendingDeletePath(null);
+    setCreatingFile(false);
+    setRenamingPath(null);
+    setFileActionError(null);
+  };
 
   useEffect(() => {
     return () => {
@@ -1073,8 +1088,7 @@ export function JavaWorkspaceView({
       setAwaitingInput(false);
       setInputPrompt("");
 
-      const runToken = ++activeRunTokenRef.current;
-      setIsRunning(true);
+      const { runToken, appliedLimits } = beginRun();
 
       void client
         .run({
@@ -1125,6 +1139,7 @@ export function JavaWorkspaceView({
             setInputPromptSeq((seq) => seq + 1);
           }
           setLastSteps(res.stepsExecuted);
+          setLastRunLimits(appliedLimits);
 
           setStagePackets(res.hasStageOutput ? res.stagePackets : []);
           setHasStageOutput(res.hasStageOutput);
@@ -1140,7 +1155,7 @@ export function JavaWorkspaceView({
           }
         });
     },
-    [clearDebugSession, requestPanelTab, showDebugFile, stdinPrefillText],
+    [beginRun, clearDebugSession, requestPanelTab, showDebugFile, stdinPrefillText],
   );
 
   const handleSubmitStdinLine = useCallback(() => {
@@ -1857,14 +1872,9 @@ export function JavaWorkspaceView({
           </div>
         ) : null}
 
-        {exitStatus === "step_limit" || exitStatus === "time_limit" ? (
+        {runLimitNotice !== null ? (
           <div role="alert" class="oide-card oide-card--warning">
-            <strong>Programm angehalten:</strong> Es lief länger als{" "}
-            {exitStatus === "time_limit"
-              ? `${(timeLimitMs / 1000).toLocaleString("de-DE")} Sekunden`
-              : `${lastSteps.toLocaleString("de-DE")} Schritte`}
-            . Entweder enthält es eine Endlosschleife oder es braucht sehr viele Schritte. Prüfe
-            zuerst, ob jede Schleife irgendwann endet. Falls ja, probiere es mit kleineren Zahlen.
+            <strong>Programm angehalten:</strong> {runLimitNotice}
           </div>
         ) : null}
 
@@ -2335,7 +2345,7 @@ export function JavaWorkspaceView({
       stderr,
       stdinPrefillOpen,
       stdinPrefillText,
-      timeLimitMs,
+      runLimitNotice,
       trap,
       trapLocation,
       userDiagnostics,

@@ -5,6 +5,7 @@ import {
   PedagogicalPresetSchema,
 } from "./common.js";
 import { TaskHintsSchema } from "./task-hints.js";
+import { JavaRunLimitsSchema } from "./java-run-limits.js";
 
 /**
  * API version literal for all Course-as-Code YAML manifests.
@@ -122,10 +123,12 @@ export const OideTaskYamlV1Schema = Type.Object({
     Type.Object({
       java: Type.Optional(
         Type.Object({
-          profile: Type.String({ minLength: 1 }),
+          profile: Type.Optional(Type.String({ minLength: 1 })),
           libraries: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
           mainClass: Type.Optional(Type.String({ minLength: 1 })),
           autoSemicolons: Type.Optional(Type.Boolean()),
+          timeLimitMs: JavaRunLimitsSchema.properties.timeLimitMs,
+          stepBudget: JavaRunLimitsSchema.properties.stepBudget,
         }),
       ),
       sql: Type.Optional(

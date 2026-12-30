@@ -64,6 +64,7 @@ import {
   type AssignmentFilesRow,
 } from "../courses/assignment-files.js";
 import { readWorkspaceHelp } from "../courses/assignment-hints.js";
+import { readAssignmentJavaRunLimits } from "../courses/assignment-java-limits.js";
 import { sha256Hex } from "../auth/session-service.js";
 
 const FROZEN_EXAM_STATES: ReadonlySet<string> = new Set([
@@ -424,6 +425,7 @@ interface WorkspaceRow {
   exam_attempt_state: string | null;
   assignment_preset: PedagogicalPreset | null;
   instructions_md?: string | null;
+  assignment_config_json?: string | null;
 }
 
 /** Everything `mapWorkspaceSummary` needs, shared by all queries that return workspaces. */
@@ -630,7 +632,8 @@ export function loadWorkspaceDetail(
     const ws = db
       .prepare(
         `SELECT ${WORKSPACE_COLUMNS},
-                a.instructions_md
+                a.instructions_md,
+                a.config_json AS assignment_config_json
            FROM ${WORKSPACE_TABLES}
           WHERE w.id = ?`,
       )
@@ -656,10 +659,15 @@ export function loadWorkspaceDetail(
       typeof ws.instructions_md === "string" && ws.instructions_md.trim().length > 0
         ? ws.instructions_md
         : undefined;
+    const javaRunLimits =
+      ws.kind === "java" && typeof ws.assignment_config_json === "string"
+        ? readAssignmentJavaRunLimits({ config_json: ws.assignment_config_json })
+        : undefined;
 
     return {
       ...mapWorkspaceSummary(ws),
       ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
+      ...(javaRunLimits !== undefined ? { javaRunLimits } : {}),
       ...readWorkspaceHelp(db, wsId, viewer),
       files: fileRows.map(mapWorkspaceFile),
     };
