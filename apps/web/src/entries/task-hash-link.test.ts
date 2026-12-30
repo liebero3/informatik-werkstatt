@@ -170,4 +170,72 @@ describe("task-hash-link — serverless #s=v1... task distribution & ?focus=1", 
     expect(singleDoc.entryHtml).toBe("index.html");
     expect(singleDoc.files[0]!.content).toBe("<h1>Hallo Web</h1>");
   });
+
+  it("targets real static entry URLs (HTTP 200) instead of virtual /app/werkstatt/... paths in Static Mode (#164)", () => {
+    const sqlPayload = {
+      moduleKind: "sql" as const,
+      files: [{ path: "query.sql", content: "SELECT 1;" }],
+    };
+
+    // 1. GitHub Pages / subpath static base
+    const subpathOut = buildServerlessTaskUrl({
+      baseHref: "https://org.github.io/informatik-werkstatt/app/werkstatt/sql",
+      staticMode: true,
+      staticBasePath: "/informatik-werkstatt/",
+      focus: true,
+      payload: sqlPayload,
+    });
+    expect(subpathOut.ok).toBe(true);
+    if (subpathOut.ok) {
+      expect(subpathOut.url).toBe(
+        `https://org.github.io/informatik-werkstatt/?focus=1${subpathOut.hash}`,
+      );
+    }
+
+    // 2. Root static base (`/`)
+    const rootOut = buildServerlessTaskUrl({
+      baseHref: "https://example.org/app/werkstatt/python",
+      staticMode: true,
+      staticBasePath: "/",
+      focus: true,
+      payload: {
+        moduleKind: "python",
+        files: [{ path: "main.py", content: "print(1)" }],
+      },
+    });
+    expect(rootOut.ok).toBe(true);
+    if (rootOut.ok) {
+      expect(rootOut.url).toBe(`https://example.org/?focus=1${rootOut.hash}`);
+    }
+
+    // 3. Relative `./` build after 404.html deep-link with `<base href="/" />`
+    const deepLinkOut = buildServerlessTaskUrl({
+      baseHref: "https://example.org/app/werkstatt/sql",
+      staticMode: true,
+      staticBasePath: "./",
+      documentBaseUri: "https://example.org/",
+      focus: true,
+      payload: sqlPayload,
+    });
+    expect(deepLinkOut.ok).toBe(true);
+    if (deepLinkOut.ok) {
+      expect(deepLinkOut.url).toBe(`https://example.org/?focus=1${deepLinkOut.hash}`);
+    }
+
+    // 4. Relative `./` build loaded from real `index.html` preserves `index.html`
+    const indexHtmlOut = buildServerlessTaskUrl({
+      baseHref: "https://school.github.io/werkstatt/index.html",
+      staticMode: true,
+      staticBasePath: "./",
+      documentBaseUri: "https://school.github.io/werkstatt/index.html",
+      focus: true,
+      payload: sqlPayload,
+    });
+    expect(indexHtmlOut.ok).toBe(true);
+    if (indexHtmlOut.ok) {
+      expect(indexHtmlOut.url).toBe(
+        `https://school.github.io/werkstatt/index.html?focus=1${indexHtmlOut.hash}`,
+      );
+    }
+  });
 });

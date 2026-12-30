@@ -9049,6 +9049,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
             profileId={profile}
             moduleKind={moduleKind}
             staticMode={capabilities.staticMode}
+            staticBasePath={staticBasePath}
             activeFilePath={safeActiveFilePath}
             files={shareableFiles}
           initialTitle={

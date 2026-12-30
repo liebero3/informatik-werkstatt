@@ -16,6 +16,7 @@ import {
   packageWebFilesAsProjectDoc,
 } from "./local-file-exchange.js";
 import type { LocalProjectFile } from "./shareable-files.js";
+import { normalizeStaticBasePath } from "./static-mode.js";
 
 export const MAX_TASK_HASH_B64_LENGTH = 64_000;
 export const MAX_TASK_HASH_FILES = 32;
@@ -245,11 +246,72 @@ export interface BuildServerlessTaskUrlOptions {
   readonly payload: ServerlessTaskPayload;
   readonly focus?: boolean;
   readonly staticMode?: boolean;
+  /**
+   * Configured static deployment base path (`"./"`, `"/"`, or `"/repo/"`).
+   * Ensures shared links in Static Mode target the real static entry path (HTTP 200)
+   * rather than virtual SPA `/app/werkstatt/...` routes.
+   */
+  readonly staticBasePath?: string;
+  /**
+   * Optional `document.baseURI` (used for `"./"` builds after `404.html` deep-links
+   * with `<base href="/" />`) to recover the real static entry URL.
+   */
+  readonly documentBaseUri?: string;
 }
 
 export type BuildServerlessTaskUrlOutcome =
   | { readonly ok: true; readonly url: string; readonly hash: string }
   | { readonly ok: false; readonly errorDe: string };
+
+const VIRTUAL_APP_PATH_RE = /(?:^|\/)app(?:\/|$)/i;
+
+function resolveStaticTaskEntryPathname(
+  url: URL,
+  staticBasePath?: string,
+  documentBaseUri?: string,
+): string {
+  const normalizedBase =
+    staticBasePath !== undefined && staticBasePath.trim().length > 0
+      ? normalizeStaticBasePath(staticBasePath)
+      : undefined;
+
+  // Absolute static base (`"/"` or `"/repo/"`): always target the real static entry,
+  // preserving an explicit `index.html`/`ide.html` file only if already under that base.
+  if (normalizedBase !== undefined && normalizedBase.startsWith("/")) {
+    if (
+      url.pathname === `${normalizedBase}index.html` ||
+      url.pathname === `${normalizedBase}ide.html`
+    ) {
+      return url.pathname;
+    }
+    return normalizedBase;
+  }
+
+  // Relative `"./"` base (or omitted): prefer `document.baseURI` when present (e.g. after
+  // `404.html` deep-link with `<base href="/" />`) so virtual `/app/...` routes map back
+  // to the real static directory or `index.html`.
+  if (documentBaseUri !== undefined && documentBaseUri.trim().length > 0) {
+    try {
+      const docUrl = new URL(documentBaseUri);
+      if (
+        (docUrl.protocol === "http:" || docUrl.protocol === "https:") &&
+        docUrl.origin === url.origin &&
+        !VIRTUAL_APP_PATH_RE.test(docUrl.pathname)
+      ) {
+        return docUrl.pathname;
+      }
+    } catch {
+      // Fall through to pathname normalization below.
+    }
+  }
+
+  if (VIRTUAL_APP_PATH_RE.test(url.pathname)) {
+    const stripped = url.pathname.replace(/\/app(?:\/.*)?$/i, "");
+    return stripped.length > 0 ? `${stripped.replace(/\/+$/, "")}/` : "/";
+  }
+
+  return url.pathname;
+}
 
 /**
  * Builds a complete shareable URL for a serverless task template (`#s=v1...`),
@@ -270,7 +332,13 @@ export function buildServerlessTaskUrl(
     return { ok: false, errorDe: "Basis-Adresse konnte nicht ermittelt werden." };
   }
 
-  if (options.staticMode !== true) {
+  if (options.staticMode === true) {
+    url.pathname = resolveStaticTaskEntryPathname(
+      url,
+      options.staticBasePath,
+      options.documentBaseUri,
+    );
+  } else {
     url.pathname = `/app/werkstatt/${options.payload.moduleKind}`;
   }
 

@@ -10,6 +10,7 @@ export interface ServerlessTaskLinkModalProps {
   readonly profileId: UiProfileId;
   readonly moduleKind: ModuleKind;
   readonly staticMode: boolean;
+  readonly staticBasePath?: string;
   readonly activeFilePath: string;
   readonly files: readonly LocalProjectFile[];
   readonly initialTitle: string;
@@ -30,6 +31,7 @@ export function ServerlessTaskLinkModal({
   profileId,
   moduleKind,
   staticMode,
+  staticBasePath,
   activeFilePath,
   files,
   initialTitle,
@@ -69,9 +71,15 @@ export function ServerlessTaskLinkModal({
       typeof window !== "undefined"
         ? `${window.location.origin}${window.location.pathname}`
         : "https://example.org/";
+    const documentBaseUri =
+      typeof document !== "undefined" && typeof document.baseURI === "string"
+        ? document.baseURI
+        : undefined;
     return buildServerlessTaskUrl({
       baseHref,
       staticMode,
+      ...(staticBasePath !== undefined ? { staticBasePath } : {}),
+      ...(documentBaseUri !== undefined ? { documentBaseUri } : {}),
       focus: withFocus,
       payload: {
         moduleKind,
@@ -90,6 +98,7 @@ export function ServerlessTaskLinkModal({
     open,
     seedSql,
     showSeedSqlField,
+    staticBasePath,
     staticMode,
     title,
     withFocus,

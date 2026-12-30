@@ -88,6 +88,7 @@ const BLOCKED_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
   "ATTACH",
   "DETACH",
   "VACUUM",
+  "REINDEX",
 ]);
 
 const READ_ONLY_PRAGMAS: ReadonlySet<string> = new Set([
@@ -198,15 +199,302 @@ function containsBlockedFunctionCall(tokens: readonly SqlToken[]): string | null
   return null;
 }
 
+const FROM_CLAUSE_TERMINATORS: ReadonlySet<string> = new Set([
+  "WHERE",
+  "GROUP",
+  "HAVING",
+  "WINDOW",
+  "ORDER",
+  "LIMIT",
+  "UNION",
+  "INTERSECT",
+  "EXCEPT",
+  "SET",
+  "VALUES",
+  "SELECT",
+  "RETURNING",
+]);
+
+function normalizeSqlIdent(tok: SqlToken): string {
+  const raw = tok.value;
+  const first = raw[0] ?? "";
+  let inner = raw;
+  if (first === "[" && raw.endsWith("]")) {
+    inner = raw.slice(1, -1);
+  } else if (
+    (first === '"' || first === "`" || first === "'") &&
+    raw.endsWith(first) &&
+    raw.length >= 2
+  ) {
+    inner = raw.slice(1, -1).replaceAll(first + first, first);
+  }
+  return inner.toLowerCase();
+}
+
+function findMatchingRparen(
+  tokens: readonly SqlToken[],
+  lparenIdx: number,
+  limit: number,
+): number {
+  let depth = 0;
+  for (let i = lparenIdx; i < limit; i += 1) {
+    const kind = tokens[i]!.kind;
+    if (kind === "lparen") {
+      depth += 1;
+    } else if (kind === "rparen") {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return limit;
+}
+
+/**
+ * Collects all unqualified table/CTE names referenced inside `tokens[startPos..limit)` in
+ * `FROM` / `JOIN` clauses — including nested parenthesized table/join expressions
+ * (`FROM (c)`, `FROM ((c))`, `FROM (t, c)`, `FROM (c JOIN t)`) and nested subqueries.
+ */
+function collectReferencedCteNames(
+  tokens: readonly SqlToken[],
+  startPos: number,
+  limit: number,
+  candidateNames: ReadonlySet<string>,
+): Set<string> {
+  const referenced = new Set<string>();
+
+  const scanTableList = (listStart: number, listLimit: number): number => {
+    let pos = listStart;
+    while (pos < listLimit) {
+      const tok = tokens[pos]!;
+      if (tok.kind === "semicolon" || tok.kind === "rparen") {
+        break;
+      }
+      if (tok.kind === "word" && FROM_CLAUSE_TERMINATORS.has(tok.upper)) {
+        break;
+      }
+
+      // 1. Parse one table-or-subquery item
+      if (tok.kind === "lparen") {
+        const closeIdx = findMatchingRparen(tokens, pos, listLimit);
+        const innerFirst = tokens[pos + 1];
+        if (
+          innerFirst !== undefined &&
+          innerFirst.kind === "word" &&
+          (innerFirst.upper === "SELECT" ||
+            innerFirst.upper === "VALUES" ||
+            innerFirst.upper === "WITH")
+        ) {
+          scanRange(pos + 1, closeIdx);
+        } else {
+          scanTableList(pos + 1, closeIdx);
+        }
+        pos = closeIdx < listLimit ? closeIdx + 1 : listLimit;
+      } else if (tok.kind === "word" || tok.kind === "identifier") {
+        if (
+          pos + 2 < listLimit &&
+          tokens[pos + 1]!.kind === "dot" &&
+          (tokens[pos + 2]!.kind === "word" || tokens[pos + 2]!.kind === "identifier")
+        ) {
+          // Schema-qualified table (`main.c`) cannot refer to a CTE
+          pos += 3;
+        } else if (pos + 1 < listLimit && tokens[pos + 1]!.kind === "lparen") {
+          // Table-valued function (`fn(...)`): scan arguments for subqueries
+          const closeIdx = findMatchingRparen(tokens, pos + 1, listLimit);
+          scanRange(pos + 2, closeIdx);
+          pos = closeIdx < listLimit ? closeIdx + 1 : listLimit;
+        } else {
+          const tableName = normalizeSqlIdent(tok);
+          if (candidateNames.has(tableName)) {
+            referenced.add(tableName);
+          }
+          pos += 1;
+        }
+      } else {
+        pos += 1;
+        continue;
+      }
+
+      // 2. Skip alias, INDEXED BY, join modifiers, and ON/USING clauses until `,` or `JOIN`
+      let hasNextTable = false;
+      while (pos < listLimit) {
+        const cur = tokens[pos]!;
+        if (cur.kind === "semicolon" || cur.kind === "rparen") {
+          break;
+        }
+        if (cur.kind === "word" && FROM_CLAUSE_TERMINATORS.has(cur.upper)) {
+          break;
+        }
+        if (cur.kind === "comma") {
+          pos += 1;
+          hasNextTable = true;
+          break;
+        }
+        if (cur.kind === "word" && cur.upper === "JOIN") {
+          pos += 1;
+          hasNextTable = true;
+          break;
+        }
+        if (cur.kind === "lparen") {
+          const closeIdx = findMatchingRparen(tokens, pos, listLimit);
+          scanRange(pos + 1, closeIdx);
+          pos = closeIdx < listLimit ? closeIdx + 1 : listLimit;
+          continue;
+        }
+        pos += 1;
+      }
+
+      if (!hasNextTable) {
+        break;
+      }
+    }
+    return pos;
+  };
+
+  const scanRange = (rangeStart: number, rangeLimit: number): void => {
+    let i = rangeStart;
+    while (i < rangeLimit) {
+      const tok = tokens[i]!;
+      if (tok.kind === "word" && tok.upper === "FROM") {
+        i = scanTableList(i + 1, rangeLimit);
+        continue;
+      }
+      i += 1;
+    }
+  };
+
+  scanRange(startPos, limit);
+  return referenced;
+}
+
+/**
+ * Detects both explicit `WITH RECURSIVE` AND implicit recursive CTEs (in SQLite the
+ * `RECURSIVE` keyword is optional!), including self-recursion, mutual recursion cycles
+ * (`a <-> b`), parenthesized table/join expressions (`FROM (c)`, `FROM ((c))`,
+ * `FROM (t, c)`, `FROM (c JOIN t)`), and `WITH` clauses nested inside subqueries.
+ */
 function containsRecursiveCte(tokens: readonly SqlToken[]): boolean {
-  for (let i = 0; i < tokens.length - 1; i += 1) {
+  for (let i = 0; i < tokens.length; i += 1) {
     const cur = tokens[i]!;
-    const next = tokens[i + 1]!;
-    if (cur.kind === "word" && cur.upper === "WITH" && next.kind === "word" && next.upper === "RECURSIVE") {
+    if (cur.kind !== "word" || cur.upper !== "WITH") {
+      continue;
+    }
+    const next = tokens[i + 1];
+    if (next !== undefined && next.kind === "word" && next.upper === "RECURSIVE") {
       return true;
+    }
+
+    // Parse all CTE definitions belonging to this `WITH` clause
+    const cteDefs: { readonly name: string; readonly bodyStart: number; readonly bodyEnd: number }[] = [];
+    let idx = i + 1;
+    while (idx < tokens.length) {
+      const nameTok = tokens[idx];
+      if (nameTok === undefined || (nameTok.kind !== "word" && nameTok.kind !== "identifier")) {
+        break;
+      }
+      const cteName = normalizeSqlIdent(nameTok);
+      idx += 1;
+
+      // Optional CTE column list: `cte_name(col1, col2)`
+      if (tokens[idx]?.kind === "lparen") {
+        const colClose = findMatchingRparen(tokens, idx, tokens.length);
+        idx = colClose < tokens.length ? colClose + 1 : tokens.length;
+      }
+
+      if (tokens[idx]?.kind !== "word" || tokens[idx]!.upper !== "AS") {
+        break;
+      }
+      idx += 1;
+
+      // Optional `[NOT] MATERIALIZED`
+      if (tokens[idx]?.kind === "word" && tokens[idx]!.upper === "NOT") {
+        idx += 1;
+      }
+      if (tokens[idx]?.kind === "word" && tokens[idx]!.upper === "MATERIALIZED") {
+        idx += 1;
+      }
+
+      if (tokens[idx]?.kind !== "lparen") {
+        break;
+      }
+      const bodyEnd = findMatchingRparen(tokens, idx, tokens.length);
+      cteDefs.push({ name: cteName, bodyStart: idx + 1, bodyEnd });
+      idx = bodyEnd < tokens.length ? bodyEnd + 1 : tokens.length;
+
+      if (tokens[idx]?.kind === "comma") {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+
+    if (cteDefs.length === 0) {
+      continue;
+    }
+
+    const cteNames = new Set(cteDefs.map((c) => c.name));
+    const graph = new Map<string, Set<string>>();
+    for (const cte of cteDefs) {
+      const refs = collectReferencedCteNames(tokens, cte.bodyStart, cte.bodyEnd, cteNames);
+      const existing = graph.get(cte.name);
+      if (existing === undefined) {
+        graph.set(cte.name, refs);
+      } else {
+        for (const r of refs) {
+          existing.add(r);
+        }
+      }
+    }
+
+    // 3-color DFS cycle detection (0 = unvisited, 1 = on recursion stack, 2 = acyclic)
+    const state = new Map<string, 0 | 1 | 2>();
+    const hasCycle = (node: string): boolean => {
+      const s = state.get(node) ?? 0;
+      if (s === 1) return true;
+      if (s === 2) return false;
+      state.set(node, 1);
+      for (const dep of graph.get(node) ?? []) {
+        if (hasCycle(dep)) {
+          return true;
+        }
+      }
+      state.set(node, 2);
+      return false;
+    };
+
+    for (const cte of cteDefs) {
+      if (hasCycle(cte.name)) {
+        return true;
+      }
     }
   }
   return false;
+}
+
+/**
+ * Splits and validates an untrusted seed or schema SQL script statement-by-statement
+ * against `checkStatementSafety` (blocking `ATTACH`, `DETACH`, `VACUUM`, `REINDEX`,
+ * `PRAGMA`, blocked SQLite functions, and recursive CTEs) before execution.
+ */
+function prepareSafeSeedStatements(script: string | undefined): readonly string[] {
+  if (script === undefined || script.trim().length === 0) {
+    return [];
+  }
+  const statements = splitSqlStatements(script);
+  const safeSqls: string[] = [];
+  for (const stmtPart of statements) {
+    const { tokens } = tokenizeSql(stmtPart.sql);
+    if (tokens.length === 0) {
+      continue;
+    }
+    const violation = checkStatementSafety(tokens, { allowReadOnlyPragmas: false });
+    if (violation !== null) {
+      throw new Error(violation);
+    }
+    safeSqls.push(stmtPart.sql);
+  }
+  return safeSqls;
 }
 
 function checkStatementSafety(
@@ -223,7 +511,7 @@ function checkStatementSafety(
   }
 
   if (containsRecursiveCte(tokens)) {
-    return "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: WITH RECURSIVE ist im Browser-Modus gesperrt.";
+    return "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Rekursive WITH-Abfragen (WITH RECURSIVE) sind im Browser-Modus gesperrt.";
   }
 
   if (leading === "PRAGMA") {
@@ -377,7 +665,9 @@ export async function executeBrowserSql(
 
     if (effectiveSeed.trim().length > 0) {
       try {
-        db.run(effectiveSeed);
+        for (const seedStmt of prepareSafeSeedStatements(effectiveSeed)) {
+          db.run(seedStmt);
+        }
       } catch (err: unknown) {
         const message = err instanceof Error ? err.message : String(err);
         return {
@@ -616,31 +906,27 @@ export async function createBrowserJavaDatabasePortFactory(
   options: BrowserJavaDatabasePortOptions = {},
 ): Promise<() => JavaDatabasePort> {
   const maxRows = clampRows(options.maxRows, DEFAULT_JAVA_DB_MAX_ROWS, MAX_JAVA_DB_ALLOWED_ROWS);
+  const schemaStatements = prepareSafeSeedStatements(options.schemaSql);
+  const seedStatements = prepareSafeSeedStatements(options.seedSql);
+  const datasetStatements =
+    schemaStatements.length === 0 && seedStatements.length === 0 && options.dataset !== undefined
+      ? prepareSafeSeedStatements(resolveBuiltInDatasetSeedSql(options.dataset))
+      : [];
   const SQL = await loadSqlJs(options);
-  const schemaSql = options.schemaSql !== undefined && options.schemaSql.trim().length > 0
-    ? options.schemaSql
-    : undefined;
-  const seedSql = options.seedSql !== undefined && options.seedSql.trim().length > 0
-    ? options.seedSql
-    : undefined;
-  const datasetSeedSql =
-    schemaSql === undefined && seedSql === undefined && options.dataset !== undefined
-      ? resolveBuiltInDatasetSeedSql(options.dataset)
-      : undefined;
   const readOnlyAfterSeed = options.readOnlyAfterSeed === true;
 
   return (): JavaDatabasePort => {
     const db = new SQL.Database();
     try {
       db.run("PRAGMA foreign_keys = ON;");
-      if (schemaSql !== undefined) {
-        db.run(schemaSql);
+      for (const stmt of schemaStatements) {
+        db.run(stmt);
       }
-      if (seedSql !== undefined) {
-        db.run(seedSql);
+      for (const stmt of seedStatements) {
+        db.run(stmt);
       }
-      if (datasetSeedSql !== undefined) {
-        db.run(datasetSeedSql);
+      for (const stmt of datasetStatements) {
+        db.run(stmt);
       }
     } catch (err: unknown) {
       db.close();

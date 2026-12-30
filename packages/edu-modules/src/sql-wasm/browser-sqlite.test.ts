@@ -98,14 +98,23 @@ ORDER BY likes DESC;`;
     expect(res.result.rows[0]).toEqual({ "id (1)": 1, "id (2)": 101 });
   });
 
-  it("blocks unsafe statements (ATTACH, DETACH, VACUUM, mutating PRAGMA, load_extension, WITH RECURSIVE)", async () => {
+  it("blocks unsafe statements (ATTACH, DETACH, VACUUM, REINDEX, mutating PRAGMA, load_extension, explicit & implicit recursive CTEs)", async () => {
     for (const dangerousSql of [
       "ATTACH DATABASE ':memory:' AS other;",
       "DETACH DATABASE main;",
       "VACUUM;",
+      "REINDEX;",
       "PRAGMA journal_mode = WAL;",
       "SELECT load_extension('evil');",
       "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x FROM cnt;",
+      // SQLite allows recursion WITHOUT the RECURSIVE keyword — must also be blocked!
+      "WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c;",
+      "WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (c)) SELECT n FROM c;",
+      "WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ((c))) SELECT n FROM c;",
+      "WITH c(n) AS (SELECT 1 UNION ALL SELECT c.n + 1 FROM (users, c)) SELECT n FROM c;",
+      "WITH c(n) AS (SELECT 1 UNION ALL SELECT c.n + 1 FROM (c JOIN users ON users.id = c.n)) SELECT n FROM c;",
+      "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b), b(x) AS (SELECT x FROM a) SELECT x FROM a;",
+      "SELECT * FROM (WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c);",
     ]) {
       const res = await executeBrowserSql({
         sql: dangerousSql,
@@ -113,18 +122,64 @@ ORDER BY likes DESC;`;
         profile: "sqlite-standard",
       });
       expect(res.ok).toBe(true);
-      expect(res.result.error).toMatch(/nicht erlaubt/i);
+      expect(res.result.error, `expected block for: ${dangerousSql}`).toMatch(/nicht erlaubt/i);
     }
+
+    // Non-recursive chained CTEs MUST continue to work normally!
+    const validCteRes = await executeBrowserSql({
+      sql: `
+        WITH q1_users AS (SELECT id, username FROM users WHERE grade_level = 'Q1'),
+             user_posts AS (SELECT u.username, COUNT(p.id) AS cnt FROM q1_users u LEFT JOIN posts p ON p.user_id = u.id GROUP BY u.username)
+        SELECT username, cnt FROM user_posts ORDER BY cnt DESC LIMIT 1;
+      `,
+      dataset: "instahub",
+      profile: "sqlite-standard",
+    });
+    expect(validCteRes.result.error).toBeUndefined();
+    expect(validCteRes.result.rowCount).toBe(1);
 
     const dbPort = await createBrowserJavaDatabasePort({ seedSql: INSTAHUB_SEED_SQL });
     try {
-      const recRes = dbPort.executeStatement(
+      for (const recursiveJavaSql of [
         "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x FROM cnt",
-      );
-      expect(recRes.ok).toBe(false);
-      expect(recRes.errorMessage).toMatch(/WITH RECURSIVE/i);
+        "WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c",
+        "WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ((c))) SELECT n FROM c",
+        "WITH c(n) AS (SELECT 1 UNION ALL SELECT c.n + 1 FROM (c JOIN users ON users.id = c.n)) SELECT n FROM c",
+        "WITH a(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM b), b(x) AS (SELECT x FROM a) SELECT x FROM a",
+      ]) {
+        const recRes = dbPort.executeStatement(recursiveJavaSql);
+        expect(recRes.ok, `expected Java DB block for: ${recursiveJavaSql}`).toBe(false);
+        expect(recRes.errorMessage).toMatch(/WITH RECURSIVE|nicht erlaubt/i);
+      }
     } finally {
       dbPort.close?.();
+    }
+  });
+
+  it("validates untrusted seedSql and schemaSql against unsafe statements in both SQL and Java+SQL", async () => {
+    for (const maliciousSeed of [
+      "ATTACH DATABASE ':memory:' AS evil;",
+      "PRAGMA foreign_keys = OFF;",
+      "VACUUM;",
+      "CREATE TABLE t(x INT); INSERT INTO t WITH c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT n FROM c;",
+    ]) {
+      const sqlRes = await executeBrowserSql({
+        sql: "SELECT 1;",
+        seedSql: maliciousSeed,
+        profile: "sqlite-standard",
+      });
+      expect(sqlRes.ok).toBe(true);
+      expect(sqlRes.result.error, `expected seedSql block for: ${maliciousSeed}`).toMatch(
+        /Seed-SQL-Fehler.*nicht erlaubt/i,
+      );
+
+      await expect(
+        createBrowserJavaDatabasePort({ seedSql: maliciousSeed }),
+      ).rejects.toThrow(/nicht erlaubt/i);
+
+      await expect(
+        createBrowserJavaDatabasePort({ schemaSql: maliciousSeed }),
+      ).rejects.toThrow(/nicht erlaubt/i);
     }
   });
 
