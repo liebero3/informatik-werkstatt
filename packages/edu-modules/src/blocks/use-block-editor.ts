@@ -443,10 +443,10 @@ export function useBlockEditor({
 
   const cancelTemplate = useCallback(() => setPendingTemplate(null), []);
 
-  /** Loads a template; asks first when that would delete blocks. */
+  /** Loads a template; asks first when that would delete blocks or custom procedures. */
   const requestTemplate = useCallback(
     (template: BlockTemplate) => {
-      if (flattenBlockIds(doc).length === 0) {
+      if (flattenBlockIds(doc).length === 0 && (doc.procedures?.length ?? 0) === 0) {
         replaceProgram(template);
       } else {
         setPendingTemplate(template);

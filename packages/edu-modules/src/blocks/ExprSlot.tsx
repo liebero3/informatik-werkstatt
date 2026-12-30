@@ -3,6 +3,7 @@ import { useId, useRef } from "preact/hooks";
 import { AngleDial } from "./AngleDial.js";
 import type { BlockProgramMode, ExprNode, ProcedureParam, SensorKind } from "./ast.js";
 import {
+  buildScopedParamLookup,
   formatExprDe,
   formatNumberDe,
   parseNumberDe,
@@ -319,6 +320,15 @@ function NumberSlot({
                 shape="pill"
                 onSelect={(param) => visit.close({ kind: "param_ref", paramId: param.id })}
               />
+              {slot.expected === "any" ? (
+                <button
+                  type="button"
+                  class="oide-btn oide-blk-popover-wide"
+                  onClick={() => visit.close({ kind: "string", value: "" })}
+                >
+                  Stattdessen einen Text eingeben
+                </button>
+              ) : null}
               <RestoreButton
                 expr={visit.restorable}
                 allParamsById={allParamsById}
@@ -347,6 +357,20 @@ function NumberSlot({
               >
                 Stattdessen eine Zahl eingeben
               </button>
+              {slot.expected === "any" ? (
+                <button
+                  type="button"
+                  class="oide-btn oide-blk-popover-wide"
+                  onClick={() => visit.close({ kind: "string", value: "" })}
+                >
+                  Stattdessen einen Text eingeben
+                </button>
+              ) : null}
+              <RestoreButton
+                expr={visit.restorable}
+                allParamsById={allParamsById}
+                onRestore={visit.close}
+              />
             </>
           )}
         </SlotPopover>
@@ -379,8 +403,13 @@ function StringSlot({
     onLeft,
   });
 
-  // When no parameters are in scope and the slot holds plain text, keep a bare inline input.
-  if (isLiteral && matchingParams.length === 0) {
+  // When no parameters are in scope, no type switch is offered, and nothing can be restored, keep a bare inline input.
+  if (
+    isLiteral &&
+    matchingParams.length === 0 &&
+    visit.restorable === null &&
+    slot.expected !== "any"
+  ) {
     return (
       <input
         type="text"
@@ -411,9 +440,14 @@ function StringSlot({
               visit.open();
             }
           }}
-          onFocus={() => {
-            if (!visit.isOpen) {
-              visit.open();
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              if (visit.isOpen) {
+                visit.close();
+              } else {
+                visit.open();
+              }
             }
           }}
         />
@@ -449,6 +483,15 @@ function StringSlot({
               onClick={() => visit.close({ kind: "string", value: "" })}
             >
               Stattdessen einen Text eingeben
+            </button>
+          ) : null}
+          {slot.expected === "any" ? (
+            <button
+              type="button"
+              class="oide-btn oide-blk-popover-wide"
+              onClick={() => visit.close({ kind: "number", value: 0 })}
+            >
+              Stattdessen eine Zahl eingeben
             </button>
           ) : null}
           <RestoreButton
@@ -512,8 +555,13 @@ function ConditionSlot({
 }: EditableSlotProps & { readonly mode: BlockProgramMode }) {
   const { expr, labelDe } = slot;
   const { isNegated, question } = splitNegation(expr);
+  // Only boolean parameters are valid conditions; non-boolean params in `expected === "any"` are
+  // offered separately so they can never be negated into an invalid condition.
+  const booleanParams = matchingParams.filter((param) => param.type === "boolean");
+  const otherParams =
+    slot.expected === "any" ? matchingParams.filter((param) => param.type !== "boolean") : [];
   const conditions: readonly ExprNode[] = [
-    ...matchingParams.map((param): ExprNode => ({ kind: "param_ref", paramId: param.id })),
+    ...booleanParams.map((param): ExprNode => ({ kind: "param_ref", paramId: param.id })),
     ...getConditions(mode),
   ];
   const findCondition = (wanted: ExprNode) =>
@@ -573,6 +621,32 @@ function ConditionSlot({
               </button>
             ))}
           </div>
+          {otherParams.length > 0 ? (
+            <ParamPills
+              params={otherParams}
+              selectedParamId={null}
+              shape="pill"
+              onSelect={(param) => visit.close({ kind: "param_ref", paramId: param.id })}
+            />
+          ) : null}
+          {slot.expected === "any" ? (
+            <>
+              <button
+                type="button"
+                class="oide-btn oide-blk-popover-wide"
+                onClick={() => visit.close({ kind: "number", value: 0 })}
+              >
+                Stattdessen eine Zahl eingeben
+              </button>
+              <button
+                type="button"
+                class="oide-btn oide-blk-popover-wide"
+                onClick={() => visit.close({ kind: "string", value: "" })}
+              >
+                Stattdessen einen Text eingeben
+              </button>
+            </>
+          ) : null}
           <RestoreButton
             expr={visit.restorable}
             allParamsById={allParamsById}
@@ -621,9 +695,14 @@ export function ExprSlot({
     availableParams.length > 0
       ? new Map(availableParams.map((param) => [param.id, param.type]))
       : undefined;
+  // Prefer enclosing procedure's parameters over document-wide fallback when param ids match.
+  const paramLookup = buildScopedParamLookup(availableParams, allParamsById);
   const exprType = inferExprType(expr, scopeParamTypes);
   const isCondition =
-    expected === "boolean" || (expected !== "number" && expected !== "string" && exprType === "boolean");
+    expected === "boolean" || (expected === "any" && exprType === "boolean");
+  const isText =
+    expected === "string" ||
+    (expected === "any" && (expr.kind === "string" || exprType === "string"));
   const matchingParams = availableParams.filter(
     (param) => expected === "any" || param.type === expected,
   );
@@ -632,7 +711,7 @@ export function ExprSlot({
     hintId,
     revision,
     matchingParams,
-    allParamsById,
+    allParamsById: paramLookup,
     onChange,
     onLeft,
   };
@@ -640,12 +719,12 @@ export function ExprSlot({
     <>
       {!readOnly && isCondition ? (
         <ConditionSlot {...editable} mode={mode} />
-      ) : !readOnly && (expected === "string" || (expr.kind === "string" && expected !== "number")) ? (
+      ) : !readOnly && isText ? (
         <StringSlot {...editable} />
       ) : !readOnly && (expr.kind === "number" || expected !== "string") ? (
         <NumberSlot {...editable} />
       ) : (
-        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} allParamsById={allParamsById} />
+        <ExprText expr={expr} shape={isCondition ? "hexagon" : "pill"} allParamsById={paramLookup} />
       )}
       {hint !== null ? (
         <span id={hintId} class="oide-blk-hint">

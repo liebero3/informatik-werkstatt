@@ -1,10 +1,17 @@
 import { h, render, type ComponentChild } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BLOCKS_SCHEMA_VERSION_V2, type BlockProgramDocument, type ProcedureParam } from "./ast.js";
+import {
+  BLOCKS_SCHEMA_VERSION_V2,
+  type BlockProgramDocument,
+  type ExprNode,
+  type ProcedureParam,
+} from "./ast.js";
+import { getBlockTextDe } from "./block-registry.js";
 import { BlockTreeView, type BlockTreeViewProps } from "./BlockTreeView.js";
 import { BlockPalette } from "./BlockPalette.js";
 import { VariablesPanel } from "./BlocksInspectorPanels.js";
+import { getVisibleBlocksPresets } from "./BlocksWorkspaceView.js";
 import { ExprSlot } from "./ExprSlot.js";
 import { getBlocksPreset } from "./examples.js";
 import { getPaletteItems } from "./palette-items.js";
@@ -62,23 +69,31 @@ class FakeNode {
   }
   offsetWidth = 220;
   offsetHeight = 160;
-  focus(): void {}
-  contains(): boolean {
-    return false;
-  }
-  matches(): boolean {
-    return false;
-  }
   addEventListener(type: string, listener: (event: unknown) => void): void {
     this.listeners.set(type.toLowerCase(), listener.bind(this));
   }
   removeEventListener(): void {}
-  /** Knows only the one selector the tree uses: the active insertion mark. */
-  querySelector(): FakeNode | null {
+  /** Knows selectors used by BlockTreeView and useSlotVisit. */
+  querySelector(selector = ""): FakeNode | null {
+    if (selector === "[data-slot-trigger]") {
+      return this.descendants.find((node) => node.attributes.has("data-slot-trigger")) ?? null;
+    }
+    if (selector === "[popover]") {
+      return this.descendants.find((node) => node.attributes.has("popover")) ?? null;
+    }
     return this.descendants.find((node) => node.attributes.get("data-active") === "true") ?? null;
   }
   get descendants(): readonly FakeNode[] {
     return this.childNodes.flatMap((node) => [node, ...node.descendants]);
+  }
+  focus(): void {
+    this.listeners.get("focus")?.({ type: "focus", currentTarget: this, target: this });
+  }
+  contains(node: unknown): boolean {
+    return node === this || this.descendants.includes(node as FakeNode);
+  }
+  matches(): boolean {
+    return false;
   }
 }
 
@@ -501,5 +516,309 @@ describe("Procedures UI (BlockTreeView, ProcedureDialog, VariablesPanel)", () =>
     const outside = await openNumberPopover([]);
     expect(outside.texts).not.toContain("Parameter:");
     expect(outside.texts).not.toContain("laenge");
+  });
+
+  it("resolves procedure-local parameter names correctly when two procedures share the same param.id", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      procedures: [
+        {
+          id: "proc-a",
+          name: "A",
+          params: [{ id: "p-1", name: "seite", type: "number" }],
+          body: [
+            {
+              id: "fwd-a",
+              kind: "turtle_forward",
+              steps: { kind: "param_ref", paramId: "p-1" },
+            },
+          ],
+        },
+        {
+          id: "proc-b",
+          name: "B",
+          params: [{ id: "p-1", name: "strecke", type: "number" }],
+          body: [
+            {
+              id: "fwd-b",
+              kind: "turtle_forward",
+              steps: { kind: "param_ref", paramId: "p-1" },
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(getBlockTextDe(doc.procedures![0]!.body[0]!, doc)).toBe("Gehe seite vor");
+    expect(getBlockTextDe(doc.procedures![1]!.body[0]!, doc)).toBe("Gehe strecke vor");
+
+    const nodes = draw({ doc, onSelectBlock: () => {} });
+    const labels = nodes.flatMap((n) => n.attributes.get("aria-label") ?? []);
+    expect(labels).toContain("Gehe seite vor");
+    expect(labels).toContain("Gehe strecke vor");
+  });
+
+  it("closes StringSlot popover on Escape and text switch without focus-reopen loop, and keeps RestoreButton", async () => {
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    const scopeParams: readonly ProcedureParam[] = [{ id: "p-str", name: "titel", type: "string" }];
+    const allParamsById = new Map(scopeParams.map((p) => [p.id, p]));
+    const root = new FakeNode("root");
+    let currentExpr: ExprNode = { kind: "param_ref", paramId: "p-str" };
+    const show = (availableParams: readonly ProcedureParam[]) =>
+      act(() => {
+        render(
+          h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: "Ausgabetext",
+              expected: "string",
+              expr: currentExpr,
+              apply: () => ({ id: "s", kind: "grid_move" as const }),
+            },
+            mode: "turtle",
+            readOnly: false,
+            availableParams,
+            allParamsById,
+            revision: 0,
+            onChange: (next) => {
+              currentExpr = next;
+            },
+          }) as ComponentChild,
+          root as unknown as Element,
+        );
+      });
+    const hasPopover = () => root.descendants.some((n) => n.attributes.has("popover"));
+
+    // Open popover on param_ref, switch to plain text -> popover stays closed even after focus!
+    await show(scopeParams);
+    const triggerBtn = root.descendants.find((n) => n.localName === "button")!;
+    await act(() => triggerBtn.listeners.get("click")!({ type: "click" }));
+    expect(hasPopover()).toBe(true);
+    const switchBtn = root.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => String(d.data).includes("Stattdessen einen Text eingeben")),
+    )!;
+    await act(() => switchBtn.listeners.get("click")!({ type: "click" }));
+    await show(scopeParams);
+    expect(currentExpr).toEqual({ kind: "string", value: "" });
+    expect(hasPopover()).toBe(false);
+
+    // Click input -> opens popover; Escape closes it and does not reopen on focus.
+    const input = root.descendants.find((n) => n.localName === "input")!;
+    await act(() => input.listeners.get("click")!({ type: "click" }));
+    expect(hasPopover()).toBe(true);
+    const slotSpan = root.descendants.find((n) => n.attributes.get("class") === "oide-blk-slot")!;
+    await act(() =>
+      slotSpan.listeners.get("keydown")!({
+        key: "Escape",
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      }),
+    );
+    expect(hasPopover()).toBe(false);
+
+    // Without matching params: replacing a complex expression keeps RestoreButton reachable!
+    const complexRoot = new FakeNode("root");
+    let complexExpr: ExprNode = {
+      kind: "binary",
+      op: "+",
+      left: { kind: "string", value: "A" },
+      right: { kind: "number", value: 1 },
+    };
+    const showComplex = () =>
+      act(() => {
+        render(
+          h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: "Ausgabetext",
+              expected: "string",
+              expr: complexExpr,
+              apply: () => ({ id: "s", kind: "grid_move" as const }),
+            },
+            mode: "turtle",
+            readOnly: false,
+            availableParams: [],
+            revision: 0,
+            onChange: (next) => {
+              complexExpr = next;
+            },
+          }) as ComponentChild,
+          complexRoot as unknown as Element,
+        );
+      });
+    await showComplex();
+    const complexBtn = complexRoot.descendants.find((n) => n.localName === "button")!;
+    await act(() => complexBtn.listeners.get("click")!({ type: "click" }));
+    const toTextBtn = complexRoot.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => String(d.data).includes("Stattdessen einen Text eingeben")),
+    )!;
+    await act(() => toTextBtn.listeners.get("click")!({ type: "click" }));
+    await showComplex();
+    const restoredInput = complexRoot.descendants.find((n) => n.localName === "input")!;
+    await act(() => restoredInput.listeners.get("click")!({ type: "click" }));
+    const restoreTexts = complexRoot.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(restoreTexts.some((t) => t.includes("Wieder"))).toBe(true);
+  });
+
+  it("handles expected='any' (set_var) typed params safely and shows RestoreButton on NumberSlot param_ref", async () => {
+    vi.stubGlobal("window", {
+      innerHeight: 800,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal("document", {
+      createElementNS: (_namespace: string, name: string) => new FakeNode(name),
+      createTextNode: (data: string) => new FakeNode("#text", String(data)),
+      documentElement: { clientWidth: 1024 },
+      activeElement: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    const scopeParams: readonly ProcedureParam[] = [
+      { id: "p-num", name: "laenge", type: "number" },
+      { id: "p-str", name: "titel", type: "string" },
+      { id: "p-bool", name: "aktiv", type: "boolean" },
+    ];
+    const allParamsById = new Map(scopeParams.map((p) => [p.id, p]));
+
+    // 1. expected="any" with boolean expr -> ConditionSlot offers ONLY boolean param in Ja/Nein-Fragen
+    const boolRoot = new FakeNode("root");
+    render(
+      h(ExprSlot, {
+        slot: {
+          type: "slot",
+          labelDe: "Wert für x",
+          expected: "any",
+          expr: { kind: "boolean", value: true },
+          apply: () => ({ id: "v", kind: "grid_move" as const }),
+        },
+        mode: "turtle",
+        readOnly: false,
+        availableParams: scopeParams,
+        allParamsById,
+        revision: 0,
+        onChange: () => {},
+      }) as ComponentChild,
+      boolRoot as unknown as Element,
+    );
+    const boolTrigger = boolRoot.descendants.find((n) => n.localName === "button")!;
+    await act(() => boolTrigger.listeners.get("click")!({ type: "click" }));
+    const condGroup = boolRoot.descendants.find(
+      (n) => n.attributes.get("aria-label") === "Ja/Nein-Fragen",
+    )!;
+    const condTexts = condGroup.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(condTexts).toContain("aktiv");
+    expect(condTexts).not.toContain("laenge");
+    expect(condTexts).not.toContain("titel");
+    const allBoolPopoverTexts = boolRoot.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(allBoolPopoverTexts).toContain("Stattdessen eine Zahl eingeben");
+    expect(allBoolPopoverTexts).toContain("Stattdessen einen Text eingeben");
+
+    // 2. expected="any" with string param_ref -> routes to StringSlot (offers text switch, not NumberSlot)
+    const strRoot = new FakeNode("root");
+    render(
+      h(ExprSlot, {
+        slot: {
+          type: "slot",
+          labelDe: "Wert für x",
+          expected: "any",
+          expr: { kind: "param_ref", paramId: "p-str" },
+          apply: () => ({ id: "v", kind: "grid_move" as const }),
+        },
+        mode: "turtle",
+        readOnly: false,
+        availableParams: scopeParams,
+        allParamsById,
+        revision: 0,
+        onChange: () => {},
+      }) as ComponentChild,
+      strRoot as unknown as Element,
+    );
+    const strTrigger = strRoot.descendants.find((n) => n.localName === "button")!;
+    await act(() => strTrigger.listeners.get("click")!({ type: "click" }));
+    const strTexts = strRoot.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(strTexts).toContain("Stattdessen einen Text eingeben");
+    expect(strTexts).toContain("Stattdessen eine Zahl eingeben");
+
+    // 3. NumberSlot !isField branch keeps RestoreButton after replacing binary expr with param_ref
+    const numRoot = new FakeNode("root");
+    let numExpr: ExprNode = {
+      kind: "binary",
+      op: "+",
+      left: { kind: "number", value: 10 },
+      right: { kind: "number", value: 20 },
+    };
+    const showNum = () =>
+      act(() => {
+        render(
+          h(ExprSlot, {
+            slot: {
+              type: "slot",
+              labelDe: "Schritte",
+              expected: "number",
+              expr: numExpr,
+              apply: () => ({ id: "f", kind: "grid_move" as const }),
+            },
+            mode: "turtle",
+            readOnly: false,
+            availableParams: scopeParams,
+            allParamsById,
+            revision: 0,
+            onChange: (next) => {
+              numExpr = next;
+            },
+          }) as ComponentChild,
+          numRoot as unknown as Element,
+        );
+      });
+    await showNum();
+    await act(() => numRoot.descendants.find((n) => n.localName === "button")!.listeners.get("click")!({}));
+    const paramBtn = numRoot.descendants.find(
+      (n) =>
+        n.localName === "button" &&
+        n.descendants.some((d) => d.localName === "#text" && d.data === "laenge"),
+    )!;
+    await act(() => paramBtn.listeners.get("click")!({}));
+    await showNum();
+    expect(numExpr).toEqual({ kind: "param_ref", paramId: "p-num" });
+    await act(() => numRoot.descendants.find((n) => n.localName === "button")!.listeners.get("click")!({}));
+    const numRestoreTexts = numRoot.descendants
+      .filter((n) => n.localName === "#text")
+      .map((n) => String(n.data));
+    expect(numRestoreTexts.some((t) => t.includes("Wieder"))).toBe(true);
+  });
+
+  it("filters built-in block presets according to allowProcedures mode", () => {
+    expect(getVisibleBlocksPresets("none").map((p) => p.id)).not.toContain("polygon");
+    expect(getVisibleBlocksPresets("simple").map((p) => p.id)).not.toContain("polygon");
+    expect(getVisibleBlocksPresets("params").map((p) => p.id)).toContain("polygon");
   });
 });

@@ -10,8 +10,6 @@ import {
 import { BLOCKS_PRESETS } from "./examples.js";
 import {
   addProcedure,
-  addProcedureParam,
-  changeProcedureParamType,
   countProcedureCalls,
   createProcedureCallBlock,
   createProcedureDefinition,
@@ -21,9 +19,6 @@ import {
   moveBlock,
   removeById,
   removeProcedure,
-  removeProcedureParam,
-  renameProcedure,
-  renameProcedureParam,
   toggleDisabled,
   updateBlock,
   updateProcedure,
@@ -424,14 +419,22 @@ describe("custom procedure operations (#154 / #169)", () => {
     doc = toggleDisabled(doc, "wrap-proc");
 
     // Rename procedure -> call_procedure keeps stable procedureId
-    const renamed = renameProcedure(doc, procId, "Doppelhaus");
+    const renamed = updateProcedure(doc, procId, {
+      name: "Doppelhaus",
+      params: doc.procedures![0]!.params,
+    });
     expect(renamed.procedures![0]!.name).toBe("Doppelhaus");
     const callAfterRename = findBlockPath(renamed, "call-haus")!.block;
     expect(callAfterRename.kind === "call_procedure" && callAfterRename.procedureId).toBe(procId);
 
     // Add typed params -> call_procedure gets default args automatically
-    let withParams = addProcedureParam(renamed, procId, { id: "p-len", name: "laenge", type: "number" });
-    withParams = addProcedureParam(withParams, procId, { id: "p-flag", name: "malen", type: "boolean" });
+    let withParams = updateProcedure(renamed, procId, {
+      name: "Doppelhaus",
+      params: [
+        { id: "p-len", name: "laenge", type: "number" },
+        { id: "p-flag", name: "malen", type: "boolean" },
+      ],
+    });
     const callWithArgs = findBlockPath(withParams, "call-haus")!.block;
     expect(callWithArgs.kind === "call_procedure" && callWithArgs.args).toEqual({
       "p-len": { kind: "number", value: 0 },
@@ -451,7 +454,13 @@ describe("custom procedure operations (#154 / #169)", () => {
     );
 
     // Rename param -> param_ref & args keep stable paramId and value 75!
-    const paramRenamed = renameProcedureParam(withParams, procId, "p-len", "breite");
+    const paramRenamed = updateProcedure(withParams, procId, {
+      name: "Doppelhaus",
+      params: [
+        { id: "p-len", name: "breite", type: "number" },
+        { id: "p-flag", name: "malen", type: "boolean" },
+      ],
+    });
     expect(paramRenamed.procedures![0]!.params[0]!.name).toBe("breite");
     const callAfterParamRename = findBlockPath(paramRenamed, "call-haus")!.block;
     expect(
@@ -459,7 +468,13 @@ describe("custom procedure operations (#154 / #169)", () => {
     ).toEqual({ kind: "number", value: 75 });
 
     // Change param type number -> string resets incompatible literal arg to ""
-    const retyped = changeProcedureParamType(paramRenamed, procId, "p-len", "string");
+    const retyped = updateProcedure(paramRenamed, procId, {
+      name: "Doppelhaus",
+      params: [
+        { id: "p-len", name: "breite", type: "string" },
+        { id: "p-flag", name: "malen", type: "boolean" },
+      ],
+    });
     const callRetyped = findBlockPath(retyped, "call-haus")!.block;
     expect(callRetyped.kind === "call_procedure" && callRetyped.args["p-len"]).toEqual({
       kind: "string",
@@ -467,7 +482,10 @@ describe("custom procedure operations (#154 / #169)", () => {
     });
 
     // Remove param -> strips arg from call AND replaces dangling param_ref with default literal
-    const paramRemoved = removeProcedureParam(retyped, procId, "p-len");
+    const paramRemoved = updateProcedure(retyped, procId, {
+      name: "Doppelhaus",
+      params: [{ id: "p-flag", name: "malen", type: "boolean" }],
+    });
     const callParamRemoved = findBlockPath(paramRemoved, "call-haus")!.block;
     expect(callParamRemoved.kind === "call_procedure" && Object.keys(callParamRemoved.args)).toEqual([
       "p-flag",
@@ -493,6 +511,61 @@ describe("custom procedure operations (#154 / #169)", () => {
     expect(countProcedureCalls(removed, procId)).toBe(0);
     expect(removed.fibers[0]!.blocks.map((b) => b.id)).toEqual(["a"]);
     expect(parseBlockProgram(serializeBlockProgram(removed))).toEqual(removed);
+  });
+
+  it("keeps another procedure's param_ref intact when two procedures share the same local param.id", () => {
+    const doc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION_V2,
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+      procedures: [
+        {
+          id: "proc-a",
+          name: "A",
+          params: [{ id: "p-1", name: "seite", type: "number" }],
+          body: [
+            {
+              id: "fwd-a",
+              kind: "turtle_forward",
+              steps: { kind: "param_ref", paramId: "p-1" },
+            },
+          ],
+        },
+        {
+          id: "proc-b",
+          name: "B",
+          params: [{ id: "p-1", name: "strecke", type: "number" }],
+          body: [
+            {
+              id: "fwd-b",
+              kind: "turtle_forward",
+              steps: { kind: "param_ref", paramId: "p-1" },
+            },
+          ],
+        },
+      ],
+    };
+
+    // Removing p-1 from proc-a replaces param_ref inside proc-a, but leaves proc-b untouched.
+    const afterParamRemoval = updateProcedure(doc, "proc-a", { name: "A", params: [] });
+    expect(findBlockPath(afterParamRemoval, "fwd-a")!.block).toEqual({
+      id: "fwd-a",
+      kind: "turtle_forward",
+      steps: { kind: "number", value: 0 },
+    });
+    expect(findBlockPath(afterParamRemoval, "fwd-b")!.block).toEqual({
+      id: "fwd-b",
+      kind: "turtle_forward",
+      steps: { kind: "param_ref", paramId: "p-1" },
+    });
+
+    // Deleting proc-a leaves proc-b's param_ref("p-1") untouched too.
+    const afterProcRemoval = removeProcedure(doc, "proc-a");
+    expect(findBlockPath(afterProcRemoval, "fwd-b")!.block).toEqual({
+      id: "fwd-b",
+      kind: "turtle_forward",
+      steps: { kind: "param_ref", paramId: "p-1" },
+    });
   });
 
   it("repairs duplicate block ids across fibers and procedure bodies", () => {

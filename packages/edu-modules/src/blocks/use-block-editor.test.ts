@@ -720,4 +720,25 @@ describe("custom procedures in useBlockEditor", () => {
     expect(view.editor.doc.procedures![0]!.name).toBe("Polygon");
     expect(view.editor.doc.fibers[0]!.blocks).toHaveLength(2);
   });
+
+  it("asks before replacing a program that contains only an empty procedure definition", async () => {
+    const emptyDoc: BlockProgramDocument = {
+      schema: "oide.blocks.v1",
+      mode: "turtle",
+      fibers: [{ id: "main", trigger: "on_start", blocks: [] }],
+    };
+    const view = open(serializeBlockProgram(emptyDoc));
+    await view.outside({});
+    await view.do((editor) => {
+      editor.createProcedure("Haus", []);
+    });
+    expect(view.editor.doc.procedures).toHaveLength(1);
+    expect(view.editor.doc.fibers[0]!.blocks).toEqual([]);
+
+    await view.do((editor) =>
+      editor.requestTemplate({ labelDe: "Vorlage", document: emptyDoc }),
+    );
+    expect(view.editor.pendingTemplate?.labelDe).toBe("Vorlage");
+    expect(view.editor.doc.procedures).toHaveLength(1);
+  });
 });

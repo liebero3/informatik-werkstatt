@@ -188,7 +188,7 @@ function BlockRow({
         <button
           type="button"
           class="oide-blk-name"
-          aria-label={`${getBlockTextDe(block, tree.doc)}${isPaused ? ", pausiert" : ""}`}
+          aria-label={`${getBlockTextDe(block, tree.doc, scopeParams)}${isPaused ? ", pausiert" : ""}`}
           aria-pressed={tree.selectedBlockId === block.id}
           onKeyDown={(e) => onBlockKeyDown?.(block.id, e)}
         >

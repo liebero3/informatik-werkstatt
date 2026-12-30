@@ -10,7 +10,7 @@ import {
   type WorkbenchSecondarySlotPayload,
   type WorkbenchSecondaryTabFocusRequest,
 } from "@oide/ui";
-import type { ProcedureDefinition } from "./ast.js";
+import { hasProcedureFeatures, type ProcedureDefinition } from "./ast.js";
 import { BlockActionBar, HistoryButtons } from "./BlockActionBar.js";
 import { BlockPalette, PaletteButton } from "./BlockPalette.js";
 import { describeInsertionPointDe, getBlockTextDe } from "./block-registry.js";
@@ -21,7 +21,7 @@ import {
   XRayPanel,
 } from "./BlocksInspectorPanels.js";
 import { BlockPicture, BlockTreeView, type MarkVisibility } from "./BlockTreeView.js";
-import { BLOCKS_PRESETS } from "./examples.js";
+import { BLOCKS_PRESETS, type BlocksPreset } from "./examples.js";
 import { countProcedureCalls, createUnusedParamId } from "./operations.js";
 import { getPaletteItems } from "./palette-items.js";
 import {
@@ -62,6 +62,19 @@ const PALETTE_ID = "oide-blocks-palette-drawer";
 /** Returns true when viewport height is tight (e.g. phone/tablet landscape <= 520px, Issue #104). */
 export function isShortViewportHeight(heightPx: number): boolean {
   return heightPx > 0 && heightPx <= 520;
+}
+
+/** Filters built-in templates to match the active `allowProcedures` disclosure level. */
+export function getVisibleBlocksPresets(allowProcedures: ProcedureMode): readonly BlocksPreset[] {
+  if (allowProcedures === "params") {
+    return BLOCKS_PRESETS;
+  }
+  if (allowProcedures === "simple") {
+    return BLOCKS_PRESETS.filter((preset) =>
+      (preset.document.procedures ?? []).every((proc) => proc.params.length === 0),
+    );
+  }
+  return BLOCKS_PRESETS.filter((preset) => !hasProcedureFeatures(preset.document));
 }
 
 /** Palette starts closed on short screens and closes when rotating into one (#104). */
@@ -334,7 +347,12 @@ function BlocksEditor({
 
   const paletteToggleDe = paletteOpen ? "Bausteine ausblenden" : "+ Bausteine einfügen";
   const markPlaceDe = describeInsertionPointDe(doc, editor.insertionPoint);
-  const presetId = BLOCKS_PRESETS.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
+  const availablePresets = useMemo(
+    () => getVisibleBlocksPresets(allowProcedures),
+    [allowProcedures],
+  );
+  const presetId =
+    availablePresets.find((p) => p.document.meta?.title === doc.meta?.title)?.id ?? "";
   const isSplitSlot = onSecondarySlotChange !== undefined;
   const editorPane = (
     <div
@@ -367,7 +385,7 @@ function BlocksEditor({
           disabled={!canEdit}
           value={presetId}
           onChange={(e) => {
-            const preset = BLOCKS_PRESETS.find(({ id }) => id === e.currentTarget.value);
+            const preset = availablePresets.find(({ id }) => id === e.currentTarget.value);
             e.currentTarget.value = presetId; // names the loaded template, not the wish
             if (preset !== undefined) {
               editor.requestTemplate(preset);
@@ -375,7 +393,7 @@ function BlocksEditor({
           }}
         >
           <option value="">Vorlage laden…</option>
-          {BLOCKS_PRESETS.map((preset) => (
+          {availablePresets.map((preset) => (
             <option key={preset.id} value={preset.id}>
               {preset.labelDe}
             </option>

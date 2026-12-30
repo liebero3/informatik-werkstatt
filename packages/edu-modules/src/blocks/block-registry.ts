@@ -12,6 +12,7 @@ import {
 import {
   assertNever,
   findBlockPath,
+  getBlockBranches,
   getBlocksAt,
   type InsertionBranch,
   type InsertionPoint,
@@ -437,12 +438,46 @@ export function buildParamLookup(
   return map;
 }
 
+/** Overlays local procedure parameters ahead of the document-wide fallback lookup. */
+export function buildScopedParamLookup(
+  scopeParams?: readonly ProcedureParam[],
+  fallback?: ReadonlyMap<string, ProcedureParam>,
+): ReadonlyMap<string, ProcedureParam> | undefined {
+  if ((scopeParams === undefined || scopeParams.length === 0) && fallback === undefined) {
+    return undefined;
+  }
+  const map = new Map<string, ProcedureParam>(fallback);
+  if (scopeParams !== undefined) {
+    for (const param of scopeParams) {
+      map.set(param.id, param);
+    }
+  }
+  return map;
+}
+
+function containsBlockId(blocks: readonly BlockNode[], blockId: string): boolean {
+  for (const block of blocks) {
+    if (block.id === blockId) {
+      return true;
+    }
+    for (const { blocks: nested } of getBlockBranches(block)) {
+      if (containsBlockId(nested, blockId)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** The whole block as one readable sentence, e.g. "Drehe 60° links". */
 export function getBlockTextDe(
   block: BlockNode,
   doc?: Pick<BlockProgramDocument, "procedures">,
+  scopeParams?: readonly ProcedureParam[],
 ): string {
-  const params = buildParamLookup(doc?.procedures);
+  const resolvedScope =
+    scopeParams ?? doc?.procedures?.find((proc) => containsBlockId(proc.body, block.id))?.params;
+  const params = buildScopedParamLookup(resolvedScope, buildParamLookup(doc?.procedures));
   return describeBlock(block, doc?.procedures)
     .parts.map((part) => getPartTextDe(part, params))
     .join(" ")

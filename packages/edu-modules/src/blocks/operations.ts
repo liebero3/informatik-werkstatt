@@ -619,135 +619,75 @@ export function updateProcedure(
       removedParamDefaults.set(oldParam.id, defaultExprForParamType(oldParam.type));
     }
   }
+  const otherProcedureParamIds = new Set<string>();
+  for (const proc of procedures) {
+    if (proc.id !== procedureId) {
+      for (const param of proc.params) {
+        otherProcedureParamIds.add(param.id);
+      }
+    }
+  }
 
   const nextProcedures = procedures.map((p) =>
     p.id === procedureId ? { ...p, name: nextName, params: normalizedParams } : p,
   );
   let result: BlockProgramDocument = { ...doc, procedures: nextProcedures };
 
-  // Synchronize all call_procedure blocks and replace any param_ref pointing to removed params.
-  const syncBlocks = (blocks: readonly BlockNode[]): readonly BlockNode[] =>
-    mapStable(blocks, (rawBlock) => {
-      let block = mapBranches(rawBlock, syncBlocks);
-      if (removedParamDefaults.size > 0) {
-        block = mapBlockExprs(block, (expr) =>
-          expr.kind === "param_ref"
-            ? (removedParamDefaults.get(expr.paramId) ?? expr)
-            : expr,
-        );
-      }
-      if (block.kind === "call_procedure" && block.procedureId === procedureId) {
-        const nextArgs: Record<string, ExprNode> = {};
-        let argsChanged = Object.keys(block.args).length !== normalizedParams.length;
-        for (const param of normalizedParams) {
-          const hadOwn = Object.hasOwn(block.args, param.id);
-          const existingArg = hadOwn ? block.args[param.id]! : undefined;
-          const prevParam = oldParamsById.get(param.id);
-          const typeChanged = prevParam !== undefined && prevParam.type !== param.type;
-          const chosen =
-            existingArg !== undefined && (!typeChanged || isLiteralCompatibleWithParamType(existingArg, param.type))
-              ? existingArg
-              : defaultExprForParamType(param.type);
-          if (!hadOwn || chosen !== existingArg) {
-            argsChanged = true;
-          }
-          Object.defineProperty(nextArgs, param.id, {
-            value: chosen,
-            enumerable: true,
-            writable: true,
-            configurable: true,
+  // Synchronize all call_procedure blocks and replace removed param_refs without touching
+  // another procedure's own parameter that happens to share the same local param.id.
+  const syncBlocks = (blocks: readonly BlockNode[], stackId: string): readonly BlockNode[] => {
+    const visit = (list: readonly BlockNode[]): readonly BlockNode[] =>
+      mapStable(list, (rawBlock) => {
+        let block = mapBranches(rawBlock, visit);
+        if (removedParamDefaults.size > 0) {
+          block = mapBlockExprs(block, (expr) => {
+            if (expr.kind !== "param_ref") {
+              return expr;
+            }
+            const fallback = removedParamDefaults.get(expr.paramId);
+            if (fallback === undefined) {
+              return expr;
+            }
+            if (stackId !== procedureId && otherProcedureParamIds.has(expr.paramId)) {
+              return expr;
+            }
+            return fallback;
           });
         }
-        if (argsChanged) {
-          block = { ...block, args: nextArgs };
+        if (block.kind === "call_procedure" && block.procedureId === procedureId) {
+          const nextArgs: Record<string, ExprNode> = {};
+          let argsChanged = Object.keys(block.args).length !== normalizedParams.length;
+          for (const param of normalizedParams) {
+            const hadOwn = Object.hasOwn(block.args, param.id);
+            const existingArg = hadOwn ? block.args[param.id]! : undefined;
+            const prevParam = oldParamsById.get(param.id);
+            const typeChanged = prevParam !== undefined && prevParam.type !== param.type;
+            const chosen =
+              existingArg !== undefined &&
+              (!typeChanged || isLiteralCompatibleWithParamType(existingArg, param.type))
+                ? existingArg
+                : defaultExprForParamType(param.type);
+            if (!hadOwn || chosen !== existingArg) {
+              argsChanged = true;
+            }
+            Object.defineProperty(nextArgs, param.id, {
+              value: chosen,
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+          if (argsChanged) {
+            block = { ...block, args: nextArgs };
+          }
         }
-      }
-      return block;
-    });
+        return block;
+      });
+    return visit(blocks);
+  };
 
   result = mapStacks(result, syncBlocks);
   return normalizeDocSchema(result);
-}
-
-/** Renames a procedure without breaking any `call_procedure` blocks (which reference `procedureId`). */
-export function renameProcedure(
-  doc: BlockProgramDocument,
-  procedureId: string,
-  nextName: string,
-): BlockProgramDocument {
-  const proc = doc.procedures?.find((p) => p.id === procedureId);
-  return proc === undefined ? doc : updateProcedure(doc, procedureId, { name: nextName, params: proc.params });
-}
-
-/** Adds a typed parameter to a procedure and populates default args on existing call blocks. */
-export function addProcedureParam(
-  doc: BlockProgramDocument,
-  procedureId: string,
-  param: { readonly id?: string; readonly name: string; readonly type: ProcedureParamType },
-): BlockProgramDocument {
-  const proc = doc.procedures?.find((p) => p.id === procedureId);
-  if (proc === undefined || proc.params.length >= MAX_PROCEDURE_PARAMS || !isValidParamName(param.name)) {
-    return doc;
-  }
-  const existingIds = new Set(proc.params.map((p) => p.id));
-  const paramId =
-    param.id !== undefined && isValidParamName(param.id) && !existingIds.has(param.id.trim())
-      ? param.id.trim()
-      : createUnusedParamId(doc, existingIds);
-  return updateProcedure(doc, procedureId, {
-    name: proc.name,
-    params: [...proc.params, { id: paramId, name: param.name.trim(), type: param.type }],
-  });
-}
-
-/** Renames a procedure parameter in place without breaking any `param_ref` or `call_procedure` args. */
-export function renameProcedureParam(
-  doc: BlockProgramDocument,
-  procedureId: string,
-  paramId: string,
-  nextName: string,
-): BlockProgramDocument {
-  const proc = doc.procedures?.find((p) => p.id === procedureId);
-  if (proc === undefined || !proc.params.some((p) => p.id === paramId)) {
-    return doc;
-  }
-  return updateProcedure(doc, procedureId, {
-    name: proc.name,
-    params: proc.params.map((p) => (p.id === paramId ? { ...p, name: nextName } : p)),
-  });
-}
-
-/** Changes a procedure parameter's type and resets incompatible literal args on existing call blocks. */
-export function changeProcedureParamType(
-  doc: BlockProgramDocument,
-  procedureId: string,
-  paramId: string,
-  nextType: ProcedureParamType,
-): BlockProgramDocument {
-  const proc = doc.procedures?.find((p) => p.id === procedureId);
-  if (proc === undefined || !proc.params.some((p) => p.id === paramId)) {
-    return doc;
-  }
-  return updateProcedure(doc, procedureId, {
-    name: proc.name,
-    params: proc.params.map((p) => (p.id === paramId ? { ...p, type: nextType } : p)),
-  });
-}
-
-/** Removes a parameter from a procedure, cleans up `call_procedure.args`, and replaces dangling `param_ref`s. */
-export function removeProcedureParam(
-  doc: BlockProgramDocument,
-  procedureId: string,
-  paramId: string,
-): BlockProgramDocument {
-  const proc = doc.procedures?.find((p) => p.id === procedureId);
-  if (proc === undefined || !proc.params.some((p) => p.id === paramId)) {
-    return doc;
-  }
-  return updateProcedure(doc, procedureId, {
-    name: proc.name,
-    params: proc.params.filter((p) => p.id !== paramId),
-  });
 }
 
 /** Removes a procedure definition and cleanly removes all `call_procedure` blocks that called it. */
@@ -764,6 +704,12 @@ export function removeProcedure(
     target.params.map((param) => [param.id, defaultExprForParamType(param.type)]),
   );
   const remaining = procedures.filter((p) => p.id !== procedureId);
+  const remainingParamIds = new Set<string>();
+  for (const proc of remaining) {
+    for (const param of proc.params) {
+      remainingParamIds.add(param.id);
+    }
+  }
   const pruneCalls = (blocks: readonly BlockNode[]): readonly BlockNode[] => {
     const filtered = blocks.some(
       (block) => block.kind === "call_procedure" && block.procedureId === procedureId,
@@ -775,11 +721,12 @@ export function removeProcedure(
     return mapStable(filtered, (rawBlock) => {
       let block = mapBranches(rawBlock, pruneCalls);
       if (removedParamDefaults.size > 0) {
-        block = mapBlockExprs(block, (expr) =>
-          expr.kind === "param_ref"
-            ? (removedParamDefaults.get(expr.paramId) ?? expr)
-            : expr,
-        );
+        block = mapBlockExprs(block, (expr) => {
+          if (expr.kind !== "param_ref" || remainingParamIds.has(expr.paramId)) {
+            return expr;
+          }
+          return removedParamDefaults.get(expr.paramId) ?? expr;
+        });
       }
       return block;
     });

@@ -6,11 +6,11 @@ import {
   validateAutomatonDocument,
 } from "@oide/edu-modules/automata";
 import {
+  flattenBlockIds,
   parseBlockProgram,
   runBlocksProgram,
   validateBlockProgram,
-  type BlockNode,
-} from "@oide/edu-modules/blocks";
+} from "@oide/edu-modules/blocks/core";
 import { parsePython, PythonSyntaxError, runPython } from "@oide/edu-modules/python";
 import { parseStruktogrammDocument } from "@oide/edu-modules/struktogramm/doc";
 import { validateWebProjectDocument } from "@oide/edu-modules/web";
@@ -438,19 +438,6 @@ function checkPython(
   return diagnostics;
 }
 
-function countBlocks(blocks: readonly BlockNode[]): number {
-  let count = 0;
-  for (const block of blocks) {
-    count += 1;
-    if ("body" in block) {
-      count += countBlocks(block.body);
-    } else if (block.kind === "if_else") {
-      count += countBlocks(block.thenBody) + countBlocks(block.elseBody);
-    }
-  }
-  return count;
-}
-
 function checkBlocksSolution(
   contents: TaskContents,
   solution: readonly TaskSourceFile[],
@@ -462,7 +449,7 @@ function checkBlocksSolution(
     }
     const diagnostics: VerifyDiagnostic[] = [];
     const doc = parseBlockProgram(file.content);
-    const blockCount = doc.fibers.reduce((sum, fiber) => sum + countBlocks(fiber.blocks), 0);
+    const blockCount = flattenBlockIds(doc).length;
     if (maxBlocks !== undefined && blockCount > maxBlocks) {
       diagnostics.push(
         error(
