@@ -202,6 +202,12 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
         "SELECT sqlite_compileoption_used('ENABLE_FTS5')",
         "SELECT sqlite_log(0, 'x')",
         "SELECT fts3_tokenizer('simple')",
+        // Regression (#163): quoted identifier calls to blocked SQLite functions must also be blocked!
+        'SELECT "sqlite_compileoption_get"(0)',
+        "SELECT `sqlite_compileoption_get`(0)",
+        "SELECT [sqlite_compileoption_get](0)",
+        'SELECT "load_extension"(\'evil.so\')',
+        'SELECT "SQLite_Log"(0, \'x\')',
       ]) {
         const res = port.executeStatement(badSql);
         expect(res.ok, `SQL must be blocked in executeStatement: ${badSql}`).toBe(false);
@@ -249,12 +255,28 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
     expect(selectRes.ok).toBe(true);
     expect(selectRes.data).toEqual([["1"], ["2"], ["3"], ["4"]]);
 
-    // Valid non-recursive read-only CTE remains allowed
+    // Valid non-recursive read-only CTE AND SQLite scalar REPLACE(...) function remain allowed
     const validCte = port.executeStatement(
       "WITH top2 AS (SELECT n FROM nums ORDER BY n ASC LIMIT 2) SELECT n FROM top2",
     );
     expect(validCte.ok).toBe(true);
     expect(validCte.data).toEqual([["1"], ["2"]]);
+
+    // Regression (#163): SELECT REPLACE(...) must succeed under readOnly: true (matching node:sqlite)
+    const replacePortRes = port.executeStatement(
+      "SELECT REPLACE('abc', 'a', 'A') AS txt FROM nums WHERE n = 1",
+    );
+    expect(replacePortRes.ok).toBe(true);
+    expect(replacePortRes.data).toEqual([["Abc"]]);
+
+    const replaceInteractiveRes = session.executeInteractiveSql(
+      "WITH c AS (SELECT 'abc' AS s) SELECT REPLACE(s, 'a', 'A') AS txt FROM c;",
+    );
+    expect(replaceInteractiveRes.ok).toBe(true);
+    expect(replaceInteractiveRes.rows).toEqual([["Abc"]]);
+    expect(replaceInteractiveRes.dml).toBeUndefined();
+    expect(replaceInteractiveRes.changes).toBeUndefined();
+    expect(replaceInteractiveRes.snapshot.mutated).toBe(false);
 
     // Direct writes AND WITH-CTE DML bypasses MUST all be blocked in both executeStatement & interactive SQL!
     for (const writeSql of [
@@ -285,6 +307,46 @@ describe("Browser SQLite JavaDatabasePort Adapter (MIT sql.js asm.js, #163)", ()
     const afterClose = port.executeStatement("SELECT COUNT(*) FROM nums");
     expect(afterClose.ok).toBe(false);
     expect(afterClose.errorMessage).toBe("Datenbankverbindung ist bereits geschlossen.");
+  });
+
+  it("classifies SELECT REPLACE(...) as read-only and CREATE TABLE ... ON DELETE CASCADE as DDL (#163)", async () => {
+    const session = await BrowserSqliteSession.create({
+      schemaSql: SCHOOL_SCHEMA_SQL,
+      seedSql: SCHOOL_SEED_SQL,
+    });
+    try {
+      // 1. SELECT REPLACE(...) in read-write mode must NEVER mark mutated=true or dml=true
+      const port = session.createJavaDatabasePort();
+      const portReplace = port.executeStatement(
+        "SELECT REPLACE(username, 'a', 'A') FROM users WHERE id = 1",
+      );
+      expect(portReplace.ok).toBe(true);
+      expect(portReplace.data).toEqual([["AdA_l"]]);
+      expect(session.isMutated).toBe(false);
+
+      const interactiveReplace = session.executeInteractiveSql(
+        "SELECT REPLACE(username, 'a', 'A') AS u FROM users WHERE id = 1;",
+      );
+      expect(interactiveReplace.ok).toBe(true);
+      expect(interactiveReplace.rows).toEqual([["AdA_l"]]);
+      expect(interactiveReplace.dml).toBeUndefined();
+      expect(interactiveReplace.changes).toBeUndefined();
+      expect(interactiveReplace.snapshot.mutated).toBe(false);
+      expect(session.isMutated).toBe(false);
+
+      // 2. CREATE TABLE ... REFERENCES ... ON DELETE CASCADE must be classified as DDL (dml=false, mutated=true)
+      const ddlRes = session.executeInteractiveSql(
+        "CREATE TABLE comments (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE);",
+      );
+      expect(ddlRes.ok).toBe(true);
+      expect(ddlRes.dml).toBe(false);
+      expect(ddlRes.changes).toBe(0);
+      expect(ddlRes.snapshot.mutated).toBe(true);
+      expect(session.isMutated).toBe(true);
+      expect(ddlRes.snapshot.schema.tables.some((t) => t.name === "comments")).toBe(true);
+    } finally {
+      session.dispose();
+    }
   });
 
   it("surfaces invalid seed SQL gracefully without throwing", async () => {
@@ -655,5 +717,180 @@ describe("Java Exec Worker Live SQLite Integration, JUnit Isolation & NRW-KLP St
     disposeJavaDebugSession(session);
     disposeJavaDebugSession(session);
     expect(disposeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates worker live DB sessions across distinct sessionIds even when seedSql is identical (#163)", async () => {
+    const sessionAConfig: JavaDatabaseConfig = {
+      seedSql: NRW_SCHULBIBLIOTHEK_SEED_SQL,
+      sessionId: "ws-A::0",
+    };
+    const sessionBConfig: JavaDatabaseConfig = {
+      seedSql: NRW_SCHULBIBLIOTHEK_SEED_SQL,
+      sessionId: "ws-B::0",
+    };
+
+    // Mutate Session A via Java INSERT
+    const runA = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 30,
+      database: sessionAConfig,
+      source: `
+        public class Main {
+          public static void main(String[] args) {
+            DatabaseConnector db = new DatabaseConnector("", 0, "schulbibliothek", "", "");
+            db.executeStatement("INSERT INTO ausleihen (buch_id, schueler, datum) VALUES (1, 'LeakCheck', '2026-09-29')");
+            db.close();
+          }
+        }
+      `,
+    });
+    expect(runA.kind).toBe("java:run:result");
+    if (runA.kind !== "java:run:result") return;
+    expect(runA.result.databaseSnapshot?.mutated).toBe(true);
+    expect(
+      runA.result.databaseSnapshot?.tables.find((t) => t.name === "ausleihen")?.totalRowCount,
+    ).toBe(3);
+
+    // Switch to Session B with identical seedSql -> MUST start cleanly with mutated: false and 2 rows!
+    const inspectB = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:db:inspect",
+      requestId: 31,
+      database: sessionBConfig,
+    });
+    expect(inspectB.kind).toBe("java:db:snapshot");
+    if (inspectB.kind !== "java:db:snapshot") return;
+    expect(inspectB.snapshot.mutated).toBe(false);
+    expect(inspectB.snapshot.tables.find((t) => t.name === "ausleihen")?.totalRowCount).toBe(2);
+  });
+
+  it("preserves pre-run checkpoint across read-only Test-SQL during awaiting_input AND rolls back abandoned paused runs on fresh Run (#163)", async () => {
+    const interactiveDbConfig: JavaDatabaseConfig = {
+      schemaSql: `
+        CREATE TABLE log_entries (
+          id INTEGER PRIMARY KEY,
+          label TEXT NOT NULL
+        );
+      `,
+      seedSql: "INSERT INTO log_entries (id, label) VALUES (1, 'seed');",
+      sessionId: "checkpoint-edge-cases",
+    };
+
+    const scannerSource = `
+      import java.util.Scanner;
+
+      public class Main {
+        public static void main(String[] args) {
+          DatabaseConnector db = new DatabaseConnector("", 0, "log", "", "");
+          db.executeStatement("INSERT INTO log_entries (id, label) VALUES (10, 'before-input')");
+          if (db.getErrorMessage() != null) {
+            System.out.println("PRE-ERR=" + db.getErrorMessage());
+          }
+          Scanner sc = new Scanner(System.in);
+          String name = sc.nextLine();
+          db.executeStatement("INSERT INTO log_entries (id, label) VALUES (11, '" + name + "')");
+          if (db.getErrorMessage() != null) {
+            System.out.println("POST-ERR=" + db.getErrorMessage());
+          }
+          db.executeStatement("SELECT COUNT(*) FROM log_entries");
+          System.out.println("TOTAL=" + db.getCurrentQueryResult().getData()[0][0]);
+          db.close();
+        }
+      }
+    `;
+
+    // Case 1: Read-only SELECT in Test-SQL during awaiting_input pause MUST NOT drop checkpoint
+    const pause1 = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 40,
+      database: interactiveDbConfig,
+      source: scannerSource,
+      stdinLines: [],
+      interactiveInput: true,
+    });
+    expect(pause1.kind).toBe("java:run:result");
+    if (pause1.kind !== "java:run:result") return;
+    expect(pause1.result.exitStatus).toBe("awaiting_input");
+
+    const midPauseSelect = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:db:query",
+      requestId: 41,
+      database: interactiveDbConfig,
+      sql: "SELECT id, label FROM log_entries ORDER BY id ASC;",
+    });
+    expect(midPauseSelect.kind).toBe("java:db:query:result");
+    if (midPauseSelect.kind !== "java:db:query:result") return;
+    expect(midPauseSelect.result.ok).toBe(true);
+    expect(midPauseSelect.result.rows).toEqual([
+      ["1", "seed"],
+      ["10", "before-input"],
+    ]);
+
+    const resume1 = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 42,
+      database: interactiveDbConfig,
+      source: scannerSource,
+      stdinLines: ["Ada"],
+      interactiveInput: true,
+      stdinReplay: true,
+    });
+    expect(resume1.kind).toBe("java:run:result");
+    if (resume1.kind !== "java:run:result") return;
+    expect(resume1.result.exitStatus).toBe("ok");
+    expect(resume1.result.stdout).not.toContain("PRE-ERR=");
+    expect(resume1.result.stdout).not.toContain("POST-ERR=");
+    expect(resume1.result.stdout).toContain("TOTAL=3");
+
+    // Reset before Case 2
+    await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:db:reset",
+      requestId: 43,
+      database: interactiveDbConfig,
+    });
+
+    // Case 2: Abandoned awaiting_input run followed by a fresh non-replay run MUST roll back
+    // the abandoned run's pre-input INSERT instead of failing with UNIQUE constraint error!
+    const pause2 = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 44,
+      database: interactiveDbConfig,
+      source: scannerSource,
+      stdinLines: [],
+      interactiveInput: true,
+    });
+    expect(pause2.kind).toBe("java:run:result");
+    if (pause2.kind !== "java:run:result") return;
+    expect(pause2.result.exitStatus).toBe("awaiting_input");
+
+    const freshAfterAbandon = await executeJavaRequestAsync({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:run",
+      requestId: 45,
+      database: interactiveDbConfig,
+      source: scannerSource,
+      stdinLines: ["Bob"],
+      interactiveInput: true,
+      // No stdinReplay: fresh run after abandoning pause2!
+    });
+    expect(freshAfterAbandon.kind).toBe("java:run:result");
+    if (freshAfterAbandon.kind !== "java:run:result") return;
+    expect(freshAfterAbandon.result.exitStatus).toBe("ok");
+    expect(freshAfterAbandon.result.stdout).not.toContain("PRE-ERR=");
+    expect(freshAfterAbandon.result.stdout).not.toContain("POST-ERR=");
+    expect(freshAfterAbandon.result.stdout).toContain("TOTAL=3");
+    expect(
+      freshAfterAbandon.result.databaseSnapshot?.tables.find((t) => t.name === "log_entries")?.rows,
+    ).toEqual([
+      ["1", "seed"],
+      ["10", "before-input"],
+      ["11", "Bob"],
+    ]);
   });
 });

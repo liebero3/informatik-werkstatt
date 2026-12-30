@@ -55,38 +55,22 @@ const BLOCKED_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
   "VACUUM",
 ]);
 
-const READ_ONLY_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
+const READ_ONLY_VERBS: ReadonlySet<string> = new Set([
   "SELECT",
   "VALUES",
-  "WITH",
 ]);
 
-const PURE_DML_KEYWORDS: ReadonlySet<string> = new Set([
+const PURE_DML_VERBS: ReadonlySet<string> = new Set([
   "INSERT",
   "UPDATE",
   "DELETE",
   "REPLACE",
 ]);
 
-const DDL_KEYWORDS: ReadonlySet<string> = new Set([
+const DDL_VERBS: ReadonlySet<string> = new Set([
   "CREATE",
   "ALTER",
   "DROP",
-]);
-
-const READ_ONLY_FORBIDDEN_KEYWORDS: ReadonlySet<string> = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "REPLACE",
-  "CREATE",
-  "ALTER",
-  "DROP",
-  "ATTACH",
-  "DETACH",
-  "PRAGMA",
-  "VACUUM",
-  "REINDEX",
 ]);
 
 const BLOCKED_SQLITE_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -176,6 +160,124 @@ function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): 
   return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
 }
 
+function unquoteSqlIdentifier(token: SqlToken): string | null {
+  if (token.kind === "word") {
+    return token.value;
+  }
+  if (token.kind !== "identifier") {
+    return null;
+  }
+  const raw = token.value;
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replaceAll('""', '"');
+  }
+  if (raw.length >= 2 && raw.startsWith("`") && raw.endsWith("`")) {
+    return raw.slice(1, -1).replaceAll("``", "`");
+  }
+  if (raw.length >= 2 && raw.startsWith("[") && raw.endsWith("]")) {
+    return raw.slice(1, -1);
+  }
+  return raw;
+}
+
+/**
+ * Skips a balanced `(...)` parenthesized group starting at `startIndex` (which must
+ * point to an `lparen` token). Returns the index immediately after the matching `rparen`,
+ * or `-1` if unbalanced.
+ */
+function skipBalancedParens(tokens: readonly SqlToken[], startIndex: number): number {
+  if (tokens[startIndex]?.kind !== "lparen") {
+    return -1;
+  }
+  let depth = 0;
+  for (let i = startIndex; i < tokens.length; i += 1) {
+    const kind = tokens[i]!.kind;
+    if (kind === "lparen") {
+      depth += 1;
+    } else if (kind === "rparen") {
+      depth -= 1;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
+ * Resolves the top-level SQL statement verb AFTER any optional `WITH ...` CTE clause
+ * at parenthesis depth 0 (so e.g. `SELECT REPLACE(a, 'x', 'y')` resolves to `"SELECT"`,
+ * `CREATE TABLE ... ON DELETE CASCADE` resolves to `"CREATE"`, and
+ * `WITH cte AS (SELECT 1) DELETE FROM t` resolves to `"DELETE"`).
+ * Returns `null` if the statement or CTE header is malformed (fail-closed in `readOnly`).
+ */
+function resolveTopLevelSqlVerb(tokens: readonly SqlToken[]): string | null {
+  const first = tokens[0];
+  if (first === undefined || first.kind !== "word") {
+    return null;
+  }
+  if (first.upper !== "WITH") {
+    return first.upper;
+  }
+
+  let i = 1;
+  if (tokens[i]?.kind === "word" && tokens[i]!.upper === "RECURSIVE") {
+    i += 1;
+  }
+
+  let parsedAnyCte = false;
+  while (i < tokens.length) {
+    // CTE name
+    const nameTok = tokens[i];
+    if (nameTok === undefined || (nameTok.kind !== "word" && nameTok.kind !== "identifier")) {
+      return null;
+    }
+    i += 1;
+
+    // Optional column list: (col1, col2, ...)
+    if (tokens[i]?.kind === "lparen") {
+      i = skipBalancedParens(tokens, i);
+      if (i < 0) {
+        return null;
+      }
+    }
+
+    // Required `AS`
+    if (tokens[i]?.kind !== "word" || tokens[i]!.upper !== "AS") {
+      return null;
+    }
+    i += 1;
+
+    // Optional `[NOT] MATERIALIZED`
+    if (tokens[i]?.kind === "word" && tokens[i]!.upper === "NOT") {
+      i += 1;
+    }
+    if (tokens[i]?.kind === "word" && tokens[i]!.upper === "MATERIALIZED") {
+      i += 1;
+    }
+
+    // Required CTE query body `(...)`
+    i = skipBalancedParens(tokens, i);
+    if (i < 0) {
+      return null;
+    }
+    parsedAnyCte = true;
+
+    if (tokens[i]?.kind === "comma") {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (!parsedAnyCte) {
+    return null;
+  }
+
+  const verbTok = tokens[i];
+  return verbTok !== undefined && verbTok.kind === "word" ? verbTok.upper : null;
+}
+
 /**
  * Validates a single SQL statement against the clean-room security policy
  * (mirrors `createSqliteJavaDatabasePort`'s `setAuthorizer` restrictions).
@@ -187,6 +289,7 @@ export function validateBrowserSqlStatement(
   | {
       readonly ok: true;
       readonly leading: string | null;
+      readonly topVerb: string | null;
       readonly hasDml: boolean;
       readonly hasDdl: boolean;
     }
@@ -227,27 +330,27 @@ export function validateBrowserSqlStatement(
     }
   }
 
-  // Block dangerous SQLite built-in functions anywhere in the statement.
+  // Block dangerous SQLite built-in functions anywhere in the statement (both unquoted
+  // word tokens and double-quoted / backtick / bracket identifier tokens before `(`).
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
+    const fnName = unquoteSqlIdentifier(tok);
     if (
-      tok.kind === "word" &&
-      BLOCKED_SQLITE_FUNCTIONS.has(tok.value.toLowerCase()) &&
+      fnName !== null &&
+      BLOCKED_SQLITE_FUNCTIONS.has(fnName.toLowerCase()) &&
       tokens[i + 1]?.kind === "lparen"
     ) {
       return {
         ok: false,
-        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Funktion ${tok.value}() ist gesperrt.`,
+        errorMessage: `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Funktion ${fnName}() ist gesperrt.`,
       };
     }
   }
 
+  const topVerb = resolveTopLevelSqlVerb(tokens);
+
   if (readOnly) {
-    if (
-      leading === null ||
-      !READ_ONLY_LEADING_KEYWORDS.has(leading) ||
-      tokens.some((tok) => tok.kind === "word" && READ_ONLY_FORBIDDEN_KEYWORDS.has(tok.upper))
-    ) {
+    if (topVerb === null || !READ_ONLY_VERBS.has(topVerb)) {
       return {
         ok: false,
         errorMessage:
@@ -256,12 +359,10 @@ export function validateBrowserSqlStatement(
     }
   }
 
-  const hasDdl = leading !== null && DDL_KEYWORDS.has(leading);
-  const hasDml = tokens.some(
-    (tok) => tok.kind === "word" && PURE_DML_KEYWORDS.has(tok.upper),
-  );
+  const hasDdl = topVerb !== null && DDL_VERBS.has(topVerb);
+  const hasDml = topVerb !== null && PURE_DML_VERBS.has(topVerb);
 
-  return { ok: true, leading, hasDml, hasDdl };
+  return { ok: true, leading, topVerb, hasDml, hasDdl };
 }
 
 function createSqlJsExecutor(db: SqlJsDatabase): SqlQueryExecutor {
@@ -347,7 +448,13 @@ export class BrowserSqliteSession {
   private readonly seedErrorMessage: string | undefined;
   private db: SqlJsDatabase | null;
   private mutated = false;
+  private mutationVersion = 0;
   private disposed = false;
+
+  private markMutated(): void {
+    this.mutated = true;
+    this.mutationVersion += 1;
+  }
 
   private constructor(
     SQL: SqlJsStatic,
@@ -412,6 +519,11 @@ export class BrowserSqliteSession {
 
   get isMutated(): boolean {
     return this.mutated;
+  }
+
+  /** Monotonic counter incremented on every mutating DDL/DML operation on this session. */
+  get mutationCount(): number {
+    return this.mutationVersion;
   }
 
   /** Resets the live database back to the exact initial seed state. */
@@ -546,7 +658,7 @@ export class BrowserSqliteSession {
             stmt.step();
             const changes = this.db.getRowsModified();
             if (validation.hasDdl || (validation.hasDml && changes > 0)) {
-              this.mutated = true;
+              this.markMutated();
             }
             record({ sql: singleSql, ok: true, rowCount: 0 });
             return {
@@ -574,7 +686,7 @@ export class BrowserSqliteSession {
           }
 
           if (validation.hasDml && (this.db.getRowsModified() > 0 || data.length > 0)) {
-            this.mutated = true;
+            this.markMutated();
           }
 
           const columnTypes = rawColumns.map((colVals) => inferColumnType(colVals));
@@ -702,14 +814,15 @@ export class BrowserSqliteSession {
           lastTruncated = false;
           hasNonQuery = true;
           const changes = this.db.getRowsModified();
+          if (validation.hasDdl) {
+            this.markMutated();
+          }
           if (validation.hasDml) {
             hasDml = true;
             totalChanges += changes;
             if (changes > 0) {
-              this.mutated = true;
+              this.markMutated();
             }
-          } else if (validation.hasDdl) {
-            this.mutated = true;
           }
         } else {
           const rows: (string | null)[][] = [];
@@ -731,7 +844,7 @@ export class BrowserSqliteSession {
             hasDml = true;
             totalChanges += changes > 0 ? changes : totalSeen;
             if (changes > 0 || totalSeen > 0) {
-              this.mutated = true;
+              this.markMutated();
             }
           }
           lastColumns = columnNames;

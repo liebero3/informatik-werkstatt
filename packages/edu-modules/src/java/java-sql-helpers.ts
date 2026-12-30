@@ -138,11 +138,13 @@ export function shouldShowJavaDatabaseTab(
 /** Converts a workspace database config into the structured-cloneable worker payload. */
 export function toWorkerJavaDatabaseConfig(
   db: JavaWorkspaceDatabaseConfig,
+  sessionId?: string,
 ): JavaDatabaseConfig {
   return {
     ...(db.schemaSql !== undefined ? { schemaSql: db.schemaSql } : {}),
     seedSql: db.seedSql,
     ...(db.readOnly !== undefined ? { readOnly: db.readOnly } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
   };
 }
 

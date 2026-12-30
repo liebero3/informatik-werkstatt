@@ -151,15 +151,19 @@ describe("JavaWorkspaceView Datenbank & SQL helpers (#163)", () => {
       }),
     ).toBe('SELECT * FROM "buecher" LIMIT 20;');
 
-    const workerCfg = toWorkerJavaDatabaseConfig({
-      schemaSql: "CREATE TABLE t (id INT);",
-      seedSql: "INSERT INTO t VALUES (1);",
-      readOnly: true,
-    });
+    const workerCfg = toWorkerJavaDatabaseConfig(
+      {
+        schemaSql: "CREATE TABLE t (id INT);",
+        seedSql: "INSERT INTO t VALUES (1);",
+        readOnly: true,
+      },
+      "ws-2::1",
+    );
     expect(workerCfg).toEqual({
       schemaSql: "CREATE TABLE t (id INT);",
       seedSql: "INSERT INTO t VALUES (1);",
       readOnly: true,
+      sessionId: "ws-2::1",
     });
   });
 

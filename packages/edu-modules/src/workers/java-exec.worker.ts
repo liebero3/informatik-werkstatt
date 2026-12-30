@@ -67,7 +67,7 @@ let liveDbSeedKey: string | null = null;
 let liveDbPreRunCheckpoint: BrowserSqliteCheckpoint | null = null;
 
 function computeDatabaseSeedKey(config: JavaDatabaseConfig): string {
-  return `${config.schemaSql ?? ""}\u0000${config.seedSql}\u0000${config.readOnly === true ? "1" : "0"}`;
+  return `${config.sessionId ?? ""}\u0000${config.schemaSql ?? ""}\u0000${config.seedSql}\u0000${config.readOnly === true ? "1" : "0"}`;
 }
 
 async function ensureLiveDatabaseSession(
@@ -438,11 +438,17 @@ export async function executeJavaRequestAsync(
 
     if (req.kind === "java:db:query") {
       const session = await ensureLiveDatabaseSession(req.database, false);
-      liveDbPreRunCheckpoint = null;
+      const mutationBefore = session.mutationCount;
       const result = session.executeInteractiveSql(
         req.sql,
         req.maxRows !== undefined ? { maxRows: req.maxRows } : {},
       );
+      // Preserve an open interactive pre-run checkpoint across read-only Test-SQL
+      // queries (e.g. SELECT during an `awaiting_input` pause); invalidate it only
+      // when the ad-hoc SQL actually mutated the database.
+      if (session.mutationCount !== mutationBefore) {
+        liveDbPreRunCheckpoint = null;
+      }
       return {
         version: WORKER_PROTOCOL_VERSION,
         kind: "java:db:query:result",
@@ -474,14 +480,20 @@ export async function executeJavaRequestAsync(
     // Zero-SAB interactive stdin replay: restore the exact pre-run database checkpoint
     // on continuation replays so INSERT/UPDATE/DELETE statements before `nextLine()`
     // are executed exactly once rather than duplicated on every input line.
+    // If a fresh non-replay run starts while a previous `awaiting_input` checkpoint is
+    // still open (abandoned pause), roll back the abandoned run's partial mutations first!
     if (req.stdinReplay === true) {
       if (liveDbPreRunCheckpoint !== null) {
         session.restoreCheckpoint(liveDbPreRunCheckpoint);
       }
-    } else if (req.interactiveInput === true) {
-      liveDbPreRunCheckpoint = session.exportCheckpoint();
     } else {
-      liveDbPreRunCheckpoint = null;
+      if (liveDbPreRunCheckpoint !== null) {
+        session.restoreCheckpoint(liveDbPreRunCheckpoint);
+        liveDbPreRunCheckpoint = null;
+      }
+      if (req.interactiveInput === true) {
+        liveDbPreRunCheckpoint = session.exportCheckpoint();
+      }
     }
 
     const statements: JavaDbStatementLogEntry[] = [];

@@ -68,6 +68,12 @@ export interface JavaDatabaseConfig {
   readonly schemaSql?: string;
   readonly seedSql: string;
   readonly readOnly?: boolean;
+  /**
+   * Opaque workspace/activation scope key so switching between two workspaces
+   * with identical `seedSql` (or toggling „Java + SQL“ off/on) always starts
+   * with a clean, unmutated worker SQLite session.
+   */
+  readonly sessionId?: string;
 }
 
 export interface JavaDatabaseTableSnapshot {

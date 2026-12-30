@@ -549,6 +549,7 @@ export function JavaWorkspaceView({
 
   // NRW Q1/Q2 Java + SQL live database state (#163) — strictly RAM-only (0 browser storage).
   const [sqlModeEnabled, setSqlModeEnabled] = useState<boolean>(false);
+  const [dbActivationNonce, setDbActivationNonce] = useState<number>(0);
   const [activeExampleDatabase, setActiveExampleDatabase] =
     useState<JavaWorkspaceDatabaseConfig | null>(null);
   const [dbSnapshot, setDbSnapshot] = useState<JavaDatabaseSnapshot | null>(null);
@@ -642,9 +643,13 @@ export function JavaWorkspaceView({
     [activeExampleDatabase, database, projectFiles, sqlModeEnabled],
   );
   const showDatabaseTab = shouldShowJavaDatabaseTab(effectiveDatabase);
+  const effectiveDbSessionId = `${sessionKey ?? ""}::${dbActivationNonce}`;
   const workerDatabaseConfig = useMemo(
-    () => (effectiveDatabase !== null ? toWorkerJavaDatabaseConfig(effectiveDatabase) : undefined),
-    [effectiveDatabase],
+    () =>
+      effectiveDatabase !== null
+        ? toWorkerJavaDatabaseConfig(effectiveDatabase, effectiveDbSessionId)
+        : undefined,
+    [effectiveDatabase, effectiveDbSessionId],
   );
   const workerDatabaseConfigRef = useRef(workerDatabaseConfig);
   workerDatabaseConfigRef.current = workerDatabaseConfig;
@@ -652,10 +657,10 @@ export function JavaWorkspaceView({
     () =>
       effectiveDatabase === null
         ? null
-        : `${effectiveDatabase.schemaSql ?? ""}\u0000${effectiveDatabase.seedSql}\u0000${
+        : `${effectiveDbSessionId}\u0000${effectiveDatabase.schemaSql ?? ""}\u0000${effectiveDatabase.seedSql}\u0000${
             effectiveDatabase.readOnly === true ? "1" : "0"
           }`,
-    [effectiveDatabase],
+    [effectiveDatabase, effectiveDbSessionId],
   );
   const effectiveDatabaseSeedKeyRef = useRef(effectiveDatabaseSeedKey);
   effectiveDatabaseSeedKeyRef.current = effectiveDatabaseSeedKey;
@@ -1051,6 +1056,9 @@ export function JavaWorkspaceView({
     setLastRunStdin("");
     dbRequestSeqRef.current += 1;
     dbInspectSchedulerRef.current?.reset();
+    if (prev.sessionKey === sessionKey) {
+      setDbActivationNonce((n) => n + 1);
+    }
     setSqlModeEnabled(false);
     setActiveExampleDatabase(null);
     setDbSnapshot(null);
@@ -1082,7 +1090,7 @@ export function JavaWorkspaceView({
     return () => {
       scheduler?.cancelPending();
     };
-  }, [effectiveDatabaseSeedKey, isRunning, workerDatabaseConfig]);
+  }, [effectiveDatabaseSeedKey, isRunning, sessionKey, workerDatabaseConfig]);
 
   useEffect(() => {
     return () => {
@@ -1639,6 +1647,7 @@ export function JavaWorkspaceView({
       setStageCompareMode("current");
       const matchedStarter = JAVA_STARTER_EXAMPLES.find((e) => e.id === exampleId);
       if (matchedStarter?.databaseSeedSql !== undefined) {
+        setDbActivationNonce((n) => n + 1);
         setActiveExampleDatabase({
           seedSql: matchedStarter.databaseSeedSql,
           labelDe: matchedStarter.labelDe,
@@ -1724,14 +1733,13 @@ export function JavaWorkspaceView({
       setSqlModeEnabled(false);
       return;
     }
-    setSqlModeEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        requestPanelTab("database");
-      }
-      return next;
-    });
-  }, [activeExampleDatabase, requestPanelTab, taskDatabase]);
+    const next = !sqlModeEnabled;
+    setSqlModeEnabled(next);
+    if (next) {
+      setDbActivationNonce((n) => n + 1);
+      requestPanelTab("database");
+    }
+  }, [activeExampleDatabase, requestPanelTab, sqlModeEnabled, taskDatabase]);
 
   const handleSelectExample = useCallback(
     (exampleId: string) => {
