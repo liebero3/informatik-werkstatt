@@ -54,6 +54,16 @@ export interface JavaGradeRequest {
   readonly includeDatabase?: boolean;
   readonly includeNetwork?: boolean;
   readonly includeTurtle?: boolean;
+  /** Optional SQL schema DDL for NRW Q1/Q2 `DatabaseConnector` tasks. */
+  readonly databaseSchemaSql?: string;
+  /** Optional SQL seed DML/DDL for NRW Q1/Q2 `DatabaseConnector` tasks. */
+  readonly databaseSeedSql?: string;
+  /** When `true`, locks the SQLite database read-only after applying schema/seed. */
+  readonly databaseReadOnly?: boolean;
+  /** Optional expected stdout when grading a `main()` Java program without JUnit tests. */
+  readonly expectedStdout?: string;
+  /** Optional required stdout substrings when grading a `main()` Java program without JUnit tests. */
+  readonly stdoutContains?: readonly string[];
 }
 
 export interface PythonHiddenAssertion {
@@ -200,6 +210,15 @@ export function resultWithoutTests(
 }
 
 export const NO_TESTS_DE = "Hier sind keine Tests hinterlegt.";
+
+/** Whether a Java grading request requires a live isolated SQLite database port. */
+export function hasJavaDatabase(request: UnifiedGradeRequest): request is JavaGradeRequest {
+  return (
+    request.engine === "java" &&
+    ((request.databaseSchemaSql !== undefined && request.databaseSchemaSql.trim().length > 0) ||
+      (request.databaseSeedSql !== undefined && request.databaseSeedSql.trim().length > 0))
+  );
+}
 
 /** Whether a request carries hidden tests, so internal error texts might quote them. */
 export function usesHiddenTests(request: UnifiedGradeRequest): boolean {

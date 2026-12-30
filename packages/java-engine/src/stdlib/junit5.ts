@@ -16,6 +16,7 @@ import {
   compileAndRunJava,
   JUNIT_RUNNER_CLASS_NAME,
   type CompileAndRunOptions,
+  type JavaDatabasePort,
 } from "../compiler/index.js";
 import { analyzeProgram, JUNIT_RUNNER_URI, type SourceFileInput } from "../semantics/index.js";
 import { VmTrapKind, type VmTrap } from "../vm/index.js";
@@ -43,6 +44,11 @@ export interface JUnitRunReport {
   readonly cases: readonly JUnitTestCaseResult[];
 }
 
+export interface ManagedJUnitDatabasePort {
+  readonly port: JavaDatabasePort;
+  readonly dispose?: () => void;
+}
+
 /**
  * Tests run to completion without a user at the console, so stdin can be pre-buffered or supplied
  * by `onReadLine`, but a run never suspends for interactive input.
@@ -52,6 +58,17 @@ export interface RunJUnitOptions
     Omit<StdlibInclusionOptions, "includeAssertions"> {
   /** Runs only test classes declared in these files; all files are compiled together. */
   readonly testFileUris?: ReadonlySet<string>;
+  /**
+   * Optional factory providing a fresh isolated `JavaDatabasePort` per `@Test` method
+   * (enforcing `PER_METHOD` database isolation and guaranteed cleanup).
+   */
+  readonly createDatabasePort?: () => JavaDatabasePort | ManagedJUnitDatabasePort;
+}
+
+function isManagedJUnitDatabasePort(
+  value: JavaDatabasePort | ManagedJUnitDatabasePort | undefined,
+): value is ManagedJUnitDatabasePort {
+  return value !== undefined && "port" in value && typeof value.port === "object" && value.port !== null;
 }
 
 /** A failed assertion means a wrong result; all other exceptions are errors of the program. */
@@ -169,21 +186,43 @@ export function runJUnitTests(
       source: lines.join("\n"),
     };
 
-    const exec = compileAndRunJava([...combinedFiles, runnerFile], {
-      ...(options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {}),
-      ...(options.stepBudget !== undefined ? { stepBudget: options.stepBudget } : {}),
-      ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
-      ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
-      ...(options.heap !== undefined ? { heap: options.heap } : {}),
-      ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
-      ...(options.databasePort !== undefined ? { databasePort: options.databasePort } : {}),
-      ...(options.gridPort !== undefined ? { gridPort: options.gridPort } : {}),
-      ...(options.pixelPort !== undefined ? { pixelPort: options.pixelPort } : {}),
-      ...(options.plotPort !== undefined ? { plotPort: options.plotPort } : {}),
-      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
-      ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
-      ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
-    });
+    const createdDb = options.createDatabasePort?.();
+    const testDatabasePort: JavaDatabasePort | undefined = isManagedJUnitDatabasePort(createdDb)
+      ? createdDb.port
+      : (createdDb ?? options.databasePort);
+
+    let exec: ReturnType<typeof compileAndRunJava>;
+    try {
+      exec = compileAndRunJava([...combinedFiles, runnerFile], {
+        ...(options.compilationMode !== undefined ? { compilationMode: options.compilationMode } : {}),
+        ...(options.stepBudget !== undefined ? { stepBudget: options.stepBudget } : {}),
+        ...(options.randomSeed !== undefined ? { randomSeed: options.randomSeed } : {}),
+        ...(options.maxCallDepth !== undefined ? { maxCallDepth: options.maxCallDepth } : {}),
+        ...(options.heap !== undefined ? { heap: options.heap } : {}),
+        ...(options.turtlePort !== undefined ? { turtlePort: options.turtlePort } : {}),
+        ...(testDatabasePort !== undefined ? { databasePort: testDatabasePort } : {}),
+        ...(options.gridPort !== undefined ? { gridPort: options.gridPort } : {}),
+        ...(options.pixelPort !== undefined ? { pixelPort: options.pixelPort } : {}),
+        ...(options.plotPort !== undefined ? { plotPort: options.plotPort } : {}),
+        ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+        ...(options.stdinLines !== undefined ? { stdinLines: options.stdinLines } : {}),
+        ...(options.onReadLine !== undefined ? { onReadLine: options.onReadLine } : {}),
+      });
+    } finally {
+      if (isManagedJUnitDatabasePort(createdDb)) {
+        try {
+          createdDb.dispose?.();
+        } catch {
+          // Ignore teardown errors
+        }
+      } else if (createdDb !== undefined && createdDb.close !== undefined) {
+        try {
+          createdDb.close();
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+    }
 
     const durationMs = Date.now() - caseStart;
 

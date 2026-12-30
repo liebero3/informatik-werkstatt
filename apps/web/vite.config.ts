@@ -27,6 +27,25 @@ function hasModuleSideEffects(id: string): boolean {
 
 export default defineConfig({
   base: "/",
+  worker: {
+    format: "es",
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              // Isolate MIT sql.js asm.js runtime into a lazy worker-only chunk so
+              // java-exec.worker-*.js, java-*.js, sql-*.js, and ide.html stay well
+              // below strict bundle-budget ceilings (#163).
+              name: "browser-sqlite",
+              test: /(?:\/node_modules\/(?:\.pnpm\/)?sql\.js|\/browser-sqlite\.js$)/,
+              priority: 30,
+            },
+          ],
+        },
+      },
+    },
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

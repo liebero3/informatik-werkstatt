@@ -3,11 +3,12 @@
  *
  * Implements the structural `JavaDatabasePort` contract from `@oide/java-engine`
  * with zero circular dependencies and zero external runtime npm packages.
- * Uses Node 26 `node:sqlite` `:memory:` databases with strict `setAuthorizer`
- * and statement/row limits.
+ * Delegates to `openSealedMemoryDb` so it works identically both in normal Node 26
+ * processes and inside `--import grader-lockdown.mjs` hardened grader workers
+ * (strict `setAuthorizer`, `:memory:`, `limits.attach = 0`, row/statement caps).
  */
 
-import { DatabaseSync, constants as sqliteConstants } from "node:sqlite";
+import { openSealedMemoryDb } from "../lockdown/sealed-memory-db.js";
 import { splitSqlStatements, tokenizeSql } from "../profile/sql-splitter.js";
 
 export interface JavaQueryExecutionResult {
@@ -33,60 +34,11 @@ export interface SqliteJavaDatabasePortOptions {
 const DEFAULT_MAX_ROWS = 500;
 const MAX_ALLOWED_ROWS = 10_000;
 
-const BLOCKED_SQLITE_FUNCTIONS: ReadonlySet<string> = new Set([
-  "load_extension",
-  "sqlite_compileoption_get",
-  "sqlite_compileoption_used",
-  "sqlite_log",
-  "fts3_tokenizer",
-]);
-
 function clampMaxRows(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return DEFAULT_MAX_ROWS;
   }
   return Math.min(MAX_ALLOWED_ROWS, Math.max(1, Math.floor(value)));
-}
-
-function isBlockedSqliteFunction(actionCode: number, arg2: string | null): boolean {
-  return (
-    actionCode === sqliteConstants.SQLITE_FUNCTION &&
-    typeof arg2 === "string" &&
-    BLOCKED_SQLITE_FUNCTIONS.has(arg2.toLowerCase())
-  );
-}
-
-function installBaseSecurityAuthorizer(db: DatabaseSync): void {
-  db.setAuthorizer((actionCode, _arg1, arg2) => {
-    if (
-      actionCode === sqliteConstants.SQLITE_ATTACH ||
-      actionCode === sqliteConstants.SQLITE_DETACH ||
-      actionCode === sqliteConstants.SQLITE_PRAGMA ||
-      actionCode === sqliteConstants.SQLITE_RECURSIVE
-    ) {
-      return sqliteConstants.SQLITE_DENY;
-    }
-    if (isBlockedSqliteFunction(actionCode, arg2)) {
-      return sqliteConstants.SQLITE_DENY;
-    }
-    return sqliteConstants.SQLITE_OK;
-  });
-}
-
-function installReadOnlyAuthorizer(db: DatabaseSync): void {
-  db.setAuthorizer((actionCode, _arg1, arg2) => {
-    if (isBlockedSqliteFunction(actionCode, arg2)) {
-      return sqliteConstants.SQLITE_DENY;
-    }
-    if (
-      actionCode === sqliteConstants.SQLITE_SELECT ||
-      actionCode === sqliteConstants.SQLITE_READ ||
-      actionCode === sqliteConstants.SQLITE_FUNCTION
-    ) {
-      return sqliteConstants.SQLITE_OK;
-    }
-    return sqliteConstants.SQLITE_DENY;
-  });
 }
 
 function formatCellValue(value: unknown): string | null {
@@ -165,19 +117,14 @@ export function createSqliteJavaDatabasePort(
 ): JavaDatabasePort {
   const maxRows = clampMaxRows(options.maxRows);
 
-  const db = new DatabaseSync(":memory:", {
-    allowExtension: false,
-    defensive: true,
+  const db = openSealedMemoryDb({
+    allowReadOnlyPragmas: false,
+    blockRecursive: true,
     timeout: 1_000,
-    limits: {
-      attach: 0,
-      sqlLength: 100_000,
-      length: 1_000_000,
-      vdbeOp: 500_000,
-    },
+    sqlLength: 100_000,
+    length: 1_000_000,
+    vdbeOp: 500_000,
   });
-
-  installBaseSecurityAuthorizer(db);
 
   try {
     if (options.schemaSql !== undefined && options.schemaSql.trim().length > 0) {
@@ -187,7 +134,7 @@ export function createSqliteJavaDatabasePort(
       db.exec(options.seedSql);
     }
     if (options.readOnlyAfterSeed === true) {
-      installReadOnlyAuthorizer(db);
+      db.lockReadOnly();
     }
   } catch (err: unknown) {
     db.close();
@@ -250,16 +197,11 @@ export function createSqliteJavaDatabasePort(
           };
         }
 
-        stmt.setReturnArrays(true);
-        stmt.setReadBigInts(true);
+        const rawRows = stmt.allBounded(maxRows);
         const data: (string | null)[][] = [];
         const rawColumns: unknown[][] = colMeta.map(() => []);
 
-        for (const rawRow of stmt.iterate()) {
-          if (data.length >= maxRows) {
-            break;
-          }
-          const tuple = rawRow as unknown as readonly unknown[];
+        for (const tuple of rawRows) {
           const formattedRow: (string | null)[] = new Array<string | null>(colMeta.length);
           for (let c = 0; c < colMeta.length; c++) {
             const rawCell = tuple[c];

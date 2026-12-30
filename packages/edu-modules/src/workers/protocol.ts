@@ -16,6 +16,7 @@ import type {
 } from "@oide/java-engine/lsp";
 import type { JUnitRunReport } from "@oide/java-engine/stdlib";
 import type { VmTrap } from "@oide/java-engine/vm";
+import type { ErSchemaModel } from "@oide/sql-engine/schema";
 import type { PythonRunResult } from "../python/vm.js";
 
 export const WORKER_PROTOCOL_VERSION = 1 as const;
@@ -62,6 +63,54 @@ export function resolveJavaRunLimits(limits: JavaRunLimits = {}): Required<JavaR
   };
 }
 
+/** Structured-cloneable SQL database configuration for NRW Q1/Q2 Java + SQL runs. */
+export interface JavaDatabaseConfig {
+  readonly schemaSql?: string;
+  readonly seedSql: string;
+  readonly readOnly?: boolean;
+  /**
+   * Opaque workspace/activation scope key so switching between two workspaces
+   * with identical `seedSql` (or toggling „Java + SQL“ off/on) always starts
+   * with a clean, unmutated worker SQLite session.
+   */
+  readonly sessionId?: string;
+}
+
+export interface JavaDatabaseTableSnapshot {
+  readonly name: string;
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly (string | null)[])[];
+  readonly totalRowCount: number;
+  readonly truncated: boolean;
+}
+
+export interface JavaDbStatementLogEntry {
+  readonly sql: string;
+  readonly ok: boolean;
+  readonly rowCount?: number;
+  readonly errorMessage?: string;
+}
+
+export interface JavaDatabaseSnapshot {
+  readonly schema: ErSchemaModel;
+  readonly tables: readonly JavaDatabaseTableSnapshot[];
+  readonly mutated: boolean;
+  readonly seedError?: string;
+}
+
+export interface JavaDbQueryResult {
+  readonly ok: boolean;
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly (string | null)[])[];
+  readonly rowCount: number;
+  readonly truncated: boolean;
+  readonly changes?: number;
+  readonly dml?: boolean;
+  readonly error?: string;
+  readonly errorLine?: number;
+  readonly snapshot: JavaDatabaseSnapshot;
+}
+
 export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly kind: "java:run";
   readonly source: string;
@@ -70,6 +119,13 @@ export interface JavaExecRunRequest extends WorkerMessageBase, JavaRunLimits {
   readonly compilationMode?: CompilationUnitMode;
   readonly stdinLines?: readonly string[];
   readonly interactiveInput?: boolean;
+  /**
+   * `true` when continuing a paused `awaiting_input` run by replaying from `main()`
+   * with additional stdin lines. Restores the worker's pre-run SQLite checkpoint so
+   * DML statements before `nextLine()` are never executed twice.
+   */
+  readonly stdinReplay?: boolean;
+  readonly database?: JavaDatabaseConfig;
 }
 
 export interface JavaExecJUnitRequest extends WorkerMessageBase {
@@ -78,9 +134,34 @@ export interface JavaExecJUnitRequest extends WorkerMessageBase {
   readonly uri?: string;
   readonly extraFiles?: readonly WorkerSourceFile[];
   readonly compilationMode?: CompilationUnitMode;
+  readonly database?: JavaDatabaseConfig;
 }
 
-export type JavaExecRequest = JavaExecRunRequest | JavaExecJUnitRequest;
+export interface JavaExecDbInspectRequest extends WorkerMessageBase {
+  readonly kind: "java:db:inspect";
+  readonly database: JavaDatabaseConfig;
+}
+
+export interface JavaExecDbQueryRequest extends WorkerMessageBase {
+  readonly kind: "java:db:query";
+  readonly database: JavaDatabaseConfig;
+  readonly sql: string;
+  readonly maxRows?: number;
+}
+
+export interface JavaExecDbResetRequest extends WorkerMessageBase {
+  readonly kind: "java:db:reset";
+  readonly database: JavaDatabaseConfig;
+}
+
+export type JavaExecSyncRequest = JavaExecRunRequest | JavaExecJUnitRequest;
+
+export type JavaExecRequest =
+  | JavaExecRunRequest
+  | JavaExecJUnitRequest
+  | JavaExecDbInspectRequest
+  | JavaExecDbQueryRequest
+  | JavaExecDbResetRequest;
 
 export interface JavaExecRunPayload {
   readonly compiled: boolean;
@@ -96,6 +177,8 @@ export interface JavaExecRunPayload {
   readonly stepsExecuted: number;
   readonly stagePackets: readonly CommandBatchPacket[];
   readonly hasStageOutput: boolean;
+  readonly databaseSnapshot?: JavaDatabaseSnapshot;
+  readonly databaseStatements?: readonly JavaDbStatementLogEntry[];
 }
 
 export interface JavaExecRunResponse extends WorkerMessageBase {
@@ -108,6 +191,16 @@ export interface JavaExecJUnitResponse extends WorkerMessageBase {
   readonly report: JUnitRunReport;
 }
 
+export interface JavaExecDbSnapshotResponse extends WorkerMessageBase {
+  readonly kind: "java:db:snapshot";
+  readonly snapshot: JavaDatabaseSnapshot;
+}
+
+export interface JavaExecDbQueryResponse extends WorkerMessageBase {
+  readonly kind: "java:db:query:result";
+  readonly result: JavaDbQueryResult;
+}
+
 export interface WorkerErrorResponse extends WorkerMessageBase {
   readonly kind: "error";
   readonly message: string;
@@ -116,6 +209,8 @@ export interface WorkerErrorResponse extends WorkerMessageBase {
 export type JavaExecResponse =
   | JavaExecRunResponse
   | JavaExecJUnitResponse
+  | JavaExecDbSnapshotResponse
+  | JavaExecDbQueryResponse
   | WorkerErrorResponse;
 
 // --- Python Execution Worker Protocol ---

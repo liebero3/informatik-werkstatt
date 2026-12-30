@@ -11,6 +11,11 @@ import {
 import type { AutomatonDocument } from "@oide/edu-modules/automata";
 import { parseGridWorldV1 } from "@oide/stage/core";
 import {
+  extractJavaDatabaseSqlFromFiles,
+  readAssignmentDatabaseConfig,
+  type AssignmentDatabaseConfig,
+} from "../courses/assignment-database.js";
+import {
   fileModeOf,
   keepsStoredProtectedFiles,
   readFileOwner,
@@ -251,10 +256,15 @@ function resolveGradeAccess(
  * files they were written with; without any hidden test (say, because it was added later) they get
  * no result, as neither leaving it out nor using it would be what the submission was promised.
  */
-function loadGradeFiles(
+function loadGradeContext(
   dbManager: DatabaseManager,
   ws: WorkspaceGradeAuthRow,
-): readonly WorkspaceGradeFileRow[] | "hidden_tests_missing" {
+):
+  | {
+      readonly files: readonly WorkspaceGradeFileRow[];
+      readonly assignmentDatabase: AssignmentDatabaseConfig | null;
+    }
+  | "hidden_tests_missing" {
   return dbManager.read((db) => {
     const rows = db
       .prepare(
@@ -267,14 +277,15 @@ function loadGradeFiles(
     const assignment =
       ws.assignment_id !== null ? getAssignment(db, ws.assignment_id) : undefined;
     if (assignment === undefined) {
-      return rows;
+      return { files: rows, assignmentDatabase: null };
     }
+    const assignmentDatabase = readAssignmentDatabaseConfig(assignment.config_json);
     const starterFiles = readStarterFiles(assignment);
     if (keepsStoredProtectedFiles(readFileOwner(assignment), ws)) {
       return starterFiles.some((file) => fileModeOf(file) === "hidden") &&
         !rows.some((row) => row.is_hidden_test === 1)
         ? "hidden_tests_missing"
-        : rows;
+        : { files: rows, assignmentDatabase };
     }
     const protectedFiles = starterFiles
       .filter((file) => fileModeOf(file) !== "editable")
@@ -285,15 +296,18 @@ function loadGradeFiles(
         is_hidden_test: fileModeOf(file) === "hidden" ? 1 : 0,
       }));
     if (protectedFiles.length === 0) {
-      return rows;
+      return { files: rows, assignmentDatabase };
     }
-    return [
-      ...withoutProtectedPaths(
-        rows.filter((row) => row.is_locked === 0 && row.is_hidden_test === 0),
-        protectedFiles.map((file) => file.path),
-      ),
-      ...protectedFiles,
-    ];
+    return {
+      files: [
+        ...withoutProtectedPaths(
+          rows.filter((row) => row.is_locked === 0 && row.is_hidden_test === 0),
+          protectedFiles.map((file) => file.path),
+        ),
+        ...protectedFiles,
+      ],
+      assignmentDatabase,
+    };
   });
 }
 
@@ -332,6 +346,7 @@ function buildGradeRequest(
   engine: GraderEngine,
   files: readonly WorkspaceGradeFileRow[],
   body: GradeWorkspaceBody,
+  assignmentDatabase: AssignmentDatabaseConfig | null = null,
 ): BuiltGradeRequest {
   const ownPrograms = files.filter(
     (f) => f.is_locked === 0 && f.is_hidden_test === 0 && isProgramFile(engine, f.path),
@@ -362,6 +377,27 @@ function buildGradeRequest(
       if (readHidden("java")?.ok === false) {
         return HIDDEN_TESTS_INVALID;
       }
+      const hasHidden = hiddenFiles.length > 0;
+      const hasLockedFiles = files.some((f) => f.is_locked === 1);
+      // SECURITY INVARIANT:
+      // 1. When assignment config_json defines a database, NEVER mix workspace `.sql` files
+      //    (prevents learner-created schema.sql from running before lockReadOnly()).
+      // 2. When hidden tests or locked/protected files exist, ONLY teacher-locked `.sql` files
+      //    are trusted so learner-editable `.sql` files can never tamper with the grading DB
+      //    or force the node:sqlite worker on a non-DB assignment.
+      let databaseSchemaSql: string | undefined;
+      let databaseSeedSql: string | undefined;
+      let databaseReadOnly: boolean | undefined;
+      if (assignmentDatabase !== null) {
+        databaseSchemaSql = assignmentDatabase.schemaSql;
+        databaseSeedSql = assignmentDatabase.seedSql;
+        databaseReadOnly = assignmentDatabase.readOnly;
+      } else {
+        const lockedOnly = hasHidden || hasLockedFiles;
+        const fromSqlFiles = extractJavaDatabaseSqlFromFiles(files, { lockedOnly });
+        databaseSchemaSql = fromSqlFiles?.schemaSql;
+        databaseSeedSql = fromSqlFiles?.seedSql;
+      }
       return {
         ok: true,
         request: {
@@ -369,6 +405,15 @@ function buildGradeRequest(
           files: javaFiles,
           ...(body.maxSteps !== undefined ? { maxSteps: body.maxSteps } : {}),
           ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
+          ...(databaseSchemaSql !== undefined ? { databaseSchemaSql } : {}),
+          ...(databaseSeedSql !== undefined ? { databaseSeedSql } : {}),
+          ...(databaseReadOnly !== undefined ? { databaseReadOnly } : {}),
+          ...(!hasHidden && body.expectedStdout !== undefined
+            ? { expectedStdout: body.expectedStdout }
+            : {}),
+          ...(!hasHidden && body.stdoutContains !== undefined
+            ? { stdoutContains: body.stdoutContains }
+            : {}),
         },
       };
     }
@@ -670,16 +715,17 @@ export function registerGraderRoutes(
 
       // ALL files server-side, INCLUDING hidden tests!
       // Hidden test contents & details NEVER leave the server unredacted.
-      const files = loadGradeFiles(dbManager, ws);
-      if (files === "hidden_tests_missing") {
+      const gradeContext = loadGradeContext(dbManager, ws);
+      if (gradeContext === "hidden_tests_missing") {
         return reply.code(409).send(HIDDEN_TESTS_MISSING_ERROR);
       }
+      const { files, assignmentDatabase } = gradeContext;
       const state = dbManager.read((db) => readWorkspaceState(db, ws.id));
 
       // Learners must not hold a worker slot longer than the server allows by default.
       const { timeoutMs: _timeoutMs, maxSteps: _maxSteps, ...learnerBody } = request.body ?? {};
       const body = access.isStaff ? (request.body ?? {}) : learnerBody;
-      const built = buildGradeRequest(ws.kind, files, body);
+      const built = buildGradeRequest(ws.kind, files, body, assignmentDatabase);
       if (!built.ok) {
         return built.problem === "hidden_tests_invalid"
           ? reply.code(422).send(HIDDEN_TESTS_INVALID_ERROR)

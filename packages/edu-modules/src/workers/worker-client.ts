@@ -25,6 +25,9 @@ import type {
 } from "@oide/ui";
 import {
   WORKER_PROTOCOL_VERSION,
+  type JavaDatabaseConfig,
+  type JavaDatabaseSnapshot,
+  type JavaDbQueryResult,
   type JavaExecRequest,
   type JavaExecResponse,
   type JavaExecRunPayload,
@@ -313,7 +316,7 @@ export class JavaExecWorkerClient {
         : {}),
       fallbackExecute: async (req) => {
         const mod = await import("./java-exec.worker.js");
-        return mod.executeJavaRequest(req);
+        return mod.executeJavaRequestAsync(req);
       },
       terminateOnSupersede: true,
     });
@@ -339,6 +342,8 @@ export class JavaExecWorkerClient {
     readonly limits?: JavaRunLimits;
     readonly stdinLines?: readonly string[];
     readonly interactiveInput?: boolean;
+    readonly stdinReplay?: boolean;
+    readonly database?: JavaDatabaseConfig;
   }): Promise<WorkerCallResult<JavaExecRunPayload>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
@@ -364,6 +369,10 @@ export class JavaExecWorkerClient {
       ...(options.interactiveInput !== undefined
         ? { interactiveInput: options.interactiveInput }
         : {}),
+      ...(options.stdinReplay !== undefined
+        ? { stdinReplay: options.stdinReplay }
+        : {}),
+      ...(options.database !== undefined ? { database: options.database } : {}),
     }));
     if (res.status !== "ok") {
       return res;
@@ -379,6 +388,7 @@ export class JavaExecWorkerClient {
     readonly uri?: string;
     readonly extraFiles?: readonly WorkerSourceFile[];
     readonly compilationMode?: CompilationUnitMode;
+    readonly database?: JavaDatabaseConfig;
   }): Promise<WorkerCallResult<JUnitRunReport>> {
     const res = await this.client.send((requestId) => ({
       version: WORKER_PROTOCOL_VERSION,
@@ -392,6 +402,7 @@ export class JavaExecWorkerClient {
       ...(options.compilationMode !== undefined
         ? { compilationMode: options.compilationMode }
         : {}),
+      ...(options.database !== undefined ? { database: options.database } : {}),
     }));
     if (res.status !== "ok") {
       return res;
@@ -400,6 +411,64 @@ export class JavaExecWorkerClient {
       return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
     }
     return { status: "ok", value: res.value.report };
+  }
+
+  async inspectDatabase(
+    database: JavaDatabaseConfig,
+  ): Promise<WorkerCallResult<JavaDatabaseSnapshot>> {
+    const res = await this.client.send((requestId) => ({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:db:inspect",
+      requestId,
+      database,
+    }));
+    if (res.status !== "ok") {
+      return res;
+    }
+    if (res.value.kind !== "java:db:snapshot") {
+      return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
+    }
+    return { status: "ok", value: res.value.snapshot };
+  }
+
+  async queryDatabase(options: {
+    readonly database: JavaDatabaseConfig;
+    readonly sql: string;
+    readonly maxRows?: number;
+  }): Promise<WorkerCallResult<JavaDbQueryResult>> {
+    const res = await this.client.send((requestId) => ({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:db:query",
+      requestId,
+      database: options.database,
+      sql: options.sql,
+      ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
+    }));
+    if (res.status !== "ok") {
+      return res;
+    }
+    if (res.value.kind !== "java:db:query:result") {
+      return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
+    }
+    return { status: "ok", value: res.value.result };
+  }
+
+  async resetDatabase(
+    database: JavaDatabaseConfig,
+  ): Promise<WorkerCallResult<JavaDatabaseSnapshot>> {
+    const res = await this.client.send((requestId) => ({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: "java:db:reset",
+      requestId,
+      database,
+    }));
+    if (res.status !== "ok") {
+      return res;
+    }
+    if (res.value.kind !== "java:db:snapshot") {
+      return { status: "error", message: `Unexpected response kind: ${res.value.kind}` };
+    }
+    return { status: "ok", value: res.value.snapshot };
   }
 
   cancel(): void {

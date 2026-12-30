@@ -1,20 +1,23 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DEFAULT_START_TIMEOUT_MS,
   executeSqlInLockdown,
+  resolveSqlEngineDistPaths,
   runIsolatedSqlGrader,
   watchTimeLimits,
   withCpuLimit,
 } from "@oide/sql-engine/grader-node";
 import {
+  hasJavaDatabase,
   MAX_GRADE_PAYLOAD_BYTES,
   NO_TESTS_DE,
   redactHiddenTestResults,
   resultWithoutTests,
   usesHiddenTests,
+  type JavaGradeRequest,
   type NonSqliteGradeRequest,
   type SqlGradeRequest,
   type UnifiedGradeRequest,
@@ -49,6 +52,7 @@ export interface GraderDistPaths {
   readonly backendRoot: string;
   readonly backendDistDir: string;
   readonly workerEntryPath: string;
+  readonly javaSqlWorkerEntryPath: string;
   readonly repoRoot: string;
   readonly readAllowList: readonly string[];
 }
@@ -91,6 +95,8 @@ export function resolveGraderDistPaths(workerEntryOverride?: string): GraderDist
   const backendDistDir = path.join(backendRoot, "dist");
   const workerEntryPath =
     workerEntryOverride ?? path.join(backendDistDir, "grader", "worker-entry.js");
+  const javaSqlWorkerEntryPath =
+    workerEntryOverride ?? path.join(backendDistDir, "grader", "java-sql-worker-entry.js");
   const repoRoot = path.resolve(backendRoot, "../..");
 
   const candidates: string[] = [
@@ -127,6 +133,7 @@ export function resolveGraderDistPaths(workerEntryOverride?: string): GraderDist
     backendRoot,
     backendDistDir,
     workerEntryPath,
+    javaSqlWorkerEntryPath,
     repoRoot,
     readAllowList,
   };
@@ -156,6 +163,40 @@ export function buildHardenedWorkerArgs(
     "--max-old-space-size=256",
     ...extraArgs,
     paths.workerEntryPath,
+  );
+  return args;
+}
+
+/**
+ * Builds the Node 26 4-layer primordial-lockdown CLI arguments for Java + SQL
+ * (`DatabaseConnector`) grader workers ONLY:
+ * - `--permission` + read-only `--allow-fs-read` (ZERO `--allow-fs-write`)
+ * - `--disallow-code-generation-from-strings`
+ * - `--import <grader-lockdown.mjs>` (captures `node:sqlite` into null-prototype `:memory:`
+ *   facade with `setAuthorizer` + `limits.attach = 0`, then seals `node:sqlite`, `fs`,
+ *   `child_process`, `vm`, `WebAssembly`, and native bindings)
+ * - `--max-semi-space-size=8`, `--max-old-space-size=256`
+ *
+ * Non-DB Java tasks MUST NOT use this function — they stay on `buildHardenedWorkerArgs`
+ * with `--no-experimental-sqlite`.
+ */
+export function buildHardenedJavaSqlWorkerArgs(
+  paths: Pick<GraderDistPaths, "readAllowList" | "javaSqlWorkerEntryPath">,
+  lockdownPath = resolveSqlEngineDistPaths().lockdownPath,
+  extraArgs: readonly string[] = [],
+): string[] {
+  const args: string[] = ["--permission"];
+  for (const allowPath of paths.readAllowList) {
+    args.push(`--allow-fs-read=${allowPath}`);
+  }
+  args.push(
+    "--disallow-code-generation-from-strings",
+    "--import",
+    pathToFileURL(lockdownPath).href,
+    "--max-semi-space-size=8",
+    "--max-old-space-size=256",
+    ...extraArgs,
+    paths.javaSqlWorkerEntryPath,
   );
   return args;
 }
@@ -318,7 +359,9 @@ export class UnifiedGraderService {
       const response =
         request.engine === "sql"
           ? await this.gradeSql(request)
-          : await this.gradeNonSqlite(request);
+          : hasJavaDatabase(request)
+            ? await this.gradeJavaWithSql(request)
+            : await this.gradeNonSqlite(request);
       if (response.errorCode === "crashed" && this.shutdown.signal.aborted) {
         return busy;
       }
@@ -494,12 +537,24 @@ export class UnifiedGraderService {
   }
 
   private gradeNonSqlite(request: NonSqliteGradeRequest): Promise<UnifiedGradeResponse> {
+    const paths = resolveGraderDistPaths(this.workerEntryOverride);
+    return this.spawnHardenedWorker(request, buildHardenedWorkerArgs(paths));
+  }
+
+  private gradeJavaWithSql(request: JavaGradeRequest): Promise<UnifiedGradeResponse> {
+    const paths = resolveGraderDistPaths(this.workerEntryOverride);
+    return this.spawnHardenedWorker(request, buildHardenedJavaSqlWorkerArgs(paths));
+  }
+
+  private spawnHardenedWorker(
+    request: NonSqliteGradeRequest,
+    nodeArgs: readonly string[],
+  ): Promise<UnifiedGradeResponse> {
     const start = performance.now();
     const timeoutMs = this.clampTimeout(request.timeoutMs);
-    const paths = resolveGraderDistPaths(this.workerEntryOverride);
     const { startTimeoutMs } = this;
     const limits = { startTimeoutMs, timeoutMs };
-    const worker = withCpuLimit(process.execPath, buildHardenedWorkerArgs(paths), limits);
+    const worker = withCpuLimit(process.execPath, [...nodeArgs], limits);
     const env = buildSanitizedWorkerEnv();
 
     return new Promise<UnifiedGradeResponse>((resolve) => {
