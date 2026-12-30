@@ -2,6 +2,7 @@ import {
   canCheckSolution,
   describeMissingEditableFile,
   hasEditableProgram,
+  normalizeAllowedModules,
   normalizeTaskHints,
   type AssignmentDetail,
   type AssignmentFileMode,
@@ -36,11 +37,67 @@ export interface AssignmentForm {
   readonly title: string;
   readonly instructions: string;
   readonly moduleKind: ModuleKind;
+  /** Additional workshops allowed alongside `moduleKind` for topic focus (#162). */
+  readonly extraModules: readonly ModuleKind[];
   readonly preset: PedagogicalPreset;
   /** Value of `<input type="datetime-local">` in local time, empty without a due date. */
   readonly dueLocal: string;
   readonly files: readonly AssignmentStarterFile[];
   readonly hints: readonly TaskHint[];
+}
+
+/** Canonical, deduplicated extra workshops excluding the assignment's own `moduleKind`. */
+export function normalizeExtraModules(
+  primaryModule: ModuleKind,
+  extras: readonly ModuleKind[] | undefined,
+): ModuleKind[] {
+  return normalizeAllowedModules(primaryModule, extras).filter(
+    (kind) => kind !== primaryModule,
+  );
+}
+
+/**
+ * Extra workshops shown in Cockpit badges: always empty for exams (`preset === "exam"`),
+ * because exams strictly disallow secondary workshops (#112/#162/#212).
+ */
+export function getVisibleExtraModules(
+  assignment: Pick<AssignmentSummary, "moduleKind" | "preset" | "allowedModules">,
+): ModuleKind[] {
+  if (assignment.preset === "exam") {
+    return [];
+  }
+  return normalizeExtraModules(assignment.moduleKind, assignment.allowedModules);
+}
+
+/** Toggles one optional secondary workshop in `extraModules` (never removes `primaryModule`). */
+export function toggleExtraModule(
+  currentExtras: readonly ModuleKind[],
+  primaryModule: ModuleKind,
+  target: ModuleKind,
+): ModuleKind[] {
+  if (target === primaryModule) {
+    return normalizeExtraModules(primaryModule, currentExtras);
+  }
+  const normalized = normalizeExtraModules(primaryModule, currentExtras);
+  const next = normalized.includes(target)
+    ? normalized.filter((kind) => kind !== target)
+    : [...normalized, target];
+  return normalizeExtraModules(primaryModule, next);
+}
+
+/** Explains how topic focus behaves for the current assignment configuration (#162). */
+export function describeAllowedModules(
+  form: Pick<AssignmentForm, "moduleKind" | "preset" | "extraModules">,
+): string {
+  const primaryLabel = getModuleKindLabelDe(form.moduleKind);
+  const extras = normalizeExtraModules(form.moduleKind, form.extraModules);
+  if (form.preset === "exam") {
+    return `In Klausuren bleibt immer nur ${primaryLabel} freigeschaltet. Weitere ausgewählte Werkstätten bleiben für den Übungsmodus gespeichert.`;
+  }
+  if (extras.length === 0) {
+    return `Standardmäßig sehen Lernende bei dieser Aufgabe nur ${primaryLabel}. Fremde Werkstätten bleiben ausgeblendet.`;
+  }
+  return `Zusätzlich zu ${primaryLabel} freigeschaltet: ${extras.map(getModuleKindLabelDe).join(", ")}. Alle übrigen Werkstätten bleiben ausgeblendet.`;
 }
 
 /** `2027-01-31T10:00:00.000Z` -> `2027-01-31T11:00` (local time of the browser). */
@@ -66,6 +123,7 @@ export function createAssignmentForm(detail: AssignmentDetail): AssignmentForm {
     title: detail.title,
     instructions: detail.instructionsMarkdown ?? "",
     moduleKind: detail.moduleKind,
+    extraModules: normalizeExtraModules(detail.moduleKind, detail.allowedModules),
     preset: detail.preset,
     dueLocal: toLocalInputValue(detail.dueAt),
     files: detail.starterFiles,
@@ -193,12 +251,18 @@ export function buildAssignmentChanges(
   const title = form.title.trim();
   const files = filledFiles(form.files);
   const hints = filledHints(form.hints);
+  const extraModules = normalizeExtraModules(form.moduleKind, form.extraModules);
+  const savedExtras = normalizeExtraModules(saved.moduleKind, saved.extraModules);
+  const allowedModules = normalizeAllowedModules(form.moduleKind, extraModules);
   return {
     ...(title !== saved.title.trim() ? { title } : {}),
     ...(form.instructions !== saved.instructions
       ? { instructionsMarkdown: form.instructions }
       : {}),
     ...(form.moduleKind !== saved.moduleKind ? { moduleKind: form.moduleKind } : {}),
+    ...(JSON.stringify(extraModules) !== JSON.stringify(savedExtras)
+      ? { allowedModules }
+      : {}),
     ...(form.preset !== saved.preset ? { preset: form.preset } : {}),
     ...(form.dueLocal !== saved.dueLocal
       ? { dueAt: fromLocalInputValue(form.dueLocal) }
@@ -259,6 +323,13 @@ const CONFLICT_FIELDS: readonly {
   { label: "Modus", read: (f) => getPresetLabelDe(f.preset) },
   { label: "Modul", read: (f) => getModuleKindLabelDe(f.moduleKind) },
   {
+    label: "Weitere Werkstätten",
+    read: (f) =>
+      normalizeExtraModules(f.moduleKind, f.extraModules)
+        .map(getModuleKindLabelDe)
+        .join(", "),
+  },
+  {
     label: "Startdateien",
     read: (f) =>
       f.files
@@ -313,13 +384,39 @@ export function rebaseAssignmentForm(
   form: AssignmentForm,
 ): AssignmentForm {
   const own = buildAssignmentChanges(base, form);
+  const latestForm = createAssignmentForm(latest);
+  const moduleSwitchRejected = own.moduleKind !== undefined && latest.workspaceCount > 0;
+  const nextModuleKind =
+    own.moduleKind !== undefined && latest.workspaceCount === 0
+      ? form.moduleKind
+      : latestForm.moduleKind;
+
+  const baseExtras = normalizeExtraModules(base.moduleKind, base.allowedModules);
+  const baselineExtrasForForm = normalizeExtraModules(form.moduleKind, baseExtras);
+  const formExtras = normalizeExtraModules(form.moduleKind, form.extraModules);
+  const hasOwnExtraChange =
+    JSON.stringify(formExtras) !== JSON.stringify(baselineExtrasForForm);
+
+  let nextExtraModules: ModuleKind[];
+  if (!hasOwnExtraChange) {
+    nextExtraModules = normalizeExtraModules(nextModuleKind, latestForm.extraModules);
+  } else if (moduleSwitchRejected) {
+    // Preserve a previously allowed module that only disappeared as a side effect of
+    // switching primary module to it before the switch was rejected.
+    const restored = baseExtras.includes(form.moduleKind)
+      ? [...formExtras, form.moduleKind]
+      : formExtras;
+    nextExtraModules = normalizeExtraModules(nextModuleKind, restored);
+  } else {
+    nextExtraModules = normalizeExtraModules(nextModuleKind, formExtras);
+  }
+
   return {
-    ...createAssignmentForm(latest),
+    ...latestForm,
     ...(own.title !== undefined ? { title: form.title } : {}),
     ...(own.instructionsMarkdown !== undefined ? { instructions: form.instructions } : {}),
-    ...(own.moduleKind !== undefined && latest.workspaceCount === 0
-      ? { moduleKind: form.moduleKind }
-      : {}),
+    moduleKind: nextModuleKind,
+    extraModules: nextExtraModules,
     ...(own.preset !== undefined ? { preset: form.preset } : {}),
     ...(own.dueAt !== undefined ? { dueLocal: form.dueLocal } : {}),
     ...(own.starterFiles !== undefined ? { files: form.files } : {}),

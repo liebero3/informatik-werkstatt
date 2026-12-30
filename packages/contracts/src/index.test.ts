@@ -392,6 +392,7 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
         id: "ws_1",
         title: "Warteschlange",
         moduleKind: "java",
+        allowedModules: ["java", "sql"],
         showcaseOptOut: false,
         frozen: false,
         updatedAt: VALID_TS,
@@ -401,6 +402,18 @@ describe("@oide/contracts workspace, courses, and beamer", () => {
         files: [file],
       }),
     ).toBe(true);
+    expect(
+      Value.Check(WorkspaceDetailSchema, {
+        id: "ws_1",
+        title: "Warteschlange",
+        moduleKind: "java",
+        allowedModules: ["invalid"],
+        showcaseOptOut: false,
+        frozen: false,
+        updatedAt: VALID_TS,
+        files: [file],
+      }),
+    ).toBe(false);
 
     expect(
       Value.Check(FileSaveRequestSchema, {

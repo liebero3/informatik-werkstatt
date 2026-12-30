@@ -170,7 +170,9 @@ const LOGIN_STATE_COOKIE_ATTRIBUTES = "Path=/; HttpOnly; Secure; SameSite=Lax";
 /** Logins return to the IDE or the cockpit; a fragment is dropped, because it can carry a code. */
 function toLoginReturnPath(redirectTo: string): string {
   const { pathname = "", search = "" } = URL.parse(redirectTo, "https://oide.invalid") ?? {};
-  return pathname === "/cockpit" || pathname.startsWith("/app/") ? `${pathname}${search}` : "/app";
+  return pathname === "/cockpit" || pathname === "/app" || pathname.startsWith("/app/")
+    ? `${pathname}${search}`
+    : "/app";
 }
 
 export interface RegisterAuthRoutesOptions {

@@ -146,6 +146,7 @@ import type {
 } from "./home-start-helpers.js";
 import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
+  decideRouteHistoryAction,
   formatIdeRoute,
   hasAuthHandoffQuery,
   ideRoutesEqual,
@@ -153,7 +154,23 @@ import {
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
   type IdeRoute,
+  type RouteHistoryMode,
 } from "./ide-router.js";
+import {
+  evaluateFocusedRouteNavigation,
+  extractDirectLinkFocus,
+  filterWorkshopsByModules,
+  formatAllowedModulesSummaryDe,
+  formatTopicFocusBlockedNoticeDe,
+  isModuleAllowedInFocus,
+  resolveDirectFocusOnRouteCommit,
+  resolveInitialWorkshopKind,
+  resolvePracticeModuleKind,
+  resolveSessionFocusForLoadedWorkspace,
+  resolveTopicFocus,
+  type ResolvedTopicFocus,
+  type SessionTopicFocus,
+} from "./topic-focus.js";
 import {
   isChunkLoad404Error,
   prefetchModule,
@@ -230,6 +247,34 @@ const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
   automata: "Automaten & Grammatiken",
   struktogramm: "Struktogramm (Nassi-Shneiderman)",
 };
+
+const SIDEBAR_WORKSHOP_ITEMS = [
+  { kind: "java", label: "Java 21" },
+  { kind: "sql", label: "SQL" },
+  { kind: "blocks", label: "Blöcke (Kl. 6)" },
+  { kind: "python", label: "Python" },
+  { kind: "web", label: "Web" },
+  { kind: "automata", label: "Automaten" },
+  { kind: "struktogramm", label: "Struktogramm" },
+] as const;
+
+const PALETTE_WORKSHOP_ITEMS = [
+  { kind: "java", label: "Werkstatt: Java 21", keywords: ["java", "oop", "abi", "sek2"] },
+  { kind: "python", label: "Werkstatt: Python", keywords: ["python", "turtle", "diffkurs"] },
+  { kind: "sql", label: "Werkstatt: SQL (Instahub)", keywords: ["sql", "datenbank", "select"] },
+  { kind: "blocks", label: "Werkstatt: Blöcke (Kl. 6)", keywords: ["bloecke", "scratch", "kl6"] },
+  { kind: "web", label: "Werkstatt: Web (HTML/CSS/JS)", keywords: ["web", "html", "css", "js"] },
+  {
+    kind: "automata",
+    label: "Werkstatt: Automaten & Grammatiken",
+    keywords: ["dea", "nea", "kellerautomat"],
+  },
+  {
+    kind: "struktogramm",
+    label: "Werkstatt: Struktogramm",
+    keywords: ["nassi", "shneiderman", "diagramm"],
+  },
+] as const;
 
 const MISSING_ASSIGNMENT_NOTICE_DE = "Diese Aufgabe steht noch nicht bereit.";
 
@@ -582,12 +627,21 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     const { pathname, search } = readAuthHandoff()?.target ?? window.location;
     return parseIdeRoute(pathname, search);
   }, []);
-  const initialWorkshopKind: ModuleKind =
-    initialRoute.kind === "workshop" ? initialRoute.moduleKind : "java";
+  const initialWorkshopKind: ModuleKind = resolveInitialWorkshopKind(initialRoute);
   const initialWorkshopSpec = getDefaultWorkshopSpec(initialWorkshopKind);
 
   const [route, setRoute] = useState<IdeRoute>(initialRoute);
   const [routeStatusNotice, setRouteStatusNotice] = useState<string | null>(null);
+  /** Ephemeral RAM-only topic focus for normal lessons (#162; 0 bytes local browser storage). */
+  const [sessionFocus, setSessionFocus] = useState<SessionTopicFocus | null>(() =>
+    extractDirectLinkFocus(initialRoute),
+  );
+  const [focusNotice, setFocusNotice] = useState<string | null>(null);
+  const [focusReturnAssignment, setFocusReturnAssignment] = useState<{
+    readonly route: IdeRoute;
+    readonly title: string;
+    readonly moduleKind: ModuleKind;
+  } | null>(null);
   /** Until the first answer about the session, a link to a task shows neither login nor editor. */
   const [authPending, setAuthPending] = useState<boolean>(true);
   /** Set when the server could not be asked who is signed in; asks again. */
@@ -1230,6 +1284,21 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     principal?.examLockAttemptId !== undefined ||
     (activeWorkspace !== null && workspaceHelp.helpDisabled === true);
 
+  const topicFocus: ResolvedTopicFocus = useMemo(
+    () =>
+      resolveTopicFocus({
+        examMode: isExamMode,
+        navigationLocked: isNavigationLocked,
+        activeWorkspace,
+        route,
+        currentModuleKind: moduleKind,
+        sessionFocus,
+      }),
+    [activeWorkspace, isExamMode, isNavigationLocked, moduleKind, route, sessionFocus],
+  );
+  const topicFocusRef = useRef<ResolvedTopicFocus>(topicFocus);
+  topicFocusRef.current = topicFocus;
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
@@ -1311,6 +1380,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         resetMissingAssignment();
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        setFocusReturnAssignment(null);
+        setFocusNotice(null);
+        setSessionFocus((prev) => (prev?.source === "assignment" ? null : prev));
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1348,6 +1420,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         changeWorkspaceFiles(() => []);
         setActiveFileId(null);
         resetHistoryState();
+        setFocusReturnAssignment(null);
         setProjectSearchOpen(false);
         setPinnedTaskStepId(null);
         clearAllFreeDrafts();
@@ -1369,6 +1442,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       const nextRoute = parseIdeRoute(pathname, search);
       routeRef.current = nextRoute;
       setRoute(nextRoute);
+      const handoffDirectFocus = extractDirectLinkFocus(nextRoute);
+      if (handoffDirectFocus !== null) {
+        setSessionFocus(handoffDirectFocus);
+      }
       launchSuggestionsRef.current = {
         route: nextRoute,
         suggestions: parseAssignmentSuggestions(params),
@@ -1816,6 +1893,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       setTaskFileNotice(describeUnsavedText(unsaved, ws.frozen));
       setActiveWorkspace(ws);
       setWorkspaceHelp(pickWorkspaceHelp(ws));
+      setSessionFocus(resolveSessionFocusForLoadedWorkspace(ws));
+      setFocusReturnAssignment(null);
+      setFocusNotice(null);
       changeWorkspaceFiles(() => ws.files);
       setModuleKind(ws.moduleKind);
       setBeamerOptOut(ws.showcaseOptOut);
@@ -1944,6 +2024,27 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return;
     }
     setWorkspaceHelp(pickWorkspaceHelp(detail));
+    setActiveWorkspace((prev) => {
+      if (prev === null || prev.id !== detail.id) {
+        return prev;
+      }
+      if (
+        prev.preset === detail.preset &&
+        JSON.stringify(prev.allowedModules) === JSON.stringify(detail.allowedModules)
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ...(detail.preset !== undefined ? { preset: detail.preset } : {}),
+        ...(detail.allowedModules !== undefined
+          ? { allowedModules: detail.allowedModules }
+          : {}),
+      };
+    });
+    if (detail.assignmentId !== undefined) {
+      setSessionFocus(resolveSessionFocusForLoadedWorkspace(detail));
+    }
     if (detail.frozen) {
       return;
     }
@@ -2056,20 +2157,21 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Switches to the route without looking at unsaved changes; see `navigateToRoute`. */
   const showRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace") => {
+    (nextRoute: IdeRoute, mode: RouteHistoryMode) => {
       const targetPath = formatIdeRoute(nextRoute);
       const nextUrl = hasAuthHandoffQuery(window.location.search)
         ? preserveAuthHandoffQuery(targetPath, window.location.search)
         : targetPath;
-      if (mode === "push") {
-        // After Back and Forward the address is already the new one.
-        if (!ideRoutesEqual(readLocationRoute(), nextRoute)) {
-          window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
-        }
-      } else if (
-        window.location.pathname !== targetPath ||
-        window.location.search !== ""
-      ) {
+      const action = decideRouteHistoryAction({
+        mode,
+        currentLocationRoute: readLocationRoute(),
+        currentPathWithSearch: `${window.location.pathname}${window.location.search}`,
+        nextRoute,
+        targetPath,
+      });
+      if (action === "push") {
+        window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
+      } else if (action === "replace") {
         window.history.replaceState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
       }
       routeRef.current = nextRoute;
@@ -2146,25 +2248,105 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
   /** Decides for every change of route, also by the browser's buttons, whether the task is left. */
   const navigateToRoute = useCallback(
-    (nextRoute: IdeRoute, mode: "push" | "replace" = "push") => {
-      if (ideRoutesEqual(routeRef.current, nextRoute)) {
+    (
+      nextRoute: IdeRoute,
+      mode: RouteHistoryMode = "push",
+      afterLeave?: () => void,
+    ) => {
+      if (isNavigationLocked) {
+        if (!ideRoutesEqual(routeRef.current, nextRoute)) {
+          restoreAddress();
+        }
+        return;
+      }
+
+      const decision = evaluateFocusedRouteNavigation(
+        nextRoute,
+        topicFocusRef.current,
+        routeRef.current,
+      );
+      if (!decision.allowed) {
+        setFocusNotice(decision.noticeDe);
+        if (ideRoutesEqual(routeRef.current, decision.fallbackRoute)) {
+          const fallbackUrl = formatIdeRoute(decision.fallbackRoute);
+          if (`${window.location.pathname}${window.location.search}` !== fallbackUrl) {
+            window.history.replaceState(
+              { ...window.history.state, oideRoute: decision.fallbackRoute },
+              "",
+              fallbackUrl,
+            );
+          }
+        } else {
+          leaveWorkspace(() => showRoute(decision.fallbackRoute, "replace"));
+        }
+        return;
+      }
+
+      const resolvedRoute = decision.route;
+      setFocusNotice(null);
+      const applyDirectFocusOnCommit = () => {
+        const directFocus = resolveDirectFocusOnRouteCommit(
+          topicFocusRef.current,
+          resolvedRoute,
+        );
+        if (directFocus !== null) {
+          setSessionFocus(directFocus);
+        }
+      };
+
+      if (ideRoutesEqual(routeRef.current, resolvedRoute)) {
         // Staying also calls off a leave that is still waiting for its save.
         leaveSeqRef.current += 1;
         setBlockedLeave(null);
-        showRoute(nextRoute, mode);
-      } else if (isNavigationLocked) {
-        restoreAddress();
+        applyDirectFocusOnCommit();
+        showRoute(resolvedRoute, mode);
       } else {
-        leaveWorkspace(() => showRoute(nextRoute, mode));
+        leaveWorkspace(() => {
+          applyDirectFocusOnCommit();
+          afterLeave?.();
+          showRoute(resolvedRoute, mode);
+        });
       }
     },
     [isNavigationLocked, leaveWorkspace, restoreAddress, showRoute],
   );
 
+  const handleOpenFocusedWorkshop = useCallback(
+    (targetKind: ModuleKind) => {
+      if (activeWorkspace !== null && activeWorkspace.assignmentId !== undefined) {
+        if (targetKind === activeWorkspace.moduleKind) {
+          setFocusNotice(null);
+          return;
+        }
+        const returnInfo = {
+          route: routeRef.current,
+          title: activeWorkspace.title,
+          moduleKind: activeWorkspace.moduleKind,
+        };
+        navigateToRoute({ kind: "workshop", moduleKind: targetKind }, "push", () => {
+          setFocusReturnAssignment(returnInfo);
+        });
+        return;
+      }
+      if (
+        focusReturnAssignment !== null &&
+        targetKind === focusReturnAssignment.moduleKind
+      ) {
+        const returnRoute = focusReturnAssignment.route;
+        navigateToRoute(returnRoute, "push", () => {
+          setFocusReturnAssignment(null);
+        });
+        return;
+      }
+      navigateToRoute({ kind: "workshop", moduleKind: targetKind }, "push");
+    },
+    [activeWorkspace, focusReturnAssignment, navigateToRoute],
+  );
+
   // Sync browser Back/Forward navigation cleanly via popstate. Before the browser paints: whoever
   // sees the exam can no longer leave it, and no step back gets lost while the page starts.
   useLayoutEffect(() => {
-    const handlePopState = () => navigateToRoute(readLocationRoute());
+    const handlePopState = () => navigateToRoute(readLocationRoute(), "popstate");
     window.addEventListener("popstate", handlePopState);
     return () => {
       window.removeEventListener("popstate", handlePopState);
@@ -2215,9 +2397,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
     if (route.kind === "home") {
       setRouteStatusNotice(null);
+      setFocusReturnAssignment(null);
       if (appliedRouteKeyRef.current !== "home") {
         appliedRouteKeyRef.current = "home";
         resetHistoryState();
+        setFocusReturnAssignment(null);
         setProjectSearchOpen(false);
         setPinnedTaskStepId(null);
         closeActiveWorkspace();
@@ -4110,6 +4294,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
+    setSessionFocus(null);
+    setFocusReturnAssignment(null);
+    setFocusNotice(null);
     setConsoleOutput("Gerätesitzung geleert (0 Bytes lokal gespeichert).");
     window.history.replaceState(null, "", "/app");
     routeRef.current = { kind: "home" };
@@ -4176,6 +4363,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     setCoursesError(null);
     setAssignmentsError(null);
     setRouteStatusNotice(null);
+    setSessionFocus(null);
+    setFocusReturnAssignment(null);
+    setFocusNotice(null);
     const lastRequests = Promise.race([
       teardownPromise,
       new Promise<void>((resolve) => {
@@ -4821,6 +5011,11 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (isPracticeHidden || parsonsHandoffInFlightRef.current) {
         return;
       }
+      if (!isModuleAllowedInFocus("java", topicFocusRef.current)) {
+        setPendingParsonsHandoff(null);
+        setFocusNotice(formatTopicFocusBlockedNoticeDe(topicFocusRef.current, "java"));
+        return;
+      }
       parsonsHandoffInFlightRef.current = true;
       try {
         // Preserve current course workspace completely untouched (#98):
@@ -4872,6 +5067,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         }
 
         resetHistoryState();
+        setFocusReturnAssignment(null);
         setProjectSearchOpen(false);
         setPinnedTaskStepId(null);
         const nextDraft = prepareParsonsJavaDraft(
@@ -4964,7 +5160,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           );
         }
 
-        const entry = practiceCatalog.getWorkshopPracticeEntry(moduleKind, profile);
+        const practiceModuleKind = resolvePracticeModuleKind(moduleKind, topicFocus);
+        const entry = practiceCatalog.getWorkshopPracticeEntry(practiceModuleKind, profile);
         const profileLabels = practiceCatalog.PROFILE_PRACTICE_LABELS[profile];
         const hasLockedPrediction =
           primmSavedPrediction !== null && primmSavedPrediction.trim().length > 0;
@@ -5180,7 +5377,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
             {entry.parsons !== undefined ? (
               <ParsonsWidget
-                key={`parsons:${moduleKind}:${profile}`}
+                key={`parsons:${practiceModuleKind}:${profile}`}
                 titleDe={entry.parsons.titleDe}
                 blocks={entry.parsons.blocks}
                 initialOrder={entry.parsons.initialOrder}
@@ -5188,10 +5385,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 onSolved={() => {
                   setConsoleOutput(entry.parsons!.solvedMessageDe);
                 }}
-                {...(entry.parsons.allowOpenInEditor
+                {...(entry.parsons.allowOpenInEditor &&
+                isModuleAllowedInFocus("java", topicFocus)
                   ? {
                       onOpenInEditor: (code: string) => {
-                        if (isPracticeHidden) {
+                        if (
+                          isPracticeHidden ||
+                          !isModuleAllowedInFocus("java", topicFocusRef.current)
+                        ) {
                           return;
                         }
                         const existingJavaDraft = freeDraftsRef.current.get("java");
@@ -5250,7 +5451,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
 
             {isCourseAssignment ? null : (
               <TieredHintsPanel
-                key={`hints:${moduleKind}:${profile}`}
+                key={`hints:${practiceModuleKind}:${profile}`}
                 headingDe={entry.hintsHeadingDe}
                 hints={entry.hints}
               />
@@ -5272,6 +5473,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       primmSavedPrediction,
       primmSelfCheckOpen,
       profile,
+      topicFocus,
       workspaceHelp,
     ],
   );
@@ -6182,12 +6384,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         </section>
       ) : null}
 
-      {!isNavigationLocked ? (
+      {!isNavigationLocked && topicFocus.showSidebarQuickstart ? (
         <section
           aria-label="Schnellstart-Module"
           style={{ borderTop: "1px solid var(--oide-border)", paddingTop: "12px" }}
         >
-          <h3 class="oide-section-heading">Schnellstart</h3>
+          <h3 class="oide-section-heading">
+            {topicFocus.active ? "Erlaubte Werkstätten" : "Schnellstart"}
+          </h3>
           <div
             style={{
               display: "grid",
@@ -6195,27 +6399,22 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
               gap: "6px",
             }}
           >
-            {(
-              [
-                { kind: "java", label: "Java 21" },
-                { kind: "sql", label: "SQL" },
-                { kind: "blocks", label: "Blöcke (Kl. 6)" },
-                { kind: "python", label: "Python" },
-                { kind: "web", label: "Web" },
-                { kind: "automata", label: "Automaten" },
-                { kind: "struktogramm", label: "Struktogramm" },
-              ] as const
+            {filterWorkshopsByModules(
+              SIDEBAR_WORKSHOP_ITEMS,
+              topicFocus.sidebarQuickstartModules,
             ).map((item) => (
               <button
                 key={item.kind}
                 type="button"
-                class={`oide-btn oide-btn--compact${moduleKind === item.kind && activeWorkspace === null ? " oide-btn--primary" : ""}`}
+                class={`oide-btn oide-btn--compact${
+                  moduleKind === item.kind && (activeWorkspace === null || topicFocus.active)
+                    ? " oide-btn--primary"
+                    : ""
+                }`}
                 onPointerEnter={() => prefetchModule(item.kind)}
                 onFocus={() => prefetchModule(item.kind)}
                 onTouchStart={() => prefetchModule(item.kind)}
-                onClick={() =>
-                  navigateToRoute({ kind: "workshop", moduleKind: item.kind }, "push")
-                }
+                onClick={() => handleOpenFocusedWorkshop(item.kind)}
               >
                 {item.label}
               </button>
@@ -6455,23 +6654,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           }))
         : [];
 
-    const workshopItems: CommandPaletteItem[] = (
-      [
-        { kind: "java", label: "Werkstatt: Java 21", keywords: ["java", "oop", "abi", "sek2"] },
-        { kind: "python", label: "Werkstatt: Python", keywords: ["python", "turtle", "diffkurs"] },
-        { kind: "sql", label: "Werkstatt: SQL (Instahub)", keywords: ["sql", "datenbank", "select"] },
-        { kind: "blocks", label: "Werkstatt: Blöcke (Kl. 6)", keywords: ["bloecke", "scratch", "kl6"] },
-        { kind: "web", label: "Werkstatt: Web (HTML/CSS/JS)", keywords: ["web", "html", "css", "js"] },
-        { kind: "automata", label: "Werkstatt: Automaten & Grammatiken", keywords: ["dea", "nea", "kellerautomat"] },
-        { kind: "struktogramm", label: "Werkstatt: Struktogramm", keywords: ["nassi", "shneiderman", "diagramm"] },
-      ] as const
+    const workshopItems: CommandPaletteItem[] = filterWorkshopsByModules(
+      PALETTE_WORKSHOP_ITEMS,
+      topicFocus.commandPaletteWorkshopModules,
     ).map((w) => ({
       id: `switch-workshop-${w.kind}`,
       labelDe: w.label,
       group: "module" as const,
       keywords: w.keywords,
-      hideInExam: isNavigationLocked,
-      onSelect: () => navigateToRoute({ kind: "workshop", moduleKind: w.kind }, "push"),
+      hideInExam: isNavigationLocked || isExamMode,
+      onSelect: () => handleOpenFocusedWorkshop(w.kind),
     }));
 
     const themeItems: CommandPaletteItem[] = THEMES.map((t) => ({
@@ -6615,6 +6807,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     handleJoinCollab,
     handleLeaveCollab,
     handleOpenAssignment,
+    handleOpenFocusedWorkshop,
     handleOpenHistory,
     handleOpenProjectSearch,
     handleResetFreeWorkshopDraft,
@@ -6629,6 +6822,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     principal,
     schedulePreferencesSave,
     searchableProjectFiles,
+    topicFocus,
   ]);
 
   const currentFilesMap: Readonly<Record<string, string>> = useMemo(() => {
@@ -6730,6 +6924,8 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     accountBanner !== null ||
     isLeaveBlocked ||
     (parsonsReturnContext !== null && activeWorkspace === null) ||
+    (focusReturnAssignment !== null && activeWorkspace === null && !isExamMode) ||
+    focusNotice !== null ||
     collabSession !== null ||
     collabNotice !== null ||
     taskFileNotice !== null ||
@@ -6887,6 +7083,10 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           homeSummaryError={homeSummaryError}
           theme={theme}
           profile={profile}
+          topicFocus={topicFocus}
+          focusNotice={focusNotice}
+          onDismissFocusNotice={() => setFocusNotice(null)}
+          hidePractice={isPracticeHidden}
           onSelectCourse={setSelectedCourseId}
           onOpenAssignment={(course, assignment) =>
             handleOpenAssignment(assignment, course)
@@ -7131,6 +7331,80 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                       <CloseIcon size={14} />
                     </button>
                   </div>
+                </div>
+              ) : null}
+              {focusReturnAssignment !== null &&
+              activeWorkspace === null &&
+              !isExamMode ? (
+                <div
+                  role="status"
+                  aria-label="Themen-Fokus Rückkehr"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-accent)",
+                    background: "var(--oide-surface-raised)",
+                    color: "var(--oide-fg)",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  <span>
+                    Zweit-Werkstatt im Themen-Fokus — deine Kursaufgabe „{focusReturnAssignment.title}“ bleibt unverändert.
+                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary oide-btn--compact"
+                      onClick={() => {
+                        const target = focusReturnAssignment.route;
+                        setFocusReturnAssignment(null);
+                        navigateToRoute(target, "push");
+                      }}
+                    >
+                      Zurück zur Aufgabe
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                      aria-label="Aufgaben-Rückkehr schließen"
+                      onClick={() => setFocusReturnAssignment(null)}
+                    >
+                      <CloseIcon size={14} />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              {focusNotice !== null ? (
+                <div
+                  role="status"
+                  aria-label="Themen-Fokus-Hinweis"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--oide-border)",
+                    borderLeft: "3px solid var(--oide-accent)",
+                    background: "var(--oide-surface-raised)",
+                    color: "var(--oide-fg)",
+                    fontSize: "12.5px",
+                  }}
+                >
+                  <span>{focusNotice}</span>
+                  <button
+                    type="button"
+                    class="oide-btn oide-btn--ghost oide-btn--compact oide-btn--icon"
+                    aria-label="Themen-Fokus-Hinweis schließen"
+                    onClick={() => setFocusNotice(null)}
+                  >
+                    <CloseIcon size={14} />
+                  </button>
                 </div>
               ) : null}
               {collabSession !== null &&
@@ -8013,6 +8287,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
                 ) : null}
               </>
             )}
+            {topicFocus.active && !isExamMode ? (
+              <span
+                class="oide-statusbar-secondary"
+                aria-label={`Themen-Fokus: ${formatAllowedModulesSummaryDe(topicFocus.allowedModules)}`}
+              >
+                · Themen-Fokus: {formatAllowedModulesSummaryDe(topicFocus.allowedModules)}
+              </span>
+            ) : null}
             {snapshotStatus !== null ? (
               <span class="oide-statusbar-secondary">· {snapshotStatus}</span>
             ) : null}

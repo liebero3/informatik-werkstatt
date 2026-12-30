@@ -27,6 +27,7 @@ export const CourseSyncManifestSchema = Type.Object({
   slug: task.slug,
   title: task.title,
   module: task.module,
+  allowedModules: task.allowedModules,
   visibility: task.visibility,
   pedagogy: Type.Object({
     layer: task.pedagogy.properties.layer,
@@ -92,6 +93,7 @@ export type CourseSyncRequest = Static<typeof CourseSyncRequestSchema>;
 export const COURSE_SYNC_FIELD_LABELS_DE = {
   title: "Titel",
   moduleKind: "Modul",
+  allowedModules: "Erlaubte Werkstätten",
   preset: "Modus",
   blockId: "Block",
   continueFromSlug: "Vorgängeraufgabe",

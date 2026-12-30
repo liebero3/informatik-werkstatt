@@ -1,5 +1,6 @@
 import { Type, type Static } from "typebox";
 import {
+  AllowedModulesSchema,
   CanonicalSlugSchema,
   CourseRoleSchema,
   GitOidHexSchema,
@@ -41,6 +42,8 @@ export const WorkspaceSummarySchema = Type.Object({
   updatedAt: IsoUtcTimestampSchema,
   /** Mode of the assignment; `exam` for exam attempts, missing in free workspaces. */
   preset: Type.Optional(PedagogicalPresetSchema),
+  /** Allowed workshops for the assignment's topic focus (#162); missing in free workspaces. */
+  allowedModules: Type.Optional(AllowedModulesSchema),
 });
 export type WorkspaceSummary = Static<typeof WorkspaceSummarySchema>;
 
@@ -59,6 +62,8 @@ export const WorkspaceDetailSchema = Type.Object({
   updatedAt: IsoUtcTimestampSchema,
   uiProfile: Type.Optional(UiProfileIdSchema),
   preset: Type.Optional(PedagogicalPresetSchema),
+  /** Allowed workshops for the assignment's topic focus (#162); missing in free workspaces. */
+  allowedModules: Type.Optional(AllowedModulesSchema),
   instructionsMarkdown: Type.Optional(Type.String()),
   /** Hints of the assignment for the signed-in user; missing if there are none. */
   hints: Type.Optional(WorkspaceHintsSchema),
@@ -162,6 +167,8 @@ export const AssignmentSummarySchema = Type.Object({
   slug: CanonicalSlugSchema,
   title: Type.String({ minLength: 1 }),
   moduleKind: ModuleKindSchema,
+  /** Allowed workshops for topic focus (#162); defaults to `[moduleKind]`. */
+  allowedModules: Type.Optional(AllowedModulesSchema),
   preset: PedagogicalPresetSchema,
   templateSlug: Type.Optional(CanonicalSlugSchema),
   continueFromSlug: Type.Optional(CanonicalSlugSchema),
@@ -244,6 +251,8 @@ export const UpdateAssignmentRequestSchema = Type.Object(
     slug: Type.Optional(CanonicalSlugSchema),
     title: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
     moduleKind: Type.Optional(ModuleKindSchema),
+    /** Replaces allowed workshops for topic focus (#162); always normalized to include `moduleKind`. */
+    allowedModules: Type.Optional(AllowedModulesSchema),
     preset: Type.Optional(PedagogicalPresetSchema),
     blockId: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
     templateSlug: Type.Optional(Type.Union([CanonicalSlugSchema, Type.Null()])),
@@ -280,6 +289,7 @@ export const CreateAssignmentRequestSchema = Type.Object({
   slug: CanonicalSlugSchema,
   title: Type.String({ minLength: 1, maxLength: 200 }),
   moduleKind: ModuleKindSchema,
+  allowedModules: Type.Optional(AllowedModulesSchema),
   preset: Type.Optional(PedagogicalPresetSchema),
   templateSlug: Type.Optional(CanonicalSlugSchema),
   continueFromSlug: Type.Optional(CanonicalSlugSchema),

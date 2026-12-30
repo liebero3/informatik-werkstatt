@@ -4,6 +4,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   hasEditableProgram,
   isProgramFile,
+  AllowedModulesSchema,
   ApiErrorSchema,
   AssignmentDetailSchema,
   AssignmentStarterFilesSchema,
@@ -45,6 +46,7 @@ import {
   initialWorkspaceFiles,
   insertWorkspaceFiles,
   NO_EDITABLE_FILE_ERROR,
+  readAllowedModules,
   readStarterFiles,
   restoreEditableFiles,
 } from "../courses/assignment-files.js";
@@ -71,6 +73,7 @@ const CreateCourseAssignmentBodySchema = Type.Object(
     slug: CanonicalSlugSchema,
     title: Type.String({ minLength: 1, maxLength: 200 }),
     moduleKind: ModuleKindSchema,
+    allowedModules: Type.Optional(AllowedModulesSchema),
     preset: Type.Optional(PedagogicalPresetSchema),
     templateSlug: Type.Optional(CanonicalSlugSchema),
     continueFromSlug: Type.Optional(CanonicalSlugSchema),
@@ -160,6 +163,7 @@ function mapAssignmentSummary(row: AssignmentRow): AssignmentSummary {
     slug: row.slug,
     title: row.title,
     moduleKind: row.kind,
+    allowedModules: readAllowedModules(row),
     preset: row.preset,
     ...(row.template_slug_ref !== null
       ? { templateSlug: row.template_slug_ref }
@@ -731,7 +735,7 @@ export function registerCourseRoutes(
         // Without its content, so that an old link can say "archived" instead of "missing".
         return [
           {
-            ...mapAssignmentSummary({ ...row, instructions_md: "", due_at: null }),
+            ...mapAssignmentSummary({ ...row, instructions_md: "", due_at: null, config_json: "{}" }),
             startable: false,
           },
         ];

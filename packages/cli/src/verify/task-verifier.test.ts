@@ -291,4 +291,51 @@ blocks:
       "PATH_TRAVERSAL_FORBIDDEN",
     );
   });
+
+  it("validates optional allowedModules in oide.yaml and rejects unknown modules (#162)", () => {
+    const validDir = makeTempDir("oide-verify-allowed-ok-");
+    dirs.push(validDir);
+    writeTaskFixture(
+      validDir,
+      VALID_JAVA_TASK_YAML.replace("module: java", "module: java\nallowedModules: [java, sql]"),
+      {
+        "starter/Main.java": "public class Main {}\n",
+        "solution/Main.java": "public class Main {}\n",
+      },
+    );
+    const validRes = verifyTaskDir(validDir);
+    expect(validRes.ok).toBe(true);
+    expect(validRes.manifest?.allowedModules).toEqual(["java", "sql"]);
+
+    const blockListDir = makeTempDir("oide-verify-allowed-block-");
+    dirs.push(blockListDir);
+    writeTaskFixture(
+      blockListDir,
+      VALID_JAVA_TASK_YAML.replace(
+        "module: java",
+        "module: java\nallowedModules:\n  - sql\n  - java",
+      ),
+      {
+        "starter/Main.java": "public class Main {}\n",
+        "solution/Main.java": "public class Main {}\n",
+      },
+    );
+    const blockListRes = verifyTaskDir(blockListDir);
+    expect(blockListRes.ok).toBe(true);
+    expect(blockListRes.manifest?.allowedModules).toEqual(["sql", "java"]);
+
+    const invalidDir = makeTempDir("oide-verify-allowed-bad-");
+    dirs.push(invalidDir);
+    writeTaskFixture(
+      invalidDir,
+      VALID_JAVA_TASK_YAML.replace("module: java", "module: java\nallowedModules: [java, cobol]"),
+      {
+        "starter/Main.java": "public class Main {}\n",
+        "solution/Main.java": "public class Main {}\n",
+      },
+    );
+    const invalidRes = verifyTaskDir(invalidDir);
+    expect(invalidRes.ok).toBe(false);
+    expect(invalidRes.diagnostics.map((d) => d.code)).toContain("SCHEMA_VALIDATION_ERROR");
+  });
 });

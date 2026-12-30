@@ -1,10 +1,25 @@
-import type { ModuleKind } from "@oide/contracts";
+import {
+  ALL_MODULE_KINDS,
+  isModuleKind,
+  normalizeAllowedModules,
+  type ModuleKind,
+} from "@oide/contracts";
 
 export type CollabQueryHint = "help" | "join";
 
 export type IdeRoute =
-  | { readonly kind: "home" }
-  | { readonly kind: "workshop"; readonly moduleKind: ModuleKind }
+  | {
+      readonly kind: "home";
+      readonly focus?: true;
+      readonly focusModules?: readonly ModuleKind[];
+    }
+  | {
+      readonly kind: "workshop";
+      readonly moduleKind: ModuleKind;
+      readonly focus?: true;
+      /** Normalized allowed workshops when `?focus=1&allow=...` enables multiple modules (#162). */
+      readonly allowedModules?: readonly ModuleKind[];
+    }
   | {
       readonly kind: "workspace";
       readonly workspaceId: string;
@@ -16,17 +31,7 @@ export type IdeRoute =
       readonly assignmentSlug: string;
     };
 
-export const WORKSHOP_MODULE_KINDS: readonly ModuleKind[] = [
-  "java",
-  "python",
-  "sql",
-  "blocks",
-  "web",
-  "automata",
-  "struktogramm",
-] as const;
-
-const WORKSHOP_MODULE_SET: ReadonlySet<string> = new Set(WORKSHOP_MODULE_KINDS);
+export const WORKSHOP_MODULE_KINDS: readonly ModuleKind[] = ALL_MODULE_KINDS;
 
 /**
  * Query parameters used by OIDC and LTI login/launch handoffs that must never
@@ -48,7 +53,7 @@ const WORKSPACE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
  * Type guard checking whether a string is one of the seven supported workshop module kinds.
  */
 export function isWorkshopModuleKind(value: string): value is ModuleKind {
-  return WORKSHOP_MODULE_SET.has(value);
+  return isModuleKind(value);
 }
 
 /**
@@ -100,6 +105,57 @@ export function parseCollabQueryHint(search: string): CollabQueryHint | null {
     return raw;
   }
   return null;
+}
+
+/**
+ * Parses direct-link topic focus (`?focus=1` or `?focus=true`) from a URL search string (#162).
+ */
+export function parseFocusQueryParam(search: string): boolean {
+  if (search.length === 0) {
+    return false;
+  }
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const raw = params.get("focus")?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+/**
+ * Extracts validated, deduplicated workshop module kinds from `?allow=sql` / `?allow=java,sql`
+ * in canonical `WORKSHOP_MODULE_KINDS` order. Unknown tokens are silently ignored.
+ */
+export function parseAllowQueryModules(search: string): readonly ModuleKind[] {
+  if (search.length === 0) {
+    return [];
+  }
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const found = new Set<ModuleKind>();
+  for (const rawValue of params.getAll("allow")) {
+    for (const token of rawValue.split(",")) {
+      const candidate = token.trim().toLowerCase();
+      if (isWorkshopModuleKind(candidate)) {
+        found.add(candidate);
+      }
+    }
+  }
+  return WORKSHOP_MODULE_KINDS.filter((kind) => found.has(kind));
+}
+
+function moduleArraysEqual(
+  a: readonly ModuleKind[] | undefined,
+  b: readonly ModuleKind[] | undefined,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === undefined || b === undefined || a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function safeDecodeSegment(raw: string): string | null {
@@ -170,12 +226,6 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
   ) {
     return "/app";
   }
-  if (trimmed === "/app") {
-    return "/app";
-  }
-  if (!trimmed.startsWith("/app/")) {
-    return "/app";
-  }
   const queryIdx = trimmed.indexOf("?");
   const hashIdx = trimmed.indexOf("#");
   const cutIdx =
@@ -185,7 +235,10 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
         ? queryIdx
         : hashIdx;
   const pathname = cutIdx >= 0 ? trimmed.slice(0, cutIdx) : trimmed;
-  if (pathname.includes("//")) {
+  if (pathname === "/app") {
+    return trimmed;
+  }
+  if (!pathname.startsWith("/app/") || pathname.includes("//")) {
     return "/app";
   }
   const rawSegments = pathname.slice("/app/".length).split("/");
@@ -215,11 +268,27 @@ export function sanitizeAppReturnPath(raw: string | null | undefined): string {
  *   or `?course=<courseSlug>&task=<assignmentSlug>` -> `{ kind: "assignment", courseSlug, assignmentSlug }`
  */
 export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
-  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
-  const collabHint = parseCollabQueryHint(search);
+  let effectivePathname = pathname;
+  let effectiveSearch = search;
+  if (effectiveSearch.length === 0) {
+    const queryIdx = effectivePathname.indexOf("?");
+    if (queryIdx >= 0) {
+      effectiveSearch = effectivePathname.slice(queryIdx);
+      effectivePathname = effectivePathname.slice(0, queryIdx);
+    }
+  }
+
+  const params = new URLSearchParams(
+    effectiveSearch.startsWith("?") ? effectiveSearch.slice(1) : effectiveSearch,
+  );
+  const collabHint = parseCollabQueryHint(effectiveSearch);
+  const focusRequested = parseFocusQueryParam(effectiveSearch);
+  const allowModules = focusRequested ? parseAllowQueryModules(effectiveSearch) : [];
 
   const normalizedPath =
-    pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+    effectivePathname.length > 1
+      ? effectivePathname.replace(/\/+$/, "")
+      : effectivePathname;
 
   const isBaseAppPath =
     normalizedPath === "/" ||
@@ -248,6 +317,9 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
         courseSlug: queryCourse,
         assignmentSlug: queryTask,
       };
+    }
+    if (focusRequested && allowModules.length > 0) {
+      return { kind: "home", focus: true, focusModules: allowModules };
     }
     return { kind: "home" };
   }
@@ -279,7 +351,16 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
   if ((head === "werkstatt" || head === "frei") && decodedSegments.length === 2) {
     const kindCandidate = decodedSegments[1]!.toLowerCase();
     if (isWorkshopModuleKind(kindCandidate)) {
-      return { kind: "workshop", moduleKind: kindCandidate };
+      if (!focusRequested) {
+        return { kind: "workshop", moduleKind: kindCandidate };
+      }
+      const allowed = normalizeAllowedModules(kindCandidate, allowModules);
+      return {
+        kind: "workshop",
+        moduleKind: kindCandidate,
+        focus: true,
+        ...(allowed.length > 1 ? { allowedModules: allowed } : {}),
+      };
     }
     return { kind: "home" };
   }
@@ -326,10 +407,34 @@ export function parseIdeRoute(pathname: string, search = ""): IdeRoute {
  */
 export function formatIdeRoute(route: IdeRoute): string {
   switch (route.kind) {
-    case "home":
+    case "home": {
+      if (
+        route.focus === true &&
+        route.focusModules !== undefined &&
+        route.focusModules.length > 0
+      ) {
+        const clean = WORKSHOP_MODULE_KINDS.filter((kind) =>
+          route.focusModules!.includes(kind),
+        );
+        if (clean.length > 0) {
+          return `/app?focus=1&allow=${clean.join(",")}`;
+        }
+      }
       return "/app";
-    case "workshop":
-      return `/app/werkstatt/${route.moduleKind}`;
+    }
+    case "workshop": {
+      const base = `/app/werkstatt/${route.moduleKind}`;
+      if (route.focus !== true) {
+        return base;
+      }
+      const extras =
+        route.allowedModules !== undefined
+          ? WORKSHOP_MODULE_KINDS.filter(
+              (kind) => kind !== route.moduleKind && route.allowedModules!.includes(kind),
+            )
+          : [];
+      return extras.length > 0 ? `${base}?focus=1&allow=${extras.join(",")}` : `${base}?focus=1`;
+    }
     case "workspace": {
       const base = `/app/workspace/${encodeURIComponent(route.workspaceId)}`;
       return route.collab !== undefined ? `${base}?collab=${route.collab}` : base;
@@ -348,9 +453,18 @@ export function ideRoutesEqual(a: IdeRoute, b: IdeRoute): boolean {
   }
   switch (a.kind) {
     case "home":
-      return true;
+      return (
+        b.kind === "home" &&
+        a.focus === b.focus &&
+        moduleArraysEqual(a.focusModules, b.focusModules)
+      );
     case "workshop":
-      return b.kind === "workshop" && a.moduleKind === b.moduleKind;
+      return (
+        b.kind === "workshop" &&
+        a.moduleKind === b.moduleKind &&
+        a.focus === b.focus &&
+        moduleArraysEqual(a.allowedModules, b.allowedModules)
+      );
     case "workspace":
       return (
         b.kind === "workspace" &&
@@ -364,4 +478,37 @@ export function ideRoutesEqual(a: IdeRoute, b: IdeRoute): boolean {
         a.assignmentSlug === b.assignmentSlug
       );
   }
+}
+
+export type RouteHistoryMode = "push" | "replace" | "popstate";
+export type RouteHistoryAction = "none" | "push" | "replace";
+
+export interface RouteHistoryDecisionInput {
+  readonly mode: RouteHistoryMode;
+  readonly currentLocationRoute: IdeRoute;
+  readonly currentPathWithSearch: string;
+  readonly nextRoute: IdeRoute;
+  readonly targetPath: string;
+}
+
+/**
+ * Decides whether applying `nextRoute` should call `history.pushState`, `history.replaceState`,
+ * or leave browser history untouched:
+ * - `"push"`: pushes only when the address bar does not already represent `nextRoute`.
+ * - `"replace"`: replaces only when the raw path+query differs from `targetPath`.
+ * - `"popstate"`: never pushes (avoiding Back-button loops and Forward-history loss); leaves
+ *   history untouched when `currentLocationRoute` already equals `nextRoute` (preserving aliases
+ *   such as `/app/frei/python`), and uses `replace` only when topic focus rewrote the popped route.
+ */
+export function decideRouteHistoryAction(
+  input: RouteHistoryDecisionInput,
+): RouteHistoryAction {
+  const { mode, currentLocationRoute, currentPathWithSearch, nextRoute, targetPath } = input;
+  if (mode === "popstate") {
+    return ideRoutesEqual(currentLocationRoute, nextRoute) ? "none" : "replace";
+  }
+  if (mode === "push") {
+    return ideRoutesEqual(currentLocationRoute, nextRoute) ? "none" : "push";
+  }
+  return currentPathWithSearch !== targetPath ? "replace" : "none";
 }

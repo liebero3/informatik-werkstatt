@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { ALL_MODULE_KINDS, isModuleKind } from "@oide/contracts";
 import {
   WORKSHOP_MODULE_KINDS,
+  decideRouteHistoryAction,
   formatIdeRoute,
   hasAuthHandoffQuery,
   ideRoutesEqual,
   isValidRouteSlug,
+  isWorkshopModuleKind,
+  parseAllowQueryModules,
+  parseFocusQueryParam,
   parseIdeRoute,
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
@@ -21,13 +26,16 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
   });
 
   it("parses and formats all 7 workshop routes", () => {
+    expect(WORKSHOP_MODULE_KINDS).toBe(ALL_MODULE_KINDS);
     for (const moduleKind of WORKSHOP_MODULE_KINDS) {
+      expect(isWorkshopModuleKind(moduleKind)).toBe(isModuleKind(moduleKind));
       const route: IdeRoute = { kind: "workshop", moduleKind };
       const url = formatIdeRoute(route);
       expect(url).toBe(`/app/werkstatt/${moduleKind}`);
       expect(parseIdeRoute(url)).toEqual(route);
       expect(parseIdeRoute(`/app/frei/${moduleKind}`)).toEqual(route);
     }
+    expect(isWorkshopModuleKind("cobol")).toBe(false);
 
     // Invalid workshop kind falls back safely to home
     expect(parseIdeRoute("/app/werkstatt/cobol")).toEqual({ kind: "home" });
@@ -154,5 +162,152 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
         { kind: "assignment", courseSlug: "a/b", assignmentSlug: "c/d" },
       ),
     ).toBe(true);
+  });
+
+  it("parses and formats direct-link topic focus (?focus=1, ?focus=true, ?allow=...) (#162)", () => {
+    expect(parseFocusQueryParam("")).toBe(false);
+    expect(parseFocusQueryParam("?focus=0")).toBe(false);
+    expect(parseFocusQueryParam("?focus=false")).toBe(false);
+    expect(parseFocusQueryParam("?focus=yes")).toBe(false);
+    expect(parseFocusQueryParam("?focus=1")).toBe(true);
+    expect(parseFocusQueryParam("?focus=true")).toBe(true);
+    expect(parseFocusQueryParam("?focus=TRUE")).toBe(true);
+
+    expect(parseAllowQueryModules("?allow=sql")).toEqual(["sql"]);
+    expect(parseAllowQueryModules("?allow=sql,cobol,java,sql")).toEqual(["java", "sql"]);
+
+    // Direct-link workshop focus without extra modules
+    const sqlFocus: IdeRoute = { kind: "workshop", moduleKind: "sql", focus: true };
+    expect(parseIdeRoute("/app/werkstatt/sql", "?focus=1")).toEqual(sqlFocus);
+    expect(parseIdeRoute("/app/werkstatt/sql", "?focus=true")).toEqual(sqlFocus);
+    expect(parseIdeRoute("/app/frei/sql", "?focus=1")).toEqual(sqlFocus);
+    expect(formatIdeRoute(sqlFocus)).toBe("/app/werkstatt/sql?focus=1");
+    expect(parseIdeRoute(formatIdeRoute(sqlFocus))).toEqual(sqlFocus);
+
+    // Direct-link workshop focus with optional secondary allowed module (?allow=sql)
+    const javaSqlFocus: IdeRoute = {
+      kind: "workshop",
+      moduleKind: "java",
+      focus: true,
+      allowedModules: ["java", "sql"],
+    };
+    expect(parseIdeRoute("/app/werkstatt/java", "?focus=1&allow=sql")).toEqual(javaSqlFocus);
+    expect(parseIdeRoute("/app/werkstatt/java", "?focus=1&allow=cobol,sql,java")).toEqual(
+      javaSqlFocus,
+    );
+    expect(formatIdeRoute(javaSqlFocus)).toBe("/app/werkstatt/java?focus=1&allow=sql");
+    expect(parseIdeRoute(formatIdeRoute(javaSqlFocus))).toEqual(javaSqlFocus);
+
+    // ?allow without ?focus=1 does NOT activate focus mode
+    expect(parseIdeRoute("/app/werkstatt/java", "?allow=sql")).toEqual({
+      kind: "workshop",
+      moduleKind: "java",
+    });
+
+    // Focused home route round-trips cleanly and bare /app?focus=1 without modules stays plain home
+    const homeSqlFocus: IdeRoute = { kind: "home", focus: true, focusModules: ["sql"] };
+    expect(parseIdeRoute("/app", "?focus=1&allow=sql")).toEqual(homeSqlFocus);
+    expect(formatIdeRoute(homeSqlFocus)).toBe("/app?focus=1&allow=sql");
+    expect(parseIdeRoute(formatIdeRoute(homeSqlFocus))).toEqual(homeSqlFocus);
+    expect(parseIdeRoute("/app", "?focus=1")).toEqual({ kind: "home" });
+
+    // Equality distinguishes focused vs unfocused routes
+    expect(ideRoutesEqual(sqlFocus, { kind: "workshop", moduleKind: "sql" })).toBe(false);
+    expect(ideRoutesEqual(sqlFocus, { kind: "workshop", moduleKind: "sql", focus: true })).toBe(
+      true,
+    );
+    expect(
+      ideRoutesEqual(javaSqlFocus, { kind: "workshop", moduleKind: "java", focus: true }),
+    ).toBe(false);
+
+    // Login return path and auth handoff query preservation keep ?focus=1 intact (including /app?focus=1)
+    expect(sanitizeAppReturnPath("/app?focus=1&allow=sql")).toBe("/app?focus=1&allow=sql");
+    expect(sanitizeAppReturnPath("/app?focus=1&allow=java,sql")).toBe(
+      "/app?focus=1&allow=java,sql",
+    );
+    expect(sanitizeAppReturnPath("/app/werkstatt/sql?focus=1")).toBe("/app/werkstatt/sql?focus=1");
+    expect(sanitizeAppReturnPath("/app-evil?focus=1")).toBe("/app");
+    expect(sanitizeAppReturnPath("//evil.example/app?focus=1")).toBe("/app");
+    expect(sanitizeAppReturnPath("/app/..%2Fcockpit?focus=1")).toBe("/app");
+    expect(
+      preserveAuthHandoffQuery("/app/werkstatt/sql?focus=1", "?code=abc&state=xyz"),
+    ).toBe("/app/werkstatt/sql?focus=1&code=abc&state=xyz");
+    expect(
+      preserveAuthHandoffQuery("/app?focus=1&allow=sql", "?code=abc&state=xyz"),
+    ).toBe("/app?focus=1&allow=sql&code=abc&state=xyz");
+  });
+
+  it("decides history actions cleanly for push, replace, and popstate (#162)", () => {
+    // popstate keeps alias URLs like /app/frei/python untouched when routes match
+    expect(
+      decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: parseIdeRoute("/app/frei/python", ""),
+        currentPathWithSearch: "/app/frei/python",
+        nextRoute: { kind: "workshop", moduleKind: "python" },
+        targetPath: "/app/werkstatt/python",
+      }),
+    ).toBe("none");
+
+    // popstate uses replaceState (never pushState) when topic focus rewrites an unfocused history entry
+    expect(
+      decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: parseIdeRoute("/app/werkstatt/sql", ""),
+        currentPathWithSearch: "/app/werkstatt/sql",
+        nextRoute: { kind: "workshop", moduleKind: "sql", focus: true },
+        targetPath: "/app/werkstatt/sql?focus=1",
+      }),
+    ).toBe("replace");
+
+    expect(
+      decideRouteHistoryAction({
+        mode: "popstate",
+        currentLocationRoute: parseIdeRoute("/app", ""),
+        currentPathWithSearch: "/app",
+        nextRoute: { kind: "home", focus: true, focusModules: ["sql"] },
+        targetPath: "/app?focus=1&allow=sql",
+      }),
+    ).toBe("replace");
+
+    // Normal push still pushes when navigating to a different route, and no-ops when already there
+    expect(
+      decideRouteHistoryAction({
+        mode: "push",
+        currentLocationRoute: { kind: "home" },
+        currentPathWithSearch: "/app",
+        nextRoute: { kind: "workshop", moduleKind: "sql" },
+        targetPath: "/app/werkstatt/sql",
+      }),
+    ).toBe("push");
+    expect(
+      decideRouteHistoryAction({
+        mode: "push",
+        currentLocationRoute: { kind: "workshop", moduleKind: "python" },
+        currentPathWithSearch: "/app/frei/python",
+        nextRoute: { kind: "workshop", moduleKind: "python" },
+        targetPath: "/app/werkstatt/python",
+      }),
+    ).toBe("none");
+
+    // Explicit replace only replaces when path+search differs
+    expect(
+      decideRouteHistoryAction({
+        mode: "replace",
+        currentLocationRoute: { kind: "workshop", moduleKind: "python" },
+        currentPathWithSearch: "/app/frei/python",
+        nextRoute: { kind: "workshop", moduleKind: "python" },
+        targetPath: "/app/werkstatt/python",
+      }),
+    ).toBe("replace");
+    expect(
+      decideRouteHistoryAction({
+        mode: "replace",
+        currentLocationRoute: { kind: "home" },
+        currentPathWithSearch: "/app",
+        nextRoute: { kind: "home" },
+        targetPath: "/app",
+      }),
+    ).toBe("none");
   });
 });

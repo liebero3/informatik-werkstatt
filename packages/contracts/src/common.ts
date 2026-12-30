@@ -94,6 +94,63 @@ export const ModuleKindSchema = Type.Union([
 export type ModuleKind = Static<typeof ModuleKindSchema>;
 
 /**
+ * Canonical order of all seven workbench modules used for deterministic normalization.
+ */
+export const ALL_MODULE_KINDS: readonly ModuleKind[] = [
+  "java",
+  "python",
+  "sql",
+  "blocks",
+  "web",
+  "automata",
+  "struktogramm",
+] as const;
+
+const MODULE_KIND_SET: ReadonlySet<string> = new Set(ALL_MODULE_KINDS);
+
+/**
+ * Runtime type guard checking whether a value is a valid `ModuleKind`.
+ */
+export function isModuleKind(value: unknown): value is ModuleKind {
+  return typeof value === "string" && MODULE_KIND_SET.has(value);
+}
+
+/**
+ * Upper bound on raw `allowedModules` arrays before deduplication.
+ */
+export const MAX_ALLOWED_MODULES_ITEMS = 16 as const;
+
+/**
+ * Optional list of workshop modules permitted while working on an assignment or task (#162).
+ */
+export const AllowedModulesSchema = Type.Array(ModuleKindSchema, {
+  maxItems: MAX_ALLOWED_MODULES_ITEMS,
+});
+export type AllowedModules = Static<typeof AllowedModulesSchema>;
+
+/**
+ * Normalizes a task's `allowedModules` list:
+ * - Always places `primaryModule` first (even if `raw` is omitted, empty, or omits `primaryModule`).
+ * - Strips invalid entries and duplicates.
+ * - Orders additional allowed modules deterministically in canonical `ALL_MODULE_KINDS` order.
+ */
+export function normalizeAllowedModules(
+  primaryModule: ModuleKind,
+  raw?: readonly ModuleKind[] | readonly unknown[] | null,
+): ModuleKind[] {
+  const extras = new Set<ModuleKind>();
+  if (raw !== undefined && raw !== null) {
+    for (const entry of raw) {
+      if (isModuleKind(entry) && entry !== primaryModule) {
+        extras.add(entry);
+      }
+    }
+  }
+  const orderedExtras = ALL_MODULE_KINDS.filter((kind) => extras.has(kind));
+  return [primaryModule, ...orderedExtras];
+}
+
+/**
  * Template kinds include all seven workbench modules plus standalone SQL database seeds.
  */
 export const TemplateKindSchema = Type.Union([

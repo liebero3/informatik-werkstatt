@@ -3,6 +3,7 @@ import {
   DEFAULT_FILE_PATHS,
   hasEditableProgram,
   isProgramFile,
+  normalizeAllowedModules,
   pathsCollide,
   type AssignmentFileMode,
   type AssignmentStarterFile,
@@ -65,6 +66,17 @@ export function readStarterFiles(
 ): readonly AssignmentStarterFile[] {
   const files = parseAssignmentConfig(row.config_json)["starterFiles"];
   return Array.isArray(files) ? (files as AssignmentStarterFile[]) : [];
+}
+
+/**
+ * Allowed workshops for topic focus (#162). Defaults to `[row.kind]` when none are configured
+ * in `config_json`, and always includes `row.kind` first.
+ */
+export function readAllowedModules(
+  row: Pick<AssignmentFilesRow, "kind" | "config_json">,
+): ModuleKind[] {
+  const raw = parseAssignmentConfig(row.config_json)["allowedModules"];
+  return normalizeAllowedModules(row.kind, Array.isArray(raw) ? raw : undefined);
 }
 
 const DEFAULT_FILE_CONTENTS: Readonly<Record<ModuleKind, string>> = {

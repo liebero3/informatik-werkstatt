@@ -7,6 +7,7 @@ import {
   isExamTask,
   mapTaskFilesToAssignment,
   mapTaskHintsToAssignment,
+  normalizeAllowedModules,
   Value,
   type CourseSyncField,
   type CourseSyncProblem,
@@ -20,6 +21,7 @@ import type { DatabaseManager } from "../db/database-manager.js";
 import { canManageCourse, hasUnarchivedExam, isCourseStaffRole } from "./assignment-access.js";
 import {
   parseAssignmentConfig,
+  readAllowedModules,
   readStarterFiles,
   type WorkspaceFileChange,
 } from "./assignment-files.js";
@@ -114,6 +116,10 @@ function valuesOfTask(task: CourseSyncTask, synced: SyncedHashes | undefined): S
   return {
     title: manifest.title.trim(),
     moduleKind: manifest.module,
+    allowedModules:
+      manifest.allowedModules !== undefined || synced?.allowedModules !== undefined
+        ? normalizeAllowedModules(manifest.module, manifest.allowedModules)
+        : undefined,
     preset: manifest.pedagogy.preset,
     blockId: task.blockId,
     continueFromSlug: task.continueFromSlug ?? null,
@@ -130,6 +136,7 @@ function valuesOfAssignment(row: AssignmentRow): SyncedValues {
   return {
     title: row.title,
     moduleKind: row.kind,
+    allowedModules: readAllowedModules(row),
     preset: row.preset,
     blockId: row.block_slug,
     continueFromSlug: row.continue_from_slug,
@@ -143,8 +150,17 @@ function hashOf(value: unknown): string {
   return sha256Hex(JSON.stringify(value));
 }
 
-function isEmptyValue(value: unknown): boolean {
-  return value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+function isEmptyField(field: CourseSyncField, value: unknown): boolean {
+  if (field === "allowedModules") {
+    // `[moduleKind]` is the implicit default when no secondary topic is enabled.
+    return value === undefined || (Array.isArray(value) && value.length <= 1);
+  }
+  return (
+    value === undefined ||
+    value === null ||
+    value === "" ||
+    (Array.isArray(value) && value.length === 0)
+  );
 }
 
 /** Hashes of the filled fields as the last sync left them; `undefined` if the assignment was never part of a sync. */
@@ -156,7 +172,7 @@ function readSyncedHashes(row: AssignmentRow): SyncedHashes | undefined {
 /** Not a change of the assignment, so its concurrency token stays valid. */
 function rememberSyncedValues(db: DatabaseSync, row: AssignmentRow, values: SyncedValues): void {
   const courseSync = Object.fromEntries(
-    SYNC_FIELDS.filter((field) => !isEmptyValue(values[field])).map((field) => [
+    SYNC_FIELDS.filter((field) => !isEmptyField(field, values[field])).map((field) => [
       field,
       hashOf(values[field]),
     ]),
@@ -176,7 +192,9 @@ function editedInCockpit(
   return differing.filter((field) => {
     const hash = synced?.[field];
     // The last sync left it empty, or there was none, e.g. for an assignment created from the LMS.
-    return hash === undefined ? !isEmptyValue(current[field]) : hash !== hashOf(current[field]);
+    return hash === undefined
+      ? !isEmptyField(field, current[field])
+      : hash !== hashOf(current[field]);
   });
 }
 
