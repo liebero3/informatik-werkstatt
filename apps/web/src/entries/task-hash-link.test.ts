@@ -127,4 +127,47 @@ describe("task-hash-link — serverless #s=v1... task distribution & ?focus=1", 
       .replace(/=+$/, "");
     expect(decodeServerlessTaskHash(`#s=v1.${traversalB64}`)).toBeNull();
   });
+
+  it("packages multi-file and single-file web #s=v1 links into oide.web.v1 project.web.json (#164)", () => {
+    const multiWebEncoded = encodeServerlessTaskHash({
+      moduleKind: "web",
+      title: "Interaktive Seite",
+      activeFilePath: "index.html",
+      files: [
+        { path: "index.html", content: "<!doctype html><html><body><p>Hi</p></body></html>" },
+        { path: "style.css", content: "p { font-weight: bold; }" },
+        { path: "app.js", content: "console.log('loaded');" },
+      ],
+    });
+    expect(multiWebEncoded.ok).toBe(true);
+    if (!multiWebEncoded.ok) return;
+
+    const decodedMulti = decodeServerlessTaskHash(multiWebEncoded.hash);
+    expect(decodedMulti).not.toBeNull();
+    expect(decodedMulti?.moduleKind).toBe("web");
+    expect(decodedMulti?.activeFilePath).toBe("project.web.json");
+    expect(decodedMulti?.files).toHaveLength(1);
+    const multiDoc = JSON.parse(decodedMulti!.files[0]!.content) as {
+      schema: string;
+      entryHtml: string;
+      files: { path: string; content: string }[];
+    };
+    expect(multiDoc.schema).toBe("oide.web.v1");
+    expect(multiDoc.entryHtml).toBe("index.html");
+    expect(multiDoc.files.map((f) => f.path)).toEqual(["index.html", "style.css", "app.js"]);
+
+    // Zone-3 <oide-embed module="web"> single-file inline HTML also decodes cleanly to oide.web.v1
+    const embedWebToken = encodeInlineCodeState("web", "<h1>Hallo Web</h1>");
+    const decodedEmbedWeb = decodeServerlessTaskHash(`#s=${embedWebToken}`);
+    expect(decodedEmbedWeb?.moduleKind).toBe("web");
+    expect(decodedEmbedWeb?.activeFilePath).toBe("project.web.json");
+    const singleDoc = JSON.parse(decodedEmbedWeb!.files[0]!.content) as {
+      schema: string;
+      entryHtml: string;
+      files: { path: string; content: string }[];
+    };
+    expect(singleDoc.schema).toBe("oide.web.v1");
+    expect(singleDoc.entryHtml).toBe("index.html");
+    expect(singleDoc.files[0]!.content).toBe("<h1>Hallo Web</h1>");
+  });
 });

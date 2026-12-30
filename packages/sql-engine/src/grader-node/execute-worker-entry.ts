@@ -7,12 +7,13 @@ import {
 } from "../lockdown/sealed-memory-db.js";
 import { checkSqlProfile, type SqlProfile } from "../profile/abitur-nrw.js";
 import {
-  offsetToLineCol,
-  splitSqlStatements,
-  tokenizeSql,
-  type SqlStatementSpan,
-  type SqlToken,
-} from "../profile/sql-splitter.js";
+  DML_KEYWORDS,
+  applyTransaction,
+  getStatementLine,
+  shareRowLimit,
+  type ChangeMark,
+} from "../profile/exec-helpers.js";
+import { splitSqlStatements, tokenizeSql } from "../profile/sql-splitter.js";
 import {
   introspectErSchema,
   type ErSchemaModel,
@@ -90,87 +91,6 @@ function clampRows(value: unknown, fallback: number): number {
     return fallback;
   }
   return Math.min(500, Math.max(1, Math.floor(value)));
-}
-
-const DML_KEYWORDS: ReadonlySet<string> = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "WITH"]);
-
-/** Line of the first token, so comments above a statement do not count. */
-function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): number {
-  return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
-}
-
-/** An open transaction (`name: null` for `BEGIN`) or savepoint with the change count at its start. */
-interface ChangeMark {
-  readonly name: string | null;
-  readonly changes: number;
-}
-
-/** Compares like SQLite: quotes are not part of a name, and only ASCII letters ignore case. */
-function normalizeName(raw: string): string {
-  const quote = raw[0] ?? "";
-  let name = raw;
-  if (quote === "[") {
-    name = raw.slice(1, -1);
-  } else if (quote === '"' || quote === "'" || quote === "`") {
-    name = raw.slice(1, -1).replaceAll(quote + quote, quote);
-  }
-  return name.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
-}
-
-/** Updates the open `marks` for a transaction statement and returns the change count after it. */
-function applyTransaction(tokens: readonly SqlToken[], marks: ChangeMark[], changes: number): number {
-  const words = tokens.map((token) => token.upper);
-  // The savepoint name is always the last token.
-  const name = normalizeName(tokens.at(-1)?.value ?? "");
-  const markIdx = marks.findLastIndex((mark) => mark.name === name);
-
-  switch (words[0]) {
-    case "BEGIN":
-      marks.push({ name: null, changes });
-      return changes;
-    case "SAVEPOINT":
-      marks.push({ name, changes });
-      return changes;
-    case "RELEASE":
-      if (markIdx >= 0) {
-        marks.splice(markIdx);
-      }
-      return changes;
-    case "COMMIT":
-    case "END":
-      marks.length = 0;
-      return changes;
-    case "ROLLBACK":
-      if (words.includes("TO")) {
-        const mark = marks[markIdx];
-        if (mark === undefined) {
-          return changes;
-        }
-        marks.splice(markIdx + 1);
-        return mark.changes;
-      }
-      return marks.splice(0)[0]?.changes ?? changes;
-    default:
-      return changes;
-  }
-}
-
-/**
- * Splits the row limit between all results of a script. Small results stay complete and leave
- * their unused share to the larger ones.
- */
-function shareRowLimit(rowCounts: readonly number[], maxRows: number): number[] {
-  const shares = rowCounts.map(() => 0);
-  let remaining = maxRows;
-  rowCounts
-    .map((count, idx) => ({ count, idx }))
-    .sort((a, b) => a.count - b.count)
-    .forEach(({ count, idx }, position) => {
-      const share = Math.min(count, Math.floor(remaining / (rowCounts.length - position)));
-      shares[idx] = share;
-      remaining -= share;
-    });
-  return shares;
 }
 
 function executeRequest(request: SqlExecuteRequest): SqlExecutePayload {

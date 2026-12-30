@@ -8,7 +8,20 @@
  * - Lazy-loads iframe via `IntersectionObserver` by default (`lazy !== "false"`).
  */
 
+import { normalizeEmbedBaseUrl } from "./loader-static-helpers.js";
+
 const PROTOCOL_VERSION = 1;
+declare const __OIDE_STATIC_MODE__: boolean | undefined;
+const ALLOW_STATIC_EMBED =
+  typeof __OIDE_STATIC_MODE__ === "undefined" || __OIDE_STATIC_MODE__ === true;
+const IS_STATIC_EMBED_BUILD =
+  typeof __OIDE_STATIC_MODE__ !== "undefined" && __OIDE_STATIC_MODE__ === true;
+const LOADER_SCRIPT_URL =
+  IS_STATIC_EMBED_BUILD &&
+  typeof document !== "undefined" &&
+  document.currentScript instanceof HTMLScriptElement
+    ? document.currentScript.src
+    : "";
 const VALID_MODULES = new Set([
   "java",
   "sql",
@@ -117,11 +130,18 @@ export interface BuildEmbedUrlOptions {
   readonly demo?: string | null;
   readonly theme?: string | null;
   readonly inlineCode?: string | null;
+  readonly staticMode?: boolean;
 }
 
 export function buildEmbedIframeUrl(options: BuildEmbedUrlOptions): string {
   const mod = normalizeEmbedModule(options.moduleKind);
-  const url = new URL(`/e/${mod}`, options.origin);
+  const isStatic = ALLOW_STATIC_EMBED && (options.staticMode ?? IS_STATIC_EMBED_BUILD);
+  const url = isStatic
+    ? new URL("embed.html", normalizeEmbedBaseUrl(options.origin, options.origin))
+    : new URL(`/e/${mod}`, options.origin);
+  if (isStatic) {
+    url.searchParams.set("module", mod);
+  }
   if (options.parentOrigin) {
     url.searchParams.set("parentOrigin", options.parentOrigin);
   }
@@ -208,13 +228,14 @@ export class OideEmbedElement extends BaseHTMLElement {
     this.inlineCode = this.querySelector("code")?.textContent ?? null;
 
     const fallbackOrigin = window.location.origin;
-    this.targetOrigin = normalizeEmbedOrigin(
-      this.getAttribute("origin") ?? this.getAttribute("src"),
-      fallbackOrigin,
-    );
+    const rawTarget = this.getAttribute("origin") ?? this.getAttribute("src");
+    const embedBase = IS_STATIC_EMBED_BUILD
+      ? normalizeEmbedBaseUrl(rawTarget, LOADER_SCRIPT_URL || window.location.href)
+      : normalizeEmbedOrigin(rawTarget, fallbackOrigin);
+    this.targetOrigin = IS_STATIC_EMBED_BUILD ? new URL(embedBase).origin : embedBase;
 
     const src = buildEmbedIframeUrl({
-      origin: this.targetOrigin,
+      origin: embedBase,
       moduleKind: this.moduleKind,
       parentOrigin: fallbackOrigin,
       template: this.getAttribute("template"),

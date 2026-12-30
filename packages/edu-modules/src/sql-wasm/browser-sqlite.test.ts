@@ -98,13 +98,14 @@ ORDER BY likes DESC;`;
     expect(res.result.rows[0]).toEqual({ "id (1)": 1, "id (2)": 101 });
   });
 
-  it("blocks unsafe statements (ATTACH, DETACH, VACUUM, mutating PRAGMA, load_extension)", async () => {
+  it("blocks unsafe statements (ATTACH, DETACH, VACUUM, mutating PRAGMA, load_extension, WITH RECURSIVE)", async () => {
     for (const dangerousSql of [
       "ATTACH DATABASE ':memory:' AS other;",
       "DETACH DATABASE main;",
       "VACUUM;",
       "PRAGMA journal_mode = WAL;",
       "SELECT load_extension('evil');",
+      "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x FROM cnt;",
     ]) {
       const res = await executeBrowserSql({
         sql: dangerousSql,
@@ -114,6 +115,33 @@ ORDER BY likes DESC;`;
       expect(res.ok).toBe(true);
       expect(res.result.error).toMatch(/nicht erlaubt/i);
     }
+
+    const dbPort = await createBrowserJavaDatabasePort({ seedSql: INSTAHUB_SEED_SQL });
+    try {
+      const recRes = dbPort.executeStatement(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x FROM cnt",
+      );
+      expect(recRes.ok).toBe(false);
+      expect(recRes.errorMessage).toMatch(/WITH RECURSIVE/i);
+    } finally {
+      dbPort.close?.();
+    }
+  });
+
+  it("aborts runaway cross-joins beyond MAX_BROWSER_SQL_STEPS instead of freezing the main thread", async () => {
+    // 10 rows ^ 5 = 100,000 rows > 50,000 step ceiling
+    const seedSql = `
+      CREATE TABLE digits (d INTEGER PRIMARY KEY);
+      INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+    `;
+    const res = await executeBrowserSql({
+      sql: "SELECT a.d FROM digits a, digits b, digits c, digits d, digits e;",
+      seedSql,
+      profile: "sqlite-standard",
+      includeSteps: false,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.result.error).toMatch(/abgebrochen/i);
   });
 
   it("reports accurate errorLine for multi-statement SQL scripts", async () => {
@@ -207,7 +235,7 @@ public class Main {
     }
   });
 
-  it("supports java:junit tests using DatabaseConnector in Static Mode via executeJavaRequestAsync", async () => {
+  it("isolates every @Test method in multi-test java:junit suites with DatabaseConnector (fresh DB per test)", async () => {
     const junitSource = `
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -215,7 +243,18 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 public class DbTests {
   @Test
-  public void countsUsersFromCustomSeed() {
+  public void firstTestMutatesAndClosesDb() {
+    DatabaseConnector conn = new DatabaseConnector("local", 0, "demo", "", "");
+    conn.executeStatement("DELETE FROM items");
+    conn.executeStatement("SELECT COUNT(*) AS cnt FROM items");
+    QueryResult res = conn.getCurrentQueryResult();
+    assertNotNull(res);
+    assertEquals("0", res.getData()[0][0]);
+    conn.close();
+  }
+
+  @Test
+  public void secondTestGetsFreshUnmutatedSeed() {
     DatabaseConnector conn = new DatabaseConnector("local", 0, "demo", "", "");
     conn.executeStatement("SELECT COUNT(*) AS cnt FROM items");
     QueryResult res = conn.getCurrentQueryResult();
@@ -238,8 +277,8 @@ public class DbTests {
     expect(response.kind).toBe("java:junit:result");
     if (response.kind === "java:junit:result") {
       expect(response.report.compiled).toBe(true);
-      expect(response.report.total).toBe(1);
-      expect(response.report.passed).toBe(1);
+      expect(response.report.total).toBe(2);
+      expect(response.report.passed).toBe(2);
       expect(response.report.failed).toBe(0);
     }
   });

@@ -150,15 +150,20 @@ import type * as PracticeCatalogModule from "./practice-catalog.js";
 import {
   formatIdeRoute,
   hasAuthHandoffQuery,
+  hasServerlessTaskHash,
   ideRoutesEqual,
   parseFocusMode,
   parseIdeRoute,
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
+  shouldPushIdeHistory,
   stripFocusFromLocation,
   type IdeRoute,
 } from "./ide-router.js";
-import type { LocalProjectFile } from "./local-file-exchange.js";
+import {
+  collectShareableLocalProjectFiles,
+  type LocalProjectFile,
+} from "./shareable-files.js";
 import type { RamCheckpointStore } from "./ram-checkpoints.js";
 import type { RamCheckpointsModalProps } from "./RamCheckpointsModal.js";
 import type { ServerlessTaskLinkModalProps } from "./ServerlessTaskLinkModal.js";
@@ -238,10 +243,6 @@ import "@oide/ui/styles/tokens.css";
 import "@oide/ui/styles/workbench.css";
 
 const IS_BUILD_STATIC_MODE = import.meta.env.VITE_OIDE_STATIC_MODE === "1";
-
-function hasServerlessTaskHash(hash: string): boolean {
-  return /(?:^#|[?&])s=v1\./.test(hash);
-}
 
 const WORKSHOP_TITLES_DE: Readonly<Record<ModuleKind, string>> = {
   java: "Java-21-Werkstatt",
@@ -790,10 +791,14 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [RamCheckpointsModalComp, setRamCheckpointsModalComp] = useState<
     ComponentType<RamCheckpointsModalProps> | null
   >(() => cachedRamCheckpointsModal);
+  const [ramCheckpointsChunkError, setRamCheckpointsChunkError] = useState<string | null>(null);
+  const [ramCheckpointsChunkRetryTick, setRamCheckpointsChunkRetryTick] = useState<number>(0);
   const [taskLinkModalOpen, setTaskLinkModalOpen] = useState<boolean>(false);
   const [TaskLinkModalComp, setTaskLinkModalComp] = useState<
     ComponentType<ServerlessTaskLinkModalProps> | null
   >(() => cachedServerlessTaskLinkModal);
+  const [taskLinkChunkError, setTaskLinkChunkError] = useState<string | null>(null);
+  const [taskLinkChunkRetryTick, setTaskLinkChunkRetryTick] = useState<number>(0);
   const fileImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -801,32 +806,50 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       return;
     }
     let cancelled = false;
-    void import("./RamCheckpointsModal.js").then((mod) => {
-      cachedRamCheckpointsModal = mod.RamCheckpointsModal;
-      if (!cancelled) {
-        setRamCheckpointsModalComp(() => mod.RamCheckpointsModal);
-      }
-    });
+    setRamCheckpointsChunkError(null);
+    void import("./RamCheckpointsModal.js")
+      .then((mod) => {
+        cachedRamCheckpointsModal = mod.RamCheckpointsModal;
+        if (!cancelled) {
+          setRamCheckpointsModalComp(() => mod.RamCheckpointsModal);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRamCheckpointsChunkError(
+            "Stand-Dialog konnte nicht geladen werden. Bitte erneut versuchen.",
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [RamCheckpointsModalComp, ramCheckpointsModalOpen]);
+  }, [RamCheckpointsModalComp, ramCheckpointsChunkRetryTick, ramCheckpointsModalOpen]);
 
   useEffect(() => {
     if (!taskLinkModalOpen || TaskLinkModalComp !== null) {
       return;
     }
     let cancelled = false;
-    void import("./ServerlessTaskLinkModal.js").then((mod) => {
-      cachedServerlessTaskLinkModal = mod.ServerlessTaskLinkModal;
-      if (!cancelled) {
-        setTaskLinkModalComp(() => mod.ServerlessTaskLinkModal);
-      }
-    });
+    setTaskLinkChunkError(null);
+    void import("./ServerlessTaskLinkModal.js")
+      .then((mod) => {
+        cachedServerlessTaskLinkModal = mod.ServerlessTaskLinkModal;
+        if (!cancelled) {
+          setTaskLinkModalComp(() => mod.ServerlessTaskLinkModal);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTaskLinkChunkError(
+            "Aufgaben-Link-Dialog konnte nicht geladen werden. Bitte erneut versuchen.",
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [TaskLinkModalComp, taskLinkModalOpen]);
+  }, [TaskLinkModalComp, taskLinkChunkRetryTick, taskLinkModalOpen]);
 
   useEffect(() => {
     if (!historyModalOpen || HistoryModalComp !== null) {
@@ -2238,8 +2261,9 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         staticMode: capabilities.staticMode,
       });
       if (mode === "push") {
-        // After Back and Forward the address is already the new one.
-        if (!ideRoutesEqual(currentRoute, nextRoute)) {
+        // After Back and Forward the address is already the new one, unless a `#s=v1...` task
+        // hash is still in the address bar and must be cleared on return to Home.
+        if (shouldPushIdeHistory(currentRoute, nextRoute, window.location.hash)) {
           window.history.pushState({ ...window.history.state, oideRoute: nextRoute }, "", nextUrl);
         }
       } else if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
@@ -4909,25 +4933,18 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     usesSelfContainedView,
   ]);
 
-  const getCurrentLocalProjectFiles = useCallback((): readonly LocalProjectFile[] => {
-    if (workspaceFilesRef.current.length > 0) {
-      return workspaceFilesRef.current
-        .filter((f) => f.hiddenFromStudents !== true)
-        .map((f) => ({
-          path: f.path,
-          content: f.id === activeFileIdRef.current ? sourceRef.current : f.content,
-        }));
-    }
-    if (moduleKindRef.current === "java") {
-      return guestJavaFilesRef.current
-        .filter((f) => f.isHiddenTest !== true)
-        .map((f) => ({
-          path: f.path,
-          content: f.path === activeFilePathRef.current ? sourceRef.current : f.content,
-        }));
-    }
-    return [{ path: activeFilePathRef.current, content: sourceRef.current }];
-  }, []);
+  const getCurrentLocalProjectFiles = useCallback(
+    (): readonly LocalProjectFile[] =>
+      collectShareableLocalProjectFiles({
+        moduleKind: moduleKindRef.current,
+        source: sourceRef.current,
+        activeFilePath: activeFilePathRef.current,
+        activeFileId: activeFileIdRef.current,
+        workspaceFiles: workspaceFilesRef.current,
+        guestJavaFiles: guestJavaFilesRef.current,
+      }),
+    [],
+  );
 
   const applyLocalProjectState = useCallback(
     (input: {
@@ -9033,6 +9050,52 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         );
       })() : null}
 
+      {taskLinkModalOpen && TaskLinkModalComp === null ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={profile}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setTaskLinkModalOpen(false);
+            }
+          }}
+        >
+          <DialogBox
+            onEscape={() => setTaskLinkModalOpen(false)}
+            class="oide-modal"
+            role="dialog"
+            aria-label="Aufgaben-Link teilen"
+          >
+            <div class="oide-empty-state" role={taskLinkChunkError !== null ? "alert" : "status"}>
+              {taskLinkChunkError !== null ? (
+                <>
+                  <p style={{ margin: "0 0 10px 0" }}>{taskLinkChunkError}</p>
+                  <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary"
+                      onClick={() => setTaskLinkChunkRetryTick((t) => t + 1)}
+                    >
+                      Erneut versuchen
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn"
+                      onClick={() => setTaskLinkModalOpen(false)}
+                    >
+                      Schließen
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p style={{ margin: 0 }}>Aufgaben-Link-Dialog wird geladen…</p>
+              )}
+            </div>
+          </DialogBox>
+        </div>
+      ) : null}
+
       {ramCheckpointsModalOpen && RamCheckpointsModalComp !== null ? (
         <RamCheckpointsModalComp
           open={ramCheckpointsModalOpen}
@@ -9046,6 +9109,55 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           onClearAll={handleClearRamCheckpoints}
           onClose={() => setRamCheckpointsModalOpen(false)}
         />
+      ) : null}
+
+      {ramCheckpointsModalOpen && RamCheckpointsModalComp === null ? (
+        <div
+          class="oide-modal-backdrop"
+          data-theme={theme}
+          data-profile={profile}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setRamCheckpointsModalOpen(false);
+            }
+          }}
+        >
+          <DialogBox
+            onEscape={() => setRamCheckpointsModalOpen(false)}
+            class="oide-modal"
+            role="dialog"
+            aria-label="Stände merken"
+          >
+            <div
+              class="oide-empty-state"
+              role={ramCheckpointsChunkError !== null ? "alert" : "status"}
+            >
+              {ramCheckpointsChunkError !== null ? (
+                <>
+                  <p style={{ margin: "0 0 10px 0" }}>{ramCheckpointsChunkError}</p>
+                  <div class="oide-topbar-group" style={{ justifyContent: "center" }}>
+                    <button
+                      type="button"
+                      class="oide-btn oide-btn--primary"
+                      onClick={() => setRamCheckpointsChunkRetryTick((t) => t + 1)}
+                    >
+                      Erneut versuchen
+                    </button>
+                    <button
+                      type="button"
+                      class="oide-btn"
+                      onClick={() => setRamCheckpointsModalOpen(false)}
+                    >
+                      Schließen
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <p style={{ margin: 0 }}>Stand-Dialog wird geladen…</p>
+              )}
+            </div>
+          </DialogBox>
+        </div>
       ) : null}
 
       {practiceModal}

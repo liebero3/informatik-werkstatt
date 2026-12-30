@@ -35,8 +35,8 @@ Das fertige statische Paket liegt anschließend in `apps/web/dist-static/` und e
 
 - `index.html` (Zone-1-IDE-Startseite)
 - `404.html` (SPA-Fallback ohne Inline-JavaScript)
-- `embed.html` & `loader.js` (Zone-3-Einbettung mit clientseitigem SQLite-WASM)
-- `sandbox.html` (Zone-4-Web-Vorschau-Sandbox inkl. strikter CSP-`<meta>`-Policy)
+- `embed.html` & `loader.js` (Zone-3-Einbettung mit clientseitigem SQLite-WASM; `loader.js` verweist im Static-Build automatisch auf `<base>/embed.html?module=<modul>` inkl. Subpath-Unterstützung)
+- `sandbox.html` (Zone-4-Web-Vorschau-Sandbox inkl. strikter CSP-`<meta>`-Policy und inline gebündeltem Classic-Bootstrap ohne CORS-Abhängigkeit)
 - `assets/` (lazy-geladene Werkstätten, Web Worker, `sql-wasm-browser-*.wasm`, `.br`/`.gz`)
 - `.nojekyll` (für GitHub Pages)
 
@@ -55,7 +55,18 @@ Das fertige statische Paket liegt anschließend in `apps/web/dist-static/` und e
 
 Den Ordner `apps/web/dist-static/` direkt ausliefern. Vorhandene `.br`- und `.gz`-Dateien können statisch (`gzip_static on; brotli_static on;`) bedient werden; `.map`-Dateien sind nicht vorkomprimiert und sollten öffentlich nicht ausgeliefert werden.
 
-## Sicherheit: Zone-4-Sandbox & CSP-Header
+`dist-static/sandbox.html` bettet seinen kleinen Bootstrap direkt als klassisches Inline-Skript (ohne `type="module"`/`crossorigin`) ein, sodass die isolierte Web-Werkstatt-Vorschau im opaken `sandbox`-Iframe auch auf einfachem Schul-Webspace **ohne eigene CORS-Header** sofort funktioniert.
+
+Für `<oide-embed>` auf externen Seiten (z. B. Moodle oder Kurs-Webseiten) kann `dist-static/loader.js` direkt eingebunden werden:
+
+```html
+<script src="https://org.github.io/informatik-werkstatt/loader.js" defer></script>
+<oide-embed origin="https://org.github.io/informatik-werkstatt/" module="sql" height="420">
+  <pre><code>SELECT username FROM users ORDER BY id;</code></pre>
+</oide-embed>
+```
+
+## Sicherheit: Zone-4-Sandbox, CORS & CSP-Header
 
 - **0 `'unsafe-eval'`**, **0 `COOP`/`COEP`/`SharedArrayBuffer`**, **0 Service Worker**.
 - Die Web-Werkstatt rendert Schüler-HTML/CSS/JS weiterhin strikt in einem opaken `<iframe sandbox="allow-scripts allow-forms">` über `sandbox.html` und einen Fail-Closed-`MessageChannel`-Handshake.
@@ -66,8 +77,10 @@ Den Ordner `apps/web/dist-static/` direkt ausliefern. Vorhandene `.br`- und `.gz
 # Für index.html / ide.html / embed.html
 Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self';
 
-# Für sandbox.html (zusätzlich frame-ancestors per HTTP-Header, optional eigene Sandbox-Domain)
+# Für sandbox.html (zusätzlich frame-ancestors per HTTP-Header; falls externe Assets/Fonts oder eine dedizierte Sandbox-Origin genutzt werden, CORS/CORP erlauben)
 Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline' data:; style-src 'self' 'unsafe-inline' data:; img-src 'self' data: blob:; font-src 'self' data:; media-src data: blob:; connect-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self';
+Access-Control-Allow-Origin: *
+Cross-Origin-Resource-Policy: cross-origin
 ```
 
 > **Hinweis zu dedizierter Sandbox-Domain:** Falls `sandbox.html` auf einer getrennten Origin betrieben wird, kann in `index.html` ein `<meta name="oide-sandbox-origin" content="https://sandbox.example.org" />` gesetzt und `frame-src` / `frame-ancestors` entsprechend ergänzt werden.

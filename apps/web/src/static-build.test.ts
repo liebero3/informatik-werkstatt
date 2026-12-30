@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Script } from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
   STATIC_SANDBOX_CSP_META,
@@ -35,7 +36,11 @@ describe("finalize-static-dist & Static Mode build artifacts", () => {
       writeFileSync(join(tempDir, "embed.html"), "<!doctype html><html><head></head><body></body></html>");
       writeFileSync(
         join(tempDir, "sandbox.html"),
-        '<!doctype html><html><head><meta charset="UTF-8" /></head><body></body></html>',
+        '<!doctype html><html><head><meta charset="UTF-8" /><script type="module" crossorigin src="./assets/sandbox-test123.js"></script><link rel="modulepreload" crossorigin href="./assets/modulepreload-polyfill-abc.js"></head><body></body></html>',
+      );
+      writeFileSync(
+        join(assetsDir, "sandbox-test123.js"),
+        'import"./modulepreload-polyfill-abc.js";var ready="oide:sandbox:ready";var keep="$&crossorigin ";console.log(ready,keep);',
       );
       writeFileSync(join(tempDir, "loader.js"), "console.log('loader');\n".repeat(100));
       writeFileSync(join(assetsDir, "ide.js"), "export const x = 'hello';\n".repeat(100));
@@ -57,12 +62,20 @@ describe("finalize-static-dist & Static Mode build artifacts", () => {
       expect(fallbackHtml).toContain('<base href="/" />');
       expect(fallbackHtml).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
 
-      // sandbox.html gets strict Zone-4 CSP meta without unsafe-eval
+      // sandbox.html gets strict Zone-4 CSP meta without unsafe-eval AND inlined classic bootstrap (no CORS module fetch)
       const sandboxHtml = readFileSync(join(tempDir, "sandbox.html"), "utf8");
       expect(sandboxHtml).toContain(`content="${STATIC_SANDBOX_CSP_META}"`);
       expect(sandboxHtml).not.toContain("unsafe-eval");
       expect(sandboxHtml).toContain("connect-src 'none'");
       expect(sandboxHtml).toContain("worker-src 'none'");
+      const [sandboxBeforeInline, sandboxInlineRest] = sandboxHtml.split(
+        '<script>(function(){"use strict";',
+      );
+      expect(sandboxInlineRest).toBeDefined();
+      expect(sandboxBeforeInline).not.toMatch(/<script\b/i);
+      expect(sandboxBeforeInline).not.toMatch(/<link\b[^>]*\brel=["']modulepreload["']/i);
+      expect(sandboxHtml).toContain("oide:sandbox:ready");
+      expect(sandboxHtml).toContain('"$&crossorigin "');
 
       // Precompressed .br / .gz exist for JS & WASM, NEVER for .map
       expect(existsSync(join(assetsDir, "ide.js.br"))).toBe(true);
@@ -125,11 +138,26 @@ describe("finalize-static-dist & Static Mode build artifacts", () => {
       expect(indexHtml).not.toContain("assets/sql-");
       expect(indexHtml).not.toContain("assets/java-");
 
-      // sandbox.html preserves Zone-4 CSP isolation without unsafe-eval
+      // sandbox.html preserves Zone-4 CSP isolation without unsafe-eval AND works on opaque origin without CORS headers
       const sandboxHtml = readFileSync(join(STATIC_DIST_DIR, "sandbox.html"), "utf8");
       expect(sandboxHtml).toContain("Content-Security-Policy");
       expect(sandboxHtml).toContain("connect-src 'none'");
       expect(sandboxHtml).not.toContain("unsafe-eval");
+      const [htmlHead, inlineRest] = sandboxHtml.split('<script>(function(){"use strict";');
+      expect(inlineRest).toBeDefined();
+      expect(htmlHead).not.toMatch(/<script\b/i);
+      expect(htmlHead).not.toMatch(/<link\b[^>]*\brel=["']modulepreload["']/i);
+      const inlineBody = `(function(){"use strict";${inlineRest!.split("</script>")[0] ?? ""}`;
+      // Verify the inlined bootstrap parses as valid classic (non-module) JavaScript
+      expect(() => new Script(inlineBody)).not.toThrow();
+      expect(inlineBody).toContain("oide:sandbox:ready");
+      expect(inlineBody).toContain("$&crossorigin ");
+      expect(inlineBody).not.toContain("</body>crossorigin");
+
+      // loader.js in static dist points at embed.html?module=... instead of server-only /e/<mod>
+      const staticLoader = readFileSync(join(STATIC_DIST_DIR, "loader.js"), "utf8");
+      expect(staticLoader).toContain("embed.html");
+      expect(staticLoader).not.toContain('"/e/"');
 
       // Emitted sql-wasm JS glue has zero eval/SharedArrayBuffer
       const sqlWasmJs = assets.filter(

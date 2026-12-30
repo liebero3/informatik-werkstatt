@@ -162,6 +162,41 @@ describe("local-file-exchange — single & multi-file export/import (0 browser s
     }
   });
 
+  it("packages multi-file web projects inside .oide-project.json bundles into project.web.json (oide.web.v1)", () => {
+    const exported = buildProjectBundleExport({
+      moduleKind: "web",
+      title: "Web-Visitenkarte",
+      activeFilePath: "index.html",
+      files: [
+        { path: "index.html", content: "<!doctype html><html><body><h1>Hallo</h1></body></html>" },
+        { path: "style.css", content: "h1 { color: crimson; }" },
+        { path: "app.js", content: "console.log('visitenkarte');" },
+      ],
+    });
+
+    const imported = parseImportedFiles(
+      [{ filename: exported.filename, content: exported.content }],
+      "java",
+    );
+    expect(imported.ok).toBe(true);
+    if (imported.ok) {
+      expect(imported.kind).toBe("bundle");
+      expect(imported.moduleKind).toBe("web");
+      expect(imported.activeFilePath).toBe("project.web.json");
+      expect(imported.files).toHaveLength(1);
+      const doc = JSON.parse(imported.files[0]!.content) as {
+        schema: string;
+        entryHtml: string;
+        files: { path: string; content: string }[];
+      };
+      expect(doc.schema).toBe("oide.web.v1");
+      expect(doc.entryHtml).toBe("index.html");
+      expect(doc.files.map((f) => f.path)).toEqual(["index.html", "style.css", "app.js"]);
+      expect(doc.files[1]!.content).toContain("crimson");
+      expect(doc.files[2]!.content).toContain("visitenkarte");
+    }
+  });
+
   it("excludes hidden grading tests (hiddenFromStudents / isHiddenTest) from shareable & exported files (#164)", () => {
     const workspaceShareable = collectShareableLocalProjectFiles({
       moduleKind: "java",

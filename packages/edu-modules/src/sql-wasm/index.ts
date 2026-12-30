@@ -1,7 +1,9 @@
 export {
   BUILT_IN_SQL_DATASETS,
   INSTAHUB_SEED_SQL,
+  MAX_BROWSER_SQL_STEPS,
   createBrowserJavaDatabasePort,
+  createBrowserJavaDatabasePortFactory,
   executeBrowserSql,
   resolveBuiltInDatasetSeedSql,
   type BrowserJavaDatabasePortOptions,

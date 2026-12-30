@@ -28,13 +28,6 @@ export interface RamCheckpointStore {
   readonly items: readonly RamCheckpoint[];
 }
 
-export function createEmptyRamCheckpointStore(): RamCheckpointStore {
-  return {
-    nextSeq: 1,
-    items: [],
-  };
-}
-
 export function formatCheckpointTimeDe(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) {
@@ -93,17 +86,6 @@ export function saveRamCheckpoint(
   };
 }
 
-/** Lists checkpoints newest-first, optionally filtered to a specific workshop `moduleKind`. */
-export function listRamCheckpoints(
-  store: RamCheckpointStore,
-  moduleKind?: ModuleKind,
-): readonly RamCheckpoint[] {
-  if (moduleKind === undefined) {
-    return store.items;
-  }
-  return store.items.filter((cp) => cp.moduleKind === moduleKind);
-}
-
 /**
  * Finds a checkpoint and returns a fresh cloned snapshot of its files so subsequent
  * edits never mutate the stored checkpoint.
@@ -119,28 +101,5 @@ export function restoreRamCheckpoint(
   return {
     ...found,
     files: found.files.map((f) => ({ path: f.path, content: f.content })),
-  };
-}
-
-export function deleteRamCheckpoint(
-  store: RamCheckpointStore,
-  checkpointId: string,
-): RamCheckpointStore {
-  return {
-    ...store,
-    items: store.items.filter((cp) => cp.id !== checkpointId),
-  };
-}
-
-export function clearRamCheckpoints(
-  store: RamCheckpointStore,
-  moduleKind?: ModuleKind,
-): RamCheckpointStore {
-  if (moduleKind === undefined) {
-    return { nextSeq: store.nextSeq, items: [] };
-  }
-  return {
-    ...store,
-    items: store.items.filter((cp) => cp.moduleKind !== moduleKind),
   };
 }

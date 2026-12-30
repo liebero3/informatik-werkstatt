@@ -232,6 +232,28 @@ export function parseFocusMode(search: string, hash = ""): boolean {
 }
 
 /**
+ * Checks whether a URL hash contains a serverless `#s=v1...` task payload (either plain
+ * `#s=v1...` or inside a hash-route query like `#/werkstatt/sql?s=v1...`).
+ */
+export function hasServerlessTaskHash(hash: string): boolean {
+  return /(?:^#|[?&])s=v1\./.test(hash);
+}
+
+/**
+ * Determines whether `showRoute(..., "push")` must write a new history entry.
+ * In addition to route changes, returning to Home (or navigating anywhere) after booting
+ * from a `#s=v1...` task link MUST push the cleaned URL so `#s=v1...` does not stick in
+ * the address bar and reopen the task on reload.
+ */
+export function shouldPushIdeHistory(
+  currentRoute: IdeRoute,
+  nextRoute: IdeRoute,
+  currentHash: string,
+): boolean {
+  return !ideRoutesEqual(currentRoute, nextRoute) || hasServerlessTaskHash(currentHash);
+}
+
+/**
  * Removes the `focus` query parameter from both `search` AND any query part inside `hash`
  * (e.g. `?focus=1#s=v1...` or `#/werkstatt/sql?focus=1&s=v1...`), preserving all other
  * query parameters, hash routes, and `#s=v1...` payloads intact.

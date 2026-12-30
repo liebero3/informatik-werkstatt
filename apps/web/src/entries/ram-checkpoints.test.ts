@@ -1,17 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   MAX_RAM_CHECKPOINTS,
-  clearRamCheckpoints,
-  createEmptyRamCheckpointStore,
-  deleteRamCheckpoint,
-  listRamCheckpoints,
   restoreRamCheckpoint,
   saveRamCheckpoint,
+  type RamCheckpointStore,
 } from "./ram-checkpoints.js";
 
 describe("ram-checkpoints — strictly in-memory session checkpoints (0 browser storage)", () => {
-  it("saves named & timestamped checkpoints, lists newest-first, and clones immutably on restore", () => {
-    let store = createEmptyRamCheckpointStore();
+  it("saves named & timestamped checkpoints newest-first and clones immutably on restore", () => {
+    let store: RamCheckpointStore = { nextSeq: 1, items: [] };
     const mutableFiles = [{ path: "Main.java", content: "v1" }];
 
     const first = saveRamCheckpoint(store, {
@@ -45,7 +42,7 @@ describe("ram-checkpoints — strictly in-memory session checkpoints (0 browser 
     });
     store = sqlSnap.store;
 
-    const javaList = listRamCheckpoints(store, "java");
+    const javaList = store.items.filter((cp) => cp.moduleKind === "java");
     expect(javaList.map((cp) => cp.label)).toEqual(["Vor Umbau", first.checkpoint.label]);
 
     const restored = restoreRamCheckpoint(store, first.checkpoint.id);
@@ -55,10 +52,11 @@ describe("ram-checkpoints — strictly in-memory session checkpoints (0 browser 
     (restored!.files[0] as { content: string }).content = "changed-after-restore";
     const restoredAgain = restoreRamCheckpoint(store, first.checkpoint.id);
     expect(restoredAgain?.files[0]!.content).toBe("v1");
+    expect(restoreRamCheckpoint(store, "nonexistent-id")).toBeNull();
   });
 
-  it("supports deleting individual checkpoints, clearing per-module or globally, and enforces RAM cap", () => {
-    let store = createEmptyRamCheckpointStore();
+  it("enforces MAX_RAM_CHECKPOINTS eviction cap in memory", () => {
+    let store: RamCheckpointStore = { nextSeq: 1, items: [] };
     for (let i = 1; i <= MAX_RAM_CHECKPOINTS + 5; i += 1) {
       store = saveRamCheckpoint(store, {
         moduleKind: "python",
@@ -68,27 +66,9 @@ describe("ram-checkpoints — strictly in-memory session checkpoints (0 browser 
       }).store;
     }
 
-    expect(listRamCheckpoints(store, "python")).toHaveLength(MAX_RAM_CHECKPOINTS);
-    expect(listRamCheckpoints(store, "python")[0]!.label).toBe(
-      `Step ${MAX_RAM_CHECKPOINTS + 5}`,
-    );
-
-    const newestId = listRamCheckpoints(store, "python")[0]!.id;
-    store = deleteRamCheckpoint(store, newestId);
-    expect(restoreRamCheckpoint(store, newestId)).toBeNull();
-
-    store = saveRamCheckpoint(store, {
-      moduleKind: "sql",
-      activeFilePath: "query.sql",
-      files: [{ path: "query.sql", content: "SELECT 2;" }],
-    }).store;
-
-    store = clearRamCheckpoints(store, "python");
-    expect(listRamCheckpoints(store, "python")).toHaveLength(0);
-    expect(listRamCheckpoints(store, "sql")).toHaveLength(1);
-
-    store = clearRamCheckpoints(store);
-    expect(listRamCheckpoints(store)).toHaveLength(0);
+    expect(store.items).toHaveLength(MAX_RAM_CHECKPOINTS);
+    expect(store.items[0]!.label).toBe(`Step ${MAX_RAM_CHECKPOINTS + 5}`);
+    expect(store.items.at(-1)!.label).toBe("Step 6");
   });
 
   it("writes 0 bytes to localStorage, sessionStorage, or IndexedDB (safe on sharedDevice)", () => {
@@ -99,12 +79,15 @@ describe("ram-checkpoints — strictly in-memory session checkpoints (0 browser 
     vi.stubGlobal("sessionStorage", { setItem: sessionSetItem, getItem: vi.fn() });
     vi.stubGlobal("indexedDB", { open: idbOpen });
     try {
-      const saved = saveRamCheckpoint(createEmptyRamCheckpointStore(), {
-        moduleKind: "java",
-        activeFilePath: "Main.java",
-        files: [{ path: "Main.java", content: "class Main {}" }],
-        label: "Checkpoint 1",
-      });
+      const saved = saveRamCheckpoint(
+        { nextSeq: 1, items: [] },
+        {
+          moduleKind: "java",
+          activeFilePath: "Main.java",
+          files: [{ path: "Main.java", content: "class Main {}" }],
+          label: "Checkpoint 1",
+        },
+      );
       expect(restoreRamCheckpoint(saved.store, saved.checkpoint.id)?.label).toBe("Checkpoint 1");
       expect(localSetItem).not.toHaveBeenCalled();
       expect(sessionSetItem).not.toHaveBeenCalled();

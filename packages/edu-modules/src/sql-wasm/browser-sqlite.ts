@@ -13,12 +13,15 @@
 
 import type { JavaDatabasePort, JavaQueryExecutionResult } from "@oide/java-engine/stdlib";
 import {
+  DML_KEYWORDS,
+  applyTransaction,
   checkSqlProfile,
-  offsetToLineCol,
+  getStatementLine,
+  shareRowLimit,
   splitSqlStatements,
   tokenizeSql,
+  type ChangeMark,
   type SqlProfile,
-  type SqlStatementSpan,
   type SqlToken,
 } from "@oide/sql-engine/profile";
 import {
@@ -78,14 +81,8 @@ const DEFAULT_SQL_MAX_ROWS = 200;
 const MAX_SQL_ALLOWED_ROWS = 500;
 const DEFAULT_JAVA_DB_MAX_ROWS = 500;
 const MAX_JAVA_DB_ALLOWED_ROWS = 10_000;
-
-const DML_KEYWORDS: ReadonlySet<string> = new Set([
-  "INSERT",
-  "UPDATE",
-  "DELETE",
-  "REPLACE",
-  "WITH",
-]);
+/** Hard row-stepping cap to protect the browser main thread against huge cross-joins. */
+export const MAX_BROWSER_SQL_STEPS = 50_000;
 
 const BLOCKED_LEADING_KEYWORDS: ReadonlySet<string> = new Set([
   "ATTACH",
@@ -201,6 +198,17 @@ function containsBlockedFunctionCall(tokens: readonly SqlToken[]): string | null
   return null;
 }
 
+function containsRecursiveCte(tokens: readonly SqlToken[]): boolean {
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    const cur = tokens[i]!;
+    const next = tokens[i + 1]!;
+    if (cur.kind === "word" && cur.upper === "WITH" && next.kind === "word" && next.upper === "RECURSIVE") {
+      return true;
+    }
+  }
+  return false;
+}
+
 function checkStatementSafety(
   tokens: readonly SqlToken[],
   options: { readonly allowReadOnlyPragmas: boolean },
@@ -212,6 +220,10 @@ function checkStatementSafety(
   const leading = first.kind === "word" ? first.upper : "";
   if (BLOCKED_LEADING_KEYWORDS.has(leading)) {
     return `SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: ${leading} ist gesperrt.`;
+  }
+
+  if (containsRecursiveCte(tokens)) {
+    return "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: WITH RECURSIVE ist im Browser-Modus gesperrt.";
   }
 
   if (leading === "PRAGMA") {
@@ -294,7 +306,14 @@ function readSqlJsStatementTable(
       sqlNames.map((name) => ({ name, column: name, table: null })),
     );
     const rows: unknown[][] = [];
+    let steps = 0;
     while (stmt.step()) {
+      steps += 1;
+      if (steps > MAX_BROWSER_SQL_STEPS) {
+        throw new Error(
+          `Abfrage nach ${MAX_BROWSER_SQL_STEPS.toLocaleString("de-DE")} Zeilen abgebrochen (Browser-Schutz gegen Endlosschleifen oder sehr große Kreuzprodukte).`,
+        );
+      }
       rows.push(stmt.get().map(normalizeSqlCell));
     }
     return { columns, sqlNames, rows };
@@ -317,81 +336,6 @@ function createSqlJsQueryExecutor(db: SqlJsDatabase): SqlQueryExecutor {
       return readSqlJsStatementTable(db, sql);
     },
   };
-}
-
-/** Line of the first token, so comments above a statement do not count. */
-function getStatementLine(span: SqlStatementSpan, tokens: readonly SqlToken[]): number {
-  return span.startLine + offsetToLineCol(span.sql, tokens[0]?.startOffset ?? 0).line - 1;
-}
-
-interface ChangeMark {
-  readonly name: string | null;
-  readonly changes: number;
-}
-
-function normalizeName(raw: string): string {
-  const quote = raw[0] ?? "";
-  let name = raw;
-  if (quote === "[") {
-    name = raw.slice(1, -1);
-  } else if (quote === '"' || quote === "'" || quote === "`") {
-    name = raw.slice(1, -1).replaceAll(quote + quote, quote);
-  }
-  return name.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
-}
-
-function applyTransaction(
-  tokens: readonly SqlToken[],
-  marks: ChangeMark[],
-  changes: number,
-): number {
-  const words = tokens.map((token) => token.upper);
-  const name = normalizeName(tokens.at(-1)?.value ?? "");
-  const markIdx = marks.findLastIndex((mark) => mark.name === name);
-
-  switch (words[0]) {
-    case "BEGIN":
-      marks.push({ name: null, changes });
-      return changes;
-    case "SAVEPOINT":
-      marks.push({ name, changes });
-      return changes;
-    case "RELEASE":
-      if (markIdx >= 0) {
-        marks.splice(markIdx);
-      }
-      return changes;
-    case "COMMIT":
-    case "END":
-      marks.length = 0;
-      return changes;
-    case "ROLLBACK":
-      if (words.includes("TO")) {
-        const mark = marks[markIdx];
-        if (mark === undefined) {
-          return changes;
-        }
-        marks.splice(markIdx + 1);
-        return mark.changes;
-      }
-      return marks.splice(0)[0]?.changes ?? changes;
-    default:
-      return changes;
-  }
-}
-
-function shareRowLimit(rowCounts: readonly number[], maxRows: number): number[] {
-  const shares = rowCounts.map(() => 0);
-  let remaining = maxRows;
-  rowCounts
-    .map((count, idx) => ({ count, idx }))
-    .sort((a, b) => a.count - b.count)
-    .forEach(({ count, idx }, position) => {
-      const share = Math.min(count, Math.floor(remaining / (rowCounts.length - position)));
-      shares[idx] = share;
-      remaining -= share;
-    });
-  return shares;
 }
 
 /**
@@ -500,14 +444,23 @@ export async function executeBrowserSql(
             const columns = labelResultColumns(
               sqlNames.map((name) => ({ name, column: name, table: null })),
             );
-            const allRows: unknown[][] = [];
+            const collectedRows: unknown[][] = [];
+            let rowCount = 0;
             while (prepared.step()) {
-              allRows.push(prepared.get().map(normalizeSqlCell));
+              rowCount += 1;
+              if (rowCount > MAX_BROWSER_SQL_STEPS) {
+                throw new Error(
+                  `Abfrage nach ${MAX_BROWSER_SQL_STEPS.toLocaleString("de-DE")} Zeilen abgebrochen (Browser-Schutz gegen Endlosschleifen oder sehr große Kreuzprodukte).`,
+                );
+              }
+              if (collectedRows.length < maxRows) {
+                collectedRows.push(prepared.get().map(normalizeSqlCell));
+              }
             }
             queries.push({
               line,
-              table: { columns, sqlNames, rows: allRows.slice(0, maxRows) },
-              rowCount: allRows.length,
+              table: { columns, sqlNames, rows: collectedRows },
+              rowCount,
             });
           } else {
             prepared.step();
@@ -655,6 +608,160 @@ function formatGermanJavaDbError(err: unknown): string {
 }
 
 /**
+ * Loads `sql.js` once and returns a synchronous factory that constructs a fresh,
+ * isolated `:memory:` `JavaDatabasePort` per invocation (essential for `PER_METHOD`
+ * isolation in multi-`@Test` JUnit 5 suites).
+ */
+export async function createBrowserJavaDatabasePortFactory(
+  options: BrowserJavaDatabasePortOptions = {},
+): Promise<() => JavaDatabasePort> {
+  const maxRows = clampRows(options.maxRows, DEFAULT_JAVA_DB_MAX_ROWS, MAX_JAVA_DB_ALLOWED_ROWS);
+  const SQL = await loadSqlJs(options);
+  const schemaSql = options.schemaSql !== undefined && options.schemaSql.trim().length > 0
+    ? options.schemaSql
+    : undefined;
+  const seedSql = options.seedSql !== undefined && options.seedSql.trim().length > 0
+    ? options.seedSql
+    : undefined;
+  const datasetSeedSql =
+    schemaSql === undefined && seedSql === undefined && options.dataset !== undefined
+      ? resolveBuiltInDatasetSeedSql(options.dataset)
+      : undefined;
+  const readOnlyAfterSeed = options.readOnlyAfterSeed === true;
+
+  return (): JavaDatabasePort => {
+    const db = new SQL.Database();
+    try {
+      db.run("PRAGMA foreign_keys = ON;");
+      if (schemaSql !== undefined) {
+        db.run(schemaSql);
+      }
+      if (seedSql !== undefined) {
+        db.run(seedSql);
+      }
+      if (datasetSeedSql !== undefined) {
+        db.run(datasetSeedSql);
+      }
+    } catch (err: unknown) {
+      db.close();
+      throw err;
+    }
+
+    let closed = false;
+
+    return {
+      executeStatement(sql: string): JavaQueryExecutionResult {
+        if (closed) {
+          return {
+            ok: false,
+            errorMessage: "Datenbankverbindung ist bereits geschlossen.",
+          };
+        }
+        if (typeof sql !== "string") {
+          return {
+            ok: false,
+            errorMessage: "Die SQL-Anweisung ist leer.",
+          };
+        }
+
+        const statements = splitSqlStatements(sql);
+        if (statements.length === 0) {
+          return {
+            ok: false,
+            errorMessage: "Die SQL-Anweisung ist leer.",
+          };
+        }
+        if (statements.length > 1) {
+          return {
+            ok: false,
+            errorMessage:
+              "Es ist nur genau eine SQL-Anweisung pro executeStatement()-Aufruf erlaubt.",
+          };
+        }
+
+        const singleSql = statements[0]!.sql;
+        const { tokens } = tokenizeSql(singleSql);
+        const safetyViolation = checkStatementSafety(tokens, { allowReadOnlyPragmas: false });
+        if (safetyViolation !== null) {
+          return {
+            ok: false,
+            errorMessage: safetyViolation,
+          };
+        }
+
+        if (readOnlyAfterSeed && !isReadOnlySelectStatement(tokens)) {
+          return {
+            ok: false,
+            errorMessage:
+              "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Datenbank ist schreibgeschützt (nur SELECT erlaubt).",
+          };
+        }
+
+        try {
+          const stmt = db.prepare(singleSql);
+          try {
+            const columnNames = stmt.getColumnNames();
+            if (columnNames.length === 0) {
+              stmt.step();
+              return {
+                ok: true,
+                data: [],
+                columnNames: [],
+                columnTypes: [],
+              };
+            }
+
+            const data: (string | null)[][] = [];
+            const rawColumns: unknown[][] = columnNames.map(() => []);
+
+            while (stmt.step()) {
+              if (data.length >= maxRows) {
+                break;
+              }
+              const tuple = stmt.get();
+              const formattedRow: (string | null)[] = new Array<string | null>(columnNames.length);
+              for (let c = 0; c < columnNames.length; c += 1) {
+                const rawCell = tuple[c];
+                rawColumns[c]!.push(rawCell);
+                formattedRow[c] = formatJavaDbCell(rawCell);
+              }
+              data.push(formattedRow);
+            }
+
+            const columnTypes = rawColumns.map((colVals) => inferJavaColumnType(colVals));
+            return {
+              ok: true,
+              data,
+              columnNames,
+              columnTypes,
+            };
+          } finally {
+            stmt.free();
+          }
+        } catch (err: unknown) {
+          return {
+            ok: false,
+            errorMessage: formatGermanJavaDbError(err),
+          };
+        }
+      },
+
+      close(): void {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        try {
+          db.close();
+        } catch {
+          // Ignore already-closed handle errors.
+        }
+      },
+    };
+  };
+}
+
+/**
  * Creates a lazy-loaded, in-memory `sql.js` WebAssembly adapter implementing the
  * synchronous NRW Q2 `JavaDatabasePort` contract (`DatabaseConnector` / `QueryResult`)
  * for 100 % client-side Java+SQL execution without any backend server.
@@ -662,140 +769,6 @@ function formatGermanJavaDbError(err: unknown): string {
 export async function createBrowserJavaDatabasePort(
   options: BrowserJavaDatabasePortOptions = {},
 ): Promise<JavaDatabasePort> {
-  const maxRows = clampRows(options.maxRows, DEFAULT_JAVA_DB_MAX_ROWS, MAX_JAVA_DB_ALLOWED_ROWS);
-  const SQL = await loadSqlJs(options);
-  const db = new SQL.Database();
-
-  try {
-    db.run("PRAGMA foreign_keys = ON;");
-    const hasCustomSeed =
-      (options.schemaSql !== undefined && options.schemaSql.trim().length > 0) ||
-      (options.seedSql !== undefined && options.seedSql.trim().length > 0);
-
-    if (options.schemaSql !== undefined && options.schemaSql.trim().length > 0) {
-      db.run(options.schemaSql);
-    }
-    if (options.seedSql !== undefined && options.seedSql.trim().length > 0) {
-      db.run(options.seedSql);
-    }
-    if (!hasCustomSeed && options.dataset !== undefined) {
-      db.run(resolveBuiltInDatasetSeedSql(options.dataset));
-    }
-  } catch (err: unknown) {
-    db.close();
-    throw err;
-  }
-
-  const readOnlyAfterSeed = options.readOnlyAfterSeed === true;
-  let closed = false;
-
-  return {
-    executeStatement(sql: string): JavaQueryExecutionResult {
-      if (closed) {
-        return {
-          ok: false,
-          errorMessage: "Datenbankverbindung ist bereits geschlossen.",
-        };
-      }
-      if (typeof sql !== "string") {
-        return {
-          ok: false,
-          errorMessage: "Die SQL-Anweisung ist leer.",
-        };
-      }
-
-      const statements = splitSqlStatements(sql);
-      if (statements.length === 0) {
-        return {
-          ok: false,
-          errorMessage: "Die SQL-Anweisung ist leer.",
-        };
-      }
-      if (statements.length > 1) {
-        return {
-          ok: false,
-          errorMessage:
-            "Es ist nur genau eine SQL-Anweisung pro executeStatement()-Aufruf erlaubt.",
-        };
-      }
-
-      const singleSql = statements[0]!.sql;
-      const { tokens } = tokenizeSql(singleSql);
-      const safetyViolation = checkStatementSafety(tokens, { allowReadOnlyPragmas: false });
-      if (safetyViolation !== null) {
-        return {
-          ok: false,
-          errorMessage: safetyViolation,
-        };
-      }
-
-      if (readOnlyAfterSeed && !isReadOnlySelectStatement(tokens)) {
-        return {
-          ok: false,
-          errorMessage:
-            "SQL-Anweisung aus Sicherheitsgründen nicht erlaubt: Datenbank ist schreibgeschützt (nur SELECT erlaubt).",
-        };
-      }
-
-      try {
-        const stmt = db.prepare(singleSql);
-        try {
-          const columnNames = stmt.getColumnNames();
-          if (columnNames.length === 0) {
-            stmt.step();
-            return {
-              ok: true,
-              data: [],
-              columnNames: [],
-              columnTypes: [],
-            };
-          }
-
-          const data: (string | null)[][] = [];
-          const rawColumns: unknown[][] = columnNames.map(() => []);
-
-          while (stmt.step()) {
-            if (data.length >= maxRows) {
-              break;
-            }
-            const tuple = stmt.get();
-            const formattedRow: (string | null)[] = new Array<string | null>(columnNames.length);
-            for (let c = 0; c < columnNames.length; c += 1) {
-              const rawCell = tuple[c];
-              rawColumns[c]!.push(rawCell);
-              formattedRow[c] = formatJavaDbCell(rawCell);
-            }
-            data.push(formattedRow);
-          }
-
-          const columnTypes = rawColumns.map((colVals) => inferJavaColumnType(colVals));
-          return {
-            ok: true,
-            data,
-            columnNames,
-            columnTypes,
-          };
-        } finally {
-          stmt.free();
-        }
-      } catch (err: unknown) {
-        return {
-          ok: false,
-          errorMessage: formatGermanJavaDbError(err),
-        };
-      }
-    },
-
-    close(): void {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      try {
-        db.close();
-      } catch {
-        // Ignore already-closed handle errors.
-      }
-    },
-  };
+  const createPort = await createBrowserJavaDatabasePortFactory(options);
+  return createPort();
 }

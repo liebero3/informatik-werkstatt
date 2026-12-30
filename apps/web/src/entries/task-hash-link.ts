@@ -10,7 +10,8 @@
  */
 
 import type { ModuleKind } from "@oide/contracts";
-import type { LocalProjectFile } from "./local-file-exchange.js";
+import { packageWebFilesAsProjectDoc } from "./local-file-exchange.js";
+import type { LocalProjectFile } from "./shareable-files.js";
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
@@ -242,7 +243,17 @@ export function decodeServerlessTaskHash(hash: string): ServerlessTaskPayload | 
       ? obj["d"].slice(0, 32_000)
       : undefined;
   const rawActive = typeof obj["a"] === "string" ? obj["a"].trim() : "";
-  const activeFilePath = rawActive.length > 0 && seen.has(rawActive) ? rawActive : files[0]!.path;
+  let activeFilePath = rawActive.length > 0 && seen.has(rawActive) ? rawActive : files[0]!.path;
+  let normalizedFiles: readonly LocalProjectFile[] = files;
+
+  if (moduleKind === "web") {
+    const packaged = packageWebFilesAsProjectDoc(files, activeFilePath);
+    if (!packaged.ok) {
+      return null;
+    }
+    normalizedFiles = packaged.files;
+    activeFilePath = packaged.activeFilePath;
+  }
 
   return {
     moduleKind,
@@ -250,7 +261,7 @@ export function decodeServerlessTaskHash(hash: string): ServerlessTaskPayload | 
     ...(instructionsMarkdown !== undefined ? { instructionsMarkdown } : {}),
     ...(seedSql !== undefined ? { seedSql } : {}),
     activeFilePath,
-    files,
+    files: normalizedFiles,
   };
 }
 

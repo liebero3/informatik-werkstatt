@@ -3,12 +3,14 @@ import {
   WORKSHOP_MODULE_KINDS,
   formatIdeRoute,
   hasAuthHandoffQuery,
+  hasServerlessTaskHash,
   ideRoutesEqual,
   isValidRouteSlug,
   parseFocusMode,
   parseIdeRoute,
   preserveAuthHandoffQuery,
   sanitizeAppReturnPath,
+  shouldPushIdeHistory,
   stripFocusFromLocation,
   type IdeRoute,
 } from "./ide-router.js";
@@ -203,5 +205,17 @@ describe("ide-router — pure zero-dep URL parser & formatter", () => {
     expect(
       stripFocusFromLocation("/index.html", "?focus=1", "#/werkstatt/sql?focus=1&s=v1.abc"),
     ).toBe("/index.html#/werkstatt/sql?s=v1.abc");
+
+    // Returning to Home after opening a `#s=v1...` task link must push the cleaned URL
+    // even though `parseIdeRoute("/index.html", "", { hash: "#s=v1.abc" })` is already `home`.
+    expect(hasServerlessTaskHash("#s=v1.abc")).toBe(true);
+    expect(hasServerlessTaskHash("#/werkstatt/sql?s=v1.abc")).toBe(true);
+    expect(hasServerlessTaskHash("#/")).toBe(false);
+    expect(shouldPushIdeHistory({ kind: "home" }, { kind: "home" }, "")).toBe(false);
+    expect(shouldPushIdeHistory({ kind: "home" }, { kind: "home" }, "#/")).toBe(false);
+    expect(shouldPushIdeHistory({ kind: "home" }, { kind: "home" }, "#s=v1.abc")).toBe(true);
+    expect(
+      shouldPushIdeHistory({ kind: "workshop", moduleKind: "sql" }, { kind: "home" }, "#/werkstatt/sql"),
+    ).toBe(true);
   });
 });

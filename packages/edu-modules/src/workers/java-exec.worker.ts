@@ -98,6 +98,7 @@ function createDefaultJavaGridDoc(cols = 8, rows = 6): GridWorldDocument {
 
 export interface JavaExecRuntimeOptions {
   readonly databasePort?: JavaDatabasePort;
+  readonly createDatabasePort?: () => JavaDatabasePort;
 }
 
 /** Compile-time flag defined by Vite (`true` for static build, `false` for server build). */
@@ -132,9 +133,11 @@ export function executeJavaRequest(
     if (req.kind === "java:junit") {
       const report = runJUnitTests(sourceInputs, {
         compilationMode,
-        ...(runtimeOptions.databasePort !== undefined
-          ? { databasePort: runtimeOptions.databasePort }
-          : {}),
+        ...(runtimeOptions.createDatabasePort !== undefined
+          ? { createDatabasePort: runtimeOptions.createDatabasePort }
+          : runtimeOptions.databasePort !== undefined
+            ? { databasePort: runtimeOptions.databasePort }
+            : {}),
       });
       return {
         version: WORKER_PROTOCOL_VERSION,
@@ -367,13 +370,20 @@ export async function executeJavaRequestAsync(
   }
   let dbPort: JavaDatabasePort | null = null;
   try {
-    const { createBrowserJavaDatabasePort, INSTAHUB_SEED_SQL } = await import(
-      "../sql-wasm/browser-sqlite.js"
-    );
-    dbPort = await createBrowserJavaDatabasePort({
+    const {
+      createBrowserJavaDatabasePort,
+      createBrowserJavaDatabasePortFactory,
+      INSTAHUB_SEED_SQL,
+    } = await import("../sql-wasm/browser-sqlite.js");
+    const dbOptions = {
       seedSql: req.databaseSeedSql ?? INSTAHUB_SEED_SQL,
       ...(req.sqlWasmUrl !== undefined ? { wasmUrl: req.sqlWasmUrl } : {}),
-    });
+    };
+    if (req.kind === "java:junit") {
+      const createDatabasePort = await createBrowserJavaDatabasePortFactory(dbOptions);
+      return executeJavaRequest(req, { createDatabasePort });
+    }
+    dbPort = await createBrowserJavaDatabasePort(dbOptions);
     return executeJavaRequest(req, { databasePort: dbPort });
   } catch (err: unknown) {
     return {

@@ -40,6 +40,55 @@ function injectAfterCharsetMeta(html: string, snippet: string): string {
   return html.replace(/<head>/i, `<head>\n    ${snippet}`);
 }
 
+const SANDBOX_MODULE_SCRIPT_RE =
+  /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']*assets\/sandbox-[^"']+\.js)["'][^>]*><\/script>\s*/i;
+const MODULEPRELOAD_LINK_RE = /<link\b[^>]*\brel=["']modulepreload["'][^>]*>\s*/gi;
+const LEADING_POLYFILL_IMPORT_RE =
+  /^\s*import\s*["']\.\/modulepreload-polyfill-[^"']+\.js["'];?\s*/;
+
+/**
+ * Inlines the tiny Zone-4 sandbox bootstrap as a classic IIFE `<script>` without
+ * `type="module"` or `crossorigin`. Because WebWorkspaceView embeds `sandbox.html`
+ * inside an opaque `<iframe sandbox="allow-scripts allow-forms">` (`origin: "null"`),
+ * ES module scripts would otherwise be blocked by CORS on plain static web hosts that
+ * do not send `Access-Control-Allow-Origin: *`.
+ */
+function inlineStaticSandboxBootstrap(sandboxHtml: string, distDir: string): string {
+  const match = SANDBOX_MODULE_SCRIPT_RE.exec(sandboxHtml);
+  if (match === null) {
+    return sandboxHtml;
+  }
+  const rawSrc = match[1]!;
+  const assetsIdx = rawSrc.indexOf("assets/");
+  const relAssetPath = assetsIdx >= 0 ? rawSrc.slice(assetsIdx) : rawSrc.replace(/^\.?\//, "");
+  const absAssetPath = path.join(distDir, relAssetPath);
+  if (!existsSync(absAssetPath)) {
+    throw new Error(`Expected sandbox bootstrap script missing: ${absAssetPath}`);
+  }
+
+  const rawJs = readFileSync(absAssetPath, "utf8");
+  const strippedJs = rawJs.replace(LEADING_POLYFILL_IMPORT_RE, "").trim();
+  if (/^\s*(?:import|export)\s*[{"'*a-zA-Z_$]/m.test(strippedJs)) {
+    throw new Error(
+      `Sandbox bootstrap ${relAssetPath} contains unexpected ES module syntax and cannot be inlined as a classic script.`,
+    );
+  }
+  const safeInlineJs = strippedJs.replace(/<\/script/gi, "<\\/script");
+  const inlineTag = `    <script>(function(){"use strict";${safeInlineJs}})();</script>`;
+
+  let nextHtml = sandboxHtml
+    .replace(SANDBOX_MODULE_SCRIPT_RE, "")
+    .replace(MODULEPRELOAD_LINK_RE, "");
+
+  if (/<\/body>/i.test(nextHtml)) {
+    // Use a function replacer so `$&` / `$1` sequences inside minified JS are preserved verbatim!
+    nextHtml = nextHtml.replace(/<\/body>/i, () => `${inlineTag}\n  </body>`);
+  } else {
+    nextHtml = `${nextHtml}\n${inlineTag}\n`;
+  }
+  return nextHtml;
+}
+
 export function finalizeStaticDist(distDir: string, baseRaw?: string): {
   readonly base: string;
   readonly wasmAssets: readonly string[];
@@ -68,12 +117,17 @@ export function finalizeStaticDist(distDir: string, baseRaw?: string): {
       : ideHtml;
   writeFileSync(path.join(distDir, "404.html"), fallbackHtml, "utf8");
 
-  // 3. Preserve & harden Zone-4 sandbox.html isolation with static CSP meta tag
-  const sandboxHtml = readFileSync(sandboxPath, "utf8");
+  // 3. Preserve & harden Zone-4 sandbox.html isolation:
+  //    - Embed strict static CSP meta policy (0 'unsafe-eval', connect-src 'none', worker-src 'none')
+  //    - Inline the tiny sandbox bootstrap as a classic IIFE script (no type="module"/crossorigin)
+  //      so opaque-origin Web previews work on ANY static host even without CORS headers.
+  let sandboxHtml = readFileSync(sandboxPath, "utf8");
   if (!sandboxHtml.includes('http-equiv="Content-Security-Policy"')) {
     const cspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${STATIC_SANDBOX_CSP_META}" />`;
-    writeFileSync(sandboxPath, injectAfterCharsetMeta(sandboxHtml, cspMetaTag), "utf8");
+    sandboxHtml = injectAfterCharsetMeta(sandboxHtml, cspMetaTag);
   }
+  sandboxHtml = inlineStaticSandboxBootstrap(sandboxHtml, distDir);
+  writeFileSync(sandboxPath, sandboxHtml, "utf8");
 
   // 4. GitHub Pages `.nojekyll` marker so asset folders work reliably
   writeFileSync(path.join(distDir, ".nojekyll"), "", "utf8");

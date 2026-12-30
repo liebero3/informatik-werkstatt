@@ -1098,6 +1098,9 @@ export function JavaWorkspaceView({
           } catch {
             // Fall back to default sql.js asset resolution if custom resolver fails.
           }
+          if (activeRunTokenRef.current !== runToken) {
+            return { status: "cancelled" as const };
+          }
         }
         return client.run({
           source: sourceToRun,
@@ -1228,6 +1231,9 @@ export function JavaWorkspaceView({
           resolvedSqlWasmUrl = await resolveSqlWasmUrl();
         } catch {
           // Fall back to default sql.js asset resolution if custom resolver fails.
+        }
+        if (activeRunTokenRef.current !== runToken) {
+          return { status: "cancelled" as const };
         }
       }
       return client.runJUnit({

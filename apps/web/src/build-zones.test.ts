@@ -455,7 +455,8 @@ describe("apps/web 4-zone Vite 8 build output", () => {
       const content = readFileSync(join(ASSETS_DIR, chunk), "utf8");
       expect(content).not.toContain("sql-wasm-browser");
       expect(content).not.toContain("browser-sqlite");
-      expect(content).not.toContain("createBrowserSqliteJavaDatabasePort");
+      expect(content).not.toContain("createBrowserJavaDatabasePort");
+      expect(content).not.toContain("createBrowserJavaDatabasePortFactory");
     }
   });
 });
