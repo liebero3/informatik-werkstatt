@@ -1,4 +1,4 @@
-import type { ExamLifecycleState } from "@oide/contracts";
+import type { ExamLifecycleState, Principal } from "@oide/contracts";
 import { displayableSlug } from "./missing-assignment-helpers.js";
 
 /** An LTI launch whose `exam_slug` does not match any exam in the course yet. */
@@ -197,4 +197,51 @@ export async function flushAndSubmitExam(params: {
           : "Prüfung konnte nicht abgegeben werden.",
     };
   }
+}
+
+export const EXAM_PANEL_CHUNK_ERROR_DE =
+  "Die Prüfungsansicht konnte nicht geladen werden. Bitte prüfe deine Verbindung und versuche es erneut.";
+
+export type ExamPanelChunkLoadResult<T> =
+  | { readonly ok: true; readonly module: T }
+  | { readonly ok: false; readonly errorDe: string };
+
+/**
+ * Loads the lazy ExamEntryPanel/MissingExamPanel chunk and surfaces failures as a clear
+ * German error message instead of leaving the route stuck on a loading skeleton.
+ */
+export async function loadExamPanelModule<T>(
+  importer: () => Promise<T>,
+): Promise<ExamPanelChunkLoadResult<T>> {
+  try {
+    const mod = await importer();
+    return { ok: true, module: mod };
+  } catch {
+    return { ok: false, errorDe: EXAM_PANEL_CHUNK_ERROR_DE };
+  }
+}
+
+/**
+ * True ONLY for the learner currently writing this active, unfrozen exam attempt —
+ * never for teachers or proctors opening a student's `writing` workspace via "Abgabe ansehen".
+ */
+export function canShowExamSubmitButton(params: {
+  readonly effectiveActiveExamId: string | null;
+  readonly activeExamId: string | null;
+  readonly isExamAttempt: boolean;
+  readonly workspaceFrozen: boolean;
+  readonly principal: Pick<Principal, "examLockAttemptId" | "sessionScope"> | null;
+}): boolean {
+  if (
+    params.effectiveActiveExamId === null ||
+    !params.isExamAttempt ||
+    params.workspaceFrozen
+  ) {
+    return false;
+  }
+  return (
+    params.activeExamId !== null ||
+    params.principal?.examLockAttemptId !== undefined ||
+    params.principal?.sessionScope.kind === "exam_only"
+  );
 }

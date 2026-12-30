@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  EXAM_PANEL_CHUNK_ERROR_DE,
+  canShowExamSubmitButton,
   canSubmitStartCode,
   describeExamEnterErrorDe,
   describeExamStateDe,
   flushAndSubmitExam,
+  loadExamPanelModule,
   parseMissingExamLink,
   resolveLearnerExamEntryView,
 } from "./exam-entry-helpers.js";
@@ -152,5 +155,89 @@ describe("exam-entry-helpers", () => {
     expect(apiFetch).toHaveBeenCalledWith("/api/v2/exams/12/submit", {
       method: "POST",
     });
+  });
+
+  it("surfaces a clear German error when lazy-loading ExamEntryPanel fails and succeeds on retry", async () => {
+    const failed = await loadExamPanelModule(async () => {
+      throw new TypeError("Failed to fetch dynamically imported module");
+    });
+    expect(failed).toEqual({
+      ok: false,
+      errorDe: EXAM_PANEL_CHUNK_ERROR_DE,
+    });
+
+    const fakeMod = { ExamEntryPanel: "ok", MissingExamPanel: "ok" };
+    const recovered = await loadExamPanelModule(async () => fakeMod);
+    expect(recovered).toEqual({ ok: true, module: fakeMod });
+  });
+
+  it("shows the exam submit button ONLY for the actively writing examinee, never for teachers inspecting a student's writing workspace", () => {
+    // Teacher opens a student's active `writing` workspace via "Abgabe ansehen".
+    expect(
+      canShowExamSubmitButton({
+        effectiveActiveExamId: "7",
+        activeExamId: null,
+        isExamAttempt: true,
+        workspaceFrozen: false,
+        principal: {
+          sessionScope: { kind: "full" },
+        },
+      }),
+    ).toBe(false);
+
+    // Writing examinee right after entering exam.
+    expect(
+      canShowExamSubmitButton({
+        effectiveActiveExamId: "7",
+        activeExamId: "7",
+        isExamAttempt: true,
+        workspaceFrozen: false,
+        principal: {
+          sessionScope: { kind: "full" },
+          examLockAttemptId: "42",
+        },
+      }),
+    ).toBe(true);
+
+    // Writing examinee after full page reload (activeExamId reset, examLockAttemptId from /auth/me).
+    expect(
+      canShowExamSubmitButton({
+        effectiveActiveExamId: "7",
+        activeExamId: null,
+        isExamAttempt: true,
+        workspaceFrozen: false,
+        principal: {
+          sessionScope: { kind: "full" },
+          examLockAttemptId: "42",
+        },
+      }),
+    ).toBe(true);
+
+    // Exam-only session scope examinee.
+    expect(
+      canShowExamSubmitButton({
+        effectiveActiveExamId: "7",
+        activeExamId: null,
+        isExamAttempt: true,
+        workspaceFrozen: false,
+        principal: {
+          sessionScope: { kind: "exam_only", examAttemptId: "42" },
+        },
+      }),
+    ).toBe(true);
+
+    // Already frozen/submitted attempt never shows submit button.
+    expect(
+      canShowExamSubmitButton({
+        effectiveActiveExamId: "7",
+        activeExamId: "7",
+        isExamAttempt: true,
+        workspaceFrozen: true,
+        principal: {
+          sessionScope: { kind: "full" },
+          examLockAttemptId: "42",
+        },
+      }),
+    ).toBe(false);
   });
 });

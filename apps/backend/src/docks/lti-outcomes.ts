@@ -44,7 +44,6 @@ export type Lti13LaunchGrading =
       readonly kind: "lti13";
       readonly graded: true;
       readonly lineitem: string;
-      readonly lineitems?: string;
       readonly scopes: readonly string[];
       readonly externalSubject: string;
     }
@@ -113,8 +112,6 @@ export function extractLti13LaunchGrading(
   const claim = rawAgsClaim as Record<string, unknown>;
   const rawLineitem =
     typeof claim["lineitem"] === "string" ? claim["lineitem"].trim() : "";
-  const rawLineitems =
-    typeof claim["lineitems"] === "string" ? claim["lineitems"].trim() : "";
   const rawScopes = Array.isArray(claim["scope"])
     ? (claim["scope"] as unknown[])
         .filter((s): s is string => typeof s === "string")
@@ -136,9 +133,6 @@ export function extractLti13LaunchGrading(
     kind: "lti13",
     graded: true,
     lineitem: rawLineitem,
-    ...(rawLineitems.length > 0 && rawLineitems.length <= MAX_URL_LENGTH
-      ? { lineitems: rawLineitems }
-      : {}),
     scopes: rawScopes,
     externalSubject: externalSubject.trim(),
   };

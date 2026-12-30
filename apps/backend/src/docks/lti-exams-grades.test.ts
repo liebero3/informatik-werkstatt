@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createLocalJWKSet,
   exportJWK,
@@ -2536,6 +2536,257 @@ describe("LTI Exam Launch & Grade Passback (#187)", () => {
           .get() as { cnt: number },
       );
       expect(remainingAfterDrain.cnt).toBe(0);
+    });
+
+    it("never commits hidden tests of a linked assignment into refs/oide/baseline or leaks them via workspace snapshots", async () => {
+      const { backend, launchLti11 } = await createHarness();
+
+      const teacher = await launchLti11({
+        user: "teacher-hidden-snap",
+        role: "Instructor",
+      });
+
+      const secretOracle =
+        'import org.junit.jupiter.api.Test; class GeheimTest { @Test void secret() { /* TOP_SECRET_EXAM_ORACLE_42 */ } }\n';
+      const assignRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/assignments`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          slug: "q2/java-hidden-exam",
+          title: "Java Klausur mit Geheimtest",
+          moduleKind: "java",
+          preset: "exam",
+          starterFiles: [
+            {
+              path: "Main.java",
+              content: "public class Main { public static int f() { return 0; } }\n",
+              mode: "editable",
+            },
+            {
+              path: "GeheimTest.java",
+              content: secretOracle,
+              mode: "hidden",
+            },
+          ],
+        },
+      });
+      expect(assignRes.statusCode).toBe(201);
+      const assignmentId = assignRes.json<{ id: string }>().id;
+
+      const examRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Java Klausur mit Geheimtest",
+          assignmentId,
+          moduleKind: "java",
+          examMode: "klausur",
+          durationMinutes: 45,
+          startCode: "5432",
+        },
+      });
+      expect(examRes.statusCode).toBe(201);
+      const examId = examRes.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const student = await launchLti11({
+        user: "stu-hidden-snap",
+        role: "Learner",
+        resourceLinkId: "rl-hidden-snap",
+        custom: { assignment_slug: "q2/java-hidden-exam" },
+      });
+
+      const enterRes = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/enter`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+        payload: { startCode: "5432" },
+      });
+      expect(enterRes.statusCode).toBe(200);
+      const { workspaceId } = enterRes.json<{ workspaceId: string }>();
+
+      // 1. Live workspace detail for the learner exposes ONLY Main.java.
+      const wsRes = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/workspaces/${workspaceId}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(wsRes.statusCode).toBe(200);
+      const wsFiles = wsRes.json<{ files: Array<{ path: string }> }>().files;
+      expect(wsFiles.map((f) => f.path)).toEqual(["Main.java"]);
+
+      // 2. Snapshot list MUST report fileCount === 1 (NOT 2), never revealing hidden test count.
+      const snapListRes = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/workspaces/${workspaceId}/snapshots`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(snapListRes.statusCode).toBe(200);
+      const snapList = snapListRes.json<{
+        snapshots: Array<{ id: string; fileCount: number; reason?: string }>;
+      }>();
+      expect(snapList.snapshots).toHaveLength(1);
+      const baselineSnap = snapList.snapshots[0]!;
+      expect(baselineSnap.fileCount).toBe(1);
+
+      // 3. Snapshot detail MUST NOT return GeheimTest.java or any hidden test content!
+      const snapDetailRes = await backend.app.inject({
+        method: "GET",
+        url: `/api/v2/workspaces/${workspaceId}/snapshots/${baselineSnap.id}`,
+        headers: { host: HOST, authorization: `Bearer ${student.accessToken}` },
+      });
+      expect(snapDetailRes.statusCode).toBe(200);
+      const snapDetailText = snapDetailRes.body;
+      expect(snapDetailText).not.toContain("GeheimTest");
+      expect(snapDetailText).not.toContain("TOP_SECRET_EXAM_ORACLE_42");
+      const snapDetail = snapDetailRes.json<{
+        snapshot: { fileCount: number };
+        files: Array<{ path: string; content: string }>;
+      }>();
+      expect(snapDetail.snapshot.fileCount).toBe(1);
+      expect(snapDetail.files.map((f) => f.path)).toEqual(["Main.java"]);
+    });
+
+    it("advances signing timestamps and retry backoff across slow sequential outbox deliveries in the same batch", async () => {
+      const baseWallMs = 1_767_000_000_000;
+      let currentWallMs = baseWallMs;
+      const observedOAuthTimestamps: number[] = [];
+      let callIndex = 0;
+
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        const oauthParams = new Map(
+          parseOAuthHeader(headers.get("authorization") ?? ""),
+        );
+        observedOAuthTimestamps.push(
+          Number.parseInt(oauthParams.get("oauth_timestamp") ?? "0", 10),
+        );
+        callIndex += 1;
+        if (callIndex === 1) {
+          // Simulate a slow 180s delay/timeout on the first row in the batch.
+          currentWallMs += 180_000;
+          return new Response("Gateway Timeout", { status: 504 });
+        }
+        return new Response(poxResponseXml("success"), { status: 200 });
+      };
+
+      const { backend, launchLti11 } = await createHarness({
+        fetchImpl: fakeFetch,
+      });
+
+      const teacher = await launchLti11({
+        user: "teacher-slow-batch",
+        role: "Instructor",
+      });
+      const created = await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/courses/${teacher.courseId}/exams`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {
+          title: "Slow Batch Clock Test",
+          examSlug: "q1/slow-batch",
+          moduleKind: "python",
+          examMode: "test",
+          durationMinutes: 20,
+          startCode: "6789",
+        },
+      });
+      const examId = created.json<{ id: string }>().id;
+
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/state`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: { state: "running" },
+      });
+
+      const attemptIds: string[] = [];
+      for (const idx of [1, 2]) {
+        const stu = await launchLti11({
+          user: `stu-slow-${idx}`,
+          role: "Learner",
+          resourceLinkId: "rl-slow-batch",
+          custom: { exam_slug: "q1/slow-batch" },
+          outcomeServiceUrl: `${ISSUER}/mod/lti/service.php`,
+          sourcedId: `src-slow-${idx}`,
+        });
+        const enter = await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/exams/${examId}/enter`,
+          headers: { host: HOST, authorization: `Bearer ${stu.accessToken}` },
+          payload: { startCode: "6789" },
+        });
+        const attemptId = enter.json<{ attemptId: string }>().attemptId;
+        attemptIds.push(attemptId);
+        await backend.app.inject({
+          method: "POST",
+          url: `/api/v2/exams/${examId}/submit`,
+          headers: { host: HOST, authorization: `Bearer ${stu.accessToken}` },
+        });
+        await backend.app.inject({
+          method: "PUT",
+          url: `/api/v2/exams/${examId}/attempts/${attemptId}/grade`,
+          headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+          payload: { points: 10 + idx, pointsMax: 20 },
+        });
+      }
+
+      // Release and ensure both rows are due before baseWallMs.
+      await backend.app.inject({
+        method: "POST",
+        url: `/api/v2/exams/${examId}/grades/release`,
+        headers: { host: HOST, authorization: `Bearer ${teacher.accessToken}` },
+        payload: {},
+      });
+      backend.dbManager.writeTx((db) => {
+        db.prepare("UPDATE lms_grade_outbox SET next_retry_at = ?").run(
+          new Date(baseWallMs - 1_000).toISOString(),
+        );
+      }, "test:set-due-before-base-wall");
+
+      const dateNowSpy = vi
+        .spyOn(Date, "now")
+        .mockImplementation(() => currentWallMs);
+      try {
+        const drain = await backend.gradeOutboxWorker.drainDue(
+          new Date(baseWallMs),
+        );
+        expect(drain).toEqual({
+          processed: 2,
+          sent: 1,
+          retryable: 1,
+          permanent: 0,
+        });
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+
+      // Row 2 MUST have signed with the advanced wall clock (+180s), NOT the stale batch start!
+      expect(observedOAuthTimestamps).toHaveLength(2);
+      expect(observedOAuthTimestamps[0]).toBe(Math.floor(baseWallMs / 1000));
+      expect(observedOAuthTimestamps[1]).toBe(
+        Math.floor(baseWallMs / 1000) + 180,
+      );
+
+      // Row 1's next_retry_at MUST be computed from completion time (+180s + 30s backoff), never in the past!
+      const retryRow = backend.dbManager.read((db) =>
+        db
+          .prepare(
+            "SELECT next_retry_at FROM lms_grade_outbox WHERE exam_attempt_id = ?",
+          )
+          .get(Number(attemptIds[0])) as { next_retry_at: string },
+      );
+      expect(Date.parse(retryRow.next_retry_at)).toBe(
+        baseWallMs + 180_000 + 30_000,
+      );
     });
   });
 });

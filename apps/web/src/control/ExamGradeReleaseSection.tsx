@@ -209,9 +209,6 @@ export function ExamGradeReleaseSection({
           body: JSON.stringify({
             points: parsed.points,
             pointsMax: parsed.pointsMax,
-            ...(draft.message.trim().length > 0
-              ? { message: draft.message.trim() }
-              : {}),
           }),
         },
       );

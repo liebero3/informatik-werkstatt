@@ -1542,7 +1542,7 @@ export function registerExamRoutes(
           );
         const workspaceId = Number(wsRes.lastInsertRowid);
 
-        insertWorkspaceFiles(db, workspaceId, initialFiles);
+        const visibleFiles = insertWorkspaceFiles(db, workspaceId, initialFiles);
 
         db.prepare(
           "UPDATE exam_attempts SET workspace_id = ?, updated_at = ? WHERE id = ?",
@@ -1558,14 +1558,15 @@ export function registerExamRoutes(
            VALUES (?, 'entered', ?, ?)`,
         ).run(attemptId, nowIso, JSON.stringify(sourceSpec));
 
-        return { attemptId, workspaceId };
+        return { attemptId, workspaceId, visibleFiles };
       }, "exams:enter");
 
       // Evict the student from any active collaboration sessions immediately on exam entry.
       await collabAuthority?.evictUserFromAllSessions(userId);
 
-      // Commit immutable refs/oide/baseline OUTSIDE writeTx!
-      const fileMap = new Map(initialFiles.map((f) => [f.path, f.content]));
+      // Commit immutable refs/oide/baseline OUTSIDE writeTx — strictly visible files only
+      // so hidden tests from a linked assignment NEVER leak through workspace snapshots.
+      const fileMap = new Map(created.visibleFiles.map((f) => [f.path, f.content]));
       const baselineCommit = await gitStore.commitSnapshot({
         workspaceId: created.workspaceId,
         ref: "refs/oide/baseline",
@@ -1588,7 +1589,7 @@ export function registerExamRoutes(
           baselineCommit.oid,
           baselineCommit.treeOid,
           `Exam baseline for exam ${examId}`,
-          initialFiles.length,
+          created.visibleFiles.length,
           nowIso,
         );
       }, "exams:record-baseline");

@@ -165,14 +165,14 @@ describe("exam-grade-helpers", () => {
       "20",
     );
     expect(drafts).toEqual({
-      "1": { points: "", pointsMax: "20", message: "" },
-      "2": { points: "", pointsMax: "20", message: "" },
+      "1": { points: "", pointsMax: "20" },
+      "2": { points: "", pointsMax: "20" },
     });
 
     // Teacher enters scores for both rows with pointsMax = 30 (!== 20), then saves ONLY Anna.
     drafts = {
-      "1": { points: "27,5", pointsMax: "30", message: "Sehr gut" },
-      "2": { points: "19", pointsMax: "30", message: "Noch nicht gespeichert" },
+      "1": { points: "27,5", pointsMax: "30" },
+      "2": { points: "19", pointsMax: "30" },
     };
 
     const annaSaved = makeAttempt({
@@ -193,9 +193,9 @@ describe("exam-grade-helpers", () => {
       new Set(["1"]),
     );
     expect(afterSave).toEqual({
-      "1": { points: "27.5", pointsMax: "30", message: "Sehr gut" },
-      "2": { points: "19", pointsMax: "30", message: "Noch nicht gespeichert" },
-      "3": { points: "", pointsMax: "30", message: "" },
+      "1": { points: "27.5", pointsMax: "30" },
+      "2": { points: "19", pointsMax: "30" },
+      "3": { points: "", pointsMax: "30" },
     });
 
     // Switching to another exam resets drafts and defaultMax back to "20".
@@ -203,7 +203,6 @@ describe("exam-grade-helpers", () => {
     expect(initialScoreDraftForAttempt(otherExamAttempt, "20")).toEqual({
       points: "",
       pointsMax: "20",
-      message: "",
     });
   });
 

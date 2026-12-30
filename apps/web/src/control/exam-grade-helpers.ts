@@ -107,7 +107,6 @@ export interface ExamDetailResponse extends ExamListItem {
 export interface ScoreDraft {
   readonly points: string;
   readonly pointsMax: string;
-  readonly message: string;
 }
 
 export function initialScoreDraftForAttempt(
@@ -121,7 +120,6 @@ export function initialScoreDraftForAttempt(
       attempt.resultPointsMax !== undefined
         ? String(attempt.resultPointsMax)
         : defaultMax,
-    message: attempt.resultMessage ?? "",
   };
 }
 

@@ -2,7 +2,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { BackendConfig } from "../config.js";
 import type { DatabaseManager } from "../db/database-manager.js";
 import {
-  normalizeLti11Score,
   sendLti11Outcome,
   sendLti13AgsScore,
   type LtiGradeDeliveryResult,
@@ -25,7 +24,6 @@ export interface StoredUserLtiOutcome {
   readonly outcomeServiceUrl?: string;
   readonly sourcedId?: string;
   readonly lineitem?: string;
-  readonly lineitems?: string;
   readonly scopes?: readonly string[];
   readonly externalSubject?: string;
   readonly updatedAt: string;
@@ -38,7 +36,6 @@ export interface Lti11OutboxPayload {
   readonly attemptId: number;
   readonly scoreGiven: number;
   readonly scoreMaximum: number;
-  readonly normalizedScore: number;
   readonly outcomeServiceUrl: string;
   readonly sourcedId: string;
 }
@@ -166,7 +163,6 @@ export function toStoredUserLtiOutcome(
     kind: "lti13",
     graded: true,
     lineitem: grading.lineitem,
-    ...(grading.lineitems !== undefined ? { lineitems: grading.lineitems } : {}),
     scopes: [...grading.scopes],
     externalSubject: grading.externalSubject,
     updatedAt: nowIso,
@@ -295,7 +291,6 @@ export function mergeDockBindingMetadata(
     );
     existingOutcomes[String(updates.userOutcome.userId)] = stored;
     base["userOutcomes"] = existingOutcomes;
-    base["lastGradedLaunch"] = stored.graded;
   }
   return JSON.stringify(base);
 }
@@ -324,8 +319,6 @@ function parseStoredUserOutcome(raw: unknown): StoredUserLtiOutcome | null {
     return { kind: "lti11", graded: true, outcomeServiceUrl, sourcedId, updatedAt };
   }
   const lineitem = typeof raw["lineitem"] === "string" ? raw["lineitem"] : "";
-  const lineitems =
-    typeof raw["lineitems"] === "string" ? raw["lineitems"] : undefined;
   const externalSubject =
     typeof raw["externalSubject"] === "string" ? raw["externalSubject"] : "";
   const scopes = Array.isArray(raw["scopes"])
@@ -338,7 +331,6 @@ function parseStoredUserOutcome(raw: unknown): StoredUserLtiOutcome | null {
     kind: "lti13",
     graded: true,
     lineitem,
-    ...(lineitems !== undefined ? { lineitems } : {}),
     scopes,
     externalSubject,
     updatedAt,
@@ -622,10 +614,6 @@ export function releaseExamAttemptGrades(
           attemptId: attempt.id,
           scoreGiven: attempt.result_points,
           scoreMaximum: attempt.result_points_max,
-          normalizedScore: normalizeLti11Score(
-            attempt.result_points,
-            attempt.result_points_max,
-          ),
           outcomeServiceUrl: passback.outcome.outcomeServiceUrl,
           sourcedId: passback.outcome.sourcedId,
         };
@@ -1210,8 +1198,10 @@ export class LmsGradeOutboxWorker {
       return { processed: 0, sent: 0, retryable: 0, permanent: 0 };
     }
 
-    const nowMs = now.getTime();
-    const claimedRows = this.claimDueRows(nowMs);
+    const baseNowMs = now.getTime();
+    const startedWallMs = Date.now();
+    const currentNowMs = () => baseNowMs + Math.max(0, Date.now() - startedWallMs);
+    const claimedRows = this.claimDueRows(baseNowMs);
     let sent = 0;
     let retryable = 0;
     let permanent = 0;
@@ -1221,13 +1211,17 @@ export class LmsGradeOutboxWorker {
         break;
       }
 
-      const { result, sentScore } = await this.deliverClaimedRow(claimed, nowMs);
+      const { result, sentScore } = await this.deliverClaimedRow(
+        claimed,
+        currentNowMs(),
+      );
 
       if (this.dbManager.isClosed()) {
         break;
       }
 
-      const doneIso = new Date(nowMs).toISOString();
+      const doneNowMs = currentNowMs();
+      const doneIso = new Date(doneNowMs).toISOString();
       if (result.ok) {
         this.dbManager.writeTx((db) => {
           db.prepare(
@@ -1265,7 +1259,7 @@ export class LmsGradeOutboxWorker {
         sent += 1;
       } else if (result.retryable && claimed.attempts < this.maxAttempts) {
         const backoffMs = this.computeBackoffMs(claimed.attempts);
-        const nextRetryIso = new Date(nowMs + backoffMs).toISOString();
+        const nextRetryIso = new Date(doneNowMs + backoffMs).toISOString();
         this.dbManager.writeTx((db) => {
           if (
             claimed.examAttemptId !== null &&
