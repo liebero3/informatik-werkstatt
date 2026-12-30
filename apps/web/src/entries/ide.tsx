@@ -555,24 +555,36 @@ export function classifyFollowUpLevelFile(
 }
 
 export interface ScopedCourseAssignments {
+  readonly userId: string;
   readonly courseId: string;
   readonly assignments: readonly AssignmentSummary[];
 }
 
 /**
- * Resolves the assignment list belonging to `targetCourseId`, preferring the workspace-scoped
- * cache and falling back to the drawer list only when it matches `targetCourseId`.
+ * Resolves the assignment list belonging to `targetCourseId` for `principalUserId`, preferring
+ * the workspace-scoped cache only when both `userId` and `courseId` match and falling back to
+ * the drawer list only when it matches `targetCourseId`.
  */
 export function resolveActiveCourseAssignments(
+  principalUserId: string | undefined,
   targetCourseId: string | undefined,
   workspaceScoped: ScopedCourseAssignments | null,
   drawerCourseId: string,
   drawerAssignments: readonly AssignmentSummary[],
 ): readonly AssignmentSummary[] {
-  if (targetCourseId === undefined || targetCourseId.length === 0) {
+  if (
+    principalUserId === undefined ||
+    principalUserId.length === 0 ||
+    targetCourseId === undefined ||
+    targetCourseId.length === 0
+  ) {
     return [];
   }
-  if (workspaceScoped !== null && workspaceScoped.courseId === targetCourseId) {
+  if (
+    workspaceScoped !== null &&
+    workspaceScoped.userId === principalUserId &&
+    workspaceScoped.courseId === targetCourseId
+  ) {
     return workspaceScoped.assignments;
   }
   if (drawerCourseId === targetCourseId) {
@@ -1104,6 +1116,7 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
   const [workspaceCourseAssignments, setWorkspaceCourseAssignments] =
     useState<ScopedCourseAssignments | null>(null);
   const workspaceCourseAssignSeqRef = useRef<number>(0);
+  const workspaceCourseAssignAbortRef = useRef<AbortController | null>(null);
   const activeAssignments = useMemo(
     () => assignments.filter((a) => a.visibility !== "archived"),
     [assignments],
@@ -1804,6 +1817,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
         resetMissingAssignment();
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        // Clear account-scoped course assignment caches synchronously on account switch so the
+        // next account can never inherit cached assignments for the same `courseId`.
+        assignmentsAbortRef.current?.abort();
+        assignmentsReqSeqRef.current += 1;
+        workspaceCourseAssignAbortRef.current?.abort();
+        workspaceCourseAssignSeqRef.current += 1;
+        setSelectedCourseId("");
+        setAssignments([]);
+        setWorkspaceCourseAssignments(null);
         // Account switch or logout: clear private free-workshop drafts (#96)
         // and reset the visible free editor state if currently on a free workshop route.
         clearAllFreeDrafts();
@@ -1836,6 +1858,13 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
       if (state.principal === null) {
         launchSuggestionsRef.current = null;
         setUnusableLink(null);
+        assignmentsAbortRef.current?.abort();
+        assignmentsReqSeqRef.current += 1;
+        workspaceCourseAssignAbortRef.current?.abort();
+        workspaceCourseAssignSeqRef.current += 1;
+        setSelectedCourseId("");
+        setAssignments([]);
+        setWorkspaceCourseAssignments(null);
         activeWorkspaceIdRef.current = null;
         setActiveWorkspace(null);
         changeWorkspaceFiles(() => []);
@@ -2190,13 +2219,16 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     coursesAbortRef.current?.abort();
     assignmentsAbortRef.current?.abort();
     homeSummaryAbortRef.current?.abort();
+    workspaceCourseAssignAbortRef.current?.abort();
     coursesReqSeqRef.current += 1;
     assignmentsReqSeqRef.current += 1;
     homeSummaryReqSeqRef.current += 1;
+    workspaceCourseAssignSeqRef.current += 1;
 
     setCourses([]);
     setSelectedCourseId("");
     setAssignments([]);
+    setWorkspaceCourseAssignments(null);
     setHomeSummary(null);
     setCoursesLoaded(false);
     setCoursesLoading(false);
@@ -4564,12 +4596,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     coursesAbortRef.current?.abort();
     assignmentsAbortRef.current?.abort();
     homeSummaryAbortRef.current?.abort();
+    workspaceCourseAssignAbortRef.current?.abort();
     coursesReqSeqRef.current += 1;
     assignmentsReqSeqRef.current += 1;
     homeSummaryReqSeqRef.current += 1;
+    workspaceCourseAssignSeqRef.current += 1;
     setCourses([]);
     setSelectedCourseId("");
     setAssignments([]);
+    setWorkspaceCourseAssignments(null);
     setCoursesLoading(false);
     setAssignmentsLoading(false);
     setHomeSummaryLoading(false);
@@ -4656,12 +4691,15 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     coursesAbortRef.current?.abort();
     assignmentsAbortRef.current?.abort();
     homeSummaryAbortRef.current?.abort();
+    workspaceCourseAssignAbortRef.current?.abort();
     coursesReqSeqRef.current += 1;
     assignmentsReqSeqRef.current += 1;
     homeSummaryReqSeqRef.current += 1;
+    workspaceCourseAssignSeqRef.current += 1;
     setCourses([]);
     setSelectedCourseId("");
     setAssignments([]);
+    setWorkspaceCourseAssignments(null);
     setCoursesLoading(false);
     setAssignmentsLoading(false);
     setHomeSummaryLoading(false);
@@ -5426,31 +5464,48 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     ],
   );
 
-  // Keep a course-scoped assignment cache for the open Blocks workspace so switching the drawer's
-  // `selectedCourseId` or deep-linking `/app/workspace/:id` never hides its `continueFromSlug` target.
+  // Keep a course- and user-scoped assignment cache for the open Blocks workspace so switching
+  // the drawer's `selectedCourseId` or deep-linking `/app/workspace/:id` never hides its
+  // `continueFromSlug` target and never leaks across account switches.
   useEffect(() => {
     const targetCourseId =
       activeWorkspace?.moduleKind === "blocks" ? activeWorkspace.courseId : undefined;
+    const currentUserId = principal?.userId;
     if (
-      principal === null ||
+      currentUserId === undefined ||
+      currentUserId.length === 0 ||
       loggingOutRef.current ||
       !canBlocksHandoffToPython ||
       targetCourseId === undefined ||
       targetCourseId.length === 0
     ) {
-      if (principal === null) {
+      if (currentUserId === undefined || currentUserId.length === 0) {
+        workspaceCourseAssignAbortRef.current?.abort();
+        workspaceCourseAssignSeqRef.current += 1;
         setWorkspaceCourseAssignments(null);
       }
       return;
     }
     if (selectedCourseId === targetCourseId && assignments.length > 0) {
-      setWorkspaceCourseAssignments({ courseId: targetCourseId, assignments });
+      setWorkspaceCourseAssignments((prev) =>
+        prev !== null &&
+        prev.userId === currentUserId &&
+        prev.courseId === targetCourseId &&
+        prev.assignments === assignments
+          ? prev
+          : { userId: currentUserId, courseId: targetCourseId, assignments },
+      );
       return;
     }
-    if (workspaceCourseAssignments?.courseId === targetCourseId) {
+    if (
+      workspaceCourseAssignments?.userId === currentUserId &&
+      workspaceCourseAssignments.courseId === targetCourseId
+    ) {
       return;
     }
+    workspaceCourseAssignAbortRef.current?.abort();
     const controller = new AbortController();
+    workspaceCourseAssignAbortRef.current = controller;
     const seq = ++workspaceCourseAssignSeqRef.current;
     void (async () => {
       try {
@@ -5458,12 +5513,25 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
           `${OIDE_API_PREFIX}/courses/${encodeURIComponent(targetCourseId)}/assignments`,
           { signal: controller.signal },
         );
-        if (seq !== workspaceCourseAssignSeqRef.current || loggingOutRef.current || !res.ok) {
+        if (
+          seq !== workspaceCourseAssignSeqRef.current ||
+          loggingOutRef.current ||
+          lastPrincipalUserIdRef.current !== currentUserId ||
+          !res.ok
+        ) {
           return;
         }
         const list = (await res.json()) as AssignmentSummary[];
-        if (seq === workspaceCourseAssignSeqRef.current && !loggingOutRef.current) {
-          setWorkspaceCourseAssignments({ courseId: targetCourseId, assignments: list });
+        if (
+          seq === workspaceCourseAssignSeqRef.current &&
+          !loggingOutRef.current &&
+          lastPrincipalUserIdRef.current === currentUserId
+        ) {
+          setWorkspaceCourseAssignments({
+            userId: currentUserId,
+            courseId: targetCourseId,
+            assignments: list,
+          });
         }
       } catch {
         // Offline or aborted: keep current cache; free-draft fallback remains available.
@@ -5478,20 +5546,28 @@ function IdeApp({ isSharedApp }: { readonly isSharedApp: boolean }) {
     apiFetch,
     assignments,
     canBlocksHandoffToPython,
-    principal,
+    principal?.userId,
     selectedCourseId,
     workspaceCourseAssignments?.courseId,
+    workspaceCourseAssignments?.userId,
   ]);
 
   const activeBlocksCourseAssignments = useMemo(
     () =>
       resolveActiveCourseAssignments(
+        principal?.userId,
         activeWorkspace?.courseId,
         workspaceCourseAssignments,
         selectedCourseId,
         assignments,
       ),
-    [activeWorkspace?.courseId, assignments, selectedCourseId, workspaceCourseAssignments],
+    [
+      activeWorkspace?.courseId,
+      assignments,
+      principal?.userId,
+      selectedCourseId,
+      workspaceCourseAssignments,
+    ],
   );
 
   const pythonFollowUpAssignment = useMemo(

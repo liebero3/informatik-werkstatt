@@ -371,8 +371,16 @@ export function blocksToParsons(doc: BlockProgramDocument): AutoParsonsResult {
         "Dieses Blockprogramm hat mehrere parallele Start-Stränge, die im Blockprogramm verzahnt ablaufen. Solche Programme lassen sich nicht 1:1 als Code-Puzzle üben.",
     };
   }
+  if (activeStartFibers.length === 0) {
+    return {
+      ok: false,
+      reasonDe: `Dein Blockprogramm ist für ein Code-Puzzle noch zu kurz (0 von mindestens ${AUTO_PARSONS_MIN_LINES} ausführbaren Python-Zeilen). Füge zuerst weitere Bausteine hinzu.`,
+    };
+  }
 
-  const allCodeLines = extractPuzzleLines(doc);
+  // Emit only the single executable `on_start` fiber so an empty or fully paused sibling start
+  // fiber can never leak a synthetic top-level `pass` line into the puzzle solution.
+  const allCodeLines = extractPuzzleLines({ ...doc, fibers: activeStartFibers });
   if (allCodeLines.length < AUTO_PARSONS_MIN_LINES) {
     return {
       ok: false,

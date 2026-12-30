@@ -118,7 +118,8 @@ function scanBlocks(
         block.times.value > 1;
       scanBlocks(block.body, mode, receiversByEvent, scan, hasAfterThisBlock || mayRepeat);
     } else if (block.kind === "turtle_fill") {
-      scanBlocks(block.body, mode, receiversByEvent, scan, hasAfterThisBlock);
+      // Blocks VM pushes a trailing `fill_end` frame after the body, interleaving with multi-step receivers.
+      scanBlocks(block.body, mode, receiversByEvent, scan, true);
     } else if (block.kind === "if_else") {
       scanBlocks(block.thenBody, mode, receiversByEvent, scan, hasAfterThisBlock);
       scanBlocks(block.elseBody, mode, receiversByEvent, scan, hasAfterThisBlock);

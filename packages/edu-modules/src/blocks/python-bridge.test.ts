@@ -548,6 +548,103 @@ describe("#161 Auto-Parsons from blocks (`blocksToParsons`)", () => {
       expect(parRes.reasonDe).toContain("parallele Start-Stränge");
     }
   });
+
+  it("ignores empty or fully paused sibling on_start fibers so no synthetic top-level pass leaks into puzzles (R6-2)", () => {
+    // (a1) Paused start fiber at index 0 + active 3-block start fiber at index 1
+    const pausedFirstDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "paused-start",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "p0",
+              kind: "turtle_forward",
+              steps: { kind: "number", value: 10 },
+              disabled: true,
+            },
+          ],
+        },
+        {
+          id: "active-start",
+          trigger: "on_start",
+          blocks: [
+            { id: "a1", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+            { id: "a2", kind: "turtle_turn_right", deg: { kind: "number", value: 90 } },
+            { id: "a3", kind: "say", text: { kind: "string", value: "ok" } },
+          ],
+        },
+      ],
+    };
+    const pausedFirstRes = blocksToParsons(pausedFirstDoc);
+    expect(pausedFirstRes.ok).toBe(true);
+    if (pausedFirstRes.ok) {
+      const solution = pausedFirstRes.blocks.filter((b) => b.isDistractor !== true);
+      expect(solution.map((b) => b.code)).toEqual([
+        "t.forward(40)",
+        "t.right(90)",
+        'print("ok")',
+      ]);
+      expect(solution.some((b) => b.code === "pass")).toBe(false);
+      expect(pausedFirstRes.noteDe).toContain("Pausierte Bausteine");
+    }
+
+    // (a2) Active 3-block start fiber + empty sibling start fiber
+    const emptySiblingDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        pausedFirstDoc.fibers[1]!,
+        { id: "empty-start", trigger: "on_start", blocks: [] },
+      ],
+    };
+    const emptySiblingRes = blocksToParsons(emptySiblingDoc);
+    expect(emptySiblingRes.ok).toBe(true);
+    if (emptySiblingRes.ok) {
+      const solution = emptySiblingRes.blocks.filter((b) => b.isDistractor !== true);
+      expect(solution.map((b) => b.code)).toEqual([
+        "t.forward(40)",
+        "t.right(90)",
+        'print("ok")',
+      ]);
+    }
+
+    // (b) 2 active blocks + 1 paused sibling start fiber must stay rejected (cannot sneak past 3-line min via `pass`)
+    const twoActivePlusPaused: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "active-short",
+          trigger: "on_start",
+          blocks: [
+            { id: "s1", kind: "turtle_forward", steps: { kind: "number", value: 40 } },
+            { id: "s2", kind: "turtle_turn_right", deg: { kind: "number", value: 90 } },
+          ],
+        },
+        pausedFirstDoc.fibers[0]!,
+      ],
+    };
+    const shortWithPausedRes = blocksToParsons(twoActivePlusPaused);
+    expect(shortWithPausedRes.ok).toBe(false);
+    if (!shortWithPausedRes.ok) {
+      expect(shortWithPausedRes.reasonDe).toContain("2 von mindestens 3");
+    }
+
+    // (c) All start fibers empty or paused -> honest 0-line rejection
+    const allPausedDoc: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [pausedFirstDoc.fibers[0]!],
+    };
+    const allPausedRes = blocksToParsons(allPausedDoc);
+    expect(allPausedRes.ok).toBe(false);
+    if (!allPausedRes.ok) {
+      expect(allPausedRes.reasonDe).toContain("0 von mindestens 3");
+    }
+  });
 });
 
 describe("#161 One-way Python handoff (`buildBlocksToPythonHandoff`)", () => {
@@ -720,6 +817,38 @@ describe("#161 One-way Python handoff (`buildBlocksToPythonHandoff`)", () => {
     const trailingRes = buildBlocksToPythonHandoff(trailingBroadcast);
     expect(trailingRes.isExact).toBe(true);
     expect(trailingRes.warnings).toEqual([]);
+
+    // Trailing broadcast inside `turtle_fill` still interleaves with the trailing `fill_end` frame (R6-3)
+    const fillTrailingBroadcast: BlockProgramDocument = {
+      schema: BLOCKS_SCHEMA_VERSION,
+      mode: "turtle",
+      fibers: [
+        {
+          id: "main",
+          trigger: "on_start",
+          blocks: [
+            {
+              id: "fill-1",
+              kind: "turtle_fill",
+              color: "#ef4444",
+              body: [{ id: "bc-fill", kind: "broadcast", eventName: "ping" }],
+            },
+          ],
+        },
+        {
+          id: "recv",
+          trigger: "on_broadcast",
+          eventName: "ping",
+          blocks: [
+            { id: "r1", kind: "say", text: { kind: "string", value: "a" } },
+            { id: "r2", kind: "say", text: { kind: "string", value: "b" } },
+          ],
+        },
+      ],
+    };
+    const fillRes = buildBlocksToPythonHandoff(fillTrailingBroadcast);
+    expect(fillRes.isExact).toBe(false);
+    expect(fillRes.warnings.map((w) => w.kind)).toContain("broadcast_interleaving");
   });
 });
 

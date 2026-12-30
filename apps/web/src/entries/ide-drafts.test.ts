@@ -776,7 +776,7 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
     expect(shouldShowBlocksReturnBanner(null, null, "python", true)).toBe(false);
   });
 
-  it("resolves course assignments strictly for the open workspace's courseId even when drawer drifts (R4-2)", () => {
+  it("resolves course assignments strictly for the active user and open workspace's courseId even when drawer drifts or account switches (R4-2 & R6-1)", () => {
     const courseA: readonly AssignmentSummary[] = [
       {
         id: "a-1",
@@ -810,22 +810,57 @@ describe("ide Blocks-to-Python one-way handoff (#161)", () => {
       },
     ];
 
-    // Drawer switched to c-b, but workspace cache holds c-a -> still resolves c-a follow-up
+    // Drawer switched to c-b, but workspace cache holds c-a for the same user -> still resolves c-a follow-up
     const resolvedFromCache = resolveActiveCourseAssignments(
+      "user-a",
       "c-a",
-      { courseId: "c-a", assignments: courseA },
+      { userId: "user-a", courseId: "c-a", assignments: courseA },
       "c-b",
       courseB,
     );
     expect(findPythonContinueFromAssignment(resolvedFromCache, "a-1")?.id).toBe("a-2");
 
-    // Drawer matches target courseId when cache is empty
-    const resolvedFromDrawer = resolveActiveCourseAssignments("c-a", null, "c-a", courseA);
+    // Direct account switch (user-a -> user-b) for the EXACT SAME courseId must NEVER reuse user-a's cached assignments (R6-1)
+    expect(
+      resolveActiveCourseAssignments(
+        "user-b",
+        "c-a",
+        { userId: "user-a", courseId: "c-a", assignments: courseA },
+        "c-b",
+        courseB,
+      ),
+    ).toEqual([]);
+    expect(
+      resolveActiveCourseAssignments(
+        undefined,
+        "c-a",
+        { userId: "user-a", courseId: "c-a", assignments: courseA },
+        "c-a",
+        courseA,
+      ),
+    ).toEqual([]);
+
+    // Drawer matches target courseId when cache is empty (same user)
+    const resolvedFromDrawer = resolveActiveCourseAssignments(
+      "user-a",
+      "c-a",
+      null,
+      "c-a",
+      courseA,
+    );
     expect(findPythonContinueFromAssignment(resolvedFromDrawer, "a-1")?.id).toBe("a-2");
 
     // Neither cache nor drawer matches target courseId -> returns empty (never leaks foreign course)
-    expect(resolveActiveCourseAssignments("c-a", null, "c-b", courseB)).toEqual([]);
-    expect(resolveActiveCourseAssignments(undefined, { courseId: "c-a", assignments: courseA }, "c-a", courseA)).toEqual([]);
+    expect(resolveActiveCourseAssignments("user-a", "c-a", null, "c-b", courseB)).toEqual([]);
+    expect(
+      resolveActiveCourseAssignments(
+        "user-a",
+        undefined,
+        { userId: "user-a", courseId: "c-a", assignments: courseA },
+        "c-a",
+        courseA,
+      ),
+    ).toEqual([]);
   });
 
   it("detects learner edits on editable level.grid.json (server version > 1 or offline dirtyJournal) before follow-up overwrite (R4-4)", () => {
